@@ -11,14 +11,14 @@ use pulsebeam_proto::{
     state::{self as wire, codec},
 };
 
-fn service_catalog(actor: &mut ControllerActor) {
+fn service_catalog(actor: &mut ControllerActor<'_>) {
     let mut catalog = std::mem::take(&mut actor.catalog);
     catalog.service(actor);
     actor.catalog = catalog;
 }
 
 fn receive_page(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     endpoint: &mut handoff::EndpointHandoff,
     id: u64,
     minimum: u64,
@@ -27,7 +27,7 @@ fn receive_page(
 }
 
 fn receive_page_with_reset(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     endpoint: &mut handoff::EndpointHandoff,
     id: u64,
     minimum: u64,
@@ -37,12 +37,12 @@ fn receive_page_with_reset(
 }
 
 fn receive_page_driven(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     endpoint: &mut handoff::EndpointHandoff,
     id: u64,
     minimum: u64,
     reset: Option<u64>,
-    drive: impl Fn(&mut ControllerActor),
+    drive: impl Fn(&mut ControllerActor<'_>),
 ) -> CatalogPageSnapshot {
     let mut reader = PageReader::new(id, minimum, reset);
     for _ in 0..128 {
@@ -79,7 +79,7 @@ impl PageReader {
 
     fn drain(
         &mut self,
-        actor: &mut ControllerActor,
+        actor: &mut ControllerActor<'_>,
         endpoint: &mut handoff::EndpointHandoff,
     ) -> Option<CatalogPageSnapshot> {
         for _ in 0..128 {
@@ -194,7 +194,7 @@ fn source_permissions(allow: &[&str]) -> ResourcePermissions {
 }
 
 fn authorize(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     participant: ParticipantId,
     connection: ConnectionId,
     lease: &AuthorizationLease,
@@ -216,7 +216,7 @@ fn authorize(
 }
 
 fn install_receiver(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     endpoint: &mut handoff::EndpointHandoff,
     track: &crate::track::Track,
 ) {
@@ -288,7 +288,7 @@ fn install_receiver(
 }
 
 fn register_viewer(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     project: crate::entity::ProjectId,
 ) -> (
     ParticipantId,
@@ -359,14 +359,14 @@ fn register_viewer(
 }
 
 fn publish_catalog_audio(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     room_key: ProjectRoomKey,
 ) -> crate::track::Track {
     publish_catalog_audio_at(actor, room_key, "publisher", connection_id(80))
 }
 
 fn publish_catalog_audio_at(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     room_key: ProjectRoomKey,
     name: &str,
     connection: ConnectionId,
@@ -417,7 +417,7 @@ fn publish_catalog_audio_at(
 }
 
 fn next_catalog_frame(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     endpoint: &mut handoff::EndpointHandoff,
     reader: &mut PageReader,
 ) -> SignalingOutput {
@@ -446,7 +446,8 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
         || "init\ninitial_page_1\npublish_first\nlose_wake\ninitial_page_2\nperiodic_requery\nquery_page_1\nquery_page_2\n".into(),
         |dir| fs::read_to_string(dir.join("schedule.txt")).unwrap(),
     );
-    let (mut actor, _receivers) = actor_with_receivers(1);
+    let mut actor_fabric = fixture_fabric(1);
+    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = RoomId::new("catalog-source").unwrap();
     let room_key = ProjectRoomKey { project, room };
@@ -539,7 +540,8 @@ async fn catalog_output_overflow_fences_only_its_watch() {
     use pulsebeam_proto::catalog::MAX_CATALOG_PAGE_RECORDS;
     use wire::catalog_server_record::Response;
 
-    let (mut actor, _receivers) = actor_with_receivers(1);
+    let mut actor_fabric = fixture_fabric(1);
+    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let (_, connection, _, endpoint) = register_viewer(&mut actor, project);
     for id in 1..=2 {
@@ -602,7 +604,8 @@ async fn neighbor_get_requires_a_live_interest_and_reads_a_filtered_owner_cut() 
         num::{NonZeroU64, NonZeroUsize},
     };
 
-    let (mut actor, _receivers) = actor_with_receivers(1);
+    let mut actor_fabric = fixture_fabric(1);
+    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
     let room = ProjectRoomKey {
         project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
         room: RoomId::new("catalog-source").unwrap(),
@@ -644,7 +647,7 @@ async fn neighbor_get_requires_a_live_interest_and_reads_a_filtered_owner_cut() 
     let (finalized, _) = owner_stream.directions().0.recv().await.unwrap();
     assert!(reader.receive(&finalized, now));
     let cut = reader.ready(wanted, now).filter(|cut| cut.present).unwrap();
-    let send_get = |actor: &ControllerActor, interest, after: Option<&str>, revision, at| {
+    let send_get = |actor: &ControllerActor<'_>, interest, after: Option<&str>, revision, at| {
         let wire = neighbor::Get {
             project: room.project,
             discover: discover.clone(),
@@ -667,7 +670,7 @@ async fn neighbor_get_requires_a_live_interest_and_reads_a_filtered_owner_cut() 
     };
     assert!(send_get(&actor, NonZeroU64::MAX, None, None, now).is_none());
     assert!(send_get(&actor, cut.interest, None, None, cut.fresh_until).is_none());
-    let get = |actor: &ControllerActor, after, revision| {
+    let get = |actor: &ControllerActor<'_>, after, revision| {
         send_get(actor, cut.interest, after, revision, now).unwrap()
     };
     let hidden = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
@@ -735,8 +738,10 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
     use pulsebeam_runtime::time::{Instant, sleep};
     use std::num::{NonZeroU64, NonZeroUsize};
 
-    let (mut viewer, _viewer_receivers) = actor_with_receivers(1);
-    let (mut owner, _owner_receivers) = actor_with_receivers(1);
+    let mut viewer_fabric = fixture_fabric(1);
+    let (mut viewer, _viewer_receivers) = actor_with_receivers(&mut viewer_fabric, 1);
+    let mut owner_fabric = fixture_fabric(1);
+    let (mut owner, _owner_receivers) = actor_with_receivers(&mut owner_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = ProjectRoomKey {
         project,
@@ -872,8 +877,8 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
     use std::num::NonZeroUsize;
 
     fn connect(
-        viewer: &mut ControllerActor,
-        owner: &mut ControllerActor,
+        viewer: &mut ControllerActor<'_>,
+        owner: &mut ControllerActor<'_>,
     ) -> (StreamControl, StreamControl) {
         let limit = NonZeroUsize::new(REGIONAL_FRAME_BYTES).unwrap();
         let (viewer_lane, viewer_stream) = StreamControl::new_authenticated(limit);
@@ -884,9 +889,12 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
         (viewer_stream, owner_stream)
     }
 
-    let (mut viewer, _viewer_receivers) = actor_with_receivers(1);
-    let (mut earlier, _earlier_receivers) = actor_with_receivers(1);
-    let (mut later, _later_receivers) = actor_with_receivers(1);
+    let mut viewer_fabric = fixture_fabric(1);
+    let (mut viewer, _viewer_receivers) = actor_with_receivers(&mut viewer_fabric, 1);
+    let mut earlier_fabric = fixture_fabric(1);
+    let (mut earlier, _earlier_receivers) = actor_with_receivers(&mut earlier_fabric, 1);
+    let mut later_fabric = fixture_fabric(1);
+    let (mut later, _later_receivers) = actor_with_receivers(&mut later_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = ProjectRoomKey {
         project,
@@ -972,7 +980,8 @@ async fn unavailable_configured_catalog_owner_is_not_covered_by_a_gateway() {
     use pulsebeam_core::identity::NodeId;
     use std::num::NonZeroU64;
 
-    let (mut actor, _receivers) = actor_with_receivers(1);
+    let mut actor_fabric = fixture_fabric(1);
+    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
     let member = |node| Member {
         node,
         generation: NonZeroU64::MIN,
@@ -991,7 +1000,8 @@ async fn unavailable_configured_catalog_owner_is_not_covered_by_a_gateway() {
         "borders": [{"child": local, "parent": gateway}]
     }))
     .unwrap();
-    actor.set_region_tree(
+    actor.network.set_region_tree(
+        true,
         member(local),
         tree,
         pulsebeam_runtime::time::Instant::now(),
@@ -999,6 +1009,7 @@ async fn unavailable_configured_catalog_owner_is_not_covered_by_a_gateway() {
     );
     let (_sender, sessions) = pulsebeam_runtime::sync::mpsc::channel(1);
     actor
+        .network
         .add_regional_border(
             member(gateway),
             Port {
@@ -1011,8 +1022,8 @@ async fn unavailable_configured_catalog_owner_is_not_covered_by_a_gateway() {
             },
         )
         .unwrap();
-    assert!(actor.receipt_trust.is_none());
-    assert!(actor.provisioned_peers.is_empty());
+    assert!(actor.network.receipt_trust.is_none());
+    assert!(actor.network.provisioned_peers.is_empty());
 
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let (_, _, _, mut endpoint) = register_viewer(&mut actor, project);
@@ -1056,22 +1067,36 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
     }))
     .unwrap();
     let epoch = Instant::now();
-    let make = |node| {
-        let (mut actor, receivers) = actor_with_receivers(1);
-        actor.set_region_tree(member(node), tree.clone(), epoch, None);
+    fn make<'a>(
+        fabric: &'a mut FabricRuntime,
+        local: Member,
+        tree: &RegionTree,
+        epoch: Instant,
+    ) -> (ControllerActor<'a>, Vec<mailbox::Receiver<ShardCommand>>) {
+        let (actor, receivers) = actor_with_receivers(fabric, 1);
+        actor
+            .network
+            .set_region_tree(true, local, tree.clone(), epoch, None);
         (actor, receivers)
-    };
-    let (mut viewer, _viewer_rx) = make(west);
-    let (mut owner, _owner_rx) = make(east);
-    let (mut parent, _parent_rx) = make(first);
-    let (mut standby, _standby_rx) = make(second);
-    let link = |a: (&mut ControllerActor, NodeId), b: (&mut ControllerActor, NodeId)| {
-        let attach = |(actor, _): (&mut ControllerActor, NodeId), peer| {
+    }
+    let [
+        mut viewer_fabric,
+        mut owner_fabric,
+        mut parent_fabric,
+        mut standby_fabric,
+    ] = std::array::from_fn(|_| fixture_fabric(1));
+    let (mut viewer, _viewer_rx) = make(&mut viewer_fabric, member(west), &tree, epoch);
+    let (mut owner, _owner_rx) = make(&mut owner_fabric, member(east), &tree, epoch);
+    let (mut parent, _parent_rx) = make(&mut parent_fabric, member(first), &tree, epoch);
+    let (mut standby, _standby_rx) = make(&mut standby_fabric, member(second), &tree, epoch);
+    let link = |a: (&mut ControllerActor<'_>, NodeId), b: (&mut ControllerActor<'_>, NodeId)| {
+        let attach = |(actor, _): (&mut ControllerActor<'_>, NodeId), peer| {
             let (lane, stream) =
                 StreamControl::new_authenticated(NonZeroUsize::new(REGIONAL_FRAME_BYTES).unwrap());
             let (sender, sessions) = pulsebeam_runtime::sync::mpsc::channel(1);
             assert!(sender.try_send(lane).is_ok());
             actor
+                .network
                 .add_regional_border(
                     member(peer),
                     Port {
@@ -1112,7 +1137,7 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
     assert!(partial.partial && partial.next_cursor.is_empty());
 
     async fn pump(
-        actors: [&mut ControllerActor; 3],
+        actors: [&mut ControllerActor<'_>; 3],
         routes: &mut [(StreamControl, StreamControl); 2],
     ) {
         for actor in actors {
@@ -1129,7 +1154,7 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
         link((&mut parent, first), (&mut owner, east)),
     ];
     let mut pages = PageReader::new(1, partial.revision + 1, None);
-    let converge = |viewer: &mut ControllerActor,
+    let converge = |viewer: &mut ControllerActor<'_>,
                     endpoint: &mut handoff::EndpointHandoff,
                     pages: &mut PageReader,
                     want_partial,
@@ -1191,9 +1216,9 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
         track.id().as_str()
     );
     assert!(
-        viewer.receipt_trust.is_none()
-            && parent.receipt_trust.is_none()
-            && standby.receipt_trust.is_none()
+        viewer.network.receipt_trust.is_none()
+            && parent.network.receipt_trust.is_none()
+            && standby.network.receipt_trust.is_none()
     );
 }
 
@@ -1204,8 +1229,10 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
     use pulsebeam_runtime::time::Instant;
     use std::num::NonZeroU64;
 
-    let (mut actor, _receivers) = actor_with_receivers(1);
-    let (mut owner_actor, _owner_receivers) = actor_with_receivers(1);
+    let mut actor_fabric = fixture_fabric(1);
+    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
+    let mut owner_actor_fabric = fixture_fabric(1);
+    let (mut owner_actor, _owner_receivers) = actor_with_receivers(&mut owner_actor_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let (_, connection, lease, mut endpoint) = register_viewer(&mut actor, project);
     let read_scope = responders::ReadScope {
@@ -1221,7 +1248,7 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
         owner::RoomQuery::authorized(&owner_actor, read_scope, lease.permissions()).unwrap();
     let peer = (NodeId::new(), NonZeroU64::MIN);
     use responders::Observation::Ready;
-    let drive = |actor: &mut ControllerActor, observations: &[responders::Observation<'_>]| {
+    let drive = |actor: &mut ControllerActor<'_>, observations: &[responders::Observation<'_>]| {
         let mut catalog = std::mem::take(&mut actor.catalog);
         catalog.service_with_coverage(actor, &[peer], observations);
         actor.catalog = catalog;
@@ -1323,7 +1350,8 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watches() {
-    let (mut actor, _receivers) = actor_with_receivers(1);
+    let mut actor_fabric = fixture_fabric(1);
+    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
     // Match the legacy project used by the Native unit-test source-room resolver.
     let project = crate::entity::ProjectId::from_bytes([
         0x01, 0x8f, 0x4f, 0x7c, 0x20, 0x00, 0x70, 0x00, 0x80, 0x00, 0, 0, 0, 0, 0, 1,

@@ -260,14 +260,15 @@ pub(super) struct CatalogRuntime {
     regional: BTreeSet<WatchKey>,
 }
 
-fn expected_responders(controller: &ControllerActor) -> Vec<responders::Peer> {
-    if let Some(routing) = &controller.regional_routing {
+fn expected_responders(controller: &ControllerActor<'_>) -> Vec<responders::Peer> {
+    if let Some(routing) = &controller.network.regional_routing {
         return routing
             .catalog_coverage_members()
             .map(|member| (member.node, member.generation))
             .collect();
     }
     controller
+        .network
         .provisioned_peers
         .iter()
         .map(super::peer_ownership::provisioned::Peer::catalog_responder)
@@ -275,14 +276,14 @@ fn expected_responders(controller: &ControllerActor) -> Vec<responders::Peer> {
 }
 
 fn regional_observations<'a>(
-    controller: &'a ControllerActor,
+    controller: &'a ControllerActor<'a>,
     watch_id: u64,
     watch: &Watch,
     scope: responders::ReadScope,
     expected: &[responders::Peer],
     now: Instant,
 ) -> Vec<responders::Observation<'a>> {
-    if let Some(routing) = &controller.regional_routing {
+    if let Some(routing) = &controller.network.regional_routing {
         let declaration = super::regional_routing::ROUTED;
         let observations: Vec<_> = routing
             .catalog_members()
@@ -314,6 +315,7 @@ fn regional_observations<'a>(
         };
     }
     let mut observations: Vec<_> = controller
+        .network
         .provisioned_peers
         .iter()
         .filter_map(|peer| {
@@ -358,7 +360,7 @@ fn regional_observations<'a>(
 }
 
 fn declarations_match(
-    controller: &ControllerActor,
+    controller: &ControllerActor<'_>,
     previous: &CatalogCut,
     room: ProjectRoomKey,
     now: Instant,
@@ -367,13 +369,14 @@ fn declarations_match(
     if expected.len() != previous.coverage.peers.len() {
         return false;
     }
-    if controller.regional_routing.is_some() {
+    if controller.network.regional_routing.is_some() {
         return previous.coverage.peers.iter().all(|(peer, old)| {
             expected.contains(peer) && matches!(old, Some(responders::ReadyRevision::Catalog { declaration, .. }) if *declaration == super::regional_routing::ROUTED)
         });
     }
     previous.coverage.peers.iter().all(|&(peer, ref old)| {
         let Some((id, cut)) = controller
+            .network
             .provisioned_peers
             .iter()
             .find(|configured| configured.catalog_responder() == peer)
@@ -467,7 +470,7 @@ impl CatalogRuntime {
 
     pub(super) fn declaration_rooms(
         &self,
-        controller: &ControllerActor,
+        controller: &ControllerActor<'_>,
     ) -> BTreeSet<ProjectRoomKey> {
         let mut rooms = BTreeSet::new();
         for &(connection, watch_id) in &self.regional {
@@ -517,7 +520,7 @@ impl CatalogRuntime {
 
     pub(super) fn demands<'a>(
         &'a self,
-        controller: &'a ControllerActor,
+        controller: &'a ControllerActor<'a>,
         peer: responders::Peer,
     ) -> impl Iterator<Item = client::Demand> + 'a {
         self.regional.iter().filter_map(move |key| {
@@ -529,7 +532,7 @@ impl CatalogRuntime {
 
     pub(super) fn discover_for(
         &self,
-        controller: &ControllerActor,
+        controller: &ControllerActor<'_>,
         interest: CurrentFuture,
     ) -> Option<pulsebeam_core::auth::grants::RoomDiscover> {
         let lease = self.live_lease(controller, interest)?;
@@ -543,7 +546,7 @@ impl CatalogRuntime {
 
     fn live_lease<'a>(
         &self,
-        controller: &'a ControllerActor,
+        controller: &'a ControllerActor<'a>,
         interest: CurrentFuture,
     ) -> Option<&'a AuthorizationLease> {
         let watch = self
@@ -624,13 +627,13 @@ impl CatalogRuntime {
         self.stamp = (presence, publications);
     }
 
-    pub(super) fn service(&mut self, controller: &mut ControllerActor) {
+    pub(super) fn service(&mut self, controller: &mut ControllerActor<'_>) {
         self.service_with_coverage(controller, &expected_responders(controller), &[]);
     }
 
     pub(super) fn service_with_coverage(
         &mut self,
-        controller: &mut ControllerActor,
+        controller: &mut ControllerActor<'_>,
         expected: &[responders::Peer],
         observations: &[responders::Observation<'_>],
     ) {
@@ -708,7 +711,7 @@ impl CatalogRuntime {
 
     fn advance(
         &mut self,
-        controller: &mut ControllerActor,
+        controller: &mut ControllerActor<'_>,
         key: WatchKey,
         watch: &mut Watch,
         candidates: &mut usize,
@@ -962,7 +965,7 @@ impl CatalogRuntime {
 
     fn finish(
         &mut self,
-        controller: &mut ControllerActor,
+        controller: &mut ControllerActor<'_>,
         key: WatchKey,
         watch: &mut Watch,
         more: bool,

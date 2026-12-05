@@ -159,3 +159,59 @@ fn inconsistent_local_routes_run_out_of_budget_without_forking() {
     };
     assert_eq!(payload, b"query");
 }
+
+#[test]
+fn only_the_admitted_boot_can_complete_a_routed_flight() {
+    let [local, replaced, other] = std::array::from_fn(|_| member());
+    let mut tree: RegionTree = serde_json::from_value(json!({
+        "regions": [{"name": "local", "parent": null, "members": [
+            slot(local, "router"), slot(replaced, "edge"), slot(other, "edge"),
+        ]}],
+        "borders": [],
+    }))
+    .unwrap();
+    tree.begin_boot_admission(local).unwrap();
+    assert!(tree.admit_boot(replaced));
+    assert!(tree.admit_boot(other));
+    let now = Instant::now();
+    let mut forwarding = Forwarding::default();
+    let (links, [(stale, stale_reply), (live, live_reply)]) = {
+        let router = Router {
+            local,
+            tree: &tree,
+            links: Wires::new(&[(replaced, replaced), (other, other)], &[replaced, other]),
+        };
+        let replies = [replaced, other].map(|owner| {
+            forwarding
+                .request(&router, owner, 0, b"query", now, ROUTED_READ_TTL)
+                .unwrap();
+            let request = router.links.take(owner);
+            let Some(Frame::Request(id, _)) = Frame::decode(&request) else {
+                panic!("expected request");
+            };
+            (
+                router.links.link(owner).unwrap(),
+                Frame::Reply(id, b"reply").encode().unwrap(),
+            )
+        });
+        (router.links, replies)
+    };
+    let replacement = Member {
+        generation: NonZeroU64::new(2).unwrap(),
+        ..replaced
+    };
+    assert!(tree.admit_boot(replacement));
+    let router = Router {
+        local,
+        tree: &tree,
+        links,
+    };
+    assert!(
+        forwarding
+            .receive(&router, stale, &stale_reply, now)
+            .is_none()
+    );
+    assert!(
+        matches!(forwarding.receive(&router, live, &live_reply, now), Some(Arrival::Reply(owner, b"reply")) if owner == other)
+    );
+}

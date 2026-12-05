@@ -533,7 +533,7 @@ impl PublisherHandoffs {
     }
 }
 
-impl ControllerActor {
+impl ControllerActor<'_> {
     pub(super) fn process_publisher_handoff(&mut self, request: Request, wall_now: SystemTime) {
         let (resource, successor, sequence, reply) = match request {
             Request::Prepare {
@@ -595,7 +595,7 @@ impl ControllerActor {
             });
         match result {
             Ok(_receipt) => {
-                if let Some(transfer) = self.publisher_handoffs.transfer.as_mut() {
+                if let Some(transfer) = self.network.publisher_handoffs.transfer.as_mut() {
                     transfer.command_reply = Some(reply);
                 }
             }
@@ -621,11 +621,11 @@ impl ControllerActor {
         let authorization = principal
             .authorize_room(room)
             .map_err(|_| ControllerError::AuthorizationRejected)?;
-        let Some(Authority::Provisioned(trust)) = &self.receipt_trust else {
+        let Some(Authority::Provisioned(trust)) = &self.network.receipt_trust else {
             return Err(ControllerError::ServiceUnavailable);
         };
         let now = Instant::now();
-        if !self.provisioned_claim_views_ready(trust, now) {
+        if !self.network.provisioned_claim_views_ready(trust, now) {
             return Err(ControllerError::ServiceUnavailable);
         }
         let scope = Scope {
@@ -635,14 +635,16 @@ impl ControllerActor {
         };
         if self.core.registry.get_endpoint(endpoint(scope)).is_some()
             || self
+                .network
                 .publisher_handoffs
                 .local_target(endpoint(scope), trust.issuer())
                 .is_some()
-            || self.publisher_handoffs.store.is_none()
+            || self.network.publisher_handoffs.store.is_none()
         {
             return Err(ControllerError::ServiceUnavailable);
         }
-        self.publisher_handoffs
+        self.network
+            .publisher_handoffs
             .prepare_target(scope, trust.issuer())
     }
 
@@ -670,7 +672,7 @@ impl ControllerActor {
         let authorization = principal
             .authorize_room(room)
             .map_err(|_| ControllerError::AuthorizationRejected)?;
-        let Some(Authority::Provisioned(trust)) = &self.receipt_trust else {
+        let Some(Authority::Provisioned(trust)) = &self.network.receipt_trust else {
             return Err(ControllerError::ServiceUnavailable);
         };
         let issuer = trust.issuer();
@@ -687,7 +689,7 @@ impl ControllerActor {
                 && handoff.successor == successor
                 && handoff.sequence == sequence
         };
-        let state = &self.publisher_handoffs;
+        let state = &self.network.publisher_handoffs;
         if state
             .transfer
             .as_ref()
@@ -722,10 +724,13 @@ impl ControllerActor {
         sequence: NonZeroU64,
         wall_now: SystemTime,
     ) -> Result<Receipt, Error> {
-        let Some(Authority::Provisioned(trust)) = self.receipt_trust.as_ref() else {
+        let Some(Authority::Provisioned(trust)) = self.network.receipt_trust.as_ref() else {
             return Err(Error::NoAuthority);
         };
-        if !self.provisioned_claim_views_ready(trust, Instant::now()) {
+        if !self
+            .network
+            .provisioned_claim_views_ready(trust, Instant::now())
+        {
             return Err(Error::Unfresh);
         }
         if successor.node == trust.issuer().node || trust.eligible_key(issuer(successor)).is_none()
@@ -754,8 +759,8 @@ impl ControllerActor {
             transport: meta.transport.ok_or(Error::NoAuthority)?,
         };
         if !self.ownership.accepted_incarnation(incarnation)
-            || self.publisher_handoffs.transfer.is_some()
-            || self.publisher_handoffs.delivery.is_some()
+            || self.network.publisher_handoffs.transfer.is_some()
+            || self.network.publisher_handoffs.delivery.is_some()
         {
             return Err(Error::NoAuthority);
         }
@@ -767,6 +772,7 @@ impl ControllerActor {
             successor,
         };
         let store = self
+            .network
             .publisher_handoffs
             .store
             .as_ref()
@@ -777,7 +783,7 @@ impl ControllerActor {
         let proof = Proof::issue(trust.as_ref(), handoff)?;
         Frame::Offer(Box::new(proof)).encode()?;
         let (reply, receiver) = oneshot::channel();
-        self.publisher_handoffs.transfer = Some(Transfer {
+        self.network.publisher_handoffs.transfer = Some(Transfer {
             endpoint,
             predecessor: Some((incarnation, rank)),
             proof,
@@ -794,22 +800,60 @@ impl ControllerActor {
         );
         Ok(receiver)
     }
+}
 
+#[cfg(test)]
+impl ControllerActor<'_> {
     pub(super) fn receive_publisher_handoff(
         &mut self,
         session: Session,
         frame: Frame,
     ) -> Option<Box<[u8]>> {
+        super::PeerTurn::Edge(self).receive_publisher_handoff(session, frame)
+    }
+}
+
+impl super::PeerTurn<'_, '_> {
+    pub(super) fn receive_publisher_handoff(
+        &mut self,
+        session: Session,
+        frame: Frame,
+    ) -> Option<Box<[u8]>> {
+        match self {
+            Self::Edge(actor) => {
+                actor
+                    .network
+                    .receive_publisher_handoff(session, frame, |endpoint| {
+                        actor.core.registry.get_endpoint(endpoint).is_some()
+                    })
+            }
+            Self::Transit(_) => self
+                .parts()
+                .0
+                .receive_publisher_handoff(session, frame, |_| false),
+        }
+    }
+}
+
+impl super::PeerNetwork {
+    pub(super) fn receive_publisher_handoff(
+        &mut self,
+        session: Session,
+        frame: Frame,
+        locally_claimed: impl FnOnce(EndpointKey) -> bool,
+    ) -> Option<Box<[u8]>> {
         match frame {
             Frame::Offer(proof) => {
                 // A retry can be acknowledged immediately once the identical
                 // record has been committed. First receipt starts the write.
-                let mut result = self.accept_publisher_handoff(session, *proof).ok()?;
+                let mut result = self
+                    .accept_publisher_handoff(session, *proof, locally_claimed)
+                    .ok()?;
                 let committed = result.try_recv().ok()?.ok()?;
                 Frame::Committed(committed.signature).encode().ok()
             }
             Frame::Committed(signature) => {
-                let remote = self.peer_ownership.session_origin(session).ok()?;
+                let remote = self.observations.session_origin(session).ok()?;
                 self.publisher_handoffs.acknowledge(remote, signature);
                 None
             }
@@ -820,6 +864,7 @@ impl ControllerActor {
         &mut self,
         session: Session,
         proof: Proof,
+        locally_claimed: impl FnOnce(EndpointKey) -> bool,
     ) -> Result<Receipt, Error> {
         let Some(Authority::Provisioned(trust)) = self.receipt_trust.as_ref() else {
             return Err(Error::NoAuthority);
@@ -828,7 +873,7 @@ impl ControllerActor {
             return Err(Error::Unfresh);
         }
         let origin = self
-            .peer_ownership
+            .observations
             .session_origin(session)
             .map_err(|_| Error::NoAuthority)?;
         proof.verify(trust.as_ref(), origin)?;
@@ -849,7 +894,7 @@ impl ControllerActor {
             let _ = reply.send(Ok(proof));
             return Ok(receiver);
         }
-        if self.core.registry.get_endpoint(endpoint).is_some() {
+        if locally_claimed(endpoint) {
             return Err(Error::Scope);
         }
         if issuer(proof.handoff.successor) == trust.issuer()

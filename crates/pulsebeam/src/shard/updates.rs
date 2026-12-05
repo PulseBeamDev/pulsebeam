@@ -9,7 +9,7 @@ use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
 use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
 use crate::shard_update::{
-    InstallLinkRoute, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff,
+    LinkRouteChange, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff,
     PublicationResidence, ShardUpdate, TransportCutoff,
 };
 
@@ -133,11 +133,28 @@ impl ShardUpdateApplication {
                             .push_back((*connection, effect.clone()));
                     }
                 }
-                for demand in delta.wan_transit.iter().filter(|demand| demand.enabled) {
-                    execution.runtime.set_wan_transit(demand.source, true);
-                }
-                for install in &delta.link_route_installs {
-                    execution.install_link_route(install.target);
+                for change in &delta.link_routes {
+                    match change {
+                        LinkRouteChange::Install {
+                            target, transit, ..
+                        } => {
+                            if let Some(source) = transit {
+                                execution.install_transit_route(*target, *source);
+                            } else {
+                                execution.install_link_route(*target);
+                            }
+                        }
+                        LinkRouteChange::Transit {
+                            attempt,
+                            source,
+                            enabled: true,
+                        } => {
+                            execution
+                                .runtime
+                                .update_transit_route(*attempt, *source, true);
+                        }
+                        _ => {}
+                    }
                 }
                 self.pending_update_prepared = true;
             }
@@ -195,18 +212,43 @@ impl ShardUpdateApplication {
             for feedback in delta.network_feedback.drain(..) {
                 execution.runtime.update_network_feedback(&feedback);
             }
-            // Decide whether ingress still has local demand after receiver changes apply.
-            for demand in delta.wan_transit.iter().filter(|demand| !demand.enabled) {
-                execution.runtime.set_wan_transit(demand.source, false);
+            let mut link_installs = Vec::new();
+            let mut link_cutoffs = Vec::new();
+            for change in delta.link_routes.drain(..) {
+                match change {
+                    LinkRouteChange::Install {
+                        target, applied, ..
+                    } => {
+                        link_installs.push((target, applied));
+                    }
+                    LinkRouteChange::Transit {
+                        attempt,
+                        source,
+                        enabled,
+                    } => {
+                        execution
+                            .runtime
+                            .update_transit_route(attempt, source, enabled);
+                    }
+                    LinkRouteChange::Cutoff {
+                        receipt,
+                        bindings,
+                        reverse,
+                    } => {
+                        if let Some(update) = reverse
+                            && execution.runtime.routes.address(receipt.target)
+                                == Some(update.owner)
+                        {
+                            execution.runtime.update_network_feedback(&update);
+                        }
+                        for binding in bindings {
+                            binding.fence();
+                        }
+                        let address = execution.retire_link_route(receipt.target);
+                        link_cutoffs.push((receipt, address));
+                    }
+                }
             }
-            let link_routes: Vec<_> = delta
-                .link_route_cutoffs
-                .drain(..)
-                .map(|cutoff| {
-                    let address = execution.retire_link_route(cutoff.target);
-                    (cutoff, address)
-                })
-                .collect();
             let mut local_publication_ended = false;
             for &end in &delta.local_publication_ends {
                 if execution.end_local_publication(end) {
@@ -243,10 +285,6 @@ impl ShardUpdateApplication {
             }
             self.generation = delta.generation;
             self.apply_pending_participant_effects(execution);
-            // This fences lifecycle and receiver cutoff, not delivery of observation effects.
-            for binding in delta.cutoff_bindings.drain(..) {
-                binding.fence();
-            }
             let now = pulsebeam_runtime::time::Instant::now();
             for interest in delta.publisher_interests.drain(..) {
                 execution.renew_publisher_interest(interest, now);
@@ -262,17 +300,7 @@ impl ShardUpdateApplication {
             for interest in delta.repair_unavailable.drain(..) {
                 execution.settle_unavailable_network_repair(interest);
             }
-            for update in delta.publisher_sends.drain(..) {
-                let _ = update
-                    .result
-                    .send(execution.update_publisher_send(update.change));
-            }
-            for update in delta.fabric_relays.drain(..) {
-                let _ = update
-                    .result
-                    .send(execution.update_live_relay(update.change));
-            }
-            for InstallLinkRoute { target, applied } in delta.link_route_installs.drain(..) {
+            for (target, applied) in link_installs {
                 if let Some(receipt) = execution.link_route_installed(target) {
                     let _ = applied.send(receipt);
                 }
@@ -290,7 +318,7 @@ impl ShardUpdateApplication {
             if local_publication_ended
                 || !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
-                || !link_routes.is_empty()
+                || !link_cutoffs.is_empty()
                 || !delta.publication_cutoffs.is_empty()
                 || !ordered_receivers.is_empty()
                 || !media.is_empty()
@@ -306,7 +334,7 @@ impl ShardUpdateApplication {
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
                     transports: std::mem::take(&mut delta.transport_cutoffs),
-                    link_routes,
+                    link_routes: link_cutoffs,
                     publications: std::mem::take(&mut delta.publication_cutoffs),
                     ordered_receivers,
                     media,

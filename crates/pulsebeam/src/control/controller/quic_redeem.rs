@@ -64,7 +64,7 @@ pub(super) struct Redeem<'a> {
     directional_video_dd: bool,
 }
 
-impl ControllerActor {
+impl ControllerActor<'_> {
     pub(super) fn submit_quic_redeem(&mut self, command: Command, wall_now: SystemTime) {
         let Command {
             shard,

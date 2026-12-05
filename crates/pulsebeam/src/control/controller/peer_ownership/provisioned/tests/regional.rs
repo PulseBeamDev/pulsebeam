@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, num::NonZeroUsize, path::Path};
+use std::{net::SocketAddr, path::Path};
 
 use chitchat::transport::{Socket, UdpSocket};
 use pulsebeam_core::{
@@ -12,12 +12,15 @@ use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, 
 
 use crate::{
     cluster::{self, RegionTree, RegionalControlConfig, regional::Adjacency},
-    control::link::{Endpoint, EndpointRole, Links, LiveReceiveSpec, wan::WanLiveReceiveSpec},
+    control::{
+        controller::PeerNetwork,
+        link::{Endpoint, EndpointRole, Links, LiveReceiveSpec, wan::WanLiveReceiveSpec},
+    },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     id::ShardId,
     link::wan_host,
     route::fabric::local::Emission,
-    shard::{ShardContext, metrics::ShardMetrics, worker::ShardFrame},
+    shard::worker::ShardFrame,
 };
 
 use super::super::*;
@@ -95,16 +98,16 @@ async fn prove_regional_lanes() {
         let (port, mailbox) = control.create_port().unwrap();
         (port, mailbox, control)
     };
-    let mut actors = [actor(), actor()];
-    let [edge, router] = &mut actors;
-    edge.set_links(link_control(origin), vec![], origin);
-    router.set_links(router_links, vec![port], origin);
+    let mut peers = [TestPeer::new(), TestPeer::new()];
+    let [edge, router] = &mut peers;
+    edge.io.set_links(link_control(origin), vec![], origin);
+    router.io.set_links(router_links, vec![port], origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();
     let mut media_pins = Vec::new();
     let mut adjacencies = Vec::new();
-    for (i, (actor, wan)) in actors.iter_mut().zip([edge_port, router_port]).enumerate() {
+    for (i, (peer, wan)) in peers.iter_mut().zip([edge_port, router_port]).enumerate() {
         let other = 1 - i;
         let dir = &options[i].data_dir;
         let config = RegionalControlConfig {
@@ -145,7 +148,7 @@ async fn prove_regional_lanes() {
         let credentials =
             MediaCredentials::new(spec.transport, boot.media.clone(), nodes[i], nodes[other]);
         spec.local.1 = boot.member.generation;
-        actor
+        peer.network
             .add_enrolled_ownership_peer(
                 spec,
                 wan,
@@ -155,9 +158,9 @@ async fn prove_regional_lanes() {
             )
             .unwrap();
         assert!(matches!(
-            actor.provisioned_peers[0]
+            peer.network.provisioned_peers[0]
                 .transport
-                .open(actor.links.as_mut().unwrap(), nodes[other]),
+                .open(peer.io.links.as_mut().unwrap(), nodes[other]),
             Err(LinkError::Closed)
         ));
         let (candidate, candidates) = mpsc::channel(1);
@@ -190,12 +193,15 @@ async fn prove_regional_lanes() {
         )));
     }
 
-    for (i, (actor, admissions)) in actors.iter_mut().zip(&mut admissions).enumerate() {
+    for (i, (peer, admissions)) in peers.iter_mut().zip(&mut admissions).enumerate() {
         let admitted = admissions.recv().await.expect("durably admitted mTLS boot");
-        actor
-            .admit_ownership_boot(admitted, Instant::now())
-            .unwrap();
-        let Transport::Regional { media, .. } = &actor.provisioned_peers[0].transport else {
+        assert!(
+            peer.network
+                .install_ownership_boot(admitted, Instant::now())
+                .unwrap()
+                .is_none()
+        );
+        let Transport::Regional { media, .. } = &peer.network.provisioned_peers[0].transport else {
             panic!("expected enrolled regional transport");
         };
         let peer = media.peer.as_ref().unwrap();
@@ -207,7 +213,7 @@ async fn prove_regional_lanes() {
         project: ProjectId::new(),
         room: RoomId::new(REGION).unwrap(),
     };
-    let [edge, router] = &mut actors;
+    let [edge, router] = &mut peers;
     prove_control_round_trip(lane(edge), lane(router), room).await;
 
     let (sender, edge_control) = open_media(edge);
@@ -215,8 +221,8 @@ async fn prove_regional_lanes() {
     let edge_task = task::spawn(edge_media.run(stop.child_token()));
     let router_task = task::spawn(router_media.run(stop.child_token()));
     let (packet, expected_ingress, window) = send_data(
-        edge.links.as_mut().unwrap(),
-        router.links.as_mut().unwrap(),
+        edge.io.links.as_mut().unwrap(),
+        router.io.links.as_mut().unwrap(),
         [sender, receiver],
         room,
     )
@@ -267,22 +273,19 @@ fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
     }
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "the production ShardContext owns a shared occupancy counter"
-)]
-fn actor() -> ControllerActor {
-    let (command_tx, _commands) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
-    let (update, _updates) = crate::shard_update::new_shard_update(ShardId::new(0));
-    ControllerActor::for_edge(
-        pulsebeam_runtime::rand::seeded_rng(50),
-        vec![ShardContext {
-            command_tx,
-            metrics: std::sync::Arc::new(ShardMetrics::new()),
-        }],
-        vec![],
-        vec![update],
-    )
+struct TestPeer {
+    network: PeerNetwork,
+    io: PeerIo,
+}
+
+impl TestPeer {
+    fn new() -> Self {
+        let (update, _updates) = crate::shard_update::new_shard_update(ShardId::new(0));
+        Self {
+            network: PeerNetwork::new(),
+            io: PeerIo::new(vec![update]),
+        }
+    }
 }
 
 fn link_control(origin: Instant) -> LinkControl<ShardFrame> {
@@ -292,8 +295,8 @@ fn link_control(origin: Instant) -> LinkControl<ShardFrame> {
     .unwrap()
 }
 
-fn lane(actor: &mut ControllerActor) -> &mut PeerControl {
-    let Transport::Regional { port, .. } = &mut actor.provisioned_peers[0].transport else {
+fn lane(peer: &mut TestPeer) -> &mut PeerControl {
+    let Transport::Regional { port, .. } = &mut peer.network.provisioned_peers[0].transport else {
         panic!("expected regional control");
     };
     let ControlSessions::Enrolled {
@@ -327,9 +330,9 @@ async fn prove_control_round_trip(
     assert!(requesting.ready(wanted, now).unwrap().present);
 }
 
-fn open_media(actor: &mut ControllerActor) -> (NetworkId, PeerControl) {
-    let peer = &mut actor.provisioned_peers[0];
-    let links = actor.links.as_mut().unwrap();
+fn open_media(residence: &mut TestPeer) -> (NetworkId, PeerControl) {
+    let peer = &mut residence.network.provisioned_peers[0];
+    let links = residence.io.links.as_mut().unwrap();
     let (network, lane) = peer.transport.open(links, peer.remote.0).unwrap();
     assert!(lane.is_ready());
     assert!(links.is_wan_peer(network));

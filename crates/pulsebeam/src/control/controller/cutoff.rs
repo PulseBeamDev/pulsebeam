@@ -191,7 +191,7 @@ impl Completion {
     }
 }
 
-impl ControllerActor {
+impl ControllerActor<'_> {
     pub(super) fn snapshot_holders(
         &self,
         incarnation: Incarnation,
@@ -280,7 +280,8 @@ impl ControllerActor {
             let mut issued = Vec::new();
             if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
                 || shards.iter().any(|shard| {
-                    self.updates
+                    self.peer
+                        .updates
                         .get(shard.index())
                         .is_none_or(ShardUpdateWriter::is_closed)
                 })
@@ -299,7 +300,7 @@ impl ControllerActor {
             });
             for shard in shards {
                 let index = shard.index();
-                let Some(writer) = self.updates.get_mut(index) else {
+                let Some(writer) = self.peer.updates.get_mut(index) else {
                     pulsebeam_runtime::fatal!("ownership cutoff targeted an unconfigured shard");
                 };
                 let key = ShardCutoffKey {
@@ -314,7 +315,7 @@ impl ControllerActor {
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "cutoff_requested", predecessor = %incarnation.connection,
                     shard = index, generation);
-                let Some(touched) = self.update_touched.get_mut(index) else {
+                let Some(touched) = self.peer.update_touched.get_mut(index) else {
                     pulsebeam_runtime::fatal!("ownership cutoff targeted an unconfigured shard");
                 };
                 *touched = true;

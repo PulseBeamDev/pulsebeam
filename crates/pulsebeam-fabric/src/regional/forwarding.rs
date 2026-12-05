@@ -9,6 +9,7 @@ use pulsebeam_runtime::time::Instant;
 use super::{
     Member, RegionTree,
     frames::{Frame, HOPS, Request},
+    topology::Adjacency,
 };
 
 #[cfg(test)]
@@ -16,27 +17,27 @@ mod tests;
 
 const MAX_FLIGHTS: usize = 64;
 // A routed flight includes both directions and the owner's shard sampling.
-pub(super) const ROUTED_READ_TTL: Duration = Duration::from_secs(3);
+pub const ROUTED_READ_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Link {
-    pub(super) member: Member,
-    pub(super) stream: NonZeroU64,
+pub struct Link {
+    pub member: Member,
+    pub stream: NonZeroU64,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Ticket {
+pub struct Ticket {
     link: Link,
     id: NonZeroU64,
     expires: Instant,
 }
 
 impl Ticket {
-    pub(super) fn live(self, now: Instant) -> bool {
+    pub fn live(self, now: Instant) -> bool {
         now < self.expires
     }
 
-    pub(super) fn expires(self) -> Instant {
+    pub fn expires(self) -> Instant {
         self.expires
     }
 }
@@ -53,7 +54,7 @@ struct Flight {
     expires: Instant,
 }
 
-pub(super) enum Arrival<'a> {
+pub enum Arrival<'a> {
     Request(Ticket, &'a [u8]),
     Reply(Member, &'a [u8]),
     Branch(Request<'a>),
@@ -63,21 +64,21 @@ pub(super) enum Arrival<'a> {
 /// Forwarding state is per request, not per room, with one bounded lease per
 /// forwarded flight. Replies traverse the exact streams that carried requests.
 #[derive(Default)]
-pub(super) struct Forwarding {
+pub struct Forwarding {
     flights: BTreeMap<NonZeroU64, Flight>,
     serial: u64,
 }
 
-pub(super) trait Links {
+pub trait Links {
     fn first_local_hop(&self, destination: Member) -> Option<Member>;
     fn link(&self, to: Member) -> Option<Link>;
     fn send(&self, link: Link, bytes: Box<[u8]>, expires: Instant) -> bool;
 }
 
-pub(super) struct Router<'a, L> {
-    pub(super) local: Member,
-    pub(super) tree: &'a RegionTree,
-    pub(super) links: L,
+pub struct Router<'a, L> {
+    pub local: Member,
+    pub tree: &'a RegionTree,
+    pub links: L,
 }
 
 impl<L: Links> Router<'_, L> {
@@ -99,7 +100,7 @@ impl<L: Links> Router<'_, L> {
         })
     }
 
-    pub(super) fn via<'p, T>(
+    pub fn via<'p, T>(
         &self,
         request: Request<'p>,
         mut select: impl FnMut(Member, Request<'p>) -> Option<T>,
@@ -148,12 +149,16 @@ impl<L: Links> Router<'_, L> {
     fn can_transit(&self) -> bool {
         matches!(
             self.tree.role(self.local.node),
-            Some(crate::cluster::Role::Router | crate::cluster::Role::Gateway)
+            Some(crate::declarations::Role::Router | crate::declarations::Role::Gateway)
         )
     }
 
-    fn validate_ingress(&self, incoming: Member, request: &mut Request<'_>) -> Option<()> {
-        let ingress = self.tree.adjacency(self.local, incoming)?;
+    fn validate_ingress(
+        &self,
+        incoming: Member,
+        ingress: Adjacency<'_>,
+        request: &mut Request<'_>,
+    ) -> Option<()> {
         let target_region = self.tree.region(request.target)?;
         if ingress.is_border() {
             if request.border != Some((incoming, self.local))
@@ -178,8 +183,12 @@ impl<L: Links> Router<'_, L> {
         Some(())
     }
 
-    pub(super) fn reply(&self, ticket: Ticket, body: &[u8], now: Instant) -> bool {
+    pub fn reply(&self, ticket: Ticket, body: &[u8], now: Instant) -> bool {
         ticket.live(now)
+            && self
+                .tree
+                .adjacency(self.local, ticket.link.member)
+                .is_some()
             && Frame::Reply(ticket.id, body)
                 .encode()
                 .is_some_and(|frame| self.links.send(ticket.link, frame, ticket.expires))
@@ -194,7 +203,7 @@ impl Forwarding {
         NonZeroU64::new(self.serial)
     }
 
-    pub(super) fn request(
+    pub fn request(
         &mut self,
         router: &Router<'_, impl Links>,
         owner: Member,
@@ -228,7 +237,7 @@ impl Forwarding {
         Some(expires)
     }
 
-    pub(super) fn receive<'a>(
+    pub fn receive<'a>(
         &mut self,
         router: &Router<'_, impl Links>,
         from: Link,
@@ -238,14 +247,15 @@ impl Forwarding {
         if router.links.link(from.member) != Some(from) {
             return None;
         }
+        let ingress = router.tree.adjacency(router.local, from.member)?;
         match Frame::decode(frame)? {
             Frame::Branch(mut request) => {
-                router.validate_ingress(from.member, &mut request)?;
+                router.validate_ingress(from.member, ingress, &mut request)?;
                 Some(Arrival::Branch(request))
             }
             Frame::BranchRetired(label) => Some(Arrival::BranchRetired(label)),
             Frame::Request(id, mut request) => {
-                router.validate_ingress(from.member, &mut request)?;
+                router.validate_ingress(from.member, ingress, &mut request)?;
                 let ticket = Ticket {
                     link: from,
                     id,

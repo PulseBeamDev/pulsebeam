@@ -5,15 +5,14 @@ use std::{
 
 use pulsebeam_fabric::source_selection;
 use pulsebeam_runtime::time::Instant;
-use vstd::prelude::*;
 
 use crate::{
     control::{
         fabric_bindings::{
             AdmittedPublication, AuthorizedGrantee, FabricBindings, PublicationDemandChanges,
-            WanTransitLease,
         },
         fabric_interests::FabricInterests,
+        peer_io::{SelectedIngress, UpdateSequence},
         permissions::{ResourcePermissions, SubscriptionSelector},
         registry::RoomRegistry,
         topology::{NamedTrack, PublicationCatalog, Subscriber, TrackAncestry},
@@ -25,16 +24,6 @@ use crate::{
     shard_update::PublicationSource,
     track::{Track, TrackFilter, TrackSelector},
 };
-
-verus! {
-fn succeeding_generation(current: u64) -> (next: Option<u64>)
-    ensures
-        next.is_none() == (current == u64::MAX),
-        next.is_some() ==> next.unwrap() as int == current as int + 1,
-{
-    current.checked_add(1)
-}
-} // verus!
 
 const SELECTOR_SCAN_BUDGET: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
@@ -137,7 +126,6 @@ pub(super) struct RoutedIngressDemand {
     pub track: Track,
     pub peer: pulsebeam_link::NetworkId,
     pub receivers: HashSet<ConnectionId>,
-    pub transit: Option<ShardId>,
 }
 
 #[derive(Clone, Copy)]
@@ -151,7 +139,6 @@ pub(super) struct RoutedIngressResidence {
 struct RoutedIngress {
     // Absent when this branch borrows an independently owned ingress track.
     receivers: Option<HashSet<ConnectionId>>,
-    transit: Option<ShardId>,
 }
 
 fn same_ingress_track(existing: &Track, offered: &Track) -> bool {
@@ -174,11 +161,11 @@ pub(crate) struct TrackLifecycle {
     distribution: FabricBindings,
     // Removal effects still need the applied endpoint after its subscription is gone.
     locations: HashMap<TrackAncestry, HashMap<Subscriber, BoundParticipantLocation>>,
-    generation: u64,
+    sequence: UpdateSequence,
 }
 
 impl TrackLifecycle {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(sequence: UpdateSequence) -> Self {
         Self {
             catalog: PublicationCatalog::default(),
             interests: FabricInterests::default(),
@@ -187,18 +174,12 @@ impl TrackLifecycle {
             local_rtp_sources: HashMap::new(),
             distribution: FabricBindings::default(),
             locations: HashMap::new(),
-            generation: 0,
+            sequence,
         }
     }
 
-    #[allow(
-        clippy::expect_used,
-        reason = "generation exhaustion is fatal because update order must stay monotonic"
-    )]
-    pub(crate) fn next_generation(&mut self) -> u64 {
-        self.generation =
-            succeeding_generation(self.generation).expect("track lifecycle generation exhausted");
-        self.generation
+    pub(crate) fn next_generation(&self) -> u64 {
+        self.sequence.next()
     }
 
     fn register_source(&mut self, track: Track) -> Option<TrackAncestry> {
@@ -332,7 +313,6 @@ impl TrackLifecycle {
             track,
             peer,
             receivers,
-            transit,
         } = demand;
         let identity = TrackAncestry::from_track(&track);
         let residence = RoutedIngressResidence {
@@ -343,9 +323,7 @@ impl TrackLifecycle {
             source: PublicationSource::from(&track),
             peer,
         };
-        if registry.get_endpoint(residence.endpoint).is_some()
-            || (receivers.is_empty() && transit.is_none())
-        {
+        if registry.get_endpoint(residence.endpoint).is_some() || receivers.is_empty() {
             return self.withdraw_routed_ingress(residence, registry, now);
         }
         let scoped = if let Some(existing) = self.catalog.track(identity) {
@@ -362,7 +340,6 @@ impl TrackLifecycle {
         };
         let desired = RoutedIngress {
             receivers: scoped.then_some(receivers),
-            transit,
         };
         if self.routed_ingress.get(&identity) == Some(&desired) {
             return None;
@@ -410,17 +387,6 @@ impl TrackLifecycle {
         }
     }
 
-    pub(super) fn uses_routed_receive(
-        &self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-    ) -> bool {
-        self.catalog.source(room, publication).is_some_and(|track| {
-            self.routed_ingress
-                .contains_key(&TrackAncestry::from_track(track))
-        })
-    }
-
     fn routed_visible(&self, identity: TrackAncestry, subscriber: Option<ConnectionId>) -> bool {
         Self::route_allows(self.routed_ingress.get(&identity), subscriber)
     }
@@ -431,46 +397,6 @@ impl TrackLifecycle {
             .is_none_or(|receivers| {
                 subscriber.is_some_and(|connection| receivers.contains(&connection))
             })
-    }
-
-    fn transit_shard(&self, identity: TrackAncestry) -> Option<ShardId> {
-        self.routed_ingress
-            .get(&identity)
-            .and_then(|routed| routed.transit)
-            .or_else(|| {
-                self.distribution.transit_shard(WanTransitLease {
-                    room: identity.room_id,
-                    source: PublicationSource::from(self.catalog.track(identity)?),
-                    upstream: *self.ingress.get(&identity)?,
-                })
-            })
-    }
-
-    pub(super) fn apply_wan_transit_lease(
-        &mut self,
-        lease: WanTransitLease,
-        shard: Option<ShardId>,
-        registry: &RoomRegistry,
-        now: Instant,
-    ) -> Option<TrackLifecycleOutcome> {
-        let track = self.catalog.source(lease.room, lease.source.publication)?;
-        let identity = TrackAncestry::from_track(track);
-        if PublicationSource::from(track) != lease.source
-            || self.routed_ingress.contains_key(&identity)
-            || self.ingress.get(&identity) != Some(&lease.upstream)
-            || !self.distribution.set_transit(
-                lease,
-                shard,
-                super::controller::peer_ownership::relay::LIMIT,
-            )
-        {
-            return None;
-        }
-        Some(self.reconcile(identity, registry, now))
-    }
-
-    pub(super) fn wan_transit_demands(&self) -> impl Iterator<Item = WanTransitLease> + '_ {
-        self.distribution.transit_leases()
     }
 
     pub(super) fn ingress_sources(
@@ -498,8 +424,23 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         publication: PublicationKey,
     ) -> Option<pulsebeam_link::NetworkId> {
+        self.selected_ingress(room, publication)
+            .map(|fact| fact.upstream)
+    }
+
+    pub(super) fn selected_ingress(
+        &self,
+        room: ProjectRoomKey,
+        publication: PublicationKey,
+    ) -> Option<SelectedIngress> {
         let track = self.catalog.source(room, publication)?;
-        self.ingress.get(&TrackAncestry::from_track(track)).copied()
+        let identity = TrackAncestry::from_track(track);
+        Some(SelectedIngress {
+            source: PublicationSource::from(track),
+            upstream: *self.ingress.get(&identity)?,
+            data_incarnation: track.fabric_data_source(),
+            routed: self.routed_ingress.contains_key(&identity),
+        })
     }
 
     pub(crate) fn unpublish(
@@ -1209,7 +1150,6 @@ impl TrackLifecycle {
             }
         }
         let routed = self.routed_ingress.get(&identity);
-        let transit = self.transit_shard(identity).filter(|_| origin.is_none());
         let publisher = registry.get_endpoint(EndpointKey {
             room: identity.room_id,
             participant: identity.publisher,
@@ -1222,7 +1162,6 @@ impl TrackLifecycle {
                 ingress,
                 origin: origin.map(|origin| origin.shard),
                 feedback: track.requires_reverse_route(),
-                transit,
             },
             &self.interests,
             |subscriber| {
@@ -1521,7 +1460,7 @@ mod tests {
         for (seed, room_seed, shard) in participants {
             register(&mut registry, *seed, room(*room_seed), *shard);
         }
-        (TrackLifecycle::new(), registry)
+        (TrackLifecycle::new(UpdateSequence::default()), registry)
     }
 
     fn effect_kind(effect: &ParticipantEffect) -> EffectKind {
@@ -1702,19 +1641,12 @@ mod tests {
     }
 
     #[test]
-    fn generations_are_strictly_monotonic() {
-        let mut lifecycle = TrackLifecycle::new();
+    fn edge_and_peer_updates_share_the_same_sequence() {
+        let sequence = UpdateSequence::default();
+        let lifecycle = TrackLifecycle::new(sequence.clone());
         assert_eq!(lifecycle.next_generation(), 1);
-        assert_eq!(lifecycle.next_generation(), 2);
+        assert_eq!(sequence.next(), 2);
         assert_eq!(lifecycle.next_generation(), 3);
-    }
-
-    #[test]
-    #[should_panic(expected = "track lifecycle generation exhausted")]
-    fn generation_exhaustion_is_fatal() {
-        let mut lifecycle = TrackLifecycle::new();
-        lifecycle.generation = u64::MAX;
-        let _ = lifecycle.next_generation();
     }
 
     #[test]
@@ -1829,76 +1761,6 @@ mod tests {
         assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
         assert!(!granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
         assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn authorized_transit_reserves_a_forward_route_without_a_subscriber() {
-        let now = Instant::now();
-        let mut links =
-            pulsebeam_link::LinkControl::<()>::new(|| pulsebeam_link::LinkTime::from_nanos(0))
-                .unwrap();
-        let upstream = links.reserve_network_id().unwrap();
-        let unrelated = links.reserve_network_id().unwrap();
-        let registry = RoomRegistry::new();
-        let mut lifecycle = TrackLifecycle::new();
-        let remote = track(TrackKind::Data, 1, 1, "transit");
-        let publication = remote.meta().id;
-        let lease = WanTransitLease {
-            room: room(1),
-            source: PublicationSource::from(&remote),
-            upstream,
-        };
-        let shard = ShardId::new(0);
-        let published = lifecycle
-            .publish_ingress(remote, upstream, &registry, now)
-            .unwrap();
-        assert!(published.affected_shards().next().is_none());
-        assert!(
-            lifecycle
-                .apply_wan_transit_lease(
-                    WanTransitLease {
-                        upstream: unrelated,
-                        ..lease
-                    },
-                    Some(shard),
-                    &registry,
-                    now
-                )
-                .is_none()
-        );
-        let installed = lifecycle
-            .apply_wan_transit_lease(lease, Some(shard), &registry, now)
-            .unwrap();
-        assert!(matches!(installed.demand.ingress.as_slice(), [demand]
-            if demand.shard == shard && demand.room == room(1) && demand.peer == upstream
-                && demand.source.publication == publication && !demand.receivers && demand.transit));
-        assert!(
-            installed
-                .demand
-                .wan_transit
-                .iter()
-                .any(|(target, demand)| *target == shard
-                    && demand.source.publication == publication
-                    && demand.enabled)
-        );
-        assert!(installed.demand.receiver_demand.is_empty());
-        assert!(installed.signals.is_empty());
-        let retired = lifecycle
-            .apply_wan_transit_lease(lease, None, &registry, now)
-            .unwrap();
-        assert!(
-            retired
-                .demand
-                .wan_transit
-                .iter()
-                .any(|(target, demand)| *target == shard
-                    && demand.source.publication == publication
-                    && !demand.enabled)
-        );
-        assert!(
-            matches!(retired.demand.ingress.as_slice(), [demand] if demand.peer == upstream && demand.shard == shard && demand.source.publication == publication && !demand.receivers && !demand.transit)
-        );
-        assert!(withdrew_mirror(&retired, shard.index()));
     }
 
     #[test]
@@ -2727,7 +2589,7 @@ mod tests {
     }
 
     #[test]
-    fn routed_ingress_visibility_requires_current_demand_and_transit_does_not_grant_access() {
+    fn routed_viewer_visibility_requires_current_demand_and_never_admits_transit() {
         use crate::entity::{TrackId, TrackKind};
         use pulsebeam_link::{LinkControl, LinkTime};
 
@@ -2765,23 +2627,19 @@ mod tests {
         let mut control = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
         let peer = control.reserve_network_id().unwrap();
         let now = Instant::now();
-        let mut lifecycle = TrackLifecycle::new();
+        let mut lifecycle = TrackLifecycle::new(UpdateSequence::default());
         let offered = lifecycle
             .apply_routed_ingress_demand(
                 RoutedIngressDemand {
                     track: track.clone(),
                     peer,
                     receivers: HashSet::from([one]),
-                    transit: Some(ShardId::new(0)),
                 },
                 &registry,
                 now,
             )
             .unwrap();
-        assert!(
-            matches!(offered.demand.ingress.as_slice(), [demand] if demand.peer == peer
-            && demand.source.publication == publication && demand.transit && !demand.receivers)
-        );
+        assert!(offered.demand.ingress.is_empty());
         assert!(offered.demand.local_source.is_none());
         assert!(
             lifecycle
@@ -2794,28 +2652,6 @@ mod tests {
                 .is_none()
         );
         assert!(lifecycle.ingress_sources(endpoint).next().is_none());
-        assert!(lifecycle.wan_transit_demands().next().is_none());
-        let viewer_removed = lifecycle
-            .apply_routed_ingress_demand(
-                RoutedIngressDemand {
-                    track: track.clone(),
-                    peer,
-                    receivers: HashSet::new(),
-                    transit: Some(ShardId::new(0)),
-                },
-                &registry,
-                now,
-            )
-            .unwrap();
-        assert!(
-            lifecycle
-                .source_for_connection(room, one, publication, &registry)
-                .is_none()
-        );
-        assert!(lifecycle.source_exact(room, publication).is_some());
-        assert!(lifecycle.ingress_sources(endpoint).next().is_none());
-        assert!(viewer_removed.demand.wan_transit.is_empty());
-        assert!(viewer_removed.demand.ingress.is_empty());
         let residence = RoutedIngressResidence {
             endpoint,
             source: PublicationSource {
@@ -2837,14 +2673,18 @@ mod tests {
                 .is_none()
         );
         assert!(lifecycle.has_routed_ingress(residence));
-        let retired = lifecycle
-            .withdraw_routed_ingress(residence, &registry, now)
+        lifecycle
+            .apply_routed_ingress_demand(
+                RoutedIngressDemand {
+                    track: track.clone(),
+                    peer,
+                    receivers: HashSet::new(),
+                },
+                &registry,
+                now,
+            )
             .unwrap();
-        assert!(
-            matches!(retired.demand.ingress.as_slice(), [demand] if demand.peer == peer
-            && demand.source == residence.source && demand.shard == ShardId::new(0)
-            && !demand.transit && !demand.receivers)
-        );
+        assert!(!lifecycle.has_routed_ingress(residence));
         assert!(lifecycle.source_exact(room, publication).is_none());
 
         lifecycle
@@ -2855,19 +2695,26 @@ mod tests {
                 RoutedIngressDemand {
                     track,
                     peer,
-                    receivers: HashSet::new(),
-                    transit: Some(ShardId::new(0)),
+                    receivers: HashSet::from([one]),
                 },
                 &registry,
                 now,
             )
             .unwrap();
-        assert!(lifecycle.uses_routed_receive(room, publication));
+        assert!(
+            lifecycle
+                .selected_ingress(room, publication)
+                .is_some_and(|ingress| ingress.routed)
+        );
         assert!(lifecycle.ingress_sources(endpoint).next().is_some());
         lifecycle
             .withdraw_routed_ingress(residence, &registry, now)
             .unwrap();
-        assert!(!lifecycle.uses_routed_receive(room, publication));
+        assert!(
+            lifecycle
+                .selected_ingress(room, publication)
+                .is_some_and(|ingress| !ingress.routed)
+        );
         assert_eq!(lifecycle.ingress_peer(room, publication), Some(peer));
     }
 
@@ -2915,7 +2762,7 @@ mod tests {
         };
         let first = publication(1);
         let second = publication(2);
-        let mut lifecycle = TrackLifecycle::new();
+        let mut lifecycle = TrackLifecycle::new(UpdateSequence::default());
         lifecycle.publish(first, &registry, Instant::now()).unwrap();
         for index in 0..65_u32 {
             let external = ParticipantId::new(&format!("other-{index}")).unwrap();
@@ -3225,7 +3072,7 @@ mod tests {
         let mut registry = RoomRegistry::new();
         register(&mut registry, 1, room(1), 0);
         registry.add_participant(participant(2), room(1).room, ShardId::new(1), None);
-        let mut lifecycle = TrackLifecycle::new();
+        let mut lifecycle = TrackLifecycle::new(UpdateSequence::default());
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let outcome = lifecycle
@@ -3465,7 +3312,7 @@ mod tests {
     fn removing_unrelated_participant_emits_no_generation() {
         let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let generation = lifecycle.generation;
+        let generation = lifecycle.sequence.current();
 
         let outcomes = lifecycle.remove_participant(
             EndpointKey {
@@ -3476,7 +3323,7 @@ mod tests {
             Instant::now(),
         );
         assert!(outcomes.is_empty());
-        assert_eq!(lifecycle.generation, generation);
+        assert_eq!(lifecycle.sequence.current(), generation);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -3516,7 +3363,7 @@ mod tests {
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
         let video = local_track(&registry, TrackKind::Video, 1, 1, "video");
         let _ = lifecycle.publish(video, &registry, Instant::now()).unwrap();
-        let before = lifecycle.generation;
+        let before = lifecycle.sequence.current();
 
         let outcomes = lifecycle.subscribe(
             room(1),
@@ -3528,7 +3375,7 @@ mod tests {
         );
 
         assert_eq!(outcomes.len(), 1);
-        assert_eq!(lifecycle.generation, before + 1);
+        assert_eq!(lifecycle.sequence.current(), before + 1);
         assert_eq!(outcomes[0].generation, before + 1);
     }
 
@@ -3603,7 +3450,7 @@ mod tests {
     fn unsubscribing_a_missing_selector_is_a_true_noop() {
         let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let generation = lifecycle.generation;
+        let generation = lifecycle.sequence.current();
 
         let outcomes = lifecycle.unsubscribe(
             room(1),
@@ -3614,7 +3461,7 @@ mod tests {
         );
 
         assert!(outcomes.is_empty());
-        assert_eq!(lifecycle.generation, generation);
+        assert_eq!(lifecycle.sequence.current(), generation);
         assert_internal_invariants(&lifecycle, &registry);
     }
 

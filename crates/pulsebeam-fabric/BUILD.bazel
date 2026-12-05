@@ -30,7 +30,7 @@ calibration_variant_sources(SRCS, ["local-fanout"])
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    deps = [core, runtime, "//crates/pulsebeam-clock", "//crates/pulsebeam-link", "//crates/pulsebeam-proto", "//crates/pulsebeam-queue", "@crates//:metrics", "@crates//:serde", "@crates//:serde_json", "@crates//:slotmap", "@crates//:tracing", "@crates//:vstd"],
+    deps = [core, runtime, "//crates/pulsebeam-clock", "//crates/pulsebeam-link", "//crates/pulsebeam-proto", "//crates/pulsebeam-queue", "@crates//:anyhow", "@crates//:metrics", "@crates//:serde", "@crates//:serde_json", "@crates//:sha3", "@crates//:slotmap", "@crates//:tracing", "@crates//:vstd"],
 ) for target, (core, runtime), mutant in [
     (target, deps, False)
     for target, deps in FABRIC_VARIANTS.items()

@@ -8,7 +8,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use pulsebeam_fabric::media::branch_lease::{self, Attachment, Authorized, Lifetime, Receipt};
+use pulsebeam_fabric::media::branch_lease::{self, Authorized, Lifetime, Receipt};
+pub(super) use pulsebeam_fabric::regional::routes::MediaEdge as Edge;
 use pulsebeam_link::NetworkId;
 use pulsebeam_proto::state::Track;
 use pulsebeam_runtime::time::Instant;
@@ -30,7 +31,6 @@ use crate::control::{
 
 use super::{
     Member, RegionTree,
-    forwarding::Link,
     frames::{HOPS, Request},
     media_permit::{self, permit_check},
     media_read::Row,
@@ -87,20 +87,6 @@ pub(super) fn withdraw(ack: WanLiveRouteAck) -> Option<Box<[u8]>> {
     let mut bytes = vec![WITHDRAW];
     serde_json::to_writer(&mut bytes, &WireWanLiveRouteAck::from(ack)).ok()?;
     Some(bytes.into_boxed_slice())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Edge {
-    pub(super) link: Link,
-    pub(super) network: NetworkId,
-}
-
-impl Attachment for Edge {
-    type Association = NetworkId;
-
-    fn association(&self) -> NetworkId {
-        self.network
-    }
 }
 
 impl Receipt for WanLiveRouteAck {
@@ -301,12 +287,12 @@ pub(super) struct OriginSends {
 impl OriginSends {
     pub(super) fn live_media_grant(
         &self,
-        actor: &ControllerActor,
+        admitted: bool,
         peer: NetworkId,
         demand: super::super::peer_ownership::target_demand::Demand,
         now: Instant,
     ) -> Option<super::super::peer_ownership::media_repair::Grant> {
-        if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+        if !admitted {
             return None;
         }
         self.peers
@@ -316,12 +302,12 @@ impl OriginSends {
 
     pub(super) fn media_repair_grant(
         &self,
-        actor: &ControllerActor,
+        admitted: bool,
         peer: NetworkId,
         demand: crate::control::controller::peer_ownership::media_repair::Demand,
         now: Instant,
     ) -> Option<crate::control::controller::peer_ownership::media_repair::Grant> {
-        if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+        if !admitted {
             return None;
         }
         self.peers.get(&peer)?.media_repair_grant(peer, demand, now)
@@ -329,13 +315,13 @@ impl OriginSends {
 
     pub(super) fn step(
         &mut self,
-        actor: &mut ControllerActor,
+        actor: &mut ControllerActor<'_>,
         local: Member,
         leases: &Leases,
         now: Instant,
         wall: SystemTime,
     ) {
-        let authority = actor.receipt_trust.as_ref();
+        let authority = actor.network.receipt_trust.as_ref();
         let wall_ms = media_permit::unix_millis(wall);
         let admitting = wall_ms.is_some() && authority.is_some_and(Authority::ready);
         let mut desired = HashMap::<_, Vec<_>>::new();

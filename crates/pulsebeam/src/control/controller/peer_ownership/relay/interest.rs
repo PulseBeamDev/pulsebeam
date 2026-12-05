@@ -39,7 +39,7 @@ pub(in crate::control::controller) fn millis(wall: SystemTime) -> Option<u64> {
 
 impl Assertion {
     pub(in crate::control::controller) fn for_track(
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         track: &crate::track::Track,
         wall: SystemTime,
         limit_ms: u64,
@@ -62,7 +62,7 @@ impl Assertion {
 
     pub(in crate::control::controller) fn resolve(
         self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         now: Instant,
         wall_ms: u64,
     ) -> Option<(ShardId, PublisherInterest)> {

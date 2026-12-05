@@ -95,7 +95,7 @@ impl Budget {
 }
 
 pub(in crate::control::controller) fn reply_with_budget(
-    actor: &super::super::ControllerActor,
+    io: &crate::control::peer_io::PeerIo,
     network: pulsebeam_link::NetworkId,
     lane: &PeerControl,
     epoch: Instant,
@@ -103,7 +103,7 @@ pub(in crate::control::controller) fn reply_with_budget(
     demand: Demand,
     route_expires: Instant,
 ) {
-    if let Some((bps, expires)) = actor
+    if let Some((bps, expires)) = io
         .links
         .as_ref()
         .and_then(|links| links.wan_video_share(network, now))

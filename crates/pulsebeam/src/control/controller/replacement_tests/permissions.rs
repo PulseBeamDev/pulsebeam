@@ -40,7 +40,8 @@ fn permissions(
 
 #[test]
 fn current_room_join_is_checked_before_preparation_and_commit() {
-    let mut actor = actor();
+    let mut actor_fabric = fixture_fabric(1);
+    let mut actor = actor(&mut actor_fabric);
     let room_external = RoomId::new("sdp-scope").unwrap();
     let room = room_external;
     let participant = crate::entity::fixture_participant_id();
@@ -151,7 +152,8 @@ fn sdp_offer(direction: str0m::media::Direction) -> String {
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn whip_checks_all_canonical_publications_before_materialization_and_retains_scope_on_refresh()
  {
-    let mut actor = actor();
+    let mut actor_fabric = fixture_fabric(1);
+    let mut actor = actor(&mut actor_fabric);
     actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
         "127.0.0.1:6000".parse().unwrap(),
     )]);
@@ -256,10 +258,11 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_publications() {
     use crate::control::sdp::{self, Selection};
-    let mut actor = actor();
+    let mut actor_fabric = fixture_fabric(1);
+    let mut actor = actor(&mut actor_fabric);
     let shard = ShardId::new(0);
     let (writer, mut updates) = new_shard_update(shard);
-    actor.updates[0] = writer;
+    actor.peer.updates[0] = writer;
     actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
         "127.0.0.1:6000".parse().unwrap(),
     )]);
@@ -471,7 +474,8 @@ fn subscriber_effects(
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn default_subscriptions_filter_candidates_and_routes_without_destroying_broad_intent() {
-    let mut actor = actor_with_shards(2);
+    let mut actor_fabric = fixture_fabric(2);
+    let mut actor = actor_with_shards(&mut actor_fabric, 2);
     let room = RoomId::new("sdp-scope").unwrap();
     let publisher = ParticipantId::new("publisher").unwrap();
     let other = ParticipantId::new("other").unwrap();

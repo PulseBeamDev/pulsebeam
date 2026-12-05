@@ -159,7 +159,12 @@ impl OwnerReads {
         }
     }
 
-    pub(super) fn stage(&mut self, actor: &mut ControllerActor, now: Instant, wall: SystemTime) {
+    pub(super) fn stage(
+        &mut self,
+        actor: &mut ControllerActor<'_>,
+        now: Instant,
+        wall: SystemTime,
+    ) {
         if self.queued.is_empty() {
             return;
         }
@@ -272,7 +277,7 @@ impl OwnerReads {
 
     pub(super) fn flush(
         &mut self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         router: &Router<'_, impl Links>,
         key: &ApiSigningKey,
         now: Instant,
@@ -348,7 +353,7 @@ impl OwnerReads {
 }
 
 fn issue_row(
-    actor: &ControllerActor,
+    actor: &ControllerActor<'_>,
     tree: &RegionTree,
     origin: Member,
     key: &ApiSigningKey,

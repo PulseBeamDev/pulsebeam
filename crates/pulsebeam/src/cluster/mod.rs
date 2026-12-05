@@ -7,24 +7,21 @@ pub(crate) mod declarations;
 mod generation_floor;
 mod generation_floor_transition;
 pub(crate) mod handoff;
-mod hierarchy;
 mod identity;
 pub(crate) mod mesh;
 #[cfg(not(feature = "sim"))]
 pub(crate) mod regional;
 
-// One catalog entry plus its envelope. The datagram lane keeps its MTU bound.
-pub(crate) const REGIONAL_FRAME_BYTES: usize =
-    pulsebeam_proto::catalog::MAX_CATALOG_ENTRY_BYTES + 1024;
+pub(crate) use pulsebeam_fabric::regional::frames::REGIONAL_FRAME_BYTES;
 
 pub use config::{
     EnrolledPeer, Options, ProvisionedPeer, RegionalControlConfig, ServerConfig, Topology,
 };
 #[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) use declarations::Role;
+pub use pulsebeam_fabric::regional::RegionTree;
 #[cfg(not(all(test, feature = "cluster-tests")))]
-pub(crate) use hierarchy::MAX_CATALOG_MEMBERS;
-pub use hierarchy::RegionTree;
+pub(crate) use pulsebeam_fabric::regional::topology::MAX_CATALOG_MEMBERS;
 #[cfg(feature = "sim")]
 pub use {declarations::Role as SimRegionalRole, mesh::SimLinkCost};
 

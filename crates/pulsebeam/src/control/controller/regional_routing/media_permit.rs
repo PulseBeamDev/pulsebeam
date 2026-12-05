@@ -108,12 +108,12 @@ pub(super) struct LivePublisher<'a> {
     pub(super) expires_ms: u64,
 }
 
-pub(super) fn live_publisher(
-    actor: &ControllerActor,
+pub(super) fn live_publisher<'a>(
+    actor: &'a ControllerActor<'_>,
     source: WanSourceWindow,
     now: SystemTime,
-) -> Option<LivePublisher<'_>> {
-    actor.receipt_trust.as_ref()?;
+) -> Option<LivePublisher<'a>> {
+    actor.network.receipt_trust.as_ref()?;
     let track = actor
         .lifecycle
         .source_exact(source.room, source.publisher.publication)?;
@@ -150,14 +150,19 @@ pub(super) fn live_publisher(
 }
 
 pub(super) fn issue(
-    actor: &ControllerActor,
+    actor: &ControllerActor<'_>,
     tree: &RegionTree,
     origin: Member,
     key: &ApiSigningKey,
     mut source: WanSourceWindow,
     now: SystemTime,
 ) -> Option<(Track, Box<[u8]>)> {
-    if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+    if !actor
+        .network
+        .receipt_trust
+        .as_ref()
+        .is_some_and(Authority::ready)
+    {
         return None;
     }
     let LivePublisher {

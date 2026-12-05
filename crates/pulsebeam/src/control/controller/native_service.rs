@@ -48,7 +48,7 @@ pub(super) struct RetiringNative {
     deadline: pulsebeam_runtime::time::Instant,
 }
 
-impl ControllerActor {
+impl ControllerActor<'_> {
     fn media_interest_lease(
         &self,
         owner: MediaInterestId,
@@ -343,7 +343,7 @@ impl ControllerActor {
         meta: &crate::control::registry::ParticipantMeta,
         wall_now: SystemTime,
     ) -> Option<(EndpointKey, ownership::ClaimRank)> {
-        if self.receipt_trust.is_none() || meta.profile != SignalingProtocol::State {
+        if self.network.receipt_trust.is_none() || meta.profile != SignalingProtocol::State {
             return None;
         }
         let endpoint = meta.endpoint()?;
@@ -409,7 +409,7 @@ impl ControllerActor {
         {
             native.successor_refresh = None;
             if let Some((endpoint, claim)) = self.receipt_claim(meta, wall_now)
-                && let Some(trust) = self.receipt_trust.as_deref_mut()
+                && let Some(trust) = self.network.receipt_trust.as_deref_mut()
             {
                 if let Ok(receipt) =
                     ownership::receipt::issue_accepted(trust, endpoint, claim, unix_now)

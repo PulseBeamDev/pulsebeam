@@ -20,6 +20,7 @@ use crate::{
             Demand, Interest, MAX_REPAIR_LIFETIME, MediaRepairChild, RepairChild, RepairRoute,
         },
     },
+    shard::fabric_owner::FabricOwnerSender,
 };
 
 mod target_demand;
@@ -40,6 +41,98 @@ pub(in crate::control) struct WanLiveReceiveSpec {
     pub protected: bool,
     pub expires: Instant,
     pub timing: Option<crate::route::fabric::WindowTiming>,
+}
+
+pub(in crate::control) struct WanIngress<'a> {
+    links: &'a mut Links,
+    owners: &'a [FabricOwnerSender],
+    updates: &'a [ShardUpdateWriter],
+}
+
+impl<'a> WanIngress<'a> {
+    pub(in crate::control) fn new(
+        links: &'a mut Links,
+        owners: &'a [FabricOwnerSender],
+        updates: &'a [ShardUpdateWriter],
+    ) -> Self {
+        Self {
+            links,
+            owners,
+            updates,
+        }
+    }
+
+    pub(in crate::control) fn live(self, now: Instant, spec: WanLiveReceiveSpec) -> Option<Window> {
+        let Self {
+            links,
+            owners,
+            updates,
+        } = self;
+        links
+            .stage_wan_live_receive(now, spec, |child, lifetime, result| {
+                if let Some((owner, after)) =
+                    Self::owner_at(owners, updates, child.destination.shard())
+                {
+                    owner.prepare_live_child(after, child, lifetime, result);
+                }
+            })
+            .ok()
+    }
+
+    pub(in crate::control) fn data_repair(
+        self,
+        now: Instant,
+        interest: Interest,
+        sequence: u64,
+    ) -> Option<RepairChild> {
+        let Self {
+            links,
+            owners,
+            updates,
+        } = self;
+        let (owner, after) = Self::owner_at(owners, updates, interest.parent.destination.shard())?;
+        links
+            .stage_wan_repair_receive(now, interest, sequence, |child, lifetime, result| {
+                owner.prepare_data_repair(after, child, lifetime, result);
+            })
+            .ok()
+    }
+
+    pub(in crate::control) fn media_repair(
+        self,
+        now: Instant,
+        parent: LiveNetworkChild,
+        position: u64,
+        expires: Instant,
+    ) -> Option<MediaRepairChild> {
+        let Self {
+            links,
+            owners,
+            updates,
+        } = self;
+        let (owner, after) = Self::owner_at(owners, updates, parent.destination.shard())?;
+        links
+            .stage_wan_media_repair_receive(
+                now,
+                parent,
+                position,
+                expires,
+                |child, lifetime, result| {
+                    owner.prepare_media_repair(after, child, lifetime, result);
+                },
+            )
+            .ok()
+    }
+
+    fn owner_at(
+        owners: &'a [FabricOwnerSender],
+        updates: &[ShardUpdateWriter],
+        shard: ShardId,
+    ) -> Option<(&'a FabricOwnerSender, u64)> {
+        let index = shard.index();
+        let writer = updates.get(index).filter(|writer| !writer.is_closed())?;
+        Some((owners.get(index)?, writer.published_through()))
+    }
 }
 
 pub(in crate::control) struct RepairSendPermit {
@@ -1241,7 +1334,7 @@ impl Links {
         offers.into_boxed_slice()
     }
 
-    pub(in crate::control) fn stage_wan_repair_receive(
+    fn stage_wan_repair_receive(
         &mut self,
         now: Instant,
         interest: Interest,
@@ -1384,7 +1477,7 @@ impl Links {
                 .is_some_and(|deadline| interest.expires <= deadline)
     }
 
-    pub(in crate::control) fn stage_wan_media_repair_receive(
+    fn stage_wan_media_repair_receive(
         &mut self,
         now: Instant,
         parent: LiveNetworkChild,

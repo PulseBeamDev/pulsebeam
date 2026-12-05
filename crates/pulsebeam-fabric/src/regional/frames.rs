@@ -5,9 +5,9 @@ use pulsebeam_core::identity::NodeId;
 use super::Member;
 
 const TAG: &[u8] = &[1, 0x13];
-pub(super) const HOPS: u8 = 64;
+pub const HOPS: u8 = 64;
 const MEMBER_BYTES: usize = 24;
-const MAX_BYTES: usize = crate::cluster::REGIONAL_FRAME_BYTES;
+pub const REGIONAL_FRAME_BYTES: usize = pulsebeam_proto::catalog::MAX_CATALOG_ENTRY_BYTES + 1024;
 
 fn put_member(out: &mut Vec<u8>, member: Member) {
     out.extend_from_slice(member.node.as_bytes());
@@ -25,12 +25,12 @@ fn take_member(input: &mut &[u8]) -> Option<Member> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Request<'a> {
-    pub(super) target: Member,
-    pub(super) border: Option<(Member, Member)>,
-    pub(super) budget: u8,
-    pub(super) attempt: u8,
-    pub(super) payload: &'a [u8],
+pub struct Request<'a> {
+    pub target: Member,
+    pub border: Option<(Member, Member)>,
+    pub budget: u8,
+    pub attempt: u8,
+    pub payload: &'a [u8],
 }
 
 fn take_request(bytes: &[u8]) -> Option<Request<'_>> {
@@ -72,20 +72,20 @@ fn put_request<'a>(bytes: &mut Vec<u8>, request: Request<'a>) -> Option<&'a [u8]
     Some(request.payload)
 }
 
-pub(super) enum Frame<'a> {
+pub enum Frame<'a> {
     Request(NonZeroU64, Request<'a>),
     Reply(NonZeroU64, &'a [u8]),
     Branch(Request<'a>),
     BranchRetired(NonZeroU32),
 }
 
-pub(in crate::control::controller) fn recognizes(frame: &[u8]) -> bool {
+pub fn recognizes(frame: &[u8]) -> bool {
     frame.starts_with(TAG)
 }
 
 impl Frame<'_> {
-    pub(super) fn decode(bytes: &[u8]) -> Option<Frame<'_>> {
-        if bytes.len() > MAX_BYTES {
+    pub fn decode(bytes: &[u8]) -> Option<Frame<'_>> {
+        if bytes.len() > REGIONAL_FRAME_BYTES {
             return None;
         }
         let bytes = bytes.strip_prefix(TAG)?;
@@ -108,7 +108,7 @@ impl Frame<'_> {
         }
     }
 
-    pub(super) fn encode(self) -> Option<Box<[u8]>> {
+    pub fn encode(self) -> Option<Box<[u8]>> {
         let mut bytes = TAG.to_vec();
         let payload = match self {
             Self::Request(id, request) => {
@@ -131,7 +131,7 @@ impl Frame<'_> {
                 return Some(bytes.into_boxed_slice());
             }
         };
-        if bytes.len().saturating_add(payload.len()) > MAX_BYTES || payload.is_empty() {
+        if bytes.len().saturating_add(payload.len()) > REGIONAL_FRAME_BYTES || payload.is_empty() {
             return None;
         }
         bytes.extend_from_slice(payload);

@@ -402,7 +402,7 @@ enum FabricIngress {
         media_refresh: RefreshGate,
         last_ingress: NonZeroU64,
         members: Vec<ParticipantHandle>,
-        wan_transit: bool,
+        wan_transit: Option<NodeRouteAddress>,
         relays: LiveRelays,
         expected_parents: Option<Box<ExpectedUnits<LiveNetworkChild, ()>>>,
     },
@@ -603,7 +603,8 @@ struct TrackRuntime {
     origin: Option<ParticipantHandle>,
     local_feedback: Option<Box<LocalFeedback>>,
     network_feedback: Option<crate::shard_update::CompiledRoute>,
-    wan_transit: bool,
+    wan_transit: Option<NodeRouteAddress>,
+    edge_mirror: bool,
     remote_receiver_demand: bool,
     receivers: Vec<ParticipantHandle>,
 }
@@ -1441,7 +1442,8 @@ impl ShardRuntime {
                         && window.ssrc().get().to_be_bytes() == child.ingress.key.to_bytes()
                 },
             )
-            || (track.receivers.is_empty() && !(track.wan_transit && child.window.is_some()))
+            || (track.receivers.is_empty()
+                && !(track.wan_transit == Some(child.destination) && child.window.is_some()))
             || track.receivers.len() > MAX_BRANCHES
         {
             return None;
@@ -1799,9 +1801,13 @@ impl ShardRuntime {
         else {
             return false;
         };
-        if !children
-            .iter()
-            .any(|child| child.spec == compiled.input && child.lifetime.is_live())
+        if self
+            .tracks
+            .get(source.track)
+            .is_none_or(|track| track.wan_transit != Some(compiled.input.destination))
+            || !children
+                .iter()
+                .any(|child| child.spec == compiled.input && child.lifetime.is_live())
             || compiled.input.ingress.association == compiled.next.peer
         {
             return false;
@@ -1961,7 +1967,7 @@ impl ShardRuntime {
             || source.fanout.read().has_media_position(child.position)
             || !lifetime.is_live()
             || now >= child.expires
-            || (members.is_empty() && !*wan_transit)
+            || (members.is_empty() && *wan_transit != Some(child.parent.destination))
             || !children
                 .iter()
                 .any(|parent| parent.spec == child.parent && parent.lifetime.is_live())
@@ -2102,7 +2108,7 @@ impl ShardRuntime {
             })
             .ok_or(Rejection::Binding)?;
         let input = child.spec;
-        if members.is_empty() && !(*wan_transit && input.window.is_some()) {
+        if members.is_empty() && !(*wan_transit == Some(address) && input.window.is_some()) {
             return Err(Rejection::Binding);
         }
         let NetworkPacket {
@@ -2181,6 +2187,14 @@ impl ShardRuntime {
         address: NodeRouteAddress,
         mut changed: impl FnMut(crate::entity::PublicationKey, &[ParticipantHandle]),
     ) {
+        if let Some(RouteAction::Forward { target }) = self.routes.resolve(address)
+            && self
+                .tracks
+                .get(target)
+                .is_some_and(|track| track.wan_transit == Some(address))
+        {
+            self.set_transit_route(target, None);
+        }
         let Some(bound) = self
             .network_fabric_source(address)
             .and_then(|source| self.fabric_sources.get_mut(source))
@@ -2201,7 +2215,7 @@ impl ShardRuntime {
         children.retain(|child| child.spec.destination != address);
         repairs.retain(|repair| repair.child.destination != address);
         media_repairs.retain(|repair| repair.child.parent.destination != address);
-        relays.retire_input(address);
+        relays.retire_input(address, |tx| tx.cutoff().fence());
         if before != children.len()
             && let Some(track) = self.tracks.get(bound.track)
         {
@@ -2313,24 +2327,39 @@ impl ShardRuntime {
         }
     }
 
-    pub(super) fn set_wan_transit(
+    pub(super) fn update_transit_route(
         &mut self,
+        attempt: crate::route::LinkRouteAttempt,
         source: crate::shard_update::PublicationSource,
         enabled: bool,
     ) {
-        let Some(handle) = self.track_handle(source.publication) else {
+        let Some(address) = self.routes.address(attempt) else {
             return;
         };
-        let Some(track) = self.tracks.get_mut(handle) else {
+        let Some(RouteAction::Forward { target }) = self.routes.resolve(address) else {
+            return;
+        };
+        let Some(track) = self.tracks.get(target) else {
             return;
         };
         if track.origin.is_some()
             || track.publisher != source.publisher
-            || track.wan_transit == enabled
+            || track.id != source.publication
+            || (!enabled && track.wan_transit != Some(address))
         {
             return;
         }
-        track.wan_transit = enabled;
+        self.set_transit_route(target, enabled.then_some(address));
+    }
+
+    fn set_transit_route(&mut self, target: TrackHandle, route: Option<NodeRouteAddress>) {
+        let Some(track) = self.tracks.get_mut(target) else {
+            return;
+        };
+        if track.wan_transit == route {
+            return;
+        }
+        let retired = std::mem::replace(&mut track.wan_transit, route);
         if let Some(source) = track
             .media
             .fabric()
@@ -2340,16 +2369,23 @@ impl ShardRuntime {
                 members,
                 children,
                 repairs,
+                relays,
                 ..
             } = &mut source.ingress
         {
-            *wan_transit = enabled;
-            if !enabled && members.is_empty() {
+            if let Some(address) = retired {
+                relays.retire_input(address, |tx| tx.cutoff().fence());
+            }
+            *wan_transit = route;
+            if route.is_none() && members.is_empty() {
                 for child in children {
                     child.lifetime.fence();
                 }
                 repairs.clear();
             }
+        }
+        if route.is_none() {
+            self.release_unheld_remote_track(target);
         }
     }
 
@@ -2448,7 +2484,7 @@ impl ShardRuntime {
         else {
             return Some(Projection::Whole);
         };
-        if *wan_transit
+        if wan_transit.is_some()
             || !children
                 .iter()
                 .any(|path| path.spec == child && path.lifetime.is_live())
@@ -5006,7 +5042,48 @@ impl ShardRuntime {
         publication: crate::entity::PublicationKey,
         publisher: crate::entity::ConnectionId,
     ) -> Option<TrackHandle> {
-        self.install_track_for(publication, publisher, None)
+        let handle = self.install_track_for(publication, publisher, None)?;
+        self.tracks.get_mut(handle)?.edge_mirror = true;
+        Some(handle)
+    }
+
+    pub(super) fn prepare_transit_track(
+        &mut self,
+        source: crate::shard_update::PublicationSource,
+    ) -> Option<TrackHandle> {
+        self.install_track_for(source.publication, source.publisher, None)
+    }
+
+    pub(super) fn edge_mirror_drained(
+        &self,
+        source: crate::shard_update::PublicationSource,
+    ) -> bool {
+        self.track_handle(source.publication)
+            .and_then(|handle| self.tracks.get(handle))
+            .is_none_or(|track| {
+                track.publisher == source.publisher && track.origin.is_none() && !track.edge_mirror
+            })
+    }
+
+    pub(super) fn withdraw_edge_mirror(&mut self, target: TrackHandle) {
+        if let Some(track) = self.tracks.get_mut(target) {
+            track.edge_mirror = false;
+        }
+        self.release_unheld_remote_track(target);
+    }
+
+    pub(super) fn release_unheld_remote_track(&mut self, target: TrackHandle) {
+        if let Some(track) = self.tracks.get(target)
+            && track.origin.is_none()
+            && !track.edge_mirror
+            && track.wan_transit.is_none()
+        {
+            debug_assert!(
+                track.receivers.is_empty(),
+                "receiver withdrawal must precede mirror release"
+            );
+            self.retire_track(track.id);
+        }
     }
 
     #[cfg(test)]
@@ -5041,7 +5118,8 @@ impl ShardRuntime {
             origin,
             local_feedback: None,
             network_feedback: None,
-            wan_transit: false,
+            wan_transit: None,
+            edge_mirror: false,
             remote_receiver_demand: false,
             receivers: Vec::new(),
         });

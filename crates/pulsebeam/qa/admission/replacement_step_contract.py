@@ -12,7 +12,7 @@ def section(source, start, end):
     return start + source.split(start, 1)[1].split(end, 1)[0]
 
 
-def compose(install, physical, lifecycle, relation, refinement):
+def compose(install, physical, io, relation, refinement):
     binding = "use super::physical_index::{Phase, Physical};"
     end = "} // verus!"
     require(install.count(binding) == install.count(end) == 1, "missing install composition marker")
@@ -20,7 +20,7 @@ def compose(install, physical, lifecycle, relation, refinement):
                           "pub(crate) struct Slot<I> {")
     definitions += section(physical, "pub enum Edit<I> {", "pub enum Effect<T> {")
     definitions += section(physical, "enum Step<I> {", "pub(crate) struct Indexes<T, I> {")
-    definitions += section(lifecycle, "fn succeeding_generation(", end)
+    definitions += section(io, "fn succeeding_generation(", end)
     definitions += section(relation, "pub struct Domain {", "pub proof fn abort_after_retirement(").replace(
         "pub open spec fn step(", "pub open spec fn abstract_step(", 1)
     return install.replace(binding, "").split(end, 1)[0] + definitions + refinement + "\n}\n"
@@ -50,6 +50,6 @@ if __name__ == "__main__":
             "peer pin history and the controller's external authorization and reservation queries are inputs; only the exact recovered rank comparison and receipt-selection/publication code are checked here",
             "registry application supplies its result to the exact publication token; registry and partition accounting, late result caching and rollback are outside this cut",
         ),
-    ), fragments=(OWNERSHIP + "physical_index.rs", "crates/pulsebeam/src/control/lifecycle.rs",
+    ), fragments=(OWNERSHIP + "physical_index.rs", "crates/pulsebeam/src/control/peer_io.rs",
                   ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_step_refinement.rs"),
         compose=compose)

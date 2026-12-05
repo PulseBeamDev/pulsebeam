@@ -17,10 +17,13 @@ use pulsebeam_link::NetworkId;
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
-use super::{ConnectionEnd, ControllerActor, SystemTime, ownership};
+use super::{ConnectionEnd, ControllerActor, PeerNetwork, SystemTime, ownership};
 #[cfg(any(test, feature = "sim"))]
 use super::{ControllerCommand, ControllerSender};
-use crate::entity::{EndpointKey, ParticipantId, TrackId, TrackKind};
+use crate::{
+    control::peer_io::PeerIo,
+    entity::{EndpointKey, ParticipantId, TrackId, TrackKind},
+};
 use ownership::{
     ClaimRank,
     observations::{EndpointFact, Error, Observations, PublicationFact, Session, Snapshot},
@@ -349,7 +352,351 @@ pub(super) fn new_observations() -> Observations {
     )
 }
 
-impl ControllerActor {
+struct ObservedImage {
+    result: Result<(), Error>,
+    affected: BTreeSet<EndpointKey>,
+    claims: Vec<(EndpointKey, ClaimRank)>,
+    retired: Vec<(EndpointKey, crate::entity::ConnectionId)>,
+}
+
+struct PeerSource {
+    track: crate::track::Track,
+    network: NetworkId,
+    rehome_from: Option<EndpointKey>,
+}
+
+impl PeerNetwork {
+    fn open_observations(
+        &mut self,
+        node: NodeId,
+        incarnation: NonZeroU64,
+        network: Option<NetworkId>,
+        io: &mut PeerIo,
+    ) -> Result<(Session, BTreeSet<EndpointKey>), Error> {
+        if network.is_some_and(|network| {
+            io.links
+                .as_ref()
+                .is_none_or(|links| !links.accepts_ownership(network))
+        }) {
+            return Err(Error::Closed);
+        }
+        let affected: BTreeSet<_> = self
+            .observations
+            .endpoints_for_node(node)
+            .chain(
+                self.selections
+                    .affected(|entry| entry.source.node == node || entry.owner.issuer.node == node),
+            )
+            .collect();
+        let session = self.observations.open(node, incarnation, network)?;
+        if let (Some(link), Some(links)) = (network, io.links.as_mut()) {
+            links.identify_peer(link, node);
+        }
+        Ok((session, affected))
+    }
+
+    fn close_observations(&mut self, session: Session) -> Result<BTreeSet<EndpointKey>, Error> {
+        let affected: BTreeSet<_> = self
+            .observations
+            .endpoints_for_session(session)
+            .chain(self.selections.affected(|entry| {
+                entry.authority == session
+                    || self
+                        .selections
+                        .encoder(entry)
+                        .is_some_and(|encoder| encoder.session == session)
+            }))
+            .collect();
+        self.observations.close(session)?;
+        Ok(affected)
+    }
+
+    pub(super) fn expire_observations(&mut self, now: Instant) -> BTreeSet<EndpointKey> {
+        let mut affected = self.observations.expire(now);
+        affected.extend(self.selections.expire(now));
+        affected
+    }
+
+    fn detach_media_observations(&mut self, network: NetworkId) -> BTreeSet<EndpointKey> {
+        let mut affected: BTreeSet<_> = self
+            .selections
+            .affected(|entry| {
+                self.selections.encoder(entry).is_some_and(|encoder| {
+                    self.observations.media_route(encoder.session) == Some(network)
+                })
+            })
+            .collect();
+        affected.extend(self.observations.detach_media(network));
+        affected
+    }
+
+    fn ordered_source_changes(
+        &self,
+        mut affected: BTreeSet<EndpointKey>,
+    ) -> impl Iterator<Item = EndpointKey> + use<> {
+        let dependents: BTreeSet<_> = self
+            .selections
+            .affected(|entry| {
+                self.selections
+                    .encoder(entry)
+                    .is_some_and(|encoder| affected.contains(&encoder.publisher))
+            })
+            .collect();
+        affected.retain(|endpoint| !dependents.contains(endpoint));
+        dependents.into_iter().chain(affected)
+    }
+
+    fn desired_peer_sources(
+        &self,
+        endpoint: EndpointKey,
+        now: Instant,
+        locally_claimed: impl Fn(EndpointKey) -> bool,
+        is_wan_peer: impl Fn(NetworkId) -> bool,
+    ) -> Vec<PeerSource> {
+        if locally_claimed(endpoint) {
+            return Vec::new();
+        }
+        let mut install = Vec::new();
+        let selections = self.selections.entries.get(&endpoint);
+        let eligible = |rank| !self.lineage_retired(endpoint, rank);
+        if let Some((network, fact)) =
+            self.observations
+                .ingress(endpoint, now, eligible, is_wan_peer)
+        {
+            let connection = fact.claim.connection();
+            for publication in &fact.publications {
+                if let Some(track) = publication.media_track(endpoint, connection)
+                    && !track.meta().track_id.is_some_and(|id| {
+                        selections
+                            .and_then(|entries| entries.get(&(track.kind(), id)))
+                            .is_some_and(|entry| fact.claim <= entry.owner.rank)
+                    })
+                {
+                    install.push(PeerSource {
+                        track,
+                        network,
+                        rehome_from: None,
+                    });
+                }
+            }
+        }
+        if let Some(entries) = selections {
+            let highest = self.observations.highest(endpoint, now, eligible);
+            for entry in entries.values() {
+                if highest == Some(entry.owner.rank)
+                    && entry.deadline.is_some_and(|deadline| now < deadline)
+                    && self.publisher_handoffs.permits(
+                        endpoint,
+                        entry.owner.issuer,
+                        entry.owner.rank.connection(),
+                    )
+                    && self
+                        .observations
+                        .endpoint(entry.authority, endpoint, now)
+                        .is_some_and(|fact| fact.claim == entry.owner.rank)
+                    && let Some((track, network, publisher)) =
+                        self.selected_encoder(entry, now, &locally_claimed)
+                {
+                    install.push(PeerSource {
+                        track,
+                        network,
+                        rehome_from: publisher.filter(|publisher| *publisher != endpoint),
+                    });
+                }
+            }
+        }
+        install
+    }
+
+    fn lineage_retired(&self, endpoint: EndpointKey, rank: ClaimRank) -> bool {
+        self.receipt_trust
+            .as_deref()
+            .is_some_and(|trust| trust.is_retired(endpoint, rank))
+    }
+
+    fn selected_encoder(
+        &self,
+        entry: &Selection,
+        now: Instant,
+        locally_claimed: impl Fn(EndpointKey) -> bool,
+    ) -> Option<(crate::track::Track, NetworkId, Option<EndpointKey>)> {
+        let endpoint = entry.owner.endpoint;
+        if entry.primary {
+            let origin = self.observations.session_origin(entry.authority).ok()?;
+            let network = self.observations.media_route(entry.authority)?;
+            let fact = self.observations.endpoint(entry.authority, endpoint, now)?;
+            return fact.publications.iter().find_map(|publication| {
+                entry
+                    .source
+                    .materialize(endpoint, origin, fact.claim.connection(), publication)
+                    .map(|track| (track, network, None))
+            });
+        }
+        let encoder = self.selections.encoder(entry)?;
+        if now >= encoder.deadline {
+            return None;
+        }
+        let network = self.observations.media_route(encoder.session)?;
+        let track = self.observed_encoder(encoder, now, locally_claimed)?;
+        Some((track, network, Some(encoder.publisher)))
+    }
+
+    fn observed_encoder(
+        &self,
+        encoder: &Encoder,
+        now: Instant,
+        locally_claimed: impl Fn(EndpointKey) -> bool,
+    ) -> Option<crate::track::Track> {
+        let origin = self.observations.session_origin(encoder.session).ok()?;
+        let fact = self
+            .observations
+            .endpoint(encoder.session, encoder.publisher, now)?;
+        if locally_claimed(encoder.publisher)
+            || self.observations.highest(encoder.publisher, now, |rank| {
+                !self.lineage_retired(encoder.publisher, rank)
+            }) != Some(fact.claim)
+            || !self.publisher_handoffs.permits(
+                encoder.publisher,
+                Issuer {
+                    trust_domain: encoder.owner.issuer.trust_domain,
+                    node: origin.0,
+                    incarnation: origin.1,
+                },
+                fact.claim.connection(),
+            )
+        {
+            return None;
+        }
+        fact.publications.iter().find_map(|publication| {
+            encoder.source.materialize(
+                encoder.owner.endpoint,
+                origin,
+                fact.claim.connection(),
+                publication,
+            )
+        })
+    }
+
+    fn observe_image(
+        &mut self,
+        session: Session,
+        revision: NonZeroU64,
+        mut endpoints: Snapshot,
+        now: Instant,
+        fresh_until: Instant,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<ObservedImage, Error> {
+        let deadline = locally_bounded_deadline(now, fresh_until);
+        let checkpoint = match self.receipt_trust.as_mut() {
+            Some(ReceiptAuthority::Provisioned(trust)) => {
+                let image = checkpoint.ok_or(Error::Invalid)?;
+                let origin = self.observations.session_origin(session)?;
+                let validated = trust
+                    .validate_checkpoint(origin, revision, image, now, deadline)
+                    .map_err(|_| Error::Invalid)?;
+                if validated.blocked() {
+                    endpoints = Box::new([]);
+                }
+                Some((trust, validated))
+            }
+            _ if checkpoint.is_some() => return Err(Error::Invalid),
+            _ => None,
+        };
+        let mut claims: Vec<_> = endpoints
+            .iter()
+            .map(|(endpoint, fact)| (*endpoint, fact.claim))
+            .collect();
+        let mut affected: BTreeSet<_> = self.observations.endpoints_for_session(session).collect();
+        let result = self
+            .observations
+            .snapshot(session, revision, endpoints, now, deadline);
+        let mut retired = Vec::new();
+        if result.is_ok() {
+            if let Some((trust, checkpoint)) = checkpoint {
+                retired = trust
+                    .install_checkpoint(checkpoint)
+                    .map_err(|_| Error::Invalid)?;
+                affected.extend(retired.iter().map(|(endpoint, _)| *endpoint));
+            }
+            affected.extend(claims.iter().map(|(endpoint, _)| *endpoint));
+        } else {
+            claims.clear();
+        }
+        Ok(ObservedImage {
+            result,
+            affected,
+            claims,
+            retired,
+        })
+    }
+}
+
+impl super::PeerTurn<'_, '_> {
+    pub(super) fn open_ownership_peer(
+        &mut self,
+        node: NodeId,
+        incarnation: NonZeroU64,
+        network: Option<NetworkId>,
+    ) -> Result<Session, Error> {
+        if let Some(edge) = self.edge() {
+            return edge.open_ownership_peer(node, incarnation, network);
+        }
+        let (peers, io) = self.parts();
+        peers
+            .open_observations(node, incarnation, network, io)
+            .map(|(session, _)| session)
+    }
+
+    pub(super) fn close_ownership_peer(&mut self, session: Session) -> Result<(), Error> {
+        if let Some(edge) = self.edge() {
+            return edge.close_ownership_peer(session);
+        }
+        self.parts().0.close_observations(session).map(|_| ())
+    }
+
+    pub(super) fn close_link_peer(&mut self, network: NetworkId) {
+        if let Some(edge) = self.edge() {
+            edge.close_link_peer(network);
+            return;
+        }
+        let (peers, io) = self.parts();
+        let withdrawals = io.close_link(network);
+        let _ = peers.detach_media_observations(network);
+        io.commit_network_withdrawals(withdrawals);
+    }
+
+    pub(super) fn apply_ownership_snapshot(
+        &mut self,
+        session: Session,
+        revision: NonZeroU64,
+        endpoints: Snapshot,
+        fresh_until: Instant,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<(), Error> {
+        if let Some(edge) = self.edge() {
+            return edge.apply_ownership_snapshot(
+                session,
+                revision,
+                endpoints,
+                fresh_until,
+                checkpoint,
+            );
+        }
+        self.parts()
+            .0
+            .observe_image(
+                session,
+                revision,
+                endpoints,
+                Instant::now(),
+                fresh_until,
+                checkpoint,
+            )?
+            .result
+    }
+}
+
+impl ControllerActor<'_> {
     #[cfg(not(any(test, feature = "sim")))]
     pub(super) fn process_peer_ownership(&mut self, Command(action): Command) {
         match *action {}
@@ -357,7 +704,10 @@ impl ControllerActor {
 
     #[cfg(any(test, feature = "sim"))]
     pub(super) fn process_peer_ownership(&mut self, Command(action): Command) {
-        if matches!(self.receipt_trust, Some(ReceiptAuthority::Provisioned(_))) {
+        if matches!(
+            self.network.receipt_trust,
+            Some(ReceiptAuthority::Provisioned(_))
+        ) {
             // A provisioned peer has only one input: its authenticated Link.
             return;
         }
@@ -383,8 +733,12 @@ impl ControllerActor {
             }
             Action::RejectOversized(session, revision, fresh_until, reply) => {
                 let now = Instant::now();
-                let affected = self.peer_ownership.endpoints_for_session(session).collect();
-                let result = self.peer_ownership.reject_oversized(
+                let affected = self
+                    .network
+                    .observations
+                    .endpoints_for_session(session)
+                    .collect();
+                let result = self.network.observations.reject_oversized(
                     session,
                     revision,
                     now,
@@ -412,76 +766,29 @@ impl ControllerActor {
         incarnation: NonZeroU64,
         network: Option<NetworkId>,
     ) -> Result<Session, Error> {
-        if network.is_some_and(|network| {
-            self.links
-                .as_ref()
-                .is_none_or(|links| !links.accepts_ownership(network))
-        }) {
-            return Err(Error::Closed);
-        }
-        let affected: BTreeSet<_> = self
-            .peer_ownership
-            .endpoints_for_node(node)
-            .chain(
-                self.peer_selections
-                    .affected(|entry| entry.source.node == node || entry.owner.issuer.node == node),
-            )
-            .collect();
-        let session = self.peer_ownership.open(node, incarnation, network)?;
-        if let (Some(link), Some(links)) = (network, self.links.as_mut()) {
-            links.identify_peer(link, node);
-        }
+        let (session, affected) =
+            self.network
+                .open_observations(node, incarnation, network, self.peer)?;
         self.reconcile_peer_source_changes(affected, Instant::now());
         Ok(session)
     }
 
     fn close_ownership_peer(&mut self, session: Session) -> Result<(), Error> {
-        let affected: BTreeSet<_> = self
-            .peer_ownership
-            .endpoints_for_session(session)
-            .chain(self.peer_selections.affected(|entry| {
-                entry.authority == session
-                    || self
-                        .peer_selections
-                        .encoder(entry)
-                        .is_some_and(|encoder| encoder.session == session)
-            }))
-            .collect();
-        self.peer_ownership.close(session)?;
+        let affected = self.network.close_observations(session)?;
         self.reconcile_peer_source_changes(affected, Instant::now());
         Ok(())
     }
 
     pub(super) fn expire_peer_sources(&mut self, now: Instant) {
-        let mut affected = self.peer_ownership.expire(now);
-        affected.extend(self.peer_selections.expire(now));
+        let affected = self.network.expire_observations(now);
         self.reconcile_peer_source_changes(affected, now);
     }
 
     pub(super) fn close_link_peer(&mut self, network: NetworkId) {
-        let withdrawals = self
-            .links
-            .as_mut()
-            .map(|links| links.close_peer(network))
-            .unwrap_or_default();
-        let now = Instant::now();
-        let mut affected: BTreeSet<_> = self
-            .peer_selections
-            .affected(|entry| {
-                self.peer_selections.encoder(entry).is_some_and(|encoder| {
-                    self.peer_ownership.media_route(encoder.session) == Some(network)
-                })
-            })
-            .collect();
-        affected.extend(self.peer_ownership.detach_media(network));
-        self.reconcile_peer_source_changes(affected, now);
-        if !withdrawals.is_empty() {
-            let generation = self.lifecycle.next_generation();
-            for reverse in withdrawals {
-                self.stage_network_feedback(generation, reverse);
-            }
-            self.publish_staged();
-        }
+        let withdrawals = self.peer.close_link(network);
+        let affected = self.network.detach_media_observations(network);
+        self.reconcile_peer_source_changes(affected, Instant::now());
+        self.peer.commit_network_withdrawals(withdrawals);
     }
 
     pub(super) fn reconcile_peer_source_changes(
@@ -489,158 +796,47 @@ impl ControllerActor {
         affected: BTreeSet<EndpointKey>,
         now: Instant,
     ) {
-        let dependents: BTreeSet<_> = self
-            .peer_selections
-            .affected(|entry| {
-                self.peer_selections
-                    .encoder(entry)
-                    .is_some_and(|encoder| affected.contains(&encoder.publisher))
-            })
-            .collect();
-        for endpoint in dependents.iter().chain(affected.difference(&dependents)) {
-            self.reconcile_peer_sources(*endpoint, now);
+        for endpoint in self.network.ordered_source_changes(affected) {
+            self.reconcile_peer_sources(endpoint, now);
         }
     }
 
     pub(super) fn reconcile_peer_sources(&mut self, endpoint: EndpointKey, now: Instant) {
-        let desired = self
-            .core
-            .registry
-            .get_endpoint(endpoint)
-            .is_none()
-            .then(|| {
-                self.peer_ownership.ingress(
-                    endpoint,
-                    now,
-                    |rank| !self.peer_lineage_retired(endpoint, rank),
-                    |peer| {
-                        self.links
-                            .as_ref()
-                            .is_some_and(|links| links.is_wan_peer(peer))
-                    },
-                )
-            })
-            .flatten();
-        let selections = self.peer_selections.entries.get(&endpoint);
-        let mut install = Vec::new();
-        if let Some((network, fact)) = desired {
-            let connection = fact.claim.connection();
-            for publication in &fact.publications {
-                if let Some(track) = publication.media_track(endpoint, connection)
-                    && !track.meta().track_id.is_some_and(|id| {
-                        selections
-                            .and_then(|entries| entries.get(&(track.kind(), id)))
-                            .is_some_and(|entry| fact.claim <= entry.owner.rank)
-                    })
-                {
-                    install.push((track, network));
-                }
-            }
-        }
-        let mut rehome = Vec::new();
-        if self.core.registry.get_endpoint(endpoint).is_none()
-            && let Some(entries) = selections
-        {
-            let highest = self.peer_ownership.highest(endpoint, now, |rank| {
-                !self.peer_lineage_retired(endpoint, rank)
-            });
-            for entry in entries.values() {
-                if highest == Some(entry.owner.rank)
-                    && entry.deadline.is_some_and(|deadline| now < deadline)
-                    && self.handoff_permits(
-                        endpoint,
-                        entry.owner.issuer,
-                        entry.owner.rank.connection(),
-                    )
-                    && self
-                        .peer_ownership
-                        .endpoint(entry.authority, endpoint, now)
-                        .is_some_and(|fact| fact.claim == entry.owner.rank)
-                    && let Some((track, network, publisher)) = self.selected_encoder(entry, now)
-                {
-                    if let Some(publisher) = publisher.filter(|publisher| *publisher != endpoint)
-                        && self.lifecycle.ingress_peer(endpoint.room, track.id()) == Some(network)
-                        && let Some(raw) = self.lifecycle.source_exact(endpoint.room, track.id())
-                        && raw.meta().origin == publisher.participant
-                        && raw.meta().connection_id == track.meta().connection_id
-                    {
-                        rehome.push((publisher, raw.meta().clone()));
-                    }
-                    install.push((track, network));
-                }
-            }
-        }
-        // A publication key is globally unique. Remove precisely the observed
-        // raw ingress before presenting that encoder under the delegated label.
-        for (publisher, raw) in rehome {
-            if let Some(outcome) =
-                self.lifecycle
-                    .unpublish(publisher, raw.id, &self.core.registry, now)
+        let install = self.network.desired_peer_sources(
+            endpoint,
+            now,
+            |endpoint| self.core.registry.get_endpoint(endpoint).is_some(),
+            |peer| {
+                self.peer
+                    .links
+                    .as_ref()
+                    .is_some_and(|links| links.is_wan_peer(peer))
+            },
+        );
+        // Remove the exact raw ingress before publishing a delegated encoder at its selected endpoint.
+        for source in &install {
+            if let Some(publisher) = source.rehome_from
+                && self
+                    .lifecycle
+                    .ingress_peer(endpoint.room, source.track.id())
+                    == Some(source.network)
+                && let Some(raw) = self
+                    .lifecycle
+                    .source_exact(endpoint.room, source.track.id())
+                && raw.meta().origin == publisher.participant
+                && raw.meta().connection_id == source.track.meta().connection_id
             {
-                self.publish_track_lifecycle(outcome);
-                self.notify_scoped_source_changed(&raw);
+                let meta = raw.meta().clone();
+                if let Some(outcome) =
+                    self.lifecycle
+                        .unpublish(publisher, meta.id, &self.core.registry, now)
+                {
+                    self.publish_track_lifecycle(outcome);
+                    self.notify_scoped_source_changed(&meta);
+                }
             }
         }
         self.apply_peer_source_image(endpoint, install, now);
-    }
-
-    fn selected_encoder(
-        &self,
-        entry: &Selection,
-        now: Instant,
-    ) -> Option<(crate::track::Track, NetworkId, Option<EndpointKey>)> {
-        let endpoint = entry.owner.endpoint;
-        if entry.primary {
-            let origin = self.peer_ownership.session_origin(entry.authority).ok()?;
-            let network = self.peer_ownership.media_route(entry.authority)?;
-            let fact = self
-                .peer_ownership
-                .endpoint(entry.authority, endpoint, now)?;
-            return fact.publications.iter().find_map(|publication| {
-                entry
-                    .source
-                    .materialize(endpoint, origin, fact.claim.connection(), publication)
-                    .map(|track| (track, network, None))
-            });
-        }
-        let encoder = self.peer_selections.encoder(entry)?;
-        if now >= encoder.deadline {
-            return None;
-        }
-        let network = self.peer_ownership.media_route(encoder.session)?;
-        let track = self.observed_encoder(encoder, now)?;
-        Some((track, network, Some(encoder.publisher)))
-    }
-
-    fn observed_encoder(&self, encoder: &Encoder, now: Instant) -> Option<crate::track::Track> {
-        let origin = self.peer_ownership.session_origin(encoder.session).ok()?;
-        let fact = self
-            .peer_ownership
-            .endpoint(encoder.session, encoder.publisher, now)?;
-        if self.core.registry.get_endpoint(encoder.publisher).is_some()
-            || self.peer_ownership.highest(encoder.publisher, now, |rank| {
-                !self.peer_lineage_retired(encoder.publisher, rank)
-            }) != Some(fact.claim)
-            || !self.handoff_permits(
-                encoder.publisher,
-                Issuer {
-                    trust_domain: encoder.owner.issuer.trust_domain,
-                    node: origin.0,
-                    incarnation: origin.1,
-                },
-                fact.claim.connection(),
-            )
-        {
-            return None;
-        }
-        fact.publications.iter().find_map(|publication| {
-            encoder.source.materialize(
-                encoder.owner.endpoint,
-                origin,
-                fact.claim.connection(),
-                publication,
-            )
-        })
     }
 
     pub(super) fn observe_standby_encoder(
@@ -667,7 +863,8 @@ impl ControllerActor {
             .ok_or(ReceiptError::Invalid)?;
         let deadline = now.checked_add(remaining).ok_or(ReceiptError::Invalid)?;
         let origin = self
-            .peer_ownership
+            .network
+            .observations
             .session_origin(session)
             .map_err(|_| ReceiptError::NoAuthority)?;
         if origin != (source.node, source.generation) {
@@ -683,9 +880,12 @@ impl ControllerActor {
             },
             deadline,
         };
-        self.observed_encoder(&encoder, now)
+        self.network
+            .observed_encoder(&encoder, now, |endpoint| {
+                self.core.registry.get_endpoint(endpoint).is_some()
+            })
             .ok_or(ReceiptError::Scope)?;
-        self.peer_selections.record_encoder(encoder)?;
+        self.network.selections.record_encoder(encoder)?;
         self.reconcile_peer_sources(owner.endpoint, now);
         Ok(())
     }
@@ -714,15 +914,16 @@ impl ControllerActor {
         let primary = candidates.primary();
         let logical = (primary.publication.kind(), primary.track);
         let previous_publisher = self
-            .peer_selections
+            .network
+            .selections
             .entries
             .get(&owner.endpoint)
             .and_then(|entries| entries.get(&logical))
             .filter(|entry| entry.source != selected)
-            .and_then(|entry| self.peer_selections.encoder(entry))
+            .and_then(|entry| self.network.selections.encoder(entry))
             .map(|encoder| encoder.publisher)
             .filter(|publisher| *publisher != owner.endpoint);
-        self.peer_selections.record(
+        self.network.selections.record(
             logical,
             Selection {
                 owner,
@@ -748,7 +949,8 @@ impl ControllerActor {
     ) -> Result<&dyn ownership::receipt::LineageTrust, ReceiptError> {
         let endpoint = owner.endpoint;
         let origin = self
-            .peer_ownership
+            .network
+            .observations
             .session_origin(authority_session)
             .map_err(|_| ReceiptError::NoAuthority)?;
         if origin != (owner.issuer.node, owner.issuer.incarnation)
@@ -758,16 +960,18 @@ impl ControllerActor {
         }
         if !self.handoff_permits(endpoint, owner.issuer, owner.rank.connection())
             || self
-                .peer_ownership
+                .network
+                .observations
                 .endpoint(authority_session, endpoint, now)
                 .is_none_or(|fact| fact.claim != owner.rank)
-            || self.peer_ownership.highest(endpoint, now, |rank| {
+            || self.network.observations.highest(endpoint, now, |rank| {
                 !self.peer_lineage_retired(endpoint, rank)
             }) != Some(owner.rank)
         {
             return Err(ReceiptError::NoAuthority);
         }
-        self.receipt_trust
+        self.network
+            .receipt_trust
             .as_deref()
             .ok_or(ReceiptError::NoAuthority)
     }
@@ -775,7 +979,7 @@ impl ControllerActor {
     fn apply_peer_source_image(
         &mut self,
         endpoint: EndpointKey,
-        install: Vec<(crate::track::Track, NetworkId)>,
+        install: Vec<PeerSource>,
         now: Instant,
     ) {
         let current: Vec<_> = self
@@ -794,7 +998,7 @@ impl ControllerActor {
         for (meta, peer) in &current {
             if !install
                 .iter()
-                .any(|(track, network)| same(meta, *peer, track, *network))
+                .any(|source| same(meta, *peer, &source.track, source.network))
                 && let Some(outcome) =
                     self.lifecycle
                         .unpublish(endpoint, meta.id, &self.core.registry, now)
@@ -803,7 +1007,7 @@ impl ControllerActor {
                 self.notify_scoped_source_changed(meta);
             }
         }
-        for (track, network) in install {
+        for PeerSource { track, network, .. } in install {
             if current
                 .iter()
                 .any(|(meta, peer)| same(meta, *peer, &track, network))
@@ -826,53 +1030,27 @@ impl ControllerActor {
         &mut self,
         session: Session,
         revision: NonZeroU64,
-        mut endpoints: Snapshot,
+        endpoints: Snapshot,
         fresh_until: Instant,
         checkpoint: Option<Checkpoint>,
     ) -> Result<(), Error> {
         let now = Instant::now();
-        let deadline = locally_bounded_deadline(now, fresh_until);
-        let checkpoint = match self.receipt_trust.as_mut() {
-            Some(ReceiptAuthority::Provisioned(trust)) => {
-                let image = checkpoint.ok_or(Error::Invalid)?;
-                let origin = self.peer_ownership.session_origin(session)?;
-                let validated = trust
-                    .validate_checkpoint(origin, revision, image, now, deadline)
-                    .map_err(|_| Error::Invalid)?;
-                if validated.blocked() {
-                    endpoints = Box::new([]);
-                }
-                Some((trust, validated))
-            }
-            _ if checkpoint.is_some() => return Err(Error::Invalid),
-            _ => None,
-        };
-        let claims: Vec<_> = endpoints
-            .iter()
-            .map(|(endpoint, fact)| (*endpoint, fact.claim))
-            .collect();
-        let mut affected: BTreeSet<_> =
-            self.peer_ownership.endpoints_for_session(session).collect();
-        let result = self
-            .peer_ownership
-            .snapshot(session, revision, endpoints, now, deadline);
-        if result.is_ok() {
-            if let Some((trust, checkpoint)) = checkpoint {
-                for (endpoint, lineage) in trust
-                    .install_checkpoint(checkpoint)
-                    .map_err(|_| Error::Invalid)?
-                {
-                    affected.insert(endpoint);
-                    self.apply_remote_retirement(endpoint, lineage);
-                }
-            }
-            for (endpoint, claim) in claims {
-                affected.insert(endpoint);
-                self.apply_remote_defeat(endpoint, claim);
-            }
+        let image = self.network.observe_image(
+            session,
+            revision,
+            endpoints,
+            now,
+            fresh_until,
+            checkpoint,
+        )?;
+        for (endpoint, lineage) in image.retired {
+            self.apply_remote_retirement(endpoint, lineage);
         }
-        self.reconcile_peer_source_changes(affected, now);
-        result
+        for (endpoint, claim) in image.claims {
+            self.apply_remote_defeat(endpoint, claim);
+        }
+        self.reconcile_peer_source_changes(image.affected, now);
+        image.result
     }
 
     #[cfg(test)]
@@ -887,8 +1065,12 @@ impl ControllerActor {
         let endpoint = change.0;
         let claim = change.1.as_ref().map(|fact| fact.claim);
         let now = Instant::now();
-        let before = self.peer_ownership.endpoints_for_session(session).collect();
-        let result = self.peer_ownership.delta(
+        let before = self
+            .network
+            .observations
+            .endpoints_for_session(session)
+            .collect();
+        let result = self.network.observations.delta(
             session,
             base,
             revision,
@@ -910,14 +1092,17 @@ impl ControllerActor {
     pub(super) fn local_endpoint_snapshot(&self) -> Result<Snapshot, Error> {
         let wall_now = SystemTime::now();
         let mut endpoints: BTreeMap<_, EndpointFact> = BTreeMap::new();
-        let provisioned = matches!(self.receipt_trust, Some(ReceiptAuthority::Provisioned(_)));
+        let provisioned = matches!(
+            self.network.receipt_trust,
+            Some(ReceiptAuthority::Provisioned(_))
+        );
         if provisioned {
             // Logical withdrawal removes media immediately, but an endpoint
             // remains occupied until every shard has applied the cutoff.
             for (endpoint, claim) in self
                 .ownership
                 .retiring_claims()
-                .chain(self.publisher_handoffs.retiring_claim())
+                .chain(self.network.publisher_handoffs.retiring_claim())
             {
                 let fact = endpoints.entry(endpoint).or_insert_with(|| EndpointFact {
                     claim,
@@ -985,9 +1170,7 @@ impl ControllerActor {
     }
 
     pub(super) fn peer_lineage_retired(&self, endpoint: EndpointKey, rank: ClaimRank) -> bool {
-        self.receipt_trust
-            .as_deref()
-            .is_some_and(|trust| trust.is_retired(endpoint, rank))
+        self.network.lineage_retired(endpoint, rank)
     }
 
     fn apply_remote_retirement(
@@ -995,7 +1178,7 @@ impl ControllerActor {
         endpoint: EndpointKey,
         lineage: crate::entity::ConnectionId,
     ) {
-        self.peer_selections.retire(endpoint, lineage);
+        self.network.selections.retire(endpoint, lineage);
         for work in &mut self.materializations {
             if work.pending.endpoint() == Some(endpoint) && work.pending.claim.lineage() == lineage
             {

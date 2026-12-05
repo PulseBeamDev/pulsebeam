@@ -251,7 +251,7 @@ impl Frame {
     }
 }
 
-impl ControllerActor {
+impl ControllerActor<'_> {
     pub(in crate::control::controller) fn receive_standby_control(
         &mut self,
         session: Session,
@@ -267,7 +267,8 @@ impl ControllerActor {
                 publisher,
             } => {
                 let authority = self
-                    .peer_ownership
+                    .network
+                    .observations
                     .active_session(owner.issuer.node, owner.issuer.incarnation)
                     .ok_or(Error::NoAuthority)?;
                 self.observe_standby_encoder(

@@ -69,6 +69,15 @@ struct EndpointRegistration {
 pub(super) struct EndpointAdmission {
     source: PublicationSource,
     reverse: bool,
+    receivers: bool,
+    provisioned_transit: bool,
+    regional_transit: bool,
+}
+
+impl EndpointAdmission {
+    fn transit(self) -> bool {
+        self.provisioned_transit || self.regional_transit
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -78,8 +87,34 @@ pub(super) struct WanIngressDemand {
     pub source: PublicationSource,
     pub peer: NetworkId,
     pub receivers: bool,
-    pub transit: bool,
     pub reverse: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TransitKind {
+    Provisioned,
+    Regional,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct TransitIngress {
+    pub shard: ShardId,
+    pub room: ProjectRoomKey,
+    pub source: PublicationSource,
+    pub peer: NetworkId,
+    pub reverse: bool,
+    pub kind: TransitKind,
+}
+
+impl TransitIngress {
+    fn endpoint(self) -> Endpoint {
+        Endpoint {
+            shard: self.shard,
+            room: self.room,
+            publication: self.source.publication,
+            role: EndpointRole::Ingress(self.peer),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -564,18 +599,99 @@ impl Links {
         generation: u64,
         writer: &mut ShardUpdateWriter,
     ) -> bool {
+        let endpoint = Endpoint {
+            shard: demand.shard,
+            room: demand.room,
+            publication: demand.source.publication,
+            role: EndpointRole::Ingress(demand.peer),
+        };
+        let current = self
+            .endpoints
+            .get(&endpoint)
+            .and_then(|entry| entry.admission);
+        if current.is_some_and(|grant| grant.transit() && grant.source != demand.source) {
+            return false;
+        }
+        let grant = EndpointAdmission {
+            source: demand.source,
+            reverse: demand.reverse,
+            receivers: demand.receivers,
+            provisioned_transit: current.is_some_and(|grant| grant.provisioned_transit),
+            regional_transit: current.is_some_and(|grant| grant.regional_transit),
+        };
         self.stage_endpoint_demand(
-            Endpoint {
-                shard: demand.shard,
-                room: demand.room,
-                publication: demand.source.publication,
-                role: EndpointRole::Ingress(demand.peer),
-            },
-            EndpointAdmission {
-                source: demand.source,
-                reverse: demand.reverse,
-            },
-            demand.receivers || demand.transit,
+            endpoint,
+            grant,
+            grant.receivers || grant.transit(),
+            generation,
+            writer,
+        )
+    }
+
+    pub(super) fn has_transit(&self, ingress: TransitIngress) -> bool {
+        self.endpoints
+            .get(&ingress.endpoint())
+            .and_then(|entry| entry.admission)
+            .is_some_and(|grant| {
+                grant.source == ingress.source
+                    && match ingress.kind {
+                        TransitKind::Provisioned => grant.provisioned_transit,
+                        TransitKind::Regional => grant.regional_transit,
+                    }
+            })
+    }
+
+    pub(super) fn provisioned_transits(&self) -> impl Iterator<Item = TransitIngress> + '_ {
+        self.endpoints
+            .iter()
+            .filter_map(|(endpoint, registration)| {
+                let EndpointRole::Ingress(peer) = endpoint.role else {
+                    return None;
+                };
+                let grant = registration
+                    .admission
+                    .filter(|grant| grant.provisioned_transit)?;
+                Some(TransitIngress {
+                    shard: endpoint.shard,
+                    room: endpoint.room,
+                    source: grant.source,
+                    peer,
+                    reverse: grant.reverse,
+                    kind: TransitKind::Provisioned,
+                })
+            })
+    }
+
+    pub(super) fn stage_transit(
+        &mut self,
+        ingress: TransitIngress,
+        enabled: bool,
+        generation: u64,
+        writer: &mut ShardUpdateWriter,
+    ) -> bool {
+        let endpoint = ingress.endpoint();
+        let current = self
+            .endpoints
+            .get(&endpoint)
+            .and_then(|entry| entry.admission);
+        if current.is_some_and(|grant| grant.source != ingress.source) {
+            return false;
+        }
+        let mut grant = current.unwrap_or(EndpointAdmission {
+            source: ingress.source,
+            reverse: ingress.reverse,
+            receivers: false,
+            provisioned_transit: false,
+            regional_transit: false,
+        });
+        match ingress.kind {
+            TransitKind::Provisioned => grant.provisioned_transit = enabled,
+            TransitKind::Regional => grant.regional_transit = enabled,
+        }
+        self.stage_endpoint_demand(
+            endpoint,
+            grant,
+            grant.receivers || grant.transit(),
             generation,
             writer,
         )
@@ -595,6 +711,9 @@ impl Links {
                 EndpointAdmission {
                     source: feedback.source,
                     reverse: true,
+                    receivers: false,
+                    provisioned_transit: false,
+                    regional_transit: false,
                 },
                 true,
                 generation,
@@ -627,6 +746,9 @@ impl Links {
             EndpointAdmission {
                 source: origin.source,
                 reverse: true,
+                receivers: false,
+                provisioned_transit: false,
+                regional_transit: false,
             },
             false,
             generation,
@@ -642,34 +764,41 @@ impl Links {
         generation: u64,
         writer: &mut ShardUpdateWriter,
     ) -> bool {
-        let current = self.endpoints.get(&endpoint);
-        if current
-            .and_then(|registration| registration.admission)
-            .is_some_and(|previous| previous.source == grant.source)
+        if let Some(registration) = self.endpoints.get_mut(&endpoint)
+            && let Some(previous) = &mut registration.admission
+            && previous.source == grant.source
         {
             if admitted {
-                debug_assert!(
-                    current
-                        .and_then(|entry| entry.admission)
-                        .is_some_and(|previous| previous.reverse == grant.reverse)
+                debug_assert_eq!(previous.reverse, grant.reverse);
+                let transit_changed = previous.transit() != grant.transit();
+                *previous = grant;
+                if !transit_changed {
+                    return false;
+                }
+                writer.stage_link_transit(
+                    generation,
+                    registration.attempt,
+                    grant.source,
+                    grant.transit(),
                 );
-                return false;
+                return true;
             }
         } else if !admitted {
             return false;
         }
 
-        if current.is_some() {
+        if self.endpoints.contains_key(&endpoint) {
             self.withdraw_endpoint(endpoint, |attempt, bindings, reverse| {
-                if let Some(reverse) = reverse {
-                    writer.stage_network_feedback(generation, reverse);
-                }
-                writer.stage_link_route_cutoff(generation, attempt, bindings)
+                writer.stage_link_route_retirement(generation, attempt, bindings, reverse)
             });
         }
         if admitted {
             self.register_endpoint(endpoint, Some(grant), |target| {
-                writer.stage_link_route_install(generation, target)
+                if grant.transit() {
+                    writer.stage_link_route_with_transit(generation, target, Some(grant.source))
+                } else {
+                    writer.stage_link_route_install(generation, target)
+                }
             });
         }
         true
@@ -1531,33 +1660,58 @@ mod tests {
             source,
             peer,
             receivers: true,
-            transit: false,
             reverse: true,
         };
         assert!(links.stage_wan_ingress_demand(viewer, 1, &mut writer));
         assert_eq!(writer.publish(), Some(1));
         let attempt = links.endpoints[&endpoint].attempt;
-        let transit = WanIngressDemand {
-            receivers: false,
-            transit: true,
-            ..viewer
+        let transit = TransitIngress {
+            shard,
+            room,
+            source,
+            peer,
+            reverse: true,
+            kind: TransitKind::Regional,
         };
-        assert!(!links.stage_wan_ingress_demand(transit, 2, &mut writer));
-        let withdraw = WanIngressDemand {
-            transit: false,
-            ..transit
-        };
-        let stale = WanIngressDemand {
+        assert!(links.stage_transit(transit, true, 2, &mut writer));
+        assert_eq!(writer.publish(), Some(2));
+        let stale = TransitIngress {
             source: PublicationSource {
                 publisher: crate::entity::ConnectionId::from_bytes([8; 16]),
                 ..source
             },
-            ..withdraw
+            ..transit
         };
-        assert!(!links.stage_wan_ingress_demand(stale, 3, &mut writer));
-        assert_eq!(links.endpoints[&endpoint].attempt, attempt);
-        assert!(links.stage_wan_ingress_demand(withdraw, 4, &mut writer));
+        assert!(!links.stage_transit(stale, false, 3, &mut writer));
+        assert!(links.has_transit(transit));
+
+        assert!(links.stage_transit(transit, false, 4, &mut writer));
         assert_eq!(writer.publish(), Some(4));
+        assert!(!links.has_transit(transit));
+        assert_eq!(links.endpoints[&endpoint].attempt, attempt);
+
+        assert!(links.stage_transit(transit, true, 5, &mut writer));
+        assert_eq!(writer.publish(), Some(5));
+        let withdraw = WanIngressDemand {
+            receivers: false,
+            ..viewer
+        };
+        assert!(!links.stage_wan_ingress_demand(withdraw, 6, &mut writer));
+        assert!(links.has_transit(transit));
+        assert_eq!(links.endpoints[&endpoint].attempt, attempt);
+
+        let provisioned = TransitIngress {
+            kind: TransitKind::Provisioned,
+            ..transit
+        };
+        assert!(!links.stage_transit(provisioned, true, 7, &mut writer));
+        assert!(!links.stage_transit(transit, false, 8, &mut writer));
+        assert_eq!(links.provisioned_transits().count(), 1);
+        assert!(links.has_transit(provisioned));
+        assert_eq!(links.endpoints[&endpoint].attempt, attempt);
+
+        assert!(links.stage_transit(provisioned, false, 9, &mut writer));
+        assert_eq!(writer.publish(), Some(9));
         assert!(!links.endpoints.contains_key(&endpoint));
         assert!(!links.contains(attempt));
     }

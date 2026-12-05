@@ -3,8 +3,15 @@
 use pulsebeam_link::NetworkId;
 use pulsebeam_runtime::time::Instant;
 
-use super::ControllerActor;
-use crate::entity::{ProjectRoomKey, PublicationId, PublicationKey, TrackKind};
+use super::PeerNetwork;
+use crate::{
+    control::{
+        link::{TransitIngress, TransitKind},
+        peer_io::{PeerIo, SelectedIngress},
+    },
+    entity::{ProjectRoomKey, PublicationId, PublicationKey, TrackKind},
+    shard_update::PublicationSource,
+};
 
 pub(in crate::control) mod fabric;
 pub(super) mod interest;
@@ -38,22 +45,65 @@ impl Key {
     }
 }
 
-pub(super) fn reconcile_wan_receives(
-    actor: &mut ControllerActor,
-    peer: NetworkId,
-    session: super::Session,
-    regional_peer: Option<crate::cluster::mesh::Member>,
-    remote: Option<(Instant, &[wan_source::WanSourceWindow])>,
+pub(super) struct RemoteMediaImage<'a> {
+    pub peer: NetworkId,
+    pub session: super::Session,
+    pub regional_peer: Option<crate::cluster::mesh::Member>,
+    pub remote: Option<(Instant, &'a [wan_source::WanSourceWindow])>,
+}
+
+pub(super) fn selected_wan_ingress(
+    observations: &super::Observations,
+    authority: Option<&super::ReceiptAuthority>,
+    links: &crate::control::link::Links,
+    endpoint: crate::entity::EndpointKey,
+    source: wan_source::WanSourceWindow,
+    local: Option<&crate::control::lifecycle::TrackLifecycle>,
     now: Instant,
+) -> Option<SelectedIngress> {
+    if let Some(lifecycle) = local {
+        return lifecycle.selected_ingress(source.room, source.publisher.publication);
+    }
+    let (upstream, fact) = observations.ingress(
+        endpoint,
+        now,
+        |rank| !authority.is_some_and(|authority| authority.is_retired(endpoint, rank)),
+        |peer| links.is_wan_peer(peer),
+    )?;
+    source
+        .matches_fact(endpoint, fact)
+        .then_some(SelectedIngress {
+            source: PublicationSource {
+                publication: source.publisher.publication,
+                publisher: source.publisher.connection,
+            },
+            upstream,
+            routed: false,
+            data_incarnation: Some(source.publisher.incarnation),
+        })
+}
+
+pub(super) fn reconcile_wan_receives(
+    network: &PeerNetwork,
+    io: &mut PeerIo,
+    image: RemoteMediaImage<'_>,
+    now: Instant,
+    local: Option<&crate::control::lifecycle::TrackLifecycle>,
 ) {
-    let Some(links) = &mut actor.links else {
+    let RemoteMediaImage {
+        peer,
+        session,
+        regional_peer,
+        remote,
+    } = image;
+    let Some(links) = &mut io.links else {
         return;
     };
     links.reap();
     let mut desired = Vec::new();
     let mut expires = now;
     if let Some((deadline, sources)) = remote.filter(|(deadline, _)| now < *deadline)
-        && actor
+        && network
             .receipt_trust
             .as_ref()
             .is_some_and(crate::control::controller::ownership::receipt::Authority::ready)
@@ -62,7 +112,7 @@ pub(super) fn reconcile_wan_receives(
         desired.extend(sources.iter().filter_map(|&source| {
             let selection = if let Some(regional_peer) = regional_peer {
                 source.offer_cut?;
-                let selected = *actor
+                let selected = *network
                     .regional_mesh
                     .as_ref()?
                     .path(source.origin?)?
@@ -72,30 +122,45 @@ pub(super) fn reconcile_wan_receives(
                 None
             };
             let publication = source.publisher.publication;
-            if actor
-                .lifecycle
-                .uses_routed_receive(source.room, publication)
+            let (endpoint, image_fact) = network
+                .observations
+                .session_facts(session, now)
+                .find(|(endpoint, fact)| source.matches_fact(**endpoint, fact))?;
+            let selected = selected_wan_ingress(
+                &network.observations,
+                network.receipt_trust.as_ref(),
+                links,
+                *endpoint,
+                source,
+                local,
+                now,
+            )?;
+            let exact = PublicationSource {
+                publication,
+                publisher: source.publisher.connection,
+            };
+            if selected.routed
+                || selected.source != exact
+                || (publication.kind() == TrackKind::Data
+                    && selected.data_incarnation != Some(source.publisher.incarnation))
             {
                 return None;
             }
-            let canonical = actor.lifecycle.ingress_peer(source.room, publication)?;
+            let canonical = selected.upstream;
+            if links.has_transit(TransitIngress {
+                shard: wan_transit::SHARD,
+                room: source.room,
+                source: exact,
+                peer: canonical,
+                reverse: publication.kind() == TrackKind::Video,
+                kind: TransitKind::Regional,
+            }) {
+                return None;
+            }
             if canonical != peer
                 && (!links.is_wan_peer(canonical)
-                    || !actor
-                        .peer_ownership
-                        .session_facts(session, now)
-                        .any(|(key, fact)| {
-                            source.matches_fact(*key, fact)
-                                && actor.peer_ownership.network_fact(canonical, *key, now)
-                                    == Some(fact)
-                        }))
-            {
-                return None;
-            }
-            let track = actor.lifecycle.source_exact(source.room, publication)?;
-            if track.meta().connection_id != source.publisher.connection
-                || (publication.kind() == TrackKind::Data
-                    && track.fabric_data_source() != Some(source.publisher.incarnation))
+                    || network.observations.network_fact(canonical, *endpoint, now)
+                        != Some(image_fact))
             {
                 return None;
             }
@@ -124,9 +189,8 @@ pub(super) fn reconcile_wan_receives(
             let (source, _, _) = desired.swap_remove(index);
             if canonical == peer
                 && regional_peer.is_none_or(|member| source.origin == Some(member))
-                && let Some(track) = actor
-                    .lifecycle
-                    .source_exact(source.room, source.publisher.publication)
+                && let Some(track) = local
+                    .and_then(|local| local.source_exact(source.room, source.publisher.publication))
             {
                 source.refresh_track_ladder(track, expires, now);
             }
@@ -139,7 +203,10 @@ pub(super) fn reconcile_wan_receives(
         if !may_stage {
             continue;
         }
-        let _ = actor.stage_peer_wan_live_receive(
+        let Some(ingress) = io.wan_ingress() else {
+            return;
+        };
+        let _ = ingress.live(
             now,
             crate::control::link::wan::WanLiveReceiveSpec {
                 live: crate::control::link::LiveReceiveSpec {

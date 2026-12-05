@@ -8,13 +8,11 @@ use pulsebeam_link::{BindingCutoff, NetworkId, NodeRouteKey};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
-    control::controller::{
-        ControllerActor,
-        ownership::{observations::EndpointFact, receipt::Authority},
-    },
+    control::{controller::ownership::observations::EndpointFact, link::Links},
     entity::EndpointKey,
     link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx},
     route::fabric::{CompiledLiveRelay, LiveNetworkChild, LiveNextHop, LiveRelayChange},
+    shard::fabric_owner::FabricOwnerSender,
 };
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
@@ -45,6 +43,35 @@ pub(in crate::control) struct Export {
     pub(in crate::control) expires: Instant,
 }
 
+pub(in crate::control) type Desired =
+    BTreeMap<NonZeroU32, (LiveNetworkChild, WanLiveRouteAck, Instant)>;
+
+pub(in crate::control) fn acknowledged_relays(
+    exports: &[Export],
+    advertised: &[WanSourceWindow],
+    remote: Option<(Instant, &[WanLiveRouteAck])>,
+    now: Instant,
+) -> Desired {
+    let mut desired = BTreeMap::new();
+    if let Some((deadline, acks)) = remote.filter(|(deadline, _)| now < *deadline) {
+        for &ack in acks {
+            if let Some(export) = exports.iter().find(|export| {
+                now < export.expires
+                    && export.source.matches_ack(ack)
+                    && advertised
+                        .iter()
+                        .any(|source| source.same_window(export.source))
+            }) {
+                desired.insert(
+                    ack.window.ssrc(),
+                    (export.input, ack, deadline.min(export.expires)),
+                );
+            }
+        }
+    }
+    desired
+}
+
 #[derive(Default)]
 pub(in crate::control) struct Sends {
     entries: BTreeMap<NonZeroU32, Entry>,
@@ -61,6 +88,7 @@ struct Entry {
 
 enum Phase {
     Host(PendingTx),
+    Prepared(CompiledLiveRelay),
     Shard(CompiledLiveRelay, oneshot::Receiver<bool>),
     Active(CompiledLiveRelay),
 }
@@ -113,46 +141,16 @@ impl Sends {
         })
     }
 
-    pub(in crate::control) fn step(
-        &mut self,
-        actor: &mut ControllerActor,
-        peer: NetworkId,
-        exports: &[Export],
-        advertised: &[WanSourceWindow],
-        remote: Option<(Instant, &[WanLiveRouteAck])>,
-        now: Instant,
-    ) {
-        let mut desired = BTreeMap::new();
-        if let Some((deadline, acks)) = remote.filter(|(deadline, _)| now < *deadline)
-            && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
-        {
-            for &ack in acks {
-                if let Some(export) = exports.iter().find(|export| {
-                    now < export.expires
-                        && export.source.matches_ack(ack)
-                        && advertised
-                            .iter()
-                            .any(|source| source.same_window(export.source))
-                }) {
-                    desired.insert(
-                        ack.window.ssrc(),
-                        (export.input, ack, deadline.min(export.expires)),
-                    );
-                }
-            }
-        }
-        self.reconcile(actor, peer, desired, now, false);
-    }
-
     pub(in crate::control) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     pub(in crate::control) fn reconcile(
         &mut self,
-        actor: &mut ControllerActor,
+        links: &mut Links,
+        owners: &[FabricOwnerSender],
         peer: NetworkId,
-        mut desired: BTreeMap<NonZeroU32, (LiveNetworkChild, WanLiveRouteAck, Instant)>,
+        mut desired: Desired,
         now: Instant,
         routed: bool,
     ) {
@@ -162,17 +160,14 @@ impl Sends {
                     && entry.ack == ack
                     && now < entry.expires.min(expires)
                     && entry.cutoff.is_live()
-                    && entry.advance(actor, peer)
+                    && entry.advance(owners, peer)
                     && (!routed || entry.renew(now, expires))
             });
             if !keep {
-                entry.retire(actor);
+                entry.retire(links, owners);
             }
             keep
         });
-        let Some(links) = &mut actor.links else {
-            return;
-        };
         for (ssrc, (input, ack, expires)) in desired {
             if self.used.len() >= MAX_EPOCH_WINDOWS {
                 break;
@@ -209,7 +204,7 @@ impl Entry {
     fn renew(&mut self, now: Instant, expires: Instant) -> bool {
         match &self.phase {
             Phase::Host(_) => return expires >= self.expires,
-            Phase::Shard(route, _) | Phase::Active(route) => {
+            Phase::Prepared(route) | Phase::Shard(route, _) | Phase::Active(route) => {
                 if !route.tx.renew(now, expires) {
                     return false;
                 }
@@ -219,50 +214,53 @@ impl Entry {
         true
     }
 
-    fn advance(&mut self, actor: &mut ControllerActor, peer: NetworkId) -> bool {
+    fn advance(&mut self, owners: &[FabricOwnerSender], peer: NetworkId) -> bool {
+        if let Phase::Host(pending) = &mut self.phase {
+            self.phase = match pending.poll() {
+                Poll::Pending => return true,
+                Poll::Ready(None) => return false,
+                Poll::Ready(Some(tx)) => Phase::Prepared(CompiledLiveRelay {
+                    input: self.input,
+                    next: LiveNextHop {
+                        peer,
+                        key: NodeRouteKey::from_bytes(self.ack.window.ssrc().get().to_be_bytes()),
+                    },
+                    tx,
+                }),
+            };
+        }
         match &mut self.phase {
-            Phase::Host(pending) => match pending.poll() {
-                Poll::Pending => true,
-                Poll::Ready(None) => false,
-                Poll::Ready(Some(tx)) => {
-                    let route = CompiledLiveRelay {
-                        input: self.input,
-                        next: LiveNextHop {
-                            peer,
-                            key: NodeRouteKey::from_bytes(
-                                self.ack.window.ssrc().get().to_be_bytes(),
-                            ),
-                        },
-                        tx,
-                    };
-                    let Some(receipt) =
-                        actor.stage_fabric_relay_change(LiveRelayChange::Install(route.clone()))
-                    else {
-                        return false;
-                    };
-                    self.phase = Phase::Shard(route, receipt);
+            Phase::Host(_) | Phase::Active(_) => true,
+            Phase::Prepared(route) => match FabricOwnerSender::change_live_relay(
+                owners,
+                LiveRelayChange::Install(route.clone()),
+            ) {
+                Ok(receipt) => {
+                    self.phase = Phase::Shard(route.clone(), receipt);
                     true
                 }
+                Err(pulsebeam_queue::TrySendError::Full(())) => true,
+                Err(pulsebeam_queue::TrySendError::Closed(())) => false,
             },
             Phase::Shard(route, receipt) => match receipt.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => true,
                 Ok(true) => {
                     self.phase = Phase::Active(route.clone());
                     true
                 }
-                Err(oneshot::error::TryRecvError::Empty) => true,
                 _ => false,
             },
-            Phase::Active(route) => route.tx.is_live(),
         }
     }
 
-    fn retire(&self, actor: &mut ControllerActor) {
+    fn retire(&self, links: &mut Links, owners: &[FabricOwnerSender]) {
         self.cutoff.fence();
-        if let Some(links) = &mut actor.links {
-            links.retire_wan_send(&self.cutoff);
-        }
+        links.retire_wan_send(&self.cutoff);
         if let Phase::Shard(route, _) | Phase::Active(route) = &self.phase {
-            let _ = actor.stage_fabric_relay_change(LiveRelayChange::Retire(route.clone()));
+            let _ = FabricOwnerSender::change_live_relay(
+                owners,
+                LiveRelayChange::Retire(route.clone()),
+            );
         }
     }
 }

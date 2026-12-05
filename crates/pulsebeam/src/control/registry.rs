@@ -41,12 +41,8 @@ struct RoomParticipants {
     ordered: BTreeMap<String, ParticipantId>,
 }
 
-pub struct RoomRegistry {
-    local: Option<Box<LocalRooms>>,
-}
-
 #[derive(Default)]
-struct LocalRooms {
+pub struct RoomRegistry {
     connections: HashMap<ConnectionId, ParticipantMeta>,
     endpoints: HashMap<EndpointKey, ConnectionId>,
     participants_by_room: HashMap<ProjectRoomKey, RoomParticipants>,
@@ -55,23 +51,7 @@ struct LocalRooms {
 
 impl RoomRegistry {
     pub fn new() -> Self {
-        Self {
-            local: Some(Box::default()),
-        }
-    }
-
-    pub(super) fn without_local_rooms() -> Self {
-        Self { local: None }
-    }
-
-    pub(super) fn has_local_authority(&self) -> bool {
-        self.local.is_some()
-    }
-
-    fn local_mut(&mut self) -> &mut LocalRooms {
-        self.local.as_deref_mut().unwrap_or_else(|| {
-            pulsebeam_runtime::fatal!("local room mutation requires edge authority")
-        })
+        Self::default()
     }
 
     #[cfg(test)]
@@ -107,22 +87,16 @@ impl RoomRegistry {
 
     /// Installed incarnations, including roomless ones. Endpoint presence is not a charge unit.
     pub(super) fn connection_count(&self) -> usize {
-        self.local
-            .as_ref()
-            .map_or(0, |local| local.connections.len())
+        self.connections.len()
     }
 
     pub(super) fn connections(&self) -> impl Iterator<Item = &ParticipantMeta> {
-        self.local
-            .iter()
-            .flat_map(|local| local.connections.values())
+        self.connections.values()
     }
 
     #[cfg(test)]
     fn fixture_endpoint(&self, participant_id: &ParticipantId) -> Option<EndpointKey> {
         let mut endpoints = self
-            .local
-            .as_ref()?
             .endpoints
             .keys()
             .filter(|key| &key.participant == participant_id);
@@ -140,15 +114,14 @@ impl RoomRegistry {
     }
 
     pub(super) fn get_endpoint(&self, endpoint: EndpointKey) -> Option<&ParticipantMeta> {
-        let local = self.local.as_ref()?;
-        local.connections.get(local.endpoints.get(&endpoint)?)
+        self.connections.get(self.endpoints.get(&endpoint)?)
     }
 
     pub(super) fn get_connection(
         &self,
         connection: ConnectionId,
     ) -> Option<(ParticipantId, &ParticipantMeta)> {
-        let meta = self.local.as_ref()?.connections.get(&connection)?;
+        let meta = self.connections.get(&connection)?;
         Some((meta.participant_id, meta))
     }
 
@@ -174,9 +147,8 @@ impl RoomRegistry {
         after: Option<&'a str>,
     ) -> impl Iterator<Item = (&'a str, ParticipantId, &'a ParticipantMeta)> + 'a {
         let room = *room_id;
-        self.local
-            .as_ref()
-            .and_then(|local| local.participants_by_room.get(room_id))
+        self.participants_by_room
+            .get(room_id)
             .into_iter()
             .flat_map(move |participants| {
                 participants
@@ -193,30 +165,27 @@ impl RoomRegistry {
     }
 
     pub(super) fn catalog_version(&self) -> u64 {
-        self.local.as_ref().map_or(0, |local| local.catalog_version)
+        self.catalog_version
     }
 
     pub(super) fn room_catalog_version(&self, room: ProjectRoomKey) -> u64 {
-        self.local
-            .as_ref()
-            .and_then(|local| local.participants_by_room.get(&room))
+        self.participants_by_room
+            .get(&room)
             .map_or(0, |room| room.version)
     }
 
     fn touch_catalog(&mut self, room: ProjectRoomKey) {
-        let local = self.local_mut();
-        local.catalog_version = local
+        self.catalog_version = self
             .catalog_version
             .checked_add(1)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("registry catalog version exhausted"));
-        if let Some(participants) = local.participants_by_room.get_mut(&room) {
-            participants.version = local.catalog_version;
+        if let Some(participants) = self.participants_by_room.get_mut(&room) {
+            participants.version = self.catalog_version;
         }
     }
 
     fn index_participant(&mut self, room: ProjectRoomKey, participant: ParticipantId) {
-        self.local_mut()
-            .participants_by_room
+        self.participants_by_room
             .entry(room)
             .or_default()
             .ordered
@@ -225,11 +194,10 @@ impl RoomRegistry {
     }
 
     fn unindex_participant(&mut self, room: ProjectRoomKey, participant: ParticipantId) {
-        let local = self.local_mut();
-        if let Some(participants) = local.participants_by_room.get_mut(&room) {
+        if let Some(participants) = self.participants_by_room.get_mut(&room) {
             participants.ordered.remove(&participant.to_string());
             if participants.ordered.is_empty() {
-                local.participants_by_room.remove(&room);
+                self.participants_by_room.remove(&room);
             }
             self.touch_catalog(room);
         }
@@ -271,7 +239,7 @@ impl RoomRegistry {
             room: room_id,
             participant: participant_id,
         };
-        if self.local_mut().connections.contains_key(&connection_id)
+        if self.connections.contains_key(&connection_id)
             || self
                 .get_endpoint(endpoint)
                 .and_then(|current| current.claim)
@@ -309,7 +277,7 @@ impl RoomRegistry {
     ) -> Result<(), CommitCandidateError> {
         use std::collections::hash_map::Entry;
 
-        let Entry::Vacant(entry) = self.local_mut().connections.entry(connection_id) else {
+        let Entry::Vacant(entry) = self.connections.entry(connection_id) else {
             return Err(CommitCandidateError::Superseded);
         };
         entry.insert(ParticipantMeta {
@@ -334,18 +302,16 @@ impl RoomRegistry {
         endpoint: EndpointKey,
         meta: ParticipantMeta,
     ) -> Option<ParticipantMeta> {
-        let local = self.local_mut();
-        let previous = local.endpoints.insert(endpoint, meta.connection_id);
-        local.connections.insert(meta.connection_id, meta);
-        previous.and_then(|connection| local.connections.remove(&connection))
+        let previous = self.endpoints.insert(endpoint, meta.connection_id);
+        self.connections.insert(meta.connection_id, meta);
+        previous.and_then(|connection| self.connections.remove(&connection))
     }
 
     #[cfg(test)]
     pub fn mark_materialized(&mut self, participant_id: &ParticipantId) {
         let endpoint = self.fixture_endpoint(participant_id);
-        let local = self.local_mut();
-        if let Some(connection) = endpoint.and_then(|endpoint| local.endpoints.get(&endpoint))
-            && let Some(meta) = local.connections.get_mut(connection)
+        if let Some(connection) = endpoint.and_then(|endpoint| self.endpoints.get(&endpoint))
+            && let Some(meta) = self.connections.get_mut(connection)
         {
             meta.materialized = true;
         }
@@ -367,10 +333,9 @@ impl RoomRegistry {
         connection_id: ConnectionId,
     ) -> Option<ParticipantMeta> {
         self.get_incarnation(*participant_id, connection_id)?;
-        let local = self.local_mut();
-        let meta = local.connections.remove(&connection_id)?;
+        let meta = self.connections.remove(&connection_id)?;
         if let Some(endpoint) = meta.endpoint() {
-            local.endpoints.remove(&endpoint);
+            self.endpoints.remove(&endpoint);
             self.unindex_participant(endpoint.room, *participant_id);
         }
         Some(meta)
@@ -382,10 +347,7 @@ impl RoomRegistry {
         connection_id: ConnectionId,
         authorization: super::controller::AuthorizationLease,
     ) {
-        if let Some(meta) = self
-            .local
-            .as_mut()
-            .and_then(|local| local.connections.get_mut(&connection_id))
+        if let Some(meta) = self.connections.get_mut(&connection_id)
             && meta.participant_id == *participant_id
         {
             meta.authorization = Some(authorization);

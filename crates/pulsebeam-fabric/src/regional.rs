@@ -6,6 +6,13 @@ use pulsebeam_core::identity::NodeId;
 use pulsebeam_runtime::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
+pub mod forwarding;
+pub mod frames;
+pub mod routes;
+pub mod topology;
+
+pub use topology::RegionTree;
+
 /// A restart changes every incident link, even when a node keeps its ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Member {

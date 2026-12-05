@@ -21,14 +21,14 @@ pub(in crate::control::controller) struct RoomQuery<'a> {
 }
 
 struct LocalRead<'a> {
-    controller: &'a ControllerActor,
+    controller: &'a ControllerActor<'a>,
     room: ProjectRoomKey,
     permissions: &'a ResourcePermissions,
 }
 
 impl<'a> RoomQuery<'a> {
     pub(in crate::control::controller) fn authorized(
-        controller: &'a ControllerActor,
+        controller: &'a ControllerActor<'a>,
         scope: ReadScope,
         permissions: &'a ResourcePermissions,
     ) -> Result<Self, wire::FailureCode> {
@@ -41,7 +41,7 @@ impl<'a> RoomQuery<'a> {
 
 impl<'a> LocalRead<'a> {
     fn authorized(
-        controller: &'a ControllerActor,
+        controller: &'a ControllerActor<'a>,
         room: ProjectRoomKey,
         permissions: &'a ResourcePermissions,
     ) -> Result<Self, wire::FailureCode> {
@@ -143,7 +143,7 @@ pub(in crate::control::controller) enum NeighborWindow {
 /// Serve one bounded window under the neighbor's attenuated, association-bound
 /// Discover assertion. The assertion must be authenticated before this call.
 pub(in crate::control::controller) fn read_neighbor(
-    controller: &ControllerActor,
+    controller: &ControllerActor<'_>,
     request: NeighborRead<'_>,
 ) -> Result<NeighborWindow, wire::FailureCode> {
     let room = ProjectRoomKey {
@@ -192,7 +192,7 @@ fn read_window(
 }
 
 fn catalog_entry(
-    controller: &ControllerActor,
+    controller: &ControllerActor<'_>,
     permissions: &ResourcePermissions,
     room: ProjectRoomKey,
     literal: &str,

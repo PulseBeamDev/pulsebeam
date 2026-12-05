@@ -44,8 +44,8 @@ use crate::{
             neighbor::{self, client},
             responders::DeclarationId,
         },
-        fabric_bindings::WanTransitLease,
-        link::wan::Carriage,
+        link::{TransitIngress, TransitKind, wan::Carriage},
+        peer_io::PeerIo,
     },
     entity::ProjectRoomKey,
     route::fabric::{
@@ -765,7 +765,7 @@ impl Peer {
             .then(|| (self.mesh_member(), port.cost.get()))
     }
 
-    fn step(&mut self, actor: &mut ControllerActor, now: Instant) {
+    fn step(&mut self, turn: &mut super::super::PeerTurn<'_, '_>, now: Instant) {
         if self.association.as_ref().is_some_and(|assoc| {
             assoc
                 .lease
@@ -773,9 +773,9 @@ impl Peer {
         }) {
             // An expired authority view still invalidates the routes it established.
             if let Some(assoc) = self.association.take() {
-                actor.close_link_peer(assoc.network);
+                turn.close_link_peer(assoc.network);
                 if let Some(session) = assoc.session {
-                    let _ = actor.close_ownership_peer(session);
+                    let _ = turn.close_ownership_peer(session);
                 }
             }
             self.next_step = now.checked_add(REOPEN).unwrap_or(now);
@@ -785,15 +785,16 @@ impl Peer {
                 && let Some(session) = assoc.session
                 && assoc.lane.is_ready()
             {
-                assoc.drain_control(actor, self.remote, session, &mut self.last_revision, now);
+                assoc.drain_control(turn, self.remote, session, &mut self.last_revision, now);
                 if assoc.can_deliver_target_sample(now)
-                    && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
-                    && actor
+                    && turn.network().receipt_ready()
+                    && turn
+                        .io()
                         .links
                         .as_ref()
                         .is_some_and(|links| links.wan_target_sample_ready(assoc.network, now))
                 {
-                    actor.drive_wan_target_demands(assoc.network, &assoc.lane, assoc.epoch, now);
+                    turn.drive_wan_target_demands(assoc.network, &assoc.lane, assoc.epoch, now);
                 }
             }
             return;
@@ -807,15 +808,15 @@ impl Peer {
             {
                 assoc.reconnect_regional(lane, port.roles, member, stream, now);
             }
-            assoc.step(actor, self.remote, &mut self.last_revision, now);
+            assoc.step(turn, self.remote, &mut self.last_revision, now);
             if !assoc.awaiting_wan_refresh
                 && assoc.lane.is_ready()
-                && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
+                && turn.network().receipt_ready()
                 && let Some(due) = assoc.media_receives.next_service()
             {
                 self.next_step = self.next_step.min(due);
             }
-        } else if let Some(links) = &mut actor.links {
+        } else if let Some(links) = &mut turn.parts().1.links {
             let opened = self.control_epoch.install(|| {
                 self.transport.open(links, self.remote.0).ok().or_else(|| {
                     self.next_step = now.checked_add(REOPEN).unwrap_or(now);
@@ -963,7 +964,7 @@ impl Association {
 
     fn catalog_orders(
         &self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         remote: (NodeId, NonZeroU64),
         now: Instant,
     ) -> Vec<client::Order> {
@@ -982,7 +983,7 @@ impl Association {
 
     fn drive_catalog_reads(
         &mut self,
-        actor: &mut ControllerActor,
+        actor: &mut ControllerActor<'_>,
         remote: (NodeId, NonZeroU64),
         expires_at: pulsebeam_link::LinkTime,
         now: Instant,
@@ -1014,12 +1015,13 @@ impl Association {
 
     fn start_ownership_image(
         &mut self,
-        actor: &mut ControllerActor,
+        turn: &mut super::super::PeerTurn<'_, '_>,
         revision: NonZeroU64,
         now: Instant,
     ) {
         self.pending_image = None;
-        if let Ok(snapshot) = actor.local_endpoint_snapshot()
+        if let Some(actor) = turn.edge()
+            && let Ok(snapshot) = actor.local_endpoint_snapshot()
             && let Some(expires) = now.checked_add(FRAME_TTL)
         {
             let wan_samples = actor.sample_wan_publisher_anchors(&snapshot);
@@ -1033,10 +1035,10 @@ impl Association {
                 return;
             }
         }
-        self.set_ownership_image(actor, revision, Vec::new(), now);
+        self.set_ownership_image(turn, revision, Vec::new(), now);
     }
 
-    fn flush_ownership_image(&mut self, actor: &mut ControllerActor, now: Instant) {
+    fn flush_ownership_image(&mut self, turn: &mut super::super::PeerTurn<'_, '_>, now: Instant) {
         let Some(mut pending) = self.pending_image.take() else {
             return;
         };
@@ -1062,7 +1064,7 @@ impl Association {
         } else {
             pending.wan_sources.clear();
         }
-        self.set_ownership_image(actor, pending.revision, pending.wan_sources, now);
+        self.set_ownership_image(turn, pending.revision, pending.wan_sources, now);
     }
 
     fn next_offer_cut(&mut self) -> Option<NonZeroU64> {
@@ -1073,30 +1075,36 @@ impl Association {
 
     fn set_ownership_image(
         &mut self,
-        actor: &mut ControllerActor,
+        turn: &mut super::super::PeerTurn<'_, '_>,
         revision: NonZeroU64,
         mut wan_sources: Vec<WanSourceWindow>,
         now: Instant,
     ) {
-        let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_ref() else {
+        let snapshot = if let Some(actor) = turn.edge() {
+            let Ok(snapshot) = actor.local_endpoint_snapshot() else {
+                return;
+            };
+            wan_sources.retain(|source| {
+                source.present_in(&snapshot)
+                    && actor
+                        .lifecycle
+                        .network_publisher_anchor(
+                            source.room,
+                            source.publisher.publication,
+                            &actor.core.registry,
+                        )
+                        .is_some_and(|(_, current)| current == source.publisher)
+            });
+            snapshot
+        } else {
+            Box::new([])
+        };
+        let network = turn.network();
+        let Some(Authority::Provisioned(trust)) = network.receipt_trust.as_ref() else {
             return;
         };
-        let Ok(snapshot) = actor.local_endpoint_snapshot() else {
-            return;
-        };
-        wan_sources.retain(|source| {
-            source.present_in(&snapshot)
-                && actor
-                    .lifecycle
-                    .network_publisher_anchor(
-                        source.room,
-                        source.publisher.publication,
-                        &actor.core.registry,
-                    )
-                    .is_some_and(|(_, current)| current == source.publisher)
-        });
         if self.mesh_outbound.is_some()
-            && let Some(mesh) = &actor.regional_mesh
+            && let Some(mesh) = &network.regional_mesh
         {
             let (origin, _) = mesh.identity();
             for source in &mut wan_sources {
@@ -1196,7 +1204,7 @@ impl Association {
 
     fn receive_repair_control(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         frame: fabric_data::RepairFrame,
         now: Instant,
     ) {
@@ -1204,13 +1212,13 @@ impl Association {
         match frame.action {
             RepairAction::Cancel => {
                 if let Some(binding) = self.repair_lookups.cancel(frame, now) {
-                    self.wan_repairs.cancel(actor, binding);
+                    self.wan_repairs.cancel(io, binding);
                 }
             }
             RepairAction::Lookup => {
                 if let Some(lookup) = self.wan_publishers.repair_lookup(self.network, frame, now) {
                     self.repair_lookups.lookup(frame, now, || {
-                        actor.locate_peer_repair(lookup).into_iter().collect()
+                        io.locate_peer_repair(lookup).into_iter().collect()
                     });
                 }
             }
@@ -1220,8 +1228,9 @@ impl Association {
                     .iter_mut()
                     .find(|pending| pending.accepts_lookup_reply(frame, now))
                 {
-                    pending.state = actor
-                        .stage_wan_repair_receive(now, pending.interest, sequence)
+                    pending.state = io
+                        .wan_ingress()
+                        .and_then(|ingress| ingress.data_repair(now, pending.interest, sequence))
                         .map_or(
                             RepairInterestState::Cancelled,
                             RepairInterestState::WanRepair,
@@ -1235,7 +1244,7 @@ impl Association {
                     .position(|pending| pending.accepts_lookup_reply(frame, now))
                 {
                     let pending = self.repair_interests.swap_remove(index);
-                    actor.stage_unavailable_network_repair(pending.interest, now);
+                    io.stage_unavailable_network_repair(pending.interest, now);
                 }
             }
         }
@@ -1243,7 +1252,8 @@ impl Association {
 
     fn receive_target_demand(
         &self,
-        actor: &mut ControllerActor,
+        peers: &super::super::PeerNetwork,
+        io: &PeerIo,
         demand: super::target_demand::Demand,
         now: Instant,
     ) {
@@ -1256,16 +1266,16 @@ impl Association {
         let relay =
             self.wan_transit
                 .live_media_grant(self.network, demand.label, demand.incarnation, now);
-        let regional = actor
+        let regional = peers
             .regional_routing
             .as_ref()
             .map_or([None, None], |routing| {
-                routing.target_demand_grants(actor, self.network, demand, now)
+                routing.target_demand_grants(peers.receipt_ready(), self.network, demand, now)
             });
         let mut grants = [publisher, relay].into_iter().chain(regional).flatten();
         if let (Some(grant), None) = (grants.next(), grants.next()) {
             super::target_demand::reply_with_budget(
-                actor,
+                io,
                 self.network,
                 &self.lane,
                 self.epoch,
@@ -1273,13 +1283,14 @@ impl Association {
                 demand,
                 grant.expires,
             );
-            grant.apply_target_demand(actor, demand, now);
+            grant.apply_target_demand(io, demand, now);
         }
     }
 
     fn receive_media_repair_demand(
         &mut self,
-        actor: &mut ControllerActor,
+        peers: &super::super::PeerNetwork,
+        io: &mut PeerIo,
         demand: media_repair::Demand,
         refresh: bool,
         now: Instant,
@@ -1291,29 +1302,29 @@ impl Association {
         let relay = self
             .wan_transit
             .media_repair_grant(self.network, demand, now);
-        let regional = actor
+        let regional = peers
             .regional_routing
             .as_ref()
             .map_or([None, None, None], |routing| {
-                routing.media_repair_grants(actor, self.network, demand, now)
+                routing.media_repair_grants(peers.receipt_ready(), self.network, demand, now)
             });
         let mut grants = [publisher, relay].into_iter().chain(regional).flatten();
         let (Some(grant), None) = (grants.next(), grants.next()) else {
             return;
         };
         if refresh {
-            actor.refresh_peer_media(grant.into_refresh(demand));
+            io.refresh_peer_media(grant.into_refresh(demand));
             return;
         }
         self.media_repairs
             .demand(demand, grant, now, |source| match source {
-                media_repair::Source::Shard(parent) => actor
+                media_repair::Source::Shard(parent) => io
                     .locate_peer_repair(PeerRepairLookup::Media(MediaRepairLookup {
                         parent: *parent,
                         position: demand.position,
                     }))
                     .map(media_repair::Receipt::Shard),
-                media_repair::Source::Warm(fence) => actor
+                media_repair::Source::Warm(fence) => io
                     .links
                     .as_ref()?
                     .lookup_protected_wan_packet(fence, demand.position)
@@ -1323,7 +1334,7 @@ impl Association {
 
     fn receive_wan_repair_ready(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         scope: fabric_data::Scope,
         bytes: &[u8],
         now: Instant,
@@ -1352,21 +1363,16 @@ impl Association {
                 if lookup.route.matches(route) && lookup.branch == ready.branch && lookup.request == ready.request)
         }, |mut located| {
             located.expires = located.expires.min(route.tx.expires());
-            self.wan_repairs.start(actor, self.network, parent, ready, located, now)
+            self.wan_repairs.start(io, self.network, parent, ready, located, now)
         });
     }
 
-    fn flush_repair_interests(
-        &mut self,
-        actor: &mut ControllerActor,
-        now: Instant,
-        expires_at: LinkTime,
-    ) {
+    fn flush_repair_interests(&mut self, io: &mut PeerIo, now: Instant, expires_at: LinkTime) {
         use fabric_data::RepairAction;
         let lane = &self.lane;
         self.repair_interests.retain_mut(|pending| {
             if now >= pending.interest.expires {
-                actor.cancel_peer_repair_receive(pending.interest);
+                io.cancel_peer_repair_receive(pending.interest);
                 return false;
             }
             let demand_ttl = pending
@@ -1379,11 +1385,11 @@ impl Association {
             let action = match &pending.state {
                 RepairInterestState::Lookup { .. } => RepairAction::Lookup,
                 RepairInterestState::Cancelled => {
-                    actor.cancel_peer_repair_receive(pending.interest);
+                    io.cancel_peer_repair_receive(pending.interest);
                     RepairAction::Cancel
                 }
                 RepairInterestState::WanRepair(child) => {
-                    let receipt = actor
+                    let receipt = io
                         .links
                         .as_ref()
                         .map_or(std::task::Poll::Ready(None), |links| {
@@ -1431,14 +1437,14 @@ impl Association {
 
     fn receive_data_expectation(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         frame: fabric_data::Frame,
         now: Instant,
     ) {
         let Some(mut expires) = frame.lease().and_then(|lease| now.checked_add(lease)) else {
             return;
         };
-        let Some(deadline) = actor
+        let Some(deadline) = io
             .links
             .as_ref()
             .and_then(|links| links.wan_data_receive_deadline(self.network, frame.scope, now))
@@ -1453,7 +1459,7 @@ impl Association {
         {
             return;
         }
-        if let Some(receipts) = actor.stage_peer_data_expectation(self.network, frame, now) {
+        if let Some(receipts) = io.stage_peer_data_expectation(self.network, frame, now) {
             self.data_expectations.push(PendingExpectation {
                 frame,
                 expires,
@@ -1463,19 +1469,14 @@ impl Association {
         }
     }
 
-    fn flush_data_expectations(
-        &mut self,
-        actor: &ControllerActor,
-        now: Instant,
-        expires_at: LinkTime,
-    ) {
+    fn flush_data_expectations(&mut self, io: &PeerIo, now: Instant, expires_at: LinkTime) {
         use crate::route::fabric::local::PropagationOutcome;
         let lane = &self.lane;
         self.data_expectations.retain_mut(|pending| {
             if now >= pending.expires {
                 return false;
             }
-            let Some(deadline) = actor.links.as_ref().and_then(|links| {
+            let Some(deadline) = io.links.as_ref().and_then(|links| {
                 links.wan_data_receive_deadline(self.network, pending.frame.scope, now)
             }) else {
                 return false;
@@ -1520,7 +1521,7 @@ impl Association {
 
     fn send_direct_interests(
         &mut self,
-        actor: &mut ControllerActor,
+        actor: &mut ControllerActor<'_>,
         expires_at: LinkTime,
         now: Instant,
     ) -> bool {
@@ -1542,7 +1543,7 @@ impl Association {
         let mut page = std::collections::BTreeMap::new();
         // The authenticated ownership image can return before the media
         // window. Discover demand without requiring an installed relay route.
-        for endpoint in actor.peer_ownership.endpoints_for_session(session) {
+        for endpoint in actor.network.observations.endpoints_for_session(session) {
             for (track, network) in actor.lifecycle.ingress_sources(endpoint) {
                 let key = relay::Key::new(endpoint.room, track.id(), false);
                 if network != self.network || after.is_some_and(|after| key <= after) {
@@ -1601,7 +1602,7 @@ impl Association {
 
     fn drain_control(
         &mut self,
-        actor: &mut ControllerActor,
+        turn: &mut super::super::PeerTurn<'_, '_>,
         remote: (NodeId, NonZeroU64),
         session: Session,
         last_revision: &mut u64,
@@ -1610,7 +1611,7 @@ impl Association {
         let Some(expires_at) = self.reply_deadline(now) else {
             return;
         };
-        let direct_interest = self.accepts_direct_interest(actor);
+        let direct_interest = self.accepts_direct_interest(turn.network());
         let mut interests = Vec::new();
         let mut sampled = false;
         let mut catalog_budget = DispatchBudget::new(1);
@@ -1625,12 +1626,12 @@ impl Association {
             {
                 continue;
             }
-            if self.receive_mesh(actor.regional_mesh.as_mut(), &bytes, now) {
+            if self.receive_mesh(turn.parts().0.regional_mesh.as_mut(), &bytes, now) {
                 continue;
             }
             if super::super::regional_routing::recognizes(&bytes) {
                 if self.mesh_outbound.is_some()
-                    && let Some(routing) = &mut actor.regional_routing
+                    && let Some(routing) = &mut turn.parts().0.regional_routing
                 {
                     routing.enqueue(
                         mesh::Member {
@@ -1644,7 +1645,8 @@ impl Association {
                 continue;
             }
             if neighbor::recognizes(&bytes) {
-                if actor.regional_routing.is_none()
+                if turn.network().regional_routing.is_none()
+                    && let Some(actor) = turn.edge()
                     && let Some(declarations) = &self.declarations
                 {
                     match neighbor::decode(&bytes) {
@@ -1669,17 +1671,26 @@ impl Association {
                 continue;
             }
             if let Some(frame) = StandbyFrame::decode(&bytes) {
-                let _ =
-                    actor.receive_standby_control(session, frame, now, super::SystemTime::now());
+                if let Some(actor) = turn.edge() {
+                    let _ = actor.receive_standby_control(
+                        session,
+                        frame,
+                        now,
+                        super::SystemTime::now(),
+                    );
+                }
                 continue;
             }
             if let Some(frame) = HandoffFrame::decode(&bytes) {
-                if let Some(ack) = actor.receive_publisher_handoff(session, frame) {
+                if let Some(ack) = turn.receive_publisher_handoff(session, frame) {
                     let _ = self.lane.try_send(ack, expires_at);
                 }
                 continue;
             }
-            if direct_interest && let Some(assertions) = interest::decode(&bytes) {
+            if direct_interest
+                && let Some(assertions) = interest::decode(&bytes)
+                && let Some(actor) = turn.edge()
+            {
                 if let Some(wall) = interest::millis(super::SystemTime::now()) {
                     interests.extend(
                         assertions
@@ -1689,21 +1700,25 @@ impl Association {
                 }
                 continue;
             }
-            if actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+            if turn.network().receipt_ready() {
                 if let Some(budget) = super::target_demand::Budget::decode(&bytes) {
-                    actor.receive_wan_video_budget(self.network, budget, now);
+                    if let Some(actor) = turn.edge() {
+                        actor.receive_wan_video_budget(self.network, budget, now);
+                    }
                     continue;
                 }
                 if let Some(demand) = super::target_demand::Demand::decode(&bytes) {
-                    self.receive_target_demand(actor, demand, now);
+                    self.receive_target_demand(turn.network(), turn.io(), demand, now);
                     continue;
                 }
                 if let Some(demand) = media_repair::Demand::decode(&bytes) {
-                    self.receive_media_repair_demand(actor, demand, false, now);
+                    let (network, io) = turn.parts();
+                    self.receive_media_repair_demand(network, io, demand, false, now);
                     continue;
                 }
                 if let Some(refresh) = media_repair::Demand::decode_refresh(&bytes) {
-                    self.receive_media_repair_demand(actor, refresh, true, now);
+                    let (network, io) = turn.parts();
+                    self.receive_media_repair_demand(network, io, refresh, true, now);
                     continue;
                 }
                 if let Some(demand) = media_repair::Ready::read_demand(&bytes) {
@@ -1712,24 +1727,26 @@ impl Association {
                 }
             }
             if let Some(scope) = fabric_data::WanRepairReady::read_scope(&bytes) {
-                self.receive_wan_repair_ready(actor, scope, &bytes, now);
+                self.receive_wan_repair_ready(turn.parts().1, scope, &bytes, now);
                 continue;
             }
             if let Some(frame) = fabric_data::RepairFrame::decode(&bytes) {
-                self.receive_repair_control(actor, frame, now);
+                self.receive_repair_control(turn.parts().1, frame, now);
                 continue;
             }
             if let Some(frame) = fabric_data::Frame::decode(&bytes) {
                 match frame.action {
                     fabric_data::Action::Expect { .. } => {
-                        self.receive_data_expectation(actor, frame, now);
+                        self.receive_data_expectation(turn.parts().1, frame, now);
                     }
                     fabric_data::Action::Observed(_) => {
                         if let Some(observation) =
                             self.wan_publishers
                                 .data_observation(self.network, frame, now)
                         {
-                            actor.stage_publisher_data_observations(vec![observation]);
+                            turn.parts()
+                                .1
+                                .stage_publisher_data_observations(vec![observation]);
                         }
                     }
                 }
@@ -1746,7 +1763,7 @@ impl Association {
                         sampled = true;
                         *last_revision = revision.get();
                         tracing::debug!(?remote, revision, "WAN ownership pull received");
-                        self.start_ownership_image(actor, revision, now);
+                        self.start_ownership_image(turn, revision, now);
                     }
                     for frame in self.sender.respond(now, pull) {
                         if self.lane.try_send(frame, expires_at).is_err() {
@@ -1758,8 +1775,8 @@ impl Association {
                     if let Some((bytes, deadline)) = self.reader.receive(now, chunk)
                         && let Ok(image) = wire::decode_wan(&bytes)
                         && self.lane.is_ready()
-                        && actor.links.is_some()
-                        && actor
+                        && turn.io().links.is_some()
+                        && turn
                             .apply_ownership_snapshot(
                                 session,
                                 image.revision,
@@ -1770,7 +1787,7 @@ impl Association {
                             .is_ok()
                     {
                         let wan = image.wan;
-                        if let Some(links) = &mut actor.links
+                        if let Some(links) = &mut turn.parts().1.links
                             && links.accept_wan_retirements(self.network, &wan.retired)
                         {
                             self.sender.invalidate();
@@ -1796,7 +1813,9 @@ impl Association {
                 None => {}
             }
         }
-        if !interests.is_empty() {
+        if !interests.is_empty()
+            && let Some(actor) = turn.edge()
+        {
             actor.stage_publisher_interests(interests);
         }
     }
@@ -1808,13 +1827,13 @@ impl Association {
             .map(LinkTime)
     }
 
-    fn accepts_direct_interest(&self, actor: &ControllerActor) -> bool {
-        self.mesh_outbound.is_none() && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
+    fn accepts_direct_interest(&self, network: &super::super::PeerNetwork) -> bool {
+        self.mesh_outbound.is_none() && network.receipt_ready()
     }
 
     fn step(
         &mut self,
-        actor: &mut ControllerActor,
+        turn: &mut super::super::PeerTurn<'_, '_>,
         remote: (NodeId, NonZeroU64),
         last_revision: &mut u64,
         now: Instant,
@@ -1832,7 +1851,7 @@ impl Association {
         let session = if let Some(session) = self.session {
             session
         } else {
-            let session = match actor.open_ownership_peer(remote.0, remote.1, Some(self.network)) {
+            let session = match turn.open_ownership_peer(remote.0, remote.1, Some(self.network)) {
                 Ok(session) => session,
                 Err(error) => {
                     tracing::debug!(?remote, ?error, "WAN ownership open rejected");
@@ -1848,8 +1867,11 @@ impl Association {
         };
         // Renew live publisher demand and pull ownership before serving any
         // bulk traffic on the shared control lane.
-        self.wan_refresh.pull |= self.accepts_direct_interest(actor)
-            && self.send_direct_interests(actor, expires_at, now);
+        if self.accepts_direct_interest(turn.network())
+            && let Some(actor) = turn.edge()
+        {
+            self.wan_refresh.pull |= self.send_direct_interests(actor, expires_at, now);
+        }
         let requested = self.wan_refresh.pull && now >= self.wan_refresh.pull_after;
         let restart = requested || (now >= self.refresh && !self.reader.pending(now));
         if self.reader.send_pull(now, restart, |frame| {
@@ -1862,7 +1884,9 @@ impl Association {
         if self.awaiting_wan_refresh {
             // Existing media can drain on its bounded leases, but an expired
             // receive must not be re-advertised on the replacement stream.
-            self.local_wan_receipts = actor
+            self.local_wan_receipts = turn
+                .parts()
+                .1
                 .links
                 .as_mut()
                 .map_or_else(Box::default, |links| links.wan_offers(self.network));
@@ -1875,40 +1899,63 @@ impl Association {
                 node: remote.0,
                 generation: remote.1,
             });
-            super::relay::reconcile_wan_receives(
-                actor,
-                self.network,
+            let image = super::relay::RemoteMediaImage {
+                peer: self.network,
                 session,
                 regional_peer,
-                sources,
-                now,
-            );
+                remote: sources,
+            };
+            match turn {
+                super::super::PeerTurn::Edge(actor) => super::relay::reconcile_wan_receives(
+                    actor.network,
+                    actor.peer,
+                    image,
+                    now,
+                    Some(&actor.lifecycle),
+                ),
+                super::super::PeerTurn::Transit(_) => {
+                    let (network, io) = turn.parts();
+                    super::relay::reconcile_wan_receives(network, io, image, now, None);
+                }
+            }
             let acknowledged = self
                 .remote_wan
                 .as_ref()
                 .map(|(deadline, image)| (*deadline, image.routes.as_ref()));
-            self.wan_publishers.step(
-                actor,
-                self.network,
-                &self.local_wan_sources,
-                acknowledged,
-                now,
-            );
-            self.wan_transit.step(
-                actor,
-                self.network,
-                &self.exports,
-                &self.local_wan_sources,
-                acknowledged,
-                now,
-            );
-            if actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
-                actor.drive_wan_target_demands(self.network, &self.lane, self.epoch, now);
+            if let Some(actor) = turn.edge() {
+                self.wan_publishers.step(
+                    actor,
+                    self.network,
+                    &self.local_wan_sources,
+                    acknowledged,
+                    now,
+                );
+            }
+            let trusted = turn.network().receipt_ready();
+            let (_, io) = turn.parts();
+            if let Some(links) = &mut io.links {
+                let desired = wan_transit::acknowledged_relays(
+                    &self.exports,
+                    &self.local_wan_sources,
+                    acknowledged.filter(|_| trusted),
+                    now,
+                );
+                self.wan_transit.reconcile(
+                    links,
+                    &io.fabric_owners,
+                    self.network,
+                    desired,
+                    now,
+                    false,
+                );
+            }
+            if trusted {
+                turn.drive_wan_target_demands(self.network, &self.lane, self.epoch, now);
                 self.media_receives
-                    .flush(actor, &self.lane, self.epoch, now, expires_at);
+                    .flush(turn.parts().1, &self.lane, self.epoch, now, expires_at);
                 self.media_repairs.flush(now, |parent, ready, located| {
                     self.wan_repairs.start(
-                        actor,
+                        turn.parts().1,
                         self.network,
                         parent,
                         ready.send_permit(),
@@ -1917,8 +1964,10 @@ impl Association {
                     );
                 });
             }
-            self.wan_repairs.step(actor, now);
-            let offers = actor
+            self.wan_repairs.step(turn.parts().1, now);
+            let offers = turn
+                .parts()
+                .1
                 .links
                 .as_mut()
                 .map_or_else(Box::default, |links| links.wan_offers(self.network));
@@ -1951,25 +2000,30 @@ impl Association {
             }
         }
         self.flush_repair_lookups(now, expires_at);
-        self.flush_data_expectations(actor, now, expires_at);
-        self.flush_repair_interests(actor, now, expires_at);
-        self.flush_ownership_image(actor, now);
-        if let Some(offer) = actor.publisher_handoffs.offer(remote, now) {
+        self.flush_data_expectations(turn.io(), now, expires_at);
+        self.flush_repair_interests(turn.parts().1, now, expires_at);
+        self.flush_ownership_image(turn, now);
+        if let Some(offer) = turn.parts().0.publisher_handoffs.offer(remote, now) {
             let _ = self.lane.try_send(offer, expires_at);
         }
-        if !actor.standby_outbox.is_empty()
-            && let Some(Authority::Provisioned(trust)) = &actor.receipt_trust
-            && actor.provisioned_claim_views_ready(trust, now)
+        if let Some(actor) = turn.edge()
+            && !actor.standby_outbox.is_empty()
+            && let Some(Authority::Provisioned(trust)) = &actor.network.receipt_trust
+            && actor.network.provisioned_claim_views_ready(trust, now)
         {
             actor
                 .standby_outbox
                 .send(&self.lane, expires_at, &mut self.standby_cursor);
         }
-        self.drain_control(actor, remote, session, last_revision, now);
-        if actor.regional_routing.is_none() {
+        self.drain_control(turn, remote, session, last_revision, now);
+        if turn.network().regional_routing.is_none()
+            && let Some(actor) = turn.edge()
+        {
             self.drive_catalog_reads(actor, remote, expires_at, now);
         }
-        if let Some(exchange) = &mut self.declarations {
+        if let Some(exchange) = &mut self.declarations
+            && let Some(actor) = turn.edge()
+        {
             let desired = actor
                 .catalog
                 .declaration_rooms(actor)
@@ -1997,11 +2051,11 @@ impl Association {
                 now,
             );
         }
-        self.flush_mesh(actor.regional_mesh.as_ref(), expires_at, now);
+        self.flush_mesh(turn.network().regional_mesh.as_ref(), expires_at, now);
     }
 }
 
-impl ControllerActor {
+impl ControllerActor<'_> {
     #[cfg(test)]
     pub(in crate::control::controller) fn install_catalog_fixture(
         &mut self,
@@ -2011,6 +2065,7 @@ impl ControllerActor {
         now: Instant,
     ) {
         let network = self
+            .peer
             .links
             .get_or_insert_with(|| {
                 crate::control::link::Links::new(
@@ -2036,9 +2091,11 @@ impl ControllerActor {
         association.lease = AssociationLease::new(now, Duration::from_secs(60));
         association.session = Some(self.open_ownership_peer(remote.0, remote.1, None).unwrap());
         peer.association = Some(association);
-        self.provisioned_peers.push(peer);
+        self.network.provisioned_peers.push(peer);
     }
+}
 
+impl super::super::PeerNetwork {
     pub(crate) fn add_provisioned_peer(
         &mut self,
         spec: ProvisionedPeer,
@@ -2157,11 +2214,11 @@ impl ControllerActor {
         Ok(())
     }
 
-    pub(in crate::control) fn admit_ownership_boot(
+    fn install_ownership_boot(
         &mut self,
         admission: AdmittedBoot,
         now: Instant,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<Association>> {
         let boot = admission.into_session();
         let peer = self
             .provisioned_peers
@@ -2176,7 +2233,7 @@ impl ControllerActor {
         };
         let generation = boot.peer.generation;
         if generation < peer.remote.1 {
-            return Ok(());
+            return Ok(None);
         }
         let mut superseded = None;
         if generation > peer.remote.1 {
@@ -2198,7 +2255,24 @@ impl ControllerActor {
         media.peer = Some(credentials.pin(boot.media_leaf));
         *lane = boot.control.is_ready().then_some(boot.control);
         peer.next_step = now;
-        if let Some(old) = superseded {
+        Ok(superseded)
+    }
+}
+
+impl ControllerActor<'_> {
+    #[cfg(test)]
+    pub(in crate::control) fn drive_provisioned_peers(&mut self, now: Instant) {
+        super::super::PeerTurn::Edge(self).drive_provisioned_peers(now);
+    }
+}
+
+impl super::super::PeerTurn<'_, '_> {
+    pub(in crate::control) fn admit_ownership_boot(
+        &mut self,
+        admission: AdmittedBoot,
+        now: Instant,
+    ) -> anyhow::Result<()> {
+        if let Some(old) = self.parts().0.install_ownership_boot(admission, now)? {
             if let Some(session) = old.session {
                 let _ = self.close_ownership_peer(session);
             }
@@ -2208,10 +2282,37 @@ impl ControllerActor {
     }
 
     pub(in crate::control) fn drive_provisioned_peers(&mut self, now: Instant) {
-        if !self.standby_outbox.is_empty() {
-            self.refresh_standby_outbox(now, super::SystemTime::now());
+        match self {
+            Self::Edge(actor) => {
+                if !actor.standby_outbox.is_empty() {
+                    actor.refresh_standby_outbox(now, super::SystemTime::now());
+                }
+                actor
+                    .network
+                    .reconcile_topology(actor.peer, Some(&actor.lifecycle), now);
+            }
+            Self::Transit(_) => {
+                let (network, io) = self.parts();
+                network.reconcile_topology(io, None, now);
+            }
         }
-        let mut peers = std::mem::take(&mut self.provisioned_peers);
+        let mut peers = std::mem::take(&mut self.parts().0.provisioned_peers);
+        for peer in &mut peers {
+            peer.step(self, now);
+        }
+        self.parts().0.provisioned_peers = peers;
+        self.drive_regional_routing(now);
+    }
+}
+
+impl super::super::PeerNetwork {
+    fn reconcile_topology(
+        &mut self,
+        io: &mut PeerIo,
+        local: Option<&crate::control::lifecycle::TrackLifecycle>,
+        now: Instant,
+    ) {
+        let peers = &mut self.provisioned_peers;
         if let Some(mesh) = &mut self.regional_mesh {
             mesh.reconcile(
                 peers
@@ -2221,15 +2322,6 @@ impl ControllerActor {
                 now,
             );
         }
-        self.reconcile_wan_transit(&mut peers, now);
-        for peer in &mut peers {
-            peer.step(self, now);
-        }
-        self.provisioned_peers = peers;
-        self.drive_regional_routing(now);
-    }
-
-    fn reconcile_wan_transit(&mut self, peers: &mut [Peer], now: Instant) {
         let is_router = self
             .regional_mesh
             .as_ref()
@@ -2238,9 +2330,15 @@ impl ControllerActor {
             return;
         }
         let mut desired = HashSet::new();
-        if let Some(links) = &mut self.links {
-            links.reap();
-        }
+        let previous: HashSet<_> = io
+            .links
+            .as_mut()
+            .map(|links| {
+                links.reap();
+                links.provisioned_transits().collect()
+            })
+            .unwrap_or_default();
+        let mut available = super::relay::LIMIT.saturating_sub(previous.len());
         for index in 0..peers.len() {
             let (before, rest) = peers.split_at_mut(index);
             let [child, after @ ..] = rest else { break };
@@ -2295,25 +2393,33 @@ impl ControllerActor {
                         }
                     }
                     let publication = source.publisher.publication;
-                    let Some(canonical) = self.lifecycle.ingress_peer(source.room, publication)
+                    let Some((key, fact)) = self
+                        .observations
+                        .session_facts(session, now)
+                        .find(|(key, fact)| source.matches_fact(**key, fact))
                     else {
                         continue;
                     };
-                    let Some((key, fact)) =
-                        self.peer_ownership
-                            .session_facts(session, now)
-                            .find(|(key, fact)| {
-                                source.matches_fact(**key, fact)
-                                    && (canonical == network
-                                        || (regional
-                                            && self
-                                                .peer_ownership
-                                                .network_fact(canonical, **key, now)
-                                                == Some(*fact)))
-                            })
-                    else {
+                    let Some(selected) = io.links.as_ref().and_then(|links| {
+                        super::relay::selected_wan_ingress(
+                            &self.observations,
+                            self.receipt_trust.as_ref(),
+                            links,
+                            *key,
+                            source,
+                            local,
+                            now,
+                        )
+                    }) else {
                         continue;
                     };
+                    let canonical = selected.upstream;
+                    if canonical != network
+                        && (!regional
+                            || self.observations.network_fact(canonical, *key, now) != Some(fact))
+                    {
+                        continue;
+                    }
                     let mut ad = wan_transit::Advertisement {
                         source,
                         endpoint: (*key, fact.clone()),
@@ -2348,36 +2454,33 @@ impl ControllerActor {
                                 now < *until
                                     && image.routes.iter().any(|&ack| ad.source.matches_ack(ack))
                             }));
-                    let lease = WanTransitLease {
+                    let ingress = TransitIngress {
+                        shard: wan_transit::SHARD,
                         room: source.room,
                         source: PublicationSource {
                             publication,
                             publisher: source.publisher.connection,
                         },
-                        upstream: canonical,
+                        peer: canonical,
+                        reverse: publication.kind() == crate::entity::TrackKind::Video,
+                        kind: TransitKind::Provisioned,
                     };
+                    let installed = previous.contains(&ingress);
                     if demanded
-                        && desired.insert(lease)
-                        && let Some(outcome) = self.lifecycle.apply_wan_transit_lease(
-                            lease,
-                            Some(wan_transit::SHARD),
-                            &self.core.registry,
-                            now,
-                        )
+                        && (installed || available != 0)
+                        && !selected.routed
+                        && selected.source == ingress.source
+                        && desired.insert(ingress)
+                        && !installed
+                        && io.set_transit(ingress, true)
                     {
-                        self.publish_track_lifecycle(outcome);
+                        available -= 1;
                     }
-                    if let Some((input, expires)) = demanded
-                        .then(|| {
-                            self.links.as_ref()?.wan_transit_input(
-                                network,
-                                source,
-                                wan_transit::SHARD,
-                                false,
-                                now,
-                            )
-                        })
-                        .flatten()
+                    if demanded
+                        && let Some(links) = io.links.as_ref()
+                        && links.has_transit(ingress)
+                        && let Some((input, expires)) =
+                            links.wan_transit_input(network, source, wan_transit::SHARD, false, now)
                     {
                         let expires = expires.min(ad.expires);
                         exports.push(wan_transit::Export {
@@ -2415,24 +2518,18 @@ impl ControllerActor {
             outbound.transit_advertisements = advertisements;
             outbound.exports = exports;
         }
-        let mut retired: Vec<_> = self
-            .lifecycle
-            .wan_transit_demands()
-            .filter(|demand| !desired.contains(demand))
+        let mut retired: Vec<_> = previous
+            .into_iter()
+            .filter(|ingress| !desired.contains(ingress))
             .collect();
-        retired.sort_by_key(|lease| {
+        retired.sort_by_key(|ingress| {
             (
-                super::relay::Key::new(lease.room, lease.source.publication, false),
-                lease.upstream.epoch(),
+                super::relay::Key::new(ingress.room, ingress.source.publication, false),
+                ingress.peer.epoch(),
             )
         });
-        for lease in retired {
-            if let Some(outcome) =
-                self.lifecycle
-                    .apply_wan_transit_lease(lease, None, &self.core.registry, now)
-            {
-                self.publish_track_lifecycle(outcome);
-            }
+        for ingress in retired {
+            io.set_transit(ingress, false);
         }
     }
 }

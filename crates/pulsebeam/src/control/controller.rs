@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    future::{Future, poll_fn},
+    future::Future,
     io,
     pin::Pin,
     task::{Context, Poll},
@@ -54,7 +54,6 @@ use pulsebeam_core::auth::{
 use pulsebeam_proto::state::CloseReason;
 use pulsebeam_queue as mailbox;
 use pulsebeam_rtc::LocalCandidate;
-use pulsebeam_runtime::sync::CancellationToken;
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
@@ -90,6 +89,20 @@ pub(super) const fn whep_reference(kind: crate::entity::TrackKind) -> Option<u64
 pub(crate) enum OwnershipMode {
     Unavailable,
     Standalone,
+}
+
+impl OwnershipMode {
+    fn receipt_trust(
+        self,
+        entropy: &mut pulsebeam_runtime::rand::Rng,
+    ) -> Option<ownership::receipt::Authority> {
+        match self {
+            Self::Unavailable => None,
+            Self::Standalone => Some(ownership::receipt::Authority::Local(Box::new(
+                ownership::receipt::StandaloneTrust::new(entropy),
+            ))),
+        }
+    }
 }
 
 const AUTHORIZATION_TIMER_HORIZON: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -286,33 +299,6 @@ pub enum ControllerCommand {
         PatchParticipant,
         oneshot::Sender<Result<PatchParticipantReply, ControllerError>>,
     ),
-}
-
-impl ControllerCommand {
-    fn requires_edge(&self) -> bool {
-        match self {
-            Self::Admission(_)
-            | Self::PublisherHandoff(_)
-            | Self::StandbyControl(_)
-            | Self::CreateParticipant(..)
-            | Self::DeleteParticipant(_)
-            | Self::DeleteSdpResource(_)
-            | Self::DeleteNative(..)
-            | Self::ReplaceAuthorization(..)
-            | Self::PatchParticipant(..) => true,
-            Self::OpenLink(_)
-            | Self::InspectLinks(_)
-            | Self::InspectMediaProtection { .. }
-            | Self::DrainMediaRelay { .. }
-            | Self::LinkDestinations(_)
-            | Self::CloseLink(_)
-            | Self::BindLinkReceive(_)
-            | Self::BindLinkReverse(_)
-            | Self::UnbindLinkSend(_)
-            | Self::UnbindLinkReceive(_)
-            | Self::PeerOwnership(_) => false,
-        }
-    }
 }
 
 pub struct AdmissionCommand(AdmissionAction);
@@ -866,10 +852,14 @@ impl NativeReadyLane {
     }
 }
 
-pub struct ControllerActor {
-    links: Option<super::link::Links>,
+mod fabric_runtime;
+use fabric_runtime::PeerTurn;
+pub(crate) use fabric_runtime::{FabricRuntime, PeerNetwork};
+
+pub struct ControllerActor<'fabric> {
+    network: &'fabric mut PeerNetwork,
+    pub(super) peer: &'fabric mut super::peer_io::PeerIo,
     fabric_workers: Option<super::fabric_workers::FabricWorkers>,
-    fabric_owners: Vec<crate::shard::fabric_owner::FabricOwnerSender>,
     router: crate::control::router::ShardRouter,
     core: ControllerCore,
     rtc_admissions: Option<placement::Admissions>,
@@ -879,10 +869,6 @@ pub struct ControllerActor {
     clock: crate::clock::WallAnchor,
     cluster_id: u16,
     node_id: u16,
-    updates: Vec<crate::shard_update::ShardUpdateWriter>,
-    update_touched: Vec<bool>,
-    pending_updates: VecDeque<ShardId>,
-    update_queued: Vec<bool>,
     egress_ready: bool,
     lifecycle: TrackLifecycle,
     command_backlog: CommandBacklog,
@@ -899,14 +885,7 @@ pub struct ControllerActor {
     quic_authority: Option<(String, u16)>,
     quic_routes: Option<crate::quic_routes::QuicRoutes>,
     quic_bootstraps: Vec<crate::socket_ingress::SocketAddress>,
-    peer_ownership: ownership::observations::Observations,
-    peer_selections: peer_ownership::Selections,
-    provisioned_peers: Vec<peer_ownership::provisioned::Peer>,
-    regional_mesh: Option<crate::cluster::mesh::Exchange>,
-    regional_routing: Option<regional_routing::Routing>,
     ownership_entropy: pulsebeam_runtime::rand::Rng,
-    receipt_trust: Option<ownership::receipt::Authority>,
-    publisher_handoffs: publisher_handoffs::PublisherHandoffs,
     standby_outbox: standby_egress::Outbox,
     delivery_budget: creation::DeliveryBudget,
     steering: Option<Box<dyn Steering>>,
@@ -926,55 +905,15 @@ pub struct ControllerActor {
     native_deadlines: BTreeSet<(pulsebeam_runtime::time::Instant, ConnectionId)>,
 }
 
-impl ControllerActor {
-    pub(crate) fn set_links(
-        &mut self,
-        links: pulsebeam_link::LinkControl<crate::shard::worker::ShardFrame>,
-        ports: Vec<pulsebeam_link::PortId>,
-        origin: pulsebeam_runtime::time::Instant,
-    ) {
-        self.links = Some(super::link::Links::new(links, ports, origin));
-    }
-
-    pub(crate) fn set_link_node(&mut self, node: log::RelayNode) {
-        if let Some(links) = &mut self.links {
-            links.set_node(node);
-        }
-    }
-
-    pub(crate) fn set_link_host(
-        &mut self,
-        host: pulsebeam_queue::Sender<crate::link::host::Command>,
-        node: log::RelayNode,
-    ) {
-        if let Some(links) = &mut self.links {
-            links.set_node(node);
-            links.set_host(host);
-        }
-    }
-
+impl<'fabric> ControllerActor<'fabric> {
     pub(crate) fn for_edge(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
         shard_contexts: Vec<ShardContext>,
         candidates: Vec<LocalCandidate>,
-        updates: Vec<crate::shard_update::ShardUpdateWriter>,
+        fabric: &'fabric mut FabricRuntime,
     ) -> Self {
         let core = ControllerCore::with_shards(shard_contexts.len());
-        Self::new(ownership_entropy, shard_contexts, candidates, core, updates)
-    }
-
-    pub(crate) fn for_peer(
-        ownership_entropy: pulsebeam_runtime::rand::Rng,
-        shard_contexts: Vec<ShardContext>,
-        updates: Vec<crate::shard_update::ShardUpdateWriter>,
-    ) -> Self {
-        Self::new(
-            ownership_entropy,
-            shard_contexts,
-            Vec::new(),
-            ControllerCore::for_peer(),
-            updates,
-        )
+        Self::new(ownership_entropy, shard_contexts, candidates, core, fabric)
     }
 
     fn new(
@@ -982,20 +921,18 @@ impl ControllerActor {
         shard_contexts: Vec<ShardContext>,
         candidates: Vec<LocalCandidate>,
         core: ControllerCore,
-        updates: Vec<crate::shard_update::ShardUpdateWriter>,
+        fabric: &'fabric mut FabricRuntime,
     ) -> Self {
+        let (network, peer) = fabric.parts();
         let shard_count = shard_contexts.len();
-        debug_assert_eq!(updates.len(), shard_count);
-        let native_ready = core
-            .registry
-            .has_local_authority()
-            .then(NativeReadyLane::new);
+        debug_assert_eq!(peer.updates.len(), shard_count);
+        let lifecycle = TrackLifecycle::new(peer.sequence.clone());
+        let native_ready = Some(NativeReadyLane::new());
         let (renewal_tx, renewal_rx) = pulsebeam_runtime::sync::mpsc::channel(MAX_PENDING_RENEWALS);
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         Self {
-            links: None,
+            peer,
             fabric_workers: None,
-            fabric_owners: Vec::new(),
             router: crate::control::router::ShardRouter::new(shard_contexts),
             core,
             rtc_admissions: None,
@@ -1005,12 +942,8 @@ impl ControllerActor {
             clock: crate::clock::WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now()),
             cluster_id: 0,
             node_id: 0,
-            update_touched: vec![false; shard_count],
-            pending_updates: VecDeque::new(),
-            update_queued: vec![false; shard_count],
             egress_ready: false,
-            updates,
-            lifecycle: TrackLifecycle::new(),
+            lifecycle,
             command_backlog: CommandBacklog::new(shard_count),
             authorization_expiries: BTreeSet::new(),
             key_registry: None,
@@ -1025,14 +958,8 @@ impl ControllerActor {
             quic_authority: None,
             quic_routes: None,
             quic_bootstraps: Vec::new(),
-            peer_ownership: peer_ownership::new_observations(),
-            peer_selections: peer_ownership::Selections::default(),
-            provisioned_peers: Vec::new(),
-            regional_mesh: None,
-            regional_routing: None,
+            network,
             ownership_entropy,
-            receipt_trust: None,
-            publisher_handoffs: publisher_handoffs::PublisherHandoffs::default(),
             standby_outbox: standby_egress::Outbox::default(),
             delivery_budget: creation::DeliveryBudget::new(),
             steering: None,
@@ -1060,11 +987,6 @@ impl ControllerActor {
             })
             .tx
             .clone()
-    }
-
-    #[cfg(feature = "sim")]
-    pub(crate) fn set_sim_ownership_peer(&mut self, peer: ownership::sim::SimOwnershipPeer) {
-        self.receipt_trust = Some(ownership::receipt::Authority::Local(peer.trust()));
     }
 
     pub(crate) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
@@ -1102,20 +1024,9 @@ impl ControllerActor {
         self.quic_bootstraps = bootstraps;
     }
 
-    pub(crate) fn set_publisher_handoff_store(
-        &mut self,
-        store: crate::cluster::handoff::Store,
-    ) -> anyhow::Result<()> {
-        self.publisher_handoffs.set_store(store)
-    }
-
-    pub(crate) fn set_ownership_mode(&mut self, mode: OwnershipMode) {
-        self.receipt_trust = match mode {
-            OwnershipMode::Unavailable => None,
-            OwnershipMode::Standalone => Some(ownership::receipt::Authority::Local(Box::new(
-                ownership::receipt::StandaloneTrust::new(&mut self.ownership_entropy),
-            ))),
-        };
+    #[cfg(test)]
+    fn set_ownership_mode(&mut self, mode: OwnershipMode) {
+        self.network.receipt_trust = mode.receipt_trust(&mut self.ownership_entropy);
     }
 
     pub(crate) fn set_rtc_admissions(
@@ -1154,104 +1065,6 @@ impl ControllerActor {
         steering.pin_socket_affinity(source, destination, shard);
     }
 
-    pub(crate) async fn run(
-        mut self,
-        mut command_rx: mailbox::Receiver<ControllerCommand>,
-        mut shard_event_rx: mailbox::Receiver<ShardEventMessage>,
-        shutdown: CancellationToken,
-    ) {
-        let mut poll_interval = pulsebeam_runtime::time::interval(SHARD_LOAD_POLL_INTERVAL);
-        poll_interval.set_missed_tick_behavior(pulsebeam_runtime::time::MissedTickBehavior::Skip);
-
-        describe_controller_metrics();
-
-        loop {
-            let authorization_deadline = self
-                .authorization_expiries
-                .first()
-                .map(|work| work.deadline)
-                .into_iter()
-                .chain(self.native_deadlines.first().map(|(deadline, _)| *deadline))
-                .chain(self.peer_ownership.deadline())
-                .chain(self.peer_selections.deadline())
-                .chain(self.quic_placements.deadline())
-                .chain(
-                    self.provisioned_peers
-                        .iter()
-                        .map(peer_ownership::provisioned::Peer::deadline),
-                )
-                .min();
-            let maintenance_due = if self.has_ready_egress() {
-                false
-            } else {
-                let trusted = self
-                    .receipt_trust
-                    .as_ref()
-                    .is_some_and(ownership::receipt::Authority::ready);
-                pulsebeam_runtime::select! {
-                    biased;
-                    _ = shutdown.cancelled() => break,
-                    _ = pulsebeam_runtime::time::sleep_until(
-                        authorization_deadline.unwrap_or_else(pulsebeam_runtime::time::Instant::now)
-                    ), if authorization_deadline.is_some() => false,
-                    true = shard_event_rx.readable() => false,
-                    true = async {
-                        match &mut self.native_ready {
-                            Some(lane) => lane.rx.readable().await,
-                            None => false,
-                        }
-                    } => false,
-                    (endpoint, target, applied) = poll_fn(|cx| {
-                        self.retiring_transports.next_local_cutoff(Some(cx)).map_or(Poll::Pending, Poll::Ready)
-                    }) => {
-                        self.observe_local_transport_cutoff(endpoint, target, applied);
-                        false
-                    },
-                    () = poll_fn(|cx| {
-                        if self.rtc_settlements.values_mut().any(|receipt| Pin::new(receipt).poll(cx).is_ready()) {
-                            Poll::Ready(())
-                        } else {
-                            Self::poll_materializations(&mut self.materializations, cx)
-                        }
-                    }) => false,
-                    () = poll_fn(|cx| {
-                        let links = &mut self.links;
-                        let now = pulsebeam_runtime::time::Instant::now();
-                        if links.as_mut().is_some_and(|links| links.poll_ready(cx).is_ready())
-                            || self.provisioned_peers.iter_mut().any(|peer| {
-                                peer.poll_control(cx).is_ready() || (trusted && links.as_mut()
-                                    .is_some_and(|links| peer.poll_target_samples(links, now, cx)))
-                            })
-                        {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    }) => false,
-                    Some(bytes) = self.deletion_rx.recv() => {
-                        self.release_deletion(bytes);
-                        false
-                    },
-                    result = self.publisher_handoffs.wait_for_write() => {
-                        self.publisher_handoffs.complete_write(result);
-                        false
-                    },
-                    Some(result) = self.renewal_rx.recv() => {
-                        self.finish_renewal(result);
-                        false
-                    },
-                    _ = poll_interval.tick() => true,
-                    true = command_rx.readable() => false,
-                }
-            };
-
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::wait_controller_stall().await;
-
-            self.tick(&mut command_rx, &mut shard_event_rx, maintenance_due);
-        }
-    }
-
     fn tick(
         &mut self,
         command_rx: &mut mailbox::Receiver<ControllerCommand>,
@@ -1265,31 +1078,11 @@ impl ControllerActor {
             };
             self.release_deletion(bytes);
         }
-        let edge_enabled = self.core.registry.has_local_authority();
-        if edge_enabled {
-            self.quic_placements.expire(started, API_COMMAND_BUDGET);
-            self.expire_authorizations(started, SystemTime::now());
-        }
-        self.expire_peer_sources(started);
-        self.drive_regional_boots(started);
-        self.drive_provisioned_peers(started);
-        if edge_enabled {
-            self.advance_materializations();
-        }
-        if let Some(links) = &mut self.links {
-            links.reap();
-            let feedback = links.take_ready_feedback();
-            if !feedback.is_empty() {
-                let generation = self.lifecycle.next_generation();
-                for (shard, update) in feedback {
-                    if let Some(writer) = self.updates.get_mut(shard.index()) {
-                        writer.stage_local_feedback(generation, update);
-                        self.mark_update_touched(shard);
-                    }
-                }
-                self.publish_staged();
-            }
-        }
+        self.quic_placements.expire(started, API_COMMAND_BUDGET);
+        self.expire_authorizations(started, SystemTime::now());
+        PeerTurn::Edge(self).advance(started);
+        self.advance_materializations();
+        self.peer.reap_feedback();
         let mut shard_events: usize = 0;
         for _ in 0..SHARD_EVENT_BUDGET {
             let Ok(event) = shard_event_rx.try_recv() else {
@@ -1301,9 +1094,7 @@ impl ControllerActor {
         self.record_budget_hit("shard_events", shard_events, SHARD_EVENT_BUDGET);
 
         if maintenance_due {
-            if edge_enabled {
-                self.ownership.expire(started, API_COMMAND_BUDGET);
-            }
+            self.ownership.expire(started, API_COMMAND_BUDGET);
             self.router.poll_loads();
         }
 
@@ -1319,13 +1110,11 @@ impl ControllerActor {
         }
         self.record_budget_hit("api_commands", commands, API_COMMAND_BUDGET);
 
-        if edge_enabled {
-            self.service_native_connections();
-            let mut catalog = std::mem::take(&mut self.catalog);
-            catalog.service(self);
-            self.catalog = catalog;
-            self.advance_incarnation_cutoffs();
-        }
+        self.service_native_connections();
+        let mut catalog = std::mem::take(&mut self.catalog);
+        catalog.service(self);
+        self.catalog = catalog;
+        self.advance_incarnation_cutoffs();
         let commands_ready = self.flush_command_backlog();
         let updates_ready = self.flush_update_backlogs();
         self.egress_ready = commands_ready || updates_ready;
@@ -1333,9 +1122,9 @@ impl ControllerActor {
     }
 
     fn process_command(&mut self, command: ControllerCommand) -> Option<RequiredAction> {
-        if command.requires_edge() && !self.core.registry.has_local_authority() {
+        let Err(command) = PeerTurn::Edge(self).process_transport_command(command) else {
             return None;
-        }
+        };
         match command {
             ControllerCommand::LinkDestinations(command) => {
                 let ingress = self.lifecycle.ingress_peer(command.room, command.track);
@@ -1345,7 +1134,8 @@ impl ControllerActor {
                         .network_source(command.room, command.track, &self.core.registry)
                         .is_some()
                 {
-                    self.links
+                    self.peer
+                        .links
                         .as_mut()
                         .ok_or(pulsebeam_link::BindError::Closed)
                         .map(|links| links.destinations(command.track, ingress))
@@ -1355,22 +1145,18 @@ impl ControllerActor {
                 let _ = command.reply.send(result);
                 None
             }
-            ControllerCommand::InspectLinks(reply) => {
-                if let Some(links) = &self.links {
-                    links.inspect(reply);
-                } else {
-                    let _ = reply.send(Err(pulsebeam_link::LinkError::Closed));
-                }
-                None
-            }
             ControllerCommand::InspectMediaProtection {
                 room,
                 publication,
                 reply,
             } => {
-                let protected = self.regional_routing.as_ref().is_some_and(|routing| {
-                    routing.protected_media(self, room, publication, Instant::now())
-                });
+                let protected = self
+                    .network
+                    .regional_routing
+                    .as_ref()
+                    .is_some_and(|routing| {
+                        routing.protected_media(self, room, publication, Instant::now())
+                    });
                 let _ = reply.send(protected);
                 None
             }
@@ -1380,85 +1166,31 @@ impl ControllerActor {
                 relay: (node, generation),
                 reply,
             } => {
-                let drained = self.regional_routing.take().is_some_and(|mut routing| {
-                    let result = routing.drain_media_relay(
-                        self,
-                        room,
-                        publication,
-                        crate::cluster::mesh::Member { node, generation },
-                        Instant::now(),
-                    );
-                    self.regional_routing = Some(routing);
-                    result
-                });
+                let drained = self
+                    .network
+                    .regional_routing
+                    .take()
+                    .is_some_and(|mut routing| {
+                        let result = routing.drain_media_relay(
+                            self,
+                            room,
+                            publication,
+                            crate::cluster::mesh::Member { node, generation },
+                            Instant::now(),
+                        );
+                        self.network.regional_routing = Some(routing);
+                        result
+                    });
                 let _ = reply.send(drained);
                 None
             }
-            ControllerCommand::OpenLink(command) => {
-                let result = self
-                    .links
-                    .as_mut()
-                    .ok_or(pulsebeam_link::LinkError::Closed)
-                    .and_then(|links| links.open_peer(command.peer));
-                if let Err(Ok(peer)) = command.reply.send(result)
-                    && let Some(links) = &mut self.links
-                {
-                    let _ = links.close_peer(peer);
-                }
-                None
-            }
-            ControllerCommand::BindLinkReverse(command) => {
-                let result = self
-                    .links
-                    .as_mut()
-                    .ok_or(pulsebeam_link::BindError::Closed)
-                    .and_then(|links| {
-                        links.bind_admitted_ingress_reverse(
-                            command.shard,
-                            command.room,
-                            command.track,
-                            command.peer,
-                            command.address,
-                        )
-                    })
-                    .map(|(binding, reverse)| {
-                        let generation = self.lifecycle.next_generation();
-                        self.stage_network_feedback(generation, reverse);
-                        self.publish_staged();
-                        binding
-                    });
-                if let Err(Ok(binding)) = command.reply.send(result) {
-                    self.retire_network_send(binding);
-                }
-                None
-            }
-            ControllerCommand::UnbindLinkSend(command) => {
-                self.retire_network_send(command.0);
-                None
-            }
-            ControllerCommand::BindLinkReceive(command) => {
-                let result = self
-                    .links
-                    .as_mut()
-                    .ok_or(pulsebeam_link::BindError::Closed)
-                    .and_then(|links| links.bind_receive(command.peer, command.destinations));
-                if let Err(Ok(route)) = command.reply.send(result)
-                    && let Some(links) = &mut self.links
-                {
-                    links.unbind_receive(route.binding);
-                }
-                None
-            }
-            ControllerCommand::UnbindLinkReceive(binding) => {
-                if let Some(links) = &mut self.links {
-                    links.unbind_receive(binding);
-                }
-                None
-            }
-            ControllerCommand::CloseLink(peer) => {
-                self.close_link_peer(peer);
-                None
-            }
+            ControllerCommand::OpenLink(_)
+            | ControllerCommand::BindLinkReverse(_)
+            | ControllerCommand::UnbindLinkSend(_)
+            | ControllerCommand::BindLinkReceive(_)
+            | ControllerCommand::UnbindLinkReceive(_)
+            | ControllerCommand::CloseLink(_)
+            | ControllerCommand::InspectLinks(_) => unreachable!(),
             ControllerCommand::Admission(command) => {
                 self.process_admission(command, SystemTime::now());
                 None
@@ -1680,6 +1412,7 @@ impl ControllerActor {
         carrier: ownership::Carrier,
     ) -> Result<ownership::Proof, ControllerError> {
         if !self
+            .network
             .receipt_trust
             .as_ref()
             .is_some_and(ownership::receipt::Authority::ready)
@@ -1923,6 +1656,7 @@ impl ControllerActor {
         project: &AdmissionProjection<'_>,
     ) -> Result<OwnedPreparation, OwnedAdmissionError> {
         if !self
+            .network
             .receipt_trust
             .as_ref()
             .is_some_and(ownership::receipt::Authority::ready)
@@ -2077,7 +1811,7 @@ impl ControllerActor {
             successor_receipt,
         });
         if let Some(endpoint) = handoff_target {
-            self.publisher_handoffs.consume_target(endpoint);
+            self.network.publisher_handoffs.consume_target(endpoint);
         }
         Ok(OwnedPreparation::Start(ticket, Box::new(pending)))
     }
@@ -2137,6 +1871,7 @@ impl ControllerActor {
         use ownership::receipt::Error;
         let endpoint = endpoint.ok_or(ownership::Error::InvalidProof)?;
         let trust = self
+            .network
             .receipt_trust
             .as_deref()
             .ok_or(ControllerError::ServiceUnavailable)?;
@@ -2167,6 +1902,7 @@ impl ControllerActor {
     ) -> Result<(), ControllerError> {
         if owned.is_some()
             && !self
+                .network
                 .receipt_trust
                 .as_ref()
                 .is_some_and(ownership::receipt::Authority::ready)
@@ -2198,7 +1934,7 @@ impl ControllerActor {
         if let (Some(endpoint), Some(previous), Some(trust)) = (
             previous.endpoint(),
             previous.claim,
-            self.receipt_trust.as_deref_mut(),
+            self.network.receipt_trust.as_deref_mut(),
         ) && previous.lineage() != winner.lineage()
         {
             trust.retire(endpoint, previous);
@@ -2913,7 +2649,7 @@ impl ControllerActor {
         } = incarnation;
         self.publish_staged();
         let generation = self.lifecycle.next_generation();
-        let Some(update) = self.updates.get_mut(shard.index()) else {
+        let Some(update) = self.peer.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("materialization cleanup has no owning shard");
         };
         let target = RtcPredecessor {
@@ -2926,7 +2662,7 @@ impl ControllerActor {
         self.publish_staged();
         // Fence the completed removal before recycling the transport and its alias.
         let generation = self.lifecycle.next_generation();
-        let Some(update) = self.updates.get_mut(shard.index()) else {
+        let Some(update) = self.peer.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("materialization cutoff has no owning shard");
         };
         let removed = update.stage_transport_cutoff(generation, target);
@@ -3049,83 +2785,22 @@ impl ControllerActor {
 
     fn handle_shard_event(&mut self, (shard, event): ShardEventMessage) {
         match event {
-            ShardEvent::NetworkMediaRefresh(interest) => {
-                if interest.parent.destination.shard() != shard {
-                    return;
-                }
-                let now = pulsebeam_runtime::time::Instant::now();
-                if let Some(peer) = self
-                    .provisioned_peers
-                    .iter()
-                    .find(|peer| peer.matches_network(interest.parent.ingress.association))
-                {
-                    peer.request_media_refresh(*interest, now);
-                } else if let Some(routing) = &self.regional_routing {
-                    routing.request_border_media_refresh(*interest, now);
-                }
-            }
-            ShardEvent::NetworkMediaRepair(interest) => {
-                if interest.parent.destination.shard() != shard {
-                    return;
-                }
-                let now = Instant::now();
-                let alternate = self
-                    .regional_routing
-                    .as_ref()
-                    .and_then(|routing| routing.independent_media_repair(self, *interest, now));
-                for request in alternate.into_iter().chain([*interest]) {
-                    if let Some(peer) = self
-                        .provisioned_peers
-                        .iter_mut()
-                        .find(|peer| peer.matches_network(request.parent.ingress.association))
-                        && peer.request_media_repair(request, now)
-                    {
-                        break;
-                    }
-                }
-            }
-            ShardEvent::NetworkDataRepair(event) => {
-                use crate::route::fabric::network_repair::InterestEvent;
-                let network = match &*event {
-                    InterestEvent::Request(interest) | InterestEvent::Cancel(interest) => {
-                        interest.parent.ingress.association
-                    }
-                };
-                let Some(peer) = self
-                    .provisioned_peers
-                    .iter_mut()
-                    .find(|peer| peer.matches_network(network))
-                else {
-                    return;
-                };
-                let now = pulsebeam_runtime::time::Instant::now();
-                match *event {
-                    InterestEvent::Request(interest)
-                        if interest.parent.destination.shard() == shard
-                            && self.links.as_ref().is_some_and(|links| {
-                                links.allows_wan_repair_interest(interest, now)
-                            }) =>
-                    {
-                        peer.request_repair(interest, now);
-                    }
-                    InterestEvent::Cancel(interest)
+            event @ (ShardEvent::NetworkMediaRefresh(_)
+            | ShardEvent::NetworkMediaRepair(_)
+            | ShardEvent::NetworkDataRepair(_)
+            | ShardEvent::PublisherDataExpectation(_)) => {
+                let alternate = match &event {
+                    ShardEvent::NetworkMediaRepair(interest)
                         if interest.parent.destination.shard() == shard =>
                     {
-                        peer.cancel_repair(interest, now);
+                        self.network.regional_routing.as_ref().and_then(|routing| {
+                            routing.independent_media_repair(self, **interest, Instant::now())
+                        })
                     }
-                    _ => {}
-                }
-            }
-            ShardEvent::PublisherDataExpectation(expectation) => {
-                let now = pulsebeam_runtime::time::Instant::now();
-                if let Some(peer) = self
-                    .provisioned_peers
-                    .iter()
-                    .find(|peer| peer.matches_network(expectation.route.next.peer))
-                    && peer.allows_wan_data_expectation(&expectation, now)
-                {
-                    peer.send_publisher_data_expectation(expectation, now);
-                }
+                    _ => None,
+                };
+                self.network
+                    .handle_fabric_event(self.peer, (shard, event), alternate);
             }
             ShardEvent::LocalFabricRtpSourceReady {
                 meta,
@@ -3400,7 +3075,7 @@ impl ControllerActor {
                 }
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "retired", predecessor = %incarnation.connection, generation);
-                self.publisher_handoffs.cutoff_applied(incarnation);
+                self.network.publisher_handoffs.cutoff_applied(incarnation);
             } else if let Some(endpoint) = endpoint
                 && self.ownership.retirement_failed(retiring)
             {
@@ -3466,6 +3141,7 @@ impl ControllerActor {
             return;
         };
         let bytes = self
+            .peer
             .updates
             .len()
             .saturating_mul(
@@ -3480,13 +3156,14 @@ impl ControllerActor {
         let admitted = reference != 0
             && self.deletion_bytes.saturating_add(bytes) <= PENDING_NATIVE_DELETE_BYTES
             && !self
+                .peer
                 .updates
                 .iter()
                 .any(crate::shard_update::ShardUpdateWriter::is_closed)
-            && acks.try_reserve_exact(self.updates.len()).is_ok()
-            && affected.try_reserve_exact(self.updates.len()).is_ok();
+            && acks.try_reserve_exact(self.peer.updates.len()).is_ok()
+            && affected.try_reserve_exact(self.peer.updates.len()).is_ok();
         if admitted {
-            affected.resize(self.updates.len(), false);
+            affected.resize(self.peer.updates.len(), false);
         }
         self.publish_staged();
         let ordered = publication
@@ -3567,7 +3244,7 @@ impl ControllerActor {
                     );
                 };
                 acks.push(NativeCutoffReceipt::Ordered { target, applied });
-            } else if touched && let Some(writer) = self.updates.get_mut(index) {
+            } else if touched && let Some(writer) = self.peer.updates.get_mut(index) {
                 acks.push(NativeCutoffReceipt::Shard(writer.stage_cutoff(generation)));
                 self.mark_update_touched(writer_shard);
             }
@@ -3660,6 +3337,7 @@ impl ControllerActor {
             .filter(|work| work.matches_native(&verified, request.connection_id))
             .count();
         let bytes = self
+            .peer
             .updates
             .len()
             .saturating_mul(
@@ -3681,6 +3359,7 @@ impl ControllerActor {
                 work.matches_native(&verified, request.connection_id) && work.cutoffs.is_full()
             })
             || self
+                .peer
                 .updates
                 .iter()
                 .any(crate::shard_update::ShardUpdateWriter::is_closed)
@@ -3688,7 +3367,7 @@ impl ControllerActor {
             return Err(ControllerError::ServiceUnavailable);
         }
         let mut acks = Vec::new();
-        acks.try_reserve_exact(self.updates.len().saturating_add(pending))
+        acks.try_reserve_exact(self.peer.updates.len().saturating_add(pending))
             .map_err(|_| ControllerError::ServiceUnavailable)?;
         for work in &mut self.materializations {
             if work.matches_native(&verified, request.connection_id) {
@@ -3716,9 +3395,9 @@ impl ControllerActor {
         // Fence every writer: an old Location may already have teardown queued on a former shard.
         self.publish_staged();
         let generation = self.lifecycle.next_generation();
-        for (index, writer) in self.updates.iter_mut().enumerate() {
+        for (index, writer) in self.peer.updates.iter_mut().enumerate() {
             acks.push(NativeCutoffReceipt::Shard(writer.stage_cutoff(generation)));
-            if let Some(touched) = self.update_touched.get_mut(index) {
+            if let Some(touched) = self.peer.update_touched.get_mut(index) {
                 *touched = true;
             }
         }
@@ -3950,20 +3629,13 @@ impl ControllerActor {
     }
 }
 
-impl ControllerActor {
+impl ControllerActor<'_> {
     pub(crate) fn set_fabric_workers(
         &mut self,
         mesh: pulsebeam_fabric::media::worker::MediaMesh,
         workers: Vec<usize>,
     ) {
         self.fabric_workers = Some(super::fabric_workers::FabricWorkers::new(mesh, workers));
-    }
-
-    pub(crate) fn set_fabric_owners(
-        &mut self,
-        owners: Vec<crate::shard::fabric_owner::FabricOwnerSender>,
-    ) {
-        self.fabric_owners = owners;
     }
 
     fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
@@ -4009,14 +3681,14 @@ impl ControllerActor {
             }
         }
         for origin in demand.local_installs {
-            let Some(writer) = self.updates.get_mut(origin.origin.index()) else {
+            let Some(writer) = self.peer.updates.get_mut(origin.origin.index()) else {
                 pulsebeam_runtime::fatal!("publication install must target its source owner");
             };
             writer.stage_local_publication_install(generation, origin.source);
             self.mark_update_touched(origin.origin);
         }
         for holder in demand.mirror_installs {
-            let Some(writer) = self.updates.get_mut(holder.shard.index()) else {
+            let Some(writer) = self.peer.updates.get_mut(holder.shard.index()) else {
                 pulsebeam_runtime::fatal!("publication mirror must target its exact owner");
             };
             self.publication_holders.issue(holder, generation);
@@ -4025,27 +3697,20 @@ impl ControllerActor {
         }
         for ingress in demand.ingress {
             if let (Some(links), Some(writer)) = (
-                self.links.as_mut(),
-                self.updates.get_mut(ingress.shard.index()),
+                self.peer.links.as_mut(),
+                self.peer.updates.get_mut(ingress.shard.index()),
             ) && links.stage_wan_ingress_demand(ingress, generation, writer)
             {
                 self.mark_update_touched(ingress.shard);
             }
-        }
-        for (shard, transit) in demand.wan_transit {
-            let Some(writer) = self.updates.get_mut(shard.index()) else {
-                pulsebeam_runtime::fatal!("WAN transit demand must target its owning shard");
-            };
-            writer.stage_wan_transit(generation, transit.source, transit.enabled);
-            self.mark_update_touched(shard);
         }
         for (shard, update) in demand.receiver_demand {
             self.stage_receiver_update_at(shard, generation, update);
         }
         for feedback in demand.feedback {
             if let (Some(links), Some(writer)) = (
-                self.links.as_mut(),
-                self.updates.get_mut(feedback.consumer.index()),
+                self.peer.links.as_mut(),
+                self.peer.updates.get_mut(feedback.consumer.index()),
             ) {
                 links.stage_publisher_feedback(
                     feedback.publisher,
@@ -4057,10 +3722,10 @@ impl ControllerActor {
             }
         }
         for end in demand.local_ends {
-            let Some(writer) = self.updates.get_mut(end.origin.index()) else {
+            let Some(writer) = self.peer.updates.get_mut(end.origin.index()) else {
                 pulsebeam_runtime::fatal!("publication end must target its source shard");
             };
-            if let Some(links) = self.links.as_mut() {
+            if let Some(links) = self.peer.links.as_mut() {
                 links.stage_publisher_end(end, generation, writer);
             }
             writer.stage_local_publication_end(generation, end.source);
@@ -4180,7 +3845,7 @@ impl ControllerActor {
         install: crate::shard_update::WorkerMediaInstall,
     ) {
         let shard = install.shard();
-        let Some(writer) = self.updates.get_mut(shard.index()) else {
+        let Some(writer) = self.peer.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("worker-media install must target its owner");
         };
         writer.stage_worker_media_install(generation, install);
@@ -4199,7 +3864,7 @@ impl ControllerActor {
         ] {
             let request = RetireWorkerMedia { retirement, owner };
             let shard = request.shard();
-            let Some(writer) = self.updates.get_mut(shard.index()) else {
+            let Some(writer) = self.peer.updates.get_mut(shard.index()) else {
                 pulsebeam_runtime::fatal!("worker-media retirement must target its owner");
             };
             writer.stage_worker_media_retirement(generation, request);
@@ -4267,7 +3932,7 @@ impl ControllerActor {
         ready: crate::route::fabric::ShardDataReady,
     ) {
         let shard = ready.binding.origin;
-        let Some(writer) = self.updates.get_mut(shard.index()) else {
+        let Some(writer) = self.peer.updates.get_mut(shard.index()) else {
             debug_assert!(false, "ordered receiver install must target its owner");
             return;
         };
@@ -4288,7 +3953,7 @@ impl ControllerActor {
             return None;
         }
         let shard = ready.binding.origin;
-        let writer = self.updates.get_mut(shard.index())?;
+        let writer = self.peer.updates.get_mut(shard.index())?;
         let receipt =
             writer.stage_ordered_receiver_cutoff(generation, ready, proof, require_receipt);
         self.mark_update_touched(shard);
@@ -4303,7 +3968,7 @@ impl ControllerActor {
         let Some(residence) = self.publication_holders.withdrawal(holder) else {
             return;
         };
-        let Some(writer) = self.updates.get_mut(holder.shard.index()) else {
+        let Some(writer) = self.peer.updates.get_mut(holder.shard.index()) else {
             pulsebeam_runtime::fatal!("publication withdrawal must target its issued shard");
         };
         writer.stage_publication_cutoff(generation, residence);
@@ -4316,88 +3981,12 @@ impl ControllerActor {
         generation: u64,
         receiver_update: crate::shard_update::ReceiverUpdate,
     ) {
-        let Some(update) = self.updates.get_mut(shard.index()) else {
+        let Some(update) = self.peer.updates.get_mut(shard.index()) else {
             debug_assert!(false, "receiver updates must target a live shard");
             return;
         };
         update.stage_receiver_updates(generation, vec![receiver_update]);
         self.mark_update_touched(shard);
-    }
-
-    fn stage_network_feedback(
-        &mut self,
-        generation: u64,
-        reverse: crate::shard_update::NetworkReverseUpdate,
-    ) {
-        let shard = reverse.owner.shard();
-        let Some(writer) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "reverse feedback must target a configured shard");
-            return;
-        };
-        writer.stage_network_feedback(generation, reverse);
-        self.mark_update_touched(shard);
-    }
-
-    fn retire_network_send(&mut self, binding: pulsebeam_link::BindingId) {
-        let Some(reverse) = self
-            .links
-            .as_mut()
-            .and_then(|links| links.remove_send(binding))
-        else {
-            return;
-        };
-        let shard = reverse.owner.shard();
-        let generation = self.lifecycle.next_generation();
-        self.stage_network_feedback(generation, reverse);
-        if let (Some(update), Some(links)) =
-            (self.updates.get_mut(shard.index()), self.links.as_mut())
-        {
-            links.retire_bindings_after(vec![binding], update.stage_cutoff(generation));
-        }
-        self.publish_staged();
-    }
-
-    fn stage_publisher_data_observations(
-        &mut self,
-        publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
-    ) {
-        if publisher_observations.is_empty() {
-            return;
-        }
-        let generation = self.lifecycle.next_generation();
-        for observation in publisher_observations {
-            let shard = observation.route.shard;
-            if let Some(writer) = self
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                writer.stage_publisher_data_observation(generation, observation);
-                self.mark_update_touched(shard);
-            }
-        }
-        self.publish_staged();
-    }
-
-    fn stage_peer_wan_live_receive(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        spec: super::link::wan::WanLiveReceiveSpec,
-    ) -> Option<pulsebeam_core::fabric::wan::Window> {
-        self.publish_staged();
-        let updates = &self.updates;
-        let owners = &self.fabric_owners;
-        self.links
-            .as_mut()?
-            .stage_wan_live_receive(now, spec, |child, lifetime, result| {
-                let index = child.destination.shard().index();
-                if let Some(writer) = updates.get(index).filter(|writer| !writer.is_closed())
-                    && let Some(owner) = owners.get(index)
-                {
-                    owner.prepare_live_child(writer.published_through(), child, lifetime, result);
-                }
-            })
-            .ok()
     }
 
     fn receive_wan_video_budget(
@@ -4409,7 +3998,7 @@ impl ControllerActor {
         let Some(expires) = budget.expires(now) else {
             return;
         };
-        let Some((ack, cutoff, route_expires)) = self.links.as_mut().and_then(|links| {
+        let Some((ack, cutoff, route_expires)) = self.peer.links.as_mut().and_then(|links| {
             links.accept_wan_video_share(
                 network,
                 budget.label,
@@ -4431,48 +4020,6 @@ impl ControllerActor {
                 now,
             );
         }
-    }
-
-    fn drive_wan_target_demands(
-        &mut self,
-        network: pulsebeam_link::NetworkId,
-        lane: &pulsebeam_link::PeerControl,
-        epoch: pulsebeam_runtime::time::Instant,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        if !lane.is_ready() {
-            return;
-        }
-        self.publish_staged();
-        let Some(links) = &mut self.links else { return };
-        links.drive_wan_target_demands(
-            network,
-            now,
-            |children, expires| {
-                children
-                    .iter()
-                    .map(|&child| {
-                        let index = child.destination.shard().index();
-                        match (self.fabric_owners.get(index), self.updates.get(index)) {
-                            (Some(reader), Some(writer)) if !writer.is_closed() => {
-                                reader.viewer_projection(writer.published_through(), child, expires)
-                            }
-                            _ => oneshot::channel().1,
-                        }
-                    })
-                    .collect()
-            },
-            |ack, update| {
-                peer_ownership::target_demand::Demand::advertise(
-                    lane,
-                    epoch,
-                    ack.window.ssrc(),
-                    ack.incarnation,
-                    update,
-                )
-                .is_some()
-            },
-        );
     }
 
     fn sample_wan_publisher_anchors(
@@ -4516,6 +4063,7 @@ impl ControllerActor {
         let generation = self.lifecycle.next_generation();
         for (shard, interest) in interests {
             if let Some(writer) = self
+                .peer
                 .updates
                 .get_mut(shard.index())
                 .filter(|writer| !writer.is_closed())
@@ -4553,213 +4101,17 @@ impl ControllerActor {
             .filter_map(|(shard, anchor, _, publisher)| {
                 let index = shard.index();
                 let writer = self
+                    .peer
                     .updates
                     .get(index)
                     .filter(|writer| !writer.is_closed())?;
-                let reader = self.fabric_owners.get(index)?;
+                let reader = self.peer.fabric_owners.get(index)?;
                 Some((
                     publisher,
                     reader.publisher_anchor(writer.published_through(), anchor),
                 ))
             })
             .collect()
-    }
-
-    fn stage_unavailable_network_repair(
-        &mut self,
-        interest: crate::route::fabric::network_repair::Interest,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        if !self
-            .links
-            .as_ref()
-            .is_some_and(|links| links.allows_wan_repair_interest(interest, now))
-        {
-            return;
-        }
-        let shard = interest.parent.destination.shard();
-        let Some(writer) = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())
-        else {
-            return;
-        };
-        let generation = self.lifecycle.next_generation();
-        writer.stage_unavailable_network_repair(generation, interest);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-    }
-
-    fn stage_wan_repair_receive(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        interest: crate::route::fabric::network_repair::Interest,
-        sequence: u64,
-    ) -> Option<crate::route::fabric::network_repair::RepairChild> {
-        self.publish_staged();
-        let index = interest.parent.destination.shard().index();
-        let writer = self
-            .updates
-            .get(index)
-            .filter(|writer| !writer.is_closed())?;
-        let owner = self.fabric_owners.get(index)?;
-        self.links
-            .as_mut()?
-            .stage_wan_repair_receive(now, interest, sequence, |child, lifetime, result| {
-                owner.prepare_data_repair(writer.published_through(), child, lifetime, result);
-            })
-            .ok()
-    }
-
-    fn stage_wan_media_repair_receive(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        parent: crate::route::fabric::LiveNetworkChild,
-        position: u64,
-        expires: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::route::fabric::network_repair::MediaRepairChild> {
-        self.publish_staged();
-        let index = parent.destination.shard().index();
-        let writer = self
-            .updates
-            .get(index)
-            .filter(|writer| !writer.is_closed())?;
-        let owner = self.fabric_owners.get(index)?;
-        self.links
-            .as_mut()?
-            .stage_wan_media_repair_receive(
-                now,
-                parent,
-                position,
-                expires,
-                |child, lifetime, result| {
-                    owner.prepare_media_repair(writer.published_through(), child, lifetime, result);
-                },
-            )
-            .ok()
-    }
-
-    fn cancel_peer_repair_receive(
-        &mut self,
-        interest: crate::route::fabric::network_repair::Interest,
-    ) {
-        if let Some(links) = &mut self.links {
-            links.cancel_wan_repair(interest);
-        }
-    }
-
-    fn try_handoff_peer_repair(
-        &mut self,
-        handoff: Box<crate::route::fabric::relay::PeerRepairHandoff>,
-    ) -> Result<
-        (),
-        pulsebeam_queue::TrySendError<Box<crate::route::fabric::relay::PeerRepairHandoff>>,
-    > {
-        self.publish_staged();
-        let Some((owner, after)) = self.fabric_owner_at(handoff.located.lookup.shard()) else {
-            return Err(pulsebeam_queue::TrySendError::Closed(handoff));
-        };
-        owner.try_handoff_repair(after, handoff)
-    }
-
-    fn locate_peer_repair(
-        &mut self,
-        lookup: crate::route::fabric::relay::PeerRepairLookup,
-    ) -> Option<oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>>> {
-        self.publish_staged();
-        let (owner, after) = self.fabric_owner_at(lookup.shard())?;
-        owner.locate_repair(after, lookup)
-    }
-
-    fn refresh_peer_media(
-        &mut self,
-        lookups: impl IntoIterator<Item = crate::route::fabric::relay::MediaRepairLookup>,
-    ) {
-        let mut lookups = lookups.into_iter().peekable();
-        if lookups.peek().is_none() {
-            return;
-        }
-        self.publish_staged();
-        for lookup in lookups {
-            if let Some((owner, after)) = self.fabric_owner_at(lookup.parent.shard()) {
-                owner.refresh_media(after, lookup);
-            }
-        }
-    }
-
-    fn fabric_owner_at(
-        &self,
-        shard: ShardId,
-    ) -> Option<(&crate::shard::fabric_owner::FabricOwnerSender, u64)> {
-        let index = shard.index();
-        let writer = self
-            .updates
-            .get(index)
-            .filter(|writer| !writer.is_closed())?;
-        Some((self.fabric_owners.get(index)?, writer.published_through()))
-    }
-
-    fn stage_peer_data_expectation(
-        &mut self,
-        peer: pulsebeam_link::NetworkId,
-        frame: peer_ownership::fabric_data::Frame,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<Vec<pulsebeam_runtime::sync::oneshot::Receiver<bool>>> {
-        let notices = self
-            .links
-            .as_ref()?
-            .wan_data_expectations(peer, frame, now)?;
-        if notices.is_empty()
-            || notices.iter().any(|notice| {
-                self.updates
-                    .get(notice.parent.destination.shard().index())
-                    .is_none_or(crate::shard_update::ShardUpdateWriter::is_closed)
-            })
-        {
-            return None;
-        }
-        let generation = self.lifecycle.next_generation();
-        let mut receipts = Vec::with_capacity(notices.len());
-        for notice in notices {
-            let shard = notice.parent.destination.shard();
-            let writer = self.updates.get_mut(shard.index())?;
-            receipts.push(writer.stage_network_data_expectation(generation, notice));
-            self.mark_update_touched(shard);
-        }
-        self.publish_staged();
-        Some(receipts)
-    }
-
-    fn stage_publisher_send(
-        &mut self,
-        change: crate::route::fabric::PublisherSendChange,
-    ) -> Option<oneshot::Receiver<bool>> {
-        let shard = change.route().shard;
-        let writer = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())?;
-        let generation = self.lifecycle.next_generation();
-        let receipt = writer.stage_publisher_send(generation, change);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        Some(receipt)
-    }
-
-    fn stage_fabric_relay_change(
-        &mut self,
-        change: crate::route::fabric::LiveRelayChange,
-    ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<bool>> {
-        let shard = change.route().input.destination.shard();
-        let update = self.updates.get_mut(shard.index())?;
-        if update.is_closed() {
-            return None;
-        }
-        let receipt = update.stage_live_relay(self.lifecycle.next_generation(), change);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        Some(receipt)
     }
 
     fn stage_participant_at(
@@ -4769,7 +4121,7 @@ impl ControllerActor {
         connection: ConnectionId,
         effect: crate::participant::ParticipantEffect,
     ) {
-        let Some(update) = self.updates.get_mut(shard.index()) else {
+        let Some(update) = self.peer.updates.get_mut(shard.index()) else {
             debug_assert!(false, "participant effects must target a live shard");
             return;
         };
@@ -4778,41 +4130,11 @@ impl ControllerActor {
     }
 
     fn publish_staged(&mut self) {
-        for index in 0..self.updates.len() {
-            let Some(touched) = self.update_touched.get_mut(index) else {
-                debug_assert!(false, "every update writer must have a touched flag");
-                continue;
-            };
-            if !std::mem::take(touched) {
-                continue;
-            }
-            let Some(update) = self.updates.get_mut(index) else {
-                debug_assert!(false, "every touched update writer must exist");
-                continue;
-            };
-            let _ = update.publish();
-            if update.has_backlog() {
-                self.schedule_update(ShardId::new(index));
-            }
-        }
+        self.peer.publish_staged();
     }
 
     fn mark_update_touched(&mut self, shard: ShardId) {
-        let Some(touched) = self.update_touched.get_mut(shard.index()) else {
-            debug_assert!(false, "an update must target a configured shard");
-            return;
-        };
-        *touched = true;
-    }
-
-    fn schedule_update(&mut self, shard: ShardId) {
-        let Some(queued) = self.update_queued.get_mut(shard.index()) else {
-            debug_assert!(false, "a scheduled update must target a configured shard");
-            return;
-        };
-        if !std::mem::replace(queued, true) {
-            self.pending_updates.push_back(shard);
-        }
+        self.peer.mark_update_touched(shard);
     }
 
     fn flush_command_backlog(&mut self) -> bool {
@@ -4824,45 +4146,15 @@ impl ControllerActor {
     }
 
     fn flush_update_backlogs(&mut self) -> bool {
-        let mut attempts: usize = 0;
-        let mut sent = false;
-        let mut blocked = Vec::new();
-        for _ in 0..SHARD_UPDATE_EGRESS_BUDGET {
-            let Some(shard) = self.pending_updates.pop_front() else {
-                break;
-            };
-            attempts = attempts.saturating_add(1);
-            let Some(queued) = self.update_queued.get_mut(shard.index()) else {
-                debug_assert!(false, "scheduled update must have a queue flag");
-                continue;
-            };
-            debug_assert!(*queued, "scheduled update must set its queue flag");
-            *queued = false;
-            let Some(update) = self.updates.get_mut(shard.index()) else {
-                debug_assert!(false, "scheduled update must target a configured shard");
-                continue;
-            };
-            let flushed = update.flush_one();
-            sent |= flushed;
-            if update.has_backlog() {
-                if flushed {
-                    self.schedule_update(shard);
-                } else {
-                    blocked.push(shard);
-                }
-            }
-        }
-        for shard in blocked {
-            self.schedule_update(shard);
-        }
+        let (attempts, progressed) = self.peer.flush_update_backlogs(SHARD_UPDATE_EGRESS_BUDGET);
         self.record_budget_hit("shard_updates", attempts, SHARD_UPDATE_EGRESS_BUDGET);
-        sent
+        progressed
     }
 
     fn has_ready_egress(&self) -> bool {
         self.catalog.has_work()
             || self.egress_ready
-                && (!self.command_backlog.is_empty() || !self.pending_updates.is_empty())
+                && (!self.command_backlog.is_empty() || self.peer.has_update_backlog())
     }
 
     fn record_budget_hit(&self, phase: &'static str, used: usize, budget: usize) {
@@ -5466,20 +4758,26 @@ impl ControllerActor {
 
     fn candidate_is_newer(&self, endpoint: EndpointKey, claim: ownership::ClaimRank) -> bool {
         let now = pulsebeam_runtime::time::Instant::now();
-        let remote_allows_admission = match self.receipt_trust.as_ref() {
+        let remote_allows_admission = match self.network.receipt_trust.as_ref() {
             // A newer connection ID or a successor receipt is not proof that a
             // remote publisher has stopped. Do not preempt a live remote claim.
             Some(ownership::receipt::Authority::Provisioned(trust)) => {
                 use ownership::receipt::PeerTrust as _;
                 self.handoff_permits(endpoint, trust.issuer(), claim.connection())
                     && self
-                        .peer_ownership
+                        .network
+                        .observations
                         .highest(endpoint, now, |_| true)
                         .is_none()
-                    && self.check_provisioned_claim_views(trust, now, Some(claim.connection()))
+                    && self.network.check_provisioned_claim_views(
+                        trust,
+                        now,
+                        Some(claim.connection()),
+                    )
             }
             _ => self
-                .peer_ownership
+                .network
+                .observations
                 .highest(endpoint, now, |rank| {
                     !self.peer_lineage_retired(endpoint, rank)
                 })
@@ -5497,19 +4795,25 @@ impl ControllerActor {
 
     fn local_handoff_target(&self, endpoint: EndpointKey) -> Option<ConnectionId> {
         use ownership::receipt::PeerTrust as _;
-        let ownership::receipt::Authority::Provisioned(trust) = self.receipt_trust.as_ref()? else {
+        let ownership::receipt::Authority::Provisioned(trust) =
+            self.network.receipt_trust.as_ref()?
+        else {
             return None;
         };
-        self.publisher_handoffs
+        self.network
+            .publisher_handoffs
             .local_target(endpoint, trust.issuer())
     }
 
     fn reserved_handoff_connection(&self, endpoint: EndpointKey) -> Option<ConnectionId> {
         use ownership::receipt::PeerTrust as _;
-        let ownership::receipt::Authority::Provisioned(trust) = self.receipt_trust.as_ref()? else {
+        let ownership::receipt::Authority::Provisioned(trust) =
+            self.network.receipt_trust.as_ref()?
+        else {
             return None;
         };
-        self.publisher_handoffs
+        self.network
+            .publisher_handoffs
             .reserved_connection(endpoint, trust.issuer())
     }
 
@@ -5519,35 +4823,9 @@ impl ControllerActor {
         issuer: ownership::receipt::Issuer,
         connection: ConnectionId,
     ) -> bool {
-        self.publisher_handoffs
+        self.network
+            .publisher_handoffs
             .permits(endpoint, issuer, connection)
-    }
-
-    fn provisioned_claim_views_ready(
-        &self,
-        trust: &ownership::receipt::epoch::Trust,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        self.check_provisioned_claim_views(trust, now, None)
-    }
-
-    fn check_provisioned_claim_views(
-        &self,
-        trust: &ownership::receipt::epoch::Trust,
-        now: pulsebeam_runtime::time::Instant,
-        candidate: Option<ConnectionId>,
-    ) -> bool {
-        trust.claim_views_ready(now, |node, incarnation, revision| {
-            let fresh = self
-                .peer_ownership
-                .has_fresh_view(node, incarnation, revision, now);
-            if let Some(candidate) = candidate {
-                tracing::trace!(target: log::ADMISSION_REFINEMENT,
-                    event = "peer_view", %candidate, peer = %node, incarnation = incarnation.get(),
-                    revision = revision.get(), fresh);
-            }
-            fresh
-        })
     }
 
     fn begin_patch_participant(
@@ -5719,7 +4997,7 @@ impl ControllerActor {
             None
         };
         let generation = self.lifecycle.next_generation();
-        if let Some(update) = self.updates.get_mut(meta.shard_id.index()) {
+        if let Some(update) = self.peer.updates.get_mut(meta.shard_id.index()) {
             update.stage_transport_alias_retirement(generation, address);
             update.stage_participant_retirement(generation, target);
             if local_cutoff {
@@ -5939,7 +5217,7 @@ mod replacement_tests {
     mod cross_residence;
     mod permissions;
 
-    impl ControllerActor {
+    impl ControllerActor<'_> {
         #[allow(
             clippy::too_many_arguments,
             reason = "test setup supplies the same complete incarnation as the production commit fence"
@@ -5969,16 +5247,27 @@ mod replacement_tests {
         }
     }
 
-    fn actor() -> ControllerActor {
-        actor_with_shards(1)
+    pub(super) fn fixture_fabric(shard_count: usize) -> FabricRuntime {
+        let updates = (0..shard_count)
+            .map(|index| new_shard_update(ShardId::new(index)).0)
+            .collect();
+        FabricRuntime::new(
+            PeerNetwork::new(),
+            crate::control::peer_io::PeerIo::new(updates),
+        )
+    }
+
+    fn actor(fabric: &mut FabricRuntime) -> ControllerActor<'_> {
+        actor_with_shards(fabric, 1)
     }
 
     pub(super) fn regional_origin_publisher(
+        fabric: &mut FabricRuntime,
         now: pulsebeam_runtime::time::Instant,
         wall: SystemTime,
         expiry: u64,
     ) -> (
-        ControllerActor,
+        ControllerActor<'_>,
         ProjectRoomKey,
         crate::shard_update::PublisherAnchor,
     ) {
@@ -5987,7 +5276,7 @@ mod replacement_tests {
             route::fabric::{RtpSourceEncoding, local::Emission},
         };
 
-        let (mut actor, _receivers) = actor_with_receivers(1);
+        let (mut actor, _receivers) = actor_with_receivers(fabric, 1);
         let room = RoomId::new("stage").unwrap();
         let scope = ProjectRoomKey::fixture(room);
         let participant = ParticipantId::new("publisher").unwrap();
@@ -6052,7 +5341,8 @@ mod replacement_tests {
 
     #[test]
     fn quic_bootstrap_is_exact_and_does_not_charge_connection_capacity() {
-        let (mut actor, mut shards) = actor_with_receivers(1);
+        let mut actor_fabric = fixture_fabric(1);
+        let (mut actor, mut shards) = actor_with_receivers(&mut actor_fabric, 1);
         actor.set_max_connections(std::num::NonZeroUsize::new(1));
         let shard_rx = shards.first_mut().unwrap();
         let now = pulsebeam_runtime::time::Instant::now();
@@ -6090,7 +5380,7 @@ mod replacement_tests {
         actor.set_ownership_mode(OwnershipMode::Standalone);
         let shard = ShardId::new(0);
         let (writer, updates) = new_shard_update(shard);
-        actor.updates[0] = writer;
+        actor.peer.updates[0] = writer;
         let mut execution = crate::shard::core::ShardCore::new(
             shard,
             4,
@@ -6348,28 +5638,21 @@ mod replacement_tests {
         );
     }
 
-    fn actor_with_shards(shard_count: usize) -> ControllerActor {
-        actor_with_receivers(shard_count).0
-    }
-
-    fn actor_with_receivers(
-        shard_count: usize,
-    ) -> (ControllerActor, Vec<mailbox::Receiver<ShardCommand>>) {
-        actor_with_role(shard_count, true)
+    fn actor_with_shards(fabric: &mut FabricRuntime, shard_count: usize) -> ControllerActor<'_> {
+        actor_with_receivers(fabric, shard_count).0
     }
 
     #[allow(
         clippy::disallowed_types,
         reason = "the production ShardContext owns the sanctioned shared occupancy counters"
     )]
-    fn actor_with_role(
+    fn actor_with_receivers(
+        fabric: &mut FabricRuntime,
         shard_count: usize,
-        edge: bool,
-    ) -> (ControllerActor, Vec<mailbox::Receiver<ShardCommand>>) {
+    ) -> (ControllerActor<'_>, Vec<mailbox::Receiver<ShardCommand>>) {
         let mut contexts = Vec::new();
-        let mut updates = Vec::new();
         let mut receivers = Vec::new();
-        for index in 0..shard_count {
+        for _ in 0..shard_count {
             let (command_tx, command_rx) =
                 mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
             receivers.push(command_rx);
@@ -6377,104 +5660,10 @@ mod replacement_tests {
                 command_tx,
                 metrics: std::sync::Arc::new(ShardMetrics::new()),
             });
-            let (update, _update_rx) = new_shard_update(ShardId::new(index));
-            updates.push(update);
         }
         let rng = pulsebeam_runtime::rand::seeded_rng(19);
-        let actor = if edge {
-            ControllerActor::for_edge(rng, contexts, Vec::new(), updates)
-        } else {
-            ControllerActor::for_peer(rng, contexts, updates)
-        };
+        let actor = ControllerActor::for_edge(rng, contexts, Vec::new(), fabric);
         (actor, receivers)
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn transit_only_publication_retires_through_its_issued_holder() {
-        use crate::control::lifecycle::{RoutedIngressDemand, RoutedIngressResidence};
-        use crate::shard_update::{PublicationHolder, PublicationSource};
-        use crate::track::{DataLane, Track, TrackMeta};
-
-        let mut actor = actor_with_shards(2);
-        let shard = ShardId::new(1);
-        let (writer, updates) = new_shard_update(shard);
-        actor.updates[shard.index()] = writer;
-        let now = Instant::now();
-        let mut core = crate::shard::core::ShardCore::new(
-            shard,
-            4,
-            1,
-            crate::clock::WallAnchor::new(UNIX_EPOCH, now),
-            updates,
-        );
-        let mut link =
-            pulsebeam_link::LinkControl::<()>::new(|| pulsebeam_link::LinkTime::from_nanos(0))
-                .unwrap();
-        let peer = link.reserve_network_id().unwrap();
-        let publisher = ConnectionId::new();
-        let publication = publisher.fixture_publication(crate::entity::TrackKind::Data, "transit");
-        let endpoint = EndpointKey {
-            room: ProjectRoomKey::fixture(RoomId::new("transit").unwrap()),
-            participant: ParticipantId::new("remote").unwrap(),
-        };
-        let track = Track::data_publication(
-            TrackMeta {
-                room: endpoint.room,
-                id: publication,
-                origin: endpoint.participant,
-                connection_id: publisher,
-                track_id: None,
-            },
-            DataLane::Latest,
-        );
-        let hold = actor
-            .lifecycle
-            .apply_routed_ingress_demand(
-                RoutedIngressDemand {
-                    track,
-                    peer,
-                    receivers: Default::default(),
-                    transit: Some(shard),
-                },
-                &actor.core.registry,
-                now,
-            )
-            .unwrap();
-        let issued_at = hold.generation;
-        actor.publish_track_lifecycle(hold);
-        let holder = PublicationHolder {
-            shard,
-            publisher,
-            publication,
-        };
-        let residence = actor.publication_holders.withdrawal(holder).unwrap();
-        assert_eq!(residence.issued_at, issued_at);
-        assert_eq!(core.apply_updates(1), 1);
-        assert!(!residence.is_drained());
-
-        let withdraw = actor
-            .lifecycle
-            .withdraw_routed_ingress(
-                RoutedIngressResidence {
-                    endpoint,
-                    source: PublicationSource {
-                        publication,
-                        publisher,
-                    },
-                    peer,
-                },
-                &actor.core.registry,
-                now,
-            )
-            .unwrap();
-        actor.publish_track_lifecycle(withdraw);
-        assert!(actor.publication_holders.withdrawal(holder).is_some());
-        assert_eq!(core.apply_updates(1), 1);
-        assert!(residence.is_drained());
-        while let Some(event) = core.pop_shard_event() {
-            actor.handle_shard_event((shard, event));
-        }
-        assert!(actor.publication_holders.withdrawal(holder).is_none());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -6491,7 +5680,8 @@ mod replacement_tests {
         for (source_published, same_room) in
             [(true, true), (true, false), (false, true), (false, false)]
         {
-            let (mut actor, _receivers) = actor_with_receivers(2);
+            let mut actor_fabric = fixture_fabric(2);
+            let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 2);
             let room = RoomId::new(if same_room {
                 "source-authority"
             } else {
@@ -6874,7 +6064,8 @@ mod replacement_tests {
 
     #[test]
     fn native_readiness_overflow_retires_without_a_queued_wake_or_stale_deadline() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let (sender, receiver) = mailbox::bounded(std::num::NonZeroUsize::MIN);
         actor.native_ready = Some(NativeReadyLane {
             tx: sender,
@@ -6932,7 +6123,8 @@ mod replacement_tests {
         for (acknowledge, revoke_join) in
             [(true, false), (false, false), (true, true), (false, true)]
         {
-            let mut actor = actor();
+            let mut actor_fabric = fixture_fabric(1);
+            let mut actor = actor(&mut actor_fabric);
             let participant = crate::entity::fixture_participant_id();
             let room = RoomId::new("terminal-replacement").unwrap();
             let wall = SystemTime::now();
@@ -7019,7 +6211,7 @@ mod replacement_tests {
                 1
             );
             let (writer, updates) = new_shard_update(shard);
-            actor.updates[0] = writer;
+            actor.peer.updates[0] = writer;
             let mut execution = crate::shard::core::ShardCore::new(
                 shard,
                 4,
@@ -7239,7 +6431,8 @@ mod replacement_tests {
 
     #[test]
     fn command_egress_services_ready_destinations_without_reordering_a_blocked_one() {
-        let (mut actor, mut receivers) = actor_with_receivers(2);
+        let mut actor_fabric = fixture_fabric(2);
+        let (mut actor, mut receivers) = actor_with_receivers(&mut actor_fabric, 2);
         let blocked = ShardId::new(0);
         let ready = ShardId::new(1);
         let command = |reference| ShardCommand::PublicationCutoffResult {
@@ -7282,10 +6475,11 @@ mod replacement_tests {
 
     #[test]
     fn pending_materialization_does_not_block_other_completion_or_teardown() {
-        let (mut actor, _receivers) = actor_with_receivers(2);
+        let mut actor_fabric = fixture_fabric(2);
+        let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 2);
         let shard = ShardId::new(1);
         let (writer, updates) = new_shard_update(shard);
-        actor.updates[shard.index()] = writer;
+        actor.peer.updates[shard.index()] = writer;
         let mut execution = crate::shard::core::ShardCore::new(
             shard,
             4,
@@ -7439,9 +6633,10 @@ mod replacement_tests {
 
     async fn exercise_unowned_replacements(mode: UnownedReplacement) {
         let shard = ShardId::new(0);
-        let mut actor = actor_with_shards(2);
+        let mut actor_fabric = fixture_fabric(2);
+        let mut actor = actor_with_shards(&mut actor_fabric, 2);
         let (writer, updates) = new_shard_update(shard);
-        actor.updates[0] = writer;
+        actor.peer.updates[0] = writer;
         let now = Instant::now();
         let mut execution = crate::shard::core::ShardCore::new(
             shard,
@@ -7456,7 +6651,7 @@ mod replacement_tests {
         actor.set_ice_aliases(aliases.clone());
         let lookup =
             |ufrag: crate::control::ufrag::IceUfrag| aliases.lookup(ufrag.token(), ufrag.epoch());
-        let start = |actor: &mut ControllerActor, connection| {
+        let start = |actor: &mut ControllerActor<'_>, connection| {
             cross_residence::start(actor, room, participant, shard, connection)
         };
         let take_command = |actor: &mut ControllerActor| {
@@ -7517,7 +6712,7 @@ mod replacement_tests {
         if matches!(mode, UnownedReplacement::DeleteBeforeRejoin) {
             let remote = ShardId::new(1);
             let (writer, updates) = new_shard_update(remote);
-            actor.updates[1] = writer;
+            actor.peer.updates[1] = writer;
             let mut remote_execution = crate::shard::core::ShardCore::new(
                 remote,
                 4,
@@ -7702,7 +6897,8 @@ mod replacement_tests {
         let destination = "198.51.100.1:3478".parse().unwrap();
         let owner = ShardId::new(0);
         let ingress = ShardId::new(1);
-        let mut actor = actor_with_shards(3);
+        let mut actor_fabric = fixture_fabric(3);
+        let mut actor = actor_with_shards(&mut actor_fabric, 3);
         let aliases = IceAliases::new();
         let other_socket = aliases.clone();
         actor.set_ice_aliases(aliases);
@@ -7721,7 +6917,7 @@ mod replacement_tests {
             assert!(actor.core.reserve_ice_ufrag(0, 0, target, now).is_some());
             assert!(actor.core.activate_ice_alias(target));
         }
-        let report = |actor: &mut ControllerActor, target| {
+        let report = |actor: &mut ControllerActor<'_>, target| {
             actor.handle_shard_event((
                 owner,
                 ShardEvent::TransportAuthenticated {
@@ -7784,12 +6980,13 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_delete_fences_former_owners_without_touching_the_replacement() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let (writer, mut current_rx) = new_shard_update(ShardId::new(0));
         let (former_writer, mut former_rx) = new_shard_update(ShardId::new(1));
-        actor.updates = vec![writer, former_writer];
-        actor.update_touched = vec![false; 2];
-        actor.update_queued = vec![false; 2];
+        actor.peer.updates = vec![writer, former_writer];
+        actor.peer.update_touched = vec![false; 2];
+        actor.peer.update_queued = vec![false; 2];
         let room_id = RoomId::new("delete").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let transport = actor
@@ -7841,7 +7038,7 @@ mod replacement_tests {
             crate::route::TransportRoute::new(ShardId::new(1), 8),
             1,
         );
-        actor.updates[1].stage_transport_alias_retirement(old_generation, old_address);
+        actor.peer.updates[1].stage_transport_alias_retirement(old_generation, old_address);
         actor.mark_update_touched(ShardId::new(1));
         actor.publish_staged();
         let (bytes, acks) = actor.begin_native_delete(request(), UNIX_EPOCH).unwrap();
@@ -7925,12 +7122,13 @@ mod replacement_tests {
         use std::num::{NonZeroU64, NonZeroUsize};
 
         for desired in [true, false] {
-            let mut actor = actor_with_shards(2);
+            let mut actor_fabric = fixture_fabric(2);
+            let mut actor = actor_with_shards(&mut actor_fabric, 2);
             let origin = ShardId::new(0);
             let destination = ShardId::new(1);
             let (sender, mut sender_updates) = new_shard_update(origin);
             let (receiver, _receiver_updates) = new_shard_update(destination);
-            actor.updates = vec![sender, receiver];
+            actor.peer.updates = vec![sender, receiver];
             let (mesh, _inboxes) = MediaMesh::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
             let mut workers =
                 FabricWorkers::new(mesh, vec![0, 0]).with_holder_limit(NonZeroUsize::MIN);
@@ -8061,10 +7259,11 @@ mod replacement_tests {
     async fn materialization_cleanup_cannot_acknowledge_another_transport_generation() {
         use crate::route::{NodeTransportAddress, TransportRoute};
 
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let shard = ShardId::new(0);
         let (writer, mut updates) = new_shard_update(shard);
-        actor.updates[0] = writer;
+        actor.peer.updates[0] = writer;
         let incarnation = ownership::Incarnation {
             participant: crate::entity::fixture_participant_id(),
             connection: connection_id(1),
@@ -8106,17 +7305,18 @@ mod replacement_tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_delete_waits_for_late_materialization_and_applied_cleanup() {
         let now = pulsebeam_runtime::time::Instant::now();
-        let (mut actor, _commands) = actor_with_receivers(3);
+        let mut actor_fabric = fixture_fabric(3);
+        let (mut actor, _commands) = actor_with_receivers(&mut actor_fabric, 3);
         actor.core = ControllerCore::with_shards(3);
         actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
         )]);
-        actor.updates.clear();
+        actor.peer.updates.clear();
         let mut shards = Vec::new();
         for index in 0..3 {
             let shard = ShardId::new(index);
             let (writer, updates) = new_shard_update(shard);
-            actor.updates.push(writer);
+            actor.peer.updates.push(writer);
             shards.push(crate::shard::core::ShardCore::new(
                 shard,
                 4,
@@ -8173,7 +7373,7 @@ mod replacement_tests {
             pulsebeam_core::auth::authenticate_participant_token(&registry, &credential, 1_000)
                 .unwrap();
         let wall_now = UNIX_EPOCH + Duration::from_secs(1_000);
-        let issue = |actor: &mut ControllerActor, wall_now| {
+        let issue = |actor: &mut ControllerActor<'_>, wall_now| {
             let (reply, mut received) = oneshot::channel();
             let command = AdmissionCommand::issue(authenticated.clone(), Some(room), reply);
             assert_eq!(format!("{command:?}"), "AdmissionCommand([redacted])");
@@ -8811,7 +8011,7 @@ mod replacement_tests {
                 app: axum::Router,
                 request: Request<Body>,
                 commands: &mut mailbox::Receiver<ControllerCommand>,
-                actor: &mut ControllerActor,
+                actor: &mut ControllerActor<'_>,
             ) -> axum::response::Response {
                 let mut response = Box::pin(app.oneshot(request));
                 let command = pulsebeam_runtime::select! {
@@ -9364,12 +8564,13 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn owned_publication_cutoff_waits_for_only_affected_shards_and_fences_replacements() {
-        let mut actor = actor_with_shards(3);
-        actor.updates.clear();
+        let mut actor_fabric = fixture_fabric(3);
+        let mut actor = actor_with_shards(&mut actor_fabric, 3);
+        actor.peer.updates.clear();
         let mut receivers = Vec::new();
         for index in 0..3 {
             let (writer, receiver) = new_shard_update(ShardId::new(index));
-            actor.updates.push(writer);
+            actor.peer.updates.push(writer);
             receivers.push(receiver);
         }
         let room_id = RoomId::new("owned-cutoff").unwrap();
@@ -9668,7 +8869,8 @@ mod replacement_tests {
 
     #[test]
     fn preparation_crossing_authorization_expiry_cannot_commit() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let room_id = RoomId::new("expired-prepare").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
@@ -9706,7 +8908,8 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn current_connection_closes_at_authorization_deadline_without_grace() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let room_id = RoomId::new("expiry").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
@@ -9780,7 +8983,8 @@ mod replacement_tests {
         let room = RoomId::new("correlation-room").unwrap();
         let connection = connection_id(1);
         let other_connection = connection_id(2);
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let mut trace = tempfile::tempfile().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .json()
@@ -9880,7 +9084,8 @@ mod replacement_tests {
 
     #[test]
     fn renewal_rejects_identity_changes_but_removing_join_revokes_participation() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let room_id = RoomId::new("renewal-room").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let connection = connection_id(1);
@@ -10169,7 +9374,8 @@ mod replacement_tests {
             DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID,
             KeyRegistryEntry,
         };
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         actor.set_key_registry(Some(
             KeyRegistry::new(
                 *DEVELOPMENT_PROJECT_ID,
@@ -10286,10 +9492,13 @@ mod replacement_tests {
         let predecessor = ownership::ClaimRank::root(connection_id(10));
         let candidate = connection_id(1);
         let (receipt, receiving_trust) = offline_issuer_fixture(endpoint, predecessor, 1000, 1030);
-        let mut issuer = actor();
-        let mut receiver = actor();
+        let mut issuer_fabric = fixture_fabric(1);
+        let mut issuer = actor(&mut issuer_fabric);
+        let mut receiver_fabric = fixture_fabric(1);
+        let mut receiver = actor(&mut receiver_fabric);
         receiver.ownership_entropy = pulsebeam_runtime::rand::seeded_rng(43);
-        receiver.receipt_trust = Some(ownership::receipt::Authority::Local(receiving_trust));
+        receiver.network.receipt_trust =
+            Some(ownership::receipt::Authority::Local(receiving_trust));
         receiver.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
         )]);
@@ -10365,7 +9574,7 @@ mod replacement_tests {
         let expiry = wall_now.duration_since(UNIX_EPOCH).unwrap().as_secs() + 60;
         let room = RoomId::new("peer-reconciliation").unwrap();
         let participant = crate::entity::fixture_participant_id();
-        let admit = |actor: &mut ControllerActor, conn| {
+        let admit = |actor: &mut ControllerActor<'_>, conn| {
             let lease = authorization_lease(
                 expiry,
                 wall_now,
@@ -10389,8 +9598,10 @@ mod replacement_tests {
                 )
                 .unwrap();
         };
-        let mut left = actor_with_shards(2);
-        let mut right = actor();
+        let mut left_fabric = fixture_fabric(2);
+        let mut left = actor_with_shards(&mut left_fabric, 2);
+        let mut right_fabric = fixture_fabric(1);
+        let mut right = actor(&mut right_fabric);
         admit(&mut left, connection_id(1));
         admit(&mut right, connection_id(2));
         let subscriber = ParticipantId::new("receiver").unwrap();
@@ -10409,7 +9620,7 @@ mod replacement_tests {
         )
         .unwrap();
         let (writer, reader) = new_shard_update(subscriber_shard);
-        left.updates[1] = writer;
+        left.peer.updates[1] = writer;
         let mut subscriber_core = crate::shard::core::ShardCore::new(
             subscriber_shard,
             4,
@@ -10441,182 +9652,187 @@ mod replacement_tests {
             installed: None,
         });
         assert!(received.await.unwrap());
-        let shutdown = CancellationToken::new();
+        let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
         let shard = ShardId::new(0);
-        let start = |mut actor: ControllerActor| {
+        let channels = |peer: &mut crate::control::peer_io::PeerIo| {
             let (update_writer, updates) = new_shard_update(shard);
-            actor.updates[0] = update_writer;
+            peer.updates[0] = update_writer;
             let (command_tx, command_rx) = mailbox::bounded(NonZeroUsize::MIN);
             let (event_tx, event_rx) = mailbox::bounded(NonZeroUsize::new(4).unwrap());
-            let task =
-                pulsebeam_runtime::task::spawn(actor.run(command_rx, event_rx, shutdown.clone()));
             (
                 peer_ownership::Control::new(command_tx),
                 event_tx,
                 updates,
-                task,
+                command_rx,
+                event_rx,
             )
         };
-        let (left, left_events, mut left_updates, left_task) = start(left);
-        let (right, right_events, mut right_updates, right_task) = start(right);
-        let left_view = left.read().await.unwrap();
-        let right_view = right.read().await.unwrap();
-        let [(endpoint, low)] = left_view.as_ref() else {
-            panic!("one live left claim");
-        };
-        let [(same_endpoint, high)] = right_view.as_ref() else {
-            panic!("one live right claim");
-        };
-        assert_eq!(endpoint, same_endpoint);
-        assert!(low.claim < high.claim);
-        let endpoint = *endpoint;
-        let publish = |events: &mailbox::Sender<ShardEventMessage>, connection: ConnectionId| {
-            let publication = connection.fixture_publication_at(
-                crate::entity::TrackKind::Data,
-                "feed",
-                NonZeroU64::MIN,
-            );
-            let track = crate::track::Track::data_publication(
-                crate::track::TrackMeta {
-                    room: endpoint.room,
-                    id: publication,
-                    origin: participant,
-                    connection_id: connection,
-                    track_id: Some(crate::entity::TrackId::new("feed").unwrap()),
-                },
-                crate::track::DataLane::Ordered,
-            );
+        let (left_control, left_events, mut left_updates, left_commands, left_rx) =
+            channels(left.peer);
+        let (right_control, right_events, mut right_updates, right_commands, right_rx) =
+            channels(right.peer);
+        let left_run = FabricRuntime::run_edge(left, left_commands, left_rx, shutdown.clone());
+        let right_run = FabricRuntime::run_edge(right, right_commands, right_rx, shutdown.clone());
+        pulsebeam_runtime::join!(left_run, right_run, async {
+            let (left, right) = (left_control, right_control);
+            let left_view = left.read().await.unwrap();
+            let right_view = right.read().await.unwrap();
+            let [(endpoint, low)] = left_view.as_ref() else {
+                panic!("one live left claim");
+            };
+            let [(same_endpoint, high)] = right_view.as_ref() else {
+                panic!("one live right claim");
+            };
+            assert_eq!(endpoint, same_endpoint);
+            assert!(low.claim < high.claim);
+            let endpoint = *endpoint;
+            let publish = |events: &mailbox::Sender<ShardEventMessage>,
+                           connection: ConnectionId| {
+                let publication = connection.fixture_publication_at(
+                    crate::entity::TrackKind::Data,
+                    "feed",
+                    NonZeroU64::MIN,
+                );
+                let track = crate::track::Track::data_publication(
+                    crate::track::TrackMeta {
+                        room: endpoint.room,
+                        id: publication,
+                        origin: participant,
+                        connection_id: connection,
+                        track_id: Some(crate::entity::TrackId::new("feed").unwrap()),
+                    },
+                    crate::track::DataLane::Ordered,
+                );
+                assert!(
+                    events
+                        .try_send((shard, ShardEvent::TrackPublished(track)))
+                        .is_ok()
+                );
+                publication
+            };
+            let low_publication = publish(&left_events, connection_id(1));
+            let high_publication = publish(&right_events, connection_id(2));
             assert!(
-                events
-                    .try_send((shard, ShardEvent::TrackPublished(track)))
+                left_events
+                    .try_send((
+                        subscriber_shard,
+                        ShardEvent::TrackSubscriptionAdded {
+                            room_id: endpoint.room,
+                            subscriber,
+                            connection_id: subscriber_connection,
+                            selector: TrackSelector::track(low_publication),
+                            selection: SelectionPolicy::All,
+                        }
+                    ))
                     .is_ok()
             );
-            publication
-        };
-        let low_publication = publish(&left_events, connection_id(1));
-        let high_publication = publish(&right_events, connection_id(2));
-        assert!(
-            left_events
-                .try_send((
-                    subscriber_shard,
-                    ShardEvent::TrackSubscriptionAdded {
-                        room_id: endpoint.room,
-                        subscriber,
-                        connection_id: subscriber_connection,
-                        selector: TrackSelector::track(low_publication),
-                        selection: SelectionPolicy::All,
-                    }
-                ))
-                .is_ok()
-        );
-        let left_node = pulsebeam_core::identity::NodeId::new();
-        let right_node = pulsebeam_core::identity::NodeId::new();
-        let one = NonZeroU64::MIN;
-        let two = NonZeroU64::new(2).unwrap();
-        let fresh_until = now + Duration::from_secs(10);
-        let from_left = right.open(left_node, one).await.unwrap();
-        let from_right = left.open(right_node, one).await.unwrap();
-        subscriber_core.apply_updates(16);
-        assert!(
-            subscriber_core.has_publication_receiver(low_publication, subscriber_connection),
-            "the exact subscription must exist before defeat"
-        );
-        for (updates, publication) in [
-            (&mut left_updates, low_publication),
-            (&mut right_updates, high_publication),
-        ] {
-            let mut installed = false;
-            while let Ok(update) = updates.try_recv() {
-                installed |= update.participant_effects.iter().any(|(_, effect)| {
-                    matches!(effect, crate::participant::ParticipantEffect::TrackPublished { publication_id } if *publication_id == publication)
+            let left_node = pulsebeam_core::identity::NodeId::new();
+            let right_node = pulsebeam_core::identity::NodeId::new();
+            let one = NonZeroU64::MIN;
+            let two = NonZeroU64::new(2).unwrap();
+            let fresh_until = now + Duration::from_secs(10);
+            let from_left = right.open(left_node, one).await.unwrap();
+            let from_right = left.open(right_node, one).await.unwrap();
+            subscriber_core.apply_updates(16);
+            assert!(
+                subscriber_core.has_publication_receiver(low_publication, subscriber_connection),
+                "the exact subscription must exist before defeat"
+            );
+            for (updates, publication) in [
+                (&mut left_updates, low_publication),
+                (&mut right_updates, high_publication),
+            ] {
+                let mut installed = false;
+                while let Ok(update) = updates.try_recv() {
+                    installed |= update.participant_effects.iter().any(|(_, effect)| {
+                        matches!(effect, crate::participant::ParticipantEffect::TrackPublished { publication_id } if *publication_id == publication)
+                    });
+                }
+                assert!(
+                    installed,
+                    "both isolated publishers must receive publication acceptance before reconciliation"
+                );
+            }
+
+            let left_view = left.read().await.unwrap();
+            let right_view = right.read().await.unwrap();
+            for (snapshot, publication) in [
+                (&left_view, low_publication),
+                (&right_view, high_publication),
+            ] {
+                assert_eq!(snapshot.len(), 1);
+                let (published_endpoint, fact) = &snapshot[0];
+                assert_eq!(*published_endpoint, endpoint);
+                assert!(matches!(fact.publications.as_ref(), [descriptor]
+                    if descriptor.descriptor.publication_id == publication.as_str() && descriptor.descriptor.track_id == "feed"));
+            }
+            assert_eq!(
+                right
+                    .delta(
+                        from_left,
+                        one,
+                        two,
+                        (endpoint, Some(left_view[0].1.clone())),
+                        fresh_until
+                    )
+                    .await,
+                Err(Error::NeedsSnapshot)
+            );
+            right
+                .snapshot(from_left, two, left_view, fresh_until)
+                .await
+                .unwrap();
+            assert_eq!(right.read().await.unwrap(), right_view);
+            left.snapshot(from_right, one, right_view.clone(), fresh_until)
+                .await
+                .unwrap();
+            assert!(left.read().await.unwrap().is_empty());
+            subscriber_core.apply_updates(16);
+            assert!(
+                !subscriber_core.has_publication_receiver(low_publication, subscriber_connection),
+                "the subscription to the defeated publication survived"
+            );
+            let mut removed_track = false;
+            let mut retired_transport = false;
+            while let Ok(update) = left_updates.try_recv() {
+                removed_track |= update.local_publication_ends.iter().any(|end| {
+                    end.publication == low_publication && end.publisher == connection_id(1)
                 });
+                retired_transport |= !update.transport_alias_retirements.is_empty();
             }
             assert!(
-                installed,
-                "both isolated publishers must receive publication acceptance before reconciliation"
+                removed_track && retired_transport,
+                "defeat publishes a cutoff for the local publication and transport"
             );
-        }
+            while let Ok(update) = right_updates.try_recv() {
+                assert!(update.local_publication_ends.is_empty());
+                assert!(update.transport_alias_retirements.is_empty());
+            }
 
-        let left_view = left.read().await.unwrap();
-        let right_view = right.read().await.unwrap();
-        for (snapshot, publication) in [
-            (&left_view, low_publication),
-            (&right_view, high_publication),
-        ] {
-            assert_eq!(snapshot.len(), 1);
-            let (published_endpoint, fact) = &snapshot[0];
-            assert_eq!(*published_endpoint, endpoint);
-            assert!(matches!(fact.publications.as_ref(), [descriptor]
-                if descriptor.descriptor.publication_id == publication.as_str() && descriptor.descriptor.track_id == "feed"));
-        }
-        assert_eq!(
-            right
-                .delta(
-                    from_left,
-                    one,
-                    two,
-                    (endpoint, Some(left_view[0].1.clone())),
-                    fresh_until
-                )
-                .await,
-            Err(Error::NeedsSnapshot)
-        );
-        right
-            .snapshot(from_left, two, left_view, fresh_until)
-            .await
-            .unwrap();
-        assert_eq!(right.read().await.unwrap(), right_view);
-        left.snapshot(from_right, one, right_view.clone(), fresh_until)
-            .await
-            .unwrap();
-        assert!(left.read().await.unwrap().is_empty());
-        subscriber_core.apply_updates(16);
-        assert!(
-            !subscriber_core.has_publication_receiver(low_publication, subscriber_connection),
-            "the subscription to the defeated publication survived"
-        );
-        let mut removed_track = false;
-        let mut retired_transport = false;
-        while let Ok(update) = left_updates.try_recv() {
-            removed_track |= update
-                .local_publication_ends
-                .iter()
-                .any(|end| end.publication == low_publication && end.publisher == connection_id(1));
-            retired_transport |= !update.transport_alias_retirements.is_empty();
-        }
-        assert!(
-            removed_track && retired_transport,
-            "defeat publishes a cutoff for the local publication and transport"
-        );
-        while let Ok(update) = right_updates.try_recv() {
-            assert!(update.local_publication_ends.is_empty());
-            assert!(update.transport_alias_retirements.is_empty());
-        }
-
-        left.close(from_right).await.unwrap();
-        let reconnected = left.open(right_node, two).await.unwrap();
-        assert_eq!(
-            left.snapshot(from_right, two, right_view, fresh_until)
-                .await,
-            Err(Error::Stale)
-        );
-        left.snapshot(reconnected, one, Box::new([]), fresh_until)
-            .await
-            .unwrap();
-        publish(&left_events, connection_id(1));
-        assert!(left.read().await.unwrap().is_empty());
-        assert!(
-            left_updates.try_recv().is_err(),
-            "late publication cannot recreate a defeated transport's state"
-        );
-        shutdown.cancel();
-        left_task.await.unwrap();
-        right_task.await.unwrap();
+            left.close(from_right).await.unwrap();
+            let reconnected = left.open(right_node, two).await.unwrap();
+            assert_eq!(
+                left.snapshot(from_right, two, right_view, fresh_until)
+                    .await,
+                Err(Error::Stale)
+            );
+            left.snapshot(reconnected, one, Box::new([]), fresh_until)
+                .await
+                .unwrap();
+            publish(&left_events, connection_id(1));
+            assert!(left.read().await.unwrap().is_empty());
+            assert!(
+                left_updates.try_recv().is_err(),
+                "late publication cannot recreate a defeated transport's state"
+            );
+            shutdown.cancel();
+        });
     }
 
     #[test]
     fn old_expiry_work_cannot_close_replacement() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let room_id = RoomId::new("expiry-fence").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
@@ -10693,13 +9909,14 @@ mod replacement_tests {
 
     #[test]
     fn distant_expiry_and_replacement_keep_bounded_live_state() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let room_id = RoomId::new("bounded-expiry").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
         let shard = ShardId::new(0);
         let (writer, updates) = new_shard_update(shard);
-        actor.updates[0] = writer;
+        actor.peer.updates[0] = writer;
         let mut execution = crate::shard::core::ShardCore::new(
             shard,
             4,
@@ -10832,7 +10049,8 @@ mod replacement_tests {
 
     #[test]
     fn controller_orders_commits_and_fences_every_stale_teardown_source() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let room_id = RoomId::new("replacement").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let old = connection_id(1);
@@ -10888,7 +10106,7 @@ mod replacement_tests {
             cutoffs: MaterializationCutoffs::new(),
             started: pulsebeam_runtime::time::Instant::now(),
         });
-        let complete = |actor: &mut ControllerActor, pending: PendingMaterialization| {
+        let complete = |actor: &mut ControllerActor<'_>, pending: PendingMaterialization| {
             use ownership::install::{self, Finish, InstallObservation};
             let applied = InstallObservation::Command(true).applied(pending.incarnation());
             let Finish::Publish(publication) = install::finish(Ok(applied), Ok::<(), ()>(()))
@@ -11007,7 +10225,8 @@ mod replacement_tests {
         use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
         use std::num::NonZeroU64;
 
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let now = pulsebeam_runtime::time::Instant::now();
         let wall_now = SystemTime::now();
         let expiry = wall_now.duration_since(UNIX_EPOCH).unwrap().as_secs() + 120;
@@ -11038,15 +10257,15 @@ mod replacement_tests {
         witness_trust.pin_peer(remote, b_key).unwrap();
         let sequence = NonZeroU64::MIN;
         let deadline = now + Duration::from_secs(1);
-        let open_view = |actor: &mut ControllerActor, issuer: Issuer, endpoints| {
+        let open_view = |network: &mut PeerNetwork, issuer: Issuer, endpoints| {
             let now = pulsebeam_runtime::time::Instant::now();
             let deadline = now + Duration::from_secs(1);
-            let session = actor
-                .peer_ownership
+            let session = network
+                .observations
                 .open(issuer.node, issuer.incarnation, None)
                 .unwrap();
-            actor
-                .peer_ownership
+            network
+                .observations
                 .snapshot(session, sequence, endpoints, now, deadline)
                 .unwrap();
             session
@@ -11066,7 +10285,7 @@ mod replacement_tests {
             trust.install_checkpoint(view).unwrap();
         };
         install_view(&mut trust, witness_issuer, witness_trust.checkpoint());
-        open_view(&mut actor, witness_issuer, Box::new([]));
+        open_view(actor.network, witness_issuer, Box::new([]));
         let snapshot = trust
             .validate_checkpoint(
                 (remote.node, remote.incarnation),
@@ -11078,19 +10297,22 @@ mod replacement_tests {
             .unwrap();
         trust.install_checkpoint(snapshot).unwrap();
         let remote_session = actor
-            .peer_ownership
+            .network
+            .observations
             .open(remote.node, remote.incarnation, None)
             .unwrap();
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(remote_session, sequence, Box::new([]), now, deadline)
             .unwrap();
-        actor.receipt_trust = Some(Authority::Provisioned(Box::new(trust)));
+        actor.network.receipt_trust = Some(Authority::Provisioned(Box::new(trust)));
 
         use crate::cluster::handoff::{Owner, Store};
         use publisher_handoffs::Frame;
         let directory = tempfile::tempdir().unwrap();
         actor
+            .network
             .set_publisher_handoff_store(Store::open(directory.path()).unwrap())
             .unwrap();
         let room = RoomId::new("cutoff-image").unwrap();
@@ -11159,7 +10381,8 @@ mod replacement_tests {
                 .map(|(_, fact)| fact)
         };
         assert_eq!(image(&actor).unwrap().claim, rank);
-        let mut successor = self::actor();
+        let mut successor_fabric = fixture_fabric(1);
+        let mut successor = self::actor(&mut successor_fabric);
         let mut remote_trust = remote_trust;
         let remote_checkpoint = remote_trust.checkpoint();
         let issuer_checkpoint = || {
@@ -11168,10 +10391,11 @@ mod replacement_tests {
             trust.checkpoint()
         };
         install_view(&mut remote_trust, local, issuer_checkpoint());
-        let session = open_view(&mut successor, local, Box::new([]));
-        successor.receipt_trust = Some(Authority::Provisioned(Box::new(remote_trust)));
+        let session = open_view(successor.network, local, Box::new([]));
+        successor.network.receipt_trust = Some(Authority::Provisioned(Box::new(remote_trust)));
         let successor_dir = tempfile::tempdir().unwrap();
         successor
+            .network
             .set_publisher_handoff_store(Store::open(successor_dir.path()).unwrap())
             .unwrap();
         let (handoff, _owner_endpoint) =
@@ -11208,7 +10432,7 @@ mod replacement_tests {
                 .unwrap()
         };
         struct PendingOperatorResponse(pulsebeam_runtime::task::JoinHandle<serde_json::Value>);
-        let operate = async |actor: &mut ControllerActor, request: serde_json::Value| {
+        let operate = async |actor: &mut ControllerActor<'_>, request: serde_json::Value| {
             let request = serde_json::to_vec(&request).unwrap();
             let (sender, mut commands) = mailbox::bounded(std::num::NonZeroUsize::MIN);
             let keys = keys.clone();
@@ -11232,7 +10456,7 @@ mod replacement_tests {
         let target: Owner = serde_json::from_value(prepared["successor"].clone()).unwrap();
         assert_eq!(target.node, remote.node);
         assert!(successor.reserved_handoff_connection(endpoint).is_none());
-        let initiate = async |actor: &mut ControllerActor,
+        let initiate = async |actor: &mut ControllerActor<'_>,
                               subject: &str,
                               room_pattern: &str,
                               connection_id: ConnectionId,
@@ -11249,7 +10473,7 @@ mod replacement_tests {
                 "token": token_for(subject, room_pattern), "connection": connection_id, "action": action,
             })).await
         };
-        let status = async |actor: &mut ControllerActor,
+        let status = async |actor: &mut ControllerActor<'_>,
                             subject: &str,
                             room_pattern: &str,
                             connection_id,
@@ -11303,7 +10527,7 @@ mod replacement_tests {
                 .publish(track, &actor.core.registry, now)
                 .is_some()
         );
-        let standby = |actor: &mut ControllerActor, subject, operation| {
+        let standby = |actor: &mut ControllerActor<'_>, subject, operation| {
             let (reply, receipt) = oneshot::channel();
             let command = StandbyControlCommand::new(standby_egress::Request {
                 resource: NativeResourceRequest {
@@ -11419,8 +10643,8 @@ mod replacement_tests {
         actor.release_deletion(cutoff(true));
         assert_eq!(image(&actor).unwrap().claim, rank);
         assert!(!committed.is_finished());
-        let completion = actor.publisher_handoffs.wait_for_write().await;
-        actor.publisher_handoffs.complete_write(completion);
+        let completion = actor.network.publisher_handoffs.wait_for_write().await;
+        actor.network.publisher_handoffs.complete_write(completion);
         assert_eq!(
             status(&mut actor, participant.as_str(), "*", connection, true).await,
             "handoff_pending"
@@ -11431,27 +10655,42 @@ mod replacement_tests {
         let target_origin = (remote.node, remote.incarnation);
         assert!(
             actor
+                .network
                 .publisher_handoffs
                 .offer((remote.node, NonZeroU64::new(2).unwrap()), now)
                 .is_none()
         );
-        let offer = actor.publisher_handoffs.offer(target_origin, now).unwrap();
+        let offer = actor
+            .network
+            .publisher_handoffs
+            .offer(target_origin, now)
+            .unwrap();
         let Some(Frame::Offer(proof)) = Frame::decode(&offer) else {
             panic!("handoff offer")
         };
         let handoff = proof.handoff;
         assert!(handoff.successor == target);
-        assert!(actor.publisher_handoffs.offer(target_origin, now).is_none());
+        assert!(
+            actor
+                .network
+                .publisher_handoffs
+                .offer(target_origin, now)
+                .is_none()
+        );
 
         pulsebeam_runtime::time::advance(Duration::from_secs(301)).await;
         assert!(matches!(
-            successor.accept_publisher_handoff(session, *proof),
+            successor
+                .network
+                .accept_publisher_handoff(session, *proof, |endpoint| {
+                    successor.core.registry.get_endpoint(endpoint).is_some()
+                }),
             Err(ownership::receipt::Error::Unfresh)
         ));
         let now = pulsebeam_runtime::time::Instant::now();
         let deadline = now + Duration::from_secs(1);
         let refreshed = NonZeroU64::new(2).unwrap();
-        let Some(Authority::Provisioned(trust)) = successor.receipt_trust.as_mut() else {
+        let Some(Authority::Provisioned(trust)) = successor.network.receipt_trust.as_mut() else {
             panic!("successor authority");
         };
         let view = trust
@@ -11465,14 +10704,19 @@ mod replacement_tests {
             .unwrap();
         trust.install_checkpoint(view).unwrap();
         successor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(session, refreshed, Box::new([]), now, deadline)
             .unwrap();
 
         let mut modified = *proof;
         modified.handoff.successor.connection = connection_id(9);
         assert!(matches!(
-            successor.accept_publisher_handoff(session, modified),
+            successor
+                .network
+                .accept_publisher_handoff(session, modified, |endpoint| {
+                    successor.core.registry.get_endpoint(endpoint).is_some()
+                }),
             Err(ownership::receipt::Error::Invalid)
         ));
         assert!(
@@ -11487,14 +10731,16 @@ mod replacement_tests {
                 .receive_publisher_handoff(session, Frame::decode(&offer).unwrap())
                 .is_none()
         );
-        let result = successor.publisher_handoffs.wait_for_write().await;
-        successor.publisher_handoffs.complete_write(result);
-        let trust = actor.receipt_trust.take();
+        let result = successor.network.publisher_handoffs.wait_for_write().await;
+        successor.network.publisher_handoffs.complete_write(result);
+        let trust = actor.network.receipt_trust.take();
         drop(actor);
         assert_eq!(committed.await.unwrap()["status"], "outcome_unknown");
-        let mut actor = self::actor();
-        actor.receipt_trust = trust;
+        let mut restarted_fabric = fixture_fabric(1);
+        let mut actor = self::actor(&mut restarted_fabric);
+        actor.network.receipt_trust = trust;
         actor
+            .network
             .set_publisher_handoff_store(Store::open(directory.path()).unwrap())
             .unwrap();
         assert_eq!(
@@ -11502,21 +10748,24 @@ mod replacement_tests {
             "handoff_pending"
         );
         let remote_session = actor
-            .peer_ownership
+            .network
+            .observations
             .open(remote.node, remote.incarnation, None)
             .unwrap();
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(remote_session, sequence, Box::new([]), now, deadline)
             .unwrap();
         assert_eq!(image(&actor).unwrap().claim, rank);
         assert!(!actor.candidate_is_newer(endpoint, ClaimRank::root(connection_id(9))));
         let retry = actor
+            .network
             .publisher_handoffs
             .offer(target_origin, now + Duration::from_millis(250))
             .unwrap();
         assert_eq!(retry, offer);
-        let witness_session = open_view(&mut actor, witness_issuer, Box::new([]));
+        let witness_session = open_view(actor.network, witness_issuer, Box::new([]));
         let retry_on_wire = protected_ownership_lane(now)(retry);
         let ack = successor
             .receive_publisher_handoff(session, Frame::decode(&retry_on_wire).unwrap())
@@ -11528,47 +10777,59 @@ mod replacement_tests {
         assert_eq!(image(&actor).unwrap().claim, rank);
         assert!(
             actor
+                .network
                 .publisher_handoffs
                 .offer(target_origin, now + Duration::from_secs(1))
                 .is_none()
         );
 
-        let (mut witness, _peer_commands) = actor_with_role(1, false);
-        assert!(!witness.core.registry.has_local_authority());
+        let mut witness = FabricRuntime::new(
+            PeerNetwork::new(),
+            crate::control::peer_io::PeerIo::new(Vec::new()),
+        );
         install_view(&mut witness_trust, local, issuer_checkpoint());
         install_view(&mut witness_trust, remote, remote_checkpoint);
+        let mut turn = PeerTurn::Transit(&mut witness);
+        let network = turn.parts().0;
         let predecessor_view = open_view(
-            &mut witness,
+            network,
             local,
             image(&actor)
                 .into_iter()
                 .map(|fact| (endpoint, fact))
                 .collect(),
         );
-        open_view(&mut witness, remote, Box::new([]));
-        witness.receipt_trust = Some(Authority::Provisioned(Box::new(witness_trust)));
+        open_view(network, remote, Box::new([]));
+        network.receipt_trust = Some(Authority::Provisioned(Box::new(witness_trust)));
         let witness_dir = tempfile::tempdir().unwrap();
-        witness
+        network
             .set_publisher_handoff_store(Store::open(witness_dir.path()).unwrap())
             .unwrap();
         let witness_origin = (witness_issuer.node, witness_issuer.incarnation);
-        let witness_offer = actor.publisher_handoffs.offer(witness_origin, now).unwrap();
-        let ungranted = ClaimRank::root(connection_id(9));
-        assert!(!witness.candidate_is_newer(endpoint, ungranted));
+        let witness_offer = actor
+            .network
+            .publisher_handoffs
+            .offer(witness_origin, now)
+            .unwrap();
+        assert_eq!(
+            turn.network().observations.highest(endpoint, now, |_| true),
+            Some(rank)
+        );
+        let frame = Frame::decode(&witness_offer).unwrap();
         assert!(
-            witness
-                .receive_publisher_handoff(predecessor_view, Frame::decode(&witness_offer).unwrap())
+            turn.receive_publisher_handoff(predecessor_view, frame)
                 .is_none()
         );
-        let result = witness.publisher_handoffs.wait_for_write().await;
-        witness.publisher_handoffs.complete_write(result);
-        let witness_ack = witness
+        let handoffs = &mut turn.parts().0.publisher_handoffs;
+        let result = handoffs.wait_for_write().await;
+        handoffs.complete_write(result);
+        let witness_ack = turn
             .receive_publisher_handoff(predecessor_view, Frame::decode(&witness_offer).unwrap())
             .unwrap();
         actor.receive_publisher_handoff(witness_session, Frame::decode(&witness_ack).unwrap());
         assert_eq!(image(&actor).unwrap().claim, rank);
-        let confirmed = actor.publisher_handoffs.wait_for_write().await;
-        actor.publisher_handoffs.complete_write(confirmed);
+        let confirmed = actor.network.publisher_handoffs.wait_for_write().await;
+        actor.network.publisher_handoffs.complete_write(confirmed);
         assert_eq!(
             status(&mut actor, participant.as_str(), "*", connection, true).await,
             "handoff_completed"
@@ -11590,7 +10851,8 @@ mod replacement_tests {
         );
 
         let withdrawn = NonZeroU64::new(2).unwrap();
-        let Some(Authority::Provisioned(trust)) = witness.receipt_trust.as_mut() else {
+        let network = turn.parts().0;
+        let Some(Authority::Provisioned(trust)) = network.receipt_trust.as_mut() else {
             panic!("witness authority")
         };
         let view = trust
@@ -11603,15 +10865,20 @@ mod replacement_tests {
             )
             .unwrap();
         trust.install_checkpoint(view).unwrap();
-        witness
-            .peer_ownership
+        network
+            .observations
             .snapshot(predecessor_view, withdrawn, Box::new([]), now, deadline)
             .unwrap();
-        let Some(Authority::Provisioned(trust)) = witness.receipt_trust.as_ref() else {
+        let Some(Authority::Provisioned(trust)) = network.receipt_trust.as_ref() else {
             panic!("witness authority")
         };
-        assert!(witness.provisioned_claim_views_ready(trust, now));
-        assert!(!witness.candidate_is_newer(endpoint, ungranted));
+        assert!(network.provisioned_claim_views_ready(trust, now));
+        let ungranted = ClaimRank::root(connection_id(9));
+        assert!(!network.publisher_handoffs.permits(
+            endpoint,
+            witness_issuer,
+            ungranted.connection()
+        ));
         drop(witness);
         assert!(!Store::load_fences(witness_dir.path()).unwrap().allows(
             handoff.scope,
@@ -11624,6 +10891,7 @@ mod replacement_tests {
         ));
         assert!(
             actor
+                .network
                 .publisher_handoffs
                 .offer(target_origin, now + Duration::from_secs(1))
                 .is_none()
@@ -11716,7 +10984,8 @@ mod replacement_tests {
         use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
         use std::num::NonZeroU64;
 
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let actor = actor(&mut actor_fabric);
         let now = pulsebeam_runtime::time::Instant::now();
         let deadline = now + Duration::from_secs(1);
         let epoch = NonZeroU64::MIN;
@@ -11735,7 +11004,7 @@ mod replacement_tests {
         let b_key = b.public_key();
         let local_trust = Trust::new(local, a, remote, b_key).unwrap();
         let remote_trust = Trust::new(remote, b, local, a_key).unwrap();
-        actor.receipt_trust = Some(Authority::Provisioned(Box::new(local_trust)));
+        actor.network.receipt_trust = Some(Authority::Provisioned(Box::new(local_trust)));
         let endpoint = EndpointKey {
             room: ProjectRoomKey::fixture(RoomId::new("authority").unwrap()),
             participant: ParticipantId::new("publisher").unwrap(),
@@ -11745,8 +11014,12 @@ mod replacement_tests {
         let successor = owner.successor(connection_id(3)).unwrap();
         assert!(!actor.candidate_is_newer(endpoint, ungranted));
 
-        let session = actor.peer_ownership.open(remote.node, epoch, None).unwrap();
-        let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_mut() else {
+        let session = actor
+            .network
+            .observations
+            .open(remote.node, epoch, None)
+            .unwrap();
+        let Some(Authority::Provisioned(trust)) = actor.network.receipt_trust.as_mut() else {
             unreachable!()
         };
         let checkpoint = trust
@@ -11761,12 +11034,14 @@ mod replacement_tests {
         trust.install_checkpoint(checkpoint).unwrap();
         assert!(!actor.candidate_is_newer(endpoint, ungranted));
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(session, epoch, Box::new([]), now, deadline)
             .unwrap();
         assert!(actor.candidate_is_newer(endpoint, ungranted));
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(
                 session,
                 NonZeroU64::new(2).unwrap(),
@@ -11788,11 +11063,12 @@ mod replacement_tests {
         // checkpoint names the same cut.
         let revision = NonZeroU64::new(3).unwrap();
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(session, revision, Box::new([]), now, deadline)
             .unwrap();
         assert!(!actor.candidate_is_newer(endpoint, ungranted));
-        let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_mut() else {
+        let Some(Authority::Provisioned(trust)) = actor.network.receipt_trust.as_mut() else {
             unreachable!()
         };
         let checkpoint = trust
@@ -11834,6 +11110,7 @@ mod replacement_tests {
             .commit(transferred)
             .unwrap();
         actor
+            .network
             .publisher_handoffs
             .restore(Store::load_fences(directory.path()).unwrap());
         assert!(!actor.candidate_is_newer(endpoint, ungranted));
@@ -11853,11 +11130,12 @@ mod replacement_tests {
             .commit(returned)
             .unwrap();
         actor
+            .network
             .publisher_handoffs
             .restore(Store::load_fences(directory.path()).unwrap());
         assert!(actor.candidate_is_newer(endpoint, ungranted));
         assert!(!actor.candidate_is_newer(endpoint, successor));
-        actor.peer_ownership.close(session).unwrap();
+        actor.network.observations.close(session).unwrap();
         assert!(!actor.candidate_is_newer(endpoint, ungranted));
     }
 
@@ -11874,7 +11152,8 @@ mod replacement_tests {
         use crate::entity::{TrackId, TrackKind};
         use std::num::NonZeroU64;
 
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let runtime_now = pulsebeam_runtime::time::Instant::now();
         let room = RoomId::new("studio").unwrap();
         let participant = ParticipantId::new("publisher").unwrap();
@@ -11896,7 +11175,7 @@ mod replacement_tests {
         };
         let wall_now = UNIX_EPOCH + Duration::from_secs(100);
         actor.set_ownership_mode(OwnershipMode::Standalone);
-        let trust = actor.receipt_trust.as_deref().unwrap();
+        let trust = actor.network.receipt_trust.as_deref().unwrap();
         let issuer = trust.issuer();
         let owner = Owner {
             endpoint,
@@ -11952,15 +11231,18 @@ mod replacement_tests {
         let standby_route = links.reserve_network_id().unwrap();
         let alternate_route = links.reserve_network_id().unwrap();
         let authority_session = actor
-            .peer_ownership
+            .network
+            .observations
             .open(issuer.node, issuer.incarnation, Some(primary_route))
             .unwrap();
         let standby_session = actor
-            .peer_ownership
+            .network
+            .observations
             .open(source.node, source.generation, Some(standby_route))
             .unwrap();
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(
                 authority_session,
                 NonZeroU64::MIN,
@@ -11976,9 +11258,10 @@ mod replacement_tests {
             )
             .unwrap();
         let note_encoder =
-            |actor: &mut ControllerActor, session, endpoint, source: Source, fact| {
+            |actor: &mut ControllerActor<'_>, session, endpoint, source: Source, fact| {
                 actor
-                    .peer_ownership
+                    .network
+                    .observations
                     .snapshot(
                         session,
                         NonZeroU64::MIN,
@@ -12003,7 +11286,8 @@ mod replacement_tests {
             standby_publication.clone(),
         );
         let alternate_session = actor
-            .peer_ownership
+            .network
+            .observations
             .open(alternate.node, alternate.generation, Some(alternate_route))
             .unwrap();
         note_encoder(
@@ -12028,7 +11312,7 @@ mod replacement_tests {
         );
         let mut authority_lane = protected_ownership_lane(runtime_now);
         let mut encoder_lane = protected_ownership_lane(runtime_now);
-        let accept = |actor: &mut ControllerActor, session, wire: Box<[u8]>| {
+        let accept = |actor: &mut ControllerActor<'_>, session, wire: Box<[u8]>| {
             actor.receive_standby_control(
                 session,
                 Frame::decode(&wire).unwrap(),
@@ -12036,7 +11320,7 @@ mod replacement_tests {
                 wall_now,
             )
         };
-        let mut receive = |actor: &mut ControllerActor, session, frame: Frame| {
+        let mut receive = |actor: &mut ControllerActor<'_>, session, frame: Frame| {
             let wire = frame.encode().unwrap();
             let delivered = if session == authority_session {
                 authority_lane(wire)
@@ -12149,7 +11433,8 @@ mod replacement_tests {
 
         let replacement_route = links.reserve_network_id().unwrap();
         let replacement_session = actor
-            .peer_ownership
+            .network
+            .observations
             .open(source.node, source.generation, Some(replacement_route))
             .unwrap();
         let mut replacement_lane = protected_ownership_lane(runtime_now);
@@ -12168,7 +11453,8 @@ mod replacement_tests {
         // Reopening the same origin needs a new snapshot revision.
         let replacement_revision = NonZeroU64::new(2).unwrap();
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(
                 replacement_session,
                 replacement_revision,
@@ -12202,7 +11488,8 @@ mod replacement_tests {
         // A newer authenticated encoder claim fences the selected incarnation
         // even when that claim has no route of its own.
         let rival = actor
-            .peer_ownership
+            .network
+            .observations
             .open(
                 pulsebeam_core::identity::NodeId::new(),
                 NonZeroU64::MIN,
@@ -12210,7 +11497,8 @@ mod replacement_tests {
             )
             .unwrap();
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(
                 rival,
                 NonZeroU64::MIN,
@@ -12233,7 +11521,7 @@ mod replacement_tests {
         );
         assert!(installed(&actor).is_empty());
 
-        actor.peer_ownership.close(rival).unwrap();
+        actor.network.observations.close(rival).unwrap();
         actor.reconcile_peer_source_changes(
             std::collections::BTreeSet::from([encoder_endpoint]),
             runtime_now,
@@ -12243,7 +11531,8 @@ mod replacement_tests {
             [(source.publication, encoder, replacement_route)]
         );
         actor
-            .peer_ownership
+            .network
+            .observations
             .snapshot(
                 replacement_session,
                 NonZeroU64::new(3).unwrap(),
@@ -12261,7 +11550,8 @@ mod replacement_tests {
         assert!(installed(&actor).is_empty());
         assert!(
             actor
-                .peer_ownership
+                .network
+                .observations
                 .endpoint(
                     authority_session,
                     endpoint,
@@ -12351,7 +11641,8 @@ mod replacement_tests {
 
     #[test]
     fn media_events_require_the_current_endpoint_and_shard() {
-        let mut actor = actor();
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
         let room_id = RoomId::new("media-fence").unwrap();
         let participant = crate::entity::fixture_participant_id();
         let stale = connection_id(1);

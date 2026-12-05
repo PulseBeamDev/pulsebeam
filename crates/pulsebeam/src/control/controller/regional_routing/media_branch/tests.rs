@@ -6,18 +6,21 @@ use pulsebeam_core::{
     identity::NodeId,
 };
 
+use pulsebeam_fabric::regional::forwarding::Link;
+
 use super::*;
 use crate::{
     control::controller::{
+        FabricRuntime,
         ownership::receipt::{Issuer, epoch::Trust, issue_accepted},
         peer_ownership::target_demand::Demand,
-        replacement_tests::{authorization_lease, regional_origin_publisher},
+        replacement_tests::{authorization_lease, fixture_fabric, regional_origin_publisher},
     },
     link::wan_host::{SendFixture, WanTx},
 };
 
-struct Fixture {
-    actor: ControllerActor,
+struct Fixture<'fabric> {
+    actor: ControllerActor<'fabric>,
     origin: Member,
     relay: Issuer,
     key: ApiSigningKey,
@@ -31,11 +34,11 @@ struct Fixture {
     accepted_deadline: Instant,
 }
 
-impl Fixture {
-    fn new() -> Self {
+impl<'fabric> Fixture<'fabric> {
+    fn new(fabric: &'fabric mut FabricRuntime) -> Self {
         let now = Instant::now();
         let wall = UNIX_EPOCH + Duration::from_secs(100);
-        let (mut actor, room, publisher) = regional_origin_publisher(now, wall, 110);
+        let (actor, room, publisher) = regional_origin_publisher(fabric, now, wall, 110);
         let [local, direct, relay] = std::array::from_fn(|_| Issuer {
             node: NodeId::new(),
             incarnation: NonZeroU64::MIN,
@@ -58,7 +61,7 @@ impl Fixture {
                 .unwrap();
             trust.install_checkpoint(view).unwrap();
         }
-        actor.receipt_trust = Some(Authority::Provisioned(Box::new(trust)));
+        actor.network.receipt_trust = Some(Authority::Provisioned(Box::new(trust)));
         let origin = Member {
             node: local.node,
             generation: local.incarnation,
@@ -70,7 +73,7 @@ impl Fixture {
         let live = media_permit::live_publisher(&actor, source, wall).unwrap();
         let (endpoint, claim) = (live.endpoint, live.claim);
         issue_accepted(
-            actor.receipt_trust.as_deref_mut().unwrap(),
+            actor.network.receipt_trust.as_deref_mut().unwrap(),
             endpoint,
             claim,
             100,
@@ -174,7 +177,7 @@ impl Fixture {
     }
 
     fn replace_unrelated_relay(&mut self) {
-        let authority = self.actor.receipt_trust.as_mut().unwrap();
+        let authority = self.actor.network.receipt_trust.as_mut().unwrap();
         assert!(authority.ready());
         let Authority::Provisioned(trust) = authority else {
             unreachable!()
@@ -210,7 +213,8 @@ impl Fixture {
 
 #[test]
 fn regional_origin_retains_only_installed_authority_during_view_refresh() {
-    let mut f = Fixture::new();
+    let mut fabric = fixture_fabric(1);
+    let mut f = Fixture::new(&mut fabric);
     let now = f.now;
     let wall = f.wall;
     let peer = f.branch().downstream.network;
@@ -286,14 +290,14 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
     };
     assert!(
         f.sends
-            .live_media_grant(&f.actor, peer, demand, now)
+            .live_media_grant(f.actor.network.receipt_ready(), peer, demand, now)
             .is_some()
     );
 
     f.replace_unrelated_relay();
     assert!(
         f.sends
-            .live_media_grant(&f.actor, peer, demand, now)
+            .live_media_grant(f.actor.network.receipt_ready(), peer, demand, now)
             .is_none()
     );
     assert!(media_permit::issue(&f.actor, &f.tree, f.origin, &f.key, source, wall).is_none());
@@ -351,6 +355,7 @@ fn regional_origin_fences_ineligible_and_changed_grants_during_view_refresh() {
             let live = media_permit::live_publisher(&f.actor, source, f.wall).unwrap();
             let (endpoint, claim) = (live.endpoint, live.claim);
             f.actor
+                .network
                 .receipt_trust
                 .as_deref_mut()
                 .unwrap()
@@ -381,7 +386,8 @@ fn regional_origin_fences_ineligible_and_changed_grants_during_view_refresh() {
             (f.now, f.wall)
         }),
     ] {
-        let mut f = Fixture::new();
+        let mut fabric = fixture_fabric(1);
+        let mut f = Fixture::new(&mut fabric);
         f.replace_unrelated_relay();
         let (now, wall) = invalidate(&mut f);
         f.step(now, wall);

@@ -4,9 +4,8 @@ use pulsebeam_link::StreamControl;
 
 use super::*;
 use crate::cluster::{
-    REGIONAL_FRAME_BYTES,
+    REGIONAL_FRAME_BYTES, RegionTree,
     generation_floor_transition::{Decision, Floor, Observation, Source, decide},
-    hierarchy::RegionTree,
     identity::Identity,
 };
 

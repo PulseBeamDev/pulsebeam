@@ -59,14 +59,6 @@ pub struct ControllerCore {
 }
 
 impl ControllerCore {
-    pub(super) fn for_peer() -> Self {
-        Self {
-            registry: RoomRegistry::without_local_rooms(),
-            transport: TransportAddressAllocator::new(0),
-            ice_aliases: None,
-        }
-    }
-
     pub fn with_shards(shard_count: usize) -> Self {
         debug_assert!(shard_count > 0);
         Self {

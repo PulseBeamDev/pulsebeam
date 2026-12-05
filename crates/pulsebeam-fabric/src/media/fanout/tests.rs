@@ -2608,7 +2608,15 @@ fn wan_vp9_downshift_splices_only_from_complete_forwarded_ancestry() {
                 .is_none()
         );
         if old_context {
-            assert_eq!(positions, [100, 101]);
+            assert!(
+                positions
+                    .iter()
+                    .copied()
+                    .eq(100..=102 + u64::from(prequeued)),
+                "{positions:?}"
+            );
+        } else {
+            assert!(positions.is_empty());
         }
         positions.retain(|&position| position == 100 || position == 101 && tail_forwarded);
         fanout.stage_wan_vp9_downshift(

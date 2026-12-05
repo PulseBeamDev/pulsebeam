@@ -5,7 +5,6 @@ use std::num::NonZeroU16;
 #[cfg(not(all(test, feature = "cluster-tests")))]
 use super::declarations::Role;
 
-pub(super) use pulsebeam_fabric::mesh::MAX_MEMBERS;
 #[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) use pulsebeam_fabric::mesh::{Exchange, Outbound};
 pub(crate) use pulsebeam_fabric::regional::Member;

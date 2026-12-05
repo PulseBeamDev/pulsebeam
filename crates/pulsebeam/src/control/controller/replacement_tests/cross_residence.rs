@@ -8,7 +8,7 @@ use pulsebeam_runtime::net::tcp;
 use std::num::NonZeroUsize;
 
 pub(super) fn start(
-    actor: &mut ControllerActor,
+    actor: &mut ControllerActor<'_>,
     room: ProjectRoomKey,
     participant: ParticipantId,
     shard: ShardId,
@@ -164,7 +164,7 @@ async fn settle_writer(held: HeldWriter, original: &mut ShardCore, inbox: &mut I
 }
 
 // Service both residences to idle without withholding controller or shard work.
-fn drive(actor: &mut ControllerActor, cores: &mut [ShardCore; 2]) -> usize {
+fn drive(actor: &mut ControllerActor<'_>, cores: &mut [ShardCore; 2]) -> usize {
     let mut commands = 0;
     for _ in 0..8 {
         actor.advance_materializations();
@@ -195,14 +195,15 @@ fn cross_residence_rejoin_waits_for_last_original_writer() {
     pulsebeam_runtime::testing::run_local(
         pulsebeam_runtime::testing::test_host_ip("192.168.250.101"),
         async {
-            let mut actor = actor_with_shards(2);
+            let mut actor_fabric = fixture_fabric(2);
+            let mut actor = actor_with_shards(&mut actor_fabric, 2);
             actor.set_max_connections(NonZeroUsize::new(2));
             let aliases = crate::ice_aliases::IceAliases::new();
             actor.set_ice_aliases(aliases.clone());
             let mut cores = std::array::from_fn(|index| {
                 let shard = ShardId::new(index);
                 let (writer, updates) = new_shard_update(shard);
-                actor.updates[index] = writer;
+                actor.peer.updates[index] = writer;
                 ShardCore::new(
                     shard,
                     4,

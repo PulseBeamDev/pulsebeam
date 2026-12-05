@@ -132,7 +132,7 @@ impl Outbox {
     }
 }
 
-impl ControllerActor {
+impl ControllerActor<'_> {
     pub(super) fn process_standby_control(
         &mut self,
         request: Request,
@@ -167,10 +167,10 @@ impl ControllerActor {
         now: Instant,
         wall_now: SystemTime,
     ) -> Result<Prepared, ControllerError> {
-        let Some(Authority::Provisioned(trust)) = self.receipt_trust.as_ref() else {
+        let Some(Authority::Provisioned(trust)) = self.network.receipt_trust.as_ref() else {
             return Err(ControllerError::ServiceUnavailable);
         };
-        if !self.provisioned_claim_views_ready(trust, now) {
+        if !self.network.provisioned_claim_views_ready(trust, now) {
             return Err(ControllerError::ServiceUnavailable);
         }
         if !matches!(publication.kind(), TrackKind::Audio | TrackKind::Video) {
@@ -318,7 +318,8 @@ impl ControllerActor {
                     return Err(ControllerError::AuthorizationRejected);
                 }
                 let session = self
-                    .peer_ownership
+                    .network
+                    .observations
                     .active_session(owner.issuer.node, owner.issuer.incarnation)
                     .ok_or(ControllerError::ServiceUnavailable)?;
                 let authority = self
@@ -361,7 +362,7 @@ impl ControllerActor {
         if self.standby_outbox.is_empty() {
             return;
         }
-        let Some(Authority::Provisioned(trust)) = self.receipt_trust.as_ref() else {
+        let Some(Authority::Provisioned(trust)) = self.network.receipt_trust.as_ref() else {
             self.standby_outbox.0.clear();
             return;
         };

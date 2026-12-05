@@ -11,11 +11,9 @@ use pulsebeam_link::{NetworkClass, NetworkPeer, PeerFingerprint, PeerRole, Secre
 use pulsebeam_membership::NodeId;
 use serde::Deserialize;
 
-use super::{
-    declarations::Role,
-    hierarchy::{Adjacency, RegionTree, valid_region_name},
-    mesh::Member,
-};
+use pulsebeam_fabric::regional::topology::{Adjacency, RegionTree, valid_region_name};
+
+use super::{declarations::Role, mesh::Member};
 
 /// Identities pinned for one ownership Link. Never reuse a DTLS
 /// private key across committed incarnations or between nodes.

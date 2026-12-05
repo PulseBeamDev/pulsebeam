@@ -74,16 +74,8 @@ impl Node {
         let now = Instant::now();
         let mut inbox = VecDeque::new();
         for (&member, border) in &mut self.borders {
-            if let Some((stream, lane)) = &mut border.lane {
-                while let Some(bytes) = lane.try_recv() {
-                    inbox.push_back((
-                        Link {
-                            member,
-                            stream: *stream,
-                        },
-                        bytes,
-                    ));
-                }
+            while let Some((stream, bytes)) = border.try_recv() {
+                inbox.push_back((Link { member, stream }, bytes));
             }
         }
         let links = Connected {

@@ -5,9 +5,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
-use crate::route::fabric::{
-    LiveRelayChange, NetworkDataExpectation, OrderedReceiverPermit, ShardDataReady,
-};
+use crate::route::fabric::{NetworkDataExpectation, OrderedReceiverPermit, ShardDataReady};
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use crate::shard::worker::RtcPredecessor;
 use pulsebeam_queue as mailbox;
@@ -126,9 +124,39 @@ pub(crate) struct InstalledLinkRoute {
 }
 
 #[derive(Debug)]
-pub(crate) struct InstallLinkRoute {
-    pub target: LinkRouteSpec,
-    pub applied: oneshot::Sender<InstalledLinkRoute>,
+pub(crate) enum LinkRouteChange {
+    Install {
+        target: LinkRouteSpec,
+        transit: Option<PublicationSource>,
+        applied: oneshot::Sender<InstalledLinkRoute>,
+    },
+    Transit {
+        attempt: LinkRouteAttempt,
+        source: PublicationSource,
+        enabled: bool,
+    },
+    Cutoff {
+        receipt: LinkRouteCutoff,
+        bindings: Vec<pulsebeam_link::BindingCutoff>,
+        reverse: Option<Box<NetworkReverseUpdate>>,
+    },
+}
+
+impl LinkRouteChange {
+    fn validate_for(&self, shard: ShardId) -> bool {
+        match self {
+            Self::Install { target, .. } => target.attempt.shard == shard,
+            Self::Transit { attempt, .. } => attempt.shard == shard,
+            Self::Cutoff {
+                receipt, reverse, ..
+            } => {
+                receipt.target.shard == shard
+                    && reverse
+                        .as_ref()
+                        .is_none_or(|update| update.owner.shard() == shard)
+            }
+        }
+    }
 }
 
 #[allow(
@@ -227,18 +255,6 @@ pub(crate) struct PublisherInterest {
 }
 
 #[derive(Debug)]
-pub(crate) struct UpdatePublisherSend {
-    pub change: crate::route::fabric::PublisherSendChange,
-    pub result: oneshot::Sender<bool>,
-}
-
-#[derive(Debug)]
-pub(crate) struct UpdateLiveRelay {
-    pub change: LiveRelayChange,
-    pub result: oneshot::Sender<bool>,
-}
-
-#[derive(Debug)]
 pub(crate) struct TransportCutoff {
     pub target: RtcPredecessor,
     pub applied: oneshot::Sender<RtcPredecessor>,
@@ -309,12 +325,6 @@ impl From<&crate::track::Track> for PublicationSource {
 }
 
 #[derive(Debug)]
-pub(crate) struct WanTransitDemand {
-    pub source: PublicationSource,
-    pub enabled: bool,
-}
-
-#[derive(Debug)]
 pub(crate) struct LinkRouteCutoff {
     pub target: LinkRouteAttempt,
     pub applied: oneshot::Sender<LinkRouteAttempt>,
@@ -355,18 +365,13 @@ pub(crate) struct ShardUpdate {
     pub receiver_updates: Vec<ReceiverUpdate>,
     pub local_feedback: Vec<LocalFeedbackUpdate>,
     pub network_feedback: Vec<NetworkReverseUpdate>,
-    pub wan_transit: Vec<WanTransitDemand>,
     pub data_expectations: Vec<ObserveNetworkDataExpectation>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub publisher_interests: Vec<PublisherInterest>,
     pub repair_unavailable: Vec<crate::route::fabric::network_repair::Interest>,
-    pub fabric_relays: Vec<UpdateLiveRelay>,
-    pub publisher_sends: Vec<UpdatePublisherSend>,
-    pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub transport_cutoffs: Vec<TransportCutoff>,
-    pub link_route_installs: Vec<InstallLinkRoute>,
-    pub link_route_cutoffs: Vec<LinkRouteCutoff>,
+    pub link_routes: Vec<LinkRouteChange>,
     pub local_publication_installs: Vec<PublicationSource>,
     pub local_publication_ends: Vec<PublicationSource>,
     pub publication_mirrors: Vec<PublicationHolder>,
@@ -387,18 +392,13 @@ impl ShardUpdate {
             receiver_updates: Vec::new(),
             local_feedback: Vec::new(),
             network_feedback: Vec::new(),
-            wan_transit: Vec::new(),
             data_expectations: Vec::new(),
             publisher_observations: Vec::new(),
             publisher_interests: Vec::new(),
             repair_unavailable: Vec::new(),
-            fabric_relays: Vec::new(),
-            publisher_sends: Vec::new(),
-            cutoff_bindings: Vec::new(),
             cutoff_acks: Vec::new(),
             transport_cutoffs: Vec::new(),
-            link_route_installs: Vec::new(),
-            link_route_cutoffs: Vec::new(),
+            link_routes: Vec::new(),
             local_publication_installs: Vec::new(),
             local_publication_ends: Vec::new(),
             publication_mirrors: Vec::new(),
@@ -416,18 +416,13 @@ impl ShardUpdate {
             && self.receiver_updates.is_empty()
             && self.local_feedback.is_empty()
             && self.network_feedback.is_empty()
-            && self.wan_transit.is_empty()
             && self.data_expectations.is_empty()
             && self.publisher_observations.is_empty()
             && self.publisher_interests.is_empty()
             && self.repair_unavailable.is_empty()
-            && self.fabric_relays.is_empty()
-            && self.publisher_sends.is_empty()
-            && self.cutoff_bindings.is_empty()
             && self.cutoff_acks.is_empty()
             && self.transport_cutoffs.is_empty()
-            && self.link_route_installs.is_empty()
-            && self.link_route_cutoffs.is_empty()
+            && self.link_routes.is_empty()
             && self.local_publication_installs.is_empty()
             && self.local_publication_ends.is_empty()
             && self.publication_mirrors.is_empty()
@@ -466,13 +461,9 @@ impl ShardUpdate {
                 .iter()
                 .all(|feedback| feedback.owner.shard() == shard)
             && self
-                .link_route_installs
+                .link_routes
                 .iter()
-                .all(|install| install.target.attempt.shard == shard)
-            && self
-                .link_route_cutoffs
-                .iter()
-                .all(|cutoff| cutoff.target.shard == shard)
+                .all(|change| change.validate_for(shard))
             && self
                 .publication_mirrors
                 .iter()
@@ -492,14 +483,6 @@ impl ShardUpdate {
                 .repair_unavailable
                 .iter()
                 .all(|interest| interest.parent.destination.shard() == shard)
-            && self
-                .fabric_relays
-                .iter()
-                .all(|update| update.change.route().input.destination.shard() == shard)
-            && self
-                .publisher_sends
-                .iter()
-                .all(|update| update.change.route().shard == shard)
     }
 }
 
@@ -539,43 +522,6 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("network feedback must target its shard generation");
         }
         commit.network_feedback.push(feedback);
-    }
-
-    pub(crate) fn stage_live_relay(
-        &mut self,
-        generation: u64,
-        change: LiveRelayChange,
-    ) -> oneshot::Receiver<bool> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || change.route().input.destination.shard() != self.shard
-        {
-            pulsebeam_runtime::fatal!("a Fabric relay update must target its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .fabric_relays
-            .push(UpdateLiveRelay { change, result });
-        receipt
-    }
-
-    pub(crate) fn stage_publisher_send(
-        &mut self,
-        generation: u64,
-        change: crate::route::fabric::PublisherSendChange,
-    ) -> oneshot::Receiver<bool> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || change.route().shard != self.shard {
-            pulsebeam_runtime::fatal!("a DATA publisher send must target its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .publisher_sends
-            .push(UpdatePublisherSend { change, result });
-        receipt
     }
 
     pub(crate) fn stage_publisher_interest(
@@ -769,21 +715,24 @@ impl ShardUpdateWriter {
         commit.local_publication_ends.push(end);
     }
 
-    pub(crate) fn stage_wan_transit(
+    pub(crate) fn stage_link_transit(
         &mut self,
         generation: u64,
+        attempt: LinkRouteAttempt,
         source: PublicationSource,
         enabled: bool,
     ) {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("WAN transit demand must use the current shard generation");
+        if commit.generation != generation || attempt.shard != self.shard {
+            pulsebeam_runtime::fatal!("WAN transit must target the ordered route owner");
         }
-        commit
-            .wan_transit
-            .push(WanTransitDemand { source, enabled });
+        commit.link_routes.push(LinkRouteChange::Transit {
+            attempt,
+            source,
+            enabled,
+        });
     }
 
     pub(crate) fn stage_publication_cutoff(
@@ -807,6 +756,15 @@ impl ShardUpdateWriter {
         generation: u64,
         target: LinkRouteSpec,
     ) -> oneshot::Receiver<InstalledLinkRoute> {
+        self.stage_link_route_with_transit(generation, target, None)
+    }
+
+    pub(crate) fn stage_link_route_with_transit(
+        &mut self,
+        generation: u64,
+        target: LinkRouteSpec,
+        transit: Option<PublicationSource>,
+    ) -> oneshot::Receiver<InstalledLinkRoute> {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
@@ -814,17 +772,30 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a Link install must use the current shard generation");
         }
         let (applied, receipt) = oneshot::channel();
-        commit
-            .link_route_installs
-            .push(InstallLinkRoute { target, applied });
+        commit.link_routes.push(LinkRouteChange::Install {
+            target,
+            transit,
+            applied,
+        });
         receipt
     }
 
+    #[cfg(test)]
     pub(crate) fn stage_link_route_cutoff(
         &mut self,
         generation: u64,
         target: LinkRouteAttempt,
         bindings: Vec<pulsebeam_link::BindingCutoff>,
+    ) -> oneshot::Receiver<LinkRouteAttempt> {
+        self.stage_link_route_retirement(generation, target, bindings, None)
+    }
+
+    pub(crate) fn stage_link_route_retirement(
+        &mut self,
+        generation: u64,
+        target: LinkRouteAttempt,
+        bindings: Vec<pulsebeam_link::BindingCutoff>,
+        reverse: Option<NetworkReverseUpdate>,
     ) -> oneshot::Receiver<LinkRouteAttempt> {
         let commit = self
             .staged
@@ -833,10 +804,11 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a Link cutoff must use the current shard generation");
         }
         let (applied, receipt) = oneshot::channel();
-        commit.cutoff_bindings.extend(bindings);
-        commit
-            .link_route_cutoffs
-            .push(LinkRouteCutoff { target, applied });
+        commit.link_routes.push(LinkRouteChange::Cutoff {
+            receipt: LinkRouteCutoff { target, applied },
+            bindings,
+            reverse: reverse.map(Box::new),
+        });
         receipt
     }
 
@@ -1061,14 +1033,14 @@ mod tests {
         let shard = ShardId::new(1);
         let (mut writer, mut rx) = new_shard_update(shard);
         let (source, receiver_updates) = receiver_update();
-        writer.stage_wan_transit(7, source, true);
+        writer.stage_link_transit(7, LinkRouteAttempt { shard, serial: 1 }, source, true);
         writer.stage_receiver_updates(7, receiver_updates);
         assert_eq!(writer.publish(), Some(7));
 
         let commit = rx.try_recv().unwrap();
         assert_eq!(commit.shard, shard);
         assert_eq!(commit.generation, 7);
-        assert_eq!(commit.wan_transit.len(), 1);
+        assert_eq!(commit.link_routes.len(), 1);
         assert_eq!(commit.receiver_updates.len(), 1);
     }
 
@@ -1114,9 +1086,9 @@ mod tests {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
         let (source, _) = receiver_update();
-        writer.stage_wan_transit(1, source, true);
+        writer.stage_local_publication_end(1, source);
         assert_eq!(writer.enqueue(), Some(1));
-        writer.stage_wan_transit(2, source, false);
+        writer.stage_local_publication_end(2, source);
         assert_eq!(writer.enqueue(), Some(2));
 
         assert!(writer.flush_one());

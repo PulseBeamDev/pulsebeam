@@ -4190,6 +4190,7 @@ dependencies = [
 name = "pulsebeam-fabric"
 version = "0.3.2"
 dependencies = [
+ "anyhow",
  "metrics",
  "pulsebeam-clock",
  "pulsebeam-core",
@@ -4199,6 +4200,7 @@ dependencies = [
  "pulsebeam-runtime",
  "serde",
  "serde_json",
+ "sha3",
  "slotmap",
  "tracing",
  "vstd",

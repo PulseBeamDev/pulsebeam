@@ -4,7 +4,7 @@ use pulsebeam_link::{LinkTime, PeerControl};
 use pulsebeam_runtime::time::{Duration, Instant};
 
 use crate::{
-    control::controller::ControllerActor,
+    control::peer_io::PeerIo,
     route::fabric::network_repair::{MediaInterest, MediaRepairChild},
 };
 
@@ -130,7 +130,7 @@ impl RepairReceives {
 
     pub(in super::super) fn flush(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         lane: &PeerControl,
         origin: Instant,
         now: Instant,
@@ -139,19 +139,19 @@ impl RepairReceives {
         if self.service_after.is_some_and(|after| now < after) {
             return;
         }
-        if let Some(links) = &mut actor.links {
+        if let Some(links) = &mut io.links {
             links.reap();
         }
         self.pending.retain_mut(|request| {
             if now >= request.interest.expires {
-                request.retire(actor);
+                request.retire(io);
                 return false;
             }
             true
         });
         service_slice(&mut self.pending, |request| {
             request.service(
-                actor,
+                io,
                 &mut self.last_request,
                 origin,
                 now,
@@ -167,19 +167,19 @@ impl RepairReceives {
 impl Request {
     fn service(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         last_request: &mut u64,
         origin: Instant,
         now: Instant,
         mut send: impl FnMut(Box<[u8]>, LinkTime) -> bool,
     ) -> Service {
-        if self.current.is_none() && !self.allocate(actor, last_request, now) {
+        if self.current.is_none() && !self.allocate(io, last_request, now) {
             return Service::Discard;
         }
         let Some(attempt) = &mut self.current else {
             return Service::Discard;
         };
-        let acknowledged = match actor
+        let acknowledged = match io
             .links
             .as_ref()
             .map(|links| links.wan_media_repair_receive_state(attempt.child, now))
@@ -187,7 +187,7 @@ impl Request {
             Some(Poll::Pending) => return Service::Wait,
             Some(Poll::Ready(Some(window))) if window == attempt.child.window => window,
             _ => {
-                self.retire(actor);
+                self.retire(io);
                 return Service::Discard;
             }
         };
@@ -196,15 +196,15 @@ impl Request {
             .and_then(|sent| sent.checked_add(RESPONSE_WINDOW))
             .is_some_and(|deadline| now >= deadline)
         {
-            self.retire(actor);
-            return if self.attempts < ATTEMPT_LIMIT && self.allocate(actor, last_request, now) {
+            self.retire(io);
+            return if self.attempts < ATTEMPT_LIMIT && self.allocate(io, last_request, now) {
                 Service::Wait
             } else {
                 Service::Discard
             };
         }
         let Some(parent) = attempt.child.parent.window else {
-            self.retire(actor);
+            self.retire(io);
             return Service::Discard;
         };
         let Some(link_deadline) = attempt
@@ -214,7 +214,7 @@ impl Request {
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
             .map(LinkTime)
         else {
-            self.retire(actor);
+            self.retire(io);
             return Service::Discard;
         };
         let ready = Ready {
@@ -232,17 +232,12 @@ impl Request {
             Service::Sent => {
                 attempt.first_ready.get_or_insert(now);
             }
-            Service::Discard => self.retire(actor),
+            Service::Discard => self.retire(io),
             _ => {}
         }
         service
     }
-    fn allocate(
-        &mut self,
-        actor: &mut ControllerActor,
-        last_request: &mut u64,
-        now: Instant,
-    ) -> bool {
+    fn allocate(&mut self, io: &mut PeerIo, last_request: &mut u64, now: Instant) -> bool {
         let Some(request) = last_request.checked_add(1).and_then(NonZeroU64::new) else {
             return false;
         };
@@ -260,12 +255,9 @@ impl Request {
         if !demand.matches_parent(live) {
             return false;
         }
-        let Some(child) = actor.stage_wan_media_repair_receive(
-            now,
-            interest.parent,
-            interest.position,
-            interest.expires,
-        ) else {
+        let Some(child) = io.wan_ingress().and_then(|ingress| {
+            ingress.media_repair(now, interest.parent, interest.position, interest.expires)
+        }) else {
             return false;
         };
         *last_request = request.get();
@@ -279,9 +271,9 @@ impl Request {
         true
     }
 
-    fn retire(&mut self, actor: &mut ControllerActor) {
+    fn retire(&mut self, io: &mut PeerIo) {
         if let Some(attempt) = self.current.take()
-            && let Some(links) = &mut actor.links
+            && let Some(links) = &mut io.links
         {
             links.cancel_wan_media_repair(attempt.child);
         }

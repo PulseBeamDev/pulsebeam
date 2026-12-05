@@ -85,7 +85,7 @@ impl Grant {
 
     pub(in crate::control::controller) fn apply_target_demand(
         self,
-        actor: &mut crate::control::controller::ControllerActor,
+        io: &crate::control::peer_io::PeerIo,
         demand: super::super::target_demand::Demand,
         now: Instant,
     ) {
@@ -108,10 +108,16 @@ impl Grant {
         };
         match *path {
             MediaRepairParent::Publisher(route) => {
-                let _ = actor.stage_publisher_send(PublisherSendChange::Demand(route, update));
+                let _ = crate::shard::fabric_owner::FabricOwnerSender::change_publisher_send(
+                    &io.fabric_owners,
+                    PublisherSendChange::Demand(route, update),
+                );
             }
             MediaRepairParent::Relay(route) => {
-                let _ = actor.stage_fabric_relay_change(LiveRelayChange::Demand(route, update));
+                let _ = crate::shard::fabric_owner::FabricOwnerSender::change_live_relay(
+                    &io.fabric_owners,
+                    LiveRelayChange::Demand(route, update),
+                );
             }
         }
     }

@@ -12,14 +12,12 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::{
     control::{
-        controller::{
-            ControllerActor,
-            peer_ownership::{
-                media_repair,
-                relay::{self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow},
-            },
+        controller::peer_ownership::{
+            media_repair,
+            relay::{self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow},
         },
         link::{Links as MediaLinks, LiveReceiveSpec, wan::WanLiveReceiveSpec},
+        peer_io::PeerIo,
     },
     link::wan_host::{ParentSend, PendingTx, WanTx, WarmReceive},
 };
@@ -537,14 +535,14 @@ struct ReceiveLegs {
 
 impl Input<()> {
     fn stage_routed(
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         permit: Permit<'_>,
         hop: Hop,
         canonical: NetworkId,
         now: Instant,
     ) -> Option<Self> {
         let source = permit.source;
-        let window = actor.stage_peer_wan_live_receive(
+        let window = io.wan_ingress()?.live(
             now,
             WanLiveReceiveSpec {
                 live: LiveReceiveSpec {
@@ -613,7 +611,7 @@ trait ReceiveEffects {
 }
 
 struct RoutedReceiveEffects<'a> {
-    actor: &'a mut ControllerActor,
+    io: &'a mut PeerIo,
     local: Member,
     now: Instant,
     updates: &'a mut Vec<Update>,
@@ -622,7 +620,7 @@ struct RoutedReceiveEffects<'a> {
 impl ReceiveEffects for RoutedReceiveEffects<'_> {
     fn retain(&mut self, leg: &mut Input<()>, permit: Permit<'_>) -> bool {
         match self
-            .actor
+            .io
             .links
             .as_ref()
             .and_then(|links| leg.refresh_routed(links, permit.expires, self.now))
@@ -636,11 +634,11 @@ impl ReceiveEffects for RoutedReceiveEffects<'_> {
     }
 
     fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input<()>> {
-        Input::stage_routed(self.actor, permit, hop, canonical, self.now)
+        Input::stage_routed(self.io, permit, hop, canonical, self.now)
     }
 
     fn retire(&mut self, leg: Input<()>) {
-        if let Some(links) = self.actor.links.as_mut() {
+        if let Some(links) = self.io.links.as_mut() {
             leg.retire_routed(links, self.now, self.updates);
         }
     }
@@ -846,7 +844,7 @@ impl Receivers {
 
     pub(super) fn step(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         primary: &media_ingress::Receives,
         local: Member,
         plans: ReceiverPlans<'_>,
@@ -860,7 +858,7 @@ impl Receivers {
             let Some(canonical) = primary.canonical_ingress(plan.demand) else {
                 continue;
             };
-            let Some(links) = actor.links.as_mut() else {
+            let Some(links) = io.links.as_mut() else {
                 break;
             };
             links.reap();
@@ -875,14 +873,14 @@ impl Receivers {
                 drained,
                 now,
                 &mut RoutedReceiveEffects {
-                    actor,
+                    io,
                     local,
                     now,
                     updates: &mut updates,
                 },
             );
             if !state.legs.is_empty() {
-                let fresh = actor.links.as_ref().map_or(0, |links| {
+                let fresh = io.links.as_ref().map_or(0, |links| {
                     state.fresh_count(&plan.route, now, |leg| leg.fresh_media(links, now))
                 });
                 let [unavailable, degraded, protected] = &mut observed;
@@ -900,7 +898,7 @@ impl Receivers {
                 next.insert(key, state);
             }
         }
-        if let Some(links) = actor.links.as_mut() {
+        if let Some(links) = io.links.as_mut() {
             for (_, old) in std::mem::replace(&mut self.routes, next) {
                 old.retire(|leg| leg.retire_routed(links, now, &mut updates));
             }

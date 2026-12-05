@@ -29,9 +29,9 @@ use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::cluster::ProvisionedPeer;
 use crate::control::api;
-use crate::control::controller::ControllerActor;
 #[cfg(feature = "sim")]
 pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
+use crate::control::controller::{ControllerActor, FabricRuntime, PeerNetwork};
 use crate::control::steering::Steering;
 use crate::id::ShardId;
 use crate::shard::ShardContext;
@@ -983,7 +983,7 @@ impl NodeBuilder {
         })?;
 
         // Ownership proofs must retain the full seed entropy, not a u64 child seed.
-        let controller_rng = rand::Rng::from_rng(&mut rng);
+        let mut controller_rng = rand::Rng::from_rng(&mut rng);
 
         // One NTP<->Instant anchor for the whole node: read the wall clock once,
         // here, so every shard shares a timeline and nothing reads it again.
@@ -1174,36 +1174,11 @@ impl NodeBuilder {
             tune_current_control_thread();
         }
 
-        let mut controller = if role.has_edge() {
-            let mut controller = ControllerActor::for_edge(
-                controller_rng,
-                shard_contexts,
-                candidates,
-                view_writers,
-            );
-            controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
-            #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
-            controller.set_admission_placement(admission_placement);
-            controller.set_ice_aliases(ice_aliases);
-            controller.set_max_connections(self.max_connections);
-            controller.set_ownership_mode(ownership_mode);
-            controller.set_quic_authority(quic_authority, quic_routes, quic_bootstraps);
-            controller
-        } else {
-            ControllerActor::for_peer(controller_rng, shard_contexts, view_writers)
-        };
-        if let Some(store) = self.publisher_handoff_store {
-            controller.set_publisher_handoff_store(store)?;
-        }
-        #[cfg(feature = "sim")]
-        if let Some(peer) = self.sim_ownership_peer.as_ref() {
-            controller.set_sim_ownership_peer(peer.clone());
-        }
-        controller.set_links(links, frame_ports, clock_origin);
-        controller.set_fabric_workers(media_mesh.clone(), fabric_workers);
-        controller.set_fabric_owners(fabric_owners);
+        let mut peer_io = crate::control::peer_io::PeerIo::new(view_writers);
+        peer_io.set_links(links, frame_ports, clock_origin);
+        peer_io.set_fabric_owners(fabric_owners);
         if let Some(node) = relay_node {
-            controller.set_link_node(node);
+            peer_io.set_link_node(node);
         }
         enum SocketHost {
             Legacy(crate::link::host::Host),
@@ -1212,8 +1187,18 @@ impl NodeBuilder {
         let mut hosts = Vec::new();
         if let Some(address) = self.link_listen {
             let (host, installs) = crate::link::host::Host::bind(address, clock_origin).await.context("binding Link UDP")?;
-            controller.set_link_host(installs, relay_node.unwrap_or_else(crate::log::RelayNode::ephemeral));
+            peer_io.set_link_host(installs, relay_node.unwrap_or_else(crate::log::RelayNode::ephemeral));
             hosts.push(SocketHost::Legacy(host));
+        }
+
+        let mut network = if role.has_edge() {
+            PeerNetwork::with_ownership_mode(ownership_mode, &mut controller_rng)
+        } else {
+            PeerNetwork::new()
+        };
+        #[cfg(feature = "sim")]
+        if let Some(peer) = self.sim_ownership_peer.as_ref() {
+            network.set_sim_ownership_peer(peer.clone());
         }
         let member = |(node, generation)| crate::cluster::mesh::Member { node, generation };
         if let Some(tree) = &self.region_tree {
@@ -1222,9 +1207,9 @@ impl NodeBuilder {
                 Some((boot.member, &peers.first()?.receipt_key))
             }));
             let (local, key) = identity.context("region tree requires local identity")?;
-            controller.set_region_tree(local, tree.clone(), clock_origin, self.protected_base_stream_bps);
+            network.set_region_tree(role.has_edge(), local, tree.clone(), clock_origin, self.protected_base_stream_bps);
             if role.has_edge() {
-                controller.set_regional_media_key(key)?;
+                network.set_regional_media_key(key)?;
             }
         }
         #[cfg(feature = "sim")]
@@ -1243,10 +1228,10 @@ impl NodeBuilder {
             let tree = self.region_tree.as_ref().context("boot admission requires a region tree")?;
             let (candidates, candidate_rx) = pulsebeam_runtime::sync::mpsc::channel(enrolled.len());
             let (admitted, admission_rx) = pulsebeam_runtime::sync::mpsc::channel(enrolled.len());
-            controller.set_regional_boot_admissions(admission_rx)?;
+            network.set_regional_boot_admissions(admission_rx)?;
             let (discovery, port) = DiscoveryBroker::channel(32);
             let first = enrolled.first().context("no enrolled control lanes")?;
-            controller.set_regional_discovery(
+            network.set_regional_discovery(
                 first.authority_epoch, first.receipt_key.clone(), enrolled.iter().map(|peer| peer.remote.0).collect(),
                 initial_global_clock, discovery_clock.context("missing regional discovery clock")?, port,
             )?;
@@ -1274,10 +1259,10 @@ impl NodeBuilder {
                 hosts.push(SocketHost::Wan(host));
                 let credentials = MediaCredentials::new(peer.transport, boot.media.clone(), boot.member.node, peer.remote.0);
                 if scope.is_border() {
-                    controller.add_enrolled_border(peer.remote.0, credentials, provisioner)?;
+                    network.add_enrolled_border(peer.remote.0, credentials, provisioner)?;
                 } else {
                     peer.local.1 = boot.member.generation;
-                    controller.add_enrolled_ownership_peer(peer, provisioner, credentials, scope.roles, cost)?;
+                    network.add_enrolled_ownership_peer(peer, provisioner, credentials, scope.roles, cost)?;
                 }
                 let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
                 boot_results.push(result);
@@ -1346,14 +1331,17 @@ impl NodeBuilder {
             hosts.push(SocketHost::Wan(host));
             if scope.is_some_and(|scope| scope.is_border()) {
                 let remote = member(peer.remote);
-                controller.add_regional_border(remote, regional.context("region border requires regional control")?)?;
-                controller.attach_regional_border_media(remote, peer.transport, provisioner)?;
+                network.add_regional_border(remote, regional.context("region border requires regional control")?)?;
+                network.attach_regional_border_media(&mut peer_io, remote, peer.transport, provisioner)?;
             } else {
-                controller.add_provisioned_peer(peer, provisioner, regional)?;
+                network.add_provisioned_peer(peer, provisioner, regional)?;
             }
         }
         #[cfg(feature = "sim")]
         anyhow::ensure!(sim_regional_ports.is_empty() && sim_enrolled_ports.is_empty(), "simulated regional port requires a provisioned adjacency");
+        if let Some(store) = self.publisher_handoff_store {
+            network.set_publisher_handoff_store(store)?;
+        }
         for host in hosts {
             let cancellation = shutdown.child_token();
             let node_shutdown = shutdown.clone();
@@ -1372,8 +1360,6 @@ impl NodeBuilder {
             #[cfg(not(feature = "sim"))]
             control_tasks.spawn(task);
         }
-        controller.set_steering(steering);
-        controller.set_key_registry(self.key_registry.clone());
         if let Some(ready) = self.link_control {
             let _ = ready.send(crate::link::Control::new(controller_command_tx.clone()));
         }
@@ -1393,11 +1379,30 @@ impl NodeBuilder {
             let _ = notification.try_send(());
         }
 
-        control_tasks.spawn(ignore(controller.run(
-            controller_command_rx,
-            shard_event_rx,
-            shutdown.child_token(),
-        )));
+        let control_shutdown = shutdown.child_token();
+        let mut fabric = FabricRuntime::new(network, peer_io);
+        if role.has_edge() {
+            let max_connections = self.max_connections;
+            let key_registry = self.key_registry.clone();
+            let edge_media_mesh = media_mesh.clone();
+            control_tasks.spawn(async move {
+                let mut controller = ControllerActor::for_edge(
+                    controller_rng, shard_contexts, candidates, &mut fabric,
+                );
+                controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
+                #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+                controller.set_admission_placement(admission_placement);
+                controller.set_ice_aliases(ice_aliases);
+                controller.set_max_connections(max_connections);
+                controller.set_quic_authority(quic_authority, quic_routes, quic_bootstraps);
+                controller.set_fabric_workers(edge_media_mesh, fabric_workers);
+                controller.set_steering(steering);
+                controller.set_key_registry(key_registry);
+                FabricRuntime::run_edge(controller, controller_command_rx, shard_event_rx, control_shutdown).await;
+            });
+        } else {
+            control_tasks.spawn(ignore(fabric.run(controller_command_rx, shard_event_rx, control_shutdown)));
+        }
 
         if let Some(listener) = self.operator_listener {
             let registry = self.key_registry.clone().context("operator socket requires a key registry")?;

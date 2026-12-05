@@ -505,16 +505,12 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         publication: transit.publication,
         publisher,
     };
-    writer.stage_publication_mirror(
-        6,
-        crate::shard_update::PublicationHolder {
-            shard,
-            publication: source.publication,
-            publisher,
-        },
-    );
-    writer.stage_wan_transit(6, source, true);
-    let mut transit_route = writer.stage_link_route_install(6, transit);
+    let mut transit_route = writer.stage_link_route_with_transit(6, transit, Some(source));
+    let ungranted = LinkRouteSpec {
+        attempt: LinkRouteAttempt { shard, serial: 3 },
+        ..transit
+    };
+    let mut ungranted_route = writer.stage_link_route_install(6, ungranted);
     writer.publish().unwrap();
     assert_eq!(core.apply_updates(1), 1);
     let track = core
@@ -540,12 +536,18 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         publication: transit.publication,
         ..child
     };
-    let mut installed = prepare(
+    let cutoff = link.receive_port_cutoff(transit_binding, port).unwrap();
+    let mut rejected = prepare(
         writer.published_through(),
-        child,
-        link.receive_port_cutoff(transit_binding, port).unwrap(),
+        LiveNetworkChild {
+            destination: ungranted_route.try_recv().unwrap().address,
+            ..child
+        },
+        cutoff.clone(),
     );
+    let mut installed = prepare(writer.published_through(), child, cutoff.clone());
     owner_requests.drain(&mut core);
+    assert_eq!(rejected.try_recv(), Ok(None));
     assert_eq!(installed.try_recv(), Ok(Some(child)));
 
     let stale = crate::shard_update::PublicationSource {
@@ -559,11 +561,17 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
                 publication: source.publication,
                 publisher: source.publisher,
             },
-            6,
+            7,
         )
     };
+    let mirror = residence(source);
+    writer.stage_publication_mirror(7, mirror.holder);
+    writer.publish().unwrap();
+    assert_eq!(core.apply_updates(1), 1);
+
     let stale_residence = residence(stale);
-    writer.stage_wan_transit(8, stale, false);
+    writer.stage_link_transit(8, transit.attempt, stale, false);
+    writer.stage_link_transit(8, ungranted.attempt, source, false);
     writer.stage_publication_cutoff(8, stale_residence.clone());
     writer.publish().unwrap();
     assert_eq!(core.apply_updates(1), 1);
@@ -579,13 +587,23 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     );
 
     assert!(!stale_residence.is_drained());
+    assert!(cutoff.is_live());
 
-    let transit_residence = residence(source);
-    writer.stage_wan_transit(9, source, false);
-    writer.stage_publication_cutoff(9, transit_residence.clone());
+    writer.stage_publication_cutoff(9, mirror.clone());
     writer.publish().unwrap();
     assert_eq!(core.apply_updates(1), 1);
-    assert!(transit_residence.is_drained());
+    assert!(mirror.is_drained());
+    assert_eq!(
+        core.execution.runtime.track_handle(source.publication),
+        Some(track)
+    );
+    assert!(cutoff.is_live());
+
+    let mut retired = writer.stage_link_route_cutoff(10, transit.attempt, Vec::new());
+    writer.publish().unwrap();
+    assert_eq!(core.apply_updates(1), 1);
+    assert_eq!(retired.try_recv(), Ok(transit.attempt));
+    assert!(!cutoff.is_live());
     assert!(
         core.execution
             .runtime

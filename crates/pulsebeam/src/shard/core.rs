@@ -1493,6 +1493,22 @@ impl ShardCore {
         self.execution.sample_viewer_projection(child, expires)
     }
 
+    pub(super) fn apply_live_relay(
+        &mut self,
+        change: crate::route::fabric::LiveRelayChange,
+    ) -> bool {
+        change.route().input.destination.shard() == self.execution.shard_id
+            && self.execution.update_live_relay(change)
+    }
+
+    pub(super) fn apply_publisher_send(
+        &mut self,
+        change: crate::route::fabric::PublisherSendChange,
+    ) -> bool {
+        change.route().shard == self.execution.shard_id
+            && self.execution.update_publisher_send(change)
+    }
+
     pub(super) fn prepare_live_child(
         &mut self,
         child: crate::route::fabric::LiveNetworkChild,
@@ -2579,10 +2595,7 @@ impl ShardExecution {
         })
     }
 
-    pub(super) fn update_live_relay(
-        &mut self,
-        change: crate::route::fabric::LiveRelayChange,
-    ) -> bool {
+    fn update_live_relay(&mut self, change: crate::route::fabric::LiveRelayChange) -> bool {
         use crate::route::fabric::LiveRelayChange;
         match change {
             LiveRelayChange::Install(relay) => {
@@ -2891,10 +2904,7 @@ impl ShardExecution {
         self.runtime.rtc_data_sequence(source, participant)
     }
 
-    pub(super) fn update_publisher_send(
-        &mut self,
-        change: crate::route::fabric::PublisherSendChange,
-    ) -> bool {
+    fn update_publisher_send(&mut self, change: crate::route::fabric::PublisherSendChange) -> bool {
         use crate::route::fabric::PublisherSendChange;
         match change {
             PublisherSendChange::Install { route, lifetime } => {
@@ -3330,6 +3340,29 @@ impl ShardExecution {
         }
     }
 
+    pub(super) fn install_transit_route(
+        &mut self,
+        target: crate::shard_update::LinkRouteSpec,
+        source: crate::shard_update::PublicationSource,
+    ) {
+        if target.publication != source.publication
+            || target.kind != crate::link::ReceiveKind::Forward
+            || self.registry.resolve_connection(source.publisher).is_some()
+        {
+            return;
+        }
+        let Some(track) = self.runtime.prepare_transit_track(source) else {
+            return;
+        };
+        self.install_link_route(target);
+        if self.link_route_installed(target).is_some() {
+            self.runtime
+                .update_transit_route(target.attempt, source, true);
+        } else {
+            self.runtime.release_unheld_remote_track(track);
+        }
+    }
+
     pub(super) fn link_route_installed(
         &self,
         target: crate::shard_update::LinkRouteSpec,
@@ -3491,7 +3524,11 @@ impl ShardExecution {
             {
                 return false;
             }
-            self.retire_publication(source.publication);
+            debug_assert!(
+                !self.has_receiver_demand(track),
+                "receiver withdrawal must precede mirror retirement"
+            );
+            self.runtime.withdraw_edge_mirror(track);
         }
         true
     }
@@ -3577,11 +3614,7 @@ impl ShardExecution {
         residence: crate::shard_update::PublicationResidence,
         generation: u64,
     ) {
-        if self
-            .runtime
-            .track_handle(residence.holder.publication)
-            .is_none()
-        {
+        if self.runtime.edge_mirror_drained(residence.holder.source()) {
             residence.confirm_drained(generation);
             self.pipeline
                 .push_shard_event(ShardEvent::PublicationResidenceDrained(residence));
@@ -9431,9 +9464,10 @@ mod wrong_owner_tests {
         let mut obsolete = writer.stage_link_route_install(3, target);
         let next = crate::shard_update::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 2 },
+            kind: crate::link::ReceiveKind::Reverse,
             ..target
         };
-        let _install = writer.stage_link_route_install(3, next);
+        let mut next_install = writer.stage_link_route_install(3, next);
         writer.stage_receiver_updates(
             3,
             track_ids
@@ -9446,7 +9480,7 @@ mod wrong_owner_tests {
                 })
                 .collect(),
         );
-        let _route_cutoff = writer.stage_link_route_cutoff(3, next.attempt, Vec::new());
+        let mut next_cutoff = writer.stage_link_route_cutoff(3, next.attempt, Vec::new());
         let residence = crate::shard_update::PublicationResidence::new(
             crate::shard_update::PublicationHolder {
                 shard,
@@ -9492,10 +9526,13 @@ mod wrong_owner_tests {
         assert_eq!(core.apply_updates(1), 1);
         assert!(residence.is_drained());
         assert!(core.execution.runtime.routes.resolve(next_route).is_none());
-        assert_eq!(
-            obsolete.try_recv(),
-            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
-        );
+        assert_eq!(next_cutoff.try_recv(), Ok(next.attempt));
+        for install in [&mut obsolete, &mut next_install] {
+            assert_eq!(
+                install.try_recv(),
+                Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+            );
+        }
         assert!(
             track_ids
                 .iter()

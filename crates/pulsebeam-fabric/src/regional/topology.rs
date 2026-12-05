@@ -8,15 +8,19 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam_core::{auth::ApiPublicKey, identity::NodeId};
-use pulsebeam_fabric::{mesh::MAX_PROVISIONED_PEERS, regional::AdmittedBoots};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
-use super::{declarations::Role, mesh::Member};
+use crate::{
+    declarations::Role,
+    mesh::{MAX_MEMBERS as MAX_REGION_MEMBERS, MAX_PROVISIONED_PEERS},
+};
+
+use super::{AdmittedBoots, Member};
 
 const MAX_REGIONS: usize = 16;
 const MAX_MEMBERS: usize = 256;
-pub(crate) const MAX_CATALOG_MEMBERS: usize = 16;
+pub const MAX_CATALOG_MEMBERS: usize = 16;
 const MAX_BORDER_PAIRS: usize = MAX_PROVISIONED_PEERS;
 
 #[derive(Deserialize)]
@@ -79,15 +83,14 @@ pub struct RegionTree {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Adjacency<'a> {
-    pub(crate) local_region: &'a str,
-    pub(crate) peer_region: &'a str,
-    pub(crate) roles: (Role, Role),
+pub struct Adjacency<'a> {
+    pub local_region: &'a str,
+    pub peer_region: &'a str,
+    pub roles: (Role, Role),
 }
 
 impl Adjacency<'_> {
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn is_border(&self) -> bool {
+    pub fn is_border(&self) -> bool {
         self.local_region != self.peer_region
     }
 }
@@ -115,7 +118,7 @@ impl TryFrom<Manifest> for RegionTree {
         for region in config.regions {
             ensure!(valid_region_name(&region.name), "invalid region name");
             ensure!(
-                (1..=super::mesh::MAX_MEMBERS).contains(&region.members.len())
+                (1..=MAX_REGION_MEMBERS).contains(&region.members.len())
                     && members.len().saturating_add(region.members.len()) <= MAX_MEMBERS,
                 "invalid region membership size"
             );
@@ -200,13 +203,13 @@ impl TryFrom<Manifest> for RegionTree {
 }
 
 impl RegionTree {
-    pub(crate) fn fingerprint(&self) -> &[u8; 32] {
+    pub fn fingerprint(&self) -> &[u8; 32] {
         &self.fingerprint
     }
 
     /// Version 2 advertises stable policy. Configured generations become enrollment
     /// floors, not authorization for a running boot.
-    pub(crate) fn begin_boot_admission(&mut self, local: Member) -> Result<()> {
+    pub fn begin_boot_admission(&mut self, local: Member) -> Result<()> {
         ensure!(
             self.admitted.is_none(),
             "regional boot admission is already enabled"
@@ -247,7 +250,7 @@ impl RegionTree {
     }
 
     /// Called only after boot authentication and durable floor admission.
-    pub(crate) fn admit_boot(&mut self, member: Member) -> bool {
+    pub fn admit_boot(&mut self, member: Member) -> bool {
         let Some((_, enrolled)) = self.members.get(&member.node) else {
             return false;
         };
@@ -256,11 +259,11 @@ impl RegionTree {
             .is_some_and(|admitted| admitted.admit(member, enrolled.generation))
     }
 
-    pub(crate) fn current_member(&self, node: NodeId) -> Option<Member> {
+    pub fn current_member(&self, node: NodeId) -> Option<Member> {
         self.current(self.members.get(&node)?.1)
     }
 
-    pub(crate) fn withdraw_boot(&mut self, member: Member) {
+    pub fn withdraw_boot(&mut self, member: Member) {
         if let Some(admitted) = &mut self.admitted {
             admitted.withdraw(member);
         }
@@ -273,52 +276,51 @@ impl RegionTree {
         }
     }
 
-    pub(crate) fn region(&self, identity: Member) -> Option<&str> {
+    pub fn region(&self, identity: Member) -> Option<&str> {
         let (region, member) = self.members.get(&identity.node)?;
         (self.current(*member)? == identity).then_some(region.as_str())
     }
 
-    pub(super) fn has_discovery_keys(&self) -> bool {
+    pub fn has_discovery_keys(&self) -> bool {
         self.members
             .values()
             .all(|(_, member)| member.boot_key.is_some())
     }
 
-    pub(crate) fn discovery_slots(&self) -> impl Iterator<Item = Member> + '_ {
+    pub fn discovery_slots(&self) -> impl Iterator<Item = Member> + '_ {
         self.members
             .values()
             .filter_map(|(_, member)| member.boot_key.map(|_| member.identity()))
     }
 
-    pub(crate) fn discovery_key(&self, origin: Member) -> Option<ApiPublicKey> {
+    pub fn discovery_key(&self, origin: Member) -> Option<ApiPublicKey> {
         let (_, slot) = self.members.get(&origin.node)?;
         (origin.generation >= slot.generation)
             .then_some(slot.boot_key)
             .flatten()
     }
 
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn has_media_origin_pin(&self, node: NodeId) -> bool {
+    pub fn has_media_origin_pin(&self, node: NodeId) -> bool {
         self.members
             .get(&node)
             .is_some_and(|(_, slot)| slot.media_key.is_some())
     }
 
-    pub(crate) fn media_key(&self, origin: Member) -> Option<ApiPublicKey> {
+    pub fn media_key(&self, origin: Member) -> Option<ApiPublicKey> {
         let (_, member) = self.members.get(&origin.node)?;
         (self.current(*member)? == origin)
             .then_some(member.media_key)
             .flatten()
     }
 
-    pub(crate) fn catalog_members(&self) -> impl Iterator<Item = Member> + '_ {
+    pub fn catalog_members(&self) -> impl Iterator<Item = Member> + '_ {
         self.members
             .values()
             .filter(|(_, member)| member.catalog)
             .filter_map(|(_, member)| self.current(*member))
     }
 
-    pub(crate) fn catalog_coverage_members(&self) -> impl Iterator<Item = Member> + '_ {
+    pub fn catalog_coverage_members(&self) -> impl Iterator<Item = Member> + '_ {
         self.members
             .values()
             .filter(|(_, member)| member.catalog)
@@ -328,25 +330,23 @@ impl RegionTree {
             })
     }
 
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn role(&self, node: NodeId) -> Option<Role> {
+    pub fn role(&self, node: NodeId) -> Option<Role> {
         self.members.get(&node).map(|(_, member)| member.role)
     }
 
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn is_catalog_member(&self, node: NodeId) -> bool {
+    pub fn is_catalog_member(&self, node: NodeId) -> bool {
         self.members
             .get(&node)
             .is_some_and(|(_, member)| member.catalog)
     }
 
-    pub(crate) fn adjacency(&self, local: Member, peer: Member) -> Option<Adjacency<'_>> {
+    pub fn adjacency(&self, local: Member, peer: Member) -> Option<Adjacency<'_>> {
         self.region(local)?;
         self.region(peer)?;
         self.enrolled_adjacency(local.node, peer.node)
     }
 
-    pub(crate) fn enrolled_adjacency(&self, local: NodeId, peer: NodeId) -> Option<Adjacency<'_>> {
+    pub fn enrolled_adjacency(&self, local: NodeId, peer: NodeId) -> Option<Adjacency<'_>> {
         let (local_region, local_member) = self.members.get(&local)?;
         let (peer_region, peer_member) = self.members.get(&peer)?;
         let (local_region, peer_region) = (local_region.as_str(), peer_region.as_str());
@@ -366,7 +366,7 @@ impl RegionTree {
 
     /// The unique next region on a tree path. A local destination has no
     /// next region, as does a destination outside the configured roster.
-    pub(crate) fn next_region(&self, from: &str, to: &str) -> Option<&str> {
+    pub fn next_region(&self, from: &str, to: &str) -> Option<&str> {
         if from == to {
             return None;
         }
@@ -380,7 +380,7 @@ impl RegionTree {
         self.parents.get(from)?.as_deref()
     }
 
-    pub(crate) fn border_pairs<'a>(
+    pub fn border_pairs<'a>(
         &'a self,
         from: &str,
         to: &str,
@@ -417,7 +417,7 @@ impl RegionTree {
     }
 }
 
-pub(super) fn valid_region_name(name: &str) -> bool {
+pub fn valid_region_name(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name
             .bytes()

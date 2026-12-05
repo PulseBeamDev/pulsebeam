@@ -6,7 +6,7 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
     route::fabric::{
-        LiveNetworkChild,
+        LiveNetworkChild, LiveRelayChange, PublisherSendChange,
         network_repair::{MediaRepairChild, RepairChild},
         relay::{LocatedRepair, MediaRepairLookup, PeerRepairHandoff, PeerRepairLookup},
         target_demand::Observation,
@@ -56,6 +56,8 @@ enum Operation {
         result: oneshot::Sender<Observation>,
     },
     Live(Box<Prepare<LiveNetworkChild>>),
+    Relay(Box<LiveRelayChange>, oneshot::Sender<bool>),
+    PublisherSend(Box<PublisherSendChange>, oneshot::Sender<bool>),
     Repair(Box<Prepare<RepairChild>>),
     MediaRepair(Box<Prepare<MediaRepairChild>>),
     LocateRepair {
@@ -78,6 +80,50 @@ pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
 }
 
 impl FabricOwnerSender {
+    // The input child already has a Fabric install receipt. The owner checks
+    // its exact live binding, so no product update frontier is needed here.
+    pub(crate) fn change_live_relay(
+        owners: &[Self],
+        change: LiveRelayChange,
+    ) -> Result<oneshot::Receiver<bool>, mailbox::TrySendError<()>> {
+        let index = change.route().input.destination.shard().index();
+        Self::branch_change(owners, index, |result| {
+            Operation::Relay(Box::new(change), result)
+        })
+    }
+
+    // The send permit names an already observed publisher incarnation.
+    // Installation still checks that exact publisher's current authority.
+    pub(crate) fn change_publisher_send(
+        owners: &[Self],
+        change: PublisherSendChange,
+    ) -> Result<oneshot::Receiver<bool>, mailbox::TrySendError<()>> {
+        let index = change.route().shard.index();
+        Self::branch_change(owners, index, |result| {
+            Operation::PublisherSend(Box::new(change), result)
+        })
+    }
+
+    fn branch_change(
+        owners: &[Self],
+        index: usize,
+        operation: impl FnOnce(oneshot::Sender<bool>) -> Operation,
+    ) -> Result<oneshot::Receiver<bool>, mailbox::TrySendError<()>> {
+        let owner = owners.get(index).ok_or(mailbox::TrySendError::Closed(()))?;
+        let (result, receipt) = oneshot::channel();
+        owner
+            .0
+            .try_send(Request {
+                after: 0,
+                operation: operation(result),
+            })
+            .map_err(|error| match error {
+                mailbox::TrySendError::Full(_) => mailbox::TrySendError::Full(()),
+                mailbox::TrySendError::Closed(_) => mailbox::TrySendError::Closed(()),
+            })?;
+        Ok(receipt)
+    }
+
     fn ask<T>(
         &self,
         after: u64,
@@ -238,6 +284,12 @@ impl FabricOwnerReceiver {
                 }
                 Operation::Live(prepare) => {
                     prepare.apply(|child, lifetime| core.prepare_live_child(child, lifetime));
+                }
+                Operation::Relay(change, result) => {
+                    let _ = result.send(core.apply_live_relay(*change));
+                }
+                Operation::PublisherSend(change, result) => {
+                    let _ = result.send(core.apply_publisher_send(*change));
                 }
                 Operation::Repair(prepare) => {
                     prepare.apply(|child, lifetime| core.prepare_data_repair(child, lifetime));

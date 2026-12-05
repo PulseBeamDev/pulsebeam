@@ -5,7 +5,7 @@ use pulsebeam_queue::TrySendError;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
-    control::{controller::ControllerActor, link::wan::RepairSendPermit},
+    control::{link::wan::RepairSendPermit, peer_io::PeerIo},
     link::wan_host::{ParentSend, PendingTx},
     route::fabric::relay::PeerRepairHandoff,
 };
@@ -43,7 +43,7 @@ impl Drop for Flight {
 impl RepairSends {
     pub(in crate::control::controller::peer_ownership) fn start(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         peer: NetworkId,
         parent: ParentSend,
         permit: impl Into<RepairSendPermit>,
@@ -55,7 +55,7 @@ impl RepairSends {
         }
         let packet = packet.into();
         let expires = packet.expires();
-        let (cutoff, pending) = actor
+        let (cutoff, pending) = io
             .links
             .as_mut()?
             .stage_wan_repair_transport(peer, parent.clone(), permit, expires, now)
@@ -75,25 +75,25 @@ impl RepairSends {
 
     pub(in crate::control::controller::peer_ownership) fn step(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         now: Instant,
     ) {
         self.flights.retain_mut(|flight| {
             if now < flight.expires
                 && flight.parent.is_live()
                 && flight.cutoff.is_live()
-                && flight.advance(actor, now)
+                && flight.advance(io, now)
             {
                 return true;
             }
-            flight.retire(actor);
+            flight.retire(io);
             false
         });
     }
 
     pub(in crate::control::controller::peer_ownership) fn cancel(
         &mut self,
-        actor: &mut ControllerActor,
+        io: &mut PeerIo,
         binding: BindingId,
     ) {
         if let Some(index) = self
@@ -101,13 +101,13 @@ impl RepairSends {
             .iter()
             .position(|flight| flight.cutoff.id() == binding)
         {
-            self.flights.swap_remove(index).retire(actor);
+            self.flights.swap_remove(index).retire(io);
         }
     }
 }
 
 impl Flight {
-    fn advance(&mut self, actor: &mut ControllerActor, now: Instant) -> bool {
+    fn advance(&mut self, io: &mut PeerIo, now: Instant) -> bool {
         let handoff = match self.work.take() {
             None => return true,
             Some(SendWork::Ready(handoff)) => handoff,
@@ -126,7 +126,7 @@ impl Flight {
                 },
             },
         };
-        match actor.try_handoff_peer_repair(handoff) {
+        match io.try_handoff_peer_repair(handoff) {
             Ok(()) => true,
             Err(TrySendError::Full(handoff)) => {
                 self.work = Some(SendWork::Ready(handoff));
@@ -136,9 +136,9 @@ impl Flight {
         }
     }
 
-    fn retire(&self, actor: &mut ControllerActor) {
+    fn retire(&self, io: &mut PeerIo) {
         self.cutoff.fence();
-        if let Some(links) = &mut actor.links {
+        if let Some(links) = &mut io.links {
             links.retire_wan_send(&self.cutoff);
         }
     }

@@ -16,17 +16,19 @@ use pulsebeam_runtime::time::Instant;
 use crate::{
     control::{
         controller::{
-            ControllerActor,
             ownership::observations::PublicationFact,
             peer_ownership::relay::{
                 self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow, wan_transit,
             },
         },
-        lifecycle::{RoutedIngressDemand, RoutedIngressResidence},
-        link::{Links as MediaLinks, LiveReceiveSpec, wan::WanLiveReceiveSpec},
+        lifecycle::RoutedIngressResidence,
+        link::{
+            Links as MediaLinks, LiveReceiveSpec, TransitIngress, TransitKind,
+            wan::WanLiveReceiveSpec,
+        },
+        peer_io::PeerIo,
     },
     entity::{ConnectionId, EndpointKey, PublicationId, PublicationKey, TrackKind},
-    route::fabric::LiveNetworkChild,
     shard_update::PublicationSource,
 };
 
@@ -39,6 +41,34 @@ use super::{
     media_permit, media_protection,
     media_read::Row,
 };
+
+pub(super) trait ReceiveContext {
+    fn io(&mut self) -> &mut PeerIo;
+
+    fn has_local_endpoint(&self, _endpoint: EndpointKey) -> bool {
+        false
+    }
+
+    fn apply_viewers(
+        &mut self,
+        _residence: RoutedIngressResidence,
+        _track: crate::track::Track,
+        _receivers: HashSet<ConnectionId>,
+        _now: Instant,
+    ) -> bool {
+        false
+    }
+
+    fn withdraw_viewers(&mut self, _residence: RoutedIngressResidence, _now: Instant) {}
+
+    fn observe_ladder(&mut self, _source: WanSourceWindow, _expires: Instant, _now: Instant) {}
+}
+
+impl ReceiveContext for PeerIo {
+    fn io(&mut self) -> &mut PeerIo {
+        self
+    }
+}
 
 const RENEW: Duration = Duration::from_millis(250);
 
@@ -290,8 +320,7 @@ impl BranchUpdate {
     }
 }
 
-type Outputs =
-    HashMap<NetworkId, BTreeMap<NonZeroU32, (LiveNetworkChild, WanLiveRouteAck, Instant)>>;
+type Outputs = HashMap<NetworkId, wan_transit::Desired>;
 
 #[derive(Default)]
 pub(super) struct Receives {
@@ -401,7 +430,7 @@ impl Receives {
 
     pub(super) fn step(
         &mut self,
-        actor: &mut ControllerActor,
+        context: &mut impl ReceiveContext,
         plans: Vec<Plan<'_>>,
         protected: &media_protection::Receivers,
         now: Instant,
@@ -433,46 +462,39 @@ impl Receives {
                     || &old.descriptor != offer.descriptor
             }) && let Some(old) = old.take()
             {
-                retire(actor, key, old, &mut updates, now);
+                retire(context, key, old, &mut updates, now);
             }
             let Some(track) =
                 PublicationFact::routed_track(key.0, source.publisher, offer.descriptor)
             else {
                 if let Some(old) = old {
-                    retire(actor, key, old, &mut updates, now);
+                    retire(context, key, old, &mut updates, now);
                 }
                 continue;
             };
-            let meta = track.meta().clone();
             let receivers = local
                 .into_iter()
                 .flat_map(Demand::receivers)
                 .collect::<HashSet<ConnectionId>>();
-            let transit = (!children.is_empty()).then_some(wan_transit::SHARD);
-            // The canonical peer scopes the shard route; it need not carry a
-            // packet. Keep that scope while the signed publisher is unchanged.
+            // Keep a canonical route scope while the signed publisher is unchanged,
+            // even when a different adjacent peer carries the packets.
             let canonical = old.as_ref().map_or(upstream.network, |old| old.canonical);
             let residence = RoutedIngressResidence {
                 endpoint: key.0,
                 source: PublicationSource::from(&track),
                 peer: canonical,
             };
-            if let Some(outcome) = actor.lifecycle.apply_routed_ingress_demand(
-                RoutedIngressDemand {
-                    track,
-                    peer: canonical,
-                    receivers,
-                    transit,
-                },
-                &actor.core.registry,
-                now,
-            ) {
-                actor.publish_track_lifecycle(outcome);
-                actor.notify_scoped_source_changed(&meta);
+            let ingress = transit_ingress(residence);
+            let wants_transit = !children.is_empty() && !context.has_local_endpoint(key.0);
+            // Admit the peer hold before dropping the last viewer's mirror.
+            let transit = wants_transit && context.io().set_transit(ingress, true);
+            let viewers = context.apply_viewers(residence, track, receivers, now);
+            if !wants_transit {
+                context.io().set_transit(ingress, false);
             }
-            if !actor.lifecycle.has_routed_ingress(residence) {
+            if !transit && !viewers {
                 if let Some(old) = old {
-                    retire(actor, key, old, &mut updates, now);
+                    retire(context, key, old, &mut updates, now);
                 }
                 continue;
             }
@@ -501,32 +523,37 @@ impl Receives {
             installed.base_only = installed.drained.is_some()
                 || pin_ingress
                     && (installed.base_only || installed.upstream != upstream)
-                    && actor
+                    && context
+                        .io()
                         .links
                         .as_ref()
                         .is_some_and(|links| protected.fresh_on(links, source, upstream, now));
-            let window = receive(actor, &mut installed, source, upstream, offer.expires, now);
+            let window = receive(
+                context.io(),
+                &mut installed,
+                source,
+                upstream,
+                offer.expires,
+                now,
+            );
             installed.upstream = upstream;
             if installed.announced.as_ref().is_some_and(|old| {
                 Some(old.ack.window) != window || old.upstream.link != upstream.link
             }) {
                 installed.withdraw(&mut updates, now);
             }
-            if let Some(window) = window
-                && let Some(links) = actor.links.as_ref()
-            {
-                if links
-                    .routed_wan_ack(upstream.network, window, now)
-                    .is_some()
-                    && let Some(track) = actor
-                        .lifecycle
-                        .source_exact(source.room, source.publisher.publication)
-                {
-                    source.refresh_track_ladder(track, offer.expires, now);
+            if let Some(window) = window {
+                let ack = context
+                    .io()
+                    .links
+                    .as_ref()
+                    .and_then(|links| links.routed_wan_ack(upstream.network, window, now));
+                if ack.is_some() {
+                    context.observe_ladder(source, offer.expires, now);
                 }
                 if (now >= installed.next_renew
                     || installed.last_sent_permit != Some(offer.issued_ms))
-                    && let Some(ack) = links.routed_wan_ack(upstream.network, window, now)
+                    && let Some(ack) = ack
                     && let Some(body) = media_branch::encode(
                         Row::new(offer.descriptor, offer.permit.into()),
                         ack,
@@ -551,14 +578,16 @@ impl Receives {
                     installed.next_renew = renew_at;
                     installed.last_sent_permit = Some(offer.issued_ms);
                 }
-                if !children.is_empty()
-                    && let Some((input, deadline)) = links.wan_transit_input(
-                        upstream.network,
-                        source,
-                        wan_transit::SHARD,
-                        true,
-                        now,
-                    )
+                if transit
+                    && let Some((input, deadline)) = context.io().links.as_ref().and_then(|links| {
+                        links.wan_transit_input(
+                            upstream.network,
+                            source,
+                            wan_transit::SHARD,
+                            true,
+                            now,
+                        )
+                    })
                 {
                     for lease in children {
                         let network = lease.downstream.network;
@@ -578,11 +607,18 @@ impl Receives {
             next.insert(key, installed);
         }
         for (key, old) in std::mem::replace(&mut self.installed, next) {
-            retire(actor, key, old, &mut updates, now);
+            retire(context, key, old, &mut updates, now);
         }
+        let io = context.io();
+        let Some(links) = &mut io.links else {
+            self.transit.clear();
+            return updates;
+        };
+        let owners = &io.fabric_owners;
         for (peer, sends) in &mut self.transit {
             sends.reconcile(
-                actor,
+                links,
+                owners,
                 *peer,
                 outputs.remove(peer).unwrap_or_default(),
                 now,
@@ -590,15 +626,10 @@ impl Receives {
             );
         }
         // Labels stay consumed for the life of the association, even when no branch is active.
-        self.transit.retain(|peer, _| {
-            actor
-                .links
-                .as_ref()
-                .is_some_and(|links| links.is_wan_peer(*peer))
-        });
+        self.transit.retain(|peer, _| links.is_wan_peer(*peer));
         for (peer, branches) in outputs {
             let mut sends = wan_transit::Sends::default();
-            sends.reconcile(actor, peer, branches, now, true);
+            sends.reconcile(links, owners, peer, branches, now, true);
             if !sends.is_empty() {
                 self.transit.insert(peer, sends);
             }
@@ -608,14 +639,14 @@ impl Receives {
 }
 
 fn receive(
-    actor: &mut ControllerActor,
+    io: &mut PeerIo,
     installed: &mut Installed,
     source: WanSourceWindow,
     upstream: Edge,
     expires: Instant,
     now: Instant,
 ) -> Option<Window> {
-    let links = actor.links.as_mut()?;
+    let links = io.links.as_mut()?;
     links.reap();
     let has_ingress = links.has_wan_ingress(
         installed.canonical,
@@ -641,7 +672,7 @@ fn receive(
     if installed.base_only || !has_ingress {
         return None;
     }
-    installed.window = actor.stage_peer_wan_live_receive(
+    installed.window = io.wan_ingress()?.live(
         now,
         WanLiveReceiveSpec {
             live: LiveReceiveSpec {
@@ -666,8 +697,19 @@ fn receive(
     installed.window
 }
 
+fn transit_ingress(residence: RoutedIngressResidence) -> TransitIngress {
+    TransitIngress {
+        shard: wan_transit::SHARD,
+        room: residence.endpoint.room,
+        source: residence.source,
+        peer: residence.peer,
+        reverse: residence.source.publication.kind() == TrackKind::Video,
+        kind: TransitKind::Regional,
+    }
+}
+
 fn retire(
-    actor: &mut ControllerActor,
+    context: &mut impl ReceiveContext,
     key: Key,
     mut installed: Installed,
     updates: &mut Vec<BranchUpdate>,
@@ -675,16 +717,12 @@ fn retire(
 ) {
     installed.withdraw(updates, now);
     if let Some(window) = installed.window
-        && let Some(links) = &mut actor.links
+        && let Some(links) = &mut context.io().links
     {
         links.retire_routed_wan_receive(installed.upstream.network, window);
     }
     let endpoint = key.0;
     let publication = key.publication();
-    let meta = actor
-        .lifecycle
-        .source_exact(endpoint.room, publication)
-        .map(|track| track.meta().clone());
     let residence = RoutedIngressResidence {
         endpoint,
         source: PublicationSource {
@@ -693,14 +731,6 @@ fn retire(
         },
         peer: installed.canonical,
     };
-    if let Some(outcome) =
-        actor
-            .lifecycle
-            .withdraw_routed_ingress(residence, &actor.core.registry, now)
-    {
-        actor.publish_track_lifecycle(outcome);
-        if let Some(meta) = meta {
-            actor.notify_scoped_source_changed(&meta);
-        }
-    }
+    context.io().set_transit(transit_ingress(residence), false);
+    context.withdraw_viewers(residence, now);
 }

@@ -187,7 +187,7 @@ impl Get {
     pub(in crate::control::controller) fn serve(
         self,
         request: NonZeroU64,
-        controller: &ControllerActor,
+        controller: &ControllerActor<'_>,
         declarations: &Exchange,
         now: Instant,
     ) -> Option<Box<[u8]>> {
@@ -201,7 +201,7 @@ impl Get {
     pub(in crate::control::controller) fn serve_routed(
         self,
         request: NonZeroU64,
-        controller: &ControllerActor,
+        controller: &ControllerActor<'_>,
     ) -> Option<Box<[u8]>> {
         let result = owner::read_neighbor(
             controller,

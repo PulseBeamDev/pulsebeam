@@ -66,7 +66,7 @@ impl Query {
         }
     }
 
-    fn refresh(&mut self, actor: &ControllerActor, wall: SystemTime) {
+    fn refresh(&mut self, actor: &ControllerActor<'_>, wall: SystemTime) {
         self.interests
             .retain(|interest| actor.media_interest_current(interest, wall));
     }
@@ -145,7 +145,7 @@ impl Demand {
 
     pub(super) fn authorized(
         &self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         now: Instant,
         wall: SystemTime,
     ) -> bool {
@@ -163,7 +163,7 @@ impl Demand {
             })
     }
 
-    fn refresh(&mut self, actor: &ControllerActor, now: Instant, wall: SystemTime) -> bool {
+    fn refresh(&mut self, actor: &ControllerActor<'_>, now: Instant, wall: SystemTime) -> bool {
         if now >= self.expires
             || media_permit::unix_millis(wall).is_none_or(|now| now >= self.wall_expiry_ms)
         {
@@ -243,7 +243,7 @@ impl Client {
             .is_some_and(|(interest, expires)| revision == interest.authorization && now < *expires)
     }
 
-    fn finish(&mut self, actor: &ControllerActor, query: Query, now: Instant) {
+    fn finish(&mut self, actor: &ControllerActor<'_>, query: Query, now: Instant) {
         let Some(expires) = now.checked_add(ROUTED_READ_TTL) else {
             return;
         };
@@ -278,7 +278,7 @@ impl Client {
 
     pub(super) fn receive(
         &mut self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         tree: &RegionTree,
         target: Member,
         reply: Reply,
@@ -352,7 +352,7 @@ impl Client {
 
     pub(super) fn step(
         &mut self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         router: &Router<'_, impl Links>,
         forwarding: &mut Forwarding,
         targets: &[Member],

@@ -10,10 +10,13 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
     cluster::mesh::Member,
-    control::controller::{
-        ControllerActor,
-        ownership::{ClaimRank, receipt::Authority},
-        peer_ownership::fabric_data,
+    control::{
+        controller::{
+            ControllerActor,
+            ownership::{ClaimRank, receipt::Authority},
+            peer_ownership::fabric_data,
+        },
+        link::Links,
     },
     id::ShardId,
     link::wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx},
@@ -22,6 +25,7 @@ use crate::{
         PublisherSendChange,
         relay::{PeerRepairLookup, RepairLookup},
     },
+    shard::fabric_owner::FabricOwnerSender,
 };
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
@@ -77,6 +81,7 @@ struct Entry {
 
 enum Phase {
     Host(PendingTx),
+    Prepared(CompiledPublisherSend),
     Installing {
         route: CompiledPublisherSend,
         receipt: oneshot::Receiver<bool>,
@@ -222,7 +227,7 @@ impl PublisherSends {
 
     pub(in crate::control) fn step(
         &mut self,
-        actor: &mut ControllerActor,
+        actor: &mut ControllerActor<'_>,
         peer: NetworkId,
         sources: &[WanSourceWindow],
         remote: Option<(Instant, &[WanLiveRouteAck])>,
@@ -230,7 +235,13 @@ impl PublisherSends {
     ) {
         let (expires, acknowledged) = remote
             .filter(|(expires, _)| now < *expires)
-            .filter(|_| actor.receipt_trust.as_ref().is_some_and(Authority::ready))
+            .filter(|_| {
+                actor
+                    .network
+                    .receipt_trust
+                    .as_ref()
+                    .is_some_and(Authority::ready)
+            })
             .unwrap_or((now, &[]));
         self.reconcile(
             actor,
@@ -258,7 +269,7 @@ impl PublisherSends {
 
     pub(in crate::control::controller) fn reconcile(
         &mut self,
-        actor: &mut ControllerActor,
+        actor: &mut ControllerActor<'_>,
         peer: NetworkId,
         permits: impl IntoIterator<Item = (SendPermit, Instant)>,
         now: Instant,
@@ -281,6 +292,8 @@ impl PublisherSends {
                 desired.insert(ack.window.ssrc(), (Permit { send, shard }, expires));
             }
         }
+        let links = &mut actor.peer.links;
+        let owners = &actor.peer.fabric_owners;
         self.entries.retain(|ssrc, entry| {
             let retained = desired.remove(ssrc).is_some_and(|(permit, expires)| {
                 if !permit.same_route(entry.permit)
@@ -291,7 +304,7 @@ impl PublisherSends {
                 }
                 match admission {
                     Admission::Ready => {
-                        if !entry.advance(actor, peer) || !entry.renew(now, expires) {
+                        if !entry.advance(owners, peer) || !entry.renew(now, expires) {
                             return false;
                         }
                         entry.permit = permit;
@@ -303,14 +316,14 @@ impl PublisherSends {
                 }
             });
             if !retained {
-                entry.retire(actor);
+                entry.retire(links.as_mut(), owners);
             }
             retained
         });
         if admission == Admission::RetainInstalled {
             return;
         }
-        let Some(links) = &mut actor.links else {
+        let Some(links) = links else {
             return;
         };
         for (ssrc, (permit, expires)) in desired {
@@ -431,7 +444,7 @@ impl Entry {
     fn renew(&mut self, now: Instant, expires: Instant) -> bool {
         match &self.phase {
             Phase::Host(_) => return expires >= self.expires,
-            Phase::Installing { route, .. } | Phase::Installed(route) => {
+            Phase::Prepared(route) | Phase::Installing { route, .. } | Phase::Installed(route) => {
                 if !route.tx.renew(now, expires) {
                     return false;
                 }
@@ -441,33 +454,42 @@ impl Entry {
         true
     }
 
-    fn advance(&mut self, actor: &mut ControllerActor, peer: NetworkId) -> bool {
+    fn advance(&mut self, owners: &[FabricOwnerSender], peer: NetworkId) -> bool {
+        if let Phase::Host(pending) = &mut self.phase {
+            self.phase = match pending.poll() {
+                Poll::Pending => return true,
+                Poll::Ready(None) => return false,
+                Poll::Ready(Some(tx)) => Phase::Prepared(CompiledPublisherSend {
+                    publisher: self.permit.send.source.publisher,
+                    shard: self.permit.shard,
+                    next: LiveNextHop {
+                        peer,
+                        key: NodeRouteKey::from_bytes(
+                            self.permit.send.ack.window.ssrc().get().to_be_bytes(),
+                        ),
+                    },
+                    tx,
+                }),
+            };
+        }
         match &mut self.phase {
-            Phase::Host(pending) => match pending.poll() {
-                Poll::Pending => true,
-                Poll::Ready(None) => false,
-                Poll::Ready(Some(tx)) => {
-                    let route = CompiledPublisherSend {
-                        publisher: self.permit.send.source.publisher,
-                        shard: self.permit.shard,
-                        next: LiveNextHop {
-                            peer,
-                            key: NodeRouteKey::from_bytes(
-                                self.permit.send.ack.window.ssrc().get().to_be_bytes(),
-                            ),
-                        },
-                        tx,
-                    };
-                    let change = PublisherSendChange::Install {
+            Phase::Host(_) | Phase::Installed(_) => true,
+            Phase::Prepared(route) => match FabricOwnerSender::change_publisher_send(
+                owners,
+                PublisherSendChange::Install {
+                    route: route.clone(),
+                    lifetime: self.cutoff.clone(),
+                },
+            ) {
+                Ok(receipt) => {
+                    self.phase = Phase::Installing {
                         route: route.clone(),
-                        lifetime: self.cutoff.clone(),
+                        receipt,
                     };
-                    let Some(receipt) = actor.stage_publisher_send(change) else {
-                        return false;
-                    };
-                    self.phase = Phase::Installing { route, receipt };
                     true
                 }
+                Err(pulsebeam_queue::TrySendError::Full(())) => true,
+                Err(pulsebeam_queue::TrySendError::Closed(())) => false,
             },
             Phase::Installing { route, receipt } => match receipt.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => true,
@@ -477,17 +499,19 @@ impl Entry {
                 }
                 _ => false,
             },
-            Phase::Installed(_) => true,
         }
     }
 
-    fn retire(&self, actor: &mut ControllerActor) {
+    fn retire(&self, links: Option<&mut Links>, owners: &[FabricOwnerSender]) {
         self.cutoff.fence();
-        if let Some(links) = &mut actor.links {
+        if let Some(links) = links {
             links.retire_wan_send(&self.cutoff);
         }
         if let Phase::Installed(route) | Phase::Installing { route, .. } = &self.phase {
-            let _ = actor.stage_publisher_send(PublisherSendChange::Retire(route.clone()));
+            let _ = FabricOwnerSender::change_publisher_send(
+                owners,
+                PublisherSendChange::Retire(route.clone()),
+            );
         }
     }
 }

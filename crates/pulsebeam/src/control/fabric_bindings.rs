@@ -5,9 +5,7 @@ use pulsebeam_link::NetworkId;
 use crate::{
     entity::{ConnectionId, ProjectRoomKey},
     id::ShardId,
-    shard_update::{
-        PublicationHolder, PublicationSource, ReceiverChange, ReceiverUpdate, WanTransitDemand,
-    },
+    shard_update::{PublicationHolder, PublicationSource, ReceiverChange, ReceiverUpdate},
 };
 
 use super::{
@@ -26,7 +24,6 @@ pub(super) struct PublicationDemandChanges {
     pub local_source: Option<(ProjectRoomKey, PublicationSource)>,
     pub ended_sources: Vec<PublicationSource>,
     pub receiver_demand: Vec<(ShardId, ReceiverUpdate)>,
-    pub wan_transit: Vec<(ShardId, WanTransitDemand)>,
     pub ingress: Vec<WanIngressDemand>,
     pub feedback: Vec<FeedbackDemand>,
     pub local_installs: Vec<PublisherOrigin>,
@@ -40,7 +37,6 @@ impl PublicationDemandChanges {
         self.receiver_demand
             .iter()
             .map(|(shard, _)| *shard)
-            .chain(self.wan_transit.iter().map(|(shard, _)| *shard))
             .chain(self.ingress.iter().map(|ingress| ingress.shard))
             .chain(self.feedback.iter().map(|feedback| feedback.consumer))
             .chain(
@@ -64,7 +60,6 @@ pub(super) struct AdmittedPublication {
     pub ingress: Option<NetworkId>,
     pub origin: Option<ShardId>,
     pub feedback: bool,
-    pub transit: Option<ShardId>,
 }
 
 pub(super) struct AuthorizedGrantee<T> {
@@ -76,7 +71,6 @@ pub(super) struct AuthorizedGrantee<T> {
 #[derive(Default)]
 struct DestinationDemand {
     receivers: BTreeSet<ConnectionId>,
-    transit: bool,
 }
 
 #[derive(Default)]
@@ -95,45 +89,12 @@ impl AdmittedDemand {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct WanTransitLease {
-    pub room: ProjectRoomKey,
-    pub source: PublicationSource,
-    pub upstream: NetworkId,
-}
-
 #[derive(Default)]
 pub(super) struct FabricBindings {
     admitted: HashMap<(ProjectRoomKey, PublicationSource), AdmittedDemand>,
-    transit: HashMap<WanTransitLease, ShardId>,
 }
 
 impl FabricBindings {
-    pub fn set_transit(
-        &mut self,
-        lease: WanTransitLease,
-        shard: Option<ShardId>,
-        limit: usize,
-    ) -> bool {
-        match shard {
-            Some(shard) => {
-                if self.transit.len() >= limit && !self.transit.contains_key(&lease) {
-                    return false;
-                }
-                self.transit.insert(lease, shard) != Some(shard)
-            }
-            None => self.transit.remove(&lease).is_some(),
-        }
-    }
-
-    pub fn transit_shard(&self, lease: WanTransitLease) -> Option<ShardId> {
-        self.transit.get(&lease).copied()
-    }
-
-    pub fn transit_leases(&self) -> impl Iterator<Item = WanTransitLease> + '_ {
-        self.transit.keys().copied()
-    }
-
     pub fn reconcile<T>(
         &mut self,
         identity: TrackAncestry,
@@ -148,7 +109,6 @@ impl FabricBindings {
             ingress,
             origin,
             feedback,
-            transit,
         } = publication;
         let key = (room, source);
         let mut next = AdmittedDemand {
@@ -170,9 +130,6 @@ impl FabricBindings {
                 destination.receivers.insert(grantee.connection);
             }
             candidates.insert(subscriber, grantee.projection);
-        }
-        if let Some(shard) = transit {
-            next.destinations.entry(shard).or_default().transit = true;
         }
         let previous = self.admitted.remove(&key).unwrap_or_default();
         let published = origin.is_some() && previous.origin != origin;
@@ -210,13 +167,6 @@ impl FabricBindings {
         changes: &mut PublicationDemandChanges,
     ) -> Option<ShardId> {
         let previous = self.admitted.remove(&(room, source))?;
-        if let Some(upstream) = previous.ingress {
-            self.transit.remove(&WanTransitLease {
-                room,
-                source,
-                upstream,
-            });
-        }
         Self::emit_changes(room, source, &previous, &AdmittedDemand::default(), changes);
         previous.origin
     }
@@ -288,7 +238,7 @@ impl FabricBindings {
             if let Some(peer) = previous
                 .ingress
                 .filter(|_| previous.ingress != next.ingress)
-                && (!before.receivers.is_empty() || before.transit)
+                && !before.receivers.is_empty()
             {
                 changes.ingress.push(WanIngressDemand {
                     shard,
@@ -296,15 +246,12 @@ impl FabricBindings {
                     source,
                     peer,
                     receivers: false,
-                    transit: false,
                     reverse: previous.feedback,
                 });
             }
             if let Some(peer) = next.ingress
-                && (before.transit != after.transit
-                    || !update.receiver_changes.is_empty()
-                    || (previous.ingress != next.ingress
-                        && (!after.receivers.is_empty() || after.transit)))
+                && (!update.receiver_changes.is_empty()
+                    || (previous.ingress != next.ingress && !after.receivers.is_empty()))
             {
                 changes.ingress.push(WanIngressDemand {
                     shard,
@@ -312,21 +259,11 @@ impl FabricBindings {
                     source,
                     peer,
                     receivers: !after.receivers.is_empty(),
-                    transit: after.transit,
                     reverse: next.feedback,
                 });
             }
             if !update.is_empty() {
                 changes.receiver_demand.push((shard, update));
-            }
-            if before.transit != after.transit {
-                changes.wan_transit.push((
-                    shard,
-                    WanTransitDemand {
-                        source,
-                        enabled: after.transit,
-                    },
-                ));
             }
             if is_origin && !was_origin {
                 changes.local_installs.push(PublisherOrigin {

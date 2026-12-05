@@ -430,7 +430,7 @@ verus_proof_test(
     source = "src/control/controller/ownership/install.rs",
     fragments = [
         "src/control/controller/ownership/physical_index.rs",
-        "src/control/lifecycle.rs",
+        "src/control/peer_io.rs",
         "qa/admission/replacement_relation.rs",
         "qa/admission/replacement_step_refinement.rs",
     ],

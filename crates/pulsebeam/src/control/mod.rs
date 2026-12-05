@@ -9,6 +9,7 @@ pub(crate) mod lifecycle;
 mod link;
 pub(crate) mod native;
 mod negotiator;
+pub(crate) mod peer_io;
 mod permissions;
 pub(crate) mod placement;
 mod registry;

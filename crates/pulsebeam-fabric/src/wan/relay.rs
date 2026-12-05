@@ -327,12 +327,12 @@ impl<A: Copy + Eq, T: Clone + Eq + Output> LiveRelays<A, T> {
             .iter()
             .position(|branch| branch.next == relay.next);
         for branch in &mut self.branches {
-            branch.paths.retain(|path| path.tx.expires() > now);
-            if branch
-                .projection
-                .as_ref()
-                .is_some_and(|projection| now >= projection.tx.expires())
-            {
+            branch
+                .paths
+                .retain(|path| path.tx.is_live() && path.tx.expires() > now);
+            if branch.projection.as_ref().is_some_and(|projection| {
+                !projection.tx.is_live() || now >= projection.tx.expires()
+            }) {
                 branch.projection = None;
             }
         }
@@ -398,11 +398,15 @@ impl<A: Copy + Eq, T: Clone + Eq + Output> LiveRelays<A, T> {
         }
     }
 
-    pub fn retire_input(&mut self, address: A) {
+    pub fn retire_input(&mut self, address: A, mut cutoff: impl FnMut(&T)) {
         for branch in &mut self.branches {
-            branch
-                .paths
-                .retain(|path| path.input.destination != address);
+            branch.paths.retain(|path| {
+                if path.input.destination != address {
+                    return true;
+                }
+                cutoff(&path.tx);
+                false
+            });
             if branch
                 .projection
                 .as_ref()

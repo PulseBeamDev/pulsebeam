@@ -2,14 +2,17 @@
 //! sessions are independent of publisher issuers and ownership observations.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     num::NonZeroU64,
     time::SystemTime,
 };
 
 use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
-use pulsebeam_fabric::regional::ControlEpoch;
-use pulsebeam_link::{LinkTime, NetworkId, NetworkPeer, PeerControl};
+use pulsebeam_fabric::regional::{
+    forwarding, frames,
+    routes::{Border, RoutedPeer},
+};
+use pulsebeam_link::{NetworkId, NetworkPeer, PeerControl};
 use pulsebeam_runtime::{sync::mpsc, time::Instant};
 
 use crate::{
@@ -18,8 +21,14 @@ use crate::{
         RegionTree,
         admission::{AdmittedBoot, BootSession, DiscoveryPort, MediaCredentials},
         boot_announcement,
-        mesh::{Exchange, Member, Port},
+        mesh::{Member, Port},
     },
+    control::{
+        lifecycle::{RoutedIngressDemand, RoutedIngressResidence},
+        peer_io::PeerIo,
+    },
+    entity::{ConnectionId, EndpointKey},
+    track::Track,
 };
 
 use super::{
@@ -31,12 +40,10 @@ use super::{
         },
         responders::DeclarationId,
     },
-    peer_ownership::provisioned::Peer,
+    peer_ownership::{provisioned::Peer, relay::wan_source::WanSourceWindow},
 };
 
 mod discovery;
-mod forwarding;
-mod frames;
 mod media_branch;
 mod media_client;
 mod media_ingress;
@@ -70,116 +77,19 @@ struct EnrolledBorder {
     current: Option<Member>,
 }
 
-#[derive(Default)]
-struct Border {
-    port: Option<Port>,
-    lane: Option<(NonZeroU64, PeerControl)>,
-    control_epoch: ControlEpoch,
-    media: Option<NetworkId>,
-}
+type Connected<'a> = pulsebeam_fabric::regional::routes::Connected<'a, Peer>;
 
-impl Border {
-    fn advance(&mut self) {
-        if self.live().is_some() {
-            return;
-        }
-        self.lane = None;
-        if let Some(port) = &mut self.port
-            && let Ok(lane) = port.sessions.try_recv()
-        {
-            self.install_lane(lane);
-        }
+impl RoutedPeer for Peer {
+    fn member(&self) -> Member {
+        self.regional_member()
     }
 
-    fn install_lane(&mut self, lane: PeerControl) {
-        if let Some(live) = self
-            .control_epoch
-            .install(|| lane.is_ready().then_some(lane))
-        {
-            self.lane = Some(live);
-        }
+    fn control(&self, member: Member) -> Option<(NonZeroU64, &PeerControl)> {
+        self.routed_control(member)
     }
 
-    fn live(&self) -> Option<(NonZeroU64, &PeerControl)> {
-        let (stream, lane) = self.lane.as_ref().filter(|(_, lane)| lane.is_ready())?;
-        Some((*stream, lane))
-    }
-}
-
-struct Connected<'a> {
-    epoch: Instant,
-    now: Instant,
-    mesh: Option<&'a Exchange>,
-    peers: &'a [Peer],
-    borders: &'a BTreeMap<Member, Border>,
-}
-
-impl Connected<'_> {
-    fn discovery_links(&self) -> Vec<Link> {
-        self.borders
-            .keys()
-            .copied()
-            .chain(self.peers.iter().map(Peer::regional_member))
-            .filter_map(|member| self.link(member))
-            .collect()
-    }
-
-    fn media_edge(&self, link: Link) -> Option<media_branch::Edge> {
-        let network = self
-            .borders
-            .get(&link.member)
-            .and_then(|border| border.media)
-            .or_else(|| {
-                self.peers
-                    .iter()
-                    .find_map(|peer| peer.routed_media(link.member))
-            })?;
-        Some(media_branch::Edge { link, network })
-    }
-
-    fn lane(&self, target: Member) -> Option<(NonZeroU64, &PeerControl)> {
-        self.borders
-            .get(&target)
-            .and_then(Border::live)
-            .or_else(|| {
-                self.peers
-                    .iter()
-                    .find_map(|peer| peer.routed_control(target))
-            })
-    }
-}
-
-impl Links for Connected<'_> {
-    fn first_local_hop(&self, destination: Member) -> Option<Member> {
-        let mesh = self.mesh?;
-        let primary = *mesh.path(destination)?.first()?;
-        if self.lane(primary).is_some() {
-            return Some(primary);
-        }
-        // The installed media path can drain while its control lane is closed.
-        // Route new control requests over a live, independent first hop.
-        let (_, alternate) = mesh.protection_paths(destination, self.now)?;
-        alternate
-            .first()
-            .copied()
-            .filter(|hop| self.lane(*hop).is_some())
-    }
-
-    fn link(&self, member: Member) -> Option<Link> {
-        Some(Link {
-            member,
-            stream: self.lane(member)?.0,
-        })
-    }
-
-    fn send(&self, link: Link, bytes: Box<[u8]>, expires: Instant) -> bool {
-        let Some((stream, lane)) = self.lane(link.member) else {
-            return false;
-        };
-        let expiry = expires.saturating_duration_since(self.epoch);
-        stream == link.stream
-            && u64::try_from(expiry.as_nanos())
-                .is_ok_and(|deadline| lane.try_send(bytes, LinkTime::from_nanos(deadline)).is_ok())
+    fn media(&self, member: Member) -> Option<NetworkId> {
+        self.routed_media(member)
     }
 }
 
@@ -194,11 +104,7 @@ pub(super) struct Routing {
     discovery_inbox: VecDeque<(Link, Box<[u8]>)>,
     inbox: VecDeque<(Link, Box<[u8]>)>,
     forwarding: Forwarding,
-    reads: BTreeMap<Member, Reads>,
-    media_key: Option<ApiSigningKey>,
-    media_owner: media_read::OwnerReads,
-    media_targets: Vec<Member>,
-    media_client: media_client::Client,
+    terminal: Option<RegionalTerminal>,
     media_branches: media_branch::Leases,
     media_sends: media_branch::OriginSends,
     media_receives: media_ingress::Receives,
@@ -207,33 +113,141 @@ pub(super) struct Routing {
     protected_receivers: media_protection::Receivers,
 }
 
+struct RegionalTerminal {
+    reads: BTreeMap<Member, Reads>,
+    media_key: Option<ApiSigningKey>,
+    media_owner: media_read::OwnerReads,
+    media_targets: Vec<Member>,
+    media_client: media_client::Client,
+}
+
+impl RegionalTerminal {
+    fn new(tree: &RegionTree, local: Member, protection: bool) -> Self {
+        let reads = tree
+            .catalog_members()
+            .filter(|&member| member != local)
+            .map(|member| (member, Reads::default()))
+            .collect();
+        let media_targets = tree
+            .catalog_members()
+            .filter(|&member| {
+                member != local && Self::media_target(tree, local, member, protection)
+            })
+            .collect();
+        Self {
+            reads,
+            media_key: None,
+            media_owner: media_read::OwnerReads::default(),
+            media_targets,
+            media_client: media_client::Client::default(),
+        }
+    }
+
+    fn media_target(tree: &RegionTree, local: Member, member: Member, protection: bool) -> bool {
+        tree.media_key(member).is_some()
+            && (protection || tree.region(member) != tree.region(local))
+    }
+
+    fn withdraw_boot(&mut self, member: Member) {
+        self.reads.remove(&member);
+        self.media_targets.retain(|candidate| *candidate != member);
+        self.media_client.withdraw_member(member);
+    }
+
+    fn admit_boot(&mut self, tree: &RegionTree, local: Member, member: Member, protection: bool) {
+        self.reads
+            .retain(|old, _| old.node != member.node || *old == member);
+        if tree.catalog_members().any(|candidate| candidate == member) {
+            self.reads.entry(member).or_default();
+        }
+        self.media_targets
+            .retain(|old| old.node != member.node || *old == member);
+        if self.reads.contains_key(&member)
+            && Self::media_target(tree, local, member, protection)
+            && !self.media_targets.contains(&member)
+        {
+            self.media_targets.push(member);
+        }
+    }
+    fn drive(
+        &mut self,
+        actor: &ControllerActor<'_>,
+        router: &Router<'_, Connected<'_>>,
+        forwarding: &mut Forwarding,
+        now: Instant,
+        wall: SystemTime,
+    ) -> Vec<super::catalog::CurrentFuture> {
+        if let Some(key) = &self.media_key {
+            self.media_owner.flush(actor, router, key, now, wall);
+        }
+        let mut changed = Vec::new();
+        for (&owner, reads) in &mut self.reads {
+            let orders = orders(actor, owner);
+            reads.prune(&orders, now, |watch| changed.push(watch));
+            reads.send(&orders, now, |id, order, after, revision| {
+                let Some(discover) = actor.catalog.discover_for(actor, order.demand.watch) else {
+                    return false;
+                };
+                let get = Get {
+                    project: order.demand.watch.scope.room.project,
+                    discover,
+                    interest: ROUTED.interest,
+                    after,
+                    revision,
+                };
+                get.encode(id).is_some_and(|payload| {
+                    let [attempt, ..] = id.get().to_le_bytes();
+                    forwarding
+                        .request(
+                            router,
+                            owner,
+                            attempt,
+                            &payload,
+                            now,
+                            forwarding::ROUTED_READ_TTL,
+                        )
+                        .is_some()
+                })
+            });
+        }
+        self.media_client
+            .step(actor, router, forwarding, &self.media_targets, now, wall);
+        changed
+    }
+}
+
 impl Routing {
     pub(super) fn protected_media(
         &self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         room: crate::entity::ProjectRoomKey,
         publication: crate::entity::PublicationKey,
         now: Instant,
     ) -> bool {
         self.protection_plan(actor, room, publication, now)
-            .zip(actor.links.as_ref())
+            .zip(actor.peer.links.as_ref())
             .is_some_and(|(plan, links)| self.protected_receivers.protected(links, &plan, now))
     }
 
     fn protection_plan(
         &self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         room: crate::entity::ProjectRoomKey,
         publication: crate::entity::PublicationKey,
         now: Instant,
     ) -> Option<media_protection::ReceiverPlan<'_>> {
         let wire_bps = self.protected_base_stream_bps?;
         let wall = SystemTime::now();
-        let mut demands = self.media_client.demands().filter(|demand| {
-            demand.source.room == room
-                && demand.source.publisher.publication == publication
-                && demand.authorized(actor, now, wall)
-        });
+        let mut demands = self
+            .terminal
+            .as_ref()?
+            .media_client
+            .demands()
+            .filter(|demand| {
+                demand.source.room == room
+                    && demand.source.publisher.publication == publication
+                    && demand.authorized(actor, now, wall)
+            });
         let demand = demands.next()?;
         if demands.next().is_some() {
             return None;
@@ -244,8 +258,8 @@ impl Routing {
             links: Connected {
                 epoch: self.epoch,
                 now,
-                mesh: actor.regional_mesh.as_ref(),
-                peers: &actor.provisioned_peers,
+                mesh: actor.network.regional_mesh.as_ref(),
+                peers: &actor.network.provisioned_peers,
                 borders: &self.borders,
             },
         };
@@ -254,7 +268,7 @@ impl Routing {
 
     pub(super) fn drain_media_relay(
         &mut self,
-        actor: &mut ControllerActor,
+        actor: &mut ControllerActor<'_>,
         room: crate::entity::ProjectRoomKey,
         publication: crate::entity::PublicationKey,
         relay: Member,
@@ -262,7 +276,7 @@ impl Routing {
     ) -> bool {
         let Some((plan, links)) = self
             .protection_plan(actor, room, publication, now)
-            .zip(actor.links.as_ref())
+            .zip(actor.peer.links.as_ref())
         else {
             return false;
         };
@@ -273,7 +287,7 @@ impl Routing {
             return false;
         };
         let (endpoint, source) = (plan.demand.endpoint, plan.demand.source);
-        let Some(links) = actor.links.as_mut() else {
+        let Some(links) = actor.peer.links.as_mut() else {
             return false;
         };
         let Some(withdrawals) = self
@@ -291,8 +305,8 @@ impl Routing {
             links: Connected {
                 epoch: self.epoch,
                 now,
-                mesh: actor.regional_mesh.as_ref(),
-                peers: &actor.provisioned_peers,
+                mesh: actor.network.regional_mesh.as_ref(),
+                peers: &actor.network.provisioned_peers,
                 borders: &self.borders,
             },
         };
@@ -307,11 +321,11 @@ impl Routing {
 
     pub(super) fn independent_media_repair(
         &self,
-        actor: &ControllerActor,
+        actor: &ControllerActor<'_>,
         interest: crate::route::fabric::network_repair::MediaInterest,
         now: Instant,
     ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
-        let links = actor.links.as_ref()?;
+        let links = actor.peer.links.as_ref()?;
         let source = links.protected_wan_source(interest.parent, now)?;
         let plan = self.protection_plan(actor, source.room, source.publisher.publication, now)?;
         if !plan.demand.source.same_window(source) || plan.demand.source.origin != source.origin {
@@ -331,14 +345,14 @@ impl Routing {
 
     pub(super) fn media_repair_grants(
         &self,
-        actor: &ControllerActor,
+        admitted: bool,
         peer: NetworkId,
         demand: super::peer_ownership::media_repair::Demand,
         now: Instant,
     ) -> [Option<super::peer_ownership::media_repair::Grant>; 3] {
         [
             self.media_sends
-                .media_repair_grant(actor, peer, demand, now),
+                .media_repair_grant(admitted, peer, demand, now),
             self.media_receives.media_repair_grant(peer, demand, now),
             self.protected_transit.media_repair_grant(peer, demand, now),
         ]
@@ -346,13 +360,14 @@ impl Routing {
 
     pub(super) fn target_demand_grants(
         &self,
-        actor: &ControllerActor,
+        admitted: bool,
         peer: NetworkId,
         demand: super::peer_ownership::target_demand::Demand,
         now: Instant,
     ) -> [Option<super::peer_ownership::media_repair::Grant>; 2] {
         [
-            self.media_sends.live_media_grant(actor, peer, demand, now),
+            self.media_sends
+                .live_media_grant(admitted, peer, demand, now),
             self.media_receives.live_media_grant(peer, demand, now),
         ]
     }
@@ -365,7 +380,7 @@ impl Routing {
         if let Some((_, lane)) = self
             .borders
             .values()
-            .find(|border| border.media == Some(interest.parent.ingress.association))
+            .find(|border| border.media() == Some(interest.parent.ingress.association))
             .and_then(Border::live)
         {
             super::peer_ownership::media_repair::Demand::send_refresh(
@@ -381,11 +396,17 @@ impl Routing {
     }
 
     pub(super) fn catalog_members(&self) -> impl Iterator<Item = Member> + '_ {
-        self.reads.keys().copied()
+        self.terminal
+            .iter()
+            .flat_map(|edge| edge.reads.keys().copied())
     }
 
     pub(super) fn window(&self, member: Member, order: Order, now: Instant) -> Option<&Window> {
-        self.reads.get(&member)?.window(order, now)
+        self.terminal
+            .as_ref()?
+            .reads
+            .get(&member)?
+            .window(order, now)
     }
 
     pub(super) fn enqueue(&mut self, member: Member, stream: NonZeroU64, bytes: Box<[u8]>) {
@@ -401,10 +422,10 @@ impl Routing {
 
     fn withdraw_boot(&mut self, member: Member) {
         self.tree.withdraw_boot(member);
-        self.reads.remove(&member);
-        self.media_targets.retain(|candidate| *candidate != member);
+        if let Some(edge) = &mut self.terminal {
+            edge.withdraw_boot(member);
+        }
         self.inbox.retain(|(link, _)| link.member != member);
-        self.media_client.withdraw_member(member);
         self.media_branches.withdraw_member(member);
     }
 
@@ -424,101 +445,88 @@ impl Routing {
         }
         // Unrelated reads and branches keep their original leases. A restarted
         // target no longer has the old boot's catalog row and window namespace.
-        self.reads
-            .retain(|old, _| old.node != member.node || *old == member);
-        if self
-            .tree
-            .catalog_members()
-            .any(|candidate| candidate == member)
-        {
-            self.reads.entry(member).or_default();
-        }
-        self.media_targets
-            .retain(|old| old.node != member.node || *old == member);
-        if self.reads.contains_key(&member)
-            && self.tree.media_key(member).is_some()
-            && (self.protected_base_stream_bps.is_some()
-                || self.tree.region(member) != self.tree.region(self.local))
-            && !self.media_targets.contains(&member)
-        {
-            self.media_targets.push(member);
+        if let Some(edge) = &mut self.terminal {
+            edge.admit_boot(
+                &self.tree,
+                self.local,
+                member,
+                self.protected_base_stream_bps.is_some(),
+            );
         }
         self.inbox
             .retain(|(link, _)| link.member.node != member.node || link.member == member);
         true
     }
 
-    fn drive(&mut self, actor: &mut ControllerActor, now: Instant) {
+    fn drive(&mut self, turn: &mut super::PeerTurn<'_, '_>, now: Instant) {
         use super::peer_ownership::media_repair::Demand;
         let mut refreshes = Vec::new();
         let mut target_updates = Vec::new();
         let mut target_budgets = Vec::new();
         for (&member, border) in &mut self.borders {
             border.advance();
-            if let Some((stream, lane)) = &mut border.lane {
-                let stream = *stream;
-                for _ in 0..BORDER_QUANTUM {
-                    if self.inbox.len() >= INBOX_CAPACITY {
-                        break;
+            for _ in 0..BORDER_QUANTUM {
+                if self.inbox.len() >= INBOX_CAPACITY {
+                    break;
+                }
+                let Some((stream, bytes)) = border.try_recv() else {
+                    break;
+                };
+                if discovery::recognizes(&bytes) {
+                    if self.discovery.is_some()
+                        && self.discovery_inbox.len() < DISCOVERY_INBOX_CAPACITY
+                    {
+                        self.discovery_inbox
+                            .push_back((Link { member, stream }, bytes));
                     }
-                    let Some(bytes) = lane.try_recv() else { break };
-                    if discovery::recognizes(&bytes) {
-                        if self.discovery.is_some()
-                            && self.discovery_inbox.len() < DISCOVERY_INBOX_CAPACITY
-                        {
-                            self.discovery_inbox
-                                .push_back((Link { member, stream }, bytes));
-                        }
-                    } else if frames::recognizes(&bytes) {
-                        self.inbox.push_back((Link { member, stream }, bytes));
-                    } else if let Some((network, demand)) =
-                        border.media.zip(Demand::decode_refresh(&bytes))
-                    {
-                        refreshes.push((network, demand));
-                    } else if let Some((network, demand)) = border
-                        .media
-                        .zip(super::peer_ownership::target_demand::Demand::decode(&bytes))
-                    {
-                        target_updates.push((member, network, demand));
-                    } else if let Some((network, budget)) = border
-                        .media
-                        .zip(super::peer_ownership::target_demand::Budget::decode(&bytes))
-                    {
-                        target_budgets.push((network, budget));
-                    }
+                } else if frames::recognizes(&bytes) {
+                    self.inbox.push_back((Link { member, stream }, bytes));
+                } else if let Some((network, demand)) =
+                    border.media().zip(Demand::decode_refresh(&bytes))
+                {
+                    refreshes.push((network, demand));
+                } else if let Some((network, demand)) = border
+                    .media()
+                    .zip(super::peer_ownership::target_demand::Demand::decode(&bytes))
+                {
+                    target_updates.push((member, network, demand));
+                } else if let Some((network, budget)) = border
+                    .media()
+                    .zip(super::peer_ownership::target_demand::Budget::decode(&bytes))
+                {
+                    target_budgets.push((network, budget));
                 }
             }
         }
+        let admitted = turn.network().receipt_ready();
         let refreshes = refreshes
             .into_iter()
             .filter_map(|(network, demand)| {
-                let [origin, relay, _] = self.media_repair_grants(actor, network, demand, now);
+                let [origin, relay, _] = self.media_repair_grants(admitted, network, demand, now);
                 let ((Some(grant), None) | (None, Some(grant))) = (origin, relay) else {
                     return None;
                 };
                 grant.into_refresh(demand)
             })
             .collect::<Vec<_>>();
-        actor.refresh_peer_media(refreshes);
-        if actor
-            .receipt_trust
-            .as_ref()
-            .is_some_and(super::ownership::receipt::Authority::ready)
-        {
+        turn.parts().1.refresh_peer_media(refreshes);
+        if admitted {
             for border in self.borders.values() {
-                if let Some((network, (_, lane))) = border.media.zip(border.live()) {
-                    actor.drive_wan_target_demands(network, lane, self.epoch, now);
+                if let Some((network, (_, lane))) = border.media().zip(border.live()) {
+                    turn.drive_wan_target_demands(network, lane, self.epoch, now);
                 }
             }
             for (network, budget) in target_budgets {
-                actor.receive_wan_video_budget(network, budget, now);
+                if let Some(actor) = turn.edge() {
+                    actor.receive_wan_video_budget(network, budget, now);
+                }
             }
             for (member, network, demand) in target_updates {
-                let [origin, relay] = self.target_demand_grants(actor, network, demand, now);
+                let [origin, relay] = self.target_demand_grants(admitted, network, demand, now);
                 if let (Some(grant), None) | (None, Some(grant)) = (origin, relay) {
                     if let Some((_, lane)) = self.borders.get(&member).and_then(Border::live) {
                         super::peer_ownership::target_demand::reply_with_budget(
-                            actor,
+                            turn.io(),
                             network,
                             lane,
                             self.epoch,
@@ -527,7 +535,7 @@ impl Routing {
                             grant.expires(),
                         );
                     }
-                    grant.apply_target_demand(actor, demand, now);
+                    grant.apply_target_demand(turn.io(), demand, now);
                 }
             }
         }
@@ -535,8 +543,8 @@ impl Routing {
             let links = Connected {
                 epoch: self.epoch,
                 now,
-                mesh: actor.regional_mesh.as_ref(),
-                peers: &actor.provisioned_peers,
+                mesh: turn.network().regional_mesh.as_ref(),
+                peers: &turn.network().provisioned_peers,
                 borders: &self.borders,
             };
             let changes = discovery.drive(&self.tree, &links, &mut self.discovery_inbox, now);
@@ -549,21 +557,11 @@ impl Routing {
                 }
             }
         }
-        let router = Router {
-            local: self.local,
-            tree: &self.tree,
-            links: Connected {
-                epoch: self.epoch,
-                now,
-                mesh: actor.regional_mesh.as_ref(),
-                peers: &actor.provisioned_peers,
-                borders: &self.borders,
-            },
-        };
-        let serve = self
-            .tree
-            .catalog_members()
-            .any(|member| member == self.local);
+        let serve = self.terminal.is_some()
+            && self
+                .tree
+                .catalog_members()
+                .any(|member| member == self.local);
         let wall_now = SystemTime::now();
         self.media_branches.expire(now, wall_now);
         while let Some((from, bytes)) = {
@@ -576,28 +574,45 @@ impl Routing {
                 self.inbox.pop_front()
             }
         } {
+            let router = Router {
+                local: self.local,
+                tree: &self.tree,
+                links: Connected {
+                    epoch: self.epoch,
+                    now,
+                    mesh: turn.network().regional_mesh.as_ref(),
+                    peers: &turn.network().provisioned_peers,
+                    borders: &self.borders,
+                },
+            };
             match self.forwarding.receive(&router, from, &bytes, now) {
                 Some(Arrival::Request(ticket, request)) if serve => {
+                    let (Some(edge), Some(actor)) = (&mut self.terminal, turn.edge_ref()) else {
+                        continue;
+                    };
                     if let Some(MessageOnStream::Get(id, get)) = neighbor::decode(request)
                         && let Some(reply) = get.serve_routed(id, actor)
                     {
                         router.reply(ticket, &reply, now);
-                    } else if self.media_key.is_some()
+                    } else if edge.media_key.is_some()
                         && let Some(get) = media_read::Get::decode(request)
                     {
-                        self.media_owner.enqueue(ticket, get);
+                        edge.media_owner.enqueue(ticket, get);
                     }
                 }
                 Some(Arrival::Reply(owner, reply)) => {
+                    let (Some(edge), Some(actor)) = (&mut self.terminal, turn.edge()) else {
+                        continue;
+                    };
                     if let Some(MessageOnStream::Reply(id, result)) = neighbor::decode(reply)
-                        && let Some(reads) = self.reads.get_mut(&owner)
+                        && let Some(reads) = edge.reads.get_mut(&owner)
                     {
                         let orders = orders(actor, owner);
                         if let Some((watch, result)) = reads.receive(id, result, now, &orders) {
                             actor.catalog.receive_remote(watch, result);
                         }
                     } else if let Some(reply) = media_read::Reply::decode(reply) {
-                        self.media_client
+                        edge.media_client
                             .receive(actor, &self.tree, owner, reply, now, wall_now);
                     }
                 }
@@ -620,7 +635,7 @@ impl Routing {
                 }
                 Some(Arrival::BranchRetired(label)) => {
                     if let Some(edge) = router.links.media_edge(from)
-                        && let Some(links) = actor.links.as_mut()
+                        && let Some(links) = turn.parts().1.links.as_mut()
                     {
                         self.media_receives.retire_remote_label(links, edge, label);
                     }
@@ -628,97 +643,93 @@ impl Routing {
                 _ => {}
             }
         }
-        if let Some(key) = &self.media_key {
-            self.media_owner.flush(actor, &router, key, now, wall_now);
-        }
-        for (&owner, reads) in &mut self.reads {
-            let orders = orders(actor, owner);
-            reads.prune(&orders, now, |watch| {
-                actor.catalog.notify(watch);
-            });
-            reads.send(&orders, now, |id, order, after, revision| {
-                let Some(discover) = actor.catalog.discover_for(actor, order.demand.watch) else {
-                    return false;
-                };
-                let get = Get {
-                    project: order.demand.watch.scope.room.project,
-                    discover,
-                    interest: ROUTED.interest,
-                    after,
-                    revision,
-                };
-                get.encode(id).is_some_and(|payload| {
-                    let [attempt, ..] = id.get().to_le_bytes();
-                    self.forwarding
-                        .request(
-                            &router,
-                            owner,
-                            attempt,
-                            &payload,
-                            now,
-                            forwarding::ROUTED_READ_TTL,
-                        )
-                        .is_some()
-                })
-            });
-        }
-        self.media_client.step(
-            actor,
-            &router,
-            &mut self.forwarding,
-            &self.media_targets,
-            now,
-            wall_now,
-        );
-        let protected_plans = self
-            .media_branches
-            .protected()
-            .filter_map(|lease| media_protection::TransitPlan::new(&router, lease))
-            .collect();
-        let receiver_plans = self.protected_base_stream_bps.map_or_else(
-            media_protection::ReceiverPlans::default,
-            |wire_bps| {
-                media_protection::receiver_plans(
-                    &router,
-                    self.media_client.demands(),
-                    wire_bps,
+        if let (Some(edge), Some(actor)) = (&mut self.terminal, turn.edge()) {
+            let router = Router {
+                local: self.local,
+                tree: &self.tree,
+                links: Connected {
+                    epoch: self.epoch,
                     now,
-                )
-            },
-        );
-        let plans = media_ingress::plan(
-            &router,
-            self.media_client.demands(),
-            self.media_branches.iter(),
-            |target| self.media_client.attempt_for(target),
-            self.protected_base_stream_bps.is_some(),
-        );
-        self.media_owner.stage(actor, now, wall_now);
-        let updates = self
-            .media_receives
-            .step(actor, plans, &self.protected_receivers, now);
-        let protected_updates = actor
-            .links
-            .as_mut()
-            .map(|links| self.protected_transit.step(links, protected_plans, now))
-            .unwrap_or_default();
-        let receiver_updates = self.protected_receivers.step(
-            actor,
-            &self.media_receives,
-            self.local,
-            receiver_plans,
-            now,
-        );
-        self.media_sends
-            .step(actor, self.local, &self.media_branches, now, wall_now);
+                    mesh: actor.network.regional_mesh.as_ref(),
+                    peers: &actor.network.provisioned_peers,
+                    borders: &self.borders,
+                },
+            };
+            for watch in edge.drive(actor, &router, &mut self.forwarding, now, wall_now) {
+                actor.catalog.notify(watch);
+            }
+        }
+        let (client, media_owner) = match &mut self.terminal {
+            Some(edge) => (Some(&edge.media_client), Some(&mut edge.media_owner)),
+            None => (None, None),
+        };
+        let demands = || client.into_iter().flat_map(media_client::Client::demands);
         let router = Router {
             local: self.local,
             tree: &self.tree,
             links: Connected {
                 epoch: self.epoch,
                 now,
-                mesh: actor.regional_mesh.as_ref(),
-                peers: &actor.provisioned_peers,
+                mesh: turn.network().regional_mesh.as_ref(),
+                peers: &turn.network().provisioned_peers,
+                borders: &self.borders,
+            },
+        };
+        let protected_plans = self
+            .media_branches
+            .protected()
+            .filter_map(|lease| media_protection::TransitPlan::new(&router, lease))
+            .collect();
+        let receiver_plans = self
+            .protected_base_stream_bps
+            .map_or_else(media_protection::ReceiverPlans::default, |wire_bps| {
+                media_protection::receiver_plans(&router, demands(), wire_bps, now)
+            });
+        let plans = media_ingress::plan(
+            &router,
+            demands(),
+            self.media_branches.iter(),
+            |target| client.map_or(0, |client| client.attempt_for(target)),
+            self.protected_base_stream_bps.is_some(),
+        );
+        if let (Some(owner), Some(actor)) = (media_owner, turn.edge()) {
+            owner.stage(actor, now, wall_now);
+        }
+        let updates = match turn {
+            super::PeerTurn::Edge(actor) => {
+                self.media_receives
+                    .step(*actor, plans, &self.protected_receivers, now)
+            }
+            super::PeerTurn::Transit(_) => {
+                self.media_receives
+                    .step(turn.parts().1, plans, &self.protected_receivers, now)
+            }
+        };
+        let io = turn.parts().1;
+        let protected_updates = io
+            .links
+            .as_mut()
+            .map(|links| self.protected_transit.step(links, protected_plans, now))
+            .unwrap_or_default();
+        let receiver_updates = self.protected_receivers.step(
+            io,
+            &self.media_receives,
+            self.local,
+            receiver_plans,
+            now,
+        );
+        if let Some(actor) = turn.edge() {
+            self.media_sends
+                .step(actor, self.local, &self.media_branches, now, wall_now);
+        }
+        let router = Router {
+            local: self.local,
+            tree: &self.tree,
+            links: Connected {
+                epoch: self.epoch,
+                now,
+                mesh: turn.network().regional_mesh.as_ref(),
+                peers: &turn.network().provisioned_peers,
                 borders: &self.borders,
             },
         };
@@ -731,7 +742,71 @@ impl Routing {
     }
 }
 
-fn orders(actor: &ControllerActor, owner: Member) -> Vec<Order> {
+impl media_ingress::ReceiveContext for ControllerActor<'_> {
+    fn io(&mut self) -> &mut PeerIo {
+        &mut self.peer
+    }
+
+    fn has_local_endpoint(&self, endpoint: EndpointKey) -> bool {
+        self.core.registry.get_endpoint(endpoint).is_some()
+    }
+
+    fn apply_viewers(
+        &mut self,
+        residence: RoutedIngressResidence,
+        track: Track,
+        receivers: HashSet<ConnectionId>,
+        now: Instant,
+    ) -> bool {
+        let meta = track.meta().clone();
+        let outcome = if receivers.is_empty() {
+            self.lifecycle
+                .withdraw_routed_ingress(residence, &self.core.registry, now)
+        } else {
+            self.lifecycle.apply_routed_ingress_demand(
+                RoutedIngressDemand {
+                    track,
+                    peer: residence.peer,
+                    receivers,
+                },
+                &self.core.registry,
+                now,
+            )
+        };
+        if let Some(outcome) = outcome {
+            self.publish_track_lifecycle(outcome);
+            self.notify_scoped_source_changed(&meta);
+        }
+        self.lifecycle.has_routed_ingress(residence)
+    }
+
+    fn withdraw_viewers(&mut self, residence: RoutedIngressResidence, now: Instant) {
+        let meta = self
+            .lifecycle
+            .source_exact(residence.endpoint.room, residence.source.publication)
+            .map(|track| track.meta().clone());
+        if let Some(outcome) =
+            self.lifecycle
+                .withdraw_routed_ingress(residence, &self.core.registry, now)
+        {
+            self.publish_track_lifecycle(outcome);
+            if let Some(meta) = meta {
+                self.notify_scoped_source_changed(&meta);
+            }
+        }
+    }
+
+    fn observe_ladder(&mut self, source: WanSourceWindow, expires: Instant, now: Instant) {
+        if let Some(track) = self
+            .lifecycle
+            .source_exact(source.room, source.publisher.publication)
+        {
+            source.refresh_track_ladder(track, expires, now);
+        }
+    }
+}
+
+fn orders(actor: &ControllerActor<'_>, owner: Member) -> Vec<Order> {
     actor
         .catalog
         .demands(actor, (owner.node, owner.generation))
@@ -742,33 +817,22 @@ fn orders(actor: &ControllerActor, owner: Member) -> Vec<Order> {
         .collect()
 }
 
-impl ControllerActor {
+impl super::PeerNetwork {
     pub(crate) fn set_region_tree(
         &mut self,
+        edge_enabled: bool,
         local: Member,
         tree: RegionTree,
         epoch: Instant,
         protected_base_stream_bps: Option<NonZeroU64>,
     ) {
-        let reads = tree
-            .catalog_members()
-            .filter(|&member| member != local)
-            .map(|member| (member, Reads::default()))
-            .collect();
-        let media_targets = tree
-            .catalog_members()
-            .filter(|&member| {
-                member != local
-                    && tree.media_key(member).is_some()
-                    && (protected_base_stream_bps.is_some()
-                        || tree.region(member) != tree.region(local))
-            })
-            .collect();
+        let terminal = edge_enabled
+            .then(|| RegionalTerminal::new(&tree, local, protected_base_stream_bps.is_some()));
         self.regional_routing = Some(Routing {
             local,
             tree,
             epoch,
-            reads,
+            terminal,
             borders: BTreeMap::new(),
             enrolled_borders: BTreeMap::new(),
             admitted_boots: None,
@@ -776,10 +840,6 @@ impl ControllerActor {
             discovery_inbox: VecDeque::new(),
             inbox: VecDeque::new(),
             forwarding: Forwarding::default(),
-            media_key: None,
-            media_owner: media_read::OwnerReads::default(),
-            media_targets,
-            media_client: media_client::Client::default(),
             media_branches: media_branch::Leases::default(),
             media_sends: media_branch::OriginSends::default(),
             media_receives: media_ingress::Receives::default(),
@@ -791,13 +851,14 @@ impl ControllerActor {
 
     pub(crate) fn set_regional_media_key(&mut self, key: &ApiSigningKey) -> anyhow::Result<()> {
         if let Some(routing) = self.regional_routing.as_mut()
+            && let Some(edge) = &mut routing.terminal
             && let Some(pin) = routing.tree.media_key(routing.local)
         {
             anyhow::ensure!(
                 key.public_key() == pin,
                 "regional media verifier does not match the local identity key"
             );
-            routing.media_key = Some(key.clone());
+            edge.media_key = Some(key.clone());
         }
         Ok(())
     }
@@ -816,10 +877,7 @@ impl ControllerActor {
         );
         match routing.borders.entry(member) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Border {
-                    port: Some(port),
-                    ..Border::default()
-                });
+                entry.insert(Border::configured(port.sessions));
                 Ok(())
             }
             std::collections::btree_map::Entry::Occupied(_) => {
@@ -830,6 +888,7 @@ impl ControllerActor {
 
     pub(crate) fn attach_regional_border_media(
         &mut self,
+        io: &mut crate::control::peer_io::PeerIo,
         remote: Member,
         peer: NetworkPeer,
         host: crate::link::wan_host::Provisioner,
@@ -842,8 +901,11 @@ impl ControllerActor {
             .borders
             .get_mut(&remote)
             .ok_or_else(|| anyhow::anyhow!("border media requires a registered control port"))?;
-        anyhow::ensure!(border.media.is_none(), "duplicate border media association");
-        let links = self
+        anyhow::ensure!(
+            border.media().is_none(),
+            "duplicate border media association"
+        );
+        let links = io
             .links
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("border media requires a link controller"))?;
@@ -857,7 +919,10 @@ impl ControllerActor {
             .attach_wan_host(commands, crate::control::link::wan::Carriage::Border)
             .map_err(|error| anyhow::anyhow!("installing border media path: {error:?}"))?;
         links.identify_peer(network, remote.node);
-        border.media = Some(network);
+        anyhow::ensure!(
+            border.attach_media(network),
+            "duplicate border media association"
+        );
         Ok(())
     }
 
@@ -945,9 +1010,13 @@ impl ControllerActor {
             }
         }
     }
+}
 
+impl super::PeerTurn<'_, '_> {
     fn admit_border_boot(&mut self, boot: BootSession) -> anyhow::Result<()> {
         let routing = self
+            .parts()
+            .0
             .regional_routing
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("border admission requires a region tree"))?;
@@ -956,9 +1025,10 @@ impl ControllerActor {
             .get_mut(&boot.peer.node)
             .ok_or_else(|| anyhow::anyhow!("admitted boot has no border slot"))?;
         let old_network = match slot.current.replace(boot.peer) {
-            Some(old) if old != boot.peer => {
-                routing.borders.remove(&old).and_then(|border| border.media)
-            }
+            Some(old) if old != boot.peer => routing
+                .borders
+                .remove(&old)
+                .and_then(|border| border.media()),
             _ => None,
         };
         let transport = slot.transport.pin(boot.media_leaf);
@@ -967,15 +1037,18 @@ impl ControllerActor {
             .borders
             .entry(boot.peer)
             .or_default()
-            .media
+            .media()
             .is_none();
         if let Some(network) = old_network {
             self.close_link_peer(network);
         }
         if needs_media {
-            self.attach_regional_border_media(boot.peer, transport, host)?;
+            let (network, io) = self.parts();
+            network.attach_regional_border_media(io, boot.peer, transport, host)?;
         }
         if let Some(border) = self
+            .parts()
+            .0
             .regional_routing
             .as_mut()
             .and_then(|routing| routing.borders.get_mut(&boot.peer))
@@ -987,7 +1060,7 @@ impl ControllerActor {
 
     pub(super) fn drive_regional_boots(&mut self, now: Instant) {
         for _ in 0..ADMISSION_QUANTUM {
-            let Some(routing) = &mut self.regional_routing else {
+            let Some(routing) = &mut self.parts().0.regional_routing else {
                 break;
             };
             let Some(boot) = routing
@@ -1011,26 +1084,46 @@ impl ControllerActor {
             }
         }
     }
+}
 
+impl ControllerActor<'_> {
     pub(super) fn regional_selector_empty_confirmed(
         &self,
         owner: super::native_service::MediaInterestId,
         revision: u64,
         now: Instant,
     ) -> bool {
-        self.regional_routing.as_ref().is_none_or(|routing| {
-            routing.media_targets.is_empty()
-                || routing.media_client.empty_confirmed(owner, revision, now)
-        })
+        self.network
+            .regional_routing
+            .as_ref()
+            .and_then(|routing| routing.terminal.as_ref())
+            .is_none_or(|edge| {
+                edge.media_targets.is_empty()
+                    || edge.media_client.empty_confirmed(owner, revision, now)
+            })
     }
 
+    #[cfg(test)]
     pub(super) fn drive_regional_routing(&mut self, now: Instant) {
-        if let Some(mut routing) = self.regional_routing.take() {
+        super::PeerTurn::Edge(self).drive_regional_routing(now);
+    }
+}
+
+impl super::PeerTurn<'_, '_> {
+    pub(super) fn drive_regional_routing(&mut self, now: Instant) {
+        if let Some(mut routing) = self.parts().0.regional_routing.take() {
             routing.drive(self, now);
-            let changes = routing.media_client.take_coverage_changes();
-            self.regional_routing = Some(routing);
-            for owner in changes {
-                self.observe_regional_selector_coverage(owner);
+            let changes = routing
+                .terminal
+                .as_mut()
+                .map_or_else(Default::default, |edge| {
+                    edge.media_client.take_coverage_changes()
+                });
+            self.parts().0.regional_routing = Some(routing);
+            if let Some(actor) = self.edge() {
+                for owner in changes {
+                    actor.observe_regional_selector_coverage(owner);
+                }
             }
         }
     }
