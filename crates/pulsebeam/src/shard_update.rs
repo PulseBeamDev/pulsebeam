@@ -7,30 +7,23 @@ use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
 use crate::route::fabric::{NetworkDataExpectation, OrderedReceiverPermit, ShardDataReady};
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
-use crate::shard::worker::RtcPredecessor;
+use crate::shard::{
+    feedback::{FeedbackSender, FeedbackTarget},
+    worker::RtcPredecessor,
+};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
 pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress, Option<usize>);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CompiledRoute {
-    pub address: NodeRouteAddress,
-    pub tx: pulsebeam_link::LinkTx<crate::shard::worker::ShardFrame>,
-    pub clock_origin: pulsebeam_runtime::time::Instant,
-}
-
-impl CompiledRoute {
-    pub(crate) fn targets_local_route(&self) -> bool {
-        self.tx.local_delivery_tag() == Some(crate::link::delivery_tag(self.address))
-    }
-}
-
 #[derive(Debug)]
-pub(crate) struct LocalFeedbackUpdate {
-    pub source: PublicationSource,
-    pub origin: LinkRouteAttempt,
-    pub route: Option<CompiledRoute>,
+pub(crate) enum LocalFeedbackUpdate {
+    Install {
+        target: FeedbackTarget,
+        applied: oneshot::Sender<()>,
+    },
+    Await(FeedbackTarget),
+    Bind(FeedbackSender),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

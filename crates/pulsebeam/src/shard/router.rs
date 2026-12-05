@@ -590,8 +590,8 @@ impl TrackSources {
 }
 
 struct LocalFeedback {
-    origin: crate::shard_update::LinkRouteAttempt,
-    route: Option<crate::shard_update::CompiledRoute>,
+    target: FeedbackTarget,
+    sender: Option<FeedbackSender>,
     pending: Vec<(Instant, ReversePacket)>,
 }
 
@@ -602,6 +602,7 @@ struct TrackRuntime {
     publisher: crate::entity::ConnectionId,
     origin: Option<ParticipantHandle>,
     local_feedback: Option<Box<LocalFeedback>>,
+    feedback_input: Option<Box<FeedbackInput>>,
     wan_transit: Option<NodeRouteAddress>,
     edge_mirror: bool,
     remote_receiver_demand: bool,
@@ -1426,9 +1427,7 @@ impl ShardRuntime {
         child: LiveNetworkChild,
         lifetime: pulsebeam_link::BindingCutoff,
     ) -> Option<LiveNetworkChild> {
-        let RouteAction::Forward { target } = self.routes.resolve(child.destination)? else {
-            return None;
-        };
+        let RouteAction::Forward { target } = self.routes.resolve(child.destination)?;
         let track = self.tracks.get_mut(target)?;
         if !lifetime.is_live()
             || child.ingress.purpose != pulsebeam_link::FabricPurpose::Live
@@ -1563,9 +1562,7 @@ impl ShardRuntime {
         &self,
         address: NodeRouteAddress,
     ) -> Option<FabricSourceHandle> {
-        let RouteAction::Forward { target } = self.routes.resolve(address)? else {
-            return None;
-        };
+        let RouteAction::Forward { target } = self.routes.resolve(address)?;
         let source = self.tracks.get(target)?.media.fabric()?;
         let bound = self.fabric_sources.get(source)?;
         matches!(&bound.ingress, FabricIngress::Network { .. }).then_some(source)
@@ -5116,6 +5113,7 @@ impl ShardRuntime {
             publisher,
             origin,
             local_feedback: None,
+            feedback_input: None,
             wan_transit: None,
             edge_mirror: false,
             remote_receiver_demand: false,
@@ -5127,67 +5125,84 @@ impl ShardRuntime {
 
     pub(super) fn update_local_feedback(
         &mut self,
-        update: &crate::shard_update::LocalFeedbackUpdate,
+        update: crate::shard_update::LocalFeedbackUpdate,
+        now: Instant,
     ) {
+        use crate::shard_update::LocalFeedbackUpdate;
+        let target = match &update {
+            LocalFeedbackUpdate::Install { target, .. } | LocalFeedbackUpdate::Await(target) => {
+                target
+            }
+            LocalFeedbackUpdate::Bind(sender) => sender.target(),
+        };
+        if !target.is_live() {
+            return;
+        }
+        let id = target.id();
         let Some(track) = self
-            .track_handle(update.source.publication)
+            .track_handle(id.source.publication)
             .and_then(|handle| self.tracks.get_mut(handle))
-            .filter(|track| track.publisher == update.source.publisher)
+            .filter(|track| track.publisher == id.source.publisher)
         else {
             return;
         };
-        let Some(route) = &update.route else {
-            if track
-                .local_feedback
-                .as_ref()
-                .is_none_or(|held| held.origin.serial < update.origin.serial)
-            {
-                track.local_feedback = Some(Box::new(LocalFeedback {
-                    origin: update.origin,
-                    route: None,
-                    pending: Vec::new(),
-                }));
+        match update {
+            LocalFeedbackUpdate::Install { target, applied } => {
+                if id.shard != self.shard_id || track.origin.is_none() {
+                    return;
+                }
+                if track
+                    .feedback_input
+                    .as_ref()
+                    .is_none_or(|held| held.target().id().serial < id.serial)
+                {
+                    track.feedback_input = Some(Box::new(FeedbackInput::new(target)));
+                    let _ = applied.send(());
+                }
             }
-            return;
-        };
-        let Some(feedback) = &mut track.local_feedback else {
-            return;
-        };
-        if feedback.origin != update.origin
-            || feedback.route.is_some()
-            || route.address.shard() != update.origin.shard
-            || !route.targets_local_route()
-            || !route.tx.is_live()
-        {
-            return;
-        }
-        feedback.route = Some(route.clone());
-        let now = Instant::now();
-        for (expires, packet) in std::mem::take(&mut feedback.pending) {
-            if now < expires {
-                Self::send_reverse(route, packet);
+            LocalFeedbackUpdate::Await(target) => {
+                if track
+                    .local_feedback
+                    .as_ref()
+                    .is_none_or(|held| held.target.id().serial < id.serial)
+                {
+                    track.local_feedback = Some(Box::new(LocalFeedback {
+                        target,
+                        sender: None,
+                        pending: Vec::new(),
+                    }));
+                }
+            }
+            LocalFeedbackUpdate::Bind(sender) => {
+                let Some(feedback) = &mut track.local_feedback else {
+                    return;
+                };
+                if feedback.target.id() != id || feedback.sender.is_some() {
+                    return;
+                }
+                for (expires, packet) in std::mem::take(&mut feedback.pending) {
+                    if now < expires {
+                        sender.try_send(packet);
+                    }
+                }
+                feedback.sender = Some(sender);
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn feedback_route(
-        &self,
-        track: TrackHandle,
-    ) -> Option<&crate::shard_update::CompiledRoute> {
-        let track = self.tracks.get(track)?;
-        track.local_feedback.as_ref()?.route.as_ref()
     }
 
     pub fn route_reverse(&mut self, track: TrackHandle, packet: ReversePacket, now: Instant) {
-        let Some(track) = self.tracks.get_mut(track) else {
+        let Some(local) = self
+            .tracks
+            .get_mut(track)
+            .and_then(|track| track.local_feedback.as_mut())
+        else {
             return;
         };
-        let Some(local) = &mut track.local_feedback else {
+        if !local.target.is_live() {
             return;
-        };
-        if let Some(route) = &local.route {
-            Self::send_reverse(route, packet);
+        }
+        if let Some(sender) = &local.sender {
+            sender.try_send(packet);
         } else {
             local
                 .pending
@@ -5200,25 +5215,18 @@ impl ShardRuntime {
         }
     }
 
-    fn send_reverse(target: &crate::shard_update::CompiledRoute, packet: ReversePacket) {
-        let _ = super::worker::send_link_frame(
-            &target.tx,
-            target.clock_origin,
-            ShardFrame::Reverse {
-                address: target.address,
-                packet,
-            },
-        );
-    }
-
-    pub fn resolve_reverse(&self, action: RouteAction) -> Option<(ParticipantHandle, TrackHandle)> {
-        let RouteAction::Reverse { target } = action else {
-            debug_assert!(false, "reverse frame resolved a non-reverse route");
-            return None;
-        };
-        let runtime = self.tracks.get(target)?;
-        let origin = runtime.origin?;
-        Some((origin, target))
+    pub(super) fn accept_feedback(
+        &mut self,
+        request: &FeedbackRequest,
+        now: Instant,
+    ) -> Option<(ParticipantHandle, TrackHandle, FeedbackTarget)> {
+        let handle = self.track_handle(request.origin.source.publication)?;
+        let track = self.tracks.get_mut(handle)?;
+        let origin = track.origin?;
+        let input = track.feedback_input.as_mut()?;
+        input
+            .accept(request, now)
+            .then(|| (origin, handle, input.target().clone()))
     }
 }
 
@@ -5771,78 +5779,63 @@ mod tests {
 
     #[test]
     fn pending_feedback_waits_for_its_exact_origin_and_coalesces_requests() {
-        let mut links =
-            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        let (port, mut rx) = links.create_port().unwrap();
-        let target =
-            crate::route::NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(2), 9), 1);
-        let (_, tx) = links
-            .bind_send(pulsebeam_link::Destination::Local {
-                port,
-                tag: crate::link::delivery_tag(target),
-            })
-            .unwrap();
-        let publication = crate::entity::ConnectionId::from_bytes([6; 16])
-            .fixture_publication(crate::entity::TrackKind::Video, "feedback");
+        use crate::shard::feedback::{FeedbackOriginId, channel};
+        use crate::shard_update::{LocalFeedbackUpdate, PublicationSource};
+        let shard = ShardId::new(2);
+        let (port, mut rx) = channel(shard);
+        let publication = publication_id(crate::entity::TrackKind::Video, "feedback");
         let mut runtime = ShardRuntime::new(ShardId::new(0));
         let track = runtime.install_track(publication, None);
         let now = Instant::now();
-        let attempt = crate::shard_update::LinkRouteAttempt {
-            shard: target.shard(),
-            serial: 2,
-        };
-        let stale = crate::shard_update::LinkRouteAttempt {
-            serial: 1,
-            ..attempt
-        };
-        let route = crate::shard_update::CompiledRoute {
-            address: target,
-            tx,
-            clock_origin: now,
-        };
-        use crate::shard_update::{LocalFeedbackUpdate, PublicationSource};
         let source = runtime.fixture_source(publication);
-        let replaced = PublicationSource {
-            publisher: crate::entity::ConnectionId::new(),
-            ..source
+        let target = |serial, source| {
+            FeedbackTarget::new(FeedbackOriginId {
+                shard,
+                serial,
+                source,
+            })
         };
-        let wait = |source, origin| LocalFeedbackUpdate {
-            source,
-            origin,
-            route: None,
-        };
-        let ready = |source, origin| LocalFeedbackUpdate {
-            source,
-            origin,
-            route: Some(route.clone()),
-        };
-        runtime.update_local_feedback(&wait(source, stale));
-        runtime.route_reverse(
-            track,
-            ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Fir),
+        let attempt = target(2, source);
+        let stale = target(1, source);
+        let replaced = target(
+            3,
+            PublicationSource {
+                publisher: crate::entity::ConnectionId::new(),
+                ..source
+            },
+        );
+        runtime.update_local_feedback(LocalFeedbackUpdate::Await(stale.clone()), now);
+        let fir = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Fir);
+        runtime.route_reverse(track, fir, now);
+        runtime.update_local_feedback(LocalFeedbackUpdate::Await(attempt.clone()), now);
+        let pli = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli);
+        runtime.route_reverse(track, pli, now);
+        runtime.route_reverse(track, pli, now);
+
+        runtime.update_local_feedback(LocalFeedbackUpdate::Await(stale.clone()), now);
+        runtime.update_local_feedback(LocalFeedbackUpdate::Await(replaced.clone()), now);
+        runtime.update_local_feedback(LocalFeedbackUpdate::Bind(port.bind(stale).unwrap()), now);
+        runtime.update_local_feedback(LocalFeedbackUpdate::Bind(port.bind(replaced).unwrap()), now);
+        assert!(rx.try_recv().is_err());
+        runtime.update_local_feedback(
+            LocalFeedbackUpdate::Bind(port.bind(attempt.clone()).unwrap()),
             now,
         );
-        runtime.update_local_feedback(&wait(source, attempt));
-        let packet = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli);
-        runtime.route_reverse(track, packet, now);
-        runtime.route_reverse(track, packet, now);
+        let request = rx.try_recv().unwrap();
+        assert_eq!(request.origin, attempt.id());
+        assert_eq!(request.packet, pli);
+        assert!(rx.try_recv().is_err());
 
-        runtime.update_local_feedback(&wait(source, stale));
-        runtime.update_local_feedback(&wait(
-            replaced,
-            crate::shard_update::LinkRouteAttempt {
-                serial: 3,
-                ..attempt
-            },
-        ));
-        runtime.update_local_feedback(&ready(source, stale));
-        runtime.update_local_feedback(&ready(replaced, attempt));
-        let mut frames = Vec::new();
-        assert_eq!(rx.try_recv_batch(&mut frames, 8), 0);
-        runtime.update_local_feedback(&ready(source, attempt));
-        assert_eq!(rx.try_recv_batch(&mut frames, 8), 1);
+        let next = target(4, source);
+        runtime.update_local_feedback(LocalFeedbackUpdate::Await(next.clone()), now);
+        runtime.route_reverse(track, fir, now);
+        runtime.update_local_feedback(
+            LocalFeedbackUpdate::Bind(port.bind(next).unwrap()),
+            now + crate::track::KEYFRAME_DEBOUNCE,
+        );
         assert!(
-            matches!(&frames[0].packet, ShardFrame::Reverse { address, .. } if *address == target)
+            rx.try_recv().is_err(),
+            "pending requests expire while awaiting installation"
         );
     }
 }

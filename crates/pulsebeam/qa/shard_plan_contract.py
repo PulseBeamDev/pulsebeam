@@ -13,7 +13,9 @@ WITNESSES = (
     "shard_update::tests::queued_generations_remain_in_order",
     "shard::core::wrong_owner_tests::route_retirement_waits_for_all_receiver_withdrawals",
     "shard::core::wrong_owner_tests::replacement_waits_for_exact_receiver_withdrawal",
-    "shard::core::wrong_owner_tests::local_reverse_requires_the_exact_receive_owner",
+    "shard::core::fabric_tests::local_publication_acceptance_binds_the_exact_feedback_owner",
+    "shard::core::wrong_owner_tests::stale_feedback_cannot_poison_the_replacement_origin",
+    "shard::router::tests::pending_feedback_waits_for_its_exact_origin_and_coalesces_requests",
     "shard::core::fabric_tests::exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff",
     "shard::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
     "shard::core::fabric_tests::wan_child_receipt_requires_membership_or_transit_and_exact_window",
@@ -24,7 +26,7 @@ WITNESSES = (
     "control::lifecycle::tests::authorized_transit_reserves_a_forward_route_without_a_subscriber",
     "control::lifecycle::tests::routed_ingress_visibility_requires_current_demand_and_transit_does_not_grant_access",
     "control::link::tests::late_installation_ack_cannot_resurrect_a_retired_destination",
-    "control::link::tests::route_binding_retires_only_after_destination_cutoff_and_fences_queued_work",
+    "control::link::feedback::tests::publisher_feedback_waits_for_install_and_revokes_exact_attempt",
     "control::link::simulation::udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries",
 )
 

@@ -182,21 +182,12 @@ pub(crate) enum ShardCommand {
     },
 }
 
-/// Local delivery from Fabric WAN ingress or a publisher feedback route.
-/// This is not a peer wire format.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "typed shard work retains owned payloads for core-local processing"
-)]
+/// Local delivery from Fabric WAN ingress, not a peer wire format.
 #[derive(Clone, Debug)]
 pub(crate) enum ShardFrame {
     FabricWanImage {
         ingress: pulsebeam_link::FabricIngress,
         image: crate::route::fabric::NetworkPacket,
-    },
-    Reverse {
-        address: crate::route::NodeRouteAddress,
-        packet: crate::participant::reverse::ReversePacket,
     },
 }
 
@@ -280,51 +271,6 @@ pub(crate) enum ShardEvent {
     },
 }
 
-pub(crate) fn send_link_frame(
-    tx: &pulsebeam_link::LinkTx<ShardFrame>,
-    clock_origin: Instant,
-    ev: ShardFrame,
-) -> bool {
-    if !matches!(ev, ShardFrame::Reverse { .. }) {
-        return false;
-    }
-    let received_at = pulsebeam_link::ReceiveTime {
-        monotonic: pulsebeam_link::LinkTime::from_nanos(
-            u64::try_from(
-                Instant::now()
-                    .saturating_duration_since(clock_origin)
-                    .as_nanos(),
-            )
-            .unwrap_or(u64::MAX),
-        ),
-        wall: None,
-    };
-    tx.try_send_received(
-        ev,
-        received_at,
-        pulsebeam_link::LinkTime::from_nanos(u64::MAX),
-    )
-    .is_ok()
-}
-
-pub(super) fn bind_received_frame(
-    shard: ShardId,
-    received: &mut pulsebeam_link::Received<ShardFrame>,
-) -> bool {
-    let tagged_route =
-        || crate::link::delivery_address(received.tag).filter(|address| address.shard() == shard);
-    match &mut received.packet {
-        ShardFrame::FabricWanImage { .. } => false,
-        ShardFrame::Reverse { address, .. } => {
-            let Some(destination) = tagged_route() else {
-                return false;
-            };
-            *address = destination;
-            true
-        }
-    }
-}
-
 pub(crate) struct ShardWorker {
     core: ShardCore,
     media_ready: pulsebeam_fabric::media::worker::ReadyPort,
@@ -336,6 +282,7 @@ pub(crate) struct ShardWorker {
     event_tx: mailbox::Sender<ShardEventMessage>,
     shard_event_backlog: VecDeque<ShardEvent>,
     frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
+    feedback_rx: mailbox::Receiver<super::feedback::FeedbackRequest>,
     frame_batch: Vec<pulsebeam_link::Received<ShardFrame>>,
     shard_id: ShardId,
     clock_origin: Instant,
@@ -436,6 +383,7 @@ impl ShardWorker {
         fabric_owner: super::fabric_owner::FabricOwnerReceiver,
         event_tx: mailbox::Sender<ShardEventMessage>,
         frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
+        feedback_rx: mailbox::Receiver<super::feedback::FeedbackRequest>,
         shard_count: usize,
         clock_origin: Instant,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
@@ -468,6 +416,7 @@ impl ShardWorker {
             event_tx,
             shard_event_backlog: VecDeque::new(),
             frame_rx,
+            feedback_rx,
             frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
             shard_id,
             clock_origin,
@@ -563,6 +512,7 @@ impl ShardWorker {
             }, if quic_enabled => {}
             () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => {}
             true = self.frame_rx.readable() => {}
+            true = self.feedback_rx.readable() => {}
             true = self.command_rx.readable() => {}
             else => return Err(ShardError::ManagerDisconnected),
         }
@@ -683,33 +633,29 @@ impl ShardWorker {
         let frames = self
             .frame_rx
             .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
-        for mut received in self.frame_batch.drain(..) {
-            let mut deliver_fabric = |ingress, image| {
-                if let Some(address) = crate::link::delivery_address(received.tag)
-                    .filter(|address| address.shard() == self.shard_id)
-                    && let Some(arrival) = self.clock_origin.checked_add(Duration::from_nanos(
-                        received.received_at.monotonic.as_nanos(),
-                    ))
-                {
-                    self.core
-                        .on_network_fabric(address, ingress, now, arrival, image);
-                }
-            };
-            match received.packet {
-                ShardFrame::FabricWanImage { ingress, image } => {
-                    deliver_fabric(ingress, image);
-                    continue;
-                }
-                packet => received.packet = packet,
+        for received in self.frame_batch.drain(..) {
+            let ShardFrame::FabricWanImage { ingress, image } = received.packet;
+            if let Some(address) = crate::link::delivery_address(received.tag)
+                .filter(|address| address.shard() == self.shard_id)
+                && let Some(arrival) = self.clock_origin.checked_add(Duration::from_nanos(
+                    received.received_at.monotonic.as_nanos(),
+                ))
+            {
+                self.core
+                    .on_network_fabric(address, ingress, now, arrival, image);
             }
-            if !bind_received_frame(self.shard_id, &mut received) {
-                continue;
-            }
-            self.core
-                .on_shard_frames(std::iter::once(received.packet), now);
         }
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
+        }
+        for index in 1..=SHARD_FRAME_BUDGET {
+            let Ok(request) = self.feedback_rx.try_recv() else {
+                break;
+            };
+            self.core.on_publisher_feedback(request, now);
+            if index == SHARD_FRAME_BUDGET {
+                self.tick_budget_hit("publisher_feedback");
+            }
         }
         self.core.drain_worker_fabric_readiness(now);
         self.core.poll_registered_rtc();

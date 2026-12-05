@@ -11,11 +11,11 @@ use crate::{
 };
 
 #[test]
-fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
-    use crate::participant::ParticipantEffect;
-    use crate::route::{LinkRouteAttempt, RouteAction};
+fn local_publication_acceptance_binds_the_exact_feedback_owner() {
+    use crate::participant::{ParticipantEffect, reverse::ReversePacket};
+    use crate::shard::feedback::{FeedbackOriginId, FeedbackTarget, channel};
     use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::{LinkRouteSpec, new_shard_update};
+    use crate::shard_update::{LocalFeedbackUpdate, new_shard_update};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -47,18 +47,59 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
         },
     );
     writer.stage_participant_effect(2, publisher, effect.clone());
-    let mut route = writer.stage_link_route_install(
+    let source = PublicationSource {
+        publication,
+        publisher,
+    };
+    let id = FeedbackOriginId {
+        source,
+        shard,
+        serial: 1,
+    };
+    let target = FeedbackTarget::new(id);
+    let (port, mut rx) = channel(shard);
+    let wrong = [
+        FeedbackOriginId {
+            source: PublicationSource {
+                publisher: replacement,
+                ..source
+            },
+            ..id
+        },
+        FeedbackOriginId {
+            shard: ShardId::new(1),
+            ..id
+        },
+    ]
+    .map(|id| {
+        let (applied, receipt) = pulsebeam_runtime::sync::oneshot::channel();
+        writer.stage_local_feedback(
+            2,
+            LocalFeedbackUpdate::Install {
+                target: FeedbackTarget::new(id),
+                applied,
+            },
+        );
+        receipt
+    });
+    let (applied, mut installed) = pulsebeam_runtime::sync::oneshot::channel();
+    writer.stage_local_feedback(
         2,
-        LinkRouteSpec {
-            attempt: LinkRouteAttempt { shard, serial: 1 },
-            publication,
-            kind: crate::link::ReceiveKind::Reverse,
+        LocalFeedbackUpdate::Install {
+            target: target.clone(),
+            applied,
         },
     );
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     let track = execution.runtime.track_handle(publication).unwrap();
-    let address = route.try_recv().unwrap().address;
+    for mut receipt in wrong {
+        assert_eq!(
+            receipt.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+    installed.try_recv().unwrap();
     assert!(!execution.apply_participant_effect(replacement, effect));
     assert!(!execution.apply_participant_effect(
         replacement,
@@ -67,9 +108,15 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
         },
     ));
     assert_eq!(execution.runtime.source_origin(track), Some(owner));
+    let sender = port.bind(target).unwrap();
+    let packet = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli);
+    assert!(sender.try_send(packet));
     assert_eq!(
-        execution.runtime.routes.resolve(address),
-        Some(RouteAction::Reverse { target: track })
+        execution
+            .runtime
+            .accept_feedback(&rx.try_recv().unwrap(), Instant::now())
+            .map(|(origin, stream, _)| (origin, stream)),
+        Some((owner, track))
     );
 
     writer.stage_local_publication_end(
@@ -91,13 +138,10 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
             publisher,
         },
     );
-    let mut retired =
-        writer.stage_link_route_cutoff(4, LinkRouteAttempt { shard, serial: 1 }, Vec::new());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert!(retired.try_recv().is_ok());
     assert!(execution.runtime.track_handle(publication).is_none());
-    assert!(execution.runtime.routes.resolve(address).is_none());
+    assert!(!sender.try_send(packet));
 }
 
 #[test]

@@ -207,7 +207,9 @@ impl ShardUpdateApplication {
                 execution.install_worker_media(&install);
             }
             for feedback in delta.local_feedback.drain(..) {
-                execution.runtime.update_local_feedback(&feedback);
+                execution
+                    .runtime
+                    .update_local_feedback(feedback, pulsebeam_runtime::time::Instant::now());
             }
             let mut link_installs = Vec::new();
             let mut link_cutoffs = Vec::new();
@@ -517,7 +519,7 @@ mod tests {
                 execution.install_link_route(crate::shard_update::LinkRouteSpec {
                     attempt: route,
                     publication,
-                    kind: crate::link::ReceiveKind::Reverse,
+                    kind: crate::link::ReceiveKind::Forward,
                 });
                 let address = execution.retire_link_route(route).unwrap();
                 let (route_applied, mut route_retired) = oneshot::channel();

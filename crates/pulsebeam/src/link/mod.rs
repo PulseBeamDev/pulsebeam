@@ -10,7 +10,6 @@ use pulsebeam_link::DeliveryTag;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiveKind {
     Forward,
-    Reverse,
 }
 
 pub(crate) fn delivery_tag(address: NodeRouteAddress) -> DeliveryTag {

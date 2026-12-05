@@ -3686,12 +3686,9 @@ impl ControllerActor<'_> {
                 self.peer.links.as_mut(),
                 self.peer.updates.get_mut(feedback.consumer.index()),
             ) {
-                links.stage_publisher_feedback(
-                    feedback.publisher,
-                    feedback.consumer,
-                    generation,
-                    writer,
-                );
+                links
+                    .feedback
+                    .stage(feedback.publisher, feedback.consumer, generation, writer);
                 self.mark_update_touched(feedback.consumer);
             }
         }
@@ -3700,7 +3697,7 @@ impl ControllerActor<'_> {
                 pulsebeam_runtime::fatal!("publication end must target its source shard");
             };
             if let Some(links) = self.peer.links.as_mut() {
-                links.stage_publisher_end(end, generation, writer);
+                links.feedback.end(end);
             }
             writer.stage_local_publication_end(generation, end.source);
             self.mark_update_touched(end.origin);

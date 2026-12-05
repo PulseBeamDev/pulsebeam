@@ -987,6 +987,7 @@ impl NodeBuilder {
 
         let mut view_writers = Vec::with_capacity(shard_count);
         let mut fabric_owners = Vec::with_capacity(shard_count);
+        let mut feedback_ports = Vec::with_capacity(shard_count);
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
@@ -995,6 +996,8 @@ impl NodeBuilder {
         for (shard_idx, (udp_sock, frame_rx)) in udp_sockets.zip(frame_rxs).enumerate()
         {
             let shard_id = ShardId::new(shard_idx);
+            let (feedback_port, feedback_rx) = crate::shard::feedback::channel(shard_id);
+            feedback_ports.push(feedback_port);
             let (update_writer, update_reader) = crate::shard_update::new_shard_update(shard_id);
             view_writers.push(update_writer);
             let (fabric_owner, fabric_owner_rx) = crate::shard::fabric_owner::channel();
@@ -1102,6 +1105,7 @@ impl NodeBuilder {
                         fabric_owner_rx,
                         shard_event_tx,
                         frame_rx,
+                        feedback_rx,
                         shard_count,
                         clock_origin,
                         shard_stats_tx,
@@ -1154,6 +1158,7 @@ impl NodeBuilder {
 
         let mut peer_io = crate::control::peer_io::PeerIo::new(view_writers);
         peer_io.set_links(links, frame_ports, clock_origin);
+        peer_io.set_feedback_ports(feedback_ports);
         peer_io.set_fabric_owners(fabric_owners);
         if let Some(node) = relay_node {
             peer_io.set_link_node(node);

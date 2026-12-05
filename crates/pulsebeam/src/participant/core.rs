@@ -35,6 +35,7 @@ use crate::participant::event::{
 use crate::participant::media_authority::{MediaAuthority, MediaGrant, OutputLifetime};
 use crate::participant::reverse::ReversePacket;
 use crate::route::NodeTransportAddress;
+use crate::shard::feedback::FeedbackTarget;
 use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
 
 #[cfg(test)]
@@ -160,6 +161,7 @@ pub(crate) enum ParticipantInput {
     },
     Reverse {
         stream: TrackHandle,
+        target: FeedbackTarget,
         packet: ReversePacket,
     },
 }
@@ -558,7 +560,11 @@ impl Connection {
             ParticipantInput::PublicationCutoff { reference, success } => {
                 self.complete_native_resource_cutoff(reference, success);
             }
-            ParticipantInput::Reverse { stream, packet } => self.on_reverse(stream, packet),
+            ParticipantInput::Reverse {
+                stream,
+                target,
+                packet,
+            } => self.on_reverse(stream, target, packet),
         }
     }
 
@@ -751,12 +757,16 @@ impl Connection {
         removed
     }
 
-    fn on_reverse(&mut self, stream: TrackHandle, packet: ReversePacket) {
-        let Some(publication_id) = self.upstream.track_for_fanout(stream) else {
-            debug_assert!(false, "a reverse keyframe route must name a published track");
-            return;
-        };
-        self.enqueue_remote_keyframe((publication_id, packet.encoding), packet.kind);
+    fn on_reverse(&mut self, stream: TrackHandle, target: FeedbackTarget, packet: ReversePacket) {
+        // A movable RTC owner can drain this control after the shard cut off
+        // the attempt, or after the fanout binding changed.
+        let source = target.id().source;
+        if target.is_live()
+            && source.publisher == self.connection_id
+            && self.upstream.track_for_fanout(stream) == Some(source.publication)
+        {
+            self.enqueue_remote_keyframe((source.publication, packet.encoding), packet.kind);
+        }
     }
 
     fn enqueue_remote_keyframe(&mut self, stream_id: StreamId, kind: KeyframeRequestKind) {

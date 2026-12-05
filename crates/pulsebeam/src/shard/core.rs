@@ -36,7 +36,10 @@ use crate::{
     },
 };
 
-use super::worker::{RtcPredecessor, ShardCommand, ShardEvent, ShardFrame};
+use super::{
+    feedback::FeedbackRequest,
+    worker::{RtcPredecessor, ShardCommand, ShardEvent},
+};
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
     RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage, RtcRegistration,
@@ -1624,12 +1627,8 @@ impl ShardCore {
         result
     }
 
-    pub(crate) fn on_shard_frames(
-        &mut self,
-        frames: impl IntoIterator<Item = ShardFrame>,
-        now: Instant,
-    ) {
-        self.execution.on_shard_frames(frames, now);
+    pub(crate) fn on_publisher_feedback(&mut self, request: FeedbackRequest, now: Instant) {
+        self.execution.on_publisher_feedback(request, now);
     }
 
     pub(super) fn on_network_fabric(
@@ -3295,9 +3294,6 @@ impl ShardExecution {
         let target_handle = self.runtime.track_handle(target.publication)?;
         Some(match target.kind {
             crate::link::ReceiveKind::Forward => crate::route::RouteAction::Forward {
-                target: target_handle,
-            },
-            crate::link::ReceiveKind::Reverse => crate::route::RouteAction::Reverse {
                 target: target_handle,
             },
         })
@@ -7356,23 +7352,6 @@ impl ShardExecution {
         Some(())
     }
 
-    pub(crate) fn on_shard_frames(
-        &mut self,
-        frames: impl IntoIterator<Item = ShardFrame>,
-        now: Instant,
-    ) {
-        for frame in frames {
-            self.on_shard_frame(frame, now);
-        }
-    }
-
-    fn on_shard_frame(&mut self, frame: ShardFrame, now: Instant) {
-        match frame {
-            ShardFrame::FabricWanImage { .. } => {}
-            ShardFrame::Reverse { address, packet } => self.on_reverse_frame(address, packet, now),
-        }
-    }
-
     fn on_shard_data_receipt(
         &mut self,
         source: FabricSourceHandle,
@@ -7442,26 +7421,16 @@ impl ShardExecution {
             .send_worker_ordered_repair(source, &port, repair.binding, now, image);
     }
 
-    fn on_reverse_frame(
-        &mut self,
-        address: crate::route::NodeRouteAddress,
-        packet: crate::participant::reverse::ReversePacket,
-        now: Instant,
-    ) {
-        if !self.runtime.routes.accept_reverse(address, packet, now) {
-            return;
-        }
-        let Some(action) = self.runtime.routes.resolve(address) else {
-            return;
-        };
-        let Some((origin, target)) = self.runtime.resolve_reverse(action) else {
+    fn on_publisher_feedback(&mut self, request: FeedbackRequest, now: Instant) {
+        let Some((origin, stream, target)) = self.runtime.accept_feedback(&request, now) else {
             return;
         };
         self.dispatch_rtc_control_to_handle(
             origin,
             ParticipantInput::Reverse {
-                stream: target,
-                packet,
+                stream,
+                target,
+                packet: request.packet,
             },
         );
     }
@@ -8271,7 +8240,7 @@ mod wrong_owner_tests {
         let mut wrong_kind = writer.stage_link_route_install(
             1,
             crate::shard_update::LinkRouteSpec {
-                kind: crate::link::ReceiveKind::Reverse,
+                kind: crate::link::ReceiveKind::Forward,
                 ..target
             },
         );
@@ -9069,66 +9038,114 @@ mod wrong_owner_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn local_reverse_requires_the_exact_receive_owner() {
-        use crate::shard_update::{LinkRouteAttempt, LinkRouteSpec, LocalFeedbackUpdate};
+    async fn stale_feedback_cannot_poison_the_replacement_origin() {
+        use crate::participant::reverse::ReversePacket;
+        use crate::shard::feedback::{FeedbackOriginId, FeedbackTarget, channel};
+        use crate::shard_update::LocalFeedbackUpdate;
+
         let shard = ShardId::new(0);
-        let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
-        let origin = Instant::now();
+        let now = Instant::now();
+        let (_, update_rx) = crate::shard_update::new_shard_update(shard);
         let mut core = ShardCore::new(
             shard,
             4,
             1,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, origin),
+            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
             update_rx,
         );
-        let publication_id = crate::entity::ConnectionId::from_bytes([6; 16])
-            .fixture_publication(crate::entity::TrackKind::Video, "compiled");
-        let handle = core.execution.runtime.install_track(publication_id, None);
-        let mut control =
-            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        use pulsebeam_link::Destination;
-        let (port, _rx) = control.create_port().unwrap();
-        let attempt = LinkRouteAttempt { shard, serial: 1 };
-        let spec = LinkRouteSpec {
-            attempt,
-            publication: publication_id,
-            kind: crate::link::ReceiveKind::Reverse,
+        let publication = crate::entity::ConnectionId::from_bytes([6; 16])
+            .fixture_publication(crate::entity::TrackKind::Video, "feedback");
+        let (port, mut rx) = channel(shard);
+        let mut owners = slotmap::SlotMap::<ParticipantHandle, ()>::with_key();
+        let first = owners.insert(());
+        let replacement = owners.insert(());
+        let packet = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli);
+        let runtime = &mut core.execution.runtime;
+        let install = |runtime: &mut ShardRuntime, owner, serial| {
+            let track = runtime.install_track(publication, Some(owner));
+            let source = runtime.fixture_source(publication);
+            let target = FeedbackTarget::new(FeedbackOriginId {
+                source,
+                shard,
+                serial,
+            });
+            let (applied, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
+            runtime.update_local_feedback(
+                LocalFeedbackUpdate::Install {
+                    target: target.clone(),
+                    applied,
+                },
+                now,
+            );
+            receipt.try_recv().unwrap();
+            (track, port.bind(target).unwrap())
         };
-        let mut installed = writer.stage_link_route_install(1, spec);
-        writer.publish().unwrap();
-        assert_eq!(core.apply_updates(1), 1);
-        let address = installed.try_recv().unwrap().address;
-        let (_, tx) = control
-            .bind_send(Destination::Local {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
+        let (old_track, old) = install(runtime, first, 1);
+        assert!(old.try_send(packet));
+        assert!(old.try_send(packet));
+        let (owner, stream, in_flight) = runtime
+            .accept_feedback(&rx.try_recv().unwrap(), now)
             .unwrap();
-        let local = crate::shard_update::CompiledRoute {
-            address,
-            tx,
-            clock_origin: origin,
-        };
-        let source = core.execution.runtime.fixture_source(publication_id);
-        let local_feedback = |route| LocalFeedbackUpdate {
-            source,
-            origin: attempt,
-            route,
-        };
-        let stale = crate::route::NodeRouteAddress::new(address.route, address.epoch ^ 1);
-        let mut wrong = local.clone();
-        wrong.address = stale;
-        core.execution
-            .runtime
-            .update_local_feedback(&local_feedback(None));
-        core.execution
-            .runtime
-            .update_local_feedback(&local_feedback(Some(wrong)));
-        assert_eq!(core.execution.runtime.feedback_route(handle), None);
-        core.execution
-            .runtime
-            .update_local_feedback(&local_feedback(Some(local.clone())));
-        assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
+        assert_eq!((owner, stream), (first, old_track));
+
+        // Same publication and publisher, but a different origin attempt.
+        runtime.retire_track(publication);
+        assert!(!old.try_send(packet));
+        assert!(
+            !in_flight.is_live(),
+            "the RTC handoff must see the same cutoff"
+        );
+        let (track, new) = install(runtime, replacement, 2);
+        assert_ne!(track, old_track);
+        assert!(new.try_send(packet));
+        assert!(new.try_send(packet));
+        assert!(
+            runtime
+                .accept_feedback(&rx.try_recv().unwrap(), now)
+                .is_none()
+        );
+        assert_eq!(
+            runtime
+                .accept_feedback(&rx.try_recv().unwrap(), now)
+                .map(|(owner, stream, _)| (owner, stream)),
+            Some((replacement, track))
+        );
+        assert!(
+            runtime
+                .accept_feedback(&rx.try_recv().unwrap(), now)
+                .is_none()
+        );
+        pulsebeam_runtime::time::advance(crate::track::KEYFRAME_DEBOUNCE).await;
+        assert!(new.try_send(packet));
+        assert_eq!(
+            runtime
+                .accept_feedback(&rx.try_recv().unwrap(), Instant::now())
+                .map(|(owner, stream, _)| (owner, stream)),
+            Some((replacement, track))
+        );
+        for distinct in [
+            ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Fir),
+            ReversePacket::keyframe(
+                crate::track::SourceEncoding::Ssrc(u32::MAX.into()),
+                packet.kind,
+            ),
+        ] {
+            assert!(new.try_send(distinct));
+            assert_eq!(
+                runtime
+                    .accept_feedback(&rx.try_recv().unwrap(), Instant::now())
+                    .map(|(owner, stream, _)| (owner, stream)),
+                Some((replacement, track))
+            );
+        }
+        pulsebeam_runtime::time::advance(crate::track::KEYFRAME_DEBOUNCE).await;
+        assert!(new.try_send(packet));
+        new.target().revoke();
+        assert!(
+            runtime
+                .accept_feedback(&rx.try_recv().unwrap(), Instant::now())
+                .is_none()
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -9373,7 +9390,7 @@ mod wrong_owner_tests {
         let mut obsolete = writer.stage_link_route_install(3, target);
         let next = crate::shard_update::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 2 },
-            kind: crate::link::ReceiveKind::Reverse,
+            publication: track_ids[1],
             ..target
         };
         let mut next_install = writer.stage_link_route_install(3, next);
