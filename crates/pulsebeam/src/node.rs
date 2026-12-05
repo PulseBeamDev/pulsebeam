@@ -26,7 +26,6 @@ pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
 use crate::control::controller::{ControllerActor, FabricRuntime, PeerNetwork};
 use crate::control::steering::Steering;
 use crate::id::ShardId;
-use crate::shard::metrics::LoadMetrics;
 use crate::shard::worker::ShardWorker;
 
 /// Defines how a service listener is acquired.
@@ -1133,7 +1132,7 @@ impl NodeBuilder {
         if let (Some(ctx), Some(stats_rx)) = (internal_ctx, stats_rx) {
             control_tasks.spawn(ignore(ctx.serve_internal_http(
                 shard_count,
-                occupancies.clone(),
+                occupancies,
                 stats_rx,
                 shutdown.child_token(),
             )));
@@ -1354,7 +1353,6 @@ impl NodeBuilder {
                     let mut controller = ControllerActor::for_edge(
                         controller_rng, candidates, &mut fabric,
                     );
-                    controller.set_load_metrics(LoadMetrics::new(occupancies));
                     controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
                     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                     controller.set_admission_placement(admission_placement);

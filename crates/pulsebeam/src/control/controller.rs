@@ -42,7 +42,6 @@ use crate::{
     id::ShardId,
     log::{self, ConnectionEnd},
     shard::{
-        metrics::LoadMetrics,
         rtc_install,
         worker::{RtcPredecessor, ShardEvent, ShardEventMessage},
     },
@@ -861,7 +860,6 @@ pub struct ControllerActor<'fabric> {
     network: &'fabric mut PeerNetwork,
     pub(super) peer: &'fabric mut super::peer_io::PeerIo,
     fabric_workers: Option<super::fabric_workers::FabricWorkers>,
-    load_metrics: Option<LoadMetrics>,
     core: ControllerCore,
     rtc_admissions: Option<placement::Admissions>,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -921,7 +919,6 @@ impl<'fabric> ControllerActor<'fabric> {
         Self {
             peer,
             fabric_workers: None,
-            load_metrics: None,
             core,
             rtc_admissions: None,
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -1036,10 +1033,6 @@ impl<'fabric> ControllerActor<'fabric> {
         self.key_registry = registry;
     }
 
-    pub(crate) fn set_load_metrics(&mut self, load_metrics: LoadMetrics) {
-        self.load_metrics = Some(load_metrics);
-    }
-
     pub(crate) fn set_steering(&mut self, steering: Option<Box<dyn Steering>>) {
         self.steering = steering;
     }
@@ -1110,9 +1103,6 @@ impl<'fabric> ControllerActor<'fabric> {
 
         if maintenance_due {
             self.ownership.expire(started, API_COMMAND_BUDGET);
-            if let Some(load_metrics) = &mut self.load_metrics {
-                load_metrics.publish();
-            }
         }
 
         if let Some(command_rx) = command_rx {

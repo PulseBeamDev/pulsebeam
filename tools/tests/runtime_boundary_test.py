@@ -117,6 +117,18 @@ class RuntimeBoundaryTests(unittest.TestCase):
             self.assertNotIn(retired, worker + controller)
         self.assertNotIn("NativeReady", worker)
 
+    def test_owner_delivery_does_not_use_retired_view_updates(self):
+        app = CRATES / "pulsebeam" / "src"
+        delta = (app / "shard_update.rs").read_text()
+        for retired in (
+            "stage_transport_alias_retirement",
+            "transport_alias_retirements",
+            "RtcInstallReceipt",
+            "stage_network_data_expectation",
+            "stage_unavailable_network_repair",
+        ):
+            self.assertNotIn(retired, delta)
+
     def test_wan_route_targets_are_publications_without_role_discriminators(self):
         app = CRATES / "pulsebeam" / "src"
         for path, retired in (

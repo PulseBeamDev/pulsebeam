@@ -131,30 +131,26 @@ impl StatsAggregator {
     ) -> String {
         let mut groups: BTreeMap<String, Group> = BTreeMap::new();
 
-        // A shard's pinned worker has the same index. Keep the legacy shard
-        // labels even if startup bound fewer sockets than data workers.
-        for (shard, occupancy) in occupancies.take(self.shards.len()).enumerate() {
+        for (worker, occupancy) in occupancies.enumerate() {
             for (name, help, time) in [
                 (
-                    "busy_us",
-                    "cumulative time this shard's worker spent processing",
+                    "pulsebeam_runtime_worker_busy_microseconds_total",
+                    "Cumulative time the runtime worker spent inside service polls.",
                     occupancy.busy,
                 ),
                 (
-                    "idle_us",
-                    "cumulative time this shard's worker spent outside service polls",
+                    "pulsebeam_runtime_worker_idle_microseconds_total",
+                    "Cumulative time the runtime worker spent outside service polls.",
                     occupancy.idle,
                 ),
             ] {
-                let group = groups
-                    .entry(format!("{PREFIX}{name}"))
-                    .or_insert_with(|| Group {
-                        kind: Kind::Counter,
-                        help: Some(help.to_owned()),
-                        series: BTreeMap::new(),
-                    });
+                let group = groups.entry(name.to_owned()).or_insert_with(|| Group {
+                    kind: Kind::Counter,
+                    help: Some(help.to_owned()),
+                    series: BTreeMap::new(),
+                });
                 group.series.insert(
-                    vec![("shard".to_owned(), shard.to_string())],
+                    vec![("worker".to_owned(), worker.to_string())],
                     Agg::Counter(u64::try_from(time.as_micros()).unwrap_or(u64::MAX)),
                 );
             }
@@ -477,10 +473,12 @@ mod tests {
     }
 
     #[test]
-    fn runtime_occupancy_preserves_shard_counter_series_without_a_shard_report() {
+    fn runtime_occupancy_reports_every_worker_without_matching_shard_reports() {
         use std::time::Duration;
 
-        let mut agg = StatsAggregator::new(2);
+        let busy = "pulsebeam_runtime_worker_busy_microseconds_total";
+        let idle = "pulsebeam_runtime_worker_idle_microseconds_total";
+        let mut agg = StatsAggregator::new(1);
         let mut workers = [
             WorkerOccupancy {
                 busy: Duration::from_micros(12),
@@ -492,25 +490,25 @@ mod tests {
             },
         ];
         let out = agg.render_with_occupancy(workers.into_iter());
-        assert!(out.contains("# TYPE pulsebeam_shard_busy_us counter\n"));
-        assert!(out.contains("# TYPE pulsebeam_shard_idle_us counter\n"));
+        assert!(out.contains(&format!("# TYPE {busy} counter\n")));
+        assert!(out.contains(&format!("# TYPE {idle} counter\n")));
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_busy_us{shard=\"0\"}"),
+            value_of(&out, &format!("{busy}{{worker=\"0\"}}")),
             Some(12.0)
         );
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_idle_us{shard=\"1\"}"),
+            value_of(&out, &format!("{idle}{{worker=\"1\"}}")),
             Some(27.0)
         );
 
         workers[1].busy += Duration::from_micros(10);
         let out = agg.render_with_occupancy(workers.into_iter());
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_busy_us{shard=\"0\"}"),
+            value_of(&out, &format!("{busy}{{worker=\"0\"}}")),
             Some(12.0)
         );
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_busy_us{shard=\"1\"}"),
+            value_of(&out, &format!("{busy}{{worker=\"1\"}}")),
             Some(13.0)
         );
     }

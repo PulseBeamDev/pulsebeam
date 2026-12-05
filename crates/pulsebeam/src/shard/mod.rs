@@ -5,7 +5,6 @@ mod dirty;
 pub(crate) mod events;
 pub(crate) mod fabric_owner;
 pub(crate) mod feedback;
-pub(crate) mod metrics;
 pub(crate) mod participants;
 pub(crate) mod quic;
 pub(crate) mod recorder;
