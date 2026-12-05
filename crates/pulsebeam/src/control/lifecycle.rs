@@ -303,6 +303,27 @@ impl TrackLifecycle {
         Some(self.reconcile(identity, registry, now))
     }
 
+    pub(super) fn rebind_ingress(
+        &mut self,
+        offered: &Track,
+        peer: pulsebeam_link::NetworkId,
+        registry: &RoomRegistry,
+        now: Instant,
+    ) -> Option<TrackLifecycleOutcome> {
+        let identity = TrackAncestry::from_track(offered);
+        let previous = self.ingress.get_mut(&identity)?;
+        if *previous == peer
+            || self.routed_ingress.contains_key(&identity)
+            || !same_ingress_track(self.catalog.track(identity)?, offered)
+        {
+            return None;
+        }
+        // Move only the receive scope. The exact subscription and its mirror
+        // still belong to the same publisher and publication.
+        *previous = peer;
+        Some(self.reconcile(identity, registry, now))
+    }
+
     /// Transit keeps ingress resident without making it visible to participants.
     pub(super) fn apply_routed_ingress_demand(
         &mut self,

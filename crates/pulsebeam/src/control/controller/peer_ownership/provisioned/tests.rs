@@ -27,6 +27,35 @@ use super::{fabric_data::*, *};
 mod regional;
 
 #[test]
+fn replacement_stream_can_refresh_after_the_old_association_expires() {
+    use pulsebeam_link::{LinkControl, StreamControl};
+
+    let now = Instant::now();
+    let mut links = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
+    let capacity = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+    let (lane, _initial_stream) = StreamControl::new_authenticated(capacity);
+    let mut association =
+        Association::new(links.reserve_network_id().unwrap(), lane, None, now, now);
+    let (replacement, _replacement_stream) = StreamControl::new_authenticated(capacity);
+    let reconnect = now + LIVENESS - transfer::RETRY;
+    association.reconnect_regional(
+        replacement,
+        (Role::Edge, Role::Router),
+        mesh::Member {
+            node: NodeId::new(),
+            generation: NonZeroU64::MIN,
+        },
+        NonZeroU64::new(2).unwrap(),
+        reconnect,
+    );
+
+    let expired = now + LIVENESS;
+    assert!(!association.has_live_view(expired));
+    assert!(!association.must_retire(expired));
+    assert!(association.must_retire(reconnect + transfer::DEADLINE));
+}
+
+#[test]
 fn local_claim_withdrawal_and_successor_publication_queue_bounded_image_refresh() {
     use crate::control::controller::ownership::observations::{EndpointFact, PublicationFact};
 
@@ -39,11 +68,11 @@ fn local_claim_withdrawal_and_successor_publication_queue_bounded_image_refresh(
     let connection = |suffix| {
         ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, suffix])
     };
-    let snapshot = |connection, publications| {
+    let snapshot = |claim, publications| {
         let facts: Snapshot = Box::new([(
             endpoint,
             EndpointFact {
-                claim: ClaimRank::root(connection),
+                claim,
                 publications,
             },
         )]);
@@ -57,28 +86,36 @@ fn local_claim_withdrawal_and_successor_publication_queue_bounded_image_refresh(
         true
     };
     let quiet = |_| panic!("unexpected ownership-image notification");
+    let publication = |publisher: ConnectionId| {
+        PublicationFact::from_track(&audio_track(crate::track::TrackMeta {
+            room: endpoint.room,
+            id: publisher.fixture_publication(TrackKind::Audio, "microphone"),
+            origin: endpoint.participant,
+            connection_id: publisher,
+            track_id: Some(TrackId::new("microphone").unwrap()),
+        }))
+        .unwrap()
+    };
 
-    // The canonical view still contains the predecessor until cutoff settles.
-    assert!(!refresh.observe_local_endpoints(&snapshot(connection(1), Box::new([]))));
-    assert!(!refresh.observe_local_endpoints(&snapshot(connection(1), Box::new([]))));
+    let predecessor = ClaimRank::root(connection(1));
+    let empty = LocalEndpoints::new(Box::new([]));
+    assert!(!refresh.observe_local_endpoints(&empty));
+    assert!(!refresh.observe_local_endpoints(&snapshot(predecessor, Box::new([]))));
+    // Ordinary joins and publications do not restart a routine ownership pull.
+    let published = snapshot(predecessor, Box::new([publication(connection(1))]));
+    assert!(!refresh.observe_local_endpoints(&published));
+    assert!(!refresh.observe_local_endpoints(&published));
     refresh.flush_announcement(now, quiet);
-    assert!(refresh.observe_local_endpoints(&LocalEndpoints::new(Box::new([]))));
+    assert!(refresh.observe_local_endpoints(&empty));
     refresh.flush_announcement(now, send);
     refresh.flush_announcement(now, quiet);
 
     let successor = connection(2);
-    assert!(!refresh.observe_local_endpoints(&snapshot(successor, Box::new([]))));
+    let claim = predecessor.successor(successor).unwrap();
+    assert!(!refresh.observe_local_endpoints(&snapshot(claim, Box::new([]))));
     let due = now + WAN_REFRESH_MIN_INTERVAL;
     refresh.flush_announcement(due, send);
-    let publication = PublicationFact::from_track(&audio_track(crate::track::TrackMeta {
-        room: endpoint.room,
-        id: successor.fixture_publication(TrackKind::Audio, "microphone"),
-        origin: endpoint.participant,
-        connection_id: successor,
-        track_id: Some(TrackId::new("microphone").unwrap()),
-    }))
-    .unwrap();
-    let published = snapshot(successor, Box::new([publication]));
+    let published = snapshot(claim, Box::new([publication(successor)]));
     assert!(!refresh.observe_local_endpoints(&published));
     let due = due + WAN_REFRESH_MIN_INTERVAL;
     refresh.flush_announcement(due - Duration::from_millis(1), quiet);

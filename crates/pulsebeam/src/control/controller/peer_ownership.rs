@@ -980,7 +980,7 @@ impl ControllerActor<'_> {
         install: Vec<PeerSource>,
         now: Instant,
     ) {
-        let current: Vec<_> = self
+        let mut current: Vec<_> = self
             .lifecycle
             .ingress_sources(endpoint)
             .map(|(track, network)| (track.meta().clone(), network))
@@ -993,13 +993,28 @@ impl ControllerActor<'_> {
                 && meta.connection_id == track.meta().connection_id
                 && peer == network
         };
-        for (meta, peer) in &current {
-            if !install
-                .iter()
-                .any(|source| same(meta, *peer, &source.track, source.network))
-                && let Some(outcome) =
-                    self.lifecycle
-                        .unpublish(endpoint, meta.id, &self.core.registry, now)
+        for (meta, peer) in &mut current {
+            if let Some(source) = install.iter().find(|source| {
+                meta.id == source.track.id()
+                    && meta.connection_id == source.track.meta().connection_id
+            }) {
+                if *peer == source.network {
+                    continue;
+                }
+                if let Some(outcome) = self.lifecycle.rebind_ingress(
+                    &source.track,
+                    source.network,
+                    &self.core.registry,
+                    now,
+                ) {
+                    *peer = source.network;
+                    self.publish_track_lifecycle(outcome);
+                    continue;
+                }
+            }
+            if let Some(outcome) =
+                self.lifecycle
+                    .unpublish(endpoint, meta.id, &self.core.registry, now)
             {
                 self.publish_track_lifecycle(outcome);
                 self.notify_scoped_source_changed(meta);

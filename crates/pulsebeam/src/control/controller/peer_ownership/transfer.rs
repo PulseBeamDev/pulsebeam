@@ -8,7 +8,7 @@ use pulsebeam_runtime::time::Instant;
 
 pub(in crate::control::controller) const MAX_IMAGE_BYTES: usize = 64 * 1024;
 pub(super) const RETRY: Duration = Duration::from_millis(150);
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const DEADLINE: Duration = Duration::from_secs(10);
 const VERSION: u8 = 1;
 const PULL: u8 = 1;
 const CHUNK: u8 = 2;

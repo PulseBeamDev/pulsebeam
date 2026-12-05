@@ -468,7 +468,7 @@ struct Association {
     declarations: Option<Exchange>,
     mesh_outbound: Option<mesh::Outbound>,
     stream: NonZeroU64,
-    awaiting_wan_refresh: bool,
+    regional_refresh_deadline: Option<Instant>,
     catalog_reads: client::Reads,
     epoch: Instant,
     session: Option<Session>,
@@ -548,8 +548,7 @@ impl WanRefresh {
         if previous == *current {
             return false;
         }
-        self.announce = true;
-        previous.0.iter().any(|(key, old)| {
+        let withdrawn = previous.0.iter().any(|(key, old)| {
             current
                 .0
                 .binary_search_by_key(key, |(key, _)| *key)
@@ -570,7 +569,20 @@ impl WanRefresh {
                                 != Some(publication)
                         })
                 })
-        })
+        });
+        // Leave ordinary additions on the periodic pull. An eager pull restarts
+        // the whole image, including ongoing media lease renewal.
+        self.announce |= withdrawn
+            || current.0.iter().any(|(key, fact)| {
+                fact.claim.position() != 0
+                    && previous
+                        .0
+                        .binary_search_by_key(key, |(key, _)| *key)
+                        .ok()
+                        .and_then(|index| previous.0.get(index))
+                        .is_none_or(|(_, advertised)| advertised != fact)
+            });
+        withdrawn
     }
 
     fn flush_announcement(&mut self, now: Instant, send: impl FnOnce(Box<[u8]>) -> bool) {
@@ -838,11 +850,11 @@ impl Peer {
     }
 
     fn step(&mut self, turn: &mut super::super::PeerTurn<'_, '_>, now: Instant) {
-        if self.association.as_ref().is_some_and(|assoc| {
-            assoc
-                .lease
-                .must_retire(now, assoc.mesh_outbound.is_some(), assoc.lane.is_closed())
-        }) {
+        if self
+            .association
+            .as_ref()
+            .is_some_and(|assoc| assoc.must_retire(now))
+        {
             // An expired authority view still invalidates the routes it established.
             if let Some(assoc) = self.association.take() {
                 turn.close_link_peer(assoc.network);
@@ -881,7 +893,7 @@ impl Peer {
                 assoc.reconnect_regional(lane, port.roles, member, stream, now);
             }
             assoc.step(turn, self.remote, &mut self.last_revision, now);
-            if !assoc.awaiting_wan_refresh
+            if assoc.regional_refresh_deadline.is_none()
                 && assoc.lane.is_ready()
                 && turn.network().receipt_ready()
                 && let Some(due) = assoc.media_receives.next_service()
@@ -927,7 +939,7 @@ impl Association {
             declarations,
             mesh_outbound: None,
             stream: NonZeroU64::MIN,
-            awaiting_wan_refresh: false,
+            regional_refresh_deadline: None,
             catalog_reads: client::Reads::default(),
             epoch,
             session: None,
@@ -958,10 +970,23 @@ impl Association {
         }
     }
 
+    fn must_retire(&self, now: Instant) -> bool {
+        // Let the replacement stream finish its first image even if the old
+        // association expires in flight. This does not renew its authority.
+        let refreshing = self.lane.is_ready()
+            && self
+                .regional_refresh_deadline
+                .is_some_and(|until| now < until);
+        !refreshing
+            && self
+                .lease
+                .must_retire(now, self.mesh_outbound.is_some(), self.lane.is_closed())
+    }
+
     fn can_deliver_target_sample(&self, now: Instant) -> bool {
         self.session.is_some()
             && self.lane.is_ready()
-            && !self.awaiting_wan_refresh
+            && self.regional_refresh_deadline.is_none()
             && self.lease.is_live(now)
             && self.reply_deadline(now).is_some()
     }
@@ -992,7 +1017,7 @@ impl Association {
         self.reader = transfer::Reader::default();
         self.sender = transfer::Sender::default();
         self.pending_image = None;
-        self.awaiting_wan_refresh = true;
+        self.regional_refresh_deadline = Some(now.checked_add(transfer::DEADLINE).unwrap_or(now));
         self.refresh = now;
     }
 
@@ -1945,7 +1970,7 @@ impl Association {
                             }
                         }
                         self.remote_wan = Some((deadline, wan));
-                        self.awaiting_wan_refresh = false;
+                        self.regional_refresh_deadline = None;
                         self.refresh = now.checked_add(REFRESH).unwrap_or(now);
                         self.lease = AssociationLease::new(now, LIVENESS);
                     }
@@ -2023,7 +2048,7 @@ impl Association {
             self.wan_refresh.pull = false;
             self.wan_refresh.pull_after = now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
         }
-        if self.awaiting_wan_refresh {
+        if self.regional_refresh_deadline.is_some() {
             // Existing media can drain on its bounded leases, but an expired
             // receive must not be re-advertised on the replacement stream.
             self.local_wan_receipts = turn
