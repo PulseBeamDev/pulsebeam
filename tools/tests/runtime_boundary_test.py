@@ -78,6 +78,8 @@ class RuntimeBoundaryTests(unittest.TestCase):
         resident = source.split("mod fabric_tests;", 1)[0]
         self.assertNotIn("RunnableJoins", resident)
         self.assertNotIn("JoinSet<StartedRtc>", resident)
+        self.assertNotIn("WriterRetirementWake", resident)
+        self.assertNotIn("poll_disposition", resident)
 
     def test_socket_classification_uses_exact_runtime_recipients(self):
         source = CRATES / "pulsebeam" / "src"

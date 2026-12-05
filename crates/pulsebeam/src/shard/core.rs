@@ -41,8 +41,8 @@ use super::worker::ShardEvent;
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
     RtcAdmission, RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage,
-    RtcRegistration, RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer, RtpVideoSelection,
-    WanDownshiftProbe, WanDownshiftResult, WhepOutput,
+    RtcOwnerEvent, RtcRegistration, RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer,
+    RtpVideoSelection, WanDownshiftProbe, WanDownshiftResult, WhepOutput,
     sources::{
         RtpOwnerEvent, RtpPublicationInstall, RtpPublicationInstalled, RtpSourceHandles,
         RtpSourceInstall,
@@ -233,12 +233,20 @@ struct PendingRtcRtpAdmission {
     capture: Option<pulsebeam_clock::deadline::Timing>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RtcDrain {
+    Unscheduled,
+    Waiting,
+    Drained,
+}
+
 struct RegisteredRtc {
     who: crate::shard::events::ParticipantBinding,
     address: NodeTransportAddress,
     link: RtcLink,
     joined: bool,
     retiring: bool,
+    drain: RtcDrain,
     dependent_writers: Vec<crate::ice_tcp::WriterRetirement>,
     authority: MediaAuthority,
     whep: Option<WhepRoute>,
@@ -302,6 +310,7 @@ impl RegisteredRtc {
             whep,
             joined: false,
             retiring: false,
+            drain: RtcDrain::Unscheduled,
             dependent_writers: Vec::new(),
             managed_rtp: HashMap::new(),
             staged_wan: HashMap::new(),
@@ -340,15 +349,6 @@ impl RegisteredRtc {
                 .rtc_publisher_authority(source, self.who.handle)
                 .is_some_and(MediaAuthority::authorizes_now)
     }
-
-    fn active_writer(&self) -> Option<crate::ice_tcp::WriterRetirement> {
-        self.link.writer().or_else(|| {
-            self.dependent_writers
-                .iter()
-                .find(|writer| !writer.is_retired())
-                .cloned()
-        })
-    }
 }
 
 type RegisteredRtcOwners = SecondaryMap<ParticipantHandle, RegisteredRtc>;
@@ -369,12 +369,8 @@ struct RegisteredRtcPath {
     lost_owner: Option<crate::entity::ConnectionId>,
     owners: RegisteredRtcOwners,
     retiring: VecDeque<(ParticipantHandle, TransportCutoffTarget)>,
-    writer_wake: crate::ice_tcp::WriterRetirementWake,
     udp_port: Option<pulsebeam_runtime::rt::UdpWritePort<Handoff>>,
-    udp_cutoffs: Vec<(
-        crate::entity::ConnectionId,
-        pulsebeam_runtime::rt::UdpDrainObserver,
-    )>,
+    output_drain: RtcDrain,
 }
 
 #[derive(Default)]
@@ -418,19 +414,40 @@ impl RegisteredRtcPath {
             return false;
         }
         while let Some(&(handle, target)) = self.retiring.front() {
-            let Some(owner) = self.owners.get(handle).filter(|owner| {
+            let Some(owner) = self.owners.get_mut(handle).filter(|owner| {
                 owner.who.connection_id == target.connection && owner.address == target.transport
             }) else {
                 self.lost_owner = Some(target.connection);
                 return false;
             };
-            let udp = owner.link.active_udp();
-            if udp.as_ref().is_some_and(|write| write.drain.is_lost()) {
-                self.lost_owner = Some(target.connection);
-                return false;
-            }
-            if !owner.joined || owner.active_writer().is_some() || udp.is_some() {
-                return false;
+            match owner.drain {
+                RtcDrain::Unscheduled if owner.joined => {
+                    // The joined runnable can no longer publish a different writer.
+                    let udp = owner
+                        .link
+                        .active_udp()
+                        .into_iter()
+                        .map(|write| {
+                            write.drain.request_cutoff();
+                            (target.connection, write.drain)
+                        })
+                        .collect::<Vec<_>>();
+                    let mut tcp = std::mem::take(&mut owner.dependent_writers);
+                    owner.link.extend_retiring_writers(&mut tcp);
+                    if !udp.is_empty() || tcp.iter().any(|writer| !writer.is_retired()) {
+                        use crate::participant::lifetimes::DrainTarget;
+                        owner.drain = RtcDrain::Waiting;
+                        if !self
+                            .residence
+                            .watch_drain(DrainTarget::Owner(owner.who), udp, tcp)
+                        {
+                            self.lost_owner = Some(target.connection);
+                        }
+                        return false;
+                    }
+                }
+                RtcDrain::Unscheduled | RtcDrain::Waiting => return false,
+                RtcDrain::Drained => {}
             }
             self.retiring.pop_front();
             self.owners.remove(handle);
@@ -440,13 +457,11 @@ impl RegisteredRtcPath {
     }
 
     fn finish_output_cutoffs(&mut self) -> bool {
-        self.udp_cutoffs.retain(|(connection, drain)| {
-            if drain.is_lost() {
-                self.lost_owner = Some(*connection);
-            }
-            !drain.is_settled()
-        });
-        self.lost_owner.is_none() && self.udp_cutoffs.is_empty()
+        if self.lost_owner.is_some() || self.output_drain == RtcDrain::Waiting {
+            return false;
+        }
+        self.output_drain = RtcDrain::Unscheduled;
+        true
     }
 
     fn live_owner(&mut self, handle: ParticipantHandle) -> Option<&mut RegisteredRtc> {
@@ -459,10 +474,12 @@ impl RegisteredRtcPath {
             let Some(message) = self.residence.take() else {
                 break;
             };
-            let who = match &message {
-                RtcMessage::Notice(batch) => batch.who,
-                RtcMessage::Started(ready) => ready.who,
-                RtcMessage::Joined(who, _) => *who,
+            let (who, event) = match message {
+                RtcMessage::Owner(who, event) => (who, event),
+                RtcMessage::Drained(target, result) => {
+                    self.receive_drain(target, result);
+                    continue;
+                }
             };
             let Some(owner) = self
                 .owners
@@ -471,8 +488,8 @@ impl RegisteredRtcPath {
             else {
                 continue;
             };
-            match message {
-                RtcMessage::Notice(mut batch) if owner.is_live() => {
+            match event {
+                RtcOwnerEvent::Notice(mut batch) if owner.is_live() => {
                     pipeline.absorb_registered_rtc_output(&mut batch.events);
                     if batch.terminal {
                         owner.link.stop();
@@ -506,9 +523,9 @@ impl RegisteredRtcPath {
                         ready.tcp_write_completed.push(who.handle);
                     }
                 }
-                RtcMessage::Notice(_) => {}
-                RtcMessage::Started(ready) => Self::activate(owner, ready),
-                RtcMessage::Joined(_, result) => {
+                RtcOwnerEvent::Notice(_) => {}
+                RtcOwnerEvent::Started(ready) => Self::activate(owner, ready),
+                RtcOwnerEvent::Joined(result) => {
                     use pulsebeam_runtime::rt::RunnableRetirement;
                     match result {
                         RunnableRetirement::Joined(Ok(())) => {}
@@ -535,6 +552,34 @@ impl RegisteredRtcPath {
         ready
     }
 
+    fn receive_drain(
+        &mut self,
+        target: crate::participant::lifetimes::DrainTarget,
+        result: Result<(), crate::entity::ConnectionId>,
+    ) {
+        use crate::participant::lifetimes::DrainTarget;
+        if let Err(connection) = result {
+            self.lost_owner = Some(connection);
+            return;
+        }
+        match target {
+            DrainTarget::Owner(who) => {
+                if let Some(owner) = self
+                    .owners
+                    .get_mut(who.handle)
+                    .filter(|owner| owner.who.connection_id == who.connection_id)
+                {
+                    debug_assert!(owner.drain == RtcDrain::Waiting);
+                    owner.drain = RtcDrain::Drained;
+                }
+            }
+            DrainTarget::Output => {
+                debug_assert!(self.output_drain == RtcDrain::Waiting);
+                self.output_drain = RtcDrain::Drained;
+            }
+        }
+    }
+
     fn activate(owner: &RegisteredRtc, ready: crate::participant::lifetimes::Ready) {
         if !owner.is_live() {
             return;
@@ -548,7 +593,7 @@ impl RegisteredRtcPath {
             return;
         }
         #[cfg(feature = "sim")]
-        crate::sim_metrics::residence::admitted(ready.who.connection_id, owner.link.resident_id);
+        crate::sim_metrics::residence::admitted(owner.who.connection_id, owner.link.resident_id);
         use crate::control::controller::SignalingProtocol::{Whep, Whip};
         let counter = match ready.profile {
             Whip => Some("rtc_publisher_registered"),
@@ -561,7 +606,7 @@ impl RegisteredRtcPath {
             crate::sim_metrics::record_routing_counter(counter);
         }
         let _ = ready.installed.send((
-            ready.who.connection_id,
+            owner.who.connection_id,
             owner.address,
             Some(owner.link.resident_id),
         ));
@@ -573,28 +618,13 @@ impl RegisteredRtcPath {
             .front()
             .and_then(|&(handle, _)| self.owners.get(handle))
             .filter(|owner| owner.joined);
-        let retiring_udp = retired.and_then(|owner| owner.link.active_udp());
-        let retiring_writer = retired.and_then(RegisteredRtc::active_writer);
-        if retired.is_some() && retiring_writer.is_none() && retiring_udp.is_none() {
+        if self.output_drain == RtcDrain::Drained
+            || (self.output_drain == RtcDrain::Unscheduled
+                && retired.is_some_and(|owner| owner.drain != RtcDrain::Waiting))
+        {
             return true;
         }
-        pulsebeam_runtime::select! {
-            () = std::future::poll_fn(|cx| {
-                let mut ready = false;
-                for (_, drain) in &self.udp_cutoffs {
-                    ready |= drain.poll_disposition(cx).is_ready();
-                }
-                if ready { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
-            }) => true,
-            () = std::future::poll_fn(|cx| {
-                retiring_udp.as_ref().map_or(
-                    std::task::Poll::Pending, |write| write.drain.poll_disposition(cx))
-            }), if retiring_udp.is_some() => true,
-            ready = self.residence.readable() => ready,
-            () = std::future::poll_fn(|cx| {
-                self.writer_wake.poll(cx, retiring_writer.as_ref())
-            }), if retiring_writer.is_some() => true,
-        }
+        self.residence.readable().await
     }
 }
 
@@ -727,9 +757,8 @@ impl ShardCore {
             lost_owner: None,
             owners: SecondaryMap::new(),
             retiring: VecDeque::new(),
-            writer_wake: Default::default(),
             udp_port,
-            udp_cutoffs: Vec::new(),
+            output_drain: RtcDrain::Unscheduled,
         }));
     }
 
@@ -1682,7 +1711,7 @@ impl ShardCore {
         let Some(path) = path else {
             return updates.readable().await;
         };
-        if !path.retiring.is_empty() || !path.udp_cutoffs.is_empty() {
+        if !path.retiring.is_empty() || path.output_drain != RtcDrain::Unscheduled {
             return path.readable().await;
         }
         pulsebeam_runtime::select! {
@@ -2244,6 +2273,7 @@ impl ShardExecution {
         let Some(path) = &mut self.registered_rtc_path else {
             return;
         };
+        let mut cutoffs = Vec::new();
         for (handle, owner) in &path.owners {
             let Some(write) = owner.link.active_udp() else {
                 continue;
@@ -2257,8 +2287,18 @@ impl ShardExecution {
                 unix_now,
             ) {
                 write.drain.request_cutoff();
-                path.udp_cutoffs
-                    .push((owner.who.connection_id, write.drain));
+                cutoffs.push((owner.who.connection_id, write.drain));
+            }
+        }
+        if let Some(&(connection, _)) = cutoffs.first() {
+            use crate::participant::lifetimes::DrainTarget;
+            debug_assert!(path.output_drain != RtcDrain::Waiting);
+            path.output_drain = RtcDrain::Waiting;
+            if !path
+                .residence
+                .watch_drain(DrainTarget::Output, cutoffs, Vec::new())
+            {
+                path.lost_owner = Some(connection);
             }
         }
     }
@@ -8510,7 +8550,6 @@ mod wrong_owner_tests {
             .await
             .unwrap()
             .unwrap();
-        let mut receipt = receipt;
         let observer = receipt.observer();
         path.owners[handle]
             .link
@@ -8584,17 +8623,11 @@ mod wrong_owner_tests {
             .spawn_on(1, 0, move |_| Ok(ManagedService::new(physical_writer)))
             .await
             .unwrap();
-        assert!(
-            pulsebeam_runtime::time::timeout(
-                std::time::Duration::from_secs(5),
-                core.update_readable()
-            )
+        let drain = pulsebeam_runtime::time::timeout(std::time::Duration::from_secs(5), receipt)
             .await
             .unwrap()
-        );
+            .unwrap();
         assert!(observer.cutoff_requested());
-        assert!(observer.is_settled());
-        let drain = receipt.try_receive().unwrap();
         assert_eq!(drain.binding, binding);
         assert_eq!(drain.submission.accepted, 0);
         assert!(matches!(drain.submission.completions.as_slice(), [done]
@@ -8603,16 +8636,22 @@ mod wrong_owner_tests {
         assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
         tcp_retired.cancel();
         assert!(tcp_writer.is_retired());
-        assert!(
-            pulsebeam_runtime::time::timeout(
-                std::time::Duration::from_secs(5),
-                core.update_readable(),
-            )
-            .await
-            .unwrap()
-        );
-        assert_eq!(core.apply_updates(1), 0);
-        assert_eq!(cutoff.try_recv(), Ok(()));
+        pulsebeam_runtime::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                assert!(core.update_readable().await);
+                let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
+                path.absorb_output(&mut core.execution.pipeline);
+                assert_eq!(core.apply_updates(1), 0);
+                match cutoff.try_recv() {
+                    Ok(()) => break,
+                    Err(TryRecvError::Empty) => {}
+                    Err(error) => panic!("RTC cutoff did not settle: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(observer.is_settled());
         assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
         use std::{
             sync::{

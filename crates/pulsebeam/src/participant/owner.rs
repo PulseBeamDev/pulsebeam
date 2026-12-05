@@ -98,10 +98,18 @@ pub(crate) enum RtcControl {
     Rtp(Box<RtcRtpOffer>),
 }
 
-pub(crate) enum RtcMessage {
+pub(crate) enum RtcOwnerEvent {
     Notice(Box<RtcNotice>),
     Started(super::lifetimes::Ready),
-    Joined(ParticipantBinding, RunnableRetirement),
+    Joined(RunnableRetirement),
+}
+
+pub(crate) enum RtcMessage {
+    Owner(ParticipantBinding, RtcOwnerEvent),
+    Drained(
+        super::lifetimes::DrainTarget,
+        Result<(), crate::entity::ConnectionId>,
+    ),
 }
 
 pub(crate) struct DdObservation {
@@ -243,7 +251,7 @@ pub(crate) struct RtcRtpAdmission {
 }
 
 pub(crate) struct RtcNotice {
-    pub(crate) who: ParticipantBinding,
+    who: ParticipantBinding,
     pub(crate) events: EventPipeline,
     pub(crate) rtp: Vec<RtpOwnerEvent>,
     pub(crate) admission: Option<RtcRtpAdmission>,
@@ -577,13 +585,15 @@ impl RtcLink {
         }
     }
 
-    pub(crate) fn writer(&self) -> Option<WriterRetirement> {
-        self.writers
-            .load()
-            .as_deref()?
-            .iter()
-            .find(|writer| !writer.is_retired())
-            .cloned()
+    pub(crate) fn extend_retiring_writers(&self, retiring: &mut Vec<WriterRetirement>) {
+        if let Some(writers) = self.writers.load().as_deref() {
+            retiring.extend(
+                writers
+                    .iter()
+                    .filter(|writer| !writer.is_retired())
+                    .cloned(),
+            );
+        }
     }
 }
 
@@ -1436,7 +1446,10 @@ impl RunnableService for RtcOwner {
             let output = self.output.clone();
             let mut sending = Box::pin(async move {
                 output
-                    .send(RtcMessage::Notice(Box::new(batch)))
+                    .send(RtcMessage::Owner(
+                        batch.who,
+                        RtcOwnerEvent::Notice(Box::new(batch)),
+                    ))
                     .await
                     .is_ok()
             });
