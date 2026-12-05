@@ -48,8 +48,10 @@ impl Placements {
     }
 
     fn endpoint(&self, endpoints: usize) -> Option<ShardId> {
-        (0..endpoints)
-            .map(|offset| ShardId::new((self.next_endpoint + offset) % endpoints))
+        let start = self.next_endpoint.checked_rem(endpoints)?;
+        (start..endpoints)
+            .chain(0..start)
+            .map(ShardId::new)
             .map(|endpoint| (endpoint, self.counts.get(&endpoint).copied().unwrap_or(0)))
             .filter(|&(_, count)| count < MAX_PER_ENDPOINT)
             .min_by_key(|&(_, count)| count)
@@ -99,8 +101,10 @@ impl Placements {
         }
         // The new endpoint's slot has been selected before releasing any prior lease.
         self.remove(proof);
-        *self.counts.entry(endpoint).or_default() += 1;
-        self.next_endpoint = (endpoint.index() + 1) % endpoints;
+        let count = self.counts.entry(endpoint).or_default();
+        *count = count.saturating_add(1);
+        let next = endpoint.index().saturating_add(1);
+        self.next_endpoint = if next == endpoints { 0 } else { next };
         self.expires.insert((expiry, proof));
         self.leases.insert(
             proof,

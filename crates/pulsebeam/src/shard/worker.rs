@@ -32,14 +32,6 @@ use super::core::ShardCore;
 /// not per-packet — so a healthy node never comes close.
 pub(crate) const SHARD_EVENT_CAPACITY: usize = 65_536;
 
-/// Depth of the controller -> shard command queue.
-///
-/// Both directions are non-blocking; the controller requeues a full command
-/// mailbox and retries on a later tick.
-///
-/// Both directions read these capacities from here so the queue bounds do not
-/// drift apart at their call sites.
-
 /// Depth of the shard -> shard media queue, one per receiving shard.
 ///
 /// This lane is lossy on purpose: it carries forwarded media, and a receiver

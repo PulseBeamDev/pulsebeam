@@ -1057,6 +1057,10 @@ impl<'fabric> ControllerActor<'fabric> {
         for work in &mut self.materializations {
             work.superseded = true;
         }
+        #[expect(
+            clippy::needless_collect,
+            reason = "termination mutates the registry being snapshotted"
+        )]
         let live: Vec<_> = self.core.registry.connections().cloned().collect();
         for (index, meta) in live.into_iter().enumerate() {
             if index != 0 && index % API_COMMAND_BUDGET == 0 {
@@ -1132,9 +1136,6 @@ impl<'fabric> ControllerActor<'fabric> {
     }
 
     fn process_command(&mut self, command: ControllerCommand) -> Option<RequiredAction> {
-        let Err(command) = PeerTurn::Edge(self).process_transport_command(command) else {
-            return None;
-        };
         match command {
             ControllerCommand::InspectMediaProtection {
                 room,
@@ -2185,17 +2186,16 @@ impl<'fabric> ControllerActor<'fabric> {
             {
                 pending.ready = Some(result.unwrap_or(false));
             }
-            if let Some(prepared) = pending.ready {
-                if !prepared
+            if let Some(prepared) = pending.ready
+                && (!prepared
                     || pending.superseded
                     || pending.rtc_barrier.is_some()
                     || pending
                         .rtc_install
                         .as_mut()
-                        .is_none_or(|install| install.poll(cx).is_ready())
-                {
-                    return Poll::Ready(());
-                }
+                        .is_none_or(|install| install.poll(cx).is_ready()))
+            {
+                return Poll::Ready(());
             }
         }
         Poll::Pending
@@ -2282,24 +2282,20 @@ impl<'fabric> ControllerActor<'fabric> {
                     self.fence_rtc_predecessor(&mut work);
                     self.advance_rtc_replacement(work);
                 } else if materialized
-                    && !work.superseded
-                    && work
-                        .rtc_install
-                        .as_mut()
-                        .is_some_and(|install| !install.is_ready())
-                {
-                    self.materializations.push_back(work);
-                } else if materialized
-                    && work.rtc_install.as_ref().is_none_or(|install| {
-                        install
-                            .applied
-                            .flatten()
-                            .is_some_and(|(connection, transport, _)| {
-                                connection == work.pending.connection_id()
-                                    && transport == work.pending.transport
-                            })
-                    })
-                    && self.begin_predecessor_cutoff(&mut work)
+                    && ((!work.superseded
+                        && work
+                            .rtc_install
+                            .as_mut()
+                            .is_some_and(|install| !install.is_ready()))
+                        || (work.rtc_install.as_ref().is_none_or(|install| {
+                            install
+                                .applied
+                                .flatten()
+                                .is_some_and(|(connection, transport, _)| {
+                                    connection == work.pending.connection_id()
+                                        && transport == work.pending.transport
+                                })
+                        }) && self.begin_predecessor_cutoff(&mut work)))
                 {
                     self.materializations.push_back(work);
                 } else {

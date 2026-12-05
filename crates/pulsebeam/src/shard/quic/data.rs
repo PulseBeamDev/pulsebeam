@@ -309,10 +309,9 @@ impl Installed {
                 }
             }
             ExecutionAction::Retire(scope) => {
-                match self.retire_receiver(scope, core) {
+                match self.retire_receiver(scope, core, events) {
                     Some(super::receivers::ReceiverRetirement::Stale) => return true,
-                    Some(super::receivers::ReceiverRetirement::Removed(event)) => {
-                        events.push_back(event);
+                    Some(super::receivers::ReceiverRetirement::Removed) => {
                         return self
                             .handoff
                             .fact(Fact::Resource(ResourceObservation::Released {
@@ -644,7 +643,9 @@ impl Installed {
                 sender_ssrc: 0,
                 media_ssrc,
             }),
-            deadline: at + crate::track::KEYFRAME_DEBOUNCE,
+            deadline: at
+                .checked_add(crate::track::KEYFRAME_DEBOUNCE)
+                .unwrap_or(at),
         });
         false
     }

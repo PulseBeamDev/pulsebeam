@@ -3091,7 +3091,9 @@ mod rtc_clock_tests {
                     route_to_owner
                         .try_send(RtcIngress::AdoptTcp {
                             flow,
-                            first_stun: crate::ice_tcp::TcpPacket::fixture(route, &binding),
+                            first_stun: Box::new(crate::ice_tcp::TcpPacket::fixture(
+                                route, &binding
+                            )),
                             reply,
                         })
                         .is_ok()

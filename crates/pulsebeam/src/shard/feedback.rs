@@ -3,10 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::Ordering,
 };
 
 use pulsebeam_queue as mailbox;
@@ -28,7 +25,13 @@ pub(crate) struct FeedbackOriginId {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FeedbackTarget(Arc<FeedbackAttempt>);
+pub(crate) struct FeedbackTarget(
+    #[allow(
+        clippy::disallowed_types,
+        reason = "target handles share one attempt identity and cutoff flag; packets carry the ID by value"
+    )]
+    std::sync::Arc<FeedbackAttempt>,
+);
 
 #[derive(Debug)]
 struct FeedbackAttempt {
@@ -37,14 +40,18 @@ struct FeedbackAttempt {
         clippy::disallowed_types,
         reason = "one revocation flag per publication attempt; only cutoff writes it, and queued requests carry the ID by value"
     )]
-    live: AtomicBool,
+    live: std::sync::atomic::AtomicBool,
 }
 
 impl FeedbackTarget {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one lifecycle allocation and one independently revoked flag per attempt"
+    )]
     pub(crate) fn new(id: FeedbackOriginId) -> Self {
-        Self(Arc::new(FeedbackAttempt {
+        Self(std::sync::Arc::new(FeedbackAttempt {
             id,
-            live: AtomicBool::new(true),
+            live: std::sync::atomic::AtomicBool::new(true),
         }))
     }
 

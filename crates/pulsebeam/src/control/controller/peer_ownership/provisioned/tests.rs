@@ -41,7 +41,7 @@ fn local_claim_withdrawal_and_successor_publication_queue_bounded_image_refresh(
                 publications,
             },
         )]);
-        Arc::new(facts)
+        LocalEndpoints::new(facts)
     };
     let send = |frame: Box<[u8]>| {
         assert!(matches!(
@@ -56,7 +56,7 @@ fn local_claim_withdrawal_and_successor_publication_queue_bounded_image_refresh(
     assert!(!refresh.observe_local_endpoints(&snapshot(connection(1), Box::new([]))));
     assert!(!refresh.observe_local_endpoints(&snapshot(connection(1), Box::new([]))));
     refresh.flush_announcement(now, quiet);
-    assert!(refresh.observe_local_endpoints(&Arc::new(Box::new([]))));
+    assert!(refresh.observe_local_endpoints(&LocalEndpoints::new(Box::new([]))));
     refresh.flush_announcement(now, send);
     refresh.flush_announcement(now, quiet);
 

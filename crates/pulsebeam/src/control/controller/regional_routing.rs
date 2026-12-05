@@ -744,7 +744,7 @@ impl Routing {
 
 impl media_ingress::ReceiveContext for ControllerActor<'_> {
     fn io(&mut self) -> &mut PeerIo {
-        &mut self.peer
+        self.peer
     }
 
     fn has_local_endpoint(&self, endpoint: EndpointKey) -> bool {

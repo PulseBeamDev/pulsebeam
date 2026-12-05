@@ -547,7 +547,7 @@ impl RunnableService for Owner {
         let mut datagrams = arrayvec::ArrayVec::new();
         let mut datagram_work = false;
         if port.is_admitted() && !port.is_closing() {
-            let budget = self.datagram_budget.min(1 + usize::from(received));
+            let budget = self.datagram_budget.min(if received { 2 } else { 1 });
             for _ in 0..budget {
                 let Some(datagram) =
                     port.read_native_datagram(|datagram| self.input.qualify(datagram, runtime_now))

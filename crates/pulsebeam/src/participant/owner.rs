@@ -404,7 +404,8 @@ impl RtcLink {
         debug_assert_eq!(target.connection, who.connection_id);
         let (activate, activation) = oneshot::channel();
         // One registered producer for control and one for the movable UDP writer.
-        let ports = RunnablePorts::new(NonZeroUsize::new(2).unwrap());
+        const CONTROL_CAPACITY: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+        let ports = RunnablePorts::new(CONTROL_CAPACITY);
         let (control, commands) = ports.mailbox(INPUT_CAPACITY)?;
         let writers = SharedWrite::default();
         let stop = CancellationToken::new();
@@ -860,7 +861,9 @@ impl RtcOwner {
             .cloned();
         let authority = self.authority.clone();
         let stop = self.stop.clone();
-        let expiry = Instant::now() + std::time::Duration::from_millis(100);
+        let expiry = Instant::now()
+            .checked_add(std::time::Duration::from_millis(100))
+            .ok_or_else(|| io::Error::other("RTC UDP write expiry overflow"))?;
         let expiry = terminal_deadline.map_or(expiry, |deadline| deadline.min(expiry));
         let (turn, receipt) = port
             .prepare_scoped(arena, Some(expiry), move |check| {
@@ -1161,7 +1164,7 @@ impl RunnableService for RtcOwner {
                 }
                 RtcControl::Data(control) => self.handle_data_control(*control, &mut batch),
                 RtcControl::WakeDataReceiver(publication) => {
-                    self.connection.wake_fabric_receiver(publication)
+                    self.connection.wake_fabric_receiver(publication);
                 }
                 RtcControl::AttachDataPublisher(install) => {
                     let DataPublisherInstall {

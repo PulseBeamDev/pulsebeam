@@ -701,7 +701,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
 
     let mut retired = writer.stage_link_route_cutoff(5, target.attempt);
     assert_eq!(writer.publish(), Some(5));
-    let mut delayed = prepare(writer.published_through(), next, adjacent.clone());
+    let mut delayed = prepare(writer.published_through(), next, adjacent);
     owner_requests.drain(&mut core);
     assert!(delayed.try_recv().is_err());
     assert_eq!(core.apply_updates(1), 1);
@@ -713,7 +713,6 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     let transit = LinkRouteSpec {
         attempt: LinkRouteAttempt { shard, serial: 2 },
         publication: publisher.fixture_publication(TrackKind::Audio, "transit-only"),
-        ..target
     };
     let source = crate::route::fabric::PublicationSource {
         publication: transit.publication,

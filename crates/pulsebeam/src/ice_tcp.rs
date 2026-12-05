@@ -69,6 +69,10 @@ impl Limits {
     }
 
     pub(crate) fn validate(&self, shards: usize) -> io::Result<()> {
+        self.frame_capacity(shards).map(|_| ())
+    }
+
+    fn frame_capacity(&self, shards: usize) -> io::Result<usize> {
         let invalid = shards == 0
             || self.max_connections == 0
             || self.max_pending == 0
@@ -79,28 +83,30 @@ impl Limits {
             || self.outbound_capacity == 0
             || self.first_stun_timeout.is_zero()
             || self.stalled_io_timeout.is_zero();
-        let bounds = self
-            .task_capacity()
-            .and_then(|_| self.outbound_capacity.checked_mul(self.max_connections))
-            .and_then(|outbound| {
-                self.inbox_capacity
-                    .checked_mul(shards)
-                    .filter(|frames| *frames <= Semaphore::MAX_PERMITS)?
-                    .checked_add(outbound)
-            })
-            .and_then(|frames| frames.checked_mul(self.max_frame_bytes));
+        let invalid_limits = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid ICE-TCP resource limits",
+            )
+        };
         if invalid
-            || bounds.is_none()
             || self.max_pending > Semaphore::MAX_PERMITS
             || self.inbox_capacity > Semaphore::MAX_PERMITS
             || self.outbound_capacity > Semaphore::MAX_PERMITS
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid ICE-TCP resource limits",
-            ));
+            return Err(invalid_limits());
         }
-        Ok(())
+        let inbound = self
+            .inbox_capacity
+            .checked_mul(shards)
+            .filter(|frames| *frames <= Semaphore::MAX_PERMITS)
+            .ok_or_else(invalid_limits)?;
+        self.task_capacity()
+            .and_then(|_| self.outbound_capacity.checked_mul(self.max_connections))
+            .and_then(|outbound| inbound.checked_add(outbound))
+            .and_then(|frames| frames.checked_mul(self.max_frame_bytes))
+            .ok_or_else(invalid_limits)?;
+        Ok(inbound)
     }
 }
 
@@ -403,7 +409,8 @@ impl TcpPacket {
 pub(crate) enum TcpIngress {
     Adopt {
         flow: TcpFlow,
-        first_stun: TcpPacket,
+        // Only admission carries both a flow and a frame. Steady-state input stays inline.
+        first_stun: Box<TcpPacket>,
         reply: oneshot::Sender<bool>,
     },
     Frame(TcpPacket),
@@ -507,8 +514,7 @@ impl Service {
         stop_admissions: CancellationToken,
         shutdown: CancellationToken,
     ) -> io::Result<(Self, SocketAddr)> {
-        limits.validate(ingress_scopes)?;
-        let frames = FrameBudget::new(limits.inbox_capacity * ingress_scopes);
+        let frames = FrameBudget::new(limits.frame_capacity(ingress_scopes)?);
         let stop = shutdown.clone();
         let (role, bound) =
             IdleRole::start("pb-ice-tcp", spare_core, shutdown, move || async move {
@@ -733,7 +739,7 @@ async fn flow(
         sender
             .offer(SocketInput::Tcp(TcpIngress::Adopt {
                 flow: handle,
-                first_stun,
+                first_stun: Box::new(first_stun),
                 reply,
             }))
             .map_err(|_| io::Error::other("ICE-TCP adoption recipient full or closed"))?;

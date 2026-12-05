@@ -73,7 +73,7 @@ pub(super) struct RefreshGrant {
 
 pub(super) enum ReceiverRetirement {
     Stale,
-    Removed(ShardEvent),
+    Removed,
 }
 
 struct Subscriber {
@@ -283,6 +283,10 @@ struct ReceiverResult {
     deferred: Option<DeferredReceiver>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep owned RTP offers and receipts inline rather than allocating per packet"
+)]
 enum ReceiverRead {
     Rtp {
         read: QuicRead<FabricRtpReceipt>,
@@ -584,7 +588,9 @@ impl RtpOutput {
         current: OutputAuthority,
     ) -> Option<FeedbackOffer> {
         let (sampled, report, authority) = self.pending_report?;
-        let deadline = sampled + Duration::from_secs(1);
+        let deadline = sampled
+            .checked_add(Duration::from_secs(1))
+            .unwrap_or(sampled);
         if authority != current || now >= deadline {
             self.pending_report = None;
             return None;
@@ -637,7 +643,7 @@ impl ResidentEgress {
                         .as_ref()
                         .is_some_and(|(key, _)| *key == offer.key) =>
                 {
-                    wire.discard()
+                    wire.discard();
                 }
                 Some((_, Projector::Rtp(output)))
                     if output
@@ -1067,6 +1073,7 @@ impl Installed {
         &mut self,
         scope: crate::participant::policy::ExecutionScope,
         core: &mut ShardCore,
+        events: &mut VecDeque<ShardEvent>,
     ) -> Option<ReceiverRetirement> {
         let subscriber = self.subscribers.owned.get(&scope.binding)?;
         if subscriber.sequence > scope.sequence {
@@ -1084,14 +1091,13 @@ impl Installed {
                 core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
             }
         }
-        Some(ReceiverRetirement::Removed(
-            ShardEvent::OwnedSubscriptionRemoved {
-                source_room: subscriber.source_room,
-                subscriber: self.participant,
-                connection_id: self.connection,
-                reference: scope.binding,
-            },
-        ))
+        events.push_back(ShardEvent::OwnedSubscriptionRemoved {
+            source_room: subscriber.source_room,
+            subscriber: self.participant,
+            connection_id: self.connection,
+            reference: scope.binding,
+        });
+        Some(ReceiverRetirement::Removed)
     }
 
     pub(super) fn retire_receivers(&self, core: &mut ShardCore) {

@@ -85,7 +85,10 @@ pub fn held(connection: ConnectionId) -> Option<bool> {
 pub fn release_cutoff(connection: ConnectionId) {
     assert_eq!(held(connection), Some(true));
     let waker = PROBE.with_borrow_mut(|probe| {
-        let Some(Probe::Held { released, waiter, .. }) = probe else {
+        let Some(Probe::Held {
+            released, waiter, ..
+        }) = probe
+        else {
             unreachable!("missing protected write");
         };
         *released = true;
@@ -96,7 +99,11 @@ pub fn release_cutoff(connection: ConnectionId) {
     }
 }
 
-pub(crate) fn record_settlement(connection: ConnectionId, handoff: UdpHandoff, outcome: UdpOutcome) {
+pub(crate) fn record_settlement(
+    connection: ConnectionId,
+    handoff: UdpHandoff,
+    outcome: UdpOutcome,
+) {
     PROBE.with_borrow_mut(|probe| {
         if let Some(Probe::Held {
             connection: target,

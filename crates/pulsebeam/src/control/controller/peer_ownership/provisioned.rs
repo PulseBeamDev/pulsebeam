@@ -4,7 +4,6 @@
 use std::{
     collections::HashSet,
     num::{NonZeroU16, NonZeroU64},
-    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -499,6 +498,25 @@ struct Association {
     lease: AssociationLease,
 }
 
+#[derive(Clone, PartialEq)]
+struct LocalEndpoints(
+    #[allow(
+        clippy::disallowed_types,
+        reason = "associations share an immutable controller snapshot on the refresh cadence"
+    )]
+    std::sync::Arc<Snapshot>,
+);
+
+impl LocalEndpoints {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one complete immutable snapshot is shared by the refresh pass"
+    )]
+    fn new(snapshot: Snapshot) -> Self {
+        Self(std::sync::Arc::new(snapshot))
+    }
+}
+
 struct WanRefresh {
     announce: bool,
     announce_after: Instant,
@@ -506,7 +524,7 @@ struct WanRefresh {
     pull_after: Instant,
     retired: Vec<[u8; 4]>,
     local_check_after: Instant,
-    local_endpoints: Option<Arc<Snapshot>>,
+    local_endpoints: Option<LocalEndpoints>,
 }
 
 impl WanRefresh {
@@ -523,20 +541,21 @@ impl WanRefresh {
     }
 
     /// Report whether buffered bytes can still contain a withdrawn local fact.
-    fn observe_local_endpoints(&mut self, current: &Arc<Snapshot>) -> bool {
-        let Some(previous) = self.local_endpoints.replace(Arc::clone(current)) else {
+    fn observe_local_endpoints(&mut self, current: &LocalEndpoints) -> bool {
+        let Some(previous) = self.local_endpoints.replace(current.clone()) else {
             return false;
         };
         if previous == *current {
             return false;
         }
         self.announce = true;
-        previous.iter().any(|(key, old)| {
+        previous.0.iter().any(|(key, old)| {
             current
+                .0
                 .binary_search_by_key(key, |(key, _)| *key)
                 .ok()
-                .is_none_or(|index| {
-                    let new = &current[index].1;
+                .and_then(|index| current.0.get(index))
+                .is_none_or(|(_, new)| {
                     new.claim != old.claim
                         || old.publications.iter().any(|publication| {
                             new.publications
@@ -547,7 +566,8 @@ impl WanRefresh {
                                         .cmp(&publication.descriptor.publication_id)
                                 })
                                 .ok()
-                                .is_none_or(|index| new.publications[index] != *publication)
+                                .and_then(|index| new.publications.get(index))
+                                != Some(publication)
                         })
                 })
         })
@@ -2419,7 +2439,10 @@ impl super::super::PeerTurn<'_, '_> {
         {
             // The canonical image keeps retiring claims through shard cutoff.
             // Inspect it once for all peers, independently of receive and media wakeups.
-            let current = actor.local_endpoint_snapshot().ok().map(Arc::new);
+            let current = actor
+                .local_endpoint_snapshot()
+                .ok()
+                .map(LocalEndpoints::new);
             let next_check = now.checked_add(transfer::RETRY).unwrap_or(now);
             for assoc in peers
                 .iter_mut()
@@ -2610,7 +2633,7 @@ impl super::super::PeerNetwork {
                         && !installed
                         && io.set_transit(ingress, true)
                     {
-                        available -= 1;
+                        available = available.saturating_sub(1);
                     }
                     if demanded
                         && let Some(links) = io.links.as_ref()

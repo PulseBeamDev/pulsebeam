@@ -202,7 +202,7 @@ pub(crate) enum RtcIngress {
     },
     AdoptTcp {
         flow: TcpFlow,
-        first_stun: TcpPacket,
+        first_stun: Box<TcpPacket>,
         reply: pulsebeam_runtime::sync::oneshot::Sender<bool>,
     },
     TcpFrame(TcpPacket),
@@ -536,7 +536,7 @@ impl RtcDriver {
                 first_stun,
                 reply,
             } => {
-                let accepted = self.bind_tcp_flow(flow) && self.enqueue_tcp(first_stun);
+                let accepted = self.bind_tcp_flow(flow) && self.enqueue_tcp(*first_stun);
                 let _ = reply.send(accepted);
             }
             RtcIngress::TcpFrame(packet) => {

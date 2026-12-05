@@ -40,8 +40,8 @@ use super::{rtc_install, worker::ShardEvent};
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
     RtcAdmission, RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage,
-    RtcRegistration, RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer, RtcStart, RtpVideoSelection,
-    WanDownshiftProbe, WanDownshiftResult, WhepOutput,
+    RtcRegistration, RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer, RtcStart,
+    RtpVideoSelection, WanDownshiftProbe, WanDownshiftResult, WhepOutput,
     sources::{
         RtpOwnerEvent, RtpPublicationInstall, RtpPublicationInstalled, RtpSourceHandles,
         RtpSourceInstall,
@@ -6461,7 +6461,7 @@ impl ShardExecution {
         while let Some((branch, destination)) = self.runtime.pop_fabric_live_readiness(source) {
             #[cfg(feature = "sim")]
             {
-                candidates += 1;
+                candidates = candidates.saturating_add(1);
             }
             self.schedule_live_fabric_reader(branch, destination);
         }
@@ -7408,16 +7408,16 @@ impl ShardExecution {
     }
 
     fn activate_released_rtc(&mut self) -> usize {
-        let mut activated = 0;
-        let mut index = 0;
+        let mut activated = 0usize;
+        let mut index = 0usize;
         while let Some(prepared) = self.prepared_rtc.get_mut(index) {
             if prepared.release.try_recv().is_ok() {
                 let PreparedRtc { pending, .. } = self.prepared_rtc.remove(index);
                 self.install_rtc(pending, true);
-                activated += 1;
+                activated = activated.saturating_add(1);
             } else {
                 // A canceled successor is still withdrawn by its exact cutoff.
-                index += 1;
+                index = index.saturating_add(1);
             }
         }
         activated
@@ -7582,7 +7582,8 @@ impl ShardExecution {
                 udp_port: path.udp_port.clone(),
             },
             config,
-        ) else {
+        )
+        else {
             self.registry.remove(who.connection_id, transport);
             return false;
         };
@@ -8621,7 +8622,7 @@ mod wrong_owner_tests {
             ingress
                 .offer(SocketInput::Tcp(TcpIngress::Adopt {
                     flow,
-                    first_stun: TcpPacket::fixture(route, &[]),
+                    first_stun: Box::new(TcpPacket::fixture(route, &[])),
                     reply,
                 }))
                 .is_ok()
@@ -9532,7 +9533,6 @@ mod wrong_owner_tests {
         let next = crate::route::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 2 },
             publication: track_ids[1],
-            ..target
         };
         let mut next_install = writer.stage_link_route_install(3, next);
         writer.stage_receiver_updates(

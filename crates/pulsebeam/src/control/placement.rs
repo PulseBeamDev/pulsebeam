@@ -28,10 +28,13 @@ impl Admissions {
         &mut self,
         forced: Option<usize>,
     ) -> io::Result<(ShardId, ResidentReservation)> {
-        let ordered =
-            (0..self.workers.len()).map(|offset| (self.next + offset) % self.workers.len());
+        let adapters = self.workers.iter().copied().enumerate();
+        let mut ordered = adapters
+            .clone()
+            .skip(self.next)
+            .chain(adapters.take(self.next));
         let mut workers = Vec::new();
-        for worker in ordered.clone().map(|index| self.workers[index]) {
+        for (_, worker) in ordered.clone() {
             if !workers.contains(&worker) {
                 workers.push(worker);
             }
@@ -47,11 +50,11 @@ impl Admissions {
         } else {
             self.registrar.reserve_available(&workers)?
         };
-        let index = ordered
-            .into_iter()
-            .find(|&i| self.workers[i] == reservation.worker())
+        let (index, _) = ordered
+            .find(|&(_, worker)| worker == reservation.worker())
             .ok_or_else(|| io::Error::other("reservation has no ingress adapter"))?;
-        self.next = (index + 1) % self.workers.len();
+        let next = index.saturating_add(1);
+        self.next = if next == self.workers.len() { 0 } else { next };
         Ok((ShardId::new(index), reservation))
     }
 }

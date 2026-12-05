@@ -201,8 +201,8 @@ impl<'a> CatalogRoute<'a> {
             Self::Routed(routing, member) => (routing.window(member, order, now)?, None),
             Self::Direct(peer, _, cut) => (peer.catalog_window(order, now)?, Some(cut.fresh_until)),
         };
-        let fresh_until =
-            route_until.map_or(view.fresh_until(), |until| until.min(view.fresh_until()));
+        let view_until = view.fresh_until();
+        let fresh_until = route_until.map_or(view_until, |until| until.min(view_until));
         Some(Observation::Ready(Reply {
             peer,
             declaration,
@@ -450,22 +450,6 @@ impl PeerTurn<'_, '_> {
         self.drive_regional_boots(now);
         self.drive_provisioned_peers(now);
     }
-
-    pub(super) fn process_transport_command(
-        &mut self,
-        command: ControllerCommand,
-    ) -> Result<(), ControllerCommand> {
-        match command {
-            ControllerCommand::InspectMediaProtection { reply, .. }
-            | ControllerCommand::DrainMediaRelay { reply, .. }
-                if matches!(self, Self::Transit(_)) =>
-            {
-                let _ = reply.send(false);
-            }
-            other => return Err(other),
-        }
-        Ok(())
-    }
 }
 
 impl FabricRuntime {
@@ -627,7 +611,11 @@ impl FabricRuntime {
                 let Ok(command) = command_rx.try_recv() else {
                     break;
                 };
-                let _ = PeerTurn::Transit(&mut self).process_transport_command(command);
+                if let ControllerCommand::InspectMediaProtection { reply, .. }
+                | ControllerCommand::DrainMediaRelay { reply, .. } = command
+                {
+                    let _ = reply.send(false);
+                }
             }
             self.io.publish_staged();
             ready = self.io.flush_update_backlogs(SHARD_UPDATE_EGRESS_BUDGET).1;

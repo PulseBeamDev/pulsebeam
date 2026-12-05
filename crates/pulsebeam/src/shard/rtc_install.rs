@@ -107,18 +107,18 @@ impl Resident {
     }
 
     pub(super) fn drain(&mut self, core: &mut ShardCore) -> usize {
-        let mut progressed = 0;
-        if self.wake.try_recv().is_ok() {
-            progressed += core.activate_released_rtc();
-        }
-        while progressed < PENDING_LIMIT {
+        let activated = if self.wake.try_recv().is_ok() {
+            core.activate_released_rtc()
+        } else {
+            0
+        };
+        for progressed in activated..PENDING_LIMIT {
             let Ok(offer) = self.offers.try_recv() else {
-                break;
+                return progressed;
             };
             core.prepare_rtc(offer);
-            progressed += 1;
         }
-        progressed
+        activated.max(PENDING_LIMIT)
     }
 
     #[cfg(test)]
