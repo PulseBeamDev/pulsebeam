@@ -423,7 +423,7 @@ mod tests {
             .await
             .unwrap();
         let seed = peer.local_addr().unwrap();
-        for (generation, failure) in [(1, ""), (2, "recv"), (3, "send")] {
+        for (generation, failure) in [(1, ""), (2, "recv"), (3, "send"), (4, "node")] {
             let socket = UdpSocket::open("127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();
@@ -466,6 +466,16 @@ mod tests {
                     matches!(packet.envelope.message, chitchat::ChitchatMessage::Syn { cluster_id, .. } if cluster_id == "udp-smoke")
                 );
                 service.finish().await.unwrap();
+            } else if failure == "node" {
+                let shutdown = CancellationToken::new();
+                let result = service
+                    .supervise(
+                        async { anyhow::bail!("node startup failed") },
+                        shutdown.clone(),
+                    )
+                    .await;
+                assert_eq!(result.unwrap_err().to_string(), "node startup failed");
+                assert!(shutdown.is_cancelled());
             } else {
                 let shutdown = CancellationToken::new();
                 let stopped = std::cell::Cell::new(false);
@@ -490,7 +500,7 @@ mod tests {
         }
         assert_eq!(
             identity::Identity::allocate(dir.path()).unwrap().generation,
-            4
+            5
         );
     }
 }

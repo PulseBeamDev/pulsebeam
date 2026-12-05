@@ -638,35 +638,43 @@ impl NodeBuilder {
         let handoff_directory = has_configured_links.then(|| options.data_dir.clone());
         let enrolled = options.enrolled_peers.clone();
         let mut membership = crate::cluster::Service::start(options).await?;
-        if let Some(boot) = membership.boot.take() {
-            self.region_tree
-                .as_mut()
-                .context("boot admission requires a region tree")?
-                .begin_boot_admission(boot.member)?;
-            self.enrolled_boot = Some((boot, enrolled));
-        }
-        if let Some(directory) = handoff_directory {
-            let operator_socket = self.operator_socket;
-            let (store, listener) = pulsebeam_runtime::task::spawn_blocking(move || {
-                anyhow::Ok((
-                    crate::cluster::handoff::Store::open(&directory)?,
-                    operator_socket
-                        .then(|| crate::control::controller::operator::bind(&directory))
-                        .transpose()?,
-                ))
-            })
-            .await
-            .context("publisher ownership initialization worker failed")??;
-            self.publisher_handoff_store = Some(store);
-            self.operator_listener = listener;
-        }
+        let boot = membership.boot.take();
         let relay_node = crate::log::RelayNode {
             node: membership.incarnation().node_id,
             incarnation: membership.incarnation().generation_id,
         };
+        let node_shutdown = shutdown.clone();
         membership
             .supervise(
-                self.run_services(role, shutdown.clone(), ownership_mode, Some(relay_node)),
+                async move {
+                    if let Some(boot) = boot {
+                        self.region_tree
+                            .as_mut()
+                            .context("boot admission requires a region tree")?
+                            .begin_boot_admission(boot.member)?;
+                        self.enrolled_boot = Some((boot, enrolled));
+                    }
+                    if let Some(directory) = handoff_directory {
+                        let operator_socket = self.operator_socket;
+                        let (store, listener) =
+                            pulsebeam_runtime::task::spawn_blocking(move || {
+                                anyhow::Ok((
+                                    crate::cluster::handoff::Store::open(&directory)?,
+                                    operator_socket
+                                        .then(|| {
+                                            crate::control::controller::operator::bind(&directory)
+                                        })
+                                        .transpose()?,
+                                ))
+                            })
+                            .await
+                            .context("publisher ownership initialization worker failed")??;
+                        self.publisher_handoff_store = Some(store);
+                        self.operator_listener = listener;
+                    }
+                    self.run_services(role, node_shutdown, ownership_mode, Some(relay_node))
+                        .await
+                },
                 shutdown,
             )
             .await
@@ -769,6 +777,7 @@ impl NodeBuilder {
         let mut control_tasks = JoinSet::new();
         let mut controller_task = JoinSet::new();
         let mut retired_shard_events = None;
+        let mut controller_drain = Ok(());
         // The caller's token stops admission. Keep the existing workers and
         // their supporting I/O alive until the controller finishes retirement.
         let worker_shutdown = CancellationToken::new();
@@ -875,10 +884,10 @@ impl NodeBuilder {
                 Ok(pulsebeam_runtime::rt::ManagedService::new(ingress))
             }).await?;
         }
-        let ice_aliases = crate::ice_aliases::IceAliases::new();
+        let ice_aliases = role.has_edge().then(crate::ice_aliases::IceAliases::new);
         #[cfg(feature = "sim")]
-        if let Some(socket) = udp_sockets.first() {
-            let aliases = ice_aliases.clone();
+        if let Some((socket, aliases)) = udp_sockets.first().zip(ice_aliases.as_ref()) {
+            let aliases = aliases.clone();
             pulsebeam_runtime::net::install_ice_bootstrap_resolver(
                 socket.local_addr(),
                 move |packet, shard_count| {
@@ -912,7 +921,7 @@ impl NodeBuilder {
                     crate::ice_tcp::Routing {
                         cluster_id: 0,
                         node_id: 0,
-                        aliases: ice_aliases.clone(),
+                        aliases: ice_aliases.clone().context("ICE-TCP requires a client edge")?,
                     },
                     limits,
                     shard_count,
@@ -1023,7 +1032,7 @@ impl NodeBuilder {
 
                 let classifier = Classifier::new(
                     quic.as_ref().map(|_| quic_routes.clone()),
-                    ice_aliases.clone(),
+                    ice_aliases.clone().context("RTC socket requires a client edge")?,
                     shard_id,
                 );
                 let (announce, port) = pulsebeam_runtime::sync::oneshot::channel();
@@ -1348,8 +1357,8 @@ impl NodeBuilder {
         let key_registry = self.key_registry.clone();
         let edge_media_mesh = media_mesh.clone();
         controller_task.spawn(async move {
-            bound_controller_drain(&control_shutdown, async {
-                if role.has_edge() {
+            let drain = bound_controller_drain(&control_shutdown, async {
+                if let Some(ice_aliases) = ice_aliases {
                     let mut controller = ControllerActor::for_edge(
                         controller_rng, candidates, &mut fabric,
                     );
@@ -1369,7 +1378,7 @@ impl NodeBuilder {
                     fabric.run(controller_command_rx, &mut shard_event_rx, control_shutdown.clone()).await;
                 }
             }).await;
-            shard_event_rx
+            (shard_event_rx, drain)
         });
 
         if let Some(listener) = self.operator_listener {
@@ -1437,7 +1446,9 @@ impl NodeBuilder {
                 _ = worker_shutdown.cancelled() => break,
                 _ = tcp_shutdown.cancelled() => break,
                 result = controller_task.join_next() => {
-                    retired_shard_events = Some(result.context("missing node controller")?.context("node controller failed")?);
+                    let (events, drain) = result.context("missing node controller")?.context("node controller failed")?;
+                    retired_shard_events = Some(events);
+                    controller_drain = drain;
                     anyhow::ensure!(shutdown.is_cancelled(), "node controller exited before shutdown");
                     break;
                 }
@@ -1453,7 +1464,10 @@ impl NodeBuilder {
         let mut control_error = None;
         if let Some(result) = controller_task.join_next().await {
             match result {
-                Ok(receiver) => retired_shard_events = Some(receiver),
+                Ok((events, drain)) => {
+                    retired_shard_events = Some(events);
+                    controller_drain = drain;
+                }
                 Err(error) => control_error = Some(error),
             }
         }
@@ -1491,22 +1505,22 @@ impl NodeBuilder {
         if let Some(error) = control_error {
             return Err(error.into());
         }
-        Ok(())
+        controller_drain
     }
 }
 
 async fn bound_controller_drain(
     shutdown: &CancellationToken,
     controller: impl Future<Output = ()>,
-) {
+) -> Result<()> {
     let deadline = async {
         shutdown.cancelled().await;
         pulsebeam_runtime::time::sleep(CONTROL_DRAIN_TIMEOUT).await;
     };
     pulsebeam_runtime::select! {
         biased;
-        _ = deadline => tracing::warn!("node shutdown cutoff did not drain before the deadline"),
-        _ = controller => {},
+        _ = deadline => anyhow::bail!("node shutdown cutoff did not drain before the deadline"),
+        _ = controller => Ok(()),
     }
 }
 
@@ -2097,15 +2111,16 @@ mod tests {
         let mut controller = JoinSet::new();
         let stop = shutdown.clone();
         controller.spawn(async move {
-            bound_controller_drain(&stop, async {
+            let drain = bound_controller_drain(&stop, async {
                 rx.recv().await;
             })
             .await;
-            rx
+            (rx, drain)
         });
         let started = pulsebeam_runtime::time::Instant::now();
         shutdown.cancel();
-        let receiver = controller.join_next().await.unwrap().unwrap();
+        let (receiver, drain) = controller.join_next().await.unwrap().unwrap();
+        assert!(drain.is_err());
         assert!(started.elapsed() >= CONTROL_DRAIN_TIMEOUT);
         assert!(controller.is_empty());
         assert!(tx.try_send(()).is_ok());
