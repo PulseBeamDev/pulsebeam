@@ -205,6 +205,9 @@ impl<T> ResidentSender<T> {
         let Some(sequence) = producer.accepted.checked_add(1) else {
             return Err(TrySendError::Closed(value));
         };
+        let Some(outstanding) = producer.outstanding.checked_add(1) else {
+            return Err(TrySendError::Full(value));
+        };
         let ticket = PortTicket {
             ports: self.producer.ports.clone(),
             id,
@@ -213,7 +216,7 @@ impl<T> ResidentSender<T> {
         match self.send.try_send(ResidentEntry { value, ticket }) {
             Ok(()) => {
                 producer.accepted = sequence;
-                producer.outstanding += 1;
+                producer.outstanding = outstanding;
                 Ok(())
             }
             Err(TrySendError::Full(entry)) => Err(TrySendError::Full(entry.unaccepted())),
@@ -318,8 +321,12 @@ impl PortProducer {
             .accepted
             .checked_add(1)
             .ok_or_else(|| io::Error::other("port sequence exhausted"))?;
+        let outstanding = producer
+            .outstanding
+            .checked_add(1)
+            .ok_or_else(|| blocked("runnable producer has no ticket capacity"))?;
         producer.accepted = sequence;
-        producer.outstanding += 1;
+        producer.outstanding = outstanding;
         Ok(PortTicket {
             ports: self.ports.clone(),
             id: self.id,
@@ -366,13 +373,19 @@ impl Drop for PortTicket {
             let Some(producer) = ports.producers.get_mut(&self.id) else {
                 crate::fatal!("admitted port ticket has no producer");
             };
-            producer.outstanding -= 1;
+            let Some(outstanding) = producer.outstanding.checked_sub(1) else {
+                crate::fatal!("port ticket settled without outstanding work");
+            };
+            producer.outstanding = outstanding;
             let drained = producer.frontier.as_mut().is_some_and(|frontier| {
                 if !in_frozen_frontier(self.sequence, frontier.last_accepted) {
                     return false;
                 }
-                frontier.unsettled -= 1;
-                frontier.unsettled == 0
+                let Some(unsettled) = frontier.unsettled.checked_sub(1) else {
+                    crate::fatal!("frozen port ticket settled without outstanding work");
+                };
+                frontier.unsettled = unsettled;
+                unsettled == 0
             });
             if producer.outstanding == 0 && (producer.withdrawn || closed) {
                 ports.producers.remove(&self.id);

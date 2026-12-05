@@ -191,14 +191,16 @@ impl TerminalSend {
             };
             chunks = rest;
 
-            let (message_id, ppid) = match kind {
-                0 if length > 16 => (
-                    u32::from(u16::from_be_bytes([chunk[10], chunk[11]])),
-                    &chunk[12..16],
+            let (stream, message_id, ppid) = match (kind, chunk.get(8..)) {
+                (0, Some([sid_hi, sid_lo, ssn_hi, ssn_lo, a, b, c, d, _, ..])) => (
+                    u16::from_be_bytes([*sid_hi, *sid_lo]),
+                    u32::from(u16::from_be_bytes([*ssn_hi, *ssn_lo])),
+                    [*a, *b, *c, *d],
                 ),
-                64 if length > 20 => (
-                    u32::from_be_bytes(chunk[12..16].try_into().unwrap()),
-                    &chunk[16..20],
+                (64, Some([sid_hi, sid_lo, _, _, m0, m1, m2, m3, a, b, c, d, _, ..])) => (
+                    u16::from_be_bytes([*sid_hi, *sid_lo]),
+                    u32::from_be_bytes([*m0, *m1, *m2, *m3]),
+                    [*a, *b, *c, *d],
                 ),
                 _ => {
                     only_terminal = false;
@@ -207,7 +209,7 @@ impl TerminalSend {
             };
             let beginning = flags & 2 != 0;
             if flags & 4 != 0
-                || u16::from_be_bytes([chunk[8], chunk[9]]) != self.stream.0
+                || stream != self.stream.0
                 || (kind == 0 || beginning) && ppid != 53u32.to_be_bytes()
             {
                 only_terminal = false;

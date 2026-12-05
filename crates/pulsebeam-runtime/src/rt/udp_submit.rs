@@ -349,6 +349,9 @@ impl<H: Copy + Send + Unpin + 'static> PinnedUdpWriter<H> {
     }
 }
 
+pub type UdpWritePreparation<H> =
+    Result<(PreparedUdpWrite<H>, PendingUdpDrain<H>), Box<UdpTxBatch<H>>>;
+
 impl<H: Copy> UdpWritePort<H> {
     pub fn binding(&self) -> UdpBinding {
         self.socket.binding()
@@ -363,7 +366,7 @@ impl<H: Copy> UdpWritePort<H> {
         &self,
         batch: Box<UdpTxBatch<H>>,
         mut authorized: impl FnMut(H) -> bool + Send + 'static,
-    ) -> Result<(PreparedUdpWrite<H>, PendingUdpDrain<H>), Box<UdpTxBatch<H>>> {
+    ) -> UdpWritePreparation<H> {
         self.prepare_scoped(batch, None, move |permit| {
             permit.is_some_and(&mut authorized)
         })
@@ -377,7 +380,7 @@ impl<H: Copy> UdpWritePort<H> {
         mut batch: Box<UdpTxBatch<H>>,
         expiry: Option<Instant>,
         authorized: impl FnMut(Option<H>) -> bool + Send + 'static,
-    ) -> Result<(PreparedUdpWrite<H>, PendingUdpDrain<H>), Box<UdpTxBatch<H>>> {
+    ) -> UdpWritePreparation<H> {
         if !batch.prepare_scoped(self.binding(), expiry) {
             return Err(batch);
         }
@@ -441,8 +444,7 @@ impl<H: Copy + Send + Unpin + 'static> Service for PinnedUdpWriter<H> {
         let mut freed_slot = false;
         let mut needs_write_registration = false;
         let mut i = 0;
-        while i < self.active.len() {
-            let turn = &mut self.active[i];
+        while let Some(turn) = self.active.get_mut(i) {
             let cancelled = turn.cutoff_wake.as_mut().poll(cx).is_ready();
             if cancelled || turn.wake_at.is_some_and(|at| at <= now) || (turn.blocked && writable) {
                 turn.drive(self.socket, now)?;
@@ -453,7 +455,7 @@ impl<H: Copy + Send + Unpin + 'static> Service for PinnedUdpWriter<H> {
                 }
                 needs_write_registration |= turn.blocked;
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
         let deadline = self.active.iter().filter_map(|turn| turn.wake_at).min();
         let timed = io.poll_deadline(cx, deadline).is_ready();
@@ -524,7 +526,9 @@ mod tests {
                         .map_err(io::Error::other)?;
                     self.write = Some(turn);
                 }
-                let write = self.write.as_mut().unwrap();
+                let Some(write) = self.write.as_mut() else {
+                    return Poll::Ready(Err(io::Error::other("missing prepared write")));
+                };
                 let worker = usize::from(self.queued.is_some());
                 assert_eq!(current_worker(), Some(worker));
                 std::task::ready!(write.poll_submit(io, cx))?;
@@ -582,23 +586,23 @@ mod tests {
         port: &UdpWritePort<u8>,
         batch: Box<UdpTxBatch<u8>>,
         authorized: impl FnMut(u8) -> bool + Send + 'static,
-    ) -> UdpDrainReceipt<u8> {
-        let (turn, receipt) = port.prepare(batch, authorized).ok().unwrap();
+    ) -> io::Result<UdpDrainReceipt<u8>> {
+        let (turn, receipt) = port
+            .prepare(batch, authorized)
+            .map_err(|_| io::Error::other("failed to prepare fused write"))?;
         let mut producer = executor
             .runnable_registrar()
-            .try_register_on(0, Producer(turn, 0, None))
-            .unwrap()
+            .try_register_on(0, Producer(turn, 0, None))?
             .into_join();
         tokio::time::timeout(Duration::from_secs(1), producer.wait())
             .await
-            .unwrap()
-            .unwrap();
+            .map_err(io::Error::other)??;
         let drain = tokio::time::timeout(Duration::from_secs(1), receipt)
             .await
-            .unwrap()
-            .unwrap();
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
         assert!(!drain.via_lane);
-        drain
+        Ok(drain)
     }
 
     #[tokio::test]
@@ -643,7 +647,9 @@ mod tests {
         .unwrap();
         let UdpDrainReceipt {
             batch, submission, ..
-        } = fuse(&executor, &remote, batch, |permit| permit == 7).await;
+        } = fuse(&executor, &remote, batch, |permit| permit == 7)
+            .await
+            .unwrap();
         assert!(batch.is_empty());
         assert_eq!(submission.accepted, 1);
         assert_eq!(submission.completions.len(), 1);
@@ -652,7 +658,7 @@ mod tests {
         let (batch, ticket) = stage(batch, source, destination, Instant::now(), false).unwrap();
         let UdpDrainReceipt {
             batch, submission, ..
-        } = fuse(&executor, &remote, batch, |_| false).await;
+        } = fuse(&executor, &remote, batch, |_| false).await.unwrap();
         assert!(batch.is_empty());
         assert_eq!(submission.accepted, 0);
         assert_eq!(submission.completions.len(), 1);

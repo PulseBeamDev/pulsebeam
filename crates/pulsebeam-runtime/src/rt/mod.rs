@@ -45,7 +45,7 @@ pub use process::{available_workers, block_on, spare_core, tune_control_thread, 
 pub use udp_pump::{UdpIngress, UdpPort, UdpPump};
 pub use udp_submit::{
     PendingUdpDrain, PinnedUdpWriter, PreparedUdpWrite, UdpDrainObserver, UdpDrainReceipt,
-    UdpWritePort,
+    UdpWritePort, UdpWritePreparation,
 };
 pub use worker_local::{WorkerOccupancy, WorkerSlot, WorkerStartup, current_worker};
 

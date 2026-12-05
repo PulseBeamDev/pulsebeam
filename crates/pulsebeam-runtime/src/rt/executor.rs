@@ -910,7 +910,7 @@ impl RunnableRegistrar {
         let command = worker.commands.try_reserve_owned()?;
         let (runnable, output) = prepare()?;
         let Some(ResidentReservation { id, slot, .. }) = reservation.take() else {
-            unreachable!("checked the reservation before preparation");
+            crate::fatal!("checked reservation disappeared during preparation");
         };
         let (task, join) = RunnableTask::new(runnable);
         let (ready, started) = oneshot::channel();
