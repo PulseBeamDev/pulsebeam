@@ -139,9 +139,7 @@ async fn check_local_publication_feedback_owner() {
         publication_id: publication,
     };
 
-    writer.stage_participant_effect(1, publisher, effect.clone());
-    writer.publish().unwrap();
-    assert_eq!(core.apply_updates(1), 1);
+    assert!(!core.execution.apply_participant_effect(publisher, effect));
     assert!(core.execution.runtime.track_handle(publication).is_none());
 
     writer.stage_local_publication_install(
@@ -151,7 +149,6 @@ async fn check_local_publication_feedback_owner() {
             publisher,
         },
     );
-    writer.stage_participant_effect(2, publisher, effect.clone());
     let source = PublicationSource {
         publication,
         publisher,

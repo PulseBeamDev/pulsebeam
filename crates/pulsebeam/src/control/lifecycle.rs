@@ -1154,7 +1154,7 @@ impl TrackLifecycle {
             room: identity.room_id,
             participant: identity.publisher,
         });
-        let (published, candidates) = self.distribution.reconcile(
+        let candidates = self.distribution.reconcile(
             identity,
             AdmittedPublication {
                 room: identity.room_id,
@@ -1177,14 +1177,6 @@ impl TrackLifecycle {
             &mut outcome.demand,
         );
         self.stage_participant_transitions(identity, track, &candidates, registry, &mut outcome);
-        if published && let Some(origin) = origin {
-            outcome.participant(
-                origin,
-                ParticipantEffect::TrackPublished {
-                    publication_id: identity.publication_id,
-                },
-            );
-        }
         self.locations.insert(identity, candidates);
         outcome
     }
@@ -1399,7 +1391,6 @@ mod tests {
     enum EffectKind {
         CandidateAdded,
         CandidateRemoved,
-        Published,
         Unpublished,
     }
 
@@ -1467,7 +1458,9 @@ mod tests {
         match effect {
             ParticipantEffect::TrackCandidateAdded { .. } => EffectKind::CandidateAdded,
             ParticipantEffect::TrackCandidateRemoved { .. } => EffectKind::CandidateRemoved,
-            ParticipantEffect::TrackPublished { .. } => EffectKind::Published,
+            ParticipantEffect::TrackPublished { .. } => {
+                panic!("publication acceptance must come from the origin install")
+            }
             ParticipantEffect::TrackUnpublished { .. } => EffectKind::Unpublished,
         }
     }
@@ -1529,12 +1522,10 @@ mod tests {
 
     fn published_track_id(outcome: &TrackLifecycleOutcome) -> Option<PublicationKey> {
         outcome
-            .signals
-            .iter()
-            .find_map(|signal| match &signal.effect {
-                ParticipantEffect::TrackPublished { publication_id } => Some(*publication_id),
-                _ => None,
-            })
+            .demand
+            .local_installs
+            .first()
+            .map(|origin| origin.source.publication)
     }
 
     fn catalog_candidates(
@@ -1654,14 +1645,13 @@ mod tests {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0)]);
         let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
-        assert_eq!(effect_kinds(&outcome), vec![EffectKind::Published]);
+        assert!(effect_kinds(&outcome).is_empty());
         assert_eq!(lifecycle.distribution.residence_count(), 1);
         assert!(catalog_candidates(&lifecycle, identity).is_empty());
         assert!(granted_subscribers(&lifecycle, identity).is_empty());
 
         assert!(residence(&lifecycle, identity, ShardId::new(0)).is_some());
         assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
-        assert!(published_track_id(&outcome).is_some());
         assert!(receiver_updates_on(&outcome, 0).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
@@ -1680,10 +1670,8 @@ mod tests {
         assert!(outcomes.is_empty());
 
         let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        assert_eq!(
-            effect_kinds(&outcome),
-            vec![EffectKind::CandidateAdded, EffectKind::Published]
-        );
+        assert_eq!(effect_kinds(&outcome), [EffectKind::CandidateAdded]);
+        assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
         assert_eq!(receiver_updates_on(&outcome, 0), [identity.publication_id]);
         assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
         assert!(granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));

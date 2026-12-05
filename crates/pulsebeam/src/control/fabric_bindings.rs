@@ -102,7 +102,7 @@ impl FabricBindings {
         interests: &FabricInterests,
         authorize: impl FnMut(Subscriber) -> Option<AuthorizedGrantee<T>>,
         changes: &mut PublicationDemandChanges,
-    ) -> (bool, HashMap<Subscriber, T>) {
+    ) -> HashMap<Subscriber, T> {
         let AdmittedPublication {
             room,
             source,
@@ -132,12 +132,11 @@ impl FabricBindings {
             candidates.insert(subscriber, grantee.projection);
         }
         let previous = self.admitted.remove(&key).unwrap_or_default();
-        let published = origin.is_some() && previous.origin != origin;
         Self::emit_changes(room, source, &previous, &next, changes);
         if !next.destinations.is_empty() {
             self.admitted.insert(key, next);
         }
-        (published, candidates)
+        candidates
     }
 
     pub fn worker_destinations(

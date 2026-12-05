@@ -105,27 +105,27 @@ impl ShardUpdateApplication {
                 break;
             };
             if !self.pending_update_prepared {
-                for source in delta.local_publication_installs.drain(..) {
+                for &source in &delta.local_publication_installs {
                     execution.install_publication_origin(source);
                 }
                 for holder in delta.publication_mirrors.drain(..) {
                     execution.install_publication_mirror(holder.source(), delta.generation);
                 }
-                for (connection, effect) in &delta.participant_effects {
-                    if matches!(effect, ParticipantEffect::TrackPublished { .. }) {
-                        execution.apply_participant_effect(*connection, effect.clone());
-                    }
+                for source in delta.local_publication_installs.drain(..) {
+                    execution.apply_participant_effect(
+                        source.publisher,
+                        ParticipantEffect::TrackPublished {
+                            publication_id: source.publication,
+                        },
+                    );
                 }
                 execution
                     .deferred_effects
                     .withdraw_candidates(&delta.participant_effects);
                 execution.retry_participant_effects();
                 for (connection, effect) in &delta.participant_effects {
-                    if !matches!(
-                        effect,
-                        ParticipantEffect::TrackPublished { .. }
-                            | ParticipantEffect::TrackCandidateRemoved { .. }
-                    ) && !execution.apply_participant_effect(*connection, effect.clone())
+                    if !matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. })
+                        && !execution.apply_participant_effect(*connection, effect.clone())
                     {
                         execution
                             .deferred_effects

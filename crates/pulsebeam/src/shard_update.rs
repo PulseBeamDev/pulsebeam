@@ -618,6 +618,12 @@ impl ShardUpdateWriter {
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("a shard generation cannot mix participant effects");
         }
+        if matches!(
+            effect,
+            crate::participant::ParticipantEffect::TrackPublished { .. }
+        ) {
+            pulsebeam_runtime::fatal!("publication acceptance must come from the origin install");
+        }
         commit.participant_effects.push((connection, effect));
     }
 

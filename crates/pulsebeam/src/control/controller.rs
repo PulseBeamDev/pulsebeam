@@ -9900,9 +9900,10 @@ mod replacement_tests {
             ] {
                 let mut installed = false;
                 while let Ok(update) = updates.try_recv() {
-                    installed |= update.participant_effects.iter().any(|(_, effect)| {
-                        matches!(effect, crate::participant::ParticipantEffect::TrackPublished { publication_id } if *publication_id == publication)
-                    });
+                    installed |= update
+                        .local_publication_installs
+                        .iter()
+                        .any(|source| source.publication == publication);
                 }
                 assert!(
                     installed,
