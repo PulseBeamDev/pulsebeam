@@ -1013,6 +1013,7 @@ impl NodeBuilder {
             let (clock_tx, clock_rx) = mailbox::bounded(core::num::NonZeroUsize::MIN);
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
+            let rtc_clock = global_clock.subscribe();
             let quic = if let Some(tls) = &quic_tls {
                 let capacity = const { NonZeroUsize::new(crate::socket_ingress::UDP_INPUT_CAPACITY).unwrap() };
                 let address = crate::socket_ingress::SocketAddress::prepare(capacity)?;
@@ -1123,7 +1124,7 @@ impl NodeBuilder {
                         let _ = record.send((shard_id.index(), worker, socket_service));
                     }
                     if let Some(output) = socket_output {
-                        shard.attach_socket(output, rtc_registrar, worker);
+                        shard.attach_socket(output, rtc_registrar, worker, rtc_clock);
                     }
                     let _ = publish_worker.send(worker);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard))

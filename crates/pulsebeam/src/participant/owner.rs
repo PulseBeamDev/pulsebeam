@@ -21,7 +21,7 @@ use pulsebeam_runtime::{
 };
 
 use crate::{
-    clock::reference::{ShardClock, Snapshot},
+    clock::reference::{ClockSubscription, Snapshot},
     ice_aliases::{Addressed, Target},
     ice_tcp::{FlowRoute, PreparedTcpWrite, TcpIngress, WriterRetirement},
     participant::{
@@ -88,7 +88,6 @@ pub(crate) enum RtcControl {
     RetireRtp(FabricLocalBranch),
     DiscardRtp(FabricLocalBranch),
     Rtp(Box<RtcRtpOffer>),
-    Clock(Snapshot),
 }
 
 pub(crate) enum RtcMessage {
@@ -324,7 +323,7 @@ impl RtcStart {
 pub(crate) struct RtcRegistration {
     pub(crate) who: ParticipantBinding,
     pub(crate) ingress: Addressed,
-    pub(crate) clock: Option<Snapshot>,
+    pub(crate) clock: pulsebeam_runtime::sync::watch::Receiver<Snapshot>,
     pub(crate) output: mailbox::Sender<RtcMessage>,
     pub(crate) udp_port: Option<UdpWritePort<Handoff>>,
 }
@@ -400,7 +399,7 @@ impl RtcLink {
                     stop: stop.clone(),
                     permissions: HashMap::new(),
 
-                    clock: clock.map(ShardClock::new),
+                    clock: ClockSubscription::new(clock),
                     stopped: Box::pin(stop.clone().cancelled_owned()),
                     wake: Some(Instant::now()),
                     exited: false,
@@ -510,7 +509,7 @@ struct RtcOwner {
     authority: MediaAuthority,
     stop: CancellationToken,
     permissions: HashMap<(FabricLocalBranch, Option<NonZeroU64>), RtpWritePermission>,
-    clock: Option<ShardClock>,
+    clock: ClockSubscription,
     stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
     wake: Option<Instant>,
     exited: bool,
@@ -954,7 +953,9 @@ impl RunnableService for RtcOwner {
         let control_ready = std::pin::pin!(self.commands.readable()).poll(cx);
         // Withdrawing the socket alias does not stop the resident; cutoff does.
         let network_ready = std::pin::pin!(self.inbox.readable()).poll(cx);
+        let clock_ready = self.clock.poll_refresh(cx);
         if !completed_udp
+            && !clock_ready
             && control_ready.is_pending()
             && !matches!(network_ready, Poll::Ready(true))
             && io.poll_deadline(cx, self.wake).is_pending()
@@ -1197,13 +1198,6 @@ impl RunnableService for RtcOwner {
                         settled,
                     });
                 }
-                RtcControl::Clock(snapshot) => {
-                    if let Some(clock) = &mut self.clock {
-                        clock.update(snapshot);
-                    } else {
-                        self.clock = Some(ShardClock::new(snapshot));
-                    }
-                }
             }
         }
         for _ in 0..INPUT_BUDGET {
@@ -1217,10 +1211,8 @@ impl RunnableService for RtcOwner {
         }
         let now = Instant::now();
         let mut sink = batch.events.participant_sink(batch.who);
-        let data_time = crate::participant::data_fabric::DataTime::from_reference(
-            self.clock.as_mut().and_then(|clock| clock.now(now)),
-        );
-        sink.set_clock(data_time, self.clock.as_ref().map(ShardClock::snapshot));
+        let data_time = crate::participant::data_fabric::DataTime::from_reference(self.clock.now(now));
+        sink.set_clock(data_time, Some(self.clock.snapshot()));
         let mut tcp = None;
         match self.connection.poll(now, &mut sink) {
             ConnectionTurn::WakeAt(deadline) => self.wake = Some(deadline),

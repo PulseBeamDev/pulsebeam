@@ -1,14 +1,20 @@
 //! Node-local authority. The control runtime samples the host and publishes
-//! complete values; shards project them using their existing monotonic time.
+//! complete values; execution owners project them using their monotonic time.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use futures_lite::{Stream, StreamExt, stream};
 
 use pulsebeam_clock::{
     ntp::{LeapTransition, UtcRules, UtcSecond},
     time::{GlobalDuration, GlobalInstant},
 };
 use pulsebeam_runtime::{
-    sync::CancellationToken,
+    sync::{CancellationToken, watch},
     time::{Duration, HostClockRead, Instant, MissedTickBehavior, interval, read_host_clocks},
 };
 
@@ -171,7 +177,7 @@ fn elapsed(now: Instant, earlier: Instant) -> Option<i64> {
 
 #[derive(Clone)]
 pub(crate) struct Snapshot {
-    // Immutable and cloned only on the control refresh and shard handoff.
+    // Immutable and cloned only at clock publication and observation.
     #[allow(
         clippy::disallowed_types,
         reason = "immutable UTC policy, not shared packet state"
@@ -242,7 +248,7 @@ impl Snapshot {
     }
 }
 
-/// Shard-owned view of the authority. A delayed mailbox delivery may replace
+/// Execution-local view of the authority. A delayed update may replace
 /// one extrapolation with another that is slightly behind it. Do not send the
 /// execution clock backwards or claim locked quality until it catches up.
 pub(crate) struct ShardClock {
@@ -474,9 +480,50 @@ impl Source {
     }
 }
 
+/// Owns the current projection and a move-safe wait on the node's latest value.
+pub(crate) struct ClockSubscription {
+    projection: ShardClock,
+    updates: Pin<Box<dyn Stream<Item = Snapshot> + Send>>,
+}
+
+impl ClockSubscription {
+    pub(crate) fn new(mut receiver: watch::Receiver<Snapshot>) -> Self {
+        let projection = ShardClock::new(receiver.borrow_and_update().clone());
+        // Keep the pending watch wait across polls so it can wake an idle resident.
+        let updates = stream::unfold(receiver, |mut receiver| async {
+            receiver.changed().await.ok()?;
+            let snapshot = receiver.borrow_and_update().clone();
+            Some((snapshot, receiver))
+        })
+        .fuse();
+        Self {
+            projection,
+            updates: Box::pin(updates),
+        }
+    }
+
+    pub(crate) fn poll_refresh(&mut self, cx: &mut Context<'_>) -> bool {
+        if let Poll::Ready(Some(snapshot)) = self.updates.as_mut().poll_next(cx) {
+            self.projection.update(snapshot);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn now(&mut self, now: Instant) -> Option<Estimate> {
+        self.projection.now(now)
+    }
+
+    pub(crate) fn snapshot(&self) -> &Snapshot {
+        self.projection.snapshot()
+    }
+}
+
 pub(crate) struct ClockService {
     source: Source,
     authority: Authority,
+    latest: watch::Sender<Snapshot>,
 }
 
 impl ClockService {
@@ -485,14 +532,21 @@ impl ClockService {
         let sample = source
             .sample(&policy)
             .ok_or_else(|| anyhow::anyhow!("host UTC is outside convertible policy coverage"))?;
+        let authority = Authority::start(policy, sample);
+        let (latest, _) = watch::channel(authority.snapshot.clone());
         Ok(Self {
             source,
-            authority: Authority::start(policy, sample),
+            authority,
+            latest,
         })
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.authority.snapshot.clone()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Snapshot> {
+        self.latest.subscribe()
     }
 
     pub(crate) async fn run(
@@ -524,6 +578,7 @@ impl ClockService {
                         None => (None, self.source.sample(&self.authority.snapshot.policy)),
                     };
                     self.authority.refresh(Instant::now(), replacement, sample);
+                    self.latest.send_replace(self.snapshot());
                     for sender in &senders {
                         let _ = sender.try_send(self.snapshot());
                     }

@@ -341,6 +341,7 @@ type InlineUdpSubmit<'a> = dyn FnMut(
 struct RegisteredRtcPath {
     registrar: pulsebeam_runtime::rt::RunnableRegistrar,
     worker: usize,
+    clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     output: mailbox::Receiver<RtcMessage>,
     to_shard: mailbox::Sender<RtcMessage>,
     joins: pulsebeam_runtime::rt::RunnableJoins<crate::shard::events::ParticipantBinding>,
@@ -721,11 +722,13 @@ impl ShardCore {
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
         udp_port: Option<pulsebeam_runtime::rt::UdpWritePort<Handoff>>,
+        clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     ) {
         let (to_shard, output) = mailbox::bounded(RTC_NOTICE_CAPACITY);
         self.execution.registered_rtc_path = Some(Box::new(RegisteredRtcPath {
             registrar,
             worker,
+            clock,
             output,
             to_shard,
             joins: Default::default(),
@@ -742,15 +745,6 @@ impl ShardCore {
     }
 
     pub(crate) fn set_global_clock(&mut self, snapshot: crate::clock::reference::Snapshot) {
-        if let Some(path) = &self.execution.registered_rtc_path {
-            for owner in path
-                .owners
-                .values()
-                .filter(|owner| !owner.retiring && !owner.joined)
-            {
-                owner.link.send(RtcControl::Clock(snapshot.clone()));
-            }
-        }
         match &mut self.execution.global_clock {
             Some(clock) => clock.update(snapshot),
             clock @ None => *clock = Some(crate::clock::reference::ShardClock::new(snapshot)),
@@ -7475,10 +7469,6 @@ impl ShardExecution {
         let mut slot = config.residence.take();
         let profile = config.profile;
         let max_gso_segments = self.registry.max_gso_segments();
-        let clock = self
-            .global_clock
-            .as_ref()
-            .map(|clock| clock.snapshot().clone());
         let mut whep = None;
         let Ok((link, start, authority)) = RtcLink::register(
             &path.registrar,
@@ -7493,7 +7483,7 @@ impl ShardExecution {
                     },
                     port,
                 },
-                clock,
+                clock: path.clock.clone(),
                 output: path.to_shard.clone(),
                 udp_port: path.udp_port.clone(),
             },
@@ -8498,7 +8488,13 @@ mod wrong_owner_tests {
             .unwrap();
         let (port, physical_writer) = port.await.unwrap();
         let binding = port.binding();
-        core.enable_registered_rtc(executor.runnable_registrar(), 0, Some(port));
+        let clock = crate::clock::reference::ShardClock::fixture(
+            Instant::now(),
+            pulsebeam_clock::time::GlobalInstant::from_nanos(1_700_000_000_000_000_000),
+        );
+        let (_clock_tx, clock_rx) =
+            pulsebeam_runtime::sync::watch::channel(clock.snapshot().clone());
+        core.enable_registered_rtc(executor.runnable_registrar(), 0, Some(port), clock_rx);
         let participant = crate::entity::fixture_participant_id();
         let scope = crate::entity::ProjectRoomKey::fixture(
             crate::entity::RoomId::new("registered-replace").unwrap(),
@@ -8540,7 +8536,7 @@ mod wrong_owner_tests {
                     },
                     port: ingress.clone(),
                 },
-                clock: None,
+                clock: path.clock.clone(),
                 output: path.to_shard.clone(),
                 udp_port: path.udp_port.clone(),
             },

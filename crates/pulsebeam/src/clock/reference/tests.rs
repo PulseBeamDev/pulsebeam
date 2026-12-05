@@ -226,27 +226,70 @@ fn step_invalidates_lock_and_recovery_slews_in_both_directions() {
 }
 
 #[test]
-fn delayed_negative_slew_never_regresses_a_shard_execution_clock() {
+#[allow(
+    clippy::disallowed_types,
+    reason = "the standard Wake interface requires Arc"
+)]
+fn delayed_negative_slew_never_regresses_execution_clocks() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Wake, Waker},
+    };
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     let start = Instant::now();
     let base = 1_700_000_000_000_000_000;
     let mut authority = Authority::start(
         Policy::parse(TABLE).unwrap(),
         sample(start, 0, base, 0, Some(100)),
     );
-    let mut late = ShardClock::new(authority.snapshot.clone());
+    let mut fabric = ShardClock::new(authority.snapshot.clone());
+    let (publish, receiver) = watch::channel(authority.snapshot.clone());
+    let mut rtc = ClockSubscription::new(receiver);
+    assert_eq!(rtc.now(start), authority.snapshot.at(start));
+    assert!(!rtc.poll_refresh(&mut Context::from_waker(Waker::noop())));
+    // A move changes the runnable's waker, not its pending clock subscription.
+    let wake = Arc::new(WakeFlag::default());
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(!rtc.poll_refresh(&mut cx));
+
     for second in 1..=2 {
         let s = sample(start, second, base, -2_000_000, Some(100));
         authority.refresh(s.at, None, Some(s));
+        publish.send_replace(authority.snapshot.clone());
     }
     let at = start + Duration::from_millis(2_900);
-    let previous = late.now(at).unwrap();
-    late.update(authority.snapshot.clone());
-    let clamped = late.now(at + Duration::from_micros(20)).unwrap();
+    let previous = fabric.now(at).unwrap();
+    assert_eq!(rtc.now(at), Some(previous));
+    assert!(wake.0.load(Ordering::Relaxed));
+    assert!(rtc.poll_refresh(&mut cx));
+    assert!(!rtc.poll_refresh(&mut cx));
+    assert_eq!(rtc.snapshot().at(at), authority.snapshot.at(at));
+    let mut admitted_after_refresh = ClockSubscription::new(publish.subscribe());
+    assert_eq!(admitted_after_refresh.now(at), authority.snapshot.at(at));
+
+    fabric.update(authority.snapshot.clone());
+    let shortly_after = at + Duration::from_micros(20);
+    let clamped = fabric.now(shortly_after).unwrap();
     assert_eq!(clamped.global, previous.global);
     assert_eq!(clamped.uncertainty_ns, None);
     assert_eq!(clamped.discipline, Discipline::Slewing);
+    assert_eq!(rtc.now(shortly_after), Some(clamped));
     let later = at + Duration::from_millis(1);
-    assert_eq!(late.now(later), authority.snapshot.at(later));
+    assert_eq!(fabric.now(later), authority.snapshot.at(later));
+    assert_eq!(rtc.now(later), fabric.now(later));
 }
 
 #[test]

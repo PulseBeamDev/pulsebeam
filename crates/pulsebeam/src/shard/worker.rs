@@ -426,9 +426,10 @@ impl ShardWorker {
         output: crate::socket_ingress::SocketOutput,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
+        clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     ) {
         self.core
-            .enable_registered_rtc(registrar, worker, output.protected_udp);
+            .enable_registered_rtc(registrar, worker, output.protected_udp, clock);
     }
 
     pub(crate) fn enable_quic(&mut self, quic: super::quic::QuicShard) {
