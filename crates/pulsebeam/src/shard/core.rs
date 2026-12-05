@@ -3700,6 +3700,29 @@ impl ShardExecution {
             .map(|owner| &mut owner.link)
     }
 
+    pub(super) fn install_publication_origin(
+        &mut self,
+        source: crate::shard_update::PublicationSource,
+    ) {
+        let Some(owner) = self.registry.resolve_connection(source.publisher) else {
+            return;
+        };
+        if self.rtp_publisher_io_authorized(owner) {
+            self.runtime
+                .install_local_track(source.publication, owner, source.publisher);
+        }
+    }
+
+    pub(super) fn install_publication_mirror(
+        &mut self,
+        source: crate::shard_update::PublicationSource,
+    ) {
+        if self.registry.resolve_connection(source.publisher).is_none() {
+            self.runtime
+                .install_remote_track(source.publication, source.publisher);
+        }
+    }
+
     pub(super) fn apply_participant_effect(
         &mut self,
         connection: crate::entity::ConnectionId,
@@ -3732,31 +3755,6 @@ impl ShardExecution {
                 return false;
             }
             (Some(track), _) => track,
-            (None, ParticipantEffect::TrackPublished { .. })
-                if self.rtp_publisher_io_authorized(handle) =>
-            {
-                let Some(track) = self
-                    .runtime
-                    .install_local_track(publication, handle, connection)
-                else {
-                    return false;
-                };
-                track
-            }
-            (None, ParticipantEffect::TrackCandidateAdded { track })
-                if self
-                    .registry
-                    .resolve_connection(track.meta().connection_id)
-                    .is_none() =>
-            {
-                let Some(track) = self
-                    .runtime
-                    .install_remote_track(publication, track.meta().connection_id)
-                else {
-                    return false;
-                };
-                track
-            }
             (None, _) => return false,
         };
         if matches!(effect, ParticipantEffect::TrackCandidateAdded { .. })

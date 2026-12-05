@@ -34,11 +34,18 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
     let (mut writer, rx) = new_shard_update(shard);
     let mut updates = ShardUpdateApplication::new(shard, rx);
 
-    writer.stage_participant_effect(1, ConnectionId::new(), effect.clone());
+    writer.stage_participant_effect(1, publisher, effect.clone());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert!(execution.runtime.track_handle(publication).is_none());
 
+    writer.stage_local_publication_install(
+        2,
+        PublicationSource {
+            publication,
+            publisher,
+        },
+    );
     writer.stage_participant_effect(2, publisher, effect.clone());
     let mut route = writer.stage_link_route_install(
         2,
@@ -94,7 +101,7 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
 }
 
 #[test]
-fn candidate_residence_requires_a_live_recipient_and_cannot_reopen_after_cutoff() {
+fn candidate_signaling_cannot_create_or_reopen_a_mirror() {
     use crate::participant::ParticipantEffect;
     use crate::shard::updates::ShardUpdateApplication;
     use crate::shard_update::{PublicationHolder, PublicationResidence, new_shard_update};
@@ -129,7 +136,7 @@ fn candidate_residence_requires_a_live_recipient_and_cannot_reopen_after_cutoff(
         publication,
         publisher,
     };
-    let residence = PublicationResidence::new(holder, 1);
+    let residence = PublicationResidence::new(holder, 3);
 
     writer.stage_participant_effect(1, viewer, effect.clone());
     writer.stage_participant_effect(1, sibling, effect.clone());
@@ -153,11 +160,13 @@ fn candidate_residence_requires_a_live_recipient_and_cannot_reopen_after_cutoff(
 
     participant_for_connection(&mut execution, 2, "sibling", sibling);
     updates.apply_pending_participant_effects(&mut execution);
-    assert!(execution.runtime.track_handle(publication).is_some());
+    assert!(execution.runtime.track_handle(publication).is_none());
 
+    writer.stage_publication_mirror(3, holder);
     writer.stage_participant_effect(3, delayed, effect.clone());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert!(execution.runtime.track_handle(publication).is_some());
 
     writer.stage_publication_cutoff(4, residence.clone());
     writer.publish().unwrap();
@@ -168,6 +177,11 @@ fn candidate_residence_requires_a_live_recipient_and_cannot_reopen_after_cutoff(
     assert!(execution.runtime.track_handle(publication).is_none());
 
     writer.stage_participant_effect(5, delayed, effect);
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert!(execution.runtime.track_handle(publication).is_none());
+
+    writer.stage_publication_mirror(6, holder);
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     let track = execution.runtime.track_handle(publication).unwrap();
@@ -491,6 +505,14 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         publication: transit.publication,
         publisher,
     };
+    writer.stage_publication_mirror(
+        6,
+        crate::shard_update::PublicationHolder {
+            shard,
+            publication: source.publication,
+            publisher,
+        },
+    );
     writer.stage_wan_transit(6, source, true);
     let mut transit_route = writer.stage_link_route_install(6, transit);
     writer.publish().unwrap();
@@ -1142,6 +1164,8 @@ impl FabricRtpFixture {
             ShardEvent::OwnedSubscriptionSet { connection_id, request }
             if connection_id == connection && request.reference == reference && request.track == track.id()
                 && request.source_room == track.meta().room && request.subscriber == subscriber && request.enabled)));
+        self.execution
+            .install_publication_mirror(PublicationSource::from(track));
         assert!(self.execution.apply_participant_effect(
             connection,
             ParticipantEffect::TrackCandidateAdded {

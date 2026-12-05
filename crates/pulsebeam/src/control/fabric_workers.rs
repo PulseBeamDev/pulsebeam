@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     num::NonZeroU64,
 };
 
@@ -10,10 +10,10 @@ use crate::{
     id::ShardId,
     route::fabric::{
         RtpSourceEncoding, ShardDataReady, WorkerMediaBindingId, WorkerMediaControl,
-        WorkerMediaCutoff, WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement,
-        local::Emission,
+        WorkerMediaCutoff, WorkerMediaInstallReceipt, WorkerMediaOwner, WorkerMediaRelation,
+        WorkerMediaRetirement, local::Emission,
     },
-    shard_update::{PublicationSource, ReceiverChange, ReceiverUpdate, WorkerMediaInstall},
+    shard_update::{PublicationSource, WorkerMediaInstall},
 };
 
 #[derive(Default)]
@@ -26,6 +26,23 @@ impl WorkerMediaChanges {
     pub(super) fn is_empty(&self) -> bool {
         self.installs.is_empty() && self.retirements.is_empty()
     }
+}
+
+pub(super) enum WorkerMediaProgress {
+    PrepareReceiver(WorkerMediaInstall),
+    Fence(WorkerMediaRetirement),
+    Active {
+        publisher: ConnectionId,
+        relation: WorkerMediaRelation,
+        id: WorkerMediaBindingId,
+    },
+}
+
+pub(super) struct WorkerMediaRetired {
+    pub publisher: ConnectionId,
+    pub relation: WorkerMediaRelation,
+    pub id: WorkerMediaBindingId,
+    pub retry: Vec<PublicationKey>,
 }
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
@@ -66,6 +83,7 @@ struct Binding {
     control: WorkerMediaControl,
     encoding: Option<RtpSourceEncoding>,
     emission: Emission,
+    confirmed: bool,
 }
 
 pub(super) struct MediaHolder {
@@ -81,7 +99,7 @@ struct PublisherHolders {
 
 struct WorkerDemand {
     origin: ShardId,
-    receivers: BTreeMap<ShardId, HashSet<ConnectionId>>,
+    destinations: BTreeSet<ShardId>,
 }
 
 pub(super) struct FabricWorkers {
@@ -111,77 +129,50 @@ impl FabricWorkers {
         }
     }
 
-    pub(super) fn reconcile_demand<'a>(
+    pub(super) fn reconcile_demand(
         &mut self,
         source: PublicationSource,
         installed: Option<(ShardId, MediaOffers)>,
-        updates: impl Iterator<Item = (ShardId, &'a ReceiverUpdate)>,
+        destinations: impl Iterator<Item = ShardId>,
     ) -> WorkerMediaChanges {
         let mut changes = WorkerMediaChanges::default();
-        let previous = self.demand.remove(&source);
-        let Some((origin, offers)) = installed else {
-            self.cancel_deferred(source);
-            if let Some(previous) = previous {
-                for shard in previous
-                    .receivers
-                    .into_keys()
-                    .filter(|&shard| shard != previous.origin)
-                {
-                    changes
-                        .retirements
-                        .extend(self.retire(shard, previous.origin, source));
-                }
-            }
-            return changes;
-        };
-        let mut receivers = previous.map_or_else(BTreeMap::new, |previous| {
-            if origin != previous.origin {
-                for &shard in previous
-                    .receivers
-                    .keys()
-                    .filter(|&&shard| shard != previous.origin)
-                {
-                    changes
-                        .retirements
-                        .extend(self.retire(shard, previous.origin, source));
-                }
-            }
-            previous.receivers
-        });
-        for (shard, update) in updates {
-            if update.source != source || update.receiver_changes.is_empty() {
-                continue;
-            }
-            let connections = receivers.entry(shard).or_default();
-            let was_active = !connections.is_empty();
-            for change in &update.receiver_changes {
-                match *change {
-                    ReceiverChange::Install(connection) => {
-                        connections.insert(connection);
-                    }
-                    ReceiverChange::Withdraw(connection) => {
-                        connections.remove(&connection);
-                    }
-                }
-            }
-            if connections.is_empty() {
-                receivers.remove(&shard);
-                if was_active && shard != origin {
-                    changes
-                        .retirements
-                        .extend(self.retire(shard, origin, source));
-                }
-            }
-        }
         self.cancel_deferred(source);
-        for &shard in receivers.keys().filter(|&&shard| shard != origin) {
-            changes
-                .installs
-                .extend(self.prepare_demand(source, origin, shard, offers.clone()));
+        let previous = self.demand.remove(&source);
+        let next = installed.map(|(origin, offers)| {
+            let destinations = destinations
+                .filter(|&destination| destination != origin)
+                .collect();
+            (
+                WorkerDemand {
+                    origin,
+                    destinations,
+                },
+                offers,
+            )
+        });
+        if let Some(previous) = previous {
+            for destination in previous.destinations {
+                if next.as_ref().is_none_or(|(next, _)| {
+                    previous.origin != next.origin || !next.destinations.contains(&destination)
+                }) {
+                    changes
+                        .retirements
+                        .extend(self.retire(destination, previous.origin, source));
+                }
+            }
         }
-        if !receivers.is_empty() {
-            self.demand
-                .insert(source, WorkerDemand { origin, receivers });
+        if let Some((next, offers)) = next {
+            for &destination in &next.destinations {
+                changes.installs.extend(self.prepare_demand(
+                    source,
+                    next.origin,
+                    destination,
+                    offers.clone(),
+                ));
+            }
+            if !next.destinations.is_empty() {
+                self.demand.insert(source, next);
+            }
         }
         changes
     }
@@ -312,6 +303,7 @@ impl FabricWorkers {
                     control: control.clone(),
                     encoding,
                     emission,
+                    confirmed: false,
                 },
             );
         Some((route, control))
@@ -351,37 +343,73 @@ impl FabricWorkers {
         &mut self,
         shard: ShardId,
         retired: &WorkerMediaRetirement,
-    ) -> Vec<PublicationKey> {
+    ) -> Option<WorkerMediaRetired> {
         if (shard != retired.binding.origin && shard != retired.binding.destination)
             || !retired.cutoff.is_drained()
         {
-            return Vec::new();
+            return None;
         }
         let std::collections::hash_map::Entry::Occupied(mut entry) =
             self.holders.entry(retired.publisher)
         else {
-            return Vec::new();
+            return None;
         };
         let holders = entry.get_mut();
-        if holders
-            .lifetimes
-            .get(&retired.cutoff.id())
-            .is_none_or(|holder| {
-                holder.relation != retired.binding || !holder.cutoff.same_lifetime(&retired.cutoff)
-            })
-        {
-            return Vec::new();
+        let id = retired.cutoff.id();
+        let holder = holders.lifetimes.get(&id)?;
+        if holder.relation != retired.binding || !holder.cutoff.same_lifetime(&retired.cutoff) {
+            return None;
         }
-        holders.lifetimes.remove(&retired.cutoff.id());
+        holders.lifetimes.remove(&id);
         let mut retry: Vec<_> = std::mem::take(&mut holders.deferred).into_iter().collect();
         if holders.lifetimes.is_empty() {
             entry.remove();
         }
         retry.sort_unstable_by_key(|key| (*key.as_bytes(), key.kind()));
-        retry
+        Some(WorkerMediaRetired {
+            publisher: retired.publisher,
+            relation: retired.binding,
+            id,
+            retry,
+        })
     }
 
-    pub(super) fn accepts_install(&self, receipt: &WorkerMediaInstallReceipt) -> bool {
+    pub(super) fn observe_install(
+        &mut self,
+        shard: ShardId,
+        receipt: &WorkerMediaInstallReceipt,
+    ) -> Option<WorkerMediaProgress> {
+        if receipt.shard() != shard || !self.accepts_install(receipt) {
+            return None;
+        }
+        match (receipt.installed, receipt.side) {
+            (true, WorkerMediaOwner::Sender) if !receipt.cutoff.is_active() => self
+                .receiver_install(receipt.binding)
+                .map(WorkerMediaProgress::PrepareReceiver),
+            (true, WorkerMediaOwner::Receiver) if receipt.cutoff.is_active() => {
+                let binding = self
+                    .bindings
+                    .get_mut(&receiver_key(receipt.binding))?
+                    .get_mut(&receipt.binding.incarnation)?;
+                if binding.confirmed {
+                    return None;
+                }
+                binding.confirmed = true;
+                Some(WorkerMediaProgress::Active {
+                    publisher: binding.publisher,
+                    relation: binding.relation,
+                    id: receipt.cutoff.id(),
+                })
+            }
+            (false, side) if side != WorkerMediaOwner::Sender || !receipt.cutoff.has_sender() => {
+                self.rollback_pending(receipt)
+                    .map(WorkerMediaProgress::Fence)
+            }
+            _ => None,
+        }
+    }
+
+    fn accepts_install(&self, receipt: &WorkerMediaInstallReceipt) -> bool {
         self.bindings
             .get(&receiver_key(receipt.binding))
             .and_then(|by_source| by_source.get(&receipt.binding.incarnation))
@@ -391,10 +419,7 @@ impl FabricWorkers {
             })
     }
 
-    pub(super) fn receiver_install(
-        &self,
-        relation: WorkerMediaRelation,
-    ) -> Option<WorkerMediaInstall> {
+    fn receiver_install(&self, relation: WorkerMediaRelation) -> Option<WorkerMediaInstall> {
         let binding = self
             .bindings
             .get(&receiver_key(relation))?
@@ -414,7 +439,7 @@ impl FabricWorkers {
         })
     }
 
-    pub(super) fn rollback_pending(
+    fn rollback_pending(
         &mut self,
         receipt: &WorkerMediaInstallReceipt,
     ) -> Option<WorkerMediaRetirement> {
@@ -488,11 +513,11 @@ impl FabricWorkers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{entity::TrackKind, route::fabric::WorkerMediaOwner};
+    use crate::entity::TrackKind;
     use std::num::NonZeroUsize;
 
     #[test]
-    fn installed_source_joins_retained_receivers_until_the_last_reason_is_withdrawn() {
+    fn exact_worker_receipts_activate_once_until_destination_withdrawal() {
         let (mesh, _inboxes) = MediaMesh::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
         let mut workers = FabricWorkers::new(mesh, vec![0, 0]);
         let publisher = ConnectionId::new();
@@ -502,23 +527,12 @@ mod tests {
         };
         let origin = ShardId::new(0);
         let destination = ShardId::new(1);
-        let first = ConnectionId::new();
-        let second = ConnectionId::new();
-        let update = |receiver_changes| ReceiverUpdate {
-            source,
-            receiver_changes,
-            remote_demand_change: None,
-        };
-        let admit = update(vec![
-            ReceiverChange::Install(first),
-            ReceiverChange::Install(second),
-        ]);
         assert!(
             workers
                 .reconcile_demand(
                     source,
                     Some((origin, MediaOffers::new())),
-                    [(destination, &admit)].into_iter()
+                    std::iter::once(destination)
                 )
                 .is_empty()
         );
@@ -531,30 +545,47 @@ mod tests {
             policy: MediaPolicy::Unsequenced,
         });
         let installed = Some((origin, offers));
-        let staged = workers.reconcile_demand(source, installed.clone(), std::iter::empty());
-        let [WorkerMediaInstall::Sender { control, .. }] = staged.installs.as_slice() else {
-            panic!("retained receiver reasons should share one sender install");
+        let staged =
+            workers.reconcile_demand(source, installed.clone(), std::iter::once(destination));
+        let [
+            WorkerMediaInstall::Sender {
+                binding, control, ..
+            },
+        ] = staged.installs.as_slice()
+        else {
+            panic!("the available media offer must prepare one exact sender");
         };
         assert_eq!(staged.installs[0].shard(), origin);
-        let remove = update(vec![ReceiverChange::Withdraw(first)]);
-        let remaining = workers.reconcile_demand(
-            source,
-            installed.clone(),
-            [(destination, &remove)].into_iter(),
-        );
+        let remaining =
+            workers.reconcile_demand(source, installed.clone(), std::iter::once(destination));
         let [WorkerMediaInstall::Sender { control: same, .. }] = remaining.installs.as_slice()
         else {
-            panic!("withdrawing one receiver must leave the other receiver's binding live");
+            panic!("unchanged destination demand must retain the binding");
         };
         assert!(same.cutoff.same_lifetime(&control.cutoff));
         assert!(same.cutoff.is_live());
 
-        let remove = update(vec![ReceiverChange::Withdraw(second)]);
-        let retired = workers.reconcile_demand(
-            source,
-            installed.clone(),
-            [(destination, &remove)].into_iter(),
-        );
+        let mut receipt = WorkerMediaInstallReceipt {
+            binding: *binding,
+            cutoff: control.cutoff.clone(),
+            side: WorkerMediaOwner::Sender,
+            installed: true,
+        };
+        assert!(control.cutoff.sender_installed());
+        assert!(workers.observe_install(destination, &receipt).is_none());
+        assert!(matches!(
+            workers.observe_install(origin, &receipt),
+            Some(WorkerMediaProgress::PrepareReceiver(_))
+        ));
+        receipt.side = WorkerMediaOwner::Receiver;
+        assert!(workers.observe_install(destination, &receipt).is_none());
+        assert!(control.cutoff.receiver_installed());
+        assert!(matches!(workers.observe_install(destination, &receipt),
+            Some(WorkerMediaProgress::Active { publisher: owner, relation, id })
+            if owner == publisher && relation == *binding && id == control.cutoff.id()));
+        assert!(workers.observe_install(destination, &receipt).is_none());
+
+        let retired = workers.reconcile_demand(source, installed.clone(), std::iter::empty());
         assert!(retired.installs.is_empty());
         let [retirement] = retired.retirements.as_slice() else {
             panic!("last receiver withdrawal must retire the binding");
@@ -565,9 +596,10 @@ mod tests {
         );
         assert!(retirement.cutoff.same_lifetime(&control.cutoff));
         assert!(!control.cutoff.is_live());
+        assert!(workers.observe_install(destination, &receipt).is_none());
         assert!(
             workers
-                .reconcile_demand(source, installed, [(destination, &remove)].into_iter())
+                .reconcile_demand(source, installed, std::iter::empty())
                 .is_empty()
         );
     }
@@ -661,16 +693,23 @@ mod tests {
                 .cutoff
                 .confirm_owner_drained(WorkerMediaOwner::Sender)
         );
-        workers.observe_drained(relation.origin, &retired);
+        assert!(workers.observe_drained(relation.origin, &retired).is_none());
         assert_eq!(workers.holders(publisher).unwrap().len(), 2);
         assert!(
             retired
                 .cutoff
                 .confirm_owner_drained(WorkerMediaOwner::Receiver)
         );
-        workers.observe_drained(ShardId::new(2), &retired);
+        assert!(workers.observe_drained(ShardId::new(2), &retired).is_none());
         assert_eq!(workers.holders(publisher).unwrap().len(), 2);
-        workers.observe_drained(relation.destination, &retired);
+        let event = workers
+            .observe_drained(relation.destination, &retired)
+            .unwrap();
+        assert_eq!(
+            (event.publisher, event.relation, event.id),
+            (publisher, relation, first.cutoff.id())
+        );
+        assert!(workers.observe_drained(relation.origin, &retired).is_none());
         let holders = workers.holders(publisher).unwrap();
         assert_eq!(holders.len(), 1);
         let next_holder = holders.get(&next.cutoff.id()).unwrap();

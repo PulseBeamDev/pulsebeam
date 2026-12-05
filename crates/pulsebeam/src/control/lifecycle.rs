@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     num::NonZeroUsize,
 };
 
@@ -9,17 +9,21 @@ use vstd::prelude::*;
 
 use crate::{
     control::{
-        link::{Endpoint, EndpointChange, EndpointRole},
+        fabric_bindings::{
+            AdmittedPublication, AuthorizedGrantee, FabricBindings, PublicationDemandChanges,
+            WanTransitLease,
+        },
+        fabric_interests::FabricInterests,
         permissions::{ResourcePermissions, SubscriptionSelector},
         registry::RoomRegistry,
-        topology::{NamedTrack, Subscriber, TrackAncestry, TrackTopology},
+        topology::{NamedTrack, PublicationCatalog, Subscriber, TrackAncestry},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     id::ShardId,
     participant::ParticipantEffect,
-    route::fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
-    shard_update::{PublicationHolder, PublicationSource, ReceiverChange, ReceiverUpdate},
-    track::{Track, TrackSelector},
+    route::fabric::{RtpSourceEncoding, local::Emission},
+    shard_update::PublicationSource,
+    track::{Track, TrackFilter, TrackSelector},
 };
 
 verus! {
@@ -40,7 +44,7 @@ pub(super) struct SelectorPage {
     pub(super) empty_confirmed: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoundParticipantLocation {
     shard: ShardId,
     participant: ParticipantId,
@@ -81,117 +85,12 @@ impl BoundParticipantLocation {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct TrackDestination {
-    local_publisher: Option<ConnectionId>,
-    wan_transit: bool,
-    remote_receiver_demand: bool,
-}
-
-fn link_endpoint(identity: TrackAncestry, shard: ShardId, role: EndpointRole) -> Endpoint {
-    Endpoint {
-        shard,
-        room: identity.room_id,
-        publication: identity.publication_id,
-        role,
-    }
-}
-
-#[derive(Default)]
-struct SourceDeliveries(HashMap<TrackAncestry, Vec<(ShardId, TrackDestination)>>);
-
-impl SourceDeliveries {
-    fn reserve(&mut self, identity: TrackAncestry, shard: ShardId) -> bool {
-        let deliveries = self.0.entry(identity).or_default();
-        let Err(position) = deliveries.binary_search_by_key(&shard, |&(shard, _)| shard) else {
-            return false;
-        };
-        deliveries.insert(position, (shard, TrackDestination::default()));
-        true
-    }
-
-    fn get(&self, key: &(TrackAncestry, ShardId)) -> Option<&TrackDestination> {
-        let deliveries = self.0.get(&key.0)?;
-        let position = deliveries
-            .binary_search_by_key(&key.1, |&(shard, _)| shard)
-            .ok()?;
-        deliveries.get(position).map(|(_, delivery)| delivery)
-    }
-
-    fn get_mut(&mut self, key: &(TrackAncestry, ShardId)) -> Option<&mut TrackDestination> {
-        let deliveries = self.0.get_mut(&key.0)?;
-        let position = deliveries
-            .binary_search_by_key(&key.1, |&(shard, _)| shard)
-            .ok()?;
-        deliveries.get_mut(position).map(|(_, delivery)| delivery)
-    }
-
-    fn contains_key(&self, key: &(TrackAncestry, ShardId)) -> bool {
-        self.get(key).is_some()
-    }
-
-    fn for_source(
-        &self,
-        identity: TrackAncestry,
-    ) -> impl Iterator<Item = (ShardId, TrackDestination)> + '_ {
-        self.0.get(&identity).into_iter().flatten().copied()
-    }
-
-    fn remove(&mut self, key: &(TrackAncestry, ShardId)) {
-        let std::collections::hash_map::Entry::Occupied(mut source) = self.0.entry(key.0) else {
-            return;
-        };
-        if let Ok(position) = source
-            .get()
-            .binary_search_by_key(&key.1, |&(shard, _)| shard)
-        {
-            source.get_mut().remove(position);
-        }
-        if source.get().is_empty() {
-            source.remove();
-        }
-    }
-
-    fn remove_source(&mut self, identity: TrackAncestry) {
-        self.0.remove(&identity);
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.0.values().map(Vec::len).sum()
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
 pub(super) struct ParticipantSignal {
     pub shard: ShardId,
     pub connection: ConnectionId,
-    pub residence: Option<PublicationHolder>,
     #[cfg(test)]
     pub participant: ParticipantId,
     pub effect: ParticipantEffect,
-}
-
-pub(super) struct FeedbackDemand {
-    pub shard: ShardId,
-    pub target: Endpoint,
-    pub source: PublicationSource,
-}
-
-#[derive(Default)]
-pub(super) struct PublicationDemandChanges {
-    pub local_source: Option<(ProjectRoomKey, PublicationSource)>,
-    pub ended_sources: Vec<PublicationSource>,
-    pub receiver_demand: Vec<(ShardId, ReceiverUpdate)>,
-    pub wan_transit: Vec<(ShardId, crate::shard_update::WanTransitDemand)>,
-    pub link_endpoints: Vec<EndpointChange>,
-    pub feedback: Vec<FeedbackDemand>,
-    pub local_ends: Vec<(ShardId, PublicationSource)>,
-    pub mirror_ends: Vec<PublicationHolder>,
 }
 
 pub(crate) struct TrackLifecycleOutcome {
@@ -210,90 +109,20 @@ impl TrackLifecycleOutcome {
     }
 
     pub(super) fn affected_shards(&self) -> impl Iterator<Item = ShardId> + '_ {
-        let demand = &self.demand;
         self.signals
             .iter()
             .map(|signal| signal.shard)
-            .chain(demand.receiver_demand.iter().map(|(shard, _)| *shard))
-            .chain(demand.wan_transit.iter().map(|(shard, _)| *shard))
-            .chain(demand.link_endpoints.iter().map(|change| change.shard()))
-            .chain(demand.feedback.iter().map(|feedback| feedback.shard))
-            .chain(demand.local_ends.iter().map(|(shard, _)| *shard))
-            .chain(demand.mirror_ends.iter().map(|holder| holder.shard))
+            .chain(self.demand.affected_shards())
     }
 
-    fn transit(&mut self, shard: ShardId, source: PublicationSource, enabled: bool) {
-        self.demand.wan_transit.push((
-            shard,
-            crate::shard_update::WanTransitDemand { source, enabled },
-        ));
-    }
-
-    fn endpoint(&mut self, change: EndpointChange) {
-        self.demand.link_endpoints.push(change);
-    }
-
-    fn receivers(&mut self, shard: ShardId, update: ReceiverUpdate) {
-        if !update.is_empty() {
-            self.demand.receiver_demand.push((shard, update));
-        }
-    }
-
-    fn participant(
-        &mut self,
-        location: BoundParticipantLocation,
-        effect: ParticipantEffect,
-        residence: Option<PublicationHolder>,
-    ) {
+    fn participant(&mut self, location: BoundParticipantLocation, effect: ParticipantEffect) {
         self.signals.push(ParticipantSignal {
             shard: location.shard,
             connection: location.connection,
-            residence,
             #[cfg(test)]
             participant: location.participant,
             effect,
         });
-    }
-}
-
-struct DesiredTrackState {
-    track: Track,
-    origin: Option<BoundParticipantLocation>,
-    transit: Option<ShardId>,
-    candidates: HashSet<Subscriber>,
-    bindings: HashSet<Subscriber>,
-    locations: HashMap<Subscriber, BoundParticipantLocation>,
-}
-
-impl DesiredTrackState {
-    fn candidate_remote_shards(&self) -> Vec<ShardId> {
-        let mut shards = self
-            .candidates
-            .iter()
-            .filter_map(|participant| self.locations.get(participant))
-            .map(|location| location.shard)
-            .chain(self.transit)
-            .filter(|shard| self.origin.is_none_or(|origin| *shard != origin.shard))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        shards.sort_by_key(|shard| shard.index());
-        shards
-    }
-
-    fn active_remote_shards(&self) -> Vec<ShardId> {
-        let mut shards = self
-            .bindings
-            .iter()
-            .filter_map(|participant| self.locations.get(participant))
-            .map(|location| location.shard)
-            .chain(self.transit)
-            .filter(|shard| self.origin.is_none_or(|origin| *shard != origin.shard))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        shards.sort_by_key(|shard| shard.index());
-        shards
     }
 }
 
@@ -333,23 +162,16 @@ fn same_ingress_track(existing: &Track, offered: &Track) -> bool {
         })
 }
 
-pub(super) struct AcceptedOrderedReadiness {
-    pub(super) previous: Option<ShardDataReady>,
-}
-
 pub(crate) struct TrackLifecycle {
-    topology: TrackTopology,
+    catalog: PublicationCatalog,
+    pub(super) interests: FabricInterests,
     ingress: HashMap<TrackAncestry, pulsebeam_link::NetworkId>,
-    transit: HashMap<TrackAncestry, ShardId>,
     routed_ingress: HashMap<TrackAncestry, RoutedIngress>,
     local_rtp_sources: HashMap<
         TrackAncestry,
         arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
     >,
-    placements: SourceDeliveries,
-    ordered_receivers: HashMap<ConnectionId, HashMap<u64, ShardDataReady>>,
-    candidates: HashMap<TrackAncestry, HashSet<Subscriber>>,
-    bindings: HashMap<TrackAncestry, HashSet<Subscriber>>,
+    distribution: FabricBindings,
     // Removal effects still need the applied endpoint after its subscription is gone.
     locations: HashMap<TrackAncestry, HashMap<Subscriber, BoundParticipantLocation>>,
     generation: u64,
@@ -358,15 +180,12 @@ pub(crate) struct TrackLifecycle {
 impl TrackLifecycle {
     pub(crate) fn new() -> Self {
         Self {
-            topology: TrackTopology::default(),
+            catalog: PublicationCatalog::default(),
+            interests: FabricInterests::default(),
             ingress: HashMap::new(),
-            transit: HashMap::new(),
             routed_ingress: HashMap::new(),
             local_rtp_sources: HashMap::new(),
-            placements: SourceDeliveries::default(),
-            ordered_receivers: HashMap::new(),
-            candidates: HashMap::new(),
-            bindings: HashMap::new(),
+            distribution: FabricBindings::default(),
             locations: HashMap::new(),
             generation: 0,
         }
@@ -382,6 +201,30 @@ impl TrackLifecycle {
         self.generation
     }
 
+    fn register_source(&mut self, track: Track) -> Option<TrackAncestry> {
+        self.interests
+            .publish(&track)
+            .then(|| self.catalog.publish(track))
+    }
+
+    fn unregister_source(&mut self, identity: TrackAncestry) -> Option<Track> {
+        let removed = self.catalog.unpublish(identity)?;
+        self.interests.unpublish(&removed);
+        Some(removed)
+    }
+
+    fn matching_tracks(&self, room: ProjectRoomKey, selector: &TrackFilter) -> Vec<TrackAncestry> {
+        self.interests
+            .matching_sources(room, selector)
+            .into_iter()
+            .filter_map(|source| {
+                self.catalog
+                    .source(room, source)
+                    .map(TrackAncestry::from_track)
+            })
+            .collect()
+    }
+
     pub(crate) fn publish(
         &mut self,
         track: Track,
@@ -391,7 +234,7 @@ impl TrackLifecycle {
         let meta = track.meta();
         Self::bound_publisher(meta, registry)?;
         let connection = meta.connection_id;
-        let identity = self.topology.publish(track)?;
+        let identity = self.register_source(track)?;
         crate::log::publication_event(
             identity.room_id.project,
             connection,
@@ -399,75 +242,6 @@ impl TrackLifecycle {
             None,
         );
         Some(self.reconcile(identity, registry, now))
-    }
-
-    pub(super) fn record_ordered_receiver(
-        &mut self,
-        source_room: ProjectRoomKey,
-        ready: ShardDataReady,
-    ) -> Option<AcceptedOrderedReadiness> {
-        if !self.ordered_receiver_is_desired(source_room, ready) {
-            return None;
-        }
-        let receivers = self
-            .ordered_receivers
-            .entry(ready.receiver.connection)
-            .or_default();
-        if receivers.get(&ready.reference).is_some_and(|previous| {
-            *previous == ready || previous.receiver.branch > ready.receiver.branch
-        }) {
-            return None;
-        }
-        Some(AcceptedOrderedReadiness {
-            previous: receivers.insert(ready.reference, ready),
-        })
-    }
-
-    pub(super) fn ordered_receiver_is_desired(
-        &self,
-        source_room: ProjectRoomKey,
-        ready: ShardDataReady,
-    ) -> bool {
-        self.topology.owned_reference_enabled(
-            source_room,
-            Subscriber::Connection(ready.receiver.connection),
-            ready.reference,
-            ready.binding.publication,
-        )
-    }
-
-    pub(super) fn ordered_receivers(
-        &self,
-        connection: ConnectionId,
-    ) -> impl Iterator<Item = ShardDataReady> + '_ {
-        self.ordered_receivers
-            .get(&connection)
-            .into_iter()
-            .flat_map(|by_ref| by_ref.values().copied())
-    }
-
-    pub(super) fn withdraw_ordered_receiver(
-        &mut self,
-        connection: ConnectionId,
-        reference: u64,
-    ) -> Option<ShardDataReady> {
-        let receivers = self.ordered_receivers.get_mut(&connection)?;
-        let previous = receivers.remove(&reference);
-        if receivers.is_empty() {
-            self.ordered_receivers.remove(&connection);
-        }
-        previous
-    }
-
-    pub(super) fn withdraw_ordered_connection(
-        &mut self,
-        connection: ConnectionId,
-    ) -> Vec<ShardDataReady> {
-        self.ordered_receivers
-            .remove(&connection)
-            .into_iter()
-            .flat_map(HashMap::into_values)
-            .collect()
     }
 
     pub(super) fn set_local_rtp_source(
@@ -486,7 +260,7 @@ impl TrackLifecycle {
             publisher: meta.origin,
             publication_id: meta.id,
         };
-        let track = self.topology.track(identity)?;
+        let track = self.catalog.track(identity)?;
         let compatible = match track.kind() {
             TrackKind::Audio => emission.profile() == Profile::Opus,
             TrackKind::Video => emission.profile().is_video(),
@@ -535,13 +309,13 @@ impl TrackLifecycle {
             && routed.receivers.is_some()
             && self.ingress.get(&identity) == Some(&peer)
             && self
-                .topology
+                .catalog
                 .track(identity)
                 .is_some_and(|existing| same_ingress_track(existing, &track))
         {
             routed.receivers = None;
         } else {
-            self.topology.publish(track)?;
+            self.register_source(track)?;
             self.ingress.insert(identity, peer);
         }
         Some(self.reconcile(identity, registry, now))
@@ -574,7 +348,7 @@ impl TrackLifecycle {
         {
             return self.withdraw_routed_ingress(residence, registry, now);
         }
-        let scoped = if let Some(existing) = self.topology.track(identity) {
+        let scoped = if let Some(existing) = self.catalog.track(identity) {
             if self.ingress.get(&identity) != Some(&peer) || !same_ingress_track(existing, &track) {
                 return None;
             }
@@ -582,7 +356,7 @@ impl TrackLifecycle {
                 .get(&identity)
                 .is_some_and(|routed| routed.receivers.is_some())
         } else {
-            self.topology.publish(track)?;
+            self.register_source(track)?;
             self.ingress.insert(identity, peer);
             true
         };
@@ -610,7 +384,7 @@ impl TrackLifecycle {
         (self.routed_ingress.contains_key(&identity)
             && self.ingress.get(&identity) == Some(&residence.peer)
             && self
-                .topology
+                .catalog
                 .track(identity)
                 .is_some_and(|track| PublicationSource::from(track) == residence.source))
         .then_some(identity)
@@ -641,17 +415,18 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         publication: PublicationKey,
     ) -> bool {
-        self.topology
-            .source(room, publication)
-            .is_some_and(|track| {
-                self.routed_ingress
-                    .contains_key(&TrackAncestry::from_track(track))
-            })
+        self.catalog.source(room, publication).is_some_and(|track| {
+            self.routed_ingress
+                .contains_key(&TrackAncestry::from_track(track))
+        })
     }
 
     fn routed_visible(&self, identity: TrackAncestry, subscriber: Option<ConnectionId>) -> bool {
-        self.routed_ingress
-            .get(&identity)
+        Self::route_allows(self.routed_ingress.get(&identity), subscriber)
+    }
+
+    fn route_allows(routed: Option<&RoutedIngress>, subscriber: Option<ConnectionId>) -> bool {
+        routed
             .and_then(|routed| routed.receivers.as_ref())
             .is_none_or(|receivers| {
                 subscriber.is_some_and(|connection| receivers.contains(&connection))
@@ -662,59 +437,49 @@ impl TrackLifecycle {
         self.routed_ingress
             .get(&identity)
             .and_then(|routed| routed.transit)
-            .or_else(|| self.transit.get(&identity).copied())
+            .or_else(|| {
+                self.distribution.transit_shard(WanTransitLease {
+                    room: identity.room_id,
+                    source: PublicationSource::from(self.catalog.track(identity)?),
+                    upstream: *self.ingress.get(&identity)?,
+                })
+            })
     }
 
-    /// Add or remove a shard demand for an already authorized network source.
-    /// Transit uses the normal child receipt path without inventing a subscriber.
-    pub(super) fn set_wan_transit(
+    pub(super) fn apply_wan_transit_lease(
         &mut self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        upstream: pulsebeam_link::NetworkId,
+        lease: WanTransitLease,
         shard: Option<ShardId>,
         registry: &RoomRegistry,
         now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
-        let identity = TrackAncestry::from_track(self.topology.source(room, publication)?);
-        if self.routed_ingress.contains_key(&identity)
-            || self.ingress.get(&identity) != Some(&upstream)
-            || self.transit.get(&identity).copied() == shard
+        let track = self.catalog.source(lease.room, lease.source.publication)?;
+        let identity = TrackAncestry::from_track(track);
+        if PublicationSource::from(track) != lease.source
+            || self.routed_ingress.contains_key(&identity)
+            || self.ingress.get(&identity) != Some(&lease.upstream)
+            || !self.distribution.set_transit(
+                lease,
+                shard,
+                super::controller::peer_ownership::relay::LIMIT,
+            )
         {
             return None;
-        }
-        if let Some(shard) = shard {
-            if self.transit.len() >= super::controller::peer_ownership::relay::LIMIT
-                && !self.transit.contains_key(&identity)
-            {
-                return None;
-            }
-            self.transit.insert(identity, shard);
-        } else {
-            self.transit.remove(&identity);
         }
         Some(self.reconcile(identity, registry, now))
     }
 
-    pub(super) fn wan_transit_demands(
-        &self,
-    ) -> impl Iterator<Item = (ProjectRoomKey, PublicationKey, pulsebeam_link::NetworkId)> + '_
-    {
-        self.transit.keys().filter_map(|identity| {
-            Some((
-                identity.room_id,
-                identity.publication_id,
-                *self.ingress.get(identity)?,
-            ))
-        })
+    pub(super) fn wan_transit_demands(&self) -> impl Iterator<Item = WanTransitLease> + '_ {
+        self.distribution.transit_leases()
     }
 
     pub(super) fn ingress_sources(
         &self,
         endpoint: EndpointKey,
     ) -> impl Iterator<Item = (&Track, pulsebeam_link::NetworkId)> {
-        self.topology
-            .sources_by_publisher(endpoint)
+        self.interests
+            .published_by(endpoint)
+            .filter_map(move |source| self.catalog.source(endpoint.room, source))
             .filter_map(move |track| {
                 let identity = TrackAncestry::from_track(track);
                 if self
@@ -733,7 +498,7 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         publication: PublicationKey,
     ) -> Option<pulsebeam_link::NetworkId> {
-        let track = self.topology.source(room, publication)?;
+        let track = self.catalog.source(room, publication)?;
         self.ingress.get(&TrackAncestry::from_track(track)).copied()
     }
 
@@ -750,7 +515,7 @@ impl TrackLifecycle {
             publication_id,
         };
 
-        if !self.topology.contains(identity) {
+        if !self.catalog.contains(identity) {
             return None;
         }
 
@@ -758,9 +523,8 @@ impl TrackLifecycle {
         self.stage_track_removal(identity, registry, &mut outcome);
 
         self.local_rtp_sources.remove(&identity);
-        self.transit.remove(&identity);
         self.routed_ingress.remove(&identity);
-        let removed = self.topology.unpublish(identity);
+        let removed = self.unregister_source(identity);
         debug_assert!(
             removed.is_some(),
             "published track disappeared during unpublish"
@@ -776,7 +540,6 @@ impl TrackLifecycle {
                 Some("unpublished"),
             );
         }
-        self.release_placements(identity);
         Some(outcome)
     }
 
@@ -794,7 +557,9 @@ impl TrackLifecycle {
             publisher,
             publication_id,
         };
-        let _ = self.topology.activate(identity, subscriber);
+        if self.catalog.contains(identity) {
+            self.interests.activate(identity, subscriber);
+        }
         self.reconcile(identity, registry, now)
     }
 
@@ -812,7 +577,9 @@ impl TrackLifecycle {
             publisher,
             publication_id,
         };
-        let _ = self.topology.deactivate(identity, subscriber);
+        if self.catalog.contains(identity) {
+            self.interests.deactivate(identity, subscriber);
+        }
         self.reconcile(identity, registry, now)
     }
 
@@ -826,9 +593,9 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
-        let identities = self.topology.matching_tracks(room_id, &selector.0);
+        let identities = self.matching_tracks(room_id, &selector.0);
         let _ = self
-            .topology
+            .interests
             .subscribe(room_id, subscriber, selector, selection);
         self.reconcile_all(identities, registry, now)
     }
@@ -842,9 +609,9 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
-        let identities = self.topology.matching_tracks(room_id, &selector.0);
+        let identities = self.matching_tracks(room_id, &selector.0);
         if self
-            .topology
+            .interests
             .remove_matching(room_id, subscriber, selector)
             .is_none()
         {
@@ -854,23 +621,23 @@ impl TrackLifecycle {
     }
 
     pub(super) fn catalog_version(&self) -> u64 {
-        self.topology.catalog_version()
+        self.catalog.catalog_version()
     }
 
     pub(super) fn enabled_exact_subscribers(
         &self,
         track: &Track,
     ) -> impl Iterator<Item = ConnectionId> + '_ {
-        self.topology
+        self.interests
             .enabled_exact_subscribers(track.meta().room, track.id())
     }
 
     pub(super) fn has_local_subscriber(&self, room: ProjectRoomKey) -> bool {
-        self.topology.has_local_subscriber(room)
+        self.interests.has_local_subscriber(room)
     }
 
     pub(super) fn room_catalog_version(&self, room: ProjectRoomKey) -> u64 {
-        self.topology.room_catalog_version(room)
+        self.catalog.room_catalog_version(room)
     }
 
     pub(super) fn publisher_sources(
@@ -879,12 +646,12 @@ impl TrackLifecycle {
         publisher: ParticipantId,
         connection: ConnectionId,
     ) -> impl Iterator<Item = &Track> {
-        self.topology.publisher_sources(room, publisher, connection)
+        self.catalog.publisher_sources(room, publisher, connection)
     }
 
     #[cfg(test)]
     pub(super) fn sources_in_room(&self, room_id: ProjectRoomKey) -> impl Iterator<Item = &Track> {
-        self.topology.sources_in_room(room_id)
+        self.catalog.sources_in_room(room_id)
     }
 
     pub(super) fn source_exact(
@@ -892,7 +659,7 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         publication: PublicationKey,
     ) -> Option<&Track> {
-        self.topology.source(room, publication)
+        self.catalog.source(room, publication)
     }
 
     pub(crate) fn network_source(
@@ -901,7 +668,7 @@ impl TrackLifecycle {
         track: PublicationKey,
         registry: &RoomRegistry,
     ) -> Option<ShardId> {
-        let source = self.topology.source(room_id, track)?;
+        let source = self.catalog.source(room_id, track)?;
         if self
             .ingress
             .contains_key(&TrackAncestry::from_track(source))
@@ -909,6 +676,14 @@ impl TrackLifecycle {
             return None;
         }
         Some(Self::bound_publisher(source.meta(), registry)?.shard_id)
+    }
+
+    pub(super) fn worker_destinations(
+        &self,
+        room: ProjectRoomKey,
+        source: PublicationSource,
+    ) -> impl Iterator<Item = ShardId> + '_ {
+        self.distribution.worker_destinations(room, source)
     }
 
     pub(super) fn worker_media_offers(
@@ -994,35 +769,6 @@ impl TrackLifecycle {
         ))
     }
 
-    pub(crate) fn allows_network_reverse(
-        &self,
-        room: ProjectRoomKey,
-        track: PublicationKey,
-        shard: ShardId,
-        registry: &RoomRegistry,
-    ) -> bool {
-        self.network_source(room, track, registry)
-            .is_some_and(|origin| origin != shard)
-            && self
-                .topology
-                .source(room, track)
-                .is_some_and(crate::track::Track::requires_reverse_route)
-    }
-
-    pub(super) fn authorizes_ingress_reverse(
-        &self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        peer: pulsebeam_link::NetworkId,
-    ) -> bool {
-        self.topology
-            .source(room, publication)
-            .is_some_and(|track| {
-                self.ingress.get(&TrackAncestry::from_track(track)) == Some(&peer)
-                    && track.requires_reverse_route()
-            })
-    }
-
     pub(crate) fn source_by_address<'a>(
         &'a self,
         source_room: ProjectRoomKey,
@@ -1052,7 +798,7 @@ impl TrackLifecycle {
             return None;
         }
         let mut sources = Vec::new();
-        let next = self.topology.scan_named_sources(
+        let next = self.interests.scan_named_sources(
             project,
             selector,
             after,
@@ -1107,7 +853,7 @@ impl TrackLifecycle {
         let mut matched = None;
         let mut empty = true;
         let mut last = None;
-        let next = self.topology.scan_named_sources(
+        let next = self.interests.scan_named_sources(
             project,
             SubscriptionSelector {
                 project: Component::Literal(project),
@@ -1208,26 +954,28 @@ impl TrackLifecycle {
         local: Option<&super::registry::ParticipantMeta>,
         subscriber: Option<ConnectionId>,
     ) -> Option<&Track> {
-        let sources = self.topology.exact_named_sources(
-            endpoint.room,
-            endpoint.participant,
+        let name = NamedTrack {
+            room: endpoint.room.room,
+            participant: endpoint.participant,
             kind,
-            track_id,
-        )?;
-        source_selection::select(sources.map(|track| {
-            let identity = TrackAncestry::from_track(track);
-            let routed = self.ingress.contains_key(&identity);
-            let scope = match local {
-                Some(local) => source_selection::Scope::Local {
-                    materialized: local.materialized,
-                    current_connection: track.meta().connection_id == local.connection_id,
-                },
-                None => source_selection::Scope::Remote {
-                    visible: self.routed_visible(identity, subscriber),
-                },
-            };
-            (track, routed, scope)
-        }))
+            track: track_id,
+        };
+        self.interests
+            .select_named(endpoint.room.project, name, |id| {
+                let track = self.catalog.source(endpoint.room, id)?;
+                let identity = TrackAncestry::from_track(track);
+                let routed = self.ingress.contains_key(&identity);
+                let scope = match local {
+                    Some(local) => source_selection::Scope::Local {
+                        materialized: local.materialized,
+                        current_connection: track.meta().connection_id == local.connection_id,
+                    },
+                    None => source_selection::Scope::Remote {
+                        visible: self.routed_visible(identity, subscriber),
+                    },
+                };
+                Some((track, routed, scope))
+            })
     }
 
     pub(crate) fn source_for_connection(
@@ -1241,7 +989,7 @@ impl TrackLifecycle {
         if !receiver.materialized || source_room.project != receiver.scope.project {
             return None;
         }
-        let source = self.topology.source(source_room, track)?;
+        let source = self.catalog.source(source_room, track)?;
         let meta = source.meta();
         if meta.connection_id == subscriber {
             return None;
@@ -1295,10 +1043,9 @@ impl TrackLifecycle {
         {
             return Vec::new();
         }
-        let identities = self
-            .topology
-            .matching_tracks(request.source_room, &TrackSelector::track(request.track).0);
-        if !self.topology.set_owned_scoped(
+        let identities =
+            self.matching_tracks(request.source_room, &TrackSelector::track(request.track).0);
+        if !self.interests.set_owned_scoped(
             request.source_room,
             Subscriber::Connection(connection),
             request.reference,
@@ -1338,12 +1085,10 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
-        let Some(subscription) = self.topology.remove_owned(room_id, subscriber, reference) else {
+        let Some(subscription) = self.interests.remove_owned(room_id, subscriber, reference) else {
             return Vec::new();
         };
-        let identities = self
-            .topology
-            .matching_tracks(room_id, &subscription.selector);
+        let identities = self.matching_tracks(room_id, &subscription.selector);
         self.reconcile_all(identities, registry, now)
     }
 
@@ -1377,12 +1122,12 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
-        let topology = &self.topology;
+        let catalog = &self.catalog;
         let retiring = endpoint
             .zip(connection)
             .into_iter()
             .flat_map(|(endpoint, connection)| {
-                topology.publisher_sources(endpoint.room, endpoint.participant, connection)
+                catalog.publisher_sources(endpoint.room, endpoint.participant, connection)
             })
             .map(TrackAncestry::from_track)
             .filter(|identity| !self.ingress.contains_key(identity))
@@ -1398,19 +1143,23 @@ impl TrackLifecycle {
         }
 
         let mut affected = HashSet::new();
+        let catalog = &self.catalog;
         for subscriber in endpoint
             .map(Subscriber::Joined)
             .into_iter()
             .chain(connection.map(Subscriber::Connection))
         {
-            self.topology.remove_subscriber(subscriber, |source| {
-                affected.insert(source);
-            });
+            self.interests
+                .remove_subscriber(subscriber, |room, publication| {
+                    if let Some(track) = catalog.source(room, publication) {
+                        affected.insert(TrackAncestry::from_track(track));
+                    }
+                });
         }
 
         for identity in retiring {
             self.local_rtp_sources.remove(&identity);
-            let removed = self.topology.unpublish(identity);
+            let removed = self.unregister_source(identity);
             debug_assert!(removed.is_some());
             if let Some(track) = removed {
                 let meta = track.meta();
@@ -1421,10 +1170,9 @@ impl TrackLifecycle {
                     Some("connection_ended"),
                 );
             }
-            self.release_placements(identity);
         }
 
-        affected.retain(|identity| self.topology.contains(*identity));
+        affected.retain(|identity| self.catalog.contains(*identity));
         outcomes.extend(self.reconcile_all(affected, registry, now));
         outcomes
     }
@@ -1448,88 +1196,58 @@ impl TrackLifecycle {
         _now: Instant,
     ) -> TrackLifecycleOutcome {
         let mut outcome = TrackLifecycleOutcome::new(self.next_generation());
-        if !self.ingress.contains_key(&identity) {
-            outcome.demand.local_source = self
-                .topology
-                .track(identity)
-                .map(|track| (identity.room_id, PublicationSource::from(track)));
-            if self.local_origin(identity, registry).is_none() {
+        let Some(track) = self.catalog.track(identity) else {
+            return outcome;
+        };
+        let source = PublicationSource::from(track);
+        let ingress = self.ingress.get(&identity).copied();
+        let origin = self.local_origin(identity, registry);
+        if ingress.is_none() {
+            outcome.demand.local_source = Some((identity.room_id, source));
+            if origin.is_none() {
                 return outcome;
             }
         }
-        let desired = self.desired_state(identity, registry);
-
-        let initializing = desired
-            .candidate_remote_shards()
-            .into_iter()
-            .chain(desired.origin.map(|origin| origin.shard))
-            .filter(|&shard| self.placements.reserve(identity, shard))
-            .collect::<BTreeSet<_>>();
-
-        let previous_receivers = self.held_receivers(identity);
-        let mut receiver_changes = Self::receiver_changes(&previous_receivers, &desired);
-        self.stage_participant_transitions(identity, &desired, registry, &mut outcome);
-        self.reconcile_remote_residency(
-            identity,
-            &desired,
-            &previous_receivers,
-            &mut receiver_changes,
-            &mut outcome,
-        );
-        self.stage_active_views(
-            identity,
-            &desired,
-            &initializing,
-            receiver_changes,
-            &mut outcome,
-        );
-
-        self.candidates.insert(identity, desired.candidates);
-        self.bindings.insert(identity, desired.bindings);
-        self.locations.insert(identity, desired.locations);
-        #[cfg(debug_assertions)]
-        self.assert_committed_track(identity, registry);
-        outcome
-    }
-
-    #[cfg(debug_assertions)]
-    #[allow(
-        clippy::expect_used,
-        reason = "a completed reconciliation retains the published track and its bound participants"
-    )]
-    fn assert_committed_track(&self, identity: TrackAncestry, registry: &RoomRegistry) {
-        let candidates = self
-            .candidates
-            .get(&identity)
-            .expect("committed candidates");
-        let bindings = self.bindings.get(&identity).expect("committed bindings");
-        debug_assert!(
-            bindings.is_subset(candidates),
-            "bindings must be candidates"
-        );
-        debug_assert!(!candidates.contains(&Subscriber::Joined(EndpointKey {
+        let routed = self.routed_ingress.get(&identity);
+        let transit = self.transit_shard(identity).filter(|_| origin.is_none());
+        let publisher = registry.get_endpoint(EndpointKey {
             room: identity.room_id,
             participant: identity.publisher,
-        })));
-        let origin = self
-            .local_origin(identity, registry)
-            .map(|origin| origin.shard);
-        let mut candidate_shards = origin.into_iter().collect::<HashSet<_>>();
-        if let Some(shard) = self.transit_shard(identity) {
-            debug_assert!(origin.is_none());
-            candidate_shards.insert(shard);
-        }
-        for participant in candidates {
-            let location = BoundParticipantLocation::for_subscriber(registry, *participant)
-                .expect("retained candidate must remain bound in its admitted room");
-            candidate_shards.insert(location.shard);
-        }
-        for shard in candidate_shards {
-            debug_assert!(
-                self.placements.contains_key(&(identity, shard)),
-                "committed candidate shard must retain its placement"
+        });
+        let (published, candidates) = self.distribution.reconcile(
+            identity,
+            AdmittedPublication {
+                room: identity.room_id,
+                source,
+                ingress,
+                origin: origin.map(|origin| origin.shard),
+                feedback: track.requires_reverse_route(),
+                transit,
+            },
+            &self.interests,
+            |subscriber| {
+                Self::authorize_grantee(
+                    track,
+                    origin.is_some(),
+                    routed,
+                    publisher,
+                    subscriber,
+                    registry,
+                )
+            },
+            &mut outcome.demand,
+        );
+        self.stage_participant_transitions(identity, track, &candidates, registry, &mut outcome);
+        if published && let Some(origin) = origin {
+            outcome.participant(
+                origin,
+                ParticipantEffect::TrackPublished {
+                    publication_id: identity.publication_id,
+                },
             );
         }
+        self.locations.insert(identity, candidates);
+        outcome
     }
 
     fn bound_publisher<'a>(
@@ -1551,113 +1269,75 @@ impl TrackLifecycle {
         if self.ingress.contains_key(&identity) {
             return None;
         }
-        let track = self.topology.track(identity)?;
+        let track = self.catalog.track(identity)?;
         BoundParticipantLocation::new(
             identity.publisher,
             Self::bound_publisher(track.meta(), registry)?,
         )
     }
 
-    #[allow(
-        clippy::expect_used,
-        reason = "reconciliation targets a retained publication"
-    )]
-    fn desired_state(&self, identity: TrackAncestry, registry: &RoomRegistry) -> DesiredTrackState {
-        let track = self
-            .topology
-            .track(identity)
-            .expect("reconcile must target a published track")
-            .clone();
-        let origin = self.local_origin(identity, registry);
-
-        let publisher_meta = registry.get_endpoint(EndpointKey {
-            room: identity.room_id,
-            participant: identity.publisher,
-        });
-        let publisher = Some(identity.publisher.as_str());
-        let mut locations = HashMap::new();
-        let candidates = self
-            .topology
-            .candidate_subscribers(identity)
-            .filter_map(|subscriber| {
-                let location = BoundParticipantLocation::for_subscriber(registry, subscriber)?;
-                if location.connection
-                    == origin.map_or_else(|| track.meta().connection_id, |origin| origin.connection)
-                    || origin.is_none() && publisher_meta.is_some()
-                    || !self.routed_visible(identity, Some(location.connection))
-                {
-                    return None;
-                }
-                let meta = registry.get_incarnation(location.participant, location.connection)?;
-                if meta.scope.project != identity.room_id.project {
-                    return None;
-                }
-                let allowed = meta.authorization.as_ref().map_or_else(
-                    || {
-                        origin.is_some()
-                            && meta.profile == super::controller::SignalingProtocol::State
-                    },
-                    |lease| {
-                        if meta.scope.joined_room() == Some(identity.room_id) {
-                            lease.permissions().allows_source(
-                                pulsebeam_core::auth::grants::Action::Subscribe,
-                                publisher,
-                                &track,
-                            )
-                        } else {
-                            (origin.is_none()
-                                || publisher_meta
-                                    .is_some_and(|source| source.authorization.is_some()))
-                                && lease.permissions().allows_source_at_room(
-                                    pulsebeam_core::auth::grants::Action::Subscribe,
-                                    identity.room_id.room.as_str(),
-                                    publisher,
-                                    &track,
-                                )
-                        }
-                    },
-                );
-                if !allowed {
-                    return None;
-                }
-                locations.insert(subscriber, location);
-                Some(subscriber)
-            })
-            .collect::<HashSet<_>>();
-
-        let bindings = self
-            .topology
-            .active_subscribers(identity)
-            .filter(|participant| candidates.contains(participant))
-            .collect::<HashSet<_>>();
-
-        DesiredTrackState {
-            track,
-            origin,
-            transit: self.transit_shard(identity).filter(|_| origin.is_none()),
-            candidates,
-            bindings,
-            locations,
+    fn authorize_grantee(
+        track: &Track,
+        local: bool,
+        routed: Option<&RoutedIngress>,
+        publisher: Option<&super::registry::ParticipantMeta>,
+        subscriber: Subscriber,
+        registry: &RoomRegistry,
+    ) -> Option<AuthorizedGrantee<BoundParticipantLocation>> {
+        let source = track.meta();
+        let location = BoundParticipantLocation::for_subscriber(registry, subscriber)?;
+        if !local && publisher.is_some() || !Self::route_allows(routed, Some(location.connection)) {
+            return None;
         }
+        let meta = registry.get_incarnation(location.participant, location.connection)?;
+        if meta.scope.project != source.room.project {
+            return None;
+        }
+        let allowed = meta.authorization.as_ref().map_or_else(
+            || local && meta.profile == super::controller::SignalingProtocol::State,
+            |lease| {
+                use pulsebeam_core::auth::grants::Action;
+                let publisher_name = Some(source.origin.as_str());
+                if meta.scope.joined_room() == Some(source.room) {
+                    lease
+                        .permissions()
+                        .allows_source(Action::Subscribe, publisher_name, track)
+                } else {
+                    (!local || publisher.is_some_and(|source| source.authorization.is_some()))
+                        && lease.permissions().allows_source_at_room(
+                            Action::Subscribe,
+                            source.room.room.as_str(),
+                            publisher_name,
+                            track,
+                        )
+                }
+            },
+        );
+        allowed.then_some(AuthorizedGrantee {
+            connection: location.connection,
+            owner: location.shard,
+            projection: location,
+        })
     }
 
     fn stage_participant_transitions(
         &self,
         identity: TrackAncestry,
-        desired: &DesiredTrackState,
+        track: &Track,
+        candidates: &HashMap<Subscriber, BoundParticipantLocation>,
         registry: &RoomRegistry,
         outcome: &mut TrackLifecycleOutcome,
     ) {
-        let previous_candidates = self.candidates.get(&identity).cloned().unwrap_or_default();
         let previous = self.locations.get(&identity);
-        let mut removed_candidates = previous_candidates
-            .difference(&desired.candidates)
-            .copied()
+        let mut removed_candidates = previous
+            .into_iter()
+            .flatten()
+            .filter(|&(subscriber, location)| candidates.get(subscriber) != Some(location))
+            .map(|(&subscriber, _)| subscriber)
             .collect::<Vec<_>>();
         removed_candidates.sort();
         for participant in removed_candidates {
-            self.stage_track_effect(
-                identity,
+            Self::stage_track_effect(
                 previous.and_then(|locations| locations.get(&participant)),
                 registry,
                 outcome,
@@ -1669,289 +1349,27 @@ impl TrackLifecycle {
         }
 
         // Establish candidate state before activating it.
-        let mut added_candidates = desired
-            .candidates
-            .difference(&previous_candidates)
-            .copied()
+        let mut added_candidates = candidates
+            .iter()
+            .filter(|&(subscriber, location)| {
+                previous.and_then(|known| known.get(subscriber)) != Some(location)
+            })
+            .map(|(&subscriber, _)| subscriber)
             .collect::<Vec<_>>();
         added_candidates.sort();
         for participant in added_candidates {
-            self.stage_track_effect(
-                identity,
-                desired.locations.get(&participant),
+            Self::stage_track_effect(
+                candidates.get(&participant),
                 registry,
                 outcome,
                 ParticipantEffect::TrackCandidateAdded {
-                    track: Box::new(desired.track.clone()),
+                    track: Box::new(track.clone()),
                 },
             );
         }
-    }
-
-    fn reconcile_remote_residency(
-        &mut self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        previous_receivers: &BTreeSet<(ShardId, ConnectionId)>,
-        receiver_changes: &mut HashMap<ShardId, Vec<ReceiverChange>>,
-        outcome: &mut TrackLifecycleOutcome,
-    ) {
-        let candidate_shards = desired.candidate_remote_shards();
-        let ingress = self.ingress.get(&identity).copied();
-        let (previous_shards, active_shards) = if ingress.is_some() {
-            (
-                previous_receivers
-                    .iter()
-                    .map(|&(shard, _)| shard)
-                    .collect::<HashSet<_>>(),
-                desired.active_remote_shards(),
-            )
-        } else {
-            (HashSet::new(), Vec::new())
-        };
-        let destinations =
-            self.remote_destinations(identity, desired.origin.map(|origin| origin.shard));
-
-        for (shard, destination) in destinations {
-            if !candidate_shards.contains(&shard) {
-                let changes = receiver_changes.remove(&shard).unwrap_or_default();
-                self.stage_shard_withdrawal(identity, shard, destination, changes, outcome);
-                self.placements.remove(&(identity, shard));
-                continue;
-            }
-            if let Some(peer) = ingress {
-                let was_active = previous_shards.contains(&shard) || destination.wan_transit;
-                let active = active_shards.contains(&shard);
-                if was_active != active {
-                    let endpoint = link_endpoint(identity, shard, EndpointRole::Ingress(peer));
-                    outcome.endpoint(if active {
-                        EndpointChange::Install(endpoint)
-                    } else {
-                        EndpointChange::Withdraw(endpoint)
-                    });
-                }
-            }
-        }
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "active views are staged only after their origin and remote placements are reserved"
-    )]
-    fn stage_origin_view(
-        &mut self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        initializing: bool,
-        remote_receiver_demand: bool,
-        receiver_changes: Vec<ReceiverChange>,
-        outcome: &mut TrackLifecycleOutcome,
-    ) -> Option<Endpoint> {
-        let origin = desired.origin?;
-        let placement = self
-            .placements
-            .get(&(identity, origin.shard))
-            .copied()
-            .expect("origin placement must exist before staging its track view");
-        let feedback = desired
-            .track
-            .requires_reverse_route()
-            .then(|| link_endpoint(identity, origin.shard, EndpointRole::Feedback));
-        if initializing && let Some(endpoint) = feedback {
-            outcome.endpoint(EndpointChange::Install(endpoint));
-        }
-
-        outcome.receivers(
-            origin.shard,
-            ReceiverUpdate {
-                source: PublicationSource::from(&desired.track),
-                receiver_changes,
-                remote_demand_change: (placement.remote_receiver_demand != remote_receiver_demand)
-                    .then_some(remote_receiver_demand),
-            },
-        );
-        let destination =
-            self.reconcile_transit(identity, origin.shard, origin.connection, false, outcome);
-        destination.local_publisher = Some(origin.connection);
-        destination.remote_receiver_demand = remote_receiver_demand;
-
-        if initializing {
-            if let Some(target) = feedback {
-                outcome.demand.feedback.push(FeedbackDemand {
-                    shard: origin.shard,
-                    target,
-                    source: PublicationSource::from(&desired.track),
-                });
-            }
-            outcome.participant(
-                origin,
-                ParticipantEffect::TrackPublished {
-                    publication_id: identity.publication_id,
-                },
-                None,
-            );
-        }
-        feedback
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "candidate placements are reserved before staging"
-    )]
-    fn stage_active_views(
-        &mut self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        initializing: &BTreeSet<ShardId>,
-        mut receiver_changes: HashMap<ShardId, Vec<ReceiverChange>>,
-        outcome: &mut TrackLifecycleOutcome,
-    ) {
-        let active = desired.active_remote_shards();
-        let feedback = desired.origin.and_then(|origin| {
-            self.stage_origin_view(
-                identity,
-                desired,
-                initializing.contains(&origin.shard),
-                !active.is_empty(),
-                receiver_changes.remove(&origin.shard).unwrap_or_default(),
-                outcome,
-            )
-        });
-        let source = PublicationSource::from(&desired.track);
-        for shard in desired.candidate_remote_shards() {
-            outcome.receivers(
-                shard,
-                ReceiverUpdate {
-                    source,
-                    receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
-                    remote_demand_change: None,
-                },
-            );
-            self.reconcile_transit(
-                identity,
-                shard,
-                desired.track.meta().connection_id,
-                desired.transit == Some(shard),
-                outcome,
-            );
-            if initializing.contains(&shard)
-                && let Some(target) = feedback
-            {
-                outcome.demand.feedback.push(FeedbackDemand {
-                    shard,
-                    target,
-                    source,
-                });
-            }
-        }
-    }
-
-    fn held_receivers(&self, identity: TrackAncestry) -> BTreeSet<(ShardId, ConnectionId)> {
-        let locations = self.locations.get(&identity);
-        self.bindings
-            .get(&identity)
-            .into_iter()
-            .flatten()
-            .filter_map(|subscriber| locations?.get(subscriber))
-            .map(|location| (location.shard, location.connection))
-            .collect()
-    }
-
-    fn receiver_changes(
-        previous: &BTreeSet<(ShardId, ConnectionId)>,
-        desired: &DesiredTrackState,
-    ) -> HashMap<ShardId, Vec<ReceiverChange>> {
-        let next: BTreeSet<_> = desired
-            .bindings
-            .iter()
-            .filter_map(|subscriber| desired.locations.get(subscriber))
-            .map(|location| (location.shard, location.connection))
-            .collect();
-        let mut changes: HashMap<_, Vec<_>> = HashMap::new();
-        for &(shard, connection) in previous.difference(&next) {
-            changes
-                .entry(shard)
-                .or_default()
-                .push(ReceiverChange::Withdraw(connection));
-        }
-        for &(shard, connection) in next.difference(previous) {
-            changes
-                .entry(shard)
-                .or_default()
-                .push(ReceiverChange::Install(connection));
-        }
-        changes
-    }
-
-    fn stage_shard_withdrawal(
-        &self,
-        identity: TrackAncestry,
-        shard: ShardId,
-        destination: TrackDestination,
-        receiver_changes: Vec<ReceiverChange>,
-        outcome: &mut TrackLifecycleOutcome,
-    ) {
-        debug_assert!(
-            receiver_changes
-                .iter()
-                .all(|change| matches!(change, ReceiverChange::Withdraw(_)))
-        );
-        let Some(track) = self.topology.track(identity) else {
-            debug_assert!(
-                false,
-                "withdrawing a delivery requires its issued publication"
-            );
-            return;
-        };
-        let source = PublicationSource::from(track);
-        let role = if destination.local_publisher.is_some() {
-            track
-                .requires_reverse_route()
-                .then_some(EndpointRole::Feedback)
-        } else if destination.wan_transit || !receiver_changes.is_empty() {
-            self.ingress
-                .get(&identity)
-                .copied()
-                .map(EndpointRole::Ingress)
-        } else {
-            None
-        };
-        outcome.receivers(
-            shard,
-            ReceiverUpdate {
-                source,
-                receiver_changes,
-                remote_demand_change: destination.remote_receiver_demand.then_some(false),
-            },
-        );
-        if destination.wan_transit {
-            outcome.transit(shard, source, false);
-        }
-        if let Some(role) = role {
-            outcome.endpoint(EndpointChange::Withdraw(link_endpoint(
-                identity, shard, role,
-            )));
-        }
-        if let Some(publisher) = destination.local_publisher {
-            outcome.demand.local_ends.push((
-                shard,
-                PublicationSource {
-                    publication: identity.publication_id,
-                    publisher,
-                },
-            ));
-            return;
-        }
-        outcome.demand.mirror_ends.push(PublicationHolder {
-            shard,
-            publication: source.publication,
-            publisher: source.publisher,
-        });
     }
 
     fn stage_track_effect(
-        &self,
-        identity: TrackAncestry,
         location: Option<&BoundParticipantLocation>,
         registry: &RoomRegistry,
         outcome: &mut TrackLifecycleOutcome,
@@ -1966,34 +1384,7 @@ impl TrackLifecycle {
         }) else {
             return;
         };
-        let participant = location.participant;
-        let requires_placement = matches!(effect, ParticipantEffect::TrackCandidateAdded { .. });
-        if !self.placements.contains_key(&(identity, location.shard)) {
-            if requires_placement {
-                debug_assert!(
-                    false,
-                    "a live lifecycle participant must have a track placement: identity={identity:?} participant={participant:?} shard={:?} effect={effect:?}",
-                    location.shard,
-                );
-            }
-            return;
-        }
-
-        let residence = match &effect {
-            ParticipantEffect::TrackCandidateAdded { track }
-                if self
-                    .local_origin(identity, registry)
-                    .is_none_or(|origin| origin.shard != location.shard) =>
-            {
-                Some(PublicationHolder {
-                    shard: location.shard,
-                    publication: track.id(),
-                    publisher: track.meta().connection_id,
-                })
-            }
-            _ => None,
-        };
-        outcome.participant(location, effect, residence);
+        outcome.participant(location, effect);
     }
 
     fn stage_track_removal(
@@ -2002,20 +1393,18 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         outcome: &mut TrackLifecycleOutcome,
     ) {
-        if !self.ingress.contains_key(&identity)
-            && let Some(track) = self.topology.track(identity)
-        {
-            outcome
-                .demand
-                .ended_sources
-                .push(PublicationSource::from(track));
+        let Some(track) = self.catalog.track(identity) else {
+            return;
+        };
+        let source = PublicationSource::from(track);
+        if !self.ingress.contains_key(&identity) {
+            outcome.demand.ended_sources.push(source);
         }
-        let held_receivers = self.held_receivers(identity);
+        let released_origin =
+            self.distribution
+                .withdraw(identity.room_id, source, &mut outcome.demand);
         let locations = self.locations.remove(&identity).unwrap_or_default();
-        self.bindings.remove(&identity);
-        let candidates = self.candidates.remove(&identity).unwrap_or_default();
-
-        let mut candidates = candidates.into_iter().collect::<Vec<_>>();
+        let mut candidates = locations.keys().copied().collect::<Vec<_>>();
         candidates.sort();
         for participant in candidates {
             let location = locations.get(&participant);
@@ -2034,8 +1423,7 @@ impl TrackLifecycle {
                     Some("source_ended"),
                 );
             }
-            self.stage_track_effect(
-                identity,
+            Self::stage_track_effect(
                 location,
                 registry,
                 outcome,
@@ -2047,76 +1435,15 @@ impl TrackLifecycle {
         }
 
         if let Some(origin) = self.local_origin(identity, registry)
-            && self.placements.contains_key(&(identity, origin.shard))
+            && released_origin == Some(origin.shard)
         {
             outcome.participant(
                 origin,
                 ParticipantEffect::TrackUnpublished {
                     publication_id: identity.publication_id,
                 },
-                None,
             );
         }
-
-        let mut receiver_changes: HashMap<_, Vec<_>> = HashMap::new();
-        for (shard, connection) in held_receivers {
-            receiver_changes
-                .entry(shard)
-                .or_default()
-                .push(ReceiverChange::Withdraw(connection));
-        }
-        for (shard, destination) in self.placements.for_source(identity) {
-            let changes = receiver_changes.remove(&shard).unwrap_or_default();
-            self.stage_shard_withdrawal(identity, shard, destination, changes, outcome);
-        }
-    }
-
-    fn release_placements(&mut self, identity: TrackAncestry) {
-        debug_assert!(!self.topology.contains(identity));
-        self.placements.remove_source(identity);
-        self.candidates.remove(&identity);
-        self.bindings.remove(&identity);
-    }
-
-    fn remote_destinations(
-        &self,
-        identity: TrackAncestry,
-        origin_shard: Option<ShardId>,
-    ) -> Vec<(ShardId, TrackDestination)> {
-        self.placements
-            .for_source(identity)
-            .filter(|(shard, _)| Some(*shard) != origin_shard)
-            .collect()
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "residency is changed only for a placement reserved by this lifecycle"
-    )]
-    fn reconcile_transit(
-        &mut self,
-        identity: TrackAncestry,
-        shard: ShardId,
-        publisher: ConnectionId,
-        transit: bool,
-        outcome: &mut TrackLifecycleOutcome,
-    ) -> &mut TrackDestination {
-        let destination = self
-            .placements
-            .get_mut(&(identity, shard))
-            .expect("track destination disappeared during reconciliation");
-        if destination.wan_transit != transit {
-            destination.wan_transit = transit;
-            outcome.transit(
-                shard,
-                PublicationSource {
-                    publication: identity.publication_id,
-                    publisher,
-                },
-                transit,
-            );
-        }
-        destination
     }
 }
 
@@ -2125,6 +1452,7 @@ mod tests {
     use super::*;
     use crate::{
         entity::{RoomId, TrackKind},
+        shard_update::{ReceiverChange, ReceiverUpdate},
         track::{DataLane, SelectionPolicy, Topic, TrackMeta},
     };
 
@@ -2246,33 +1574,18 @@ mod tests {
             .collect()
     }
 
-    fn forward_install_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Option<Endpoint> {
-        endpoint_install_on(outcome, shard, |role| {
-            matches!(role, EndpointRole::Ingress(_))
-        })
-    }
-
-    fn reverse_install_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Option<Endpoint> {
-        endpoint_install_on(outcome, shard, |role| role == EndpointRole::Feedback)
-    }
-
-    fn endpoint_install_on(
-        outcome: &TrackLifecycleOutcome,
-        shard: usize,
-        role: impl Fn(EndpointRole) -> bool,
-    ) -> Option<Endpoint> {
+    fn has_ingress_demand(outcome: &TrackLifecycleOutcome, shard: usize) -> bool {
         outcome
             .demand
-            .link_endpoints
+            .ingress
             .iter()
-            .find_map(|change| match *change {
-                EndpointChange::Install(endpoint)
-                    if endpoint.shard == ShardId::new(shard) && role(endpoint.role) =>
-                {
-                    Some(endpoint)
-                }
-                _ => None,
-            })
+            .any(|demand| demand.shard == ShardId::new(shard))
+    }
+
+    fn has_publisher_feedback(outcome: &TrackLifecycleOutcome, shard: usize) -> bool {
+        outcome.demand.feedback.iter().any(|demand| {
+            demand.consumer == ShardId::new(shard) && demand.publisher.origin == demand.consumer
+        })
     }
 
     fn published_track_id(outcome: &TrackLifecycleOutcome) -> Option<PublicationKey> {
@@ -2285,105 +1598,76 @@ mod tests {
             })
     }
 
-    fn destination(
+    fn catalog_candidates(
         lifecycle: &TrackLifecycle,
         identity: TrackAncestry,
-        shard: usize,
-    ) -> TrackDestination {
-        *lifecycle
-            .placements
-            .get(&(identity, ShardId::new(shard)))
-            .expect("destination placement must exist")
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "bindings must be candidates")]
-    fn committed_track_rejects_a_binding_without_a_candidate() {
-        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
+    ) -> HashSet<Subscriber> {
         lifecycle
-            .bindings
-            .get_mut(&identity)
-            .unwrap()
-            .insert(Subscriber::Joined(endpoint(2, 1)));
-        lifecycle.assert_committed_track(identity, &registry);
+            .locations
+            .get(&identity)
+            .into_iter()
+            .flat_map(|locations| locations.keys().copied())
+            .collect()
     }
 
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "committed candidate shard must retain its placement")]
-    fn committed_track_rejects_a_missing_origin_placement() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        lifecycle.placements.remove(&(identity, ShardId::new(0)));
-        lifecycle.assert_committed_track(identity, &registry);
+    fn granted_subscribers(
+        lifecycle: &TrackLifecycle,
+        identity: TrackAncestry,
+    ) -> HashSet<Subscriber> {
+        let Some(track) = lifecycle.catalog.track(identity) else {
+            return HashSet::new();
+        };
+        let source = PublicationSource::from(track);
+        lifecycle
+            .locations
+            .get(&identity)
+            .into_iter()
+            .flatten()
+            .filter_map(|(&subscriber, location)| {
+                lifecycle
+                    .distribution
+                    .admits(
+                        identity.room_id,
+                        source,
+                        location.shard,
+                        location.connection,
+                    )
+                    .then_some(subscriber)
+            })
+            .collect()
+    }
+
+    fn residence(
+        lifecycle: &TrackLifecycle,
+        identity: TrackAncestry,
+        shard: ShardId,
+    ) -> Option<Option<ConnectionId>> {
+        let source = PublicationSource::from(lifecycle.catalog.track(identity)?);
+        lifecycle
+            .distribution
+            .residence(identity.room_id, source, shard)
     }
 
     fn assert_internal_invariants(lifecycle: &TrackLifecycle, registry: &RoomRegistry) {
-        for (identity, bindings) in &lifecycle.bindings {
-            let candidates = lifecycle
-                .candidates
-                .get(identity)
-                .expect("binding state must have candidate state");
-            assert!(
-                bindings.is_subset(candidates),
-                "bindings must be candidates"
+        let mut destinations = HashSet::new();
+        for identity in lifecycle.catalog.identities() {
+            let origin = lifecycle.local_origin(identity, registry).unwrap();
+            assert_eq!(
+                residence(lifecycle, identity, origin.shard),
+                Some(Some(origin.connection))
             );
-        }
-
-        for (identity, candidates) in &lifecycle.candidates {
-            for participant in candidates {
-                let location = BoundParticipantLocation::for_subscriber(registry, *participant)
-                    .expect("retained candidate must remain bound in its admitted room");
-                assert!(
-                    lifecycle
-                        .placements
-                        .contains_key(&(*identity, location.shard)),
-                    "every retained candidate shard must have a placement"
-                );
+            destinations.insert((identity, origin.shard));
+            let candidates = &catalog_candidates(lifecycle, identity);
+            assert!(granted_subscribers(lifecycle, identity).is_subset(candidates));
+            for &subscriber in candidates {
+                let location =
+                    BoundParticipantLocation::for_subscriber(registry, subscriber).unwrap();
+                let local = (location.shard == origin.shard).then_some(origin.connection);
+                assert_eq!(residence(lifecycle, identity, location.shard), Some(local));
+                destinations.insert((identity, location.shard));
             }
         }
-
-        for ((identity, shard), destination) in
-            lifecycle
-                .placements
-                .0
-                .iter()
-                .flat_map(|(identity, shards)| {
-                    shards
-                        .iter()
-                        .map(move |(shard, destination)| ((identity, shard), destination))
-                })
-        {
-            assert!(
-                lifecycle.topology.contains(*identity),
-                "placements must only be retained for published tracks"
-            );
-            let origin =
-                BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
-                    .expect("published track must retain a bound publisher");
-            if *shard == origin.shard {
-                assert_eq!(destination.local_publisher, Some(origin.connection));
-            } else {
-                let has_candidate = lifecycle.candidates[identity].iter().any(|participant| {
-                    BoundParticipantLocation::for_subscriber(registry, *participant)
-                        .is_some_and(|location| location.shard == *shard)
-                });
-                assert!(has_candidate, "every remote delivery must have a candidate");
-                assert!(destination.local_publisher.is_none());
-            }
-        }
-
-        for identity in lifecycle.topology.identities() {
-            let origin =
-                BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
-                    .expect("published track must retain a bound publisher");
-            assert!(
-                lifecycle.placements.contains_key(&(identity, origin.shard)),
-                "published track must retain its origin placement"
-            );
-        }
+        assert_eq!(lifecycle.distribution.residence_count(), destinations.len());
     }
 
     fn local_track(
@@ -2439,15 +1723,11 @@ mod tests {
         let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::Published]);
-        assert_eq!(lifecycle.placements.len(), 1);
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
+        assert_eq!(lifecycle.distribution.residence_count(), 1);
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
+        assert!(granted_subscribers(&lifecycle, identity).is_empty());
 
-        assert!(
-            lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(0)))
-        );
+        assert!(residence(&lifecycle, identity, ShardId::new(0)).is_some());
         assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
         assert!(published_track_id(&outcome).is_some());
         assert!(receiver_updates_on(&outcome, 0).is_empty());
@@ -2473,8 +1753,8 @@ mod tests {
             vec![EffectKind::CandidateAdded, EffectKind::Published]
         );
         assert_eq!(receiver_updates_on(&outcome, 0), [identity.publication_id]);
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
+        assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
+        assert!(granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2497,10 +1777,10 @@ mod tests {
 
         assert_eq!(effect_kinds(&outcome), [EffectKind::CandidateAdded]);
         assert_eq!(receiver_updates_on(&outcome, 0), [identity.publication_id]);
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert!(forward_install_on(&outcome, 0).is_none());
-        assert_eq!(lifecycle.placements.len(), 1);
+        assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
+        assert!(granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
+        assert!(!has_ingress_demand(&outcome, 0));
+        assert_eq!(lifecycle.distribution.residence_count(), 1);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2521,8 +1801,8 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(effect_kinds(&subscribe), vec![EffectKind::CandidateAdded]);
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
+        assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
+        assert!(!granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
 
         let activate = lifecycle.activate(
             room(1),
@@ -2534,7 +1814,7 @@ mod tests {
         );
         assert!(effect_kinds(&activate).is_empty());
         assert_eq!(receiver_updates_on(&activate, 0), [identity.publication_id]);
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
+        assert!(granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
 
         let deactivate = lifecycle.deactivate(
             room(1),
@@ -2546,8 +1826,8 @@ mod tests {
         );
         assert!(effect_kinds(&deactivate).is_empty());
         assert!(withdrew_receivers(&deactivate, 0));
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
+        assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
+        assert!(!granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2563,6 +1843,11 @@ mod tests {
         let mut lifecycle = TrackLifecycle::new();
         let remote = track(TrackKind::Data, 1, 1, "transit");
         let publication = remote.meta().id;
+        let lease = WanTransitLease {
+            room: room(1),
+            source: PublicationSource::from(&remote),
+            upstream,
+        };
         let shard = ShardId::new(0);
         let published = lifecycle
             .publish_ingress(remote, upstream, &registry, now)
@@ -2570,21 +1855,23 @@ mod tests {
         assert!(published.affected_shards().next().is_none());
         assert!(
             lifecycle
-                .set_wan_transit(room(1), publication, unrelated, Some(shard), &registry, now)
+                .apply_wan_transit_lease(
+                    WanTransitLease {
+                        upstream: unrelated,
+                        ..lease
+                    },
+                    Some(shard),
+                    &registry,
+                    now
+                )
                 .is_none()
         );
         let installed = lifecycle
-            .set_wan_transit(room(1), publication, upstream, Some(shard), &registry, now)
+            .apply_wan_transit_lease(lease, Some(shard), &registry, now)
             .unwrap();
-        assert_eq!(
-            forward_install_on(&installed, shard.index()),
-            Some(Endpoint {
-                shard,
-                room: room(1),
-                publication,
-                role: EndpointRole::Ingress(upstream),
-            })
-        );
+        assert!(matches!(installed.demand.ingress.as_slice(), [demand]
+            if demand.shard == shard && demand.room == room(1) && demand.peer == upstream
+                && demand.source.publication == publication && !demand.receivers && demand.transit));
         assert!(
             installed
                 .demand
@@ -2597,7 +1884,7 @@ mod tests {
         assert!(installed.demand.receiver_demand.is_empty());
         assert!(installed.signals.is_empty());
         let retired = lifecycle
-            .set_wan_transit(room(1), publication, upstream, None, &registry, now)
+            .apply_wan_transit_lease(lease, None, &registry, now)
             .unwrap();
         assert!(
             retired
@@ -2609,7 +1896,7 @@ mod tests {
                     && !demand.enabled)
         );
         assert!(
-            matches!(retired.demand.link_endpoints.as_slice(), [EndpointChange::Withdraw(endpoint)] if endpoint.role == EndpointRole::Ingress(upstream) && endpoint.shard == shard && endpoint.publication == publication)
+            matches!(retired.demand.ingress.as_slice(), [demand] if demand.peer == upstream && demand.shard == shard && demand.source.publication == publication && !demand.receivers && !demand.transit)
         );
         assert!(withdrew_mirror(&retired, shard.index()));
     }
@@ -2632,14 +1919,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateAdded]);
-        assert!(forward_install_on(&outcome, 1).is_none());
-        assert!(outcome.signals.iter().any(|signal| {
-            signal.residence.is_some_and(|holder| {
-                holder.shard == ShardId::new(1) && holder.publication == identity.publication_id
-            }) && matches!(signal.effect, ParticipantEffect::TrackCandidateAdded { .. })
-        }));
+        assert!(!has_ingress_demand(&outcome, 1));
+        assert!(matches!(outcome.demand.mirror_installs.as_slice(), [holder]
+            if holder.shard == ShardId::new(1) && holder.publication == identity.publication_id));
         assert!(receiver_updates_on(&outcome, 1).is_empty());
-        assert_eq!(lifecycle.placements.len(), 2);
+        assert_eq!(lifecycle.distribution.residence_count(), 2);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2665,7 +1949,7 @@ mod tests {
             Instant::now(),
         );
 
-        assert!(forward_install_on(&outcome, 1).is_none());
+        assert!(!has_ingress_demand(&outcome, 1));
         assert_eq!(receiver_updates_on(&outcome, 1), [identity.publication_id]);
         let demand_changes = |outcome: &TrackLifecycleOutcome| -> Vec<_> {
             outcome
@@ -2738,7 +2022,7 @@ mod tests {
                 .1
                 .is_empty()
         );
-        let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
+        let meta = lifecycle.catalog.track(identity).unwrap().meta().clone();
         let incarnation = std::num::NonZeroU64::new(27).unwrap();
         let encoding = RtpSourceEncoding {
             primary: 1_u32.into(),
@@ -2852,8 +2136,8 @@ mod tests {
             Instant::now(),
         );
 
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
+        assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
+        assert!(!granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
         assert!(withdrew_receivers(&outcome, 1));
         assert_internal_invariants(&lifecycle, &registry);
     }
@@ -2870,21 +2154,18 @@ mod tests {
             publication.meta_mut().connection_id = connection;
             publication.meta_mut().id = connection.fixture_publication(kind, "network");
             let id = publication.id();
-            assert!(
-                lifecycle
-                    .publish(publication, &registry, Instant::now())
-                    .is_some()
+            let published = lifecycle
+                .publish(publication, &registry, Instant::now())
+                .unwrap();
+            assert_eq!(
+                has_publisher_feedback(&published, 0),
+                kind == TrackKind::Video
             );
             assert_eq!(
                 lifecycle.network_source(room(1), id, &registry),
                 Some(ShardId::new(0))
             );
             assert_eq!(lifecycle.network_source(room(2), id, &registry), None);
-            assert!(!lifecycle.allows_network_reverse(room(1), id, ShardId::new(0), &registry));
-            assert_eq!(
-                lifecycle.allows_network_reverse(room(1), id, ShardId::new(1), &registry),
-                kind == TrackKind::Video
-            );
             assert!(
                 lifecycle
                     .unpublish(
@@ -2995,7 +2276,7 @@ mod tests {
         );
         assert!(
             lifecycle
-                .topology
+                .interests
                 .remove_owned(room(2), Subscriber::Connection(denied_connection), 1)
                 .is_none()
         );
@@ -3021,12 +2302,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateRemoved]);
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
-        assert!(lifecycle.candidates[&identity].is_empty());
+        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
         assert!(!receiver_updates_on(&outcome, 1).contains(&remote_track_id));
         assert!(withdrew_mirror(&outcome, 1));
         assert_internal_invariants(&lifecycle, &registry);
@@ -3122,7 +2399,7 @@ mod tests {
         );
         assert!(
             lifecycle
-                .topology
+                .catalog
                 .source(room(1), identity.publication_id)
                 .is_none()
         );
@@ -3184,11 +2461,7 @@ mod tests {
                     && update.source.publication == identity.publication_id
                     && update.receiver_changes == [ReceiverChange::Withdraw(receiver)])
         );
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
+        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -3213,12 +2486,8 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert!(
-            lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
-        assert_eq!(lifecycle.placements.len(), 2);
+        assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert_eq!(lifecycle.distribution.residence_count(), 2);
 
         let first_remove = lifecycle
             .unsubscribe(
@@ -3232,11 +2501,7 @@ mod tests {
             .unwrap();
         assert!(withdrew_receivers(&first_remove, 1));
         assert!(!withdrew_mirror(&first_remove, 1));
-        assert!(
-            lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
+        assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
 
         let second_remove = lifecycle
             .unsubscribe(
@@ -3250,11 +2515,7 @@ mod tests {
             .unwrap();
         assert!(withdrew_receivers(&second_remove, 1));
         assert!(withdrew_mirror(&second_remove, 1));
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
+        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -3279,16 +2540,8 @@ mod tests {
             Instant::now(),
         );
 
-        assert!(
-            lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
-        assert!(
-            lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(2)))
-        );
+        assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(residence(&lifecycle, identity, ShardId::new(2)).is_some());
 
         let outcome = lifecycle
             .unsubscribe(
@@ -3303,24 +2556,26 @@ mod tests {
 
         assert!(withdrew_receivers(&outcome, 1));
         assert!(!withdrew_receivers(&outcome, 2));
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
-        assert!(
-            lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(2)))
-        );
+        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(residence(&lifecycle, identity, ShardId::new(2)).is_some());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
     fn overlapping_subscriptions_do_not_duplicate_candidate_or_binding_state() {
-        let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
+        let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let exact = TrackSelector::track(identity.publication_id);
+        let source = PublicationSource::from(lifecycle.catalog.track(identity).unwrap());
+        let placements = |lifecycle: &TrackLifecycle| {
+            lifecycle
+                .worker_destinations(room(1), source)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            placements(&lifecycle).is_empty(),
+            "catalog visibility does not install a worker"
+        );
 
         let first = lifecycle
             .subscribe(
@@ -3334,7 +2589,8 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(effect_kinds(&first), [EffectKind::CandidateAdded]);
-        assert_eq!(receiver_updates_on(&first, 0), [identity.publication_id]);
+        assert_eq!(receiver_updates_on(&first, 1), [identity.publication_id]);
+        assert_eq!(placements(&lifecycle), [ShardId::new(1)]);
 
         let second = lifecycle
             .subscribe(
@@ -3348,14 +2604,17 @@ mod tests {
             .pop()
             .unwrap();
         assert!(effect_kinds(&second).is_empty());
+        assert!(receiver_updates_on(&second, 1).is_empty());
+        assert_eq!(placements(&lifecycle), [ShardId::new(1)]);
 
         let remove_exact = lifecycle
             .unsubscribe(room(1), participant(2), exact, &registry, Instant::now())
             .pop()
             .unwrap();
         assert!(effect_kinds(&remove_exact).is_empty());
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
+        assert_eq!(placements(&lifecycle), [ShardId::new(1)]);
+        assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
+        assert!(granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
 
         let remove_last = lifecycle
             .unsubscribe(
@@ -3368,7 +2627,8 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(effect_kinds(&remove_last), [EffectKind::CandidateRemoved]);
-        assert!(withdrew_receivers(&remove_last, 0));
+        assert!(withdrew_receivers(&remove_last, 1));
+        assert!(placements(&lifecycle).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -3518,9 +2778,10 @@ mod tests {
                 now,
             )
             .unwrap();
-        let forward = forward_install_on(&offered, 0).expect("authorized transit installs ingress");
-        assert_eq!(forward.role, EndpointRole::Ingress(peer));
-        assert_eq!(forward.publication, publication);
+        assert!(
+            matches!(offered.demand.ingress.as_slice(), [demand] if demand.peer == peer
+            && demand.source.publication == publication && demand.transit && !demand.receivers)
+        );
         assert!(offered.demand.local_source.is_none());
         assert!(
             lifecycle
@@ -3554,7 +2815,7 @@ mod tests {
         assert!(lifecycle.source_exact(room, publication).is_some());
         assert!(lifecycle.ingress_sources(endpoint).next().is_none());
         assert!(viewer_removed.demand.wan_transit.is_empty());
-        assert!(viewer_removed.demand.link_endpoints.is_empty());
+        assert!(viewer_removed.demand.ingress.is_empty());
         let residence = RoutedIngressResidence {
             endpoint,
             source: PublicationSource {
@@ -3579,17 +2840,10 @@ mod tests {
         let retired = lifecycle
             .withdraw_routed_ingress(residence, &registry, now)
             .unwrap();
-        assert_eq!(
-            retired
-                .demand
-                .link_endpoints
-                .iter()
-                .filter_map(|change| match *change {
-                    EndpointChange::Withdraw(endpoint) => Some(endpoint),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            [forward]
+        assert!(
+            matches!(retired.demand.ingress.as_slice(), [demand] if demand.peer == peer
+            && demand.source == residence.source && demand.shard == ShardId::new(0)
+            && !demand.transit && !demand.receivers)
         );
         assert!(lifecycle.source_exact(room, publication).is_none());
 
@@ -3859,8 +3113,8 @@ mod tests {
             .unwrap();
 
         assert!(effect_kinds(&outcome).is_empty());
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
+        assert!(granted_subscribers(&lifecycle, identity).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -3892,12 +3146,8 @@ mod tests {
             .unwrap();
 
         assert!(effect_kinds(&outcome).is_empty());
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
+        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
         assert_internal_invariants(&lifecycle, &registry);
 
         let connection = registry.get_endpoint(endpoint(2, 2)).unwrap().connection_id;
@@ -3912,8 +3162,14 @@ mod tests {
         let admitted =
             lifecycle.set_owned_subscription(connection, owned(), &registry, Instant::now());
         assert!(!admitted.is_empty());
-        assert_eq!(lifecycle.candidates[&identity], HashSet::from([owner]));
-        assert_eq!(lifecycle.bindings[&identity], HashSet::from([owner]));
+        assert_eq!(
+            catalog_candidates(&lifecycle, identity),
+            HashSet::from([owner])
+        );
+        assert_eq!(
+            granted_subscribers(&lifecycle, identity),
+            HashSet::from([owner])
+        );
         assert_internal_invariants(&lifecycle, &registry);
 
         lifecycle.set_owned_subscription(
@@ -3925,13 +3181,16 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert_eq!(lifecycle.candidates[&identity], HashSet::from([owner]));
-        assert!(lifecycle.bindings[&identity].is_empty());
+        assert_eq!(
+            catalog_candidates(&lifecycle, identity),
+            HashSet::from([owner])
+        );
+        assert!(granted_subscribers(&lifecycle, identity).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
 
         lifecycle.unsubscribe_owned(room(1), owner, 1, &registry, Instant::now());
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
+        assert!(granted_subscribers(&lifecycle, identity).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
 
         lifecycle.set_owned_subscription(connection, owned(), &registry, Instant::now());
@@ -3948,7 +3207,10 @@ mod tests {
                 .iter()
                 .all(|outcome| effect_kinds(outcome).is_empty())
         );
-        assert_eq!(lifecycle.bindings[&identity], HashSet::from([owner]));
+        assert_eq!(
+            granted_subscribers(&lifecycle, identity),
+            HashSet::from([owner])
+        );
         lifecycle.remove_participant(
             EndpointKey {
                 room: room(2),
@@ -3957,8 +3219,8 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
+        assert!(granted_subscribers(&lifecycle, identity).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -3983,12 +3245,8 @@ mod tests {
             .unwrap();
 
         assert!(effect_kinds(&outcome).is_empty());
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
+        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
     }
 
     #[test]
@@ -4009,7 +3267,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(
-                reverse_install_on(&publish, 0).is_some(),
+                has_publisher_feedback(&publish, 0),
                 requires_reverse,
                 "reverse-route installation must match track semantics for {kind:?}"
             );
@@ -4028,7 +3286,7 @@ mod tests {
                 .pop()
                 .unwrap();
             assert!(
-                reverse_install_on(&reconcile, 0).is_none(),
+                !has_publisher_feedback(&reconcile, 0),
                 "reconciliation must not reinstall an already-installed reverse route"
             );
             assert_eq!(lifecycle.catalog_version(), published_version);
@@ -4048,12 +3306,6 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        let requires_reverse = lifecycle
-            .topology
-            .track(identity)
-            .unwrap()
-            .requires_reverse_route();
-
         let outcome = lifecycle
             .unpublish(
                 EndpointKey {
@@ -4072,16 +3324,14 @@ mod tests {
         );
         assert!(withdrew_receivers(&outcome, 0));
         assert!(
-            matches!(outcome.demand.local_ends.as_slice(), [(shard, source)] if *shard == ShardId::new(0) && source.publication == identity.publication_id)
+            matches!(outcome.demand.local_ends.as_slice(), [end] if end.origin == ShardId::new(0)
+                && end.room == room(1) && end.source.publication == identity.publication_id)
         );
-        assert_eq!(
-            matches!(outcome.demand.link_endpoints.as_slice(), [EndpointChange::Withdraw(endpoint)] if endpoint.role == EndpointRole::Feedback),
-            requires_reverse
-        );
-        assert!(!lifecycle.topology.contains(identity));
-        assert!(lifecycle.placements.is_empty());
-        assert!(!lifecycle.candidates.contains_key(&identity));
-        assert!(!lifecycle.bindings.contains_key(&identity));
+        assert!(outcome.demand.feedback.is_empty());
+        assert!(!lifecycle.catalog.contains(identity));
+        assert!(lifecycle.distribution.residence_count() == 0);
+        assert!(!lifecycle.locations.contains_key(&identity));
+        assert!(granted_subscribers(&lifecycle, identity).is_empty());
     }
 
     #[test]
@@ -4124,8 +3374,8 @@ mod tests {
         );
         assert!(withdrew_receivers(&outcome, 1));
         assert!(withdrew_mirror(&outcome, 1));
-        assert!(lifecycle.placements.is_empty());
-        assert!(!lifecycle.topology.contains(identity));
+        assert!(lifecycle.distribution.residence_count() == 0);
+        assert!(!lifecycle.catalog.contains(identity));
     }
 
     #[test]
@@ -4152,13 +3402,9 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert_eq!(effect_kinds(&outcomes[0]), [EffectKind::CandidateRemoved]);
         assert!(withdrew_receivers(&outcomes[0], 1));
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
+        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
+        assert!(granted_subscribers(&lifecycle, identity).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -4213,11 +3459,10 @@ mod tests {
                 publisher,
             }))
         );
-        assert!(!lifecycle.topology.contains(audio));
-        assert!(!lifecycle.topology.contains(video_identity));
-        assert!(lifecycle.placements.is_empty());
-        assert!(lifecycle.candidates.is_empty());
-        assert!(lifecycle.bindings.is_empty());
+        assert!(!lifecycle.catalog.contains(audio));
+        assert!(!lifecycle.catalog.contains(video_identity));
+        assert!(lifecycle.distribution.residence_count() == 0);
+        assert!(lifecycle.locations.is_empty());
     }
 
     #[test]
@@ -4263,13 +3508,9 @@ mod tests {
         );
         assert_eq!(outcomes.len(), 1);
         assert!(effect_kinds(&outcomes[0]).is_empty());
-        assert!(
-            !lifecycle
-                .placements
-                .contains_key(&(identity, ShardId::new(1)))
-        );
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
+        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(catalog_candidates(&lifecycle, identity).is_empty());
+        assert!(granted_subscribers(&lifecycle, identity).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -4321,7 +3562,7 @@ mod tests {
             receiver_updates_on(&first_activate, 1),
             [identity.publication_id]
         );
-        assert!(forward_install_on(&first_activate, 1).is_none());
+        assert!(!has_ingress_demand(&first_activate, 1));
 
         let second_activate = lifecycle.activate(
             room(1),
@@ -4332,7 +3573,7 @@ mod tests {
             Instant::now(),
         );
         assert!(effect_kinds(&second_activate).is_empty());
-        assert!(forward_install_on(&second_activate, 1).is_none());
+        assert!(!has_ingress_demand(&second_activate, 1));
 
         let first_deactivate = lifecycle.deactivate(
             room(1),
@@ -4388,13 +3629,13 @@ mod tests {
 
         // Add in reverse order so the assertion actually checks compilation order,
         // not insertion order in the topology.
-        let _ = lifecycle.topology.subscribe(
+        let _ = lifecycle.interests.subscribe(
             room(1),
             participant(3),
             TrackSelector::audio(),
             SelectionPolicy::All,
         );
-        let _ = lifecycle.topology.subscribe(
+        let _ = lifecycle.interests.subscribe(
             room(1),
             participant(2),
             TrackSelector::audio(),
@@ -4467,7 +3708,7 @@ mod tests {
             }
 
             assert_eq!(
-                lifecycle.bindings[&identity],
+                granted_subscribers(&lifecycle, identity),
                 active
                     .iter()
                     .map(|participant| Subscriber::Joined(EndpointKey {
@@ -4505,11 +3746,7 @@ mod tests {
             );
             assert!(effect_kinds(&activate).is_empty());
             assert_eq!(receiver_updates_on(&activate, 1), [identity.publication_id]);
-            assert!(
-                lifecycle
-                    .placements
-                    .contains_key(&(identity, ShardId::new(1)))
-            );
+            assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
             assert_internal_invariants(&lifecycle, &registry);
 
             let deactivate = lifecycle.deactivate(
@@ -4522,11 +3759,7 @@ mod tests {
             );
             assert!(effect_kinds(&deactivate).is_empty());
             assert!(withdrew_receivers(&deactivate, 1));
-            assert!(
-                lifecycle
-                    .placements
-                    .contains_key(&(identity, ShardId::new(1)))
-            );
+            assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
             assert_internal_invariants(&lifecycle, &registry);
         }
     }
@@ -4549,12 +3782,8 @@ mod tests {
                 .pop()
                 .unwrap();
             let shard = usize::from(subscriber - 1);
-            assert!(
-                destination(&lifecycle, identity, shard)
-                    .local_publisher
-                    .is_none()
-            );
-            assert!(forward_install_on(&outcome, shard).is_none());
+            assert!(residence(&lifecycle, identity, ShardId::new(shard)) == Some(None));
+            assert!(!has_ingress_demand(&outcome, shard));
             assert_internal_invariants(&lifecycle, &registry);
         }
     }
@@ -4636,7 +3865,7 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert!(outcome.demand.link_endpoints.is_empty());
+        assert!(outcome.demand.ingress.is_empty());
         let receiver = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
         let source = PublicationSource {
             publication: identity.publication_id,

@@ -365,6 +365,7 @@ async fn send_data(
             publication,
             role: EndpointRole::Ingress(receiver_peer),
         },
+        None,
         |target| {
             let (commit, receipt) = oneshot::channel();
             commit

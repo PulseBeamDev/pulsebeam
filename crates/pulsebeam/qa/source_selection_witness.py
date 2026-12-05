@@ -9,6 +9,7 @@ import sys
 CASES = {
     "control::lifecycle::tests": (
         "indexed_exact_source_lookup_fences_self_stale_and_ambiguous_publications",
+        "overlapping_subscriptions_do_not_duplicate_candidate_or_binding_state",
     ),
     "control::native::session::tests": (
         "missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_the_source",

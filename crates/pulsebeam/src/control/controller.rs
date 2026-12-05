@@ -34,7 +34,8 @@ use crate::track::{SelectionPolicy, TrackSelector};
 use crate::{
     control::{
         core::{ControllerCore, RoomPartitionPlacement},
-        lifecycle::{PublicationDemandChanges, TrackLifecycle, TrackLifecycleOutcome},
+        fabric_bindings::PublicationDemandChanges,
+        lifecycle::{TrackLifecycle, TrackLifecycleOutcome},
         negotiator::{Negotiator, NegotiatorError},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
@@ -1414,37 +1415,24 @@ impl ControllerActor {
                 None
             }
             ControllerCommand::BindLinkReverse(command) => {
-                use super::link::{Endpoint, EndpointRole};
-                let role = if self.lifecycle.allows_network_reverse(
-                    command.room,
-                    command.track,
-                    command.shard,
-                    &self.core.registry,
-                ) {
-                    Some(EndpointRole::Feedback)
-                } else {
-                    self.lifecycle
-                        .authorizes_ingress_reverse(command.room, command.track, command.peer)
-                        .then_some(EndpointRole::Ingress(command.peer))
-                };
-                let result = role
+                let result = self
+                    .links
+                    .as_mut()
                     .ok_or(pulsebeam_link::BindError::Closed)
-                    .and_then(|role| {
-                        let endpoint = Endpoint {
-                            shard: command.shard,
-                            room: command.room,
-                            publication: command.track,
-                            role,
-                        };
-                        let (binding, reverse) = self
-                            .links
-                            .as_mut()
-                            .ok_or(pulsebeam_link::BindError::Closed)?
-                            .bind_reverse(endpoint, command.peer, command.address)?;
+                    .and_then(|links| {
+                        links.bind_admitted_ingress_reverse(
+                            command.shard,
+                            command.room,
+                            command.track,
+                            command.peer,
+                            command.address,
+                        )
+                    })
+                    .map(|(binding, reverse)| {
                         let generation = self.lifecycle.next_generation();
                         self.stage_network_feedback(generation, reverse);
                         self.publish_staged();
-                        Ok(binding)
+                        binding
                     });
                 if let Err(Ok(binding)) = command.reply.send(result) {
                     self.retire_network_send(binding);
@@ -3025,33 +3013,45 @@ impl ControllerActor {
                 self.apply_worker_media_install(shard, receipt);
             }
             ShardEvent::WorkerMediaDrained(receipt) => {
-                let deferred = self
+                if let Some(retired) = self
                     .fabric_workers
                     .as_mut()
-                    .map(|workers| workers.observe_drained(shard, &receipt))
-                    .unwrap_or_default();
-                if !deferred.is_empty() {
-                    self.retry_worker_media(receipt.publisher, deferred);
+                    .and_then(|workers| workers.observe_drained(shard, &receipt))
+                {
+                    let super::fabric_workers::WorkerMediaRetired {
+                        publisher,
+                        relation,
+                        id,
+                        retry,
+                    } = retired;
+                    tracing::trace!(%publisher, ?relation, ?id, "Fabric worker binding retired");
+                    if !retry.is_empty() {
+                        self.retry_worker_media(publisher, retry);
+                    }
+                    self.complete_transport_holder_cutoff(publisher);
                 }
-                self.complete_transport_holder_cutoff(receipt.publisher);
             }
             ShardEvent::PublicationResidenceDrained(drained) => {
                 let connection = drained.holder.publisher;
-                self.publication_holders.observe(shard, drained);
-                self.complete_transport_holder_cutoff(connection);
+                if self.publication_holders.observe(shard, drained) {
+                    self.complete_transport_holder_cutoff(connection);
+                }
             }
             ShardEvent::OrderedReceiverDrained(drained) => {
                 let connection = drained.target().receiver.connection;
                 if self.ordered_holders.observe(shard, drained) {
                     self.retry_ordered_receivers(connection);
+                    self.complete_transport_holder_cutoff(connection);
                 }
-                self.complete_transport_holder_cutoff(connection);
             }
             ShardEvent::ShardDataReceiverReady(ready) => {
                 let Some(source_room) = self.ordered_source_room(shard, ready) else {
                     return;
                 };
-                let Some(accepted) = self.lifecycle.record_ordered_receiver(source_room, ready)
+                let Some(accepted) = self
+                    .lifecycle
+                    .interests
+                    .record_ordered_receiver(source_room, ready)
                 else {
                     return;
                 };
@@ -3114,6 +3114,7 @@ impl ControllerActor {
                 if !request.enabled
                     && let Some(ready) = self
                         .lifecycle
+                        .interests
                         .withdraw_ordered_receiver(connection_id, request.reference)
                 {
                     let generation = self.lifecycle.next_generation();
@@ -3343,6 +3344,7 @@ impl ControllerActor {
             .is_none()
             .then(|| {
                 self.lifecycle
+                    .interests
                     .withdraw_ordered_receiver(connection_id, reference)
             })
             .flatten();
@@ -3830,9 +3832,6 @@ impl ControllerActor {
             demand,
         } = outcome;
         for signal in signals {
-            if let Some(holder) = signal.residence {
-                self.publication_holders.issue(holder, generation);
-            }
             self.stage_participant_at(signal.shard, generation, signal.connection, signal.effect);
         }
         self.apply_publication_demand(generation, demand, affected);
@@ -3849,10 +3848,7 @@ impl ControllerActor {
                 source,
                 self.lifecycle
                     .worker_media_offers(room, source, &self.core.registry),
-                demand
-                    .receiver_demand
-                    .iter()
-                    .map(|(shard, update)| (*shard, update)),
+                self.lifecycle.worker_destinations(room, source),
             ),
             _ => super::fabric_workers::WorkerMediaChanges::default(),
         };
@@ -3863,23 +3859,34 @@ impl ControllerActor {
                 worker_changes.retirements.extend(ended.retirements);
             }
         }
-        for change in demand.link_endpoints {
-            self.stage_link_endpoint(generation, change);
+        for origin in demand.local_installs {
+            let Some(writer) = self.updates.get_mut(origin.origin.index()) else {
+                pulsebeam_runtime::fatal!("publication install must target its source owner");
+            };
+            writer.stage_local_publication_install(generation, origin.source);
+            self.mark_update_touched(origin.origin);
+        }
+        for holder in demand.mirror_installs {
+            let Some(writer) = self.updates.get_mut(holder.shard.index()) else {
+                pulsebeam_runtime::fatal!("publication mirror must target its exact owner");
+            };
+            self.publication_holders.issue(holder, generation);
+            writer.stage_publication_mirror(generation, holder);
+            self.mark_update_touched(holder.shard);
+        }
+        for ingress in demand.ingress {
+            if let (Some(links), Some(writer)) = (
+                self.links.as_mut(),
+                self.updates.get_mut(ingress.shard.index()),
+            ) && links.stage_wan_ingress_demand(ingress, generation, writer)
+            {
+                self.mark_update_touched(ingress.shard);
+            }
         }
         for (shard, transit) in demand.wan_transit {
             let Some(writer) = self.updates.get_mut(shard.index()) else {
                 pulsebeam_runtime::fatal!("WAN transit demand must target its owning shard");
             };
-            if transit.enabled {
-                self.publication_holders.issue(
-                    crate::shard_update::PublicationHolder {
-                        shard,
-                        publication: transit.source.publication,
-                        publisher: transit.source.publisher,
-                    },
-                    generation,
-                );
-            }
             writer.stage_wan_transit(generation, transit.source, transit.enabled);
             self.mark_update_touched(shard);
         }
@@ -3889,24 +3896,26 @@ impl ControllerActor {
         for feedback in demand.feedback {
             if let (Some(links), Some(writer)) = (
                 self.links.as_mut(),
-                self.updates.get_mut(feedback.shard.index()),
+                self.updates.get_mut(feedback.consumer.index()),
             ) {
-                links.stage_local_feedback(
-                    feedback.target,
-                    feedback.source,
-                    feedback.shard,
+                links.stage_publisher_feedback(
+                    feedback.publisher,
+                    feedback.consumer,
                     generation,
                     writer,
                 );
-                self.mark_update_touched(feedback.shard);
+                self.mark_update_touched(feedback.consumer);
             }
         }
-        for (shard, source) in demand.local_ends {
-            let Some(writer) = self.updates.get_mut(shard.index()) else {
+        for end in demand.local_ends {
+            let Some(writer) = self.updates.get_mut(end.origin.index()) else {
                 pulsebeam_runtime::fatal!("publication end must target its source shard");
             };
-            writer.stage_local_publication_end(generation, source);
-            self.mark_update_touched(shard);
+            if let Some(links) = self.links.as_mut() {
+                links.stage_publisher_end(end, generation, writer);
+            }
+            writer.stage_local_publication_end(generation, end.source);
+            self.mark_update_touched(end.origin);
         }
         for holder in demand.mirror_ends {
             self.stage_mirror_withdrawal(generation, holder);
@@ -3944,7 +3953,11 @@ impl ControllerActor {
             let offers = self
                 .lifecycle
                 .worker_media_offers(room, source, &self.core.registry);
-            let changes = workers.reconcile_demand(source, offers, std::iter::empty());
+            let changes = workers.reconcile_demand(
+                source,
+                offers,
+                self.lifecycle.worker_destinations(room, source),
+            );
             if !changes.is_empty() {
                 let generation =
                     *generation.get_or_insert_with(|| self.lifecycle.next_generation());
@@ -3961,31 +3974,31 @@ impl ControllerActor {
         shard: ShardId,
         receipt: crate::route::fabric::WorkerMediaInstallReceipt,
     ) {
-        use crate::route::fabric::WorkerMediaOwner;
-        let Some(workers) = self.fabric_workers.as_mut() else {
+        use super::fabric_workers::WorkerMediaProgress;
+        let Some(progress) = self
+            .fabric_workers
+            .as_mut()
+            .and_then(|workers| workers.observe_install(shard, &receipt))
+        else {
             return;
         };
-        if receipt.shard() != shard || !workers.accepts_install(&receipt) {
-            return;
-        }
-        if receipt.installed {
-            if !matches!(receipt.side, WorkerMediaOwner::Sender) || receipt.cutoff.is_active() {
+        match progress {
+            WorkerMediaProgress::PrepareReceiver(install) => {
+                let generation = self.lifecycle.next_generation();
+                self.stage_worker_media_install(generation, install);
+            }
+            WorkerMediaProgress::Fence(retirement) => {
+                let generation = self.lifecycle.next_generation();
+                self.stage_worker_media_retirement(generation, retirement);
+            }
+            WorkerMediaProgress::Active {
+                publisher,
+                relation,
+                id,
+            } => {
+                tracing::trace!(%publisher, ?relation, ?id, "Fabric worker binding active");
                 return;
             }
-            let Some(operation) = workers.receiver_install(receipt.binding) else {
-                return;
-            };
-            let generation = self.lifecycle.next_generation();
-            self.stage_worker_media_install(generation, operation);
-        } else {
-            if matches!(receipt.side, WorkerMediaOwner::Sender) && receipt.cutoff.has_sender() {
-                return;
-            }
-            let Some(retirement) = workers.rollback_pending(&receipt) else {
-                return;
-            };
-            let generation = self.lifecycle.next_generation();
-            self.stage_worker_media_retirement(generation, retirement);
         }
         self.publish_staged();
     }
@@ -4081,10 +4094,15 @@ impl ControllerActor {
     fn retry_ordered_receivers(&mut self, connection: ConnectionId) {
         let desired: Vec<_> = self
             .lifecycle
+            .interests
             .ordered_receivers(connection)
             .filter(|ready| {
                 self.ordered_source_room(ready.binding.destination, *ready)
-                    .is_some_and(|room| self.lifecycle.ordered_receiver_is_desired(room, *ready))
+                    .is_some_and(|room| {
+                        self.lifecycle
+                            .interests
+                            .ordered_receiver_is_desired(room, *ready)
+                    })
             })
             .collect();
         for ready in desired {
@@ -4141,17 +4159,6 @@ impl ControllerActor {
         };
         writer.stage_publication_cutoff(generation, residence);
         self.mark_update_touched(holder.shard);
-    }
-
-    fn stage_link_endpoint(&mut self, generation: u64, change: super::link::EndpointChange) {
-        let shard = change.shard();
-        let (Some(links), Some(writer)) =
-            (self.links.as_mut(), self.updates.get_mut(shard.index()))
-        else {
-            return;
-        };
-        links.stage_endpoint_change(change, generation, writer);
-        self.mark_update_touched(shard);
     }
 
     fn stage_receiver_update_at(
@@ -5481,6 +5488,7 @@ impl ControllerActor {
         }
         let ordered = self
             .lifecycle
+            .interests
             .withdraw_ordered_connection(meta.connection_id);
         if !ordered.is_empty() {
             self.publish_staged();

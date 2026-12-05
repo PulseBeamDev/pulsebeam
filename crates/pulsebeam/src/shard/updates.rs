@@ -108,8 +108,12 @@ impl ShardUpdateApplication {
                 break;
             };
             if !self.pending_update_prepared {
-                // Establish exact local origins before any candidate can acquire a mirror.
-                // A publication acceptance for an absent owner is never retried.
+                for source in delta.local_publication_installs.drain(..) {
+                    execution.install_publication_origin(source);
+                }
+                for holder in delta.publication_mirrors.drain(..) {
+                    execution.install_publication_mirror(holder.source());
+                }
                 for (connection, effect) in &delta.participant_effects {
                     if matches!(effect, ParticipantEffect::TrackPublished { .. }) {
                         execution.apply_participant_effect(*connection, effect.clone());
@@ -128,7 +132,6 @@ impl ShardUpdateApplication {
                             .push_back((*connection, effect.clone()));
                     }
                 }
-                // A transit-only shard needs the source before its receive route can bind.
                 for demand in delta.wan_transit.iter().filter(|demand| demand.enabled) {
                     execution.runtime.set_wan_transit(demand.source, true);
                 }

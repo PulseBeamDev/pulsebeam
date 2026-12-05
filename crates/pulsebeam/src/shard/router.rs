@@ -2268,16 +2268,8 @@ impl ShardRuntime {
         source: crate::shard_update::PublicationSource,
         enabled: bool,
     ) {
-        let handle = match self.track_handle(source.publication) {
-            Some(handle) => handle,
-            None if enabled => {
-                let Some(handle) = self.install_remote_track(source.publication, source.publisher)
-                else {
-                    return;
-                };
-                handle
-            }
-            None => return,
+        let Some(handle) = self.track_handle(source.publication) else {
+            return;
         };
         let Some(track) = self.tracks.get_mut(handle) else {
             return;

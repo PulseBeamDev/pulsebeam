@@ -60,16 +60,42 @@ pub(super) enum EndpointRole {
     Feedback,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum EndpointChange {
-    Install(Endpoint),
-    Withdraw(Endpoint),
+struct EndpointRegistration {
+    attempt: LinkRouteAttempt,
+    admission: Option<EndpointAdmission>,
 }
 
-impl EndpointChange {
-    pub(super) fn shard(self) -> ShardId {
-        match self {
-            Self::Install(endpoint) | Self::Withdraw(endpoint) => endpoint.shard,
+#[derive(Clone, Copy)]
+pub(super) struct EndpointAdmission {
+    source: PublicationSource,
+    reverse: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WanIngressDemand {
+    pub shard: ShardId,
+    pub room: ProjectRoomKey,
+    pub source: PublicationSource,
+    pub peer: NetworkId,
+    pub receivers: bool,
+    pub transit: bool,
+    pub reverse: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PublisherOrigin {
+    pub origin: ShardId,
+    pub room: ProjectRoomKey,
+    pub source: PublicationSource,
+}
+
+impl PublisherOrigin {
+    fn endpoint(self) -> Endpoint {
+        Endpoint {
+            shard: self.origin,
+            room: self.room,
+            publication: self.source.publication,
+            role: EndpointRole::Feedback,
         }
     }
 }
@@ -208,7 +234,7 @@ pub(super) struct Links {
     node: Option<RelayNode>,
     ports: Vec<PortId>,
     clock_origin: Instant,
-    endpoints: HashMap<Endpoint, LinkRouteAttempt>,
+    endpoints: HashMap<Endpoint, EndpointRegistration>,
     last_attempt: u64,
     feedback_pending: HashMap<LinkRouteAttempt, BTreeMap<ShardId, PublicationSource>>,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
@@ -381,7 +407,32 @@ impl Links {
         updates
     }
 
-    pub(super) fn bind_reverse(
+    pub(super) fn bind_admitted_ingress_reverse(
+        &mut self,
+        shard: ShardId,
+        room: ProjectRoomKey,
+        publication: PublicationKey,
+        peer: NetworkId,
+        address: pulsebeam_link::NodeRouteKey,
+    ) -> Result<(BindingId, NetworkReverseUpdate), pulsebeam_link::BindError> {
+        let endpoint = Endpoint {
+            shard,
+            room,
+            publication,
+            role: EndpointRole::Ingress(peer),
+        };
+        if !self
+            .endpoints
+            .get(&endpoint)
+            .and_then(|entry| entry.admission)
+            .is_some_and(|grant| grant.reverse)
+        {
+            return Err(pulsebeam_link::BindError::Closed);
+        }
+        self.bind_reverse(endpoint, peer, address)
+    }
+
+    fn bind_reverse(
         &mut self,
         endpoint: Endpoint,
         peer: NetworkId,
@@ -396,7 +447,7 @@ impl Links {
         let &owner = self
             .endpoints
             .get(&endpoint)
-            .and_then(|attempt| self.addresses.get(attempt))
+            .and_then(|registration| self.addresses.get(&registration.attempt))
             .ok_or(pulsebeam_link::BindError::Closed)?;
         if self.sends.iter().any(|branch| branch.owner == owner) {
             return Err(pulsebeam_link::BindError::Capacity);
@@ -507,32 +558,127 @@ impl Links {
         destinations
     }
 
-    pub(super) fn stage_endpoint_change(
+    pub(super) fn stage_wan_ingress_demand(
         &mut self,
-        change: EndpointChange,
+        demand: WanIngressDemand,
+        generation: u64,
+        writer: &mut ShardUpdateWriter,
+    ) -> bool {
+        self.stage_endpoint_demand(
+            Endpoint {
+                shard: demand.shard,
+                room: demand.room,
+                publication: demand.source.publication,
+                role: EndpointRole::Ingress(demand.peer),
+            },
+            EndpointAdmission {
+                source: demand.source,
+                reverse: demand.reverse,
+            },
+            demand.receivers || demand.transit,
+            generation,
+            writer,
+        )
+    }
+
+    pub(super) fn stage_publisher_feedback(
+        &mut self,
+        feedback: PublisherOrigin,
+        consumer: ShardId,
         generation: u64,
         writer: &mut ShardUpdateWriter,
     ) {
-        match change {
-            EndpointChange::Install(endpoint) => {
-                self.register_endpoint(endpoint, |target| {
-                    writer.stage_link_route_install(generation, target)
-                });
-            }
-            EndpointChange::Withdraw(endpoint) => {
-                self.withdraw_endpoint(endpoint, |attempt, bindings, reverse| {
-                    if let Some(reverse) = reverse {
-                        writer.stage_network_feedback(generation, reverse);
-                    }
-                    writer.stage_link_route_cutoff(generation, attempt, bindings)
-                });
-            }
+        let endpoint = feedback.endpoint();
+        if consumer == feedback.origin {
+            self.stage_endpoint_demand(
+                endpoint,
+                EndpointAdmission {
+                    source: feedback.source,
+                    reverse: true,
+                },
+                true,
+                generation,
+                writer,
+            );
         }
+        if let Some(registration) = self.endpoints.get(&endpoint)
+            && registration
+                .admission
+                .is_some_and(|grant| grant.source == feedback.source)
+        {
+            self.stage_local_feedback(
+                registration.attempt,
+                feedback.source,
+                consumer,
+                generation,
+                writer,
+            );
+        }
+    }
+
+    pub(super) fn stage_publisher_end(
+        &mut self,
+        origin: PublisherOrigin,
+        generation: u64,
+        writer: &mut ShardUpdateWriter,
+    ) {
+        self.stage_endpoint_demand(
+            origin.endpoint(),
+            EndpointAdmission {
+                source: origin.source,
+                reverse: true,
+            },
+            false,
+            generation,
+            writer,
+        );
+    }
+
+    fn stage_endpoint_demand(
+        &mut self,
+        endpoint: Endpoint,
+        grant: EndpointAdmission,
+        admitted: bool,
+        generation: u64,
+        writer: &mut ShardUpdateWriter,
+    ) -> bool {
+        let current = self.endpoints.get(&endpoint);
+        if current
+            .and_then(|registration| registration.admission)
+            .is_some_and(|previous| previous.source == grant.source)
+        {
+            if admitted {
+                debug_assert!(
+                    current
+                        .and_then(|entry| entry.admission)
+                        .is_some_and(|previous| previous.reverse == grant.reverse)
+                );
+                return false;
+            }
+        } else if !admitted {
+            return false;
+        }
+
+        if current.is_some() {
+            self.withdraw_endpoint(endpoint, |attempt, bindings, reverse| {
+                if let Some(reverse) = reverse {
+                    writer.stage_network_feedback(generation, reverse);
+                }
+                writer.stage_link_route_cutoff(generation, attempt, bindings)
+            });
+        }
+        if admitted {
+            self.register_endpoint(endpoint, Some(grant), |target| {
+                writer.stage_link_route_install(generation, target)
+            });
+        }
+        true
     }
 
     pub(super) fn register_endpoint(
         &mut self,
         endpoint: Endpoint,
+        admission: Option<EndpointAdmission>,
         install: impl FnOnce(LinkRouteSpec) -> oneshot::Receiver<InstalledLinkRoute>,
     ) {
         if self.endpoints.contains_key(&endpoint) {
@@ -559,7 +705,8 @@ impl Links {
             kind,
             publication: endpoint.publication,
         };
-        self.endpoints.insert(endpoint, attempt);
+        self.endpoints
+            .insert(endpoint, EndpointRegistration { attempt, admission });
         self.install_after(
             target,
             Some(RouteScope {
@@ -570,20 +717,14 @@ impl Links {
         );
     }
 
-    pub(super) fn stage_local_feedback(
+    fn stage_local_feedback(
         &mut self,
-        endpoint: Endpoint,
+        origin: LinkRouteAttempt,
         source: PublicationSource,
         consumer: ShardId,
         generation: u64,
         writer: &mut ShardUpdateWriter,
     ) {
-        let Some(&origin) = self.endpoints.get(&endpoint) else {
-            return;
-        };
-        if endpoint.role != EndpointRole::Feedback || endpoint.publication != source.publication {
-            return;
-        }
         writer.stage_local_feedback(
             generation,
             LocalFeedbackUpdate {
@@ -646,7 +787,7 @@ impl Links {
             Option<NetworkReverseUpdate>,
         ) -> oneshot::Receiver<LinkRouteAttempt>,
     ) {
-        let Some(attempt) = self.endpoints.remove(&endpoint) else {
+        let Some(EndpointRegistration { attempt, .. }) = self.endpoints.remove(&endpoint) else {
             return;
         };
         self.installations.remove(&attempt);
@@ -1065,7 +1206,7 @@ mod tests {
             role: EndpointRole::Feedback,
         };
         let (installed, wait) = oneshot::channel();
-        links.register_endpoint(endpoint, |issued| {
+        links.register_endpoint(endpoint, None, |issued| {
             assert_eq!(issued, target);
             wait
         });
@@ -1281,9 +1422,21 @@ mod tests {
                        endpoint: Endpoint,
                        generation| {
             core.fixture_remote_residence(endpoint.publication);
-            links.stage_endpoint_change(EndpointChange::Install(endpoint), generation, writer);
+            links.stage_publisher_feedback(
+                PublisherOrigin {
+                    origin: endpoint.shard,
+                    room: endpoint.room,
+                    source: PublicationSource {
+                        publication: endpoint.publication,
+                        publisher: crate::entity::ConnectionId::from_bytes([5; 16]),
+                    },
+                },
+                endpoint.shard,
+                generation,
+                writer,
+            );
             assert_eq!(writer.publish(), Some(generation));
-            let attempt = links.endpoints[&endpoint];
+            let attempt = links.endpoints[&endpoint].attempt;
             assert!(!links.addresses.contains_key(&attempt));
             attempt
         };
@@ -1296,7 +1449,12 @@ mod tests {
             publication: original.publication,
             publisher: crate::entity::ConnectionId::from_bytes([5; 16]),
         };
-        links.stage_local_feedback(original, source, consumer, 1, &mut consumer_writer);
+        let origin = PublisherOrigin {
+            origin: original.shard,
+            room: original.room,
+            source,
+        };
+        links.stage_publisher_feedback(origin, consumer, 1, &mut consumer_writer);
         assert_eq!(consumer_writer.publish(), Some(1));
         assert!(
             matches!(consumer_updates.try_recv().unwrap().local_feedback.as_slice(),
@@ -1306,11 +1464,29 @@ mod tests {
         assert_eq!(core.apply_updates(1), 1);
         links.reap();
         let initial = links.addresses[&initial_attempt];
-        assert!(matches!(links.take_ready_feedback().as_slice(),
-            [(shard, LocalFeedbackUpdate { source: expected, origin, route: Some(route) })]
-            if *shard == consumer && *expected == source && *origin == initial_attempt && route.address == initial));
+        let ready = links.take_ready_feedback();
+        assert_eq!(
+            ready.iter().map(|(target, _)| *target).collect::<Vec<_>>(),
+            [shard, consumer]
+        );
+        assert!(ready.iter().all(|(_, update)| matches!(update,
+            LocalFeedbackUpdate { source: expected, origin, route: Some(route) }
+            if *expected == source && *origin == initial_attempt && route.address == initial)));
 
-        links.stage_endpoint_change(EndpointChange::Withdraw(original), 2, &mut writer);
+        links.stage_publisher_end(
+            PublisherOrigin {
+                source: PublicationSource {
+                    publisher: crate::entity::ConnectionId::from_bytes([8; 16]),
+                    ..source
+                },
+                ..origin
+            },
+            2,
+            &mut writer,
+        );
+        assert_eq!(writer.publish(), None);
+        assert_eq!(links.endpoints[&original].attempt, initial_attempt);
+        links.stage_publisher_end(origin, 2, &mut writer);
         assert_eq!(writer.publish(), Some(2));
         pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
         let premature = install(&mut links, &mut core, &mut writer, endpoint("screen"), 3);
@@ -1329,6 +1505,64 @@ mod tests {
     }
 
     #[test]
+    fn ingress_demand_keeps_the_attempt_until_the_last_reason_withdraws() {
+        let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
+        let (port, _frames) = control.create_port().unwrap();
+        let peer = control.reserve_network_id().unwrap();
+        let mut links = Links::new(control, vec![port], Instant::now());
+        let shard = ShardId::new(0);
+        let room = ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap());
+        let publisher = crate::entity::ConnectionId::from_bytes([7; 16]);
+        let publication = publisher.fixture_publication(crate::entity::TrackKind::Video, "camera");
+        let source = PublicationSource {
+            publication,
+            publisher,
+        };
+        let endpoint = Endpoint {
+            shard,
+            room,
+            publication,
+            role: EndpointRole::Ingress(peer),
+        };
+        let (mut writer, _updates) = crate::shard_update::new_shard_update(shard);
+        let viewer = WanIngressDemand {
+            shard,
+            room,
+            source,
+            peer,
+            receivers: true,
+            transit: false,
+            reverse: true,
+        };
+        assert!(links.stage_wan_ingress_demand(viewer, 1, &mut writer));
+        assert_eq!(writer.publish(), Some(1));
+        let attempt = links.endpoints[&endpoint].attempt;
+        let transit = WanIngressDemand {
+            receivers: false,
+            transit: true,
+            ..viewer
+        };
+        assert!(!links.stage_wan_ingress_demand(transit, 2, &mut writer));
+        let withdraw = WanIngressDemand {
+            transit: false,
+            ..transit
+        };
+        let stale = WanIngressDemand {
+            source: PublicationSource {
+                publisher: crate::entity::ConnectionId::from_bytes([8; 16]),
+                ..source
+            },
+            ..withdraw
+        };
+        assert!(!links.stage_wan_ingress_demand(stale, 3, &mut writer));
+        assert_eq!(links.endpoints[&endpoint].attempt, attempt);
+        assert!(links.stage_wan_ingress_demand(withdraw, 4, &mut writer));
+        assert_eq!(writer.publish(), Some(4));
+        assert!(!links.endpoints.contains_key(&endpoint));
+        assert!(!links.contains(attempt));
+    }
+
+    #[test]
     fn late_installation_ack_cannot_resurrect_a_retired_destination() {
         let mut control = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
         let (port, _rx) = control.create_port().unwrap();
@@ -1342,8 +1576,8 @@ mod tests {
             role: EndpointRole::Feedback,
         };
         let (installed, installation) = oneshot::channel();
-        links.register_endpoint(endpoint, |_| installation);
-        let attempt = links.endpoints[&endpoint];
+        links.register_endpoint(endpoint, None, |_| installation);
+        let attempt = links.endpoints[&endpoint].attempt;
         assert!(links.contains(attempt));
         let (_retired, retirement) = oneshot::channel();
         links.withdraw_endpoint(endpoint, |target, bindings, reverse| {

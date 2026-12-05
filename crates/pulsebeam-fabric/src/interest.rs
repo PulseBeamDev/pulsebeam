@@ -112,14 +112,22 @@ where
             .copied()
     }
 
-    pub fn active(&self, source: S) -> impl Iterator<Item = D> + '_ {
+    pub fn selections(&self, source: S) -> impl Iterator<Item = (D, bool)> + '_ {
         self.by_source
             .get(&source)
             .into_iter()
             .flatten()
-            .filter_map(|(&dest, reasons)| {
-                (!reasons.automatic.is_empty() || reasons.allocated).then_some(dest)
+            .map(|(&destination, reasons)| {
+                (
+                    destination,
+                    !reasons.automatic.is_empty() || reasons.allocated,
+                )
             })
+    }
+
+    pub fn active(&self, source: S) -> impl Iterator<Item = D> + '_ {
+        self.selections(source)
+            .filter_map(|(destination, selected)| selected.then_some(destination))
     }
 
     pub fn activate(&mut self, source: &S, dest: D) -> bool {

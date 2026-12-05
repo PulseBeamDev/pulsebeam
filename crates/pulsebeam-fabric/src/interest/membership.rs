@@ -522,6 +522,10 @@ where
         self.interests.candidates(source)
     }
 
+    pub fn selections(&self, source: S) -> impl Iterator<Item = (D, bool)> + '_ {
+        self.interests.selections(source)
+    }
+
     pub fn active(&self, source: S) -> impl Iterator<Item = D> + '_ {
         self.interests.active(source)
     }

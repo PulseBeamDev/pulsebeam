@@ -199,7 +199,9 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     publication: track,
                     role: EndpointRole::Feedback,
                 };
-                a.stage_endpoint_change(EndpointChange::Install(endpoint), 1, &mut source_writer);
+                a.register_endpoint(endpoint, None, |target| {
+                    source_writer.stage_link_route_install(1, target)
+                });
                 assert!(matches!(
                     a.bind_reverse(endpoint, aid, receive.address),
                     Err(pulsebeam_link::BindError::Closed)

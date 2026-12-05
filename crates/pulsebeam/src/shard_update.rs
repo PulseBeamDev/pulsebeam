@@ -367,7 +367,9 @@ pub(crate) struct ShardUpdate {
     pub transport_cutoffs: Vec<TransportCutoff>,
     pub link_route_installs: Vec<InstallLinkRoute>,
     pub link_route_cutoffs: Vec<LinkRouteCutoff>,
+    pub local_publication_installs: Vec<PublicationSource>,
     pub local_publication_ends: Vec<PublicationSource>,
+    pub publication_mirrors: Vec<PublicationHolder>,
     pub publication_cutoffs: Vec<PublicationResidence>,
 }
 
@@ -397,7 +399,9 @@ impl ShardUpdate {
             transport_cutoffs: Vec::new(),
             link_route_installs: Vec::new(),
             link_route_cutoffs: Vec::new(),
+            local_publication_installs: Vec::new(),
             local_publication_ends: Vec::new(),
+            publication_mirrors: Vec::new(),
             publication_cutoffs: Vec::new(),
         }
     }
@@ -424,7 +428,9 @@ impl ShardUpdate {
             && self.transport_cutoffs.is_empty()
             && self.link_route_installs.is_empty()
             && self.link_route_cutoffs.is_empty()
+            && self.local_publication_installs.is_empty()
             && self.local_publication_ends.is_empty()
+            && self.publication_mirrors.is_empty()
             && self.publication_cutoffs.is_empty()
     }
 
@@ -467,6 +473,10 @@ impl ShardUpdate {
                 .link_route_cutoffs
                 .iter()
                 .all(|cutoff| cutoff.target.shard == shard)
+            && self
+                .publication_mirrors
+                .iter()
+                .all(|holder| holder.shard == shard)
             && self.publication_cutoffs.iter().all(|residence| {
                 residence.holder.shard == shard && residence.issued_at <= self.generation
             })
@@ -719,6 +729,32 @@ impl ShardUpdateWriter {
             }),
         );
         receipt
+    }
+
+    pub(crate) fn stage_local_publication_install(
+        &mut self,
+        generation: u64,
+        source: PublicationSource,
+    ) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("publication install must use the current shard generation");
+        }
+        commit.local_publication_installs.push(source);
+    }
+
+    pub(crate) fn stage_publication_mirror(&mut self, generation: u64, holder: PublicationHolder) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation || holder.shard != self.shard {
+            pulsebeam_runtime::fatal!(
+                "publication mirror install must target its owner and generation"
+            );
+        }
+        commit.publication_mirrors.push(holder);
     }
 
     pub(crate) fn stage_local_publication_end(&mut self, generation: u64, end: PublicationSource) {

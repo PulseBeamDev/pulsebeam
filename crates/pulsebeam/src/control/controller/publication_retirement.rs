@@ -31,25 +31,27 @@ impl PublicationHolders {
             .cloned()
     }
 
-    pub(super) fn observe(&mut self, shard: ShardId, drained: PublicationResidence) {
+    pub(super) fn observe(&mut self, shard: ShardId, drained: PublicationResidence) -> bool {
         let holder = drained.holder;
         if shard != holder.shard || !drained.is_drained() {
-            return;
+            return false;
         }
         let Entry::Occupied(mut publisher) = self.0.entry(holder.publisher) else {
-            return;
+            return false;
         };
         let residences = publisher.get_mut();
         let key = (holder.shard, holder.publication);
-        if residences
+        if !residences
             .get(&key)
             .is_some_and(|issued| issued.issued_at == drained.issued_at && issued.is_drained())
         {
-            residences.remove(&key);
+            return false;
         }
+        residences.remove(&key);
         if residences.is_empty() {
             publisher.remove();
         }
+        true
     }
 }
 
@@ -71,18 +73,19 @@ mod tests {
         assert!(ledger.withdrawal(holder).is_none());
         ledger.issue(holder, 1);
         let prior = ledger.withdrawal(holder).unwrap();
-        ledger.observe(remote, prior.clone());
+        assert!(!ledger.observe(remote, prior.clone()));
         assert_eq!(ledger.holders(publisher).unwrap().len(), 1);
         ledger.issue(holder, 3);
         let next = ledger.withdrawal(holder).unwrap();
         prior.confirm_drained(2);
-        ledger.observe(remote, prior);
+        assert!(!ledger.observe(remote, prior));
         assert!(!next.is_drained());
         assert_eq!(ledger.holders(publisher).unwrap().len(), 1);
         next.confirm_drained(4);
-        ledger.observe(local, next.clone());
+        assert!(!ledger.observe(local, next.clone()));
         assert_eq!(ledger.holders(publisher).unwrap().len(), 1);
-        ledger.observe(remote, next);
+        assert!(ledger.observe(remote, next.clone()));
+        assert!(!ledger.observe(remote, next));
         assert!(ledger.holders(publisher).is_none());
     }
 }

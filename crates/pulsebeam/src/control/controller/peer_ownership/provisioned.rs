@@ -44,6 +44,7 @@ use crate::{
             neighbor::{self, client},
             responders::DeclarationId,
         },
+        fabric_bindings::WanTransitLease,
         link::wan::Carriage,
     },
     entity::ProjectRoomKey,
@@ -51,7 +52,7 @@ use crate::{
         network_repair::{Interest, MAX_REPAIR_LIFETIME},
         relay::LocatedRepair,
     },
-    shard_update::PublisherAnchor,
+    shard_update::{PublicationSource, PublisherAnchor},
 };
 
 const REFRESH: Duration = Duration::from_secs(3);
@@ -2347,12 +2348,18 @@ impl ControllerActor {
                                 now < *until
                                     && image.routes.iter().any(|&ack| ad.source.matches_ack(ack))
                             }));
-                    if demanded
-                        && desired.insert((source.room, publication, canonical))
-                        && let Some(outcome) = self.lifecycle.set_wan_transit(
-                            source.room,
+                    let lease = WanTransitLease {
+                        room: source.room,
+                        source: PublicationSource {
                             publication,
-                            canonical,
+                            publisher: source.publisher.connection,
+                        },
+                        upstream: canonical,
+                    };
+                    if demanded
+                        && desired.insert(lease)
+                        && let Some(outcome) = self.lifecycle.apply_wan_transit_lease(
+                            lease,
                             Some(wan_transit::SHARD),
                             &self.core.registry,
                             now,
@@ -2413,21 +2420,17 @@ impl ControllerActor {
             .wan_transit_demands()
             .filter(|demand| !desired.contains(demand))
             .collect();
-        retired.sort_by_key(|&(room, publication, network)| {
+        retired.sort_by_key(|lease| {
             (
-                super::relay::Key::new(room, publication, false),
-                network.epoch(),
+                super::relay::Key::new(lease.room, lease.source.publication, false),
+                lease.upstream.epoch(),
             )
         });
-        for (room, publication, network) in retired {
-            if let Some(outcome) = self.lifecycle.set_wan_transit(
-                room,
-                publication,
-                network,
-                None,
-                &self.core.registry,
-                now,
-            ) {
+        for lease in retired {
+            if let Some(outcome) =
+                self.lifecycle
+                    .apply_wan_transit_lease(lease, None, &self.core.registry, now)
+            {
                 self.publish_track_lifecycle(outcome);
             }
         }
