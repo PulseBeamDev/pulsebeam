@@ -339,9 +339,10 @@ tests pass:
 
 - `control/topology.rs` owns track identities, selectors and indexed matching.
 - `control/controller.rs` reconciles a track and compiles per-shard plans.
-- `shard/fabric_owner/revision.rs` defines the resident's ordered topology revision lane.
-- `shard/core.rs` applies updates and owns the packet loop.
-- `shard/router.rs` executes local, remote and reverse track forwarding.
+- `fabric_node/routing_port.rs` drives routing on an existing Fabric worker.
+- `fabric_node/fabric_owner/revision.rs` defines ordered topology delivery to the resident.
+- `fabric_node/updates.rs` applies revisions and settles cutoffs against exact owner receipts.
+- `fabric_node/router.rs` adapts local, remote, and reverse forwarding to PulseBeam bindings.
 - `route.rs` defines packed routes, epochs, actions and the envelope.
 - `participant` owns audio/video/data interpretation after track delivery.
 

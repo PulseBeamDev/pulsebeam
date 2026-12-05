@@ -4,9 +4,9 @@ use pulsebeam_link::NetworkId;
 
 use crate::{
     entity::{ConnectionId, ProjectRoomKey},
-    id::ShardId,
+    fabric_node::fabric_owner::membership::{ReceiverChange, ReceiverUpdate},
+    route::RoutePartition,
     route::publication::{PublicationHolder, PublicationSource},
-    shard::fabric_owner::membership::{ReceiverChange, ReceiverUpdate},
 };
 
 use super::{
@@ -16,7 +16,7 @@ use super::{
 };
 
 pub(super) struct FeedbackDemand {
-    pub consumer: ShardId,
+    pub consumer: RoutePartition,
     pub publisher: PublisherOrigin,
 }
 
@@ -24,7 +24,7 @@ pub(super) struct FeedbackDemand {
 pub(super) struct PublicationDemandChanges {
     pub local_source: Option<(ProjectRoomKey, PublicationSource)>,
     pub ended_sources: Vec<PublicationSource>,
-    pub receiver_demand: Vec<(ShardId, ReceiverUpdate)>,
+    pub receiver_demand: Vec<(RoutePartition, ReceiverUpdate)>,
     pub ingress: Vec<WanIngressDemand>,
     pub feedback: Vec<FeedbackDemand>,
     pub local_installs: Vec<PublisherOrigin>,
@@ -34,7 +34,7 @@ pub(super) struct PublicationDemandChanges {
 }
 
 impl PublicationDemandChanges {
-    pub fn affected_shards(&self) -> impl Iterator<Item = ShardId> + '_ {
+    pub fn affected_shards(&self) -> impl Iterator<Item = RoutePartition> + '_ {
         self.receiver_demand
             .iter()
             .map(|(shard, _)| *shard)
@@ -59,13 +59,13 @@ pub(super) struct AdmittedPublication {
     pub room: ProjectRoomKey,
     pub source: PublicationSource,
     pub ingress: Option<NetworkId>,
-    pub origin: Option<ShardId>,
+    pub origin: Option<RoutePartition>,
     pub feedback: bool,
 }
 
 pub(super) struct AuthorizedGrantee<T> {
     pub connection: ConnectionId,
-    pub owner: ShardId,
+    pub owner: RoutePartition,
     pub projection: T,
 }
 
@@ -76,10 +76,10 @@ struct DestinationDemand {
 
 #[derive(Default)]
 struct AdmittedDemand {
-    origin: Option<ShardId>,
+    origin: Option<RoutePartition>,
     ingress: Option<NetworkId>,
     feedback: bool,
-    destinations: BTreeMap<ShardId, DestinationDemand>,
+    destinations: BTreeMap<RoutePartition, DestinationDemand>,
 }
 
 impl AdmittedDemand {
@@ -144,7 +144,7 @@ impl FabricBindings {
         &self,
         room: ProjectRoomKey,
         source: PublicationSource,
-    ) -> impl Iterator<Item = ShardId> + '_ {
+    ) -> impl Iterator<Item = RoutePartition> + '_ {
         self.admitted
             .get(&(room, source))
             .into_iter()
@@ -165,7 +165,7 @@ impl FabricBindings {
         room: ProjectRoomKey,
         source: PublicationSource,
         changes: &mut PublicationDemandChanges,
-    ) -> Option<ShardId> {
+    ) -> Option<RoutePartition> {
         let previous = self.admitted.remove(&(room, source))?;
         Self::emit_changes(room, source, &previous, &AdmittedDemand::default(), changes);
         previous.origin
@@ -299,7 +299,7 @@ impl FabricBindings {
         &self,
         room: ProjectRoomKey,
         source: PublicationSource,
-        shard: ShardId,
+        shard: RoutePartition,
     ) -> Option<Option<ConnectionId>> {
         let demand = self.admitted.get(&(room, source))?;
         demand.destinations.contains_key(&shard).then_some(
@@ -315,7 +315,7 @@ impl FabricBindings {
         &self,
         room: ProjectRoomKey,
         source: PublicationSource,
-        shard: ShardId,
+        shard: RoutePartition,
         receiver: ConnectionId,
     ) -> bool {
         self.admitted

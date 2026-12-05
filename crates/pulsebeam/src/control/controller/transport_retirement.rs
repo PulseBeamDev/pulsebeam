@@ -151,7 +151,10 @@ impl RetiringTransports {
         applied: oneshot::Receiver<TransportCutoffTarget>,
         holders: Option<HolderProofs>,
     ) {
-        let Some(queue) = self.local_cutoffs.get_mut(target.transport.shard().index()) else {
+        let Some(queue) = self
+            .local_cutoffs
+            .get_mut(target.transport.partition().index())
+        else {
             pulsebeam_runtime::fatal!("transport retirement must target a configured shard");
         };
         queue.push_back(LocalCutoff {
@@ -234,7 +237,7 @@ mod tests {
     use super::*;
     use crate::{
         entity::{ConnectionId, ProjectRoomKey, RoomId, fixture_participant_id},
-        id::ShardId,
+        route::RoutePartition,
         route::{NodeTransportAddress, TransportRoute},
     };
 
@@ -245,7 +248,7 @@ mod tests {
             room: ProjectRoomKey::fixture(RoomId::new("retiring-tail").unwrap()),
             participant: fixture_participant_id(),
         };
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let first = TransportCutoffTarget {
             connection: ConnectionId::new(),
             transport: NodeTransportAddress::new(TransportRoute::new(shard, 1), 1),

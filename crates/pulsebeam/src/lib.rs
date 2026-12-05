@@ -35,9 +35,9 @@ pub mod clock;
 pub mod cluster;
 pub mod control;
 pub mod entity;
+pub(crate) mod fabric_node;
 mod ice_aliases;
 mod ice_tcp;
-pub mod id;
 pub(crate) mod keys;
 pub mod link;
 pub(crate) mod log;
@@ -49,7 +49,6 @@ pub mod participant;
 pub(crate) mod quic_routes;
 pub mod route;
 pub mod rtp;
-pub mod shard;
 #[cfg(feature = "sim")]
 pub mod sim_metrics;
 pub(crate) mod socket_ingress;

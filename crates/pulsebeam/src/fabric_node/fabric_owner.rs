@@ -5,15 +5,15 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
-    id::ShardId,
+    fabric_node::fabric_owner::worker_media::{WorkerMediaInstall, WorkerMediaWithdrawal},
     link::routing::{
         LiveNetworkChild, LiveRelayChange, PublisherInterest, PublisherObservation,
         PublisherSendChange,
         relay::{LocatedRepair, MediaRepairLookup, PeerRepairHandoff, PeerRepairLookup},
         repair::{MediaRepairChild, RepairChild},
     },
+    route::RoutePartition,
     route::publication::{PublisherAnchor, PublisherPosition},
-    shard::fabric_owner::worker_media::{WorkerMediaInstall, WorkerMediaWithdrawal},
 };
 use pulsebeam_fabric::media::target_demand::Observation;
 
@@ -36,7 +36,7 @@ pub(crate) struct ResidentInbox {
     pub(crate) requests: FabricOwnerReceiver,
 }
 
-pub(crate) fn attach(shard: ShardId) -> (ResidentPort, ResidentInbox) {
+pub(crate) fn attach(shard: RoutePartition) -> (ResidentPort, ResidentInbox) {
     let (topology, revisions) = revision::revision_channel(shard);
     let (send, recv) = channel();
     (
@@ -135,7 +135,7 @@ enum Operation {
         oneshot::Sender<bool>,
     ),
     RepairUnavailable(crate::link::routing::repair::Interest),
-    Feedback(ShardId, LocalFeedback),
+    Feedback(RoutePartition, LocalFeedback),
     WorkerMedia(Box<WorkerMediaInstall>),
 }
 
@@ -183,7 +183,7 @@ impl FabricOwnerSender {
 
     pub(crate) fn send_feedback(
         &self,
-        resident: ShardId,
+        resident: RoutePartition,
         after: u64,
         feedback: LocalFeedback,
     ) -> FeedbackAdmission {
@@ -205,7 +205,7 @@ impl FabricOwnerSender {
         owners: &[Self],
         change: LiveRelayChange,
     ) -> Result<oneshot::Receiver<bool>, mailbox::TrySendError<()>> {
-        let index = change.route().input.destination.shard().index();
+        let index = change.route().input.destination.partition().index();
         Self::branch_change(owners, index, |result| {
             Operation::Relay(Box::new(change), result)
         })
@@ -459,7 +459,7 @@ impl FabricOwnerReceiver {
         if let Some(batch) = self.withdrawal_waiting.take() {
             self.settling = batch.requests;
             self.settling.retain(|request| {
-                request.shard() == execution.shard_id
+                request.partition() == execution.shard_id
                     && !request.retirement.cutoff.is_live()
                     && !request.retirement.cutoff.owner_drained(request.owner)
             });
@@ -493,7 +493,7 @@ impl FabricOwnerReceiver {
     }
 
     #[cfg(test)]
-    pub(crate) fn take_feedback(&mut self) -> Option<(ShardId, u64, LocalFeedback)> {
+    pub(crate) fn take_feedback(&mut self) -> Option<(RoutePartition, u64, LocalFeedback)> {
         let request = self.mailbox.try_recv().ok()?;
         let Operation::Feedback(resident, feedback) = request.operation else {
             panic!("expected feedback request");
@@ -517,7 +517,7 @@ impl FabricOwnerReceiver {
                 continue;
             }
             if matches!(&request.operation, Operation::WorkerMedia(install)
-                if install.shard() != core.shard_id() || !install.cutoff().is_live())
+                if install.partition() != core.shard_id() || !install.cutoff().is_live())
             {
                 continue;
             }
@@ -592,16 +592,16 @@ mod tests {
     use crate::{
         clock::WallAnchor,
         entity::{ConnectionId, TrackKind},
-        id::ShardId,
-        route::publication::{DataPublisher, PublicationSource},
-        shard::{
+        fabric_node::{
             fabric_owner::{
                 membership::{ReceiverChange, ReceiverUpdate},
                 revision::revision_channel,
                 worker_media::{WorkerMediaControl, WorkerMediaRelation},
             },
-            routing_port::{SHARD_RECEIVER_UPDATE_BUDGET, ShardEvent},
+            routing_port::{RoutingFact, SHARD_RECEIVER_UPDATE_BUDGET},
         },
+        route::RoutePartition,
+        route::publication::{DataPublisher, PublicationSource},
     };
     use pulsebeam_fabric::media::worker::{
         MediaAdmission as WorkerMediaCutoff, MediaOwner as WorkerMediaOwner,
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn owner_reads_do_not_overtake_partially_applied_updates() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let (mut writer, updates) = revision_channel(shard);
         let now = Instant::now();
         let mut core = RoutingFixture::new(
@@ -645,7 +645,7 @@ mod tests {
         let after = writer.published_through();
         let binding = WorkerMediaRelation {
             origin: shard,
-            destination: ShardId::new(1),
+            destination: RoutePartition::new(1),
             publication,
             incarnation: publisher.incarnation,
         };
@@ -678,7 +678,7 @@ mod tests {
         assert!(receipt.try_recv().unwrap().is_none());
         assert!(matches!(
             core.pop_shard_event(),
-            Some(ShardEvent::WorkerMediaInstalled(receipt))
+            Some(RoutingFact::WorkerMediaInstalled(receipt))
                 if receipt.binding == binding
                     && receipt.cutoff.same_lifetime(&live)
                     && receipt.side == WorkerMediaOwner::Sender

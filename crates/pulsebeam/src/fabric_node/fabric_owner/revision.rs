@@ -8,12 +8,12 @@ const CAPACITY: usize = 1024;
 pub(crate) type RevisionInbox = mailbox::Receiver<Box<TopologyRevision>>;
 
 use crate::entity::ConnectionId;
-use crate::id::ShardId;
+use crate::fabric_node::fabric_owner::membership::ReceiverUpdate;
+use crate::route::RoutePartition;
 use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, TransportCutoffTarget};
-use crate::shard::fabric_owner::membership::ReceiverUpdate;
 use crate::{
+    fabric_node::fabric_owner::worker_media::{OrderedReceiverPermit, ShardDataReady},
     route::publication::{PublicationHolder, PublicationResidence, PublicationSource},
-    shard::fabric_owner::worker_media::{OrderedReceiverPermit, ShardDataReady},
 };
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
@@ -34,7 +34,7 @@ pub(crate) enum LinkRouteChange {
 }
 
 impl LinkRouteChange {
-    fn validate_for(&self, shard: ShardId) -> bool {
+    fn validate_for(&self, shard: RoutePartition) -> bool {
         match self {
             Self::Install { target, .. } => target.attempt.shard == shard,
             Self::Transit { attempt, .. } => attempt.shard == shard,
@@ -79,7 +79,7 @@ pub(crate) struct OrderedReceiverCutoff {
 
 #[derive(Debug)]
 pub(crate) struct TopologyRevision {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub generation: u64,
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub ordered_receivers: Vec<OrderedReceiverChange>,
@@ -95,7 +95,7 @@ pub(crate) struct TopologyRevision {
 }
 
 impl TopologyRevision {
-    fn new(shard: ShardId, generation: u64) -> Self {
+    fn new(shard: RoutePartition, generation: u64) -> Self {
         Self {
             shard,
             generation,
@@ -127,7 +127,7 @@ impl TopologyRevision {
             && self.publication_cutoffs.is_empty()
     }
 
-    pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
+    pub(crate) fn validate_for(&self, shard: RoutePartition, current_revision: u64) -> bool {
         self.shard == shard
             && self.generation > current_revision
             && self
@@ -137,11 +137,11 @@ impl TopologyRevision {
             && self
                 .participant_retirements
                 .iter()
-                .all(|target| target.transport.shard() == shard)
+                .all(|target| target.transport.partition() == shard)
             && self
                 .transport_cutoffs
                 .iter()
-                .all(|cutoff| cutoff.target.transport.shard() == shard)
+                .all(|cutoff| cutoff.target.transport.partition() == shard)
             && self
                 .link_routes
                 .iter()
@@ -157,7 +157,7 @@ impl TopologyRevision {
 }
 
 pub(crate) struct TopologyWriter {
-    shard: ShardId,
+    shard: RoutePartition,
     tx: mailbox::Sender<Box<TopologyRevision>>,
     staged: Option<Box<TopologyRevision>>,
     published_through: u64,
@@ -205,7 +205,7 @@ impl TopologyWriter {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
-        if commit.generation != generation || target.transport.shard() != self.shard {
+        if commit.generation != generation || target.transport.partition() != self.shard {
             pulsebeam_runtime::fatal!(
                 "transport cutoff must target the generation and transport owner"
             );
@@ -394,7 +394,7 @@ impl TopologyWriter {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
-        if commit.generation != generation || target.transport.shard() != self.shard {
+        if commit.generation != generation || target.transport.partition() != self.shard {
             pulsebeam_runtime::fatal!("participant retirement must target its shard generation");
         }
         commit.participant_retirements.push(target);
@@ -541,7 +541,7 @@ impl TopologyWriter {
     }
 }
 
-pub(crate) fn revision_channel(shard: ShardId) -> (TopologyWriter, RevisionInbox) {
+pub(crate) fn revision_channel(shard: RoutePartition) -> (TopologyWriter, RevisionInbox) {
     let (tx, rx) = mailbox::bounded(const { NonZeroUsize::new(CAPACITY).unwrap() });
     (
         TopologyWriter {
@@ -575,7 +575,7 @@ mod tests {
     fn one_track_has_at_most_one_entry_per_local_connection() {
         let receiver = crate::entity::ConnectionId::new();
         let (source, _) = receiver_update();
-        use crate::shard::fabric_owner::membership::ReceiverChange;
+        use crate::fabric_node::fabric_owner::membership::ReceiverChange;
 
         let mut plan = ReceiverUpdate {
             source,
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn transit_and_receiver_changes_share_one_ordered_generation() {
-        let shard = ShardId::new(1);
+        let shard = RoutePartition::new(1);
         let (mut writer, mut rx) = revision_channel(shard);
         let (source, receiver_updates) = receiver_update();
         writer.stage_link_transit(7, LinkRouteAttempt { shard, serial: 1 }, source, true);
@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn queued_generations_remain_in_order() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let (mut writer, mut rx) = revision_channel(shard);
         let (source, _) = receiver_update();
         for generation in 1..=(CAPACITY + 1) as u64 {
@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn one_flush_attempt_never_drains_multiple_generations() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let (mut writer, mut rx) = revision_channel(shard);
         let (source, _) = receiver_update();
         writer.stage_local_publication_end(1, source);
@@ -662,10 +662,10 @@ mod tests {
 
     #[test]
     fn shard_update_validation_requires_new_owned_revision() {
-        let shard = ShardId::new(2);
+        let shard = RoutePartition::new(2);
         let valid = TopologyRevision::new(shard, 4);
         assert!(valid.validate_for(shard, 3));
         assert!(!valid.validate_for(shard, 4));
-        assert!(!valid.validate_for(ShardId::new(3), 3));
+        assert!(!valid.validate_for(RoutePartition::new(3), 3));
     }
 }

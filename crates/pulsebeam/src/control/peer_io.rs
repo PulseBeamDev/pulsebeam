@@ -7,15 +7,15 @@ use vstd::prelude::*;
 
 use crate::{
     control::controller::peer_ownership::relay::fabric::WanLiveRouteAck,
-    id::ShardId,
-    link::routing::{NetworkDataExpectation, PublisherInterest, PublisherObservation},
-    log,
-    route::publication::PublicationSource,
-    shard::fabric_owner::{
+    fabric_node::fabric_owner::{
         FabricOwnerSender, ResidentPort, WithdrawalBatch,
         revision::TopologyWriter,
         worker_media::{WorkerMediaInstall, WorkerMediaRetirement, WorkerMediaWithdrawal},
     },
+    link::routing::{NetworkDataExpectation, PublisherInterest, PublisherObservation},
+    log,
+    route::RoutePartition,
+    route::publication::PublicationSource,
 };
 use pulsebeam_fabric::media::worker::{
     MediaBindingId as WorkerMediaBindingId, MediaOwner as WorkerMediaOwner,
@@ -135,7 +135,7 @@ pub(crate) struct PeerIo {
     pub(super) fabric_owners: Vec<FabricOwnerSender>,
     pub(super) updates: Vec<TopologyWriter>,
     pub(super) update_touched: Vec<bool>,
-    pending_updates: VecDeque<ShardId>,
+    pending_updates: VecDeque<RoutePartition>,
     pub(super) update_queued: Vec<bool>,
     worker_media: Vec<WorkerMediaEgress>,
     pub(super) worker_media_ready: bool,
@@ -187,7 +187,7 @@ impl PeerIo {
     }
 
     pub(super) fn stage_worker_media(&mut self, install: WorkerMediaInstall) {
-        let index = install.shard().index();
+        let index = install.partition().index();
         let Some((writer, media)) = self
             .updates
             .get(index)
@@ -207,7 +207,7 @@ impl PeerIo {
             (retirement, WorkerMediaOwner::Receiver),
         ] {
             let request = WorkerMediaWithdrawal { retirement, owner };
-            let Some(media) = self.worker_media.get_mut(request.shard().index()) else {
+            let Some(media) = self.worker_media.get_mut(request.partition().index()) else {
                 pulsebeam_runtime::fatal!("worker-media withdrawal must target its exact owner");
             };
             media.installs.swap_remove(&id);
@@ -217,7 +217,7 @@ impl PeerIo {
         }
     }
 
-    pub(super) fn worker_media_owner_losses(&mut self) -> Vec<ShardId> {
+    pub(super) fn worker_media_owner_losses(&mut self) -> Vec<RoutePartition> {
         let mut lost = Vec::new();
         for (index, (media, writer)) in self
             .worker_media
@@ -237,7 +237,7 @@ impl PeerIo {
                     // Do not release a stranded cutoff delta without its owner work.
                     writer.close();
                 }
-                lost.push(ShardId::new(index));
+                lost.push(RoutePartition::new(index));
             }
         }
         lost
@@ -320,7 +320,7 @@ impl PeerIo {
         pulsebeam_queue::TrySendError<Box<crate::link::routing::relay::PeerRepairHandoff>>,
     > {
         self.publish_staged();
-        let Some((owner, after)) = self.fabric_owner_at(handoff.located.lookup.shard()) else {
+        let Some((owner, after)) = self.fabric_owner_at(handoff.located.lookup.partition()) else {
             return Err(pulsebeam_queue::TrySendError::Closed(handoff));
         };
         owner.try_handoff_repair(after, handoff)
@@ -331,7 +331,7 @@ impl PeerIo {
         lookup: crate::link::routing::relay::PeerRepairLookup,
     ) -> Option<oneshot::Receiver<Option<crate::link::routing::relay::LocatedRepair>>> {
         self.publish_staged();
-        let (owner, after) = self.fabric_owner_at(lookup.shard())?;
+        let (owner, after) = self.fabric_owner_at(lookup.partition())?;
         owner.locate_repair(after, lookup)
     }
 
@@ -345,7 +345,7 @@ impl PeerIo {
         }
         self.publish_staged();
         for lookup in lookups {
-            if let Some((owner, after)) = self.fabric_owner_at(lookup.parent.shard()) {
+            if let Some((owner, after)) = self.fabric_owner_at(lookup.parent.partition()) {
                 owner.refresh_media(after, lookup);
             }
         }
@@ -353,8 +353,8 @@ impl PeerIo {
 
     pub(super) fn fabric_owner_at(
         &self,
-        shard: ShardId,
-    ) -> Option<(&crate::shard::fabric_owner::FabricOwnerSender, u64)> {
+        shard: RoutePartition,
+    ) -> Option<(&crate::fabric_node::fabric_owner::FabricOwnerSender, u64)> {
         let index = shard.index();
         let writer = self
             .updates
@@ -380,7 +380,7 @@ impl PeerIo {
                 children
                     .iter()
                     .map(|&child| {
-                        let index = child.destination.shard().index();
+                        let index = child.destination.partition().index();
                         match (self.fabric_owners.get(index), self.updates.get(index)) {
                             (Some(reader), Some(writer)) if !writer.is_closed() => {
                                 reader.viewer_projection(writer.published_through(), child, expires)
@@ -408,7 +408,7 @@ impl PeerIo {
         }
         self.publish_staged();
         let (owner, after) = self
-            .fabric_owner_at(interest.parent.destination.shard())
+            .fabric_owner_at(interest.parent.destination.partition())
             .ok_or(pulsebeam_queue::TrySendError::Closed(()))?;
         owner.try_repair_unavailable(after, interest)
     }
@@ -430,7 +430,7 @@ impl PeerIo {
         notices
             .into_iter()
             .map(|notice| {
-                let (_, after) = self.fabric_owner_at(notice.parent.destination.shard())?;
+                let (_, after) = self.fabric_owner_at(notice.parent.destination.partition())?;
                 Some((notice, after))
             })
             .collect()
@@ -442,7 +442,7 @@ impl PeerIo {
         after: u64,
     ) -> Result<oneshot::Receiver<bool>, pulsebeam_queue::TrySendError<()>> {
         let (owner, _) = self
-            .fabric_owner_at(notice.parent.destination.shard())
+            .fabric_owner_at(notice.parent.destination.partition())
             .ok_or(pulsebeam_queue::TrySendError::Closed(()))?;
         owner.try_data_expectation(after, notice)
     }
@@ -518,12 +518,12 @@ impl PeerIo {
                 let _ = writer.publish_up_to(media.update_limit());
             }
             if media.has_output(writer) {
-                self.schedule_update(ShardId::new(index));
+                self.schedule_update(RoutePartition::new(index));
             }
         }
     }
 
-    pub(super) fn mark_update_touched(&mut self, shard: ShardId) {
+    pub(super) fn mark_update_touched(&mut self, shard: RoutePartition) {
         let Some(touched) = self.update_touched.get_mut(shard.index()) else {
             debug_assert!(false, "an update must target a configured shard");
             return;
@@ -531,7 +531,7 @@ impl PeerIo {
         *touched = true;
     }
 
-    fn schedule_update(&mut self, shard: ShardId) {
+    fn schedule_update(&mut self, shard: RoutePartition) {
         let Some(queued) = self.update_queued.get_mut(shard.index()) else {
             debug_assert!(false, "a scheduled update must target a configured shard");
             return;
@@ -596,8 +596,8 @@ mod tests {
     use crate::{
         control::link::{TransitIngress, TransitKind},
         entity::{ConnectionId, ProjectRoomKey, RoomId},
+        fabric_node::{core::RoutingFixture, fabric_owner::revision::revision_channel},
         route::publication::PublicationSource,
-        shard::{core::RoutingFixture, fabric_owner::revision::revision_channel},
     };
 
     #[test]
@@ -612,7 +612,7 @@ mod tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn regional_transit_installs_and_retires_without_an_edge_holder() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let (writer, updates) = revision_channel(shard);
         let mut io = PeerIo::new(vec![writer]);
         let now = Instant::now();

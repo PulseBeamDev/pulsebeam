@@ -7,12 +7,12 @@ use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedM
 
 use crate::{
     entity::{ConnectionId, PublicationKey},
-    id::ShardId,
-    route::publication::PublicationSource,
-    shard::fabric_owner::worker_media::{
+    fabric_node::fabric_owner::worker_media::{
         RtpSourceEncoding, ShardDataReady, WorkerMediaControl, WorkerMediaInstall,
         WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement,
     },
+    route::RoutePartition,
+    route::publication::PublicationSource,
 };
 use pulsebeam_fabric::media::{
     fanout::Emission,
@@ -52,7 +52,7 @@ pub(super) struct WorkerMediaRetired {
 }
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
-type WorkerInterestKey = (ShardId, PublicationKey, ShardId);
+type WorkerInterestKey = (RoutePartition, PublicationKey, RoutePartition);
 
 // Reserve the lifetime record before either install escapes. Draining bindings
 // keep their credit even when the placement has already disappeared.
@@ -104,15 +104,15 @@ struct PublisherHolders {
 }
 
 struct WorkerDemand {
-    origin: ShardId,
-    destinations: BTreeSet<ShardId>,
+    origin: RoutePartition,
+    destinations: BTreeSet<RoutePartition>,
 }
 
 pub(super) struct FabricWorkers {
     demand: HashMap<PublicationSource, WorkerDemand>,
     mesh: MediaMesh,
     workers: Vec<usize>,
-    lost_owners: HashSet<ShardId>,
+    lost_owners: HashSet<RoutePartition>,
     groups: BTreeMap<GroupKey, Group>,
     bindings: HashMap<WorkerInterestKey, BTreeMap<NonZeroU64, Binding>>,
     holders: HashMap<ConnectionId, PublisherHolders>,
@@ -140,8 +140,8 @@ impl FabricWorkers {
     pub(super) fn reconcile_demand(
         &mut self,
         source: PublicationSource,
-        installed: Option<(ShardId, MediaOffers)>,
-        destinations: impl Iterator<Item = ShardId>,
+        installed: Option<(RoutePartition, MediaOffers)>,
+        destinations: impl Iterator<Item = RoutePartition>,
     ) -> WorkerMediaChanges {
         let mut changes = WorkerMediaChanges::default();
         self.cancel_deferred(source);
@@ -194,8 +194,8 @@ impl FabricWorkers {
     fn prepare_demand(
         &mut self,
         source: PublicationSource,
-        origin: ShardId,
-        destination: ShardId,
+        origin: RoutePartition,
+        destination: RoutePartition,
         offers: MediaOffers,
     ) -> impl Iterator<Item = WorkerMediaInstall> + '_ {
         offers.into_iter().filter_map(move |offer| {
@@ -354,7 +354,7 @@ impl FabricWorkers {
 
     pub(super) fn observe_drained(
         &mut self,
-        shard: ShardId,
+        shard: RoutePartition,
         retired: &WorkerMediaRetirement,
     ) -> Option<WorkerMediaRetired> {
         if (shard != retired.binding.origin && shard != retired.binding.destination)
@@ -389,10 +389,10 @@ impl FabricWorkers {
 
     pub(super) fn observe_install(
         &mut self,
-        shard: ShardId,
+        shard: RoutePartition,
         receipt: &WorkerMediaInstallReceipt,
     ) -> Option<WorkerMediaProgress> {
-        if receipt.shard() != shard || !self.accepts_install(receipt) {
+        if receipt.partition() != shard || !self.accepts_install(receipt) {
             return None;
         }
         match (receipt.installed, receipt.side) {
@@ -480,8 +480,8 @@ impl FabricWorkers {
 
     pub(super) fn retire(
         &mut self,
-        shard: ShardId,
-        origin: ShardId,
+        shard: RoutePartition,
+        origin: RoutePartition,
         source: PublicationSource,
     ) -> Vec<WorkerMediaRetirement> {
         let key = (shard, source.publication, origin);
@@ -501,7 +501,7 @@ impl FabricWorkers {
             .collect()
     }
 
-    pub(super) fn lose_owner(&mut self, shard: ShardId) -> Vec<WorkerMediaRetirement> {
+    pub(super) fn lose_owner(&mut self, shard: RoutePartition) -> Vec<WorkerMediaRetirement> {
         self.lost_owners.insert(shard);
         let withdrawn: Vec<_> = self
             .bindings
@@ -551,8 +551,8 @@ mod tests {
             publication: publisher.fixture_publication(TrackKind::Data, "demand"),
             publisher,
         };
-        let origin = ShardId::new(0);
-        let destination = ShardId::new(1);
+        let origin = RoutePartition::new(0);
+        let destination = RoutePartition::new(1);
         assert!(
             workers
                 .reconcile_demand(
@@ -581,7 +581,7 @@ mod tests {
         else {
             panic!("the available media offer must prepare one exact sender");
         };
-        assert_eq!(staged.installs[0].shard(), origin);
+        assert_eq!(staged.installs[0].partition(), origin);
         let remaining =
             workers.reconcile_demand(source, installed.clone(), std::iter::once(destination));
         let [WorkerMediaInstall::Sender { control: same, .. }] = remaining.installs.as_slice()
@@ -636,9 +636,9 @@ mod tests {
         let mut workers = FabricWorkers::new(mesh, vec![0, 0]);
         let publisher = ConnectionId::new();
         let relation = WorkerMediaRelation {
-            destination: ShardId::new(1),
+            destination: RoutePartition::new(1),
             publication: publisher.fixture_publication(TrackKind::Data, "holder"),
-            origin: ShardId::new(0),
+            origin: RoutePartition::new(0),
             incarnation: NonZeroU64::MIN,
         };
         let source = PublicationSource {
@@ -671,7 +671,7 @@ mod tests {
             first
         };
         assert_eq!(
-            first_install.as_ref().map(WorkerMediaInstall::shard),
+            first_install.as_ref().map(WorkerMediaInstall::partition),
             Some(relation.origin)
         );
         let Some(WorkerMediaInstall::Sender {
@@ -726,7 +726,11 @@ mod tests {
                 .cutoff
                 .confirm_owner_drained(WorkerMediaOwner::Receiver)
         );
-        assert!(workers.observe_drained(ShardId::new(2), &retired).is_none());
+        assert!(
+            workers
+                .observe_drained(RoutePartition::new(2), &retired)
+                .is_none()
+        );
         assert_eq!(workers.holders(publisher).unwrap().len(), 2);
         let event = workers
             .observe_drained(relation.destination, &retired)

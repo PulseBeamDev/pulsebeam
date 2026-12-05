@@ -16,10 +16,10 @@ use crate::{
     clock::reference::Snapshot,
     control::controller::SignalingProtocol,
     entity::ConnectionId,
+    fabric_node::events::ParticipantBinding,
     ice_aliases::{Addressed, Target},
     ice_tcp::{WriterRetirement, WriterRetirementWake},
     route::NodeTransportAddress,
-    shard::events::ParticipantBinding,
     socket_ingress::SocketAddress,
 };
 

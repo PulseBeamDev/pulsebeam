@@ -16,8 +16,8 @@ use pulsebeam_runtime::{
 };
 
 use super::{
-    API_COMMAND_BUDGET, ControllerActor, ControllerCommand, OwnershipMode, SHARD_EVENT_BUDGET,
-    SHARD_LOAD_POLL_INTERVAL, SHARD_UPDATE_EGRESS_BUDGET, ShardEvent, ShardEventMessage,
+    API_COMMAND_BUDGET, ControllerActor, ControllerCommand, OwnershipMode, RoutingFact,
+    RoutingFactMessage, SHARD_EVENT_BUDGET, SHARD_LOAD_POLL_INTERVAL, SHARD_UPDATE_EGRESS_BUDGET,
     describe_controller_metrics, mailbox, ownership, peer_ownership, peer_ownership::target_demand,
     publisher_handoffs, regional_routing,
 };
@@ -357,12 +357,12 @@ impl PeerNetwork {
     pub(super) fn handle_fabric_event(
         &mut self,
         io: &PeerIo,
-        (shard, event): ShardEventMessage,
+        (shard, event): RoutingFactMessage,
         alternate: Option<crate::link::routing::repair::MediaInterest>,
     ) {
         match event {
-            ShardEvent::NetworkMediaRefresh(interest) => {
-                if interest.parent.destination.shard() != shard {
+            RoutingFact::NetworkMediaRefresh(interest) => {
+                if interest.parent.destination.partition() != shard {
                     return;
                 }
                 let now = pulsebeam_runtime::time::Instant::now();
@@ -376,8 +376,8 @@ impl PeerNetwork {
                     routing.request_border_media_refresh(*interest, now);
                 }
             }
-            ShardEvent::NetworkMediaRepair(interest) => {
-                if interest.parent.destination.shard() != shard {
+            RoutingFact::NetworkMediaRepair(interest) => {
+                if interest.parent.destination.partition() != shard {
                     return;
                 }
                 let now = Instant::now();
@@ -392,7 +392,7 @@ impl PeerNetwork {
                     }
                 }
             }
-            ShardEvent::NetworkDataRepair(event) => {
+            RoutingFact::NetworkDataRepair(event) => {
                 use crate::link::routing::repair::InterestEvent;
                 let network = match &*event {
                     InterestEvent::Request(interest) | InterestEvent::Cancel(interest) => {
@@ -409,7 +409,7 @@ impl PeerNetwork {
                 let now = pulsebeam_runtime::time::Instant::now();
                 match *event {
                     InterestEvent::Request(interest)
-                        if interest.parent.destination.shard() == shard
+                        if interest.parent.destination.partition() == shard
                             && io.links.as_ref().is_some_and(|links| {
                                 links.allows_wan_repair_interest(interest, now)
                             }) =>
@@ -417,14 +417,14 @@ impl PeerNetwork {
                         peer.request_repair(interest, now);
                     }
                     InterestEvent::Cancel(interest)
-                        if interest.parent.destination.shard() == shard =>
+                        if interest.parent.destination.partition() == shard =>
                     {
                         peer.cancel_repair(interest, now);
                     }
                     _ => {}
                 }
             }
-            ShardEvent::PublisherDataExpectation(expectation) => {
+            RoutingFact::PublisherDataExpectation(expectation) => {
                 let now = pulsebeam_runtime::time::Instant::now();
                 if let Some(peer) = self
                     .provisioned_peers
@@ -464,7 +464,7 @@ impl FabricRuntime {
     pub(crate) async fn run_edge(
         mut edge: ControllerActor<'_>,
         command_rx: mailbox::Receiver<ControllerCommand>,
-        shard_event_rx: &mut mailbox::Receiver<ShardEventMessage>,
+        shard_event_rx: &mut mailbox::Receiver<RoutingFactMessage>,
         shutdown: CancellationToken,
     ) {
         let mut poll_interval = time::interval(SHARD_LOAD_POLL_INTERVAL);
@@ -573,7 +573,7 @@ impl FabricRuntime {
     pub(crate) async fn run(
         mut self,
         mut command_rx: mailbox::Receiver<ControllerCommand>,
-        shard_event_rx: &mut mailbox::Receiver<ShardEventMessage>,
+        shard_event_rx: &mut mailbox::Receiver<RoutingFactMessage>,
         shutdown: CancellationToken,
     ) {
         let mut interval = time::interval(SHARD_LOAD_POLL_INTERVAL);

@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
+    fabric_node::core::RoutingFixture,
     ice_tcp::{self, FlowRoute, TcpIngress, fixture_ingress::Inbox},
     route::NodeTransportAddress,
-    shard::core::RoutingFixture,
 };
 use pulsebeam_runtime::net::tcp;
 use std::num::NonZeroUsize;
@@ -11,7 +11,7 @@ pub(super) fn start(
     actor: &mut ControllerActor<'_>,
     room: ProjectRoomKey,
     participant: ParticipantId,
-    shard: ShardId,
+    shard: RoutePartition,
     connection: ConnectionId,
 ) -> (
     NodeTransportAddress,
@@ -109,7 +109,7 @@ async fn hold_writer(
     assert_eq!(route.address, address);
     let ticket = crate::participant::batcher::Handoff {
         destination: address,
-        branch: crate::shard::router::FabricLocalBranch::from_scope(
+        branch: crate::fabric_node::router::FabricLocalBranch::from_scope(
             pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
         )
         .unwrap(),
@@ -178,7 +178,7 @@ fn drive(
             rtc_steps += core.drain_rtc_installs(resident);
             core.apply_updates(usize::MAX);
             while let Some(event) = core.pop_shard_event() {
-                actor.handle_shard_event((ShardId::new(index), event));
+                actor.handle_shard_event((RoutePartition::new(index), event));
             }
         }
     }
@@ -196,7 +196,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             let aliases = crate::ice_aliases::IceAliases::new();
             actor.set_ice_aliases(aliases.clone());
             let mut cores = std::array::from_fn(|index| {
-                let shard = ShardId::new(index);
+                let shard = RoutePartition::new(index);
                 let (writer, updates) = revision_channel(shard);
                 actor.peer.updates[index] = writer;
                 RoutingFixture::new(
@@ -211,8 +211,13 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             let participant = crate::entity::fixture_participant_id();
             let original = connection_id(1);
             let successor = connection_id(2);
-            let (address, old_alias, mut installed) =
-                start(&mut actor, room, participant, ShardId::new(0), original);
+            let (address, old_alias, mut installed) = start(
+                &mut actor,
+                room,
+                participant,
+                RoutePartition::new(0),
+                original,
+            );
             drive(&mut actor, &mut residents, &mut cores);
             assert!(installed.try_recv().unwrap().is_ok());
             assert_eq!(cores[0].participant_count(), 1);
@@ -258,8 +263,13 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             assert_ne!(first.route.id, last.route.id);
 
             actor.remove_incarnation(participant, original);
-            let (next_address, alias, mut response) =
-                start(&mut actor, room, participant, ShardId::new(1), successor);
+            let (next_address, alias, mut response) = start(
+                &mut actor,
+                room,
+                participant,
+                RoutePartition::new(1),
+                successor,
+            );
             drive(&mut actor, &mut residents, &mut cores);
             assert_eq!(aliases.lookup(old_alias.token(), old_alias.epoch()), None);
 
@@ -270,12 +280,12 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
                 connection: connection_id(3),
                 transport: actor
                     .core
-                    .reserve_transport(ShardId::new(1), Instant::now()),
+                    .reserve_transport(RoutePartition::new(1), Instant::now()),
             };
             let (applied, confirmed) = oneshot::channel();
             let mut cutoffs = MaterializationCutoffs::new();
             cutoffs.push(applied);
-            actor.cleanup_materialization(unrelated, ShardId::new(1), cutoffs, None);
+            actor.cleanup_materialization(unrelated, RoutePartition::new(1), cutoffs, None);
             drive(&mut actor, &mut residents, &mut cores);
             confirmed.await.unwrap();
 
@@ -392,8 +402,8 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             assert!(
                 events
                     .try_send((
-                        ShardId::new(1),
-                        ShardEvent::ParticipantClosed {
+                        RoutePartition::new(1),
+                        RoutingFact::ParticipantClosed {
                             participant,
                             connection_id: successor,
                         }

@@ -43,7 +43,7 @@ impl NetworkEgress for GsoSendBatch {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Handoff {
     pub destination: crate::route::NodeTransportAddress,
-    pub branch: crate::shard::router::FabricLocalBranch,
+    pub branch: crate::fabric_node::router::FabricLocalBranch,
     pub ingress: Option<std::num::NonZeroU64>,
     pub id: u64,
 }

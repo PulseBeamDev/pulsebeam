@@ -13,11 +13,11 @@ use pulsebeam_link::{FabricIngress, FabricPurpose, LinkControl, LinkTime, NodeRo
 use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId, TrackKind},
-    id::ShardId,
     link::{
         WanDelivery,
         routing::{LiveNetworkChild, repair::MediaInterest},
     },
+    route::RoutePartition,
     route::{NodeRouteAddress, RouteId, publication::PublisherAnchor},
 };
 use pulsebeam_fabric::media::fanout::Emission;
@@ -249,7 +249,7 @@ impl Fixture {
                     key: NodeRouteKey::from_bytes(leg.ack.window.ssrc().get().to_be_bytes()),
                     purpose: FabricPurpose::Live,
                 },
-                destination: NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1),
+                destination: NodeRouteAddress::new(RouteId::new(RoutePartition::new(1), 1), 1),
                 publication: leg.ack.publication,
                 incarnation: leg.ack.incarnation,
                 major: MAJOR,

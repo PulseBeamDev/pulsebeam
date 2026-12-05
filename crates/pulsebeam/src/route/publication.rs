@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 
 use pulsebeam_fabric::media::fanout::Emission;
 
-use crate::id::ShardId;
+use crate::route::RoutePartition;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DataPublisher {
@@ -49,7 +49,7 @@ pub(crate) struct PublisherPosition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PublicationHolder {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub publication: crate::entity::PublicationKey,
     pub publisher: crate::entity::ConnectionId,
 }

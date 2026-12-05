@@ -10,17 +10,18 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use crate::{
     control::{controller::ownership::observations::EndpointFact, link::Links},
     entity::EndpointKey,
+    fabric_node::fabric_owner::FabricOwnerSender,
     link::{
         routing::{CompiledLiveRelay, LiveNetworkChild, LiveRelayChange},
         wan_host::{MAX_EPOCH_WINDOWS, PendingTx},
     },
-    shard::fabric_owner::FabricOwnerSender,
 };
 use pulsebeam_fabric::wan::relay::LiveNextHop;
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
 
-pub(in crate::control) const SHARD: crate::id::ShardId = crate::id::ShardId::new(0);
+pub(in crate::control) const SHARD: crate::route::RoutePartition =
+    crate::route::RoutePartition::new(0);
 
 pub(in crate::control) struct Advertisement {
     pub(in crate::control) source: WanSourceWindow,

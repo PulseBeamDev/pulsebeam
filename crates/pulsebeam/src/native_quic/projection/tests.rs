@@ -7,10 +7,10 @@ use crate::{
     clock::WallAnchor,
     control::native::handoff,
     entity::ProjectRoomKey,
-    id::ShardId,
+    fabric_node::fabric_owner::revision::revision_channel,
+    fabric_node::{core::RoutingFixture, participants::QuicGrant},
+    route::RoutePartition,
     route::TransportRoute,
-    shard::fabric_owner::revision::revision_channel,
-    shard::{core::RoutingFixture, participants::QuicGrant},
 };
 
 fn lifecycle() -> (
@@ -29,7 +29,7 @@ fn lifecycle() -> (
 
 #[test]
 fn cutoff_waits_for_the_revoked_offer_not_other_live_offers() {
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let now = Instant::now();
     let (_writer, updates) = revision_channel(shard);
     let mut core = RoutingFixture::new(
@@ -41,7 +41,7 @@ fn cutoff_waits_for_the_revoked_offer_not_other_live_offers() {
     );
     let (_work, requests) = mailbox::bounded(NonZeroUsize::MIN);
     let (_associations, lifecycle) = lifecycle();
-    let mut quic = QuicShard::new(lifecycle, requests);
+    let mut quic = NativeProjection::new(lifecycle, requests);
     let (wake, _ready) = mailbox::bounded(NonZeroUsize::MIN);
     let mut offer = |id| {
         let handle = NonZeroU64::new(u64::from(id)).unwrap();
@@ -181,7 +181,7 @@ async fn check_exact_quic_retirement() {
         .unwrap();
     let observer = udp_receipt.observer();
 
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let (mut writer, updates) = revision_channel(shard);
     let mut core = RoutingFixture::new(
         shard,
@@ -192,7 +192,7 @@ async fn check_exact_quic_retirement() {
     );
     let (work, requests) = mailbox::bounded(NonZeroUsize::MIN);
     let (mut associations, lifecycle) = lifecycle();
-    let mut quic = QuicShard::new(lifecycle, requests);
+    let mut quic = NativeProjection::new(lifecycle, requests);
     let connection = ConnectionId::new();
     let transport = NodeTransportAddress::new(TransportRoute::new(shard, 0), 1);
     let handle = NonZeroU64::MIN;
@@ -225,12 +225,12 @@ async fn check_exact_quic_retirement() {
     writer.stage_participant_retirement(1, target);
     let mut cutoff = writer.stage_transport_cutoff(1, target);
     assert_eq!(writer.publish(), Some(1));
-    let apply = |core: &mut RoutingFixture, quic: &mut QuicShard| {
+    let apply = |core: &mut RoutingFixture, quic: &mut NativeProjection| {
         core.apply_updates_with_retirement(1, None, |update, execution| match update {
-            super::super::updates::QuicUpdate::Retire(connection, transport) => {
+            crate::fabric_node::updates::QuicUpdate::Retire(connection, transport) => {
                 quic.retire(connection, transport)
             }
-            super::super::updates::QuicUpdate::FenceOutput => quic.fence_output(execution),
+            crate::fabric_node::updates::QuicUpdate::FenceOutput => quic.fence_output(execution),
         })
     };
     assert_eq!(apply(&mut core, &mut quic), 1);
@@ -311,7 +311,7 @@ async fn check_exact_quic_retirement() {
 
 #[test]
 fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let now = Instant::now();
     let (_writer, updates) = revision_channel(shard);
     let mut core = RoutingFixture::new(
@@ -323,7 +323,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     );
     let (work, requests) = mailbox::bounded(NonZeroUsize::MIN);
     let (_associations, lifecycle) = lifecycle();
-    let mut quic = QuicShard::new(lifecycle, requests);
+    let mut quic = NativeProjection::new(lifecycle, requests);
     let (ready, _ready_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let participant = ParticipantId::new("owner").unwrap();
     let scope = ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into();
@@ -396,7 +396,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
             resident,
         )
     };
-    let install = |quic: &mut QuicShard, core: &mut RoutingFixture, offered_bootstrap| {
+    let install = |quic: &mut NativeProjection, core: &mut RoutingFixture, offered_bootstrap| {
         let (control, endpoint) = handoff::pair(live_connection, ready.clone());
         let (ack, mut receipt) = oneshot::channel();
         assert!(
@@ -458,7 +458,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     // been used again. It emits the old identity and must leave the new owner.
     quic.closed(old_handle, &mut core);
     assert!(
-        matches!(core.pop_shard_event(), Some(ShardEvent::ParticipantClosed {
+        matches!(core.pop_shard_event(), Some(RoutingFact::ParticipantClosed {
         participant: closed, connection_id
     }) if closed == participant && connection_id == old_connection)
     );

@@ -98,7 +98,7 @@ struct ScopedTestUdp {
 impl ScopedTestUdp {
     fn flush(
         &mut self,
-        shard: &mut crate::shard::core::FabricRtpFixture,
+        shard: &mut crate::fabric_node::core::FabricRtpFixture,
         now: Instant,
         receive: impl FnMut(&[u8]),
     ) {
@@ -149,7 +149,7 @@ impl ScopedTestUdp {
 impl Pair {
     fn stage_receiver_handoff(
         &mut self,
-        shard: &mut crate::shard::core::FabricRtpFixture,
+        shard: &mut crate::fabric_node::core::FabricRtpFixture,
     ) -> crate::participant::batcher::Handoff {
         for _ in 0..200 {
             self.step(shard.receiver(), None);
@@ -161,7 +161,7 @@ impl Pair {
         panic!("receiver did not stage a protected handoff");
     }
 
-    fn step_receiver(&mut self, shard: &mut crate::shard::core::FabricRtpFixture) {
+    fn step_receiver(&mut self, shard: &mut crate::fabric_node::core::FabricRtpFixture) {
         let now = self.clock.monotonic;
         let (receiver, mut sink) = shard.receiver_with_sink();
         self.step_with_sink(receiver, None, &mut sink);
@@ -250,7 +250,7 @@ impl Pair {
                             ecn: None,
                             offset: 0,
                         },
-                        ShardId::new(0),
+                        RoutePartition::new(0),
                     );
                 }
                 str0m::Output::Timeout(_) => break,
@@ -535,7 +535,7 @@ fn reliable_native_data_uses_protected_admission_and_subscriber_expectation_cont
 }
 
 fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
-    use crate::shard::core::FabricRtpFixture;
+    use crate::fabric_node::core::FabricRtpFixture;
     use pulsebeam_core::fabric::Profile;
     use pulsebeam_proto::{data_endpoint::DATA_V1, state as wire};
     use str0m::media::{Direction, MediaKind};
@@ -977,7 +977,7 @@ fn take_protected_delivery(
 }
 
 fn acknowledge_protected_expectation(
-    shard: &mut crate::shard::core::FabricRtpFixture,
+    shard: &mut crate::fabric_node::core::FabricRtpFixture,
     subscriber: &mut Pair,
     endpoint: pulsebeam_proto::data_control::SubscriberBinding,
     admission: pulsebeam_proto::state::NativeDataControl,
@@ -1084,7 +1084,7 @@ fn write_protected_subscriber_feedback(
 }
 
 fn assert_protected_receipt_ack(
-    shard: &mut crate::shard::core::FabricRtpFixture,
+    shard: &mut crate::fabric_node::core::FabricRtpFixture,
     subscriber: &mut Pair,
     endpoint: pulsebeam_proto::data_control::SubscriberBinding,
     unit: pulsebeam_proto::data_control::Expectation,
@@ -1181,7 +1181,7 @@ fn fabric_confirmation<T>(
 }
 
 fn install_fabric_test_subscription(
-    shard: &mut crate::shard::core::FabricRtpFixture,
+    shard: &mut crate::fabric_node::core::FabricRtpFixture,
     control: &mut crate::control::native::fixture::NativeControl,
     subscriber: &mut Pair,
     track: &crate::track::Track,
@@ -1306,7 +1306,7 @@ fn install_fabric_test_subscription(
 
 #[test]
 fn protected_sctp_data_uses_the_bound_pt99_route_and_preserves_each_message() {
-    use crate::shard::core::FabricRtpFixture;
+    use crate::fabric_node::core::FabricRtpFixture;
     use pulsebeam_core::fabric::Profile;
     use pulsebeam_proto::{
         data_endpoint::DATA_V1,
@@ -1432,7 +1432,7 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
         false,
     );
     let mut sink = MockParticipantSink::new();
-    let mut connection = Connection::fixture(config, ShardId::new(0), 8);
+    let mut connection = Connection::fixture(config, RoutePartition::new(0), 8);
     pair.connect(&mut connection);
     assert!(
         connection
@@ -1521,8 +1521,8 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
         }
     ));
 
-    let fenced =
-        slotmap::SlotMap::<crate::shard::router::FabricSourceHandle, ()>::with_key().insert(());
+    let fenced = slotmap::SlotMap::<crate::fabric_node::router::FabricSourceHandle, ()>::with_key()
+        .insert(());
     let shadow = connection.media_ingress.values_mut().next().unwrap();
     shadow.publisher_source = Some(fenced);
     shadow.observation = None;
@@ -1569,10 +1569,10 @@ fn native_rtp_receiver_agreement(
 
 #[test]
 fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher() {
+    use crate::fabric_node::core::FabricRtpFixture;
     use crate::rtp::fabric_egress::{
         CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
     };
-    use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::fabric::{Profile, packet::MAX_PACKET_BYTES};
     use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
 
@@ -1779,12 +1779,12 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
 
 #[test]
 fn owned_vp9_offer_distinguishes_unselected_projection_from_expired_offer() {
+    use crate::fabric_node::core::FabricRtpFixture;
     use crate::participant::OwnedRtpAdmission;
     use crate::rtp::fabric_egress::{
         AdmissionError, CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad,
         timeline,
     };
-    use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::{
         dd::evidence::DecodeTarget,
         fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile},
@@ -3036,7 +3036,7 @@ impl NativePublisherUdp {
                     ecn: None,
                     offset: 0,
                 },
-                ShardId::new(0),
+                RoutePartition::new(0),
             );
         })
         .await;
@@ -3157,7 +3157,7 @@ async fn bind_fixture_udp(addr: SocketAddr, cap: u16) -> pulsebeam_udp::UdpSocke
 
 #[cfg(feature = "transport-conformance")]
 struct NativeParticipantUdp {
-    shard: crate::shard::core::FabricRtpFixture,
+    shard: crate::fabric_node::core::FabricRtpFixture,
     native: crate::stock_rtc::NativeMediaEndpoint,
     udp: ScopedTestUdp,
     now: Instant,
@@ -3180,7 +3180,7 @@ impl NativeParticipantUdp {
         publisher: Option<ConnectionConfig>,
         cap: u16,
     ) -> Self {
-        use crate::shard::core::FabricRtpFixture;
+        use crate::fabric_node::core::FabricRtpFixture;
         use crate::stock_rtc::LoopbackMedia;
         use pulsebeam_core::{dd::evidence::DecodeTarget, fabric::Profile};
         use str0m::media::{Direction, MediaKind};
@@ -3301,7 +3301,7 @@ impl NativeParticipantUdp {
                     ecn: None,
                     offset: 0,
                 },
-                ShardId::new(0),
+                RoutePartition::new(0),
             );
         });
         let _ = receiver.transport.receive_pending(self.now);
@@ -3534,11 +3534,11 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
 fn prove_filtered_dd_switch(
     (mut rx, receiver_config, mid, rx_mid, _): (Pair, ConnectionConfig, Mid, str0m::media::Mid, u8),
 ) {
+    use crate::fabric_node::core::FabricRtpFixture;
     use crate::rtp::fabric_egress::{
         AdmissionError, CaptureClock, EndpointHints, Mapping, OutputLeg, SenderLeg, SourceMetadata,
         Vad, timeline,
     };
-    use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::dd::{
         self, DependencyDescriptorReader, DependencyDescriptorWriter, RawDependencyDescriptor,
         RenderResolution, evidence::DecodeTarget,
@@ -3865,13 +3865,13 @@ fn prove_filtered_dd_switch(
 #[test]
 fn native_video_reaches_a_protected_rtc_receiver_on_one_timeline() {
     use crate::{
+        fabric_node::core::FabricRtpFixture,
         rtp::{
             fabric_egress::{
                 CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
             },
             fabric_ingress::QuicRtpIngress,
         },
-        shard::core::FabricRtpFixture,
     };
     use pulsebeam_agent_quic::data_bindings::FabricOffer;
     use pulsebeam_core::fabric::{FabricPacket, Header, MAJOR, Profile, packet::MAX_PACKET_BYTES};
@@ -4044,7 +4044,7 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
 
     async fn exercise() {
         let (mut peer, config, mid, _, _) = media_pair(MediaKind::Audio, Direction::RecvOnly, true);
-        let mut connection = Connection::fixture(config, ShardId::new(0), 8);
+        let mut connection = Connection::fixture(config, RoutePartition::new(0), 8);
         peer.connect(&mut connection);
         let scope = pulsebeam_rtc::MediaScope::new(NonZeroU128::MIN);
         let branch = FabricLocalBranch::from_scope(scope).unwrap();
@@ -4234,10 +4234,10 @@ fn installed_fabric_branch_projects_authenticated_rtp_without_waiting_for_holes(
 }
 
 fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
+    use crate::fabric_node::core::FabricRtpFixture;
     use crate::rtp::fabric_egress::{
         CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
     };
-    use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
 
     use str0m::media::{Direction, MediaKind};

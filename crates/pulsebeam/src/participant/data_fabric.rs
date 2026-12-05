@@ -59,7 +59,10 @@ pub(crate) enum WriteError {
 
 pub(crate) type InstalledBinding<I = pulsebeam_rtc::DataChannelInstallation> = Binding<I>;
 
-pub(crate) type DataReceiverBinding = (crate::shard::router::FabricLocalBranch, InstalledBinding);
+pub(crate) type DataReceiverBinding = (
+    crate::fabric_node::router::FabricLocalBranch,
+    InstalledBinding,
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReceiverStage {
@@ -71,7 +74,7 @@ pub(crate) struct ReceiverStage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SubscriberLease {
     pub(crate) owned: u64,
-    pub(crate) branch: crate::shard::router::FabricLocalBranch,
+    pub(crate) branch: crate::fabric_node::router::FabricLocalBranch,
     pub(crate) endpoint: pulsebeam_proto::data_control::SubscriberBinding,
 }
 
@@ -235,12 +238,15 @@ pub(crate) struct PublisherStage {
 }
 
 pub(crate) struct AttachedPublisher {
-    pub(crate) source: crate::shard::router::FabricSourceHandle,
+    pub(crate) source: crate::fabric_node::router::FabricSourceHandle,
     pub(crate) installation: pulsebeam_rtc::DataChannelInstallation,
     pub(crate) authority: super::media_authority::MediaAuthority,
 }
 
-pub(crate) type DataPublisherBinding = (crate::shard::router::FabricSourceHandle, InstalledBinding);
+pub(crate) type DataPublisherBinding = (
+    crate::fabric_node::router::FabricSourceHandle,
+    InstalledBinding,
+);
 
 pub(crate) struct PublisherCommit {
     pub(crate) attached: AttachedPublisher,
@@ -295,7 +301,7 @@ impl<I> PreparedBinding<I> {
 /// The branch and installation are compared again at handoff, not recovered
 /// from the packet, DATA channel label or stream number.
 pub(crate) struct Output {
-    pub(super) branch: crate::shard::router::FabricLocalBranch,
+    pub(super) branch: crate::fabric_node::router::FabricLocalBranch,
     pub(super) installation: pulsebeam_rtc::DataChannelInstallation,
     clock: Option<(Box<str>, u64)>,
     #[cfg(feature = "sim")]
@@ -304,7 +310,7 @@ pub(crate) struct Output {
 
 impl Output {
     pub(crate) fn from_subscriber(
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         binding: InstalledBinding,
         clock: Option<Clock<'_>>,
     ) -> Option<Self> {
@@ -386,10 +392,14 @@ impl Lease {
 #[derive(Default)]
 pub(super) struct Leases {
     channels: HashMap<ChannelId, Lease>,
-    inputs:
-        HashMap<crate::shard::router::FabricSourceHandle, pulsebeam_rtc::DataChannelInstallation>,
-    outputs:
-        HashMap<crate::shard::router::FabricLocalBranch, pulsebeam_rtc::DataChannelInstallation>,
+    inputs: HashMap<
+        crate::fabric_node::router::FabricSourceHandle,
+        pulsebeam_rtc::DataChannelInstallation,
+    >,
+    outputs: HashMap<
+        crate::fabric_node::router::FabricLocalBranch,
+        pulsebeam_rtc::DataChannelInstallation,
+    >,
 }
 
 impl Leases {
@@ -443,14 +453,14 @@ impl Leases {
 
     pub(super) fn input_installation(
         &self,
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
     ) -> Option<pulsebeam_rtc::DataChannelInstallation> {
         self.inputs.get(&source).copied()
     }
 
     pub(super) fn output(
         &self,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
     ) -> Option<&Output> {
         let installation = *self.outputs.get(&branch)?;
         let Lease::Output(output) = self.channels.get(&installation.channel())? else {
@@ -486,7 +496,7 @@ pub(crate) struct ReliableAdmission<I = pulsebeam_rtc::DataChannelInstallation> 
 }
 
 pub(super) struct Input {
-    pub source: crate::shard::router::FabricSourceHandle,
+    pub source: crate::fabric_node::router::FabricSourceHandle,
     pub installation: pulsebeam_rtc::DataChannelInstallation,
     pub(super) reliable_endpoint: Option<pulsebeam_proto::data_control::PublisherBinding>,
 }
@@ -494,7 +504,7 @@ pub(super) struct Input {
 mod clock_exchange;
 
 pub(crate) struct PublisherSource<I = pulsebeam_rtc::DataChannelInstallation> {
-    source: crate::shard::router::FabricSourceHandle,
+    source: crate::fabric_node::router::FabricSourceHandle,
     incarnation: core::num::NonZeroU64,
     exchange: clock_exchange::Exchange,
     installation: I,
@@ -504,7 +514,7 @@ pub(crate) struct PublisherSource<I = pulsebeam_rtc::DataChannelInstallation> {
 
 impl Input {
     pub(super) fn from_publisher(
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         binding: InstalledBinding,
     ) -> Option<Self> {
         let Endpoint::Publisher(endpoint) = binding.endpoint else {
@@ -524,7 +534,7 @@ impl Input {
 
 impl PublisherSource {
     pub(crate) fn new(
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         binding: InstalledBinding,
         clock: Option<Clock<'_>>,
     ) -> Option<Self> {
@@ -558,7 +568,7 @@ impl PublisherSource<QuicInstallation> {
     }
 
     pub(crate) fn installed_quic(
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         installation: QuicInstallation,
         endpoint: PublisherBinding,
         clock: Option<Clock<'_>>,
@@ -575,7 +585,7 @@ impl PublisherSource<QuicInstallation> {
 
 impl<I: Copy + Eq> PublisherSource<I> {
     fn with_installation(
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         incarnation: core::num::NonZeroU64,
         installation: I,
         reliable_endpoint: Option<PublisherBinding>,

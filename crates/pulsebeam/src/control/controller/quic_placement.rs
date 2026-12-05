@@ -8,7 +8,7 @@ use pulsebeam_core::identity::{ConnectionId, ParticipantId};
 use pulsebeam_runtime::time::Instant;
 
 use super::{ControllerError, ownership};
-use crate::{entity::ConnectionScope, id::ShardId, quic_routes::BootstrapId};
+use crate::{entity::ConnectionScope, quic_routes::BootstrapId, route::RoutePartition};
 
 const MAX_PER_ENDPOINT: usize = crate::native_quic::bootstrap::MAX_PRE_ADMISSION;
 pub(super) const VALID_FOR_MS: u32 = 10_000;
@@ -17,7 +17,7 @@ pub(super) const VALID_FOR_MS: u32 = 10_000;
 pub(super) struct Placements {
     leases: BTreeMap<ownership::Proof, Entry>,
     expires: BTreeSet<(Instant, ownership::Proof)>,
-    counts: BTreeMap<ShardId, usize>,
+    counts: BTreeMap<RoutePartition, usize>,
     last_bootstrap: u64,
     next_endpoint: usize,
 }
@@ -38,7 +38,7 @@ pub(super) struct Lease {
 struct Entry {
     lease: Lease,
     bootstrap: BootstrapId,
-    endpoint: ShardId,
+    endpoint: RoutePartition,
     expiry: Instant,
 }
 
@@ -47,11 +47,11 @@ impl Placements {
         self.expires.first().map(|(deadline, _)| *deadline)
     }
 
-    fn endpoint(&self, endpoints: usize) -> Option<ShardId> {
+    fn endpoint(&self, endpoints: usize) -> Option<RoutePartition> {
         let start = self.next_endpoint.checked_rem(endpoints)?;
         (start..endpoints)
             .chain(0..start)
-            .map(ShardId::new)
+            .map(RoutePartition::new)
             .map(|endpoint| (endpoint, self.counts.get(&endpoint).copied().unwrap_or(0)))
             .filter(|&(_, count)| count < MAX_PER_ENDPOINT)
             .min_by_key(|&(_, count)| count)
@@ -68,7 +68,7 @@ impl Placements {
         lease: Lease,
         endpoints: usize,
         now: Instant,
-        publish: impl FnOnce(ShardId, BootstrapId, Instant) -> bool,
+        publish: impl FnOnce(RoutePartition, BootstrapId, Instant) -> bool,
     ) -> Result<(BootstrapId, bool), ControllerError> {
         let expiry = now
             .checked_add(Duration::from_millis(u64::from(VALID_FOR_MS)))

@@ -1,7 +1,7 @@
 use super::*;
 
 mod timers;
-use crate::shard::{
+use crate::fabric_node::{
     fabric_owner::{FabricOwnerReceiver, revision::RevisionInbox},
     updates::QuicUpdate,
 };
@@ -28,7 +28,7 @@ impl std::ops::DerefMut for RoutingFixture {
 
 impl RoutingFixture {
     pub(crate) fn new(
-        shard_id: impl Into<crate::id::ShardId>,
+        shard_id: impl Into<crate::route::RoutePartition>,
         max_gso_segments: usize,
         shard_count: usize,
         wall: WallAnchor,
@@ -44,8 +44,8 @@ impl RoutingFixture {
         )
     }
 
-    pub(in crate::shard) fn fixture_with_media(
-        shard_id: crate::id::ShardId,
+    pub(in crate::fabric_node) fn fixture_with_media(
+        shard_id: crate::route::RoutePartition,
         max_gso_segments: usize,
         wall: WallAnchor,
         update_rx: RevisionInbox,
@@ -59,11 +59,18 @@ impl RoutingFixture {
         }
     }
 
-    pub(in crate::shard) fn quic_execution(&mut self) -> &mut RoutingState {
+    pub(crate) fn apply_fixture_receiver_update(
+        &mut self,
+        update: &crate::fabric_node::fabric_owner::membership::ReceiverUpdate,
+    ) -> usize {
+        self.execution.apply_receiver_update(update)
+    }
+
+    pub(crate) fn quic_execution(&mut self) -> &mut RoutingState {
         &mut self.execution
     }
 
-    pub(in crate::shard) fn apply_updates_with_retirement(
+    pub(crate) fn apply_updates_with_retirement(
         &mut self,
         budget: usize,
         owner: Option<&mut FabricOwnerReceiver>,
@@ -76,7 +83,7 @@ impl RoutingFixture {
             .apply_with_retirement(&mut self.execution, budget, owner, quic_update)
     }
 
-    pub(in crate::shard) fn applied_update_generation(&self) -> u64 {
+    pub(in crate::fabric_node) fn applied_update_generation(&self) -> u64 {
         self.updates.generation()
     }
 

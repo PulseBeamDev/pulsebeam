@@ -198,7 +198,7 @@ pub(crate) enum RtcIngress {
     Udp {
         destination: NodeTransportAddress,
         batch: RecvPacketBatch,
-        source_shard: crate::id::ShardId,
+        source_shard: crate::route::RoutePartition,
     },
     AdoptTcp {
         flow: TcpFlow,
@@ -267,14 +267,14 @@ impl From<TcpIngress> for RtcIngress {
 
 struct PendingIngress {
     batch: RecvPacketBatch,
-    source_shard: crate::id::ShardId,
+    source_shard: crate::route::RoutePartition,
 }
 pub(super) type AuthenticatedIngressObserver<'a> =
     dyn for<'packet> FnMut(pulsebeam_rtc::AuthenticatedRtp<'packet>) + 'a;
 
 struct ScopedMedia {
     id: u64,
-    branch: crate::shard::router::FabricLocalBranch,
+    branch: crate::fabric_node::router::FabricLocalBranch,
     ingress: Option<std::num::NonZeroU64>,
     transmit: pulsebeam_rtc::Transmit,
     tcp_flow: Option<TcpFlowId>,
@@ -287,7 +287,7 @@ pub(crate) enum PreparedHandoff {
 
 struct InputObservation {
     path: AuthenticatedPath,
-    source_shard: crate::id::ShardId,
+    source_shard: crate::route::RoutePartition,
     tcp_flow: Option<TcpFlowId>,
 }
 struct InboundPayload {
@@ -565,7 +565,7 @@ impl RtcDriver {
     pub(crate) fn enqueue_ingress(
         &mut self,
         batch: RecvPacketBatch,
-        source_shard: crate::id::ShardId,
+        source_shard: crate::route::RoutePartition,
     ) {
         if self.pending_ingress.len() >= MAX_PENDING_INGRESS {
             let _ = self.pending_ingress.pop_front();
@@ -869,7 +869,7 @@ impl RtcDriver {
                 transmit,
             } => {
                 let Some((scope, branch)) = scope.and_then(|scope| {
-                    crate::shard::router::FabricLocalBranch::from_scope(scope)
+                    crate::fabric_node::router::FabricLocalBranch::from_scope(scope)
                         .map(|branch| (scope, branch))
                 }) else {
                     self.resolve_handoff(id, false);
@@ -1187,7 +1187,7 @@ impl RtcDriver {
     pub(crate) fn authenticated_source(
         &mut self,
         path: AuthenticatedPath,
-    ) -> Option<crate::id::ShardId> {
+    ) -> Option<crate::route::RoutePartition> {
         self.input_observation
             .as_ref()
             .filter(|observation| observation.path == path)
@@ -1323,8 +1323,8 @@ impl RtcDriver {
 
     pub(super) fn fabric_rtp_forwarded(
         &self,
-        leg: &crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
-        branch: crate::shard::router::FabricLocalBranch,
+        leg: &crate::rtp::fabric_egress::SenderLeg<crate::fabric_node::router::FabricLocalBranch>,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         position: u64,
     ) -> bool {
         leg.forwarded(&self.rtc, branch, position)
@@ -1370,8 +1370,10 @@ impl RtcDriver {
 
     pub(super) fn queue_fabric_rtp<P: crate::rtp::fabric_egress::RtpPayload, E: AsRef<[u8]>>(
         &mut self,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
-        branch: crate::shard::router::FabricLocalBranch,
+        leg: &mut crate::rtp::fabric_egress::SenderLeg<
+            crate::fabric_node::router::FabricLocalBranch,
+        >,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         source: crate::rtp::fabric_egress::SourceMetadata,
         packet: crate::rtp::fabric_egress::CandidatePacket<'_, P, E>,
     ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
@@ -1663,7 +1665,7 @@ impl RtcDriver {
                     remote,
                     packet.received_at,
                     Some(id),
-                    address.shard(),
+                    address.partition(),
                     NetworkInput::IceTcp {
                         local,
                         remote,
@@ -1718,7 +1720,7 @@ mod tests {
     use super::*;
 
     const TEST_INGRESS: NodeTransportAddress = NodeTransportAddress::new(
-        crate::route::TransportRoute::new(crate::id::ShardId::new(0), 0),
+        crate::route::TransportRoute::new(crate::route::RoutePartition::new(0), 0),
         1,
     );
 
@@ -1731,7 +1733,7 @@ mod tests {
             let local = "127.0.0.1:6000".parse().unwrap();
             let remote = "127.0.0.1:5000".parse().unwrap();
             let address = crate::route::NodeTransportAddress::new(
-                crate::route::TransportRoute::new(crate::id::ShardId::new(0), 7),
+                crate::route::TransportRoute::new(crate::route::RoutePartition::new(0), 7),
                 1,
             );
             let mut transport = RtcDriver::new(
@@ -1765,7 +1767,7 @@ mod tests {
                             if let Event::AuthenticatedPath(path) = *event {
                                 assert_eq!(
                                     transport.authenticated_source(path),
-                                    Some(crate::id::ShardId::new(0))
+                                    Some(crate::route::RoutePartition::new(0))
                                 );
                             }
                         }

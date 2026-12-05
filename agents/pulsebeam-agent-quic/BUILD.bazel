@@ -134,8 +134,8 @@ _QUIC_BINDING_WITNESSES = [
     (":unit_tests", "transport::control::tests::control_frame_reports_only_full_write_and_keeps_original_partial_deadline"),
     (":unit_tests", "transport::framing::tests::a_lost_tail_expires_at_the_original_deadline_and_the_next_transfer_completes"),
     ("//crates/pulsebeam:unit_tests", "control::controller::replacement_tests::quic_issuance_pins_placement_without_committing_presence"),
-    ("//crates/pulsebeam:unit_tests", "shard::core::fabric_tests::quic_data_ingress_fences_owner_association_and_binding_before_admission"),
-    ("//crates/pulsebeam:unit_tests", "shard::quic::tests::delayed_local_callbacks_leave_the_replacement_quic_session_live"),
+    ("//crates/pulsebeam:unit_tests", "fabric_node::core::fabric_tests::quic_data_ingress_fences_owner_association_and_binding_before_admission"),
+    ("//crates/pulsebeam:unit_tests", "native_quic::projection::tests::delayed_local_callbacks_leave_the_replacement_quic_session_live"),
     ("//crates/pulsebeam:transport_conformance", "node::transport_conformance::concurrent_dual_stack_sdk_payloads"),
 ]
 

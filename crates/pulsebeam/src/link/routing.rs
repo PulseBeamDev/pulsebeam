@@ -5,7 +5,7 @@ use pulsebeam_fabric::{
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
-    id::ShardId,
+    route::RoutePartition,
     route::{NodeRouteAddress, publication::PublisherAnchor},
 };
 
@@ -24,7 +24,7 @@ pub(crate) struct NetworkDataExpectation {
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPublisherSend {
     pub publisher: PublisherAnchor,
-    pub shard: crate::id::ShardId,
+    pub shard: crate::route::RoutePartition,
     pub next: LiveNextHop,
     pub tx: crate::link::wan_host::WanTx,
 }
@@ -47,7 +47,7 @@ pub(crate) type PublisherExpectationStep = expectation::Step<CompiledPublisherSe
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PublisherInterest {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub publisher: PublisherAnchor,
     pub expires: Instant,
 }

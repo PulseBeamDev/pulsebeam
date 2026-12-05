@@ -1,14 +1,14 @@
 use super::{fixture_ingress::Inbox, *};
 use crate::{
     ice_aliases::{IceAliasWriter, Target},
-    id::ShardId,
+    route::RoutePartition,
     route::TransportRoute,
 };
 #[cfg(feature = "sim")]
 use pulsebeam_runtime::io::AsyncWriteExt;
 
 fn address(epoch: u16) -> NodeTransportAddress {
-    NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 7), epoch)
+    NodeTransportAddress::new(TransportRoute::new(RoutePartition::new(0), 7), epoch)
 }
 
 fn stun(address: NodeTransportAddress) -> Vec<u8> {
@@ -164,7 +164,7 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         assert!(flow.is_open());
         let ticket = Handoff {
             destination: route.address,
-            branch: crate::shard::router::FabricLocalBranch::from_scope(
+            branch: crate::fabric_node::router::FabricLocalBranch::from_scope(
                 pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
             )
             .unwrap(),

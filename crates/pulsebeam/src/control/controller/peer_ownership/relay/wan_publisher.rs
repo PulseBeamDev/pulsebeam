@@ -18,7 +18,7 @@ use crate::{
         },
         link::Links,
     },
-    id::ShardId,
+    fabric_node::fabric_owner::FabricOwnerSender,
     link::{
         routing::{
             CompiledPublisherSend, PublisherExpectation, PublisherObservation, PublisherSendChange,
@@ -26,7 +26,7 @@ use crate::{
         },
         wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx},
     },
-    shard::fabric_owner::FabricOwnerSender,
+    route::RoutePartition,
 };
 use pulsebeam_fabric::wan::relay::LiveNextHop;
 
@@ -62,7 +62,7 @@ pub(in crate::control::controller) enum Admission {
 #[derive(Clone, Copy)]
 struct Permit {
     send: SendPermit,
-    shard: ShardId,
+    shard: RoutePartition,
 }
 
 impl Permit {
@@ -389,7 +389,7 @@ impl PublisherSends {
         tx: crate::link::wan_host::WanTx,
         installing: bool,
     ) -> Option<oneshot::Sender<bool>> {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let window = send.ack.window;
         let cutoff = tx.cutoff();
         let route = CompiledPublisherSend {

@@ -18,7 +18,7 @@ CASES = {
         "fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source",
         "execution_attempts_and_grants_fence_stale_work_and_expired_commits",
     ),
-    "shard::core::fabric_tests": (
+    "fabric_node::core::fabric_tests": (
         "exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff",
         "shard_data_notice_admits_only_current_exact_receivers",
     ),

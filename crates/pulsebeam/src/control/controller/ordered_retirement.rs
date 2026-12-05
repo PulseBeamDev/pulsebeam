@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use crate::{
     entity::ConnectionId,
-    id::ShardId,
-    shard::fabric_owner::worker_media::{OrderedReceiverPermit, ShardDataReady},
+    fabric_node::fabric_owner::worker_media::{OrderedReceiverPermit, ShardDataReady},
+    route::RoutePartition,
 };
 
 const MAX_ISSUED_PER_RECEIVER: usize = 128;
@@ -68,7 +68,11 @@ impl OrderedReceiverHolds {
             .map(|receiver| &receiver.holds)
     }
 
-    pub(super) fn observe(&mut self, shard: ShardId, drained: OrderedReceiverPermit) -> bool {
+    pub(super) fn observe(
+        &mut self,
+        shard: RoutePartition,
+        drained: OrderedReceiverPermit,
+    ) -> bool {
         let target = drained.target();
         if shard != target.binding.origin || !drained.is_drained() {
             return false;
@@ -105,15 +109,15 @@ mod tests {
     use super::*;
     use crate::{
         entity::TrackKind,
-        shard::fabric_owner::worker_media::{ShardDataReceiver, WorkerMediaRelation},
+        fabric_node::fabric_owner::worker_media::{ShardDataReceiver, WorkerMediaRelation},
     };
     use std::num::NonZeroU64;
 
     #[test]
     fn withdrawn_ordered_branch_stays_pinned_without_touching_its_successor() {
         let connection = ConnectionId::new();
-        let origin = ShardId::new(0);
-        let destination = ShardId::new(1);
+        let origin = RoutePartition::new(0);
+        let destination = RoutePartition::new(1);
         let old = ShardDataReady {
             binding: WorkerMediaRelation {
                 origin,

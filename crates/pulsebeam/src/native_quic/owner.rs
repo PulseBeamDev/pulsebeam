@@ -24,7 +24,7 @@ use crate::{
         controller::{AdmissionCommand, ControllerCommand, quic_redeem},
     },
     entity::{ConnectionId, ConnectionScope, ParticipantId},
-    id::ShardId,
+    fabric_node::participants::QuicGrant,
     native_quic::{
         authority::OutputGrants,
         bootstrap::{Aliases, ConnectionHandle, Started},
@@ -34,11 +34,11 @@ use crate::{
     participant::batcher::Handoff,
     quic_routes::{AssociationBinding, BootstrapId},
     route::NodeTransportAddress,
-    shard::participants::QuicGrant,
+    route::RoutePartition,
     socket_ingress::SocketInput,
 };
 
-use crate::shard::quic::{
+use crate::native_quic::projection::{
     ApplicationOutput, ApplicationProgress, Feedback, FeedbackOffer, FeedbackResult,
     OutputAuthority,
     data::{FabricInput, Ingress, IngressGrants},
@@ -144,7 +144,7 @@ pub(crate) struct Owner {
     signaling_ready: Option<mailbox::Receiver<()>>,
     handle: ConnectionHandle,
     aliases: Aliases,
-    home: ShardId,
+    home: RoutePartition,
     controller: mailbox::Sender<ControllerCommand>,
     redeeming: Redemption,
     ingress: IngressInbox<SocketInput>,
@@ -176,7 +176,7 @@ impl Owner {
         fabric: mailbox::Sender<FabricRequest>,
         ingress: IngressInbox<SocketInput>,
         writer: UdpWritePort<Handoff>,
-        home: ShardId,
+        home: RoutePartition,
         controller: mailbox::Sender<ControllerCommand>,
     ) -> (Channels, Self) {
         let (wake, ready) = mailbox::bounded(NonZeroUsize::MIN);
@@ -464,7 +464,7 @@ impl RunnableService for Owner {
             && self.reply.is_some()
             && install.association == self.handle
             && install.bootstrap == self.aliases.binding().bootstrap()
-            && install.transport.shard() == self.home
+            && install.transport.partition() == self.home
         {
             // A rejected enqueue drops the install receipt; the controller
             // settles the reservation and replies with a denial.

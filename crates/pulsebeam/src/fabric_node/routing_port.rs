@@ -11,7 +11,8 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
-    control::worker_metrics::WorkerStats, entity::ParticipantId, id::ShardId, track::Track,
+    control::worker_metrics::WorkerStats, entity::ParticipantId, route::RoutePartition,
+    track::Track,
 };
 
 use super::{core::RoutingState, updates::RevisionApplication};
@@ -60,22 +61,22 @@ impl std::fmt::Debug for RenewalToken {
     }
 }
 
-pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
+pub(crate) type RoutingFactMessage = (RoutePartition, RoutingFact);
 
 /// Runtime facts observed by a shard. The controller converts these facts into
 /// canonical state and publishes the resulting execution image.
 #[derive(Debug)]
-pub(crate) enum ShardEvent {
+pub(crate) enum RoutingFact {
     LocalFabricRtpSourceReady {
         meta: crate::track::TrackMeta,
-        encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
+        encoding: crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
         incarnation: std::num::NonZeroU64,
         emission: pulsebeam_fabric::media::fanout::Emission,
     },
-    WorkerMediaInstalled(crate::shard::fabric_owner::worker_media::WorkerMediaInstallReceipt),
-    WorkerMediaDrained(crate::shard::fabric_owner::worker_media::WorkerMediaRetirement),
-    ShardDataReceiverReady(crate::shard::fabric_owner::worker_media::ShardDataReady),
-    OrderedReceiverDrained(crate::shard::fabric_owner::worker_media::OrderedReceiverPermit),
+    WorkerMediaInstalled(crate::fabric_node::fabric_owner::worker_media::WorkerMediaInstallReceipt),
+    WorkerMediaDrained(crate::fabric_node::fabric_owner::worker_media::WorkerMediaRetirement),
+    ShardDataReceiverReady(crate::fabric_node::fabric_owner::worker_media::ShardDataReady),
+    OrderedReceiverDrained(crate::fabric_node::fabric_owner::worker_media::OrderedReceiverPermit),
     PublicationResidenceDrained(crate::route::publication::PublicationResidence),
     PublisherDataExpectation(crate::link::routing::PublisherExpectation),
     NetworkDataRepair(Box<crate::link::routing::repair::InterestEvent>),
@@ -84,7 +85,7 @@ pub(crate) enum ShardEvent {
     TransportAuthenticated {
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-        source_shard: ShardId,
+        source_shard: RoutePartition,
         target: crate::ice_aliases::Target,
     },
     ParticipantClosed {
@@ -138,23 +139,23 @@ struct RoutingPort {
     topology: RevisionApplication,
     media_ready: pulsebeam_fabric::media::worker::ReadyPort,
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
-    quic: Option<super::quic::QuicShard>,
+    quic: Option<crate::native_quic::projection::NativeProjection>,
     fabric_owner: super::fabric_owner::FabricOwnerReceiver,
     wan_receive: crate::link::receive::ReceivePort,
     clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
-    event_tx: mailbox::Sender<ShardEventMessage>,
-    retry_event: Option<ShardEvent>,
-    shard_id: ShardId,
+    event_tx: mailbox::Sender<RoutingFactMessage>,
+    retry_event: Option<RoutingFact>,
+    shard_id: RoutePartition,
 }
 
 pub(crate) struct Binding {
-    pub(crate) id: ShardId,
+    pub(crate) id: RoutePartition,
     pub(crate) owner: super::fabric_owner::ResidentInbox,
-    pub(crate) events: mailbox::Sender<ShardEventMessage>,
+    pub(crate) events: mailbox::Sender<RoutingFactMessage>,
     pub(crate) wan: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
     pub(crate) clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     pub(crate) rtc: Option<crate::participant::lifetimes::Residence>,
-    pub(crate) native: Option<super::quic::QuicShard>,
+    pub(crate) native: Option<crate::native_quic::projection::NativeProjection>,
 }
 
 pub(crate) struct RoutingPorts {

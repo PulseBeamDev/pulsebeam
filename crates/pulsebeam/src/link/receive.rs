@@ -1,7 +1,7 @@
 use pulsebeam_runtime::time::{Duration, Instant};
 
-use crate::id::ShardId;
 use crate::route::NodeRouteAddress;
+use crate::route::RoutePartition;
 
 use super::{WanDelivery, delivery_address};
 
@@ -14,12 +14,12 @@ pub(crate) struct Arrival {
 }
 
 pub(crate) struct ReceiveAddress {
-    shard: ShardId,
+    shard: RoutePartition,
     port: pulsebeam_link::LocalPort,
 }
 
 impl ReceiveAddress {
-    pub(crate) fn new(shard: ShardId, rx: &pulsebeam_link::LinkRx<WanDelivery>) -> Self {
+    pub(crate) fn new(shard: RoutePartition, rx: &pulsebeam_link::LinkRx<WanDelivery>) -> Self {
         Self {
             shard,
             port: rx.local_port(),
@@ -30,7 +30,7 @@ impl ReceiveAddress {
         &self,
         address: NodeRouteAddress,
     ) -> Option<pulsebeam_link::LocalEndpoint> {
-        if address.shard() != self.shard {
+        if address.partition() != self.shard {
             return None;
         }
         Some(self.port.endpoint(super::delivery_tag(address)))
@@ -38,7 +38,7 @@ impl ReceiveAddress {
 }
 
 pub(crate) struct ReceivePort {
-    shard: ShardId,
+    shard: RoutePartition,
     rx: pulsebeam_link::LinkRx<WanDelivery>,
     clock_origin: Instant,
     batch: Vec<pulsebeam_link::Received<WanDelivery>>,
@@ -46,7 +46,7 @@ pub(crate) struct ReceivePort {
 
 impl ReceivePort {
     pub(crate) fn new(
-        shard: ShardId,
+        shard: RoutePartition,
         rx: pulsebeam_link::LinkRx<WanDelivery>,
         clock_origin: Instant,
     ) -> Self {
@@ -66,7 +66,7 @@ impl ReceivePort {
         let count = self.rx.try_recv_batch(&mut self.batch, RECEIVE_BUDGET);
         for received in self.batch.drain(..) {
             let Some(address) =
-                delivery_address(received.tag).filter(|address| address.shard() == self.shard)
+                delivery_address(received.tag).filter(|address| address.partition() == self.shard)
             else {
                 continue;
             };

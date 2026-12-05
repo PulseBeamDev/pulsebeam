@@ -10,7 +10,7 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
-    id::ShardId, keys::TrackHandle, participant::reverse::ReversePacket,
+    keys::TrackHandle, participant::reverse::ReversePacket, route::RoutePartition,
     route::publication::PublicationSource,
 };
 
@@ -20,7 +20,7 @@ const DEDUP_CAPACITY: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FeedbackOriginId {
     pub(crate) source: PublicationSource,
-    pub(crate) shard: ShardId,
+    pub(crate) shard: RoutePartition,
     pub(crate) serial: u64,
 }
 

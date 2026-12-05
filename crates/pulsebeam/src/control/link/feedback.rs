@@ -9,16 +9,16 @@ use pulsebeam_runtime::sync::oneshot;
 
 use crate::{
     entity::{ProjectRoomKey, PublicationKey},
-    id::ShardId,
-    shard::{
+    fabric_node::{
         fabric_owner::{FabricOwnerSender, FeedbackAdmission, LocalFeedback},
         feedback::{FeedbackLease, FeedbackOriginId, FeedbackSender, FeedbackTarget},
     },
+    route::RoutePartition,
 };
 
 use super::PublisherOrigin;
 
-type OriginKey = (ShardId, ProjectRoomKey, PublicationKey);
+type OriginKey = (RoutePartition, ProjectRoomKey, PublicationKey);
 
 impl PublisherOrigin {
     fn key(self) -> OriginKey {
@@ -41,7 +41,7 @@ struct Registration {
 struct Pending {
     key: OriginKey,
     install: Option<Installation>,
-    consumers: BTreeMap<ShardId, Consumer>,
+    consumers: BTreeMap<RoutePartition, Consumer>,
 }
 
 type Installation = Pin<Box<dyn Future<Output = Option<FeedbackSender>> + Send>>;
@@ -60,7 +60,7 @@ enum Phase {
 impl Consumer {
     fn poll(
         &mut self,
-        shard: ShardId,
+        shard: RoutePartition,
         owner: &FabricOwnerSender,
         sender: Option<&FeedbackSender>,
         cx: &mut Context<'_>,
@@ -93,7 +93,7 @@ impl PublisherFeedback {
     pub(in crate::control) fn demand(
         &mut self,
         publisher: PublisherOrigin,
-        consumer: ShardId,
+        consumer: RoutePartition,
         after: u64,
         owner: &FabricOwnerSender,
     ) {
@@ -236,13 +236,13 @@ mod tests {
     use super::*;
     use crate::{
         entity::{ConnectionId, RoomId, TrackKind},
-        media::KeyframeRequestKind,
-        participant::reverse::ReversePacket,
-        route::publication::PublicationSource,
-        shard::{
+        fabric_node::{
             fabric_owner::{self, FabricOwnerReceiver},
             feedback::channel,
         },
+        media::KeyframeRequestKind,
+        participant::reverse::ReversePacket,
+        route::publication::PublicationSource,
     };
 
     #[derive(Default)]
@@ -254,7 +254,11 @@ mod tests {
         }
     }
 
-    fn take_at(owner: &mut FabricOwnerReceiver, shard: ShardId, after: u64) -> LocalFeedback {
+    fn take_at(
+        owner: &mut FabricOwnerReceiver,
+        shard: RoutePartition,
+        after: u64,
+    ) -> LocalFeedback {
         let (resident, frontier, request) = owner.take_feedback().unwrap();
         assert_eq!((resident, frontier), (shard, after));
         request
@@ -262,8 +266,8 @@ mod tests {
 
     #[test]
     fn publisher_feedback_waits_for_install_and_revokes_exact_attempt() {
-        let shard = ShardId::new(0);
-        let consumer = ShardId::new(1);
+        let shard = RoutePartition::new(0);
+        let consumer = RoutePartition::new(1);
         let (origin_owner, mut origin_rx) = fabric_owner::channel();
         let (consumer_owner, mut consumer_rx) = fabric_owner::channel();
         let owners = [origin_owner, consumer_owner];

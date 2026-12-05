@@ -5,9 +5,9 @@ use crate::link::WanDelivery;
 use crate::{
     control::{NegotiatedResources, controller::SignalingProtocol},
     entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind},
-    id::ShardId,
+    fabric_node::fabric_owner::{membership::ReceiverUpdate, worker_media::WorkerMediaInstall},
+    route::RoutePartition,
     route::{TransportRoute, publication::PublicationSource},
-    shard::fabric_owner::{membership::ReceiverUpdate, worker_media::WorkerMediaInstall},
 };
 
 #[test]
@@ -21,21 +21,21 @@ fn local_publication_acceptance_binds_the_exact_feedback_owner() {
 }
 
 async fn check_local_publication_feedback_owner() {
-    use crate::participant::{ParticipantEffect, reverse::ReversePacket};
-    use crate::shard::fabric_owner::membership::ReceiverChange;
-    use crate::shard::fabric_owner::revision::revision_channel;
-    use crate::shard::{
+    use crate::fabric_node::fabric_owner::membership::ReceiverChange;
+    use crate::fabric_node::fabric_owner::revision::revision_channel;
+    use crate::fabric_node::{
         fabric_owner::{self, LocalFeedback},
         feedback::{FeedbackOriginId, FeedbackTarget},
         routing_port::SHARD_RECEIVER_UPDATE_BUDGET,
     };
+    use crate::participant::{ParticipantEffect, reverse::ReversePacket};
     use pulsebeam_runtime::{
         rt::{DataExecutor, ExecutionConfig},
         sync::{CancellationToken, oneshot},
         time::{Duration, sleep, timeout},
     };
 
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let executor = DataExecutor::new(
         ExecutionConfig::on_current_runtime(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN),
         CancellationToken::new(),
@@ -181,11 +181,11 @@ async fn check_local_publication_feedback_owner() {
         (
             shard,
             FeedbackOriginId {
-                shard: ShardId::new(1),
+                shard: RoutePartition::new(1),
                 ..id
             },
         ),
-        (ShardId::new(1), id),
+        (RoutePartition::new(1), id),
     ] {
         let (applied, receipt) = oneshot::channel();
         assert!(
@@ -316,13 +316,13 @@ async fn check_local_publication_feedback_owner() {
 
 #[test]
 fn candidate_signaling_cannot_create_or_reopen_a_mirror() {
+    use crate::fabric_node::fabric_owner::revision::revision_channel;
+    use crate::fabric_node::updates::RevisionApplication;
     use crate::participant::ParticipantEffect;
     use crate::route::publication::{PublicationHolder, PublicationResidence};
-    use crate::shard::fabric_owner::revision::revision_channel;
-    use crate::shard::updates::RevisionApplication;
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let mut execution = RoutingState::new(
         shard,
         8,
@@ -406,15 +406,15 @@ fn candidate_signaling_cannot_create_or_reopen_a_mirror() {
 
 #[test]
 fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
+    use crate::fabric_node::fabric_owner::revision::revision_channel;
     use crate::link::routing::{LiveNetworkChild, NetworkDataExpectation};
     use crate::route::LinkRouteAttempt;
     use crate::route::LinkRouteSpec;
-    use crate::shard::fabric_owner::revision::revision_channel;
     use pulsebeam_fabric::wan::NetworkPacket;
     use pulsebeam_link::{FabricIngress, LinkControl, LinkTime, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let now = Instant::now();
     let (mut writer, rx) = revision_channel(shard);
     let mut core = RoutingFixture::new(
@@ -425,7 +425,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         rx,
     );
     let _link = core.set_fixture_wan_receive();
-    let (owner, mut owner_requests) = crate::shard::fabric_owner::channel();
+    let (owner, mut owner_requests) = crate::fabric_node::fabric_owner::channel();
     let prepare = |after, child, lifetime| {
         let (result, receipt) = pulsebeam_runtime::sync::oneshot::channel();
         owner.prepare_live_child(after, child, lifetime, result);
@@ -855,8 +855,8 @@ impl FabricRtpFixture {
         target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     ) -> Self {
         let now = Instant::now();
-        let shard = ShardId::new(0);
-        let (_, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
+        let shard = RoutePartition::new(0);
+        let (_, updates) = crate::fabric_node::fabric_owner::revision::revision_channel(shard);
         let mut core = RoutingFixture::new(
             shard,
             8,
@@ -868,7 +868,7 @@ impl FabricRtpFixture {
         let publisher_id = publisher.connection_id;
         let receiver_id = receiver.connection_id;
         let address =
-            |slot| NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), slot), 1);
+            |slot| NodeTransportAddress::new(TransportRoute::new(RoutePartition::new(0), slot), 1);
         assert!(execution.add_participant(address(1), publisher));
         assert!(execution.add_participant(address(2), receiver));
         let publisher = execution.registry.resolve_connection(publisher_id).unwrap();
@@ -917,9 +917,10 @@ impl FabricRtpFixture {
         emission: Emission,
         now: Instant,
     ) -> Self {
-        use crate::shard::fabric_owner::worker_media::RtpSourceEncoding;
-        let shard = ShardId::new(0);
-        let (_writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
+        use crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding;
+        let shard = RoutePartition::new(0);
+        let (_writer, updates) =
+            crate::fabric_node::fabric_owner::revision::revision_channel(shard);
         let mut core = RoutingFixture::new(
             shard,
             8,
@@ -1135,7 +1136,7 @@ impl FabricRtpFixture {
             relay::{PeerRepairLookup, PublisherRepairLookup},
         };
         use pulsebeam_fabric::media::fanout::PropagationOutcome;
-        let (owner, mut resident) = crate::shard::fabric_owner::channel();
+        let (owner, mut resident) = crate::fabric_node::fabric_owner::channel();
         let observation = PublisherObservation {
             route: route.clone(),
             unit,
@@ -1144,7 +1145,7 @@ impl FabricRtpFixture {
         };
         // A receipt for the wrong owner or branch cannot settle this expectation.
         let mut wrong_owner = observation.clone();
-        wrong_owner.route.shard = ShardId::new(route.shard.index() + 1);
+        wrong_owner.route.shard = RoutePartition::new(route.shard.index() + 1);
         wrong_owner.outcome = PropagationOutcome::Failed;
         let mut wrong_branch = wrong_owner.clone();
         wrong_branch.route.shard = route.shard;
@@ -1387,7 +1388,7 @@ impl FabricRtpFixture {
         &mut self,
     ) -> (
         &mut crate::participant::Connection,
-        crate::shard::events::PipelineSinkRef<'_>,
+        crate::fabric_node::events::PipelineSinkRef<'_>,
     ) {
         let publisher = self.publisher;
         Self::participant_with_sink(&mut self.core.execution, publisher)
@@ -1397,7 +1398,7 @@ impl FabricRtpFixture {
         &mut self,
     ) -> (
         &mut crate::participant::Connection,
-        crate::shard::events::PipelineSinkRef<'_>,
+        crate::fabric_node::events::PipelineSinkRef<'_>,
     ) {
         Self::participant_with_sink(&mut self.core.execution, self.receiver)
     }
@@ -1407,13 +1408,13 @@ impl FabricRtpFixture {
         handle: ParticipantHandle,
     ) -> (
         &mut crate::participant::Connection,
-        crate::shard::events::PipelineSinkRef<'_>,
+        crate::fabric_node::events::PipelineSinkRef<'_>,
     ) {
         let receiver = execution.registry.resolve_mut(handle).unwrap();
         let mut sink =
             execution
                 .pipeline
-                .participant_sink(crate::shard::events::ParticipantBinding {
+                .participant_sink(crate::fabric_node::events::ParticipantBinding {
                     participant_id: receiver.participant_id,
                     connection_id: receiver.connection_id,
                     handle,
@@ -1430,7 +1431,7 @@ impl FabricRtpFixture {
         publication: crate::entity::PublicationKey,
     ) -> Option<crate::track::Track> {
         while let Some(event) = self.core.execution.pipeline.pop_shard_event() {
-            if let ShardEvent::TrackPublished(track) = event
+            if let RoutingFact::TrackPublished(track) = event
                 && track.id() == publication
             {
                 return Some(track);
@@ -1448,7 +1449,7 @@ impl FabricRtpFixture {
         let connection = self.receiver().connection_id;
         let subscriber = self.receiver().participant_id;
         assert!(std::iter::from_fn(|| self.core.execution.pipeline.pop_shard_event()).any(|event| matches!(event,
-            ShardEvent::OwnedSubscriptionSet { connection_id, request }
+            RoutingFact::OwnedSubscriptionSet { connection_id, request }
             if connection_id == connection && request.reference == reference && request.track == track.id()
                 && request.source_room == track.meta().room && request.subscriber == subscriber && request.enabled)));
         self.core
@@ -1750,7 +1751,7 @@ pub(super) fn register_quic_rtp_owner(
         connection,
         transport,
         association,
-        crate::shard::participants::QuicGrant {
+        crate::fabric_node::participants::QuicGrant {
             revision: 1,
             expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100),
         },
@@ -1771,8 +1772,9 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
 
     for installed in [64usize, 16_384] {
         let now = Instant::now();
-        let shard = ShardId::new(0);
-        let (_writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
+        let shard = RoutePartition::new(0);
+        let (_writer, updates) =
+            crate::fabric_node::fabric_owner::revision::revision_channel(shard);
         let mut core = RoutingFixture::new(
             shard,
             8,
@@ -1939,17 +1941,18 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
 #[test]
 fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
     use crate::{
-        rtp::fabric_ingress::QuicRtpIngress, shard::fabric_owner::worker_media::RtpSourceEncoding,
+        fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
+        rtp::fabric_ingress::QuicRtpIngress,
     };
     use pulsebeam_agent_quic::data_bindings::FabricOffer;
     use pulsebeam_core::fabric::{Extension, MAJOR, packet::MAX_PACKET_BYTES};
     use pulsebeam_proto::state::{self as wire, validation::QuicRtpBinding};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let now = Instant::now();
-    let (mut writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
-    let (owner, mut resident) = crate::shard::fabric_owner::channel();
+    let (mut writer, updates) = crate::fabric_node::fabric_owner::revision::revision_channel(shard);
+    let (owner, mut resident) = crate::fabric_node::fabric_owner::channel();
     let mut core = RoutingFixture::new(
         shard,
         8,
@@ -2067,7 +2070,7 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
             owner.offer_publisher_interest(
                 0,
                 PublisherInterest {
-                    shard: ShardId::new(shard.index() + 1),
+                    shard: RoutePartition::new(shard.index() + 1),
                     ..lease
                 },
             );
@@ -2170,19 +2173,21 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
     let mut execution = RoutingState::new(
-        ShardId::new(0),
+        RoutePartition::new(0),
         8,
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
     );
     let connection = ConnectionId::new();
-    let transport =
-        NodeTransportAddress::new(crate::route::TransportRoute::new(ShardId::new(0), 7), 1);
+    let transport = NodeTransportAddress::new(
+        crate::route::TransportRoute::new(RoutePartition::new(0), 7),
+        1,
+    );
     assert!(execution.registry.insert_quic(
         connection,
         transport,
         NonZeroU64::MIN,
-        crate::shard::participants::QuicGrant {
+        crate::fabric_node::participants::QuicGrant {
             revision: 1,
             expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100)
         },
@@ -2190,12 +2195,12 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
     let publisher = execution.registry.resolve_connection(connection).unwrap();
     let subscriber_connection = ConnectionId::new();
     let subscriber_transport =
-        NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 8), 1);
+        NodeTransportAddress::new(TransportRoute::new(RoutePartition::new(0), 8), 1);
     assert!(execution.registry.insert_quic(
         subscriber_connection,
         subscriber_transport,
         NonZeroU64::new(2).unwrap(),
-        crate::shard::participants::QuicGrant {
+        crate::fabric_node::participants::QuicGrant {
             revision: 1,
             expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100)
         },
@@ -2512,7 +2517,7 @@ fn opus_anchor_samples_only_the_exact_live_publisher_emission() {
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
     let mut execution = RoutingState::new(
-        ShardId::new(0),
+        RoutePartition::new(0),
         8,
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
@@ -2588,11 +2593,11 @@ fn opus_anchor_samples_only_the_exact_live_publisher_emission() {
 
 #[test]
 fn shard_data_notice_admits_only_current_exact_receivers() {
-    use crate::shard::fabric_owner::worker_media::{
+    use crate::fabric_node::fabric_owner::worker_media::{
         ShardDataReceiver, WorkerMediaControl, WorkerMediaRelation, WorkerMediaRetirement,
         WorkerMediaWithdrawal,
     };
-    use crate::shard::fabric_owner::{self, WithdrawalBatch};
+    use crate::fabric_node::fabric_owner::{self, WithdrawalBatch};
     use pulsebeam_fabric::media::fanout::{
         DataExpectation, ExpectationWrite, PropagationOutcome, PropagationStep, ReceiptAcceptance,
     };
@@ -2607,15 +2612,15 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
-    let shard = ShardId::new(0);
-    let origin = ShardId::new(1);
+    let shard = RoutePartition::new(0);
+    let origin = RoutePartition::new(1);
     let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
     let media = WorkerMedia::default();
     // Distinct logical shards share one worker here. The worker ingress tests
     // exercise projection and feedback between distinct workers.
     let (_origin_writer, origin_updates) =
-        crate::shard::fabric_owner::revision::revision_channel(origin);
-    let (mut writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
+        crate::fabric_node::fabric_owner::revision::revision_channel(origin);
+    let (mut writer, updates) = crate::fabric_node::fabric_owner::revision::revision_channel(shard);
     let mut producer_core =
         RoutingFixture::fixture_with_media(origin, 8, anchor, origin_updates, media.clone());
     let mut receiver_core =
@@ -2943,7 +2948,7 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let start = Instant::now();
     let mut execution = RoutingState::new(
-        ShardId::new(0),
+        RoutePartition::new(0),
         4,
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, start),
@@ -3045,7 +3050,7 @@ async fn wan_vp9_publisher_refresh_shares_one_followup_on_the_live_route() {
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let start = Instant::now();
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let mut execution = RoutingState::new(
         shard,
         4,
@@ -3145,7 +3150,7 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
     let mut execution = RoutingState::new(
-        ShardId::new(0),
+        RoutePartition::new(0),
         4,
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
@@ -3209,7 +3214,7 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
     );
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, receiver),
-        Some(crate::shard::router::FabricOwner::Local(publisher))
+        Some(crate::fabric_node::router::FabricOwner::Local(publisher))
     );
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, publisher),
@@ -3245,7 +3250,7 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
         .unwrap();
     assert_eq!(
         execution.runtime.fabric_handoff_owner(successor, receiver),
-        Some(crate::shard::router::FabricOwner::Local(publisher))
+        Some(crate::fabric_node::router::FabricOwner::Local(publisher))
     );
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, receiver),

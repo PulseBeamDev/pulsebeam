@@ -18,10 +18,10 @@ use pulsebeam_runtime::{
 
 use crate::{
     control::controller::ControllerCommand,
-    id::ShardId,
     native_quic::owner::{Channels, FabricRequest, Owner},
+    native_quic::projection::OutputAuthority,
     participant::batcher::Handoff,
-    shard::quic::OutputAuthority,
+    route::RoutePartition,
     socket_ingress::{SocketAddress, SocketInput},
 };
 
@@ -89,7 +89,7 @@ pub(crate) struct NativeStart {
 }
 
 pub(crate) struct Residents {
-    pub(crate) home: ShardId,
+    pub(crate) home: RoutePartition,
     pub(crate) worker: usize,
     pub(crate) registrar: RunnableRegistrar,
     pub(crate) writer: UdpWritePort<Handoff>,

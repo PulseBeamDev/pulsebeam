@@ -14,14 +14,14 @@ use slotmap::SlotMap;
 
 use crate::{
     entity::{ConnectionId, ParticipantId},
-    id::ShardId,
+    fabric_node::router::{FabricLocalBranch, FabricSourceHandle},
     participant::{
         Connection, ConnectionConfig,
         data_fabric::{ReceiverStage, SubscriberLease},
         media_authority::{MediaAuthority, MediaGrant},
     },
     route::NodeTransportAddress,
-    shard::router::{FabricLocalBranch, FabricSourceHandle},
+    route::RoutePartition,
 };
 
 pub(crate) use crate::keys::ParticipantHandle;
@@ -190,7 +190,7 @@ pub(crate) struct QuicGrant {
 /// Coalesced lifecycle changes, separate from media wakes. Multiple source
 /// changes reconcile the bounded resource table once.
 #[derive(Clone, Copy, Default)]
-pub(super) enum QuicFabricChanges {
+pub(crate) enum QuicFabricChanges {
     #[default]
     Idle,
     Publication(crate::entity::PublicationKey),
@@ -198,7 +198,7 @@ pub(super) enum QuicFabricChanges {
 }
 
 impl QuicFabricChanges {
-    pub(super) fn includes(self, publication: crate::entity::PublicationKey) -> bool {
+    pub(crate) fn includes(self, publication: crate::entity::PublicationKey) -> bool {
         match self {
             Self::Idle => false,
             Self::Publication(changed) => changed == publication,
@@ -249,7 +249,7 @@ impl ShardOwner {
 }
 
 pub(crate) struct ParticipantRegistry {
-    shard_id: ShardId,
+    shard_id: RoutePartition,
     #[cfg(test)]
     pub(super) fixture_gso_segments: usize,
     /// Boxing keeps `SlotMap` growth from copying full participants on the
@@ -266,7 +266,7 @@ impl ParticipantRegistry {
         self.participants.len()
     }
 
-    pub fn new(shard_id: ShardId) -> Self {
+    pub fn new(shard_id: RoutePartition) -> Self {
         Self {
             shard_id,
             #[cfg(test)]
@@ -283,7 +283,7 @@ impl ParticipantRegistry {
         &mut self,
         cfg: &ConnectionConfig,
         ingress: NodeTransportAddress,
-    ) -> Option<crate::shard::events::ParticipantBinding> {
+    ) -> Option<crate::fabric_node::events::ParticipantBinding> {
         if !self.can_install(cfg.connection_id, ingress) {
             return None;
         }
@@ -298,7 +298,7 @@ impl ParticipantRegistry {
             .participants
             .insert(Box::new(ShardOwner::RegisteredRtc(binding.into())));
         self.index.install(binding.connection, ingress, handle);
-        Some(crate::shard::events::ParticipantBinding {
+        Some(crate::fabric_node::events::ParticipantBinding {
             participant_id: binding.participant_id,
             connection_id: binding.connection,
             handle,
@@ -347,7 +347,7 @@ impl ParticipantRegistry {
         connection: ConnectionId,
         ingress: NodeTransportAddress,
     ) -> bool {
-        ingress.shard() == self.shard_id
+        ingress.partition() == self.shard_id
             && self.resolve_connection(connection).is_none()
             && self
                 .index
@@ -993,7 +993,7 @@ mod tests {
     /// this assertion is the place to reconsider it.
     #[test]
     fn the_registry_holds_participants_behind_a_pointer() {
-        let registry = ParticipantRegistry::new(ShardId::new(0));
+        let registry = ParticipantRegistry::new(RoutePartition::new(0));
         assert_eq!(
             value_size(&registry.participants),
             std::mem::size_of::<usize>(),
@@ -1011,7 +1011,7 @@ mod tests {
         use crate::entity::{ConnectionScope, ProjectRoomKey, RoomId};
         use crate::route::TransportRoute;
 
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
         let mut registry = ParticipantRegistry::new(shard);
@@ -1116,7 +1116,7 @@ mod tests {
 
     #[test]
     fn quic_owner_uses_shared_indexes_and_requires_exact_retirement() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let mut registry = ParticipantRegistry::new(shard);
         let connection = ConnectionId::from_bytes([1; 16]);
         let route = crate::route::TransportRoute::new(shard, 7);
@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn stale_transport_retirement_cannot_remove_a_replacement_handle() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let route = crate::route::TransportRoute::new(shard, 7);
         let old_address = NodeTransportAddress::new(route, 1);
         let replacement_address = NodeTransportAddress::new(route, 2);

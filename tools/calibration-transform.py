@@ -8,7 +8,7 @@ TRANSFORMS = {
     "local-fanout": ("src/media/fanout.rs",
                      "for (handle, branch) in &mut self.branches {\n            if let Some(projection) = self.ordered_projections",
                      "for (handle, branch) in self.branches.iter_mut().take(1) {\n            if let Some(projection) = self.ordered_projections"),
-    "remote-fanout": ("src/shard/router.rs",
+    "remote-fanout": ("src/fabric_node/router.rs",
                       "for group in worker_groups.values_mut() {\n                let Some(remote) = &mut group.remote",
                       "for group in worker_groups.values_mut().filter(|group| group.remote.is_some()).take(1) {\n                let Some(remote) = &mut group.remote"),
     "materialization": ("src/control/controller.rs",

@@ -2,6 +2,8 @@ mod owned;
 
 use crate::bitrate::Bitrate;
 use crate::bitrate::{BitrateController, BitrateControllerConfig};
+use crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding;
+use crate::fabric_node::router::FabricLocalBranch;
 use crate::media::{KeyframeRequest, Mid, Pt, Rid, Ssrc};
 use crate::participant::downstream::SlotConfig;
 use crate::participant::event::ParticipantSink;
@@ -12,8 +14,6 @@ use crate::rtp::RtpPacket;
 use crate::rtp::cache::TrackStreamCache;
 use crate::rtp::frame_selector::DecodeTargetSelection;
 use crate::rtp::switcher::{LayerStates, Switcher};
-use crate::shard::fabric_owner::worker_media::RtpSourceEncoding;
-use crate::shard::router::FabricLocalBranch;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_runtime::time::Instant;
 use slotmap::{SecondaryMap, SlotMap};

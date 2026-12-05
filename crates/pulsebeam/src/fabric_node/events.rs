@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::routing_port::ShardEvent;
+use super::routing_port::RoutingFact;
 use crate::entity::{ConnectionId, ParticipantId};
 use crate::keys::ParticipantHandle;
 use crate::keys::TrackHandle;
@@ -28,7 +28,7 @@ pub(crate) struct ParticipantBinding {
 pub enum ParticipantEvent {
     Binding(ParticipantBindingEvent),
     Lifecycle(ParticipantLifecycleEvent),
-    Control(ShardEvent),
+    Control(RoutingFact),
     Internal(ShardInternalEvent),
 }
 
@@ -50,7 +50,7 @@ pub enum ParticipantLifecycleEvent {
         participant_key: ParticipantHandle,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-        source_shard: crate::id::ShardId,
+        source_shard: crate::route::RoutePartition,
     },
     Exited {
         participant_id: ParticipantId,
@@ -81,11 +81,11 @@ pub enum ShardInternalEvent {
     },
     FenceFabricSource {
         publisher: ParticipantHandle,
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
     },
     FabricReaderRefresh {
         destination: ParticipantHandle,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
     },
     ReverseRequested {
         stream: TrackHandle,
@@ -107,7 +107,7 @@ pub(super) enum QueuedPublication {
     },
     FabricMedia {
         publisher: ParticipantHandle,
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         input: crate::rtp::fabric_ingress::MediaIngress,
     },
 }
@@ -115,7 +115,7 @@ pub(super) enum QueuedPublication {
 pub(crate) struct EventPipeline {
     participant_events: VecDeque<ParticipantEvent>,
     track_queue: VecDeque<QueuedPublication>,
-    shard_events: VecDeque<ShardEvent>,
+    shard_events: VecDeque<RoutingFact>,
     packet_capacity: usize,
 }
 
@@ -207,7 +207,7 @@ impl EventPipeline {
         expectation: crate::link::routing::PublisherExpectation,
     ) {
         if self.shard_events.len() < self.packet_capacity {
-            self.push_shard_event(ShardEvent::PublisherDataExpectation(expectation));
+            self.push_shard_event(RoutingFact::PublisherDataExpectation(expectation));
         }
     }
 
@@ -216,7 +216,7 @@ impl EventPipeline {
         event: crate::link::routing::repair::InterestEvent,
     ) {
         if self.shard_events.len() < self.packet_capacity {
-            self.push_shard_event(ShardEvent::NetworkDataRepair(Box::new(event)));
+            self.push_shard_event(RoutingFact::NetworkDataRepair(Box::new(event)));
         }
     }
 
@@ -225,14 +225,14 @@ impl EventPipeline {
         interest: crate::link::routing::repair::MediaInterest,
     ) {
         if self.shard_events.len() < self.packet_capacity {
-            self.push_shard_event(ShardEvent::NetworkMediaRepair(Box::new(interest)));
+            self.push_shard_event(RoutingFact::NetworkMediaRepair(Box::new(interest)));
         }
     }
 
     pub(super) fn request_fabric_refresh(
         &mut self,
         destination: ParticipantHandle,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
     ) {
         if self.participant_events.len() < self.packet_capacity {
             self.participant_events
@@ -245,7 +245,7 @@ impl EventPipeline {
         }
     }
 
-    pub fn push_shard_event(&mut self, ev: ShardEvent) {
+    pub fn push_shard_event(&mut self, ev: RoutingFact) {
         self.shard_events.push_back(ev);
     }
 
@@ -253,7 +253,7 @@ impl EventPipeline {
         self.track_queue.pop_front()
     }
 
-    pub fn pop_shard_event(&mut self) -> Option<ShardEvent> {
+    pub fn pop_shard_event(&mut self) -> Option<RoutingFact> {
         self.shard_events.pop_front()
     }
 
@@ -297,7 +297,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-        source_shard: crate::id::ShardId,
+        source_shard: crate::route::RoutePartition,
     ) {
         self.pipeline
             .participant_events
@@ -343,7 +343,9 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         debug_assert_eq!(track.meta().connection_id, self.connection_id);
         self.pipeline
             .participant_events
-            .push_back(ParticipantEvent::Control(ShardEvent::TrackPublished(track)));
+            .push_back(ParticipantEvent::Control(RoutingFact::TrackPublished(
+                track,
+            )));
     }
 
     #[inline]
@@ -352,7 +354,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         debug_assert_eq!(meta.connection_id, self.connection_id);
         self.pipeline
             .participant_events
-            .push_back(ParticipantEvent::Control(ShardEvent::TrackUnpublished(
+            .push_back(ParticipantEvent::Control(RoutingFact::TrackUnpublished(
                 meta,
             )));
     }
@@ -364,7 +366,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         self.pipeline
             .participant_events
             .push_back(ParticipantEvent::Control(
-                ShardEvent::OwnedTrackUnpublished { meta, reference },
+                RoutingFact::OwnedTrackUnpublished { meta, reference },
             ));
     }
 
@@ -378,7 +380,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         self.pipeline
             .participant_events
             .push_back(ParticipantEvent::Control(
-                ShardEvent::OwnedSubscriptionSet {
+                RoutingFact::OwnedSubscriptionSet {
                     connection_id: self.connection_id,
                     request: crate::control::topology::OwnedSubscription {
                         source_room,
@@ -395,7 +397,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         self.pipeline
             .participant_events
             .push_back(ParticipantEvent::Control(
-                ShardEvent::OwnedSubscriptionRemoved {
+                RoutingFact::OwnedSubscriptionRemoved {
                     source_room,
                     subscriber: self.id,
                     connection_id: self.connection_id,
@@ -405,7 +407,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     }
 
     #[inline]
-    fn request_fabric_refresh(&mut self, branch: crate::shard::router::FabricLocalBranch) {
+    fn request_fabric_refresh(&mut self, branch: crate::fabric_node::router::FabricLocalBranch) {
         self.pipeline.request_fabric_refresh(self.key, branch);
     }
 
@@ -457,7 +459,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
 
     fn publish_fabric_media(
         &mut self,
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         input: crate::rtp::fabric_ingress::MediaIngress,
     ) {
         self.pipeline.push_packet(QueuedPublication::FabricMedia {
@@ -514,7 +516,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle) {
+    fn fence_fabric_source(&mut self, source: crate::fabric_node::router::FabricSourceHandle) {
         self.pipeline
             .participant_events
             .push_back(ParticipantEvent::Internal(
@@ -590,7 +592,7 @@ mod tests {
         let destination = "127.0.0.1:3456".parse().unwrap();
         let mut final_output = EventPipeline::with_capacity(2);
         let mut sink = final_output.participant_sink(who);
-        sink.connected(source, destination, crate::id::ShardId::new(0));
+        sink.connected(source, destination, crate::route::RoutePartition::new(0));
         sink.exit();
 
         let mut pipeline = EventPipeline::with_capacity(2);
@@ -677,7 +679,7 @@ mod tests {
         let mut pipeline = EventPipeline::with_capacity(2);
         assert!(!pipeline.has_pending(), "an empty pipeline has no work");
 
-        pipeline.push_shard_event(ShardEvent::ParticipantClosed {
+        pipeline.push_shard_event(RoutingFact::ParticipantClosed {
             participant: who.participant_id,
             connection_id: who.connection_id,
         });

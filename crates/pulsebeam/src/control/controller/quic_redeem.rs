@@ -22,15 +22,15 @@ use crate::{
         sdp::Selection,
     },
     entity::ConnectionScope,
-    id::ShardId,
     native_quic::owner::{Install, InstallPort},
     quic_routes::BootstrapId,
+    route::RoutePartition,
 };
 
 pub(crate) type Reply = oneshot::Sender<Result<creation::Delivery, Denial>>;
 
 pub(crate) struct Command {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub association: NonZeroU64,
     pub bootstrap: BootstrapId,
     pub body: Vec<u8>,
@@ -104,7 +104,7 @@ impl ControllerActor<'_> {
 
     fn begin_quic_redeem(
         &mut self,
-        shard: ShardId,
+        shard: RoutePartition,
         association: NonZeroU64,
         bootstrap: BootstrapId,
         body: &[u8],
@@ -185,7 +185,7 @@ impl ControllerActor<'_> {
                             participant: target.participant,
                             transport,
                             handoff: Box::new(handoff),
-                            grant: crate::shard::participants::QuicGrant {
+                            grant: crate::fabric_node::participants::QuicGrant {
                                 revision: authorization.revision(),
                                 expiry: authorization.expiry(),
                             },

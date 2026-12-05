@@ -21,7 +21,7 @@ use pulsebeam_runtime::time::Instant;
 use super::{
     ApplicationOutput, ExecutionAction, ExecutionCompletion, ExecutionDeferral, Fact, Feedback,
     FeedbackOffer, FeedbackResult, Installed, OutputAuthority, OutputResource, ResourceGeneration,
-    ShardEvent,
+    RoutingFact,
 };
 use crate::{
     control::native::{
@@ -29,6 +29,10 @@ use crate::{
         ResourceExecution,
     },
     entity::{PublicationId, PublicationKey},
+    fabric_node::{
+        core::RoutingState,
+        router::{FabricLocalBranch, FabricSourceHandle},
+    },
     participant::{
         data_fabric::{QuicDataInput, QuicInstallation},
         media_authority::MediaAuthority,
@@ -37,10 +41,6 @@ use crate::{
         },
     },
     rtp::fabric_ingress::QuicRtpIngress,
-    shard::{
-        core::RoutingState,
-        router::{FabricLocalBranch, FabricSourceHandle},
-    },
     track::{Track, TrackMeta},
 };
 use pulsebeam_fabric::media::fanout::Emission;
@@ -207,7 +207,7 @@ impl FabricInput {
     pub(super) fn admit(
         self,
         core: &mut RoutingState,
-        owner: crate::shard::participants::ParticipantHandle,
+        owner: crate::fabric_node::participants::ParticipantHandle,
         association: NonZeroU64,
         now: Instant,
     ) -> Option<(u64, u64)> {
@@ -328,7 +328,7 @@ impl Installed {
                     if previous.rtp.is_some() {
                         core.set_quic_media_enabled(previous.source, association, false);
                     }
-                    core.emit_topology(ShardEvent::OwnedTrackUnpublished {
+                    core.emit_topology(RoutingFact::OwnedTrackUnpublished {
                         meta,
                         reference: scope.binding,
                     });
@@ -430,7 +430,7 @@ impl Installed {
             plan.capture_clock,
             binding.record_dd,
         );
-        core.emit_topology(ShardEvent::TrackPublished(track.clone()));
+        core.emit_topology(RoutingFact::TrackPublished(track.clone()));
         let execution = PublicationExecution {
             track,
             data_v1_source: Some(incarnation),
@@ -461,7 +461,7 @@ impl Installed {
         core: &mut RoutingState,
     ) -> Result<ResourceExecution, ExecutionFailure> {
         use crate::{
-            entity::TrackKind, shard::fabric_owner::worker_media::RtpSourceEncoding,
+            entity::TrackKind, fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
             track::AudioTrack,
         };
         let kind = match plan.kind {
@@ -560,8 +560,8 @@ impl Installed {
             track
         };
         core.attach_quic_spatial_monitor(source, &track);
-        core.emit_topology(ShardEvent::TrackPublished(track.clone()));
-        core.emit_topology(ShardEvent::LocalFabricRtpSourceReady {
+        core.emit_topology(RoutingFact::TrackPublished(track.clone()));
+        core.emit_topology(RoutingFact::LocalFabricRtpSourceReady {
             meta,
             encoding,
             incarnation,

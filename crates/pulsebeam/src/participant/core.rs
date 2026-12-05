@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use crate::control::{NegotiatedResources, controller::SignalingProtocol};
 use crate::entity::{self, PublicationKey, TrackKind};
-#[cfg(test)]
-use crate::id::ShardId;
+use crate::fabric_node::feedback::FeedbackTarget;
+use crate::fabric_node::router::{FabricLocalBranch, FabricSourceHandle};
 use crate::keys::TrackHandle;
 use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
 use crate::participant::data_fabric::{self, Lease as FabricDataLease};
@@ -35,8 +35,8 @@ use crate::participant::event::{
 use crate::participant::media_authority::{MediaAuthority, MediaGrant, OutputLifetime};
 use crate::participant::reverse::ReversePacket;
 use crate::route::NodeTransportAddress;
-use crate::shard::feedback::FeedbackTarget;
-use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
+#[cfg(test)]
+use crate::route::RoutePartition;
 
 #[cfg(test)]
 use crate::participant::TrackPacketRef;
@@ -336,7 +336,11 @@ pub struct Connection {
 
 impl Connection {
     #[cfg(test)]
-    pub(crate) fn fixture(cfg: ConnectionConfig, shard: ShardId, udp_gso_size: usize) -> Self {
+    pub(crate) fn fixture(
+        cfg: ConnectionConfig,
+        shard: RoutePartition,
+        udp_gso_size: usize,
+    ) -> Self {
         let ingress = NodeTransportAddress::new(crate::route::TransportRoute::new(shard, 0), 1);
         Self::new(cfg, ingress, udp_gso_size)
     }
@@ -1136,7 +1140,7 @@ impl Connection {
         &self,
         branch: FabricLocalBranch,
         track: TrackHandle,
-        encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+        encoding: Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
         target: u8,
     ) -> bool {
         self.media_egress.iter().any(|(&mid, output)| {
@@ -1373,7 +1377,7 @@ impl Connection {
         offer: pulsebeam_fabric::media::fanout::RtpOffer<'_>,
         video_source: Option<(
             TrackHandle,
-            Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+            Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
         )>,
         now: Instant,
     ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
@@ -1423,7 +1427,7 @@ impl Connection {
         (packet, evidence): crate::rtp::fabric_egress::CandidatePacket<'_, P, E>,
         video_source: Option<(
             TrackHandle,
-            Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+            Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
         )>,
         now: Instant,
     ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
@@ -1476,8 +1480,10 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn queue_fabric_rtp<P: crate::rtp::fabric_egress::RtpPayload, E: AsRef<[u8]>>(
         &mut self,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
-        branch: crate::shard::router::FabricLocalBranch,
+        leg: &mut crate::rtp::fabric_egress::SenderLeg<
+            crate::fabric_node::router::FabricLocalBranch,
+        >,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         source: crate::rtp::fabric_egress::SourceMetadata,
         packet: crate::rtp::fabric_egress::CandidatePacket<'_, P, E>,
         now: Instant,
@@ -1488,7 +1494,7 @@ impl Connection {
 
     pub(crate) fn matches_network_repair(
         &self,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         child: crate::link::routing::repair::RepairChild,
         packet: &pulsebeam_fabric::media::fanout::OwnedPacket,
     ) -> bool {
@@ -1535,7 +1541,7 @@ impl Connection {
 
     fn write_fabric_data(
         &mut self,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         packet: pulsebeam_fabric::media::fanout::PacketView<'_>,
         repair: Option<pulsebeam_fabric::media::fanout::RepairFragment>,
     ) -> Result<(), data_fabric::WriteError> {
@@ -1812,7 +1818,7 @@ impl Connection {
 
     pub(crate) fn write_fabric_expectation(
         &mut self,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         unit: pulsebeam_fabric::media::fanout::DataExpectation,
         incarnation: std::num::NonZeroU64,
     ) -> pulsebeam_fabric::media::fanout::ExpectationWrite {
@@ -2146,7 +2152,7 @@ impl Connection {
     pub(crate) fn measured_fabric_ladder(
         &mut self,
         source: FabricSourceHandle,
-        encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
+        encoding: crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
     ) -> Option<crate::rtp::monitor::MeasuredTargetLadder> {
         let primary = *encoding.primary;
         if self.media_ingress.get(&primary)?.publisher_source != Some(source) {
@@ -2162,7 +2168,7 @@ impl Connection {
     pub(crate) fn measure_fabric_dd(
         &mut self,
         source: FabricSourceHandle,
-        encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
+        encoding: crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
         now: Instant,
         facts: Option<crate::rtp::normalize::StreamFacts>,
         sample: pulsebeam_fabric::media::dependency::DecodeTargetSample,
@@ -2342,7 +2348,8 @@ impl Connection {
             }
             Event::ScopedKeyframeRequested { scope } => {
                 if self.fabric_io_authorized()
-                    && let Some(branch) = crate::shard::router::FabricLocalBranch::from_scope(scope)
+                    && let Some(branch) =
+                        crate::fabric_node::router::FabricLocalBranch::from_scope(scope)
                 {
                     events.request_fabric_refresh(branch);
                 }
@@ -2883,7 +2890,7 @@ mod rtc_clock_tests {
                         media.len()
                     }
                 );
-                let mut connection = Connection::fixture(config, ShardId::new(0), 8);
+                let mut connection = Connection::fixture(config, RoutePartition::new(0), 8);
                 assert!(connection.disconnect_reason.is_none());
                 for section in media {
                     if profile == SignalingProtocol::State {
@@ -2957,7 +2964,7 @@ mod rtc_clock_tests {
                         rtc,
                         resources,
                     },
-                    ShardId::new(0),
+                    RoutePartition::new(0),
                     8,
                 );
                 let owner = participant.ingress();
@@ -2977,11 +2984,15 @@ mod rtc_clock_tests {
                     source_shard,
                 };
                 for _ in 1..super::super::transport::MAX_PENDING_INGRESS {
-                    participant.accept_ingress(input(owner, &invalid, ShardId::new(1)));
+                    participant.accept_ingress(input(owner, &invalid, RoutePartition::new(1)));
                 }
                 let other_incarnation = NodeTransportAddress::new(owner.route, 2);
-                participant.accept_ingress(input(other_incarnation, &valid, ShardId::new(3)));
-                participant.accept_ingress(input(owner, &valid, ShardId::new(2)));
+                participant.accept_ingress(input(
+                    other_incarnation,
+                    &valid,
+                    RoutePartition::new(3),
+                ));
+                participant.accept_ingress(input(owner, &valid, RoutePartition::new(2)));
                 let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
                 let ConnectionTurn::WakeAt(mut next) = participant.poll(now, &mut sink) else {
                     panic!("ingress budget requires a continuation");
@@ -2998,7 +3009,10 @@ mod rtc_clock_tests {
                     assert!(deadline > next);
                     next = deadline;
                 }
-                assert_eq!(sink.connected_calls, vec![(remote, local, ShardId::new(2))]);
+                assert_eq!(
+                    sink.connected_calls,
+                    vec![(remote, local, RoutePartition::new(2))]
+                );
                 assert_eq!(sink.exit_count, 0);
             },
         );
@@ -3064,7 +3078,7 @@ mod rtc_clock_tests {
             let install = |index| {
                 let (rtc, resources, binding) =
                     crate::control::application_only_test_connection_and_binding();
-                let shard = ShardId::new(0);
+                let shard = RoutePartition::new(0);
                 let address =
                     NodeTransportAddress::new(crate::route::TransportRoute::new(shard, index), 1);
                 let connection = Connection::new(
@@ -3199,7 +3213,7 @@ mod rtc_clock_tests {
                 rtc,
                 resources,
             },
-            ShardId::new(0),
+            RoutePartition::new(0),
             8,
         );
         let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
@@ -3239,7 +3253,7 @@ mod rtc_clock_tests {
                 rtc,
                 resources,
             },
-            ShardId::new(0),
+            RoutePartition::new(0),
             8,
         );
         let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
@@ -3441,7 +3455,7 @@ mod upstream_route_table_tests {
                 rtc: crate::control::application_only_test_connection(),
                 resources: NegotiatedResources::empty_for_test(),
             },
-            ShardId::new(0),
+            RoutePartition::new(0),
             8,
         );
         let mid = Mid::from("video");

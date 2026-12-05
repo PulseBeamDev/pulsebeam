@@ -39,19 +39,19 @@ pub(crate) enum MediaRepairParent {
 }
 
 impl MediaRepairParent {
-    pub(crate) fn shard(&self) -> crate::id::ShardId {
+    pub(crate) fn partition(&self) -> crate::route::RoutePartition {
         match self {
-            Self::Relay(route) => route.input.destination.shard(),
+            Self::Relay(route) => route.input.destination.partition(),
             Self::Publisher(route) => route.shard,
         }
     }
 }
 
 impl PeerRepairLookup {
-    pub(crate) fn shard(&self) -> crate::id::ShardId {
+    pub(crate) fn partition(&self) -> crate::route::RoutePartition {
         match self {
             Self::Publisher(lookup) => lookup.route.shard,
-            Self::Media(lookup) => lookup.parent.shard(),
+            Self::Media(lookup) => lookup.parent.partition(),
         }
     }
 }
@@ -88,9 +88,9 @@ mod tests {
     use super::*;
     use crate::{
         entity::{ConnectionId, TrackKind},
-        id::ShardId,
         link::wan_host::SendFixture,
         route::RouteId,
+        route::RoutePartition,
     };
     use pulsebeam_fabric::media::{
         fanout::{Emission, Offers, SourceFanout, ViewerDemand},
@@ -233,7 +233,7 @@ mod tests {
         let window = Window::new(Profile::Vp9, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
         let (mut wire, peer, tx) =
             SendFixture::with_capacity(window, now + MAX_LEASE * 2, NonZeroUsize::new(4).unwrap());
-        let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
+        let address = NodeRouteAddress::new(RouteId::new(RoutePartition::new(0), 1), 1);
         let original = CompiledLiveRelay {
             input: LiveNetworkChild {
                 ingress: FabricIngress {

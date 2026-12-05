@@ -6,8 +6,8 @@ use crate::{
     },
     entity::ParticipantId,
     ice_aliases::{IceAliasWriter, IceAliases, Target as IceTarget},
-    id::ShardId,
     participant::ConnectionConfig,
+    route::RoutePartition,
     route::{NodeTransportAddress, PackedRoute, SlotAllocator, TransportRoute},
 };
 use pulsebeam_rtc::AcceptedConnection;
@@ -22,7 +22,7 @@ impl TransportAddressAllocator {
             shards: (0..shard_count)
                 .map(|index| {
                     SlotAllocator::with_max_slots(
-                        ShardId::new(index),
+                        RoutePartition::new(index),
                         PackedRoute::MAX_SLOT.saturating_add(1),
                     )
                 })
@@ -34,7 +34,7 @@ impl TransportAddressAllocator {
         clippy::expect_used,
         reason = "a transport allocation for an unconfigured shard is a controller invariant violation"
     )]
-    fn allocate(&mut self, shard: ShardId, now: Instant) -> NodeTransportAddress {
+    fn allocate(&mut self, shard: RoutePartition, now: Instant) -> NodeTransportAddress {
         let allocator = self
             .shards
             .get_mut(shard.index())
@@ -44,7 +44,7 @@ impl TransportAddressAllocator {
     }
 
     fn retire(&mut self, address: NodeTransportAddress, now: Instant) {
-        let Some(allocator) = self.shards.get_mut(address.shard().index()) else {
+        let Some(allocator) = self.shards.get_mut(address.partition().index()) else {
             debug_assert!(false, "transport retirement targeted an unknown shard");
             return;
         };
@@ -68,7 +68,11 @@ impl ControllerCore {
         }
     }
 
-    pub fn reserve_transport(&mut self, shard: ShardId, now: Instant) -> NodeTransportAddress {
+    pub fn reserve_transport(
+        &mut self,
+        shard: RoutePartition,
+        now: Instant,
+    ) -> NodeTransportAddress {
         self.transport.allocate(shard, now)
     }
 

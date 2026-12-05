@@ -5,13 +5,13 @@ use super::{
     ownership::{Authority, Incarnation, RetirementCompletion, Ticket},
 };
 use crate::{
-    id::ShardId,
-    log,
-    route::{TransportCutoffTarget, publication::PublicationResidence},
-    shard::fabric_owner::{
+    fabric_node::fabric_owner::{
         revision::{TopologyRevision, TopologyWriter},
         worker_media::OrderedReceiverPermit,
     },
+    log,
+    route::RoutePartition,
+    route::{TransportCutoffTarget, publication::PublicationResidence},
 };
 use ack::AckSlot;
 use pulsebeam_fabric::media::worker::{
@@ -63,7 +63,7 @@ impl std::ops::Deref for BatchStamp {
 #[derive(Clone, PartialEq, Eq)]
 struct ShardCutoffKey {
     stamp: BatchStamp,
-    shard: ShardId,
+    shard: RoutePartition,
 }
 
 enum OwnerReceipt {
@@ -83,7 +83,7 @@ impl AppliedReceipt {
     fn stage(key: ShardCutoffKey, writer: &mut TopologyWriter) -> Self {
         let incarnation = key.stamp.incarnation;
         let generation = key.stamp.generation;
-        let owner = if key.shard == incarnation.transport.shard() {
+        let owner = if key.shard == incarnation.transport.partition() {
             let target = TransportCutoffTarget {
                 connection: incarnation.connection,
                 transport: incarnation.transport,
@@ -200,7 +200,7 @@ impl ControllerActor<'_> {
     pub(super) fn snapshot_holders(
         &self,
         incarnation: Incarnation,
-    ) -> Option<(Vec<ShardId>, HolderProofs)> {
+    ) -> Option<(Vec<RoutePartition>, HolderProofs)> {
         let media = self
             .fabric_workers
             .as_ref()
@@ -226,7 +226,7 @@ impl ControllerActor<'_> {
             .publications
             .try_reserve_exact(publication_count)
             .ok()?;
-        shards.push(incarnation.transport.shard());
+        shards.push(incarnation.transport.partition());
         for holder in media.into_iter().flat_map(|holders| holders.values()) {
             if holder.cutoff.is_drained() {
                 continue;

@@ -2,9 +2,9 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::{
     entity::{ConnectionId, PublicationKey},
+    fabric_node::router::FabricSourceHandle,
     keys::TrackHandle,
     rtp::fabric_ingress::RtpIngressShadow,
-    shard::router::FabricSourceHandle,
     track::{MAX_SIMULCAST_LAYERS, Track, TrackMeta},
 };
 

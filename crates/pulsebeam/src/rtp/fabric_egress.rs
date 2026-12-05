@@ -134,11 +134,11 @@ pub enum AdmissionError {
     Rtc(pulsebeam_rtc::WriteError),
 }
 
-impl SenderLeg<crate::shard::router::FabricLocalBranch> {
+impl SenderLeg<crate::fabric_node::router::FabricLocalBranch> {
     pub fn new(
         output: OutputLeg,
         hints: EndpointHints,
-        timeline: timeline::Timeline<crate::shard::router::FabricLocalBranch>,
+        timeline: timeline::Timeline<crate::fabric_node::router::FabricLocalBranch>,
     ) -> Self {
         Self {
             output,
@@ -178,7 +178,7 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
         &mut self,
         rtc: &mut pulsebeam_rtc::RtcConnection,
         at: std::time::Instant,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         source: SourceMetadata,
         (packet, evidence): CandidatePacket<'_, P, E>,
     ) -> Result<(), AdmissionError> {
@@ -369,14 +369,14 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
         Ok(())
     }
 
-    pub(crate) fn committed_branch(&self) -> Option<crate::shard::router::FabricLocalBranch> {
+    pub(crate) fn committed_branch(&self) -> Option<crate::fabric_node::router::FabricLocalBranch> {
         self.timeline.committed_source()
     }
 
     pub(crate) fn forwarded(
         &self,
         rtc: &pulsebeam_rtc::RtcConnection,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         position: u64,
     ) -> bool {
         self.committed_branch() == Some(branch)
@@ -394,7 +394,7 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
                 })
     }
 
-    pub(crate) fn stage_branch(&mut self, branch: crate::shard::router::FabricLocalBranch) {
+    pub(crate) fn stage_branch(&mut self, branch: crate::fabric_node::router::FabricLocalBranch) {
         self.output.replace_queued = self
             .committed_branch()
             .is_some_and(|active| active != branch);

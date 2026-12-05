@@ -6,7 +6,6 @@ pub(crate) mod events;
 pub(crate) mod fabric_owner;
 pub(crate) mod feedback;
 pub(crate) mod participants;
-pub(crate) mod quic;
 pub(crate) mod router;
 pub(crate) mod routing_port;
-mod updates;
+pub(crate) mod updates;

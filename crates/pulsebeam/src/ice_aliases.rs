@@ -365,11 +365,14 @@ pub(crate) fn fixture_stun_request(ufrag: IceUfrag) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{id::ShardId, route::TransportRoute};
+    use crate::{route::RoutePartition, route::TransportRoute};
 
     fn target(shard: usize, slot: u32) -> Target {
         Target {
-            address: NodeTransportAddress::new(TransportRoute::new(ShardId::new(shard), slot), 23),
+            address: NodeTransportAddress::new(
+                TransportRoute::new(RoutePartition::new(shard), slot),
+                23,
+            ),
             connection: ConnectionId::new(),
         }
     }

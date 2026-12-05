@@ -40,7 +40,7 @@ use crate::{
 
 pub(crate) mod sources;
 
-use crate::shard::{
+use crate::fabric_node::{
     events::{EventPipeline, ParticipantBinding},
     feedback::{self, FeedbackInbox, FeedbackPort, FeedbackSender, FeedbackTarget},
     router::{FabricLocalBranch, FabricSourceHandle},
@@ -74,7 +74,7 @@ pub(crate) enum RtcControl {
     DetachRtp(RtpSourceHandles),
     Fence(FabricSourceHandle),
     Refresh {
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         ssrc: u32,
     },
     BindWhep {
@@ -110,7 +110,7 @@ pub(crate) enum RtcMessage {
 
 pub(crate) struct DdObservation {
     pub(crate) source: FabricSourceHandle,
-    pub(crate) encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
+    pub(crate) encoding: crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
     pub(crate) at: Instant,
     pub(crate) facts: Option<crate::rtp::normalize::StreamFacts>,
     pub(crate) sample: pulsebeam_fabric::media::dependency::DecodeTargetSample,
@@ -200,7 +200,7 @@ pub(crate) struct DataPublisherInstall {
 #[derive(Clone, Copy)]
 pub(crate) struct RtpVideoSelection {
     pub(crate) track: TrackHandle,
-    pub(crate) encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+    pub(crate) encoding: Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
     pub(crate) target: u8,
 }
 
@@ -999,7 +999,7 @@ impl RtcOwner {
                 batch,
                 socket,
             } if target == self.target => {
-                if socket != target.address.shard() {
+                if socket != target.address.partition() {
                     metrics::counter!("shard_ingress_forwarded").increment(1);
                     #[cfg(feature = "sim")]
                     crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");

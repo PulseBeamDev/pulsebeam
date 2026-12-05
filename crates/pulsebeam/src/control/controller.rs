@@ -39,11 +39,11 @@ use crate::{
         negotiator::{Negotiator, NegotiatorError},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
-    id::ShardId,
+    fabric_node::routing_port::{RoutingFact, RoutingFactMessage},
     log::{self, ConnectionEnd},
     participant::rtc_install,
+    route::RoutePartition,
     route::TransportCutoffTarget,
-    shard::routing_port::{ShardEvent, ShardEventMessage},
 };
 use pulsebeam_core::auth::{
     AuthorizationExpiry, KeyRegistry, MAX_COMPACT_TOKEN_LEN, TokenError, VerifiedAuthorization,
@@ -508,8 +508,8 @@ type MaterializationCutoffs = arrayvec::ArrayVec<oneshot::Sender<()>, 4>;
 enum NativeCutoffReceipt {
     Shard(oneshot::Receiver<()>),
     Ordered {
-        target: crate::shard::fabric_owner::worker_media::ShardDataReady,
-        applied: oneshot::Receiver<crate::shard::fabric_owner::worker_media::ShardDataReady>,
+        target: crate::fabric_node::fabric_owner::worker_media::ShardDataReady,
+        applied: oneshot::Receiver<crate::fabric_node::fabric_owner::worker_media::ShardDataReady>,
     },
 }
 
@@ -547,7 +547,7 @@ enum MaterializationRequest {
 
 struct PendingMaterialization {
     native: Option<StateProtocolHandler>,
-    shard: ShardId,
+    shard: RoutePartition,
     request: Option<MaterializationRequest>,
     ack: Option<oneshot::Receiver<bool>>,
     participant: ParticipantId,
@@ -1084,7 +1084,7 @@ impl<'fabric> ControllerActor<'fabric> {
     fn tick(
         &mut self,
         command_rx: Option<&mut mailbox::Receiver<ControllerCommand>>,
-        shard_event_rx: &mut mailbox::Receiver<ShardEventMessage>,
+        shard_event_rx: &mut mailbox::Receiver<RoutingFactMessage>,
         maintenance_due: bool,
     ) {
         let started = pulsebeam_runtime::time::Instant::now();
@@ -1985,7 +1985,7 @@ impl<'fabric> ControllerActor<'fabric> {
             }
             _ => false,
         };
-        if !matches_identity || pending.shard != pending.transport.shard() {
+        if !matches_identity || pending.shard != pending.transport.partition() {
             return Err(ControllerError::ServiceUnavailable);
         }
         if pending.owned.is_some()
@@ -2613,7 +2613,7 @@ impl<'fabric> ControllerActor<'fabric> {
     fn cleanup_materialization(
         &mut self,
         incarnation: ownership::Incarnation,
-        shard: ShardId,
+        shard: RoutePartition,
         cutoffs: MaterializationCutoffs,
         settle_rtc: Option<EndpointKey>,
     ) {
@@ -2734,7 +2734,11 @@ impl<'fabric> ControllerActor<'fabric> {
             .is_some()
     }
 
-    fn owns_local_publication(&self, shard: ShardId, track: &crate::track::TrackMeta) -> bool {
+    fn owns_local_publication(
+        &self,
+        shard: RoutePartition,
+        track: &crate::track::TrackMeta,
+    ) -> bool {
         let endpoint = EndpointKey {
             room: track.room,
             participant: track.origin,
@@ -2751,15 +2755,15 @@ impl<'fabric> ControllerActor<'fabric> {
             })
     }
 
-    fn handle_shard_event(&mut self, (shard, event): ShardEventMessage) {
+    fn handle_shard_event(&mut self, (shard, event): RoutingFactMessage) {
         match event {
-            event @ (ShardEvent::NetworkMediaRefresh(_)
-            | ShardEvent::NetworkMediaRepair(_)
-            | ShardEvent::NetworkDataRepair(_)
-            | ShardEvent::PublisherDataExpectation(_)) => {
+            event @ (RoutingFact::NetworkMediaRefresh(_)
+            | RoutingFact::NetworkMediaRepair(_)
+            | RoutingFact::NetworkDataRepair(_)
+            | RoutingFact::PublisherDataExpectation(_)) => {
                 let alternate = match &event {
-                    ShardEvent::NetworkMediaRepair(interest)
-                        if interest.parent.destination.shard() == shard =>
+                    RoutingFact::NetworkMediaRepair(interest)
+                        if interest.parent.destination.partition() == shard =>
                     {
                         self.network.regional_routing.as_ref().and_then(|routing| {
                             routing.independent_media_repair(self, **interest, Instant::now())
@@ -2770,7 +2774,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 self.network
                     .handle_fabric_event(self.peer, (shard, event), alternate);
             }
-            ShardEvent::LocalFabricRtpSourceReady {
+            RoutingFact::LocalFabricRtpSourceReady {
                 meta,
                 encoding,
                 incarnation,
@@ -2789,10 +2793,10 @@ impl<'fabric> ControllerActor<'fabric> {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::WorkerMediaInstalled(receipt) => {
+            RoutingFact::WorkerMediaInstalled(receipt) => {
                 self.apply_worker_media_install(shard, receipt);
             }
-            ShardEvent::WorkerMediaDrained(receipt) => {
+            RoutingFact::WorkerMediaDrained(receipt) => {
                 if let Some(retired) = self
                     .fabric_workers
                     .as_mut()
@@ -2811,20 +2815,20 @@ impl<'fabric> ControllerActor<'fabric> {
                     self.complete_transport_holder_cutoff(publisher);
                 }
             }
-            ShardEvent::PublicationResidenceDrained(drained) => {
+            RoutingFact::PublicationResidenceDrained(drained) => {
                 let connection = drained.holder.publisher;
                 if self.publication_holders.observe(shard, drained) {
                     self.complete_transport_holder_cutoff(connection);
                 }
             }
-            ShardEvent::OrderedReceiverDrained(drained) => {
+            RoutingFact::OrderedReceiverDrained(drained) => {
                 let connection = drained.target().receiver.connection;
                 if self.ordered_holders.observe(shard, drained) {
                     self.retry_ordered_receivers(connection);
                     self.complete_transport_holder_cutoff(connection);
                 }
             }
-            ShardEvent::ShardDataReceiverReady(ready) => {
+            RoutingFact::ShardDataReceiverReady(ready) => {
                 let Some(source_room) = self.ordered_source_room(shard, ready) else {
                     return;
                 };
@@ -2842,7 +2846,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 self.stage_ordered_grant(generation, ready);
                 self.publish_staged();
             }
-            ShardEvent::TrackPublished(track) => {
+            RoutingFact::TrackPublished(track) => {
                 if !self.owns_local_publication(shard, track.meta()) {
                     return;
                 }
@@ -2855,12 +2859,12 @@ impl<'fabric> ControllerActor<'fabric> {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::OwnedTrackUnpublished { meta, reference } => {
+            RoutingFact::OwnedTrackUnpublished { meta, reference } => {
                 if self.owns_local_publication(shard, &meta) {
                     self.begin_owned_unpublish(meta, reference);
                 }
             }
-            ShardEvent::TrackUnpublished(meta) => {
+            RoutingFact::TrackUnpublished(meta) => {
                 if !self.owns_local_publication(shard, &meta) {
                     return;
                 }
@@ -2878,7 +2882,7 @@ impl<'fabric> ControllerActor<'fabric> {
                     self.publish_staged();
                 }
             }
-            ShardEvent::OwnedSubscriptionSet {
+            RoutingFact::OwnedSubscriptionSet {
                 connection_id,
                 request,
             } => {
@@ -2911,13 +2915,13 @@ impl<'fabric> ControllerActor<'fabric> {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::OwnedSubscriptionRemoved {
+            RoutingFact::OwnedSubscriptionRemoved {
                 source_room,
                 subscriber,
                 connection_id,
                 reference,
             } => self.begin_owned_cutoff(subscriber, connection_id, reference, source_room, None),
-            ShardEvent::TrackSubscribed {
+            RoutingFact::TrackSubscribed {
                 subscriber,
                 connection_id,
                 track,
@@ -2941,7 +2945,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 );
                 self.publish_track_lifecycle(outcome);
             }
-            ShardEvent::TrackUnsubscribed {
+            RoutingFact::TrackUnsubscribed {
                 subscriber,
                 connection_id,
                 track,
@@ -2966,7 +2970,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 self.publish_track_lifecycle(outcome);
             }
             #[cfg(test)]
-            ShardEvent::TrackSubscriptionAdded {
+            RoutingFact::TrackSubscriptionAdded {
                 room_id,
                 subscriber,
                 connection_id,
@@ -2988,13 +2992,13 @@ impl<'fabric> ControllerActor<'fabric> {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::TransportAuthenticated {
+            RoutingFact::TransportAuthenticated {
                 source,
                 destination,
                 source_shard,
                 target,
             } => {
-                if target.address.shard() != shard
+                if target.address.partition() != shard
                     || !self.core.authenticate_ice_tuple(
                         source,
                         destination,
@@ -3008,13 +3012,13 @@ impl<'fabric> ControllerActor<'fabric> {
                     self.pin_socket_affinity(source, destination, socket);
                 }
             }
-            ShardEvent::ParticipantClosed {
+            RoutingFact::ParticipantClosed {
                 participant,
                 connection_id,
             } => {
                 self.remove_incarnation(participant, connection_id);
             }
-            ShardEvent::RenewAuthorization {
+            RoutingFact::RenewAuthorization {
                 participant,
                 connection_id,
                 request,
@@ -3113,7 +3117,7 @@ impl<'fabric> ControllerActor<'fabric> {
             .updates
             .len()
             .saturating_mul(
-                std::mem::size_of::<crate::shard::fabric_owner::revision::TopologyRevision>()
+                std::mem::size_of::<crate::fabric_node::fabric_owner::revision::TopologyRevision>()
                     .saturating_add(std::mem::size_of::<NativeCutoffReceipt>())
                     .saturating_add(std::mem::size_of::<bool>()),
             )
@@ -3137,7 +3141,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 .peer
                 .updates
                 .iter()
-                .any(crate::shard::fabric_owner::revision::TopologyWriter::is_closed)
+                .any(crate::fabric_node::fabric_owner::revision::TopologyWriter::is_closed)
             && acks.try_reserve_exact(self.peer.updates.len()).is_ok()
             && affected.try_reserve_exact(self.peer.updates.len()).is_ok();
         if admitted {
@@ -3213,7 +3217,7 @@ impl<'fabric> ControllerActor<'fabric> {
             *touched = true;
         }
         for (index, touched) in affected.into_iter().enumerate() {
-            let writer_shard = ShardId::new(index);
+            let writer_shard = RoutePartition::new(index);
             if let Some(target) = ordered.filter(|ready| ready.binding.origin == writer_shard) {
                 let Some(applied) = self.stage_ordered_withdrawal(generation, target, true) else {
                     pulsebeam_runtime::fatal!(
@@ -3318,13 +3322,13 @@ impl<'fabric> ControllerActor<'fabric> {
             .updates
             .len()
             .saturating_mul(
-                std::mem::size_of::<crate::shard::fabric_owner::revision::TopologyRevision>()
+                std::mem::size_of::<crate::fabric_node::fabric_owner::revision::TopologyRevision>()
                     .saturating_add(std::mem::size_of::<NativeCutoffReceipt>()),
             )
             .saturating_add(std::mem::size_of::<ControllerCommand>())
             .saturating_add(
                 pending.saturating_mul(
-                    std::mem::size_of::<crate::shard::fabric_owner::revision::TopologyRevision>()
+                    std::mem::size_of::<crate::fabric_node::fabric_owner::revision::TopologyRevision>()
                         .saturating_add(std::mem::size_of::<NativeCutoffReceipt>().saturating_add(
                             std::mem::size_of::<oneshot::Receiver<TransportCutoffTarget>>(),
                         ))
@@ -3339,7 +3343,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 .peer
                 .updates
                 .iter()
-                .any(crate::shard::fabric_owner::revision::TopologyWriter::is_closed)
+                .any(crate::fabric_node::fabric_owner::revision::TopologyWriter::is_closed)
         {
             return Err(ControllerError::ServiceUnavailable);
         }
@@ -3500,7 +3504,7 @@ impl<'fabric> ControllerActor<'fabric> {
 
     fn begin_renewal(
         &mut self,
-        shard: ShardId,
+        shard: RoutePartition,
         participant: ParticipantId,
         connection_id: ConnectionId,
         request: std::num::NonZeroU64,
@@ -3779,8 +3783,8 @@ impl ControllerActor<'_> {
 
     fn apply_worker_media_install(
         &mut self,
-        shard: ShardId,
-        receipt: crate::shard::fabric_owner::worker_media::WorkerMediaInstallReceipt,
+        shard: RoutePartition,
+        receipt: crate::fabric_node::fabric_owner::worker_media::WorkerMediaInstallReceipt,
     ) {
         use super::fabric_workers::WorkerMediaProgress;
         let Some(progress) = self
@@ -3821,7 +3825,7 @@ impl ControllerActor<'_> {
             self.peer.stage_worker_media_retirement(retirement);
         }
         for install in changes.installs {
-            if let Some(touched) = affected.get_mut(install.shard().index()) {
+            if let Some(touched) = affected.get_mut(install.partition().index()) {
                 *touched = true;
             }
             self.peer.stage_worker_media(install);
@@ -3835,8 +3839,8 @@ impl ControllerActor<'_> {
 
     fn ordered_source_room(
         &self,
-        shard: ShardId,
-        ready: crate::shard::fabric_owner::worker_media::ShardDataReady,
+        shard: RoutePartition,
+        ready: crate::fabric_node::fabric_owner::worker_media::ShardDataReady,
     ) -> Option<ProjectRoomKey> {
         if ready.reference == 0
             || ready.binding.destination != shard
@@ -3885,7 +3889,7 @@ impl ControllerActor<'_> {
     fn stage_ordered_grant(
         &mut self,
         generation: u64,
-        ready: crate::shard::fabric_owner::worker_media::ShardDataReady,
+        ready: crate::fabric_node::fabric_owner::worker_media::ShardDataReady,
     ) {
         let shard = ready.binding.origin;
         let Some(writer) = self.peer.updates.get_mut(shard.index()) else {
@@ -3901,9 +3905,10 @@ impl ControllerActor<'_> {
     fn stage_ordered_withdrawal(
         &mut self,
         generation: u64,
-        ready: crate::shard::fabric_owner::worker_media::ShardDataReady,
+        ready: crate::fabric_node::fabric_owner::worker_media::ShardDataReady,
         require_receipt: bool,
-    ) -> Option<oneshot::Receiver<crate::shard::fabric_owner::worker_media::ShardDataReady>> {
+    ) -> Option<oneshot::Receiver<crate::fabric_node::fabric_owner::worker_media::ShardDataReady>>
+    {
         let proof = self.ordered_holders.withdraw(ready);
         if proof.is_none() && !require_receipt {
             return None;
@@ -3933,9 +3938,9 @@ impl ControllerActor<'_> {
 
     fn stage_receiver_update_at(
         &mut self,
-        shard: ShardId,
+        shard: RoutePartition,
         generation: u64,
-        receiver_update: crate::shard::fabric_owner::membership::ReceiverUpdate,
+        receiver_update: crate::fabric_node::fabric_owner::membership::ReceiverUpdate,
     ) {
         let Some(update) = self.peer.updates.get_mut(shard.index()) else {
             debug_assert!(false, "receiver updates must target a live shard");
@@ -4016,7 +4021,7 @@ impl ControllerActor<'_> {
     fn read_publisher_anchors<T>(
         &mut self,
         candidates: Vec<(
-            ShardId,
+            RoutePartition,
             crate::route::publication::PublisherAnchor,
             Option<pulsebeam_runtime::time::Instant>,
             T,
@@ -4044,7 +4049,7 @@ impl ControllerActor<'_> {
 
     fn stage_participant_at(
         &mut self,
-        shard: ShardId,
+        shard: RoutePartition,
         generation: u64,
         connection: ConnectionId,
         effect: crate::participant::ParticipantEffect,
@@ -4082,7 +4087,7 @@ impl ControllerActor<'_> {
         self.peer.flush_worker_media(SHARD_UPDATE_EGRESS_BUDGET);
     }
 
-    fn mark_update_touched(&mut self, shard: ShardId) {
+    fn mark_update_touched(&mut self, shard: RoutePartition) {
         self.peer.mark_update_touched(shard);
     }
 
@@ -4206,8 +4211,13 @@ impl ControllerActor<'_> {
     fn reserve_rtc_residence(
         &mut self,
         _profile: SignalingProtocol,
-    ) -> Result<(ShardId, Option<pulsebeam_runtime::rt::ResidentReservation>), ControllerError>
-    {
+    ) -> Result<
+        (
+            RoutePartition,
+            Option<pulsebeam_runtime::rt::ResidentReservation>,
+        ),
+        ControllerError,
+    > {
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         let forced = if _profile == SignalingProtocol::State {
             self.admission_placement
@@ -4239,7 +4249,7 @@ impl ControllerActor<'_> {
                 }
             }
             if let Some((index, _)) = live.into_iter().enumerate().min_by_key(|&(_, count)| count) {
-                return Ok((ShardId::new(index), None));
+                return Ok((RoutePartition::new(index), None));
             }
         }
         Err(ControllerError::ServiceUnavailable)
@@ -4590,7 +4600,7 @@ impl ControllerActor<'_> {
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
     fn observe_admission_residence(
         &self,
-        shard: ShardId,
+        shard: RoutePartition,
         connection: ConnectionId,
         rtc_resident: Option<usize>,
     ) {
@@ -4615,7 +4625,7 @@ impl ControllerActor<'_> {
         &mut self,
         participant_id: ParticipantId,
         room: ProjectRoomKey,
-        shard: ShardId,
+        shard: RoutePartition,
         transport: crate::route::NodeTransportAddress,
         claim: ownership::ClaimRank,
         authorization: Option<AuthorizationLease>,
@@ -5149,7 +5159,7 @@ mod replacement_tests {
     use super::*;
     use crate::{
         control::registry::CommitCandidateError, entity::RoomId,
-        shard::fabric_owner::revision::revision_channel,
+        fabric_node::fabric_owner::revision::revision_channel,
     };
 
     mod catalog_tests;
@@ -5165,7 +5175,7 @@ mod replacement_tests {
             &mut self,
             participant_id: ParticipantId,
             room_id: RoomId,
-            shard: ShardId,
+            shard: RoutePartition,
             transport: crate::route::NodeTransportAddress,
             connection_id: ConnectionId,
             authorization: Option<AuthorizationLease>,
@@ -5188,7 +5198,7 @@ mod replacement_tests {
 
     pub(super) fn fixture_fabric(shard_count: usize) -> FabricRuntime {
         let updates = (0..shard_count)
-            .map(|index| revision_channel(ShardId::new(index)).0)
+            .map(|index| revision_channel(RoutePartition::new(index)).0)
             .collect();
         FabricRuntime::new(
             PeerNetwork::new(),
@@ -5210,7 +5220,9 @@ mod replacement_tests {
         ProjectRoomKey,
         crate::route::publication::PublisherAnchor,
     ) {
-        use crate::{entity::TrackKind, shard::fabric_owner::worker_media::RtpSourceEncoding};
+        use crate::{
+            entity::TrackKind, fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
+        };
         use pulsebeam_fabric::media::fanout::Emission;
 
         let mut actor = actor_with_shards(fabric, 1);
@@ -5218,7 +5230,7 @@ mod replacement_tests {
         let scope = ProjectRoomKey::fixture(room);
         let participant = ParticipantId::new("publisher").unwrap();
         let connection = connection_id(1);
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let transport = actor.core.reserve_transport(shard, now);
         actor
             .commit_fixture_candidate(
@@ -5250,7 +5262,7 @@ mod replacement_tests {
         let publication = meta.id;
         actor.handle_shard_event((
             shard,
-            ShardEvent::TrackPublished(crate::control::native::fixture::audio_track(meta.clone())),
+            RoutingFact::TrackPublished(crate::control::native::fixture::audio_track(meta.clone())),
         ));
         assert!(
             actor
@@ -5321,10 +5333,10 @@ mod replacement_tests {
             Err(ControllerError::ServiceUnavailable)
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
-        let mut execution = crate::shard::core::RoutingFixture::new(
+        let mut execution = crate::fabric_node::core::RoutingFixture::new(
             shard,
             4,
             1,
@@ -5583,7 +5595,7 @@ mod replacement_tests {
         assert!(matches!(replay.try_recv().unwrap(), Err(Denial::Placement)));
         actor.handle_shard_event((
             shard,
-            ShardEvent::ParticipantClosed {
+            RoutingFact::ParticipantClosed {
                 participant,
                 connection_id: connection,
             },
@@ -5650,7 +5662,7 @@ mod replacement_tests {
                 (subscriber, connection_id(3), 1, room),
             ] {
                 let address = actor.core.reserve_transport(
-                    ShardId::new(shard),
+                    RoutePartition::new(shard),
                     pulsebeam_runtime::time::Instant::now(),
                 );
                 actor
@@ -5659,7 +5671,7 @@ mod replacement_tests {
                     .commit_candidate(
                         participant,
                         ProjectRoomKey::fixture(participant_room),
-                        ShardId::new(shard),
+                        RoutePartition::new(shard),
                         address,
                         connection,
                         SignalingProtocol::State,
@@ -5692,8 +5704,8 @@ mod replacement_tests {
                 .update_authorization(&publisher, connection_id(1), publisher_lease);
             if source_published {
                 actor.handle_shard_event((
-                    ShardId::new(0),
-                    ShardEvent::TrackPublished(track.clone()),
+                    RoutePartition::new(0),
+                    RoutingFact::TrackPublished(track.clone()),
                 ));
             }
             let (controller, mut endpoint) =
@@ -6029,7 +6041,7 @@ mod replacement_tests {
         let participant = crate::entity::fixture_participant_id();
         let connection = connection_id(1);
         let room = RoomId::new("native-overflow").unwrap();
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let transport = actor
             .core
             .reserve_transport(shard, pulsebeam_runtime::time::Instant::now());
@@ -6095,7 +6107,7 @@ mod replacement_tests {
                 room,
                 participant,
             );
-            let shard = ShardId::new(0);
+            let shard = RoutePartition::new(0);
             let old = connection_id(1);
             let winner = connection_id(2);
             let transport = actor
@@ -6170,7 +6182,7 @@ mod replacement_tests {
             );
             let (writer, updates) = revision_channel(shard);
             actor.peer.updates[0] = writer;
-            let mut execution = crate::shard::core::RoutingFixture::new(
+            let mut execution = crate::fabric_node::core::RoutingFixture::new(
                 shard,
                 4,
                 1,
@@ -6419,7 +6431,7 @@ mod replacement_tests {
         let mut setup = |connection, participant| {
             let lease = authorization_lease(expiry, wall, now, "result-egress", room, participant);
             let authorization = lease.authority.as_ref().clone();
-            let shard = ShardId::new(0);
+            let shard = RoutePartition::new(0);
             let transport = actor.core.reserve_transport(shard, now);
             actor
                 .commit_fixture_candidate(
@@ -6518,10 +6530,10 @@ mod replacement_tests {
     fn pending_materialization_does_not_block_other_completion_or_teardown() {
         let mut actor_fabric = fixture_fabric(2);
         let (mut actor, mut residents) = actor_with_receivers(&mut actor_fabric, 2);
-        let shard = ShardId::new(1);
+        let shard = RoutePartition::new(1);
         let (writer, updates) = revision_channel(shard);
         actor.peer.updates[shard.index()] = writer;
-        let mut execution = crate::shard::core::RoutingFixture::new(
+        let mut execution = crate::fabric_node::core::RoutingFixture::new(
             shard,
             4,
             2,
@@ -6541,7 +6553,7 @@ mod replacement_tests {
                 &mut actor,
                 room,
                 participants[index],
-                ShardId::new(index),
+                RoutePartition::new(index),
                 connection_id(1),
             )
             .2
@@ -6645,14 +6657,14 @@ mod replacement_tests {
     }
 
     async fn exercise_unowned_replacements(mode: UnownedReplacement) {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let mut actor_fabric = fixture_fabric(2);
         let (mut actor, mut residents) = actor_with_receivers(&mut actor_fabric, 2);
         let resident = &mut residents[shard.index()];
         let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
         let now = Instant::now();
-        let mut execution = crate::shard::core::RoutingFixture::new(
+        let mut execution = crate::fabric_node::core::RoutingFixture::new(
             shard,
             4,
             1,
@@ -6713,10 +6725,10 @@ mod replacement_tests {
         }
 
         if matches!(mode, UnownedReplacement::DeleteBeforeRejoin) {
-            let remote = ShardId::new(1);
+            let remote = RoutePartition::new(1);
             let (writer, updates) = revision_channel(remote);
             actor.peer.updates[1] = writer;
-            let mut remote_execution = crate::shard::core::RoutingFixture::new(
+            let mut remote_execution = crate::fabric_node::core::RoutingFixture::new(
                 remote,
                 4,
                 1,
@@ -6788,7 +6800,7 @@ mod replacement_tests {
             ));
             assert_eq!(remote_execution.apply_updates(1), 1);
             let event = remote_execution.pop_shard_event().unwrap();
-            assert!(matches!(event, ShardEvent::PublicationResidenceDrained(_)));
+            assert!(matches!(event, RoutingFact::PublicationResidenceDrained(_)));
             actor.handle_shard_event((remote, event));
             assert!(!actor.retiring_transports.contains(endpoint, retired));
             actor.advance_materializations();
@@ -6880,8 +6892,8 @@ mod replacement_tests {
 
         let source = "203.0.113.7:40000".parse().unwrap();
         let destination = "198.51.100.1:3478".parse().unwrap();
-        let owner = ShardId::new(0);
-        let ingress = ShardId::new(1);
+        let owner = RoutePartition::new(0);
+        let ingress = RoutePartition::new(1);
         let mut actor_fabric = fixture_fabric(3);
         let mut actor = actor_with_shards(&mut actor_fabric, 3);
         let aliases = IceAliases::new();
@@ -6905,7 +6917,7 @@ mod replacement_tests {
         let report = |actor: &mut ControllerActor<'_>, target| {
             actor.handle_shard_event((
                 owner,
-                ShardEvent::TransportAuthenticated {
+                RoutingFact::TransportAuthenticated {
                     source,
                     destination,
                     source_shard: ingress,
@@ -6998,19 +7010,20 @@ mod replacement_tests {
     async fn native_delete_fences_former_owners_without_touching_the_replacement() {
         let mut actor_fabric = fixture_fabric(2);
         let mut actor = actor_with_shards(&mut actor_fabric, 2);
-        let (writer, mut current_rx) = revision_channel(ShardId::new(0));
-        let (former_writer, mut former_rx) = revision_channel(ShardId::new(1));
+        let (writer, mut current_rx) = revision_channel(RoutePartition::new(0));
+        let (former_writer, mut former_rx) = revision_channel(RoutePartition::new(1));
         actor.peer.updates = vec![writer, former_writer];
         let room_id = RoomId::new("delete").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
-        let transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let transport = actor.core.reserve_transport(
+            RoutePartition::new(0),
+            pulsebeam_runtime::time::Instant::now(),
+        );
         actor
             .commit_fixture_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
+                RoutePartition::new(0),
                 transport,
                 connection_id(2),
                 Some(authorization_lease(
@@ -7051,7 +7064,7 @@ mod replacement_tests {
         actor.deletion_bytes = 0;
         let old_generation = actor.lifecycle.next_generation();
         let old_address = crate::route::NodeTransportAddress::new(
-            crate::route::TransportRoute::new(ShardId::new(1), 8),
+            crate::route::TransportRoute::new(RoutePartition::new(1), 8),
             1,
         );
         let old_target = TransportCutoffTarget {
@@ -7059,7 +7072,7 @@ mod replacement_tests {
             transport: old_address,
         };
         actor.peer.updates[1].stage_participant_retirement(old_generation, old_target);
-        actor.mark_update_touched(ShardId::new(1));
+        actor.mark_update_touched(RoutePartition::new(1));
         actor.publish_staged();
         let (bytes, acks) = actor.begin_native_delete(request(), UNIX_EPOCH).unwrap();
         assert_eq!(acks.len(), 2);
@@ -7142,7 +7155,7 @@ mod replacement_tests {
                 topology::{OwnedSubscription, Subscriber},
             },
             entity::TrackKind,
-            shard::fabric_owner::{
+            fabric_node::fabric_owner::{
                 self, WithdrawalBatch,
                 worker_media::{WorkerMediaControl, WorkerMediaInstall, WorkerMediaRelation},
             },
@@ -7155,8 +7168,8 @@ mod replacement_tests {
         for desired in [true, false] {
             let mut actor_fabric = fixture_fabric(2);
             let mut actor = actor_with_shards(&mut actor_fabric, 2);
-            let origin = ShardId::new(0);
-            let destination = ShardId::new(1);
+            let origin = RoutePartition::new(0);
+            let destination = RoutePartition::new(1);
             let (sender, mut sender_updates) = revision_channel(origin);
             let (receiver, _receiver_updates) = revision_channel(destination);
             actor.peer.updates = vec![sender, receiver];
@@ -7336,7 +7349,7 @@ mod replacement_tests {
                     .cutoff
                     .confirm_owner_drained(WorkerMediaOwner::Receiver)
             );
-            actor.handle_shard_event((destination, ShardEvent::WorkerMediaDrained(retired)));
+            actor.handle_shard_event((destination, RoutingFact::WorkerMediaDrained(retired)));
             for _ in 0..filled {
                 assert_eq!(sender_owner.take_worker_media().unwrap().0, 0);
             }
@@ -7390,7 +7403,7 @@ mod replacement_tests {
 
         let mut actor_fabric = fixture_fabric(1);
         let mut actor = actor(&mut actor_fabric);
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let (writer, mut updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
         let incarnation = ownership::Incarnation {
@@ -7446,10 +7459,10 @@ mod replacement_tests {
         actor.peer.updates.clear();
         let mut shards = Vec::new();
         for index in 0..3 {
-            let shard = ShardId::new(index);
+            let shard = RoutePartition::new(index);
             let (writer, updates) = revision_channel(shard);
             actor.peer.updates.push(writer);
-            shards.push(crate::shard::core::RoutingFixture::new(
+            shards.push(crate::fabric_node::core::RoutingFixture::new(
                 shard,
                 4,
                 2,
@@ -7546,7 +7559,7 @@ mod replacement_tests {
             ownership::PrincipalKey::from_verified(&authorization)
         );
         let original = proofs[0];
-        let transport = actor.core.reserve_transport(ShardId::new(0), now);
+        let transport = actor.core.reserve_transport(RoutePartition::new(0), now);
         let binding = ownership::RequestBinding::for_request(
             SignalingProtocol::State,
             authorization.room_id.as_ref().unwrap(),
@@ -7599,7 +7612,7 @@ mod replacement_tests {
         actor.start_materialization(RequiredAction::Materialize {
             pending: PendingMaterialization {
                 native: None,
-                shard: ShardId::new(0),
+                shard: RoutePartition::new(0),
                 request: Some(MaterializationRequest::Rtc(rtc_install::Request {
                     transport,
                     ingress: None,
@@ -7633,7 +7646,7 @@ mod replacement_tests {
 
         let other = crate::entity::fixture_participant_id();
         let other_room = RoomId::new("unblocked").unwrap();
-        let other_transport = actor.core.reserve_transport(ShardId::new(1), now);
+        let other_transport = actor.core.reserve_transport(RoutePartition::new(1), now);
         let (other_config, _other_handoff, _) = config(other, connection_id(10), other_room);
         let (ack, other_ready) = oneshot::channel();
         shards[1].prepare_rtc(rtc_install::Offer {
@@ -7650,7 +7663,7 @@ mod replacement_tests {
         actor.core.registry.add_participant(
             other,
             other_room,
-            ShardId::new(1),
+            RoutePartition::new(1),
             Some(other_transport),
         );
         assert_eq!(shards[1].participant_count(), 1);
@@ -7816,7 +7829,7 @@ mod replacement_tests {
             .clone();
         assert_eq!(
             actor.materializations.back().unwrap().pending.shard,
-            ShardId::new(0)
+            RoutePartition::new(0)
         );
         assert!(
             residents
@@ -7918,7 +7931,7 @@ mod replacement_tests {
             Err(ownership::Error::InvalidTransition)
         );
 
-        let remote = ShardId::new(1);
+        let remote = RoutePartition::new(1);
         let publication_id =
             connection.fixture_publication(crate::entity::TrackKind::Audio, "remote-residence");
         let generation = actor.lifecycle.next_generation();
@@ -8741,7 +8754,7 @@ mod replacement_tests {
         actor.peer.updates.clear();
         let mut receivers = Vec::new();
         for index in 0..3 {
-            let (writer, receiver) = revision_channel(ShardId::new(index));
+            let (writer, receiver) = revision_channel(RoutePartition::new(index));
             actor.peer.updates.push(writer);
             receivers.push(receiver);
         }
@@ -8755,16 +8768,17 @@ mod replacement_tests {
             } else {
                 connection_id(3)
             };
-            let address = actor
-                .core
-                .reserve_transport(ShardId::new(shard), pulsebeam_runtime::time::Instant::now());
+            let address = actor.core.reserve_transport(
+                RoutePartition::new(shard),
+                pulsebeam_runtime::time::Instant::now(),
+            );
             actor
                 .core
                 .registry
                 .commit_candidate(
                     participant,
                     ProjectRoomKey::fixture(room_id),
-                    ShardId::new(shard),
+                    RoutePartition::new(shard),
                     address,
                     connection,
                     SignalingProtocol::State,
@@ -8803,8 +8817,8 @@ mod replacement_tests {
         };
         let first = make_track(1);
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::TrackSubscriptionAdded {
+            RoutePartition::new(0),
+            RoutingFact::TrackSubscriptionAdded {
                 room_id: ProjectRoomKey::fixture(room_id),
                 subscriber,
                 connection_id: connection_id(3),
@@ -8812,14 +8826,17 @@ mod replacement_tests {
                 selection: SelectionPolicy::All,
             },
         ));
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(first.clone())));
+        actor.handle_shard_event((
+            RoutePartition::new(0),
+            RoutingFact::TrackPublished(first.clone()),
+        ));
         for receiver in &mut receivers {
             while receiver.try_recv().is_ok() {}
         }
         let control = actor.native_connections.remove(&connection_id(1)).unwrap();
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::OwnedTrackUnpublished {
+            RoutePartition::new(0),
+            RoutingFact::OwnedTrackUnpublished {
                 meta: first.meta().clone(),
                 reference: 1,
             },
@@ -8827,8 +8844,8 @@ mod replacement_tests {
         assert_eq!(actor.deletion_bytes, 0);
         actor.native_connections.insert(connection_id(1), control);
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::OwnedTrackUnpublished {
+            RoutePartition::new(0),
+            RoutingFact::OwnedTrackUnpublished {
                 meta: first.meta().clone(),
                 reference: 1,
             },
@@ -8864,12 +8881,12 @@ mod replacement_tests {
 
         let received = make_track(2);
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::TrackPublished(received.clone()),
+            RoutePartition::new(0),
+            RoutingFact::TrackPublished(received.clone()),
         ));
         actor.handle_shard_event((
-            ShardId::new(1),
-            ShardEvent::OwnedSubscriptionSet {
+            RoutePartition::new(1),
+            RoutingFact::OwnedSubscriptionSet {
                 connection_id: connection_id(3),
                 request: super::super::topology::OwnedSubscription {
                     source_room: ProjectRoomKey::fixture(room_id),
@@ -8884,8 +8901,8 @@ mod replacement_tests {
             while receiver.try_recv().is_ok() {}
         }
         actor.handle_shard_event((
-            ShardId::new(1),
-            ShardEvent::OwnedSubscriptionRemoved {
+            RoutePartition::new(1),
+            RoutingFact::OwnedSubscriptionRemoved {
                 source_room: ProjectRoomKey::fixture(room_id),
                 subscriber,
                 connection_id: connection_id(3),
@@ -8917,8 +8934,8 @@ mod replacement_tests {
         assert!(endpoints[0].result().is_none());
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::TrackUnpublished(received.meta().clone()),
+            RoutePartition::new(0),
+            RoutingFact::TrackUnpublished(received.meta().clone()),
         ));
         for receiver in &mut receivers {
             while receiver.try_recv().is_ok() {}
@@ -8926,13 +8943,13 @@ mod replacement_tests {
 
         let rejected = make_track(3);
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::TrackPublished(rejected.clone()),
+            RoutePartition::new(0),
+            RoutingFact::TrackPublished(rejected.clone()),
         ));
         actor.deletion_bytes = PENDING_NATIVE_DELETE_BYTES;
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::OwnedTrackUnpublished {
+            RoutePartition::new(0),
+            RoutingFact::OwnedTrackUnpublished {
                 meta: rejected.meta().clone(),
                 reference: 3,
             },
@@ -8965,27 +8982,31 @@ mod replacement_tests {
         }
 
         let second = make_track(5);
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(second.clone())));
+        actor.handle_shard_event((
+            RoutePartition::new(0),
+            RoutingFact::TrackPublished(second.clone()),
+        ));
         for receiver in &mut receivers {
             while receiver.try_recv().is_ok() {}
         }
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::OwnedTrackUnpublished {
+            RoutePartition::new(0),
+            RoutingFact::OwnedTrackUnpublished {
                 meta: second.meta().clone(),
                 reference: 5,
             },
         ));
-        let address = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let address = actor.core.reserve_transport(
+            RoutePartition::new(0),
+            pulsebeam_runtime::time::Instant::now(),
+        );
         actor
             .core
             .registry
             .commit_candidate(
                 publisher,
                 ProjectRoomKey::fixture(room_id),
-                ShardId::new(0),
+                RoutePartition::new(0),
                 address,
                 connection_id(2),
                 SignalingProtocol::State,
@@ -9012,8 +9033,8 @@ mod replacement_tests {
         assert!(actor.materializations.is_empty());
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::OwnedTrackUnpublished {
+            RoutePartition::new(0),
+            RoutingFact::OwnedTrackUnpublished {
                 meta: second.meta().clone(),
                 reference: 5,
             },
@@ -9059,7 +9080,9 @@ mod replacement_tests {
         let room_id = RoomId::new("expired-prepare").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
-        let transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let transport = actor
+            .core
+            .reserve_transport(RoutePartition::new(0), runtime_now);
         let lease = authorization_lease(
             10,
             UNIX_EPOCH,
@@ -9072,7 +9095,7 @@ mod replacement_tests {
         let result = actor.commit_fixture_candidate(
             participant_id,
             room_id,
-            ShardId::new(0),
+            RoutePartition::new(0),
             transport,
             connection_id(1),
             Some(lease),
@@ -9098,7 +9121,9 @@ mod replacement_tests {
         let room_id = RoomId::new("expiry").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
-        let transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let transport = actor
+            .core
+            .reserve_transport(RoutePartition::new(0), runtime_now);
         let lease = authorization_lease(
             10,
             UNIX_EPOCH,
@@ -9111,7 +9136,7 @@ mod replacement_tests {
             .commit_fixture_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
+                RoutePartition::new(0),
                 transport,
                 connection_id(1),
                 Some(lease),
@@ -9184,7 +9209,7 @@ mod replacement_tests {
                 let runtime_now = pulsebeam_runtime::time::Instant::now();
                 let lease =
                     AuthorizationLease::from_verified(authorized, now, runtime_now).unwrap();
-                let shard = ShardId::new(0);
+                let shard = RoutePartition::new(0);
                 let transport = actor.core.reserve_transport(shard, runtime_now);
                 actor
                     .commit_fixture_candidate(
@@ -9290,14 +9315,15 @@ mod replacement_tests {
             room_id,
             participant_id,
         );
-        let transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let transport = actor.core.reserve_transport(
+            RoutePartition::new(0),
+            pulsebeam_runtime::time::Instant::now(),
+        );
         actor
             .commit_fixture_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
+                RoutePartition::new(0),
                 transport,
                 connection,
                 Some(old_lease.clone()),
@@ -9620,14 +9646,15 @@ mod replacement_tests {
             room_id,
             participant,
         );
-        let transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let transport = actor.core.reserve_transport(
+            RoutePartition::new(0),
+            pulsebeam_runtime::time::Instant::now(),
+        );
         actor
             .commit_fixture_candidate(
                 participant,
                 room_id,
-                ShardId::new(0),
+                RoutePartition::new(0),
                 transport,
                 connection,
                 Some(previous),
@@ -9648,22 +9675,22 @@ mod replacement_tests {
         assert!(
             !format!(
                 "{:?}",
-                ShardEvent::RenewAuthorization {
+                RoutingFact::RenewAuthorization {
                     participant,
                     connection_id: connection,
                     request,
-                    token: crate::shard::routing_port::RenewalToken(token.clone()),
+                    token: crate::fabric_node::routing_port::RenewalToken(token.clone()),
                 }
             )
             .contains(&token)
         );
         actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::RenewAuthorization {
+            RoutePartition::new(0),
+            RoutingFact::RenewAuthorization {
                 participant,
                 connection_id: connection,
                 request,
-                token: crate::shard::routing_port::RenewalToken(token),
+                token: crate::fabric_node::routing_port::RenewalToken(token),
             },
         ));
         let result =
@@ -9807,7 +9834,7 @@ mod replacement_tests {
                 room,
                 participant,
             );
-            let shard = ShardId::new(0);
+            let shard = RoutePartition::new(0);
             let address = actor.core.reserve_transport(shard, now);
             actor
                 .commit_fixture_candidate(
@@ -9830,7 +9857,7 @@ mod replacement_tests {
         admit(&mut right, connection_id(2));
         let subscriber = ParticipantId::new("receiver").unwrap();
         let subscriber_connection = connection_id(3);
-        let subscriber_shard = ShardId::new(1);
+        let subscriber_shard = RoutePartition::new(1);
         let address = left.core.reserve_transport(subscriber_shard, now);
         left.commit_fixture_candidate(
             subscriber,
@@ -9845,7 +9872,7 @@ mod replacement_tests {
         .unwrap();
         let (writer, reader) = revision_channel(subscriber_shard);
         left.peer.updates[1] = writer;
-        let mut subscriber_core = crate::shard::core::RoutingFixture::new(
+        let mut subscriber_core = crate::fabric_node::core::RoutingFixture::new(
             subscriber_shard,
             4,
             2,
@@ -9879,7 +9906,7 @@ mod replacement_tests {
         });
         assert!(received.await.unwrap());
         let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let channels = |peer: &mut crate::control::peer_io::PeerIo| {
             let (update_writer, updates) = revision_channel(shard);
             peer.updates[0] = update_writer;
@@ -9912,7 +9939,7 @@ mod replacement_tests {
             assert_eq!(endpoint, same_endpoint);
             assert!(low.claim < high.claim);
             let endpoint = *endpoint;
-            let publish = |events: &mailbox::Sender<ShardEventMessage>,
+            let publish = |events: &mailbox::Sender<RoutingFactMessage>,
                            connection: ConnectionId| {
                 let publication = connection.fixture_publication_at(
                     crate::entity::TrackKind::Data,
@@ -9931,7 +9958,7 @@ mod replacement_tests {
                 );
                 assert!(
                     events
-                        .try_send((shard, ShardEvent::TrackPublished(track)))
+                        .try_send((shard, RoutingFact::TrackPublished(track)))
                         .is_ok()
                 );
                 publication
@@ -9942,7 +9969,7 @@ mod replacement_tests {
                 left_events
                     .try_send((
                         subscriber_shard,
-                        ShardEvent::TrackSubscriptionAdded {
+                        RoutingFact::TrackSubscriptionAdded {
                             room_id: endpoint.room,
                             subscriber,
                             connection_id: subscriber_connection,
@@ -10081,12 +10108,14 @@ mod replacement_tests {
             room_id,
             participant_id,
         );
-        let old_transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let old_transport = actor
+            .core
+            .reserve_transport(RoutePartition::new(0), runtime_now);
         actor
             .commit_fixture_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
+                RoutePartition::new(0),
                 old_transport,
                 old_id,
                 Some(old_lease),
@@ -10103,12 +10132,14 @@ mod replacement_tests {
             room_id,
             participant_id,
         );
-        let current_transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let current_transport = actor
+            .core
+            .reserve_transport(RoutePartition::new(0), runtime_now);
         let previous = actor
             .commit_fixture_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
+                RoutePartition::new(0),
                 current_transport,
                 current_id,
                 Some(current_lease),
@@ -10149,10 +10180,10 @@ mod replacement_tests {
         let room_id = RoomId::new("bounded-expiry").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
-        let mut execution = crate::shard::core::RoutingFixture::new(
+        let mut execution = crate::fabric_node::core::RoutingFixture::new(
             shard,
             4,
             1,
@@ -10161,7 +10192,9 @@ mod replacement_tests {
         );
 
         for sequence in 1..=100 {
-            let transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+            let transport = actor
+                .core
+                .reserve_transport(RoutePartition::new(0), runtime_now);
             let lease = authorization_lease(
                 i64::MAX.unsigned_abs(),
                 UNIX_EPOCH,
@@ -10174,7 +10207,7 @@ mod replacement_tests {
                 .commit_fixture_candidate(
                     participant_id,
                     room_id,
-                    ShardId::new(0),
+                    RoutePartition::new(0),
                     transport,
                     connection_id(sequence),
                     Some(lease),
@@ -10257,12 +10290,14 @@ mod replacement_tests {
             ),
             Err(ControllerError::AuthorizationRejected)
         ));
-        let transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let transport = actor
+            .core
+            .reserve_transport(RoutePartition::new(0), runtime_now);
         assert!(matches!(
             actor.commit_fixture_candidate(
                 participant_id,
                 room_id,
-                ShardId::new(0),
+                RoutePartition::new(0),
                 transport,
                 connection_id(101),
                 Some(unrepresentable),
@@ -10290,19 +10325,21 @@ mod replacement_tests {
         let participant_id = crate::entity::fixture_participant_id();
         let old = connection_id(1);
         let current = connection_id(3);
-        let old_transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
-        let current_transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let old_transport = actor.core.reserve_transport(
+            RoutePartition::new(0),
+            pulsebeam_runtime::time::Instant::now(),
+        );
+        let current_transport = actor.core.reserve_transport(
+            RoutePartition::new(0),
+            pulsebeam_runtime::time::Instant::now(),
+        );
         actor
             .core
             .registry
             .commit_candidate(
                 participant_id,
                 ProjectRoomKey::fixture(room_id),
-                ShardId::new(0),
+                RoutePartition::new(0),
                 old_transport,
                 old,
                 SignalingProtocol::State,
@@ -10310,7 +10347,7 @@ mod replacement_tests {
             .unwrap();
         let prepared = |connection_id, transport| PendingMaterialization {
             native: None,
-            shard: ShardId::new(0),
+            shard: RoutePartition::new(0),
             request: None,
             ack: None,
             participant: participant_id,
@@ -10324,9 +10361,10 @@ mod replacement_tests {
             whep_bindings: Default::default(),
             owned: None,
         };
-        let pending_transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let pending_transport = actor.core.reserve_transport(
+            RoutePartition::new(0),
+            pulsebeam_runtime::time::Instant::now(),
+        );
         let (ack, receiver) = oneshot::channel();
         let (reply, mut response) = oneshot::channel();
         actor.materializations.push_back(MaterializationWork {
@@ -10365,7 +10403,7 @@ mod replacement_tests {
             actor.core.registry.commit_candidate(
                 participant_id,
                 ProjectRoomKey::fixture(room_id),
-                ShardId::new(0),
+                RoutePartition::new(0),
                 old_transport,
                 old,
                 SignalingProtocol::State,
@@ -10384,8 +10422,8 @@ mod replacement_tests {
         );
         for _ in 0..3 {
             actor.handle_shard_event((
-                ShardId::new(0),
-                ShardEvent::ParticipantClosed {
+                RoutePartition::new(0),
+                RoutingFact::ParticipantClosed {
                     participant: participant_id,
                     connection_id: old,
                 },
@@ -10558,7 +10596,7 @@ mod replacement_tests {
             room,
         };
         let endpoint = EndpointKey { room, participant };
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let connection = connection_id(7);
         let transport = actor.core.reserve_transport(shard, now);
         let incarnation = Incarnation {
@@ -11886,16 +11924,17 @@ mod replacement_tests {
         let stale = connection_id(1);
         let current = connection_id(2);
         for connection_id in [stale, current] {
-            let address = actor
-                .core
-                .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+            let address = actor.core.reserve_transport(
+                RoutePartition::new(0),
+                pulsebeam_runtime::time::Instant::now(),
+            );
             actor
                 .core
                 .registry
                 .commit_candidate(
                     participant,
                     ProjectRoomKey::fixture(room_id),
-                    ShardId::new(0),
+                    RoutePartition::new(0),
                     address,
                     connection_id,
                     SignalingProtocol::State,
@@ -11924,7 +11963,10 @@ mod replacement_tests {
         };
         let publication_id = current.fixture_publication(crate::entity::TrackKind::Data, "rt/chat");
 
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(stale_track)));
+        actor.handle_shard_event((
+            RoutePartition::new(0),
+            RoutingFact::TrackPublished(stale_track),
+        ));
         assert!(
             actor
                 .lifecycle
@@ -11939,15 +11981,15 @@ mod replacement_tests {
         );
 
         for (shard, room) in [
-            (ShardId::new(1), room_id),
-            (ShardId::new(0), RoomId::new("other-room").unwrap()),
+            (RoutePartition::new(1), room_id),
+            (RoutePartition::new(0), RoomId::new("other-room").unwrap()),
         ] {
             let track = make_track(room, current);
             let wrong_endpoint = EndpointKey {
                 room: track.meta().room,
                 participant,
             };
-            actor.handle_shard_event((shard, ShardEvent::TrackPublished(track)));
+            actor.handle_shard_event((shard, RoutingFact::TrackPublished(track)));
             assert!(
                 actor
                     .lifecycle
@@ -11959,9 +12001,15 @@ mod replacement_tests {
 
         let track = make_track(room_id, current);
         let live_meta = track.meta().clone();
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track)));
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackUnpublished(stale_meta)));
-        actor.handle_shard_event((ShardId::new(1), ShardEvent::TrackUnpublished(live_meta)));
+        actor.handle_shard_event((RoutePartition::new(0), RoutingFact::TrackPublished(track)));
+        actor.handle_shard_event((
+            RoutePartition::new(0),
+            RoutingFact::TrackUnpublished(stale_meta),
+        ));
+        actor.handle_shard_event((
+            RoutePartition::new(1),
+            RoutingFact::TrackUnpublished(live_meta),
+        ));
         assert!(
             actor
                 .lifecycle

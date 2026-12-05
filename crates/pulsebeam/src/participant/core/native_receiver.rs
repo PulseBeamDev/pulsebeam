@@ -16,7 +16,7 @@ mod rtp;
 pub(super) struct NativeReceivers {
     pub(super) receivers: BTreeMap<u64, Receiver>,
     reliable_owners: BTreeMap<u64, u64>,
-    reliable_branches: BTreeMap<crate::shard::router::FabricLocalBranch, u64>,
+    reliable_branches: BTreeMap<crate::fabric_node::router::FabricLocalBranch, u64>,
     sources: BTreeMap<[u8; 16], Source>,
     source_refs: BTreeSet<([u8; 16], u64)>,
     received: BTreeSet<(u64, u64)>,
@@ -29,7 +29,7 @@ pub(super) struct NativeReceivers {
 pub(super) struct Receiver {
     transport: ReceiveTransport,
     fabric: Option<Box<crate::control::native::FabricDataReceiver>>,
-    fabric_branch: Option<crate::shard::router::FabricLocalBranch>,
+    fabric_branch: Option<crate::fabric_node::router::FabricLocalBranch>,
     reliable_owner: Option<u64>,
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
@@ -946,7 +946,7 @@ impl Connection {
 
     pub(crate) fn reliable_subscriber_branch(
         &self,
-        branch: crate::shard::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
     ) -> Option<data_fabric::SubscriberLease> {
         let owned = self.native_receivers.reliable_branches.get(&branch)?;
         self.reliable_subscriber_lease(*owned)

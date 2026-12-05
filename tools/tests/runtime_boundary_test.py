@@ -45,7 +45,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         local = (owner / "lib.rs").read_text()
         remote = (owner / "remote.rs").read_text()
         app = CRATES / "pulsebeam" / "src"
-        worker = (app / "shard/fabric_owner/worker_media.rs").read_text()
+        worker = (app / "fabric_node/fabric_owner/worker_media.rs").read_text()
         route = (app / "route.rs").read_text()
         self.assertIn("fanout as local", worker)
         self.assertNotIn("mod fabric;", route)
@@ -55,7 +55,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("PreparedTx", local + remote)
 
     def test_quic_reconciles_bindings_on_lifecycle_not_output(self):
-        path = CRATES / "pulsebeam" / "src/shard/quic/receivers.rs"
+        path = CRATES / "pulsebeam" / "src/native_quic/projection/receivers.rs"
         source = path.read_text()
         owner, output = source.split("fn stage_receiver_output(", 1)
         output = output.split("#[cfg(test)]", 1)[0]
@@ -68,7 +68,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn(".install_quic_rtp_branch(", output)
 
     def test_rtc_dispatch_consumes_live_readiness(self):
-        shard = CRATES / "pulsebeam" / "src/shard"
+        shard = CRATES / "pulsebeam" / "src/fabric_node"
         source = (shard / "core.rs").read_text()
         router = (shard / "router.rs").read_text()
         for plane in ("data", "rtp"):
@@ -89,8 +89,8 @@ class RuntimeBoundaryTests(unittest.TestCase):
     def test_socket_classification_uses_exact_runtime_recipients(self):
         source = CRATES / "pulsebeam" / "src"
         classifier = (source / "socket_ingress.rs").read_text()
-        worker = (source / "shard/routing_port.rs").read_text()
-        native = (source / "shard/quic.rs").read_text()
+        worker = (source / "fabric_node/routing_port.rs").read_text()
+        native = (source / "native_quic/projection.rs").read_text()
         bootstrap = (source / "native_quic/bootstrap/service.rs").read_text()
         native_owner = (source / "native_quic/owner.rs").read_text()
         rtc_owner = (source / "participant/owner.rs").read_text()
@@ -109,7 +109,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("link.receive(packet)", native)
         self.assertNotIn("RunnableJoins", native)
         self.assertNotIn("poll_disposition", native)
-        self.assertNotIn("VecDeque<ShardEvent>", native + worker)
+        self.assertNotIn("VecDeque<RoutingFact>", native + worker)
         self.assertIn("self.lifetimes.track(handle, join, output)", bootstrap)
         self.assertIn("resolve_addressed(self.cluster_id, self.node_id, packet)", tcp)
         self.assertNotIn("SocketInbox", classifier + worker)
@@ -121,9 +121,9 @@ class RuntimeBoundaryTests(unittest.TestCase):
 
     def test_shard_command_lane_is_retired(self):
         app = CRATES / "pulsebeam" / "src"
-        worker = (app / "shard/routing_port.rs").read_text()
+        worker = (app / "fabric_node/routing_port.rs").read_text()
         controller = (app / "control/controller.rs").read_text()
-        core = (app / "shard/core.rs").read_text()
+        core = (app / "fabric_node/core.rs").read_text()
         node = (app / "node.rs").read_text()
         for retired in ("ShardCommand", "command_backlog", "shard_command_rx", "shard_command_tx"):
             self.assertNotIn(retired, worker + controller + core + node)
@@ -134,9 +134,13 @@ class RuntimeBoundaryTests(unittest.TestCase):
     def test_worker_fabric_ingress_drives_routing_without_a_second_service(self):
         app = CRATES / "pulsebeam" / "src"
         node = (app / "node.rs").read_text()
-        routing = (app / "shard/routing_port.rs").read_text()
+        routing = (app / "fabric_node/routing_port.rs").read_text()
         ingress = (CRATES / "pulsebeam-fabric" / "src/media/worker/ingress.rs").read_text()
         self.assertNotIn("ShardWorker", node + routing)
+        library = (app / "lib.rs").read_text()
+        self.assertNotIn("mod shard;", library)
+        self.assertNotIn("mod shard_update;", library)
+        self.assertNotIn("ShardId", (app / "route.rs").read_text())
         self.assertNotIn("RoutingFixture", routing)
         self.assertIn("ingress.with_routing(routes)", node)
         self.assertIn("impl RoutingProjection for RoutingPorts", routing)
@@ -147,7 +151,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
 
     def test_owner_delivery_does_not_use_retired_view_updates(self):
         app = CRATES / "pulsebeam" / "src"
-        delta = (app / "shard/fabric_owner/revision.rs").read_text()
+        delta = (app / "fabric_node/fabric_owner/revision.rs").read_text()
         for retired in (
             "stage_transport_alias_retirement",
             "transport_alias_retirements",
@@ -170,11 +174,11 @@ class RuntimeBoundaryTests(unittest.TestCase):
 
     def test_fabric_owner_work_uses_the_resident_not_topology_revisions(self):
         app = CRATES / "pulsebeam" / "src"
-        worker = (app / "shard/routing_port.rs").read_text()
+        worker = (app / "fabric_node/routing_port.rs").read_text()
         node = (app / "node.rs").read_text()
-        owner = (app / "shard/fabric_owner.rs").read_text()
-        updates = (app / "shard/fabric_owner/revision.rs").read_text() + (
-            (app / "shard/updates.rs").read_text().split("\n#[cfg(test)]\nmod tests", 1)[0]
+        owner = (app / "fabric_node/fabric_owner.rs").read_text()
+        updates = (app / "fabric_node/fabric_owner/revision.rs").read_text() + (
+            (app / "fabric_node/updates.rs").read_text().split("\n#[cfg(test)]\nmod tests", 1)[0]
         )
         self.assertNotIn("feedback_rx", worker)
         self.assertNotIn("FeedbackRequest", worker)
@@ -199,10 +203,10 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("fence_tcp_writes", owner)
 
     def test_registered_udp_uses_the_runtime_writer_at_the_runnable(self):
-        source = CRATES / "pulsebeam" / "src" / "shard"
+        source = CRATES / "pulsebeam" / "src" / "fabric_node"
         core = (source / "core.rs").read_text().split("\nmod fabric_tests;", 1)[0]
         rtc = (source.parent / "participant/owner.rs").read_text()
-        native = (source / "quic.rs").read_text()
+        native = (source.parent / "native_quic/projection.rs").read_text()
         native_owner = (source.parent / "native_quic/owner.rs").read_text()
         native_output = (source.parent / "native_quic/output.rs").read_text()
         worker = (source / "routing_port.rs").read_text()

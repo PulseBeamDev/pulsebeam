@@ -6,15 +6,15 @@ use pulsebeam_fabric::media::{
     reliable::{ReceiverObligation, WireReceiverToken},
 };
 
-use crate::{entity::PublicationKey, id::ShardId};
+use crate::{entity::PublicationKey, route::RoutePartition};
 
 /// The destination installs this exact source incarnation before accepting
 /// in-process offers. No publishing or receiving shard handle crosses the lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkerMediaRelation {
-    pub destination: ShardId,
+    pub destination: RoutePartition,
     pub publication: PublicationKey,
-    pub origin: ShardId,
+    pub origin: RoutePartition,
     pub incarnation: NonZeroU64,
 }
 
@@ -45,7 +45,7 @@ impl WorkerMediaInstall {
         }
     }
 
-    pub(crate) fn shard(&self) -> ShardId {
+    pub(crate) fn partition(&self) -> RoutePartition {
         match self {
             Self::Receiver { binding, .. } => binding.destination,
             Self::Sender { binding, .. } => binding.origin,
@@ -62,7 +62,7 @@ pub(crate) struct WorkerMediaInstallReceipt {
 }
 
 impl WorkerMediaInstallReceipt {
-    pub(crate) fn shard(&self) -> ShardId {
+    pub(crate) fn partition(&self) -> RoutePartition {
         match self.side {
             MediaOwner::Sender => self.binding.origin,
             MediaOwner::Receiver => self.binding.destination,
@@ -85,7 +85,7 @@ pub(crate) struct WorkerMediaWithdrawal {
 }
 
 impl WorkerMediaWithdrawal {
-    pub(crate) fn shard(&self) -> ShardId {
+    pub(crate) fn partition(&self) -> RoutePartition {
         match self.owner {
             MediaOwner::Sender => self.retirement.binding.origin,
             MediaOwner::Receiver => self.retirement.binding.destination,

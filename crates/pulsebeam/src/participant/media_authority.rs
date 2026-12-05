@@ -3,8 +3,8 @@ use std::sync::atomic::Ordering;
 use pulsebeam_core::auth::AuthorizationExpiry;
 
 use crate::{
-    control::native::handoff::ExecutionAuthority, participant::batcher::Handoff,
-    shard::router::FabricOutputAuthority,
+    control::native::handoff::ExecutionAuthority, fabric_node::router::FabricOutputAuthority,
+    participant::batcher::Handoff,
 };
 
 #[expect(

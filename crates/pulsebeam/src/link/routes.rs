@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use pulsebeam_runtime::time::Instant;
 
-use crate::id::ShardId;
 use crate::keys::TrackHandle;
+use crate::route::RoutePartition;
 use crate::route::{LinkRouteAttempt, NodeRouteAddress, PackedRoute, RouteId, SlotAllocator};
 
 #[derive(Debug)]
@@ -27,7 +27,7 @@ impl RouteDrain {
 
 #[derive(Debug)]
 pub(crate) struct ReceiveRoutes {
-    shard: ShardId,
+    shard: RoutePartition,
     slots: Vec<Option<RouteEntry>>,
     allocator: SlotAllocator,
     attempts: HashMap<LinkRouteAttempt, NodeRouteAddress>,
@@ -35,7 +35,7 @@ pub(crate) struct ReceiveRoutes {
 }
 
 impl ReceiveRoutes {
-    pub(crate) fn new(shard: ShardId) -> Self {
+    pub(crate) fn new(shard: RoutePartition) -> Self {
         Self {
             shard,
             slots: Vec::with_capacity(1 << 14),
@@ -95,7 +95,7 @@ impl ReceiveRoutes {
 
     pub(crate) fn finish_withdrawal(&mut self, drain: RouteDrain, now: Instant) -> bool {
         let address = drain.address;
-        if address.shard() != self.shard
+        if address.partition() != self.shard
             || !matches!(self.slots.get(address.route.index()), Some(None))
         {
             return false;
@@ -106,7 +106,7 @@ impl ReceiveRoutes {
     }
 
     pub(crate) fn resolve(&self, address: NodeRouteAddress) -> Option<TrackHandle> {
-        if address.shard() != self.shard {
+        if address.partition() != self.shard {
             return None;
         }
         let entry = self.slots.get(address.route.index())?.as_ref()?;
@@ -126,7 +126,7 @@ mod tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn withdrawal_keeps_the_slot_until_the_barrier_and_quarantine() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let mut routes = ReceiveRoutes::new(shard);
         routes.allocator = SlotAllocator::with_max_slots(shard, 1);
         let attempt = |serial| LinkRouteAttempt { shard, serial };
@@ -160,7 +160,7 @@ mod tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn a_live_attempt_cannot_be_retargeted() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let mut routes = ReceiveRoutes::new(shard);
         let mut tracks = slotmap::SlotMap::<TrackHandle, ()>::with_key();
         let first = tracks.insert(());
@@ -172,14 +172,14 @@ mod tests {
         assert_eq!(routes.address(attempt), Some(address));
         assert_eq!(routes.resolve(address), Some(first));
         let foreign = NodeRouteAddress::new(
-            RouteId::new(ShardId::new(1), address.route.slot()),
+            RouteId::new(RoutePartition::new(1), address.route.slot()),
             address.epoch,
         );
         assert!(routes.resolve(foreign).is_none());
         assert!(
             routes
                 .withdraw(LinkRouteAttempt {
-                    shard: foreign.shard(),
+                    shard: foreign.partition(),
                     serial: 1
                 })
                 .is_none()

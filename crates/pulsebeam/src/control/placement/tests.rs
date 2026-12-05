@@ -22,7 +22,10 @@ fn selection_balances_pending_residents_and_rolls_back_exactly_one_reservation()
             let mut admissions = Admissions::new(executor.runnable_registrar(), vec![0, 1]);
             let (left, left_hold) = admissions.reserve(None).unwrap();
             let (right, right_hold) = admissions.reserve(None).unwrap();
-            assert_eq!((left, right), (ShardId::new(0), ShardId::new(1)));
+            assert_eq!(
+                (left, right),
+                (RoutePartition::new(0), RoutePartition::new(1))
+            );
             assert_eq!(
                 admissions.reserve(None).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock

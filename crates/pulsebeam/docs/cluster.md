@@ -17,7 +17,7 @@ forwarding topology.
 | --- | --- |
 | **Room** (`RoomId`) | Logical room spanning zero or more nodes. Identity, not an execution or leadership unit. |
 | **RoomShard** | Proposed node-local projection of a room's authoritative live connection facts. It is not a placement group. |
-| **Shard** (`ShardId`) | Node-local dataplane adapter. A worker may execute multiple adapters. |
+| **Route partition** (`RoutePartition`) | Node-local address prefix. The partition resolves the address even if the connection moves to a different worker. |
 | **Node** (`NodeId`) | Process owning its own connections, room shards, and execution shards. |
 | **RoomCoordinator** | Rendezvous-selected node maintaining an eventually consistent *derived* view of a room's RoomShards and coordinating cross-node topology. It does not own remote connections or their desired state. |
 | **Publication** | One live incarnation of a publisher's named audio, video, or data track, identified by a server-issued `PublicationId`. A subscription selector uses the application `TrackId` (the topic name for data), not a routing label or another RoomShard. |

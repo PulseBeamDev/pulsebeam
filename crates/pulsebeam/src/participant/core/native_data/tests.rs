@@ -185,7 +185,7 @@ pub(in crate::participant::core) fn participant_with_capabilities(
     );
     config.resources.native_handoff = Some(endpoint);
     let mut participant = NativeParticipant {
-        endpoint: Connection::fixture(config, ShardId::new(0), 8),
+        endpoint: Connection::fixture(config, RoutePartition::new(0), 8),
         signaling,
         sources: BTreeMap::new(),
     };

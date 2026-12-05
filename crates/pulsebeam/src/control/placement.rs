@@ -5,7 +5,7 @@ mod tests;
 
 use pulsebeam_runtime::rt::{ResidentReservation, RunnableRegistrar};
 
-use crate::id::ShardId;
+use crate::route::RoutePartition;
 
 /// Selects an initial executor residence, then identifies the pinned adapter
 /// for that worker. The adapter address is not the owner's identity.
@@ -27,7 +27,7 @@ impl Admissions {
     pub(super) fn reserve(
         &mut self,
         forced: Option<usize>,
-    ) -> io::Result<(ShardId, ResidentReservation)> {
+    ) -> io::Result<(RoutePartition, ResidentReservation)> {
         let adapters = self.workers.iter().copied().enumerate();
         let mut ordered = adapters
             .clone()
@@ -55,6 +55,6 @@ impl Admissions {
             .ok_or_else(|| io::Error::other("reservation has no ingress adapter"))?;
         let next = index.saturating_add(1);
         self.next = if next == self.workers.len() { 0 } else { next };
-        Ok((ShardId::new(index), reservation))
+        Ok((RoutePartition::new(index), reservation))
     }
 }

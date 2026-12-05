@@ -8,18 +8,18 @@ use pulsebeam_link::{LinkControl, LocalEndpoint, NetworkId};
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
+use crate::fabric_node::fabric_owner::revision::TopologyWriter;
 use crate::link::WanDelivery;
 use crate::route::publication::PublicationSource;
 use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, NodeRouteAddress};
-use crate::shard::fabric_owner::revision::TopologyWriter;
 use pulsebeam_fabric::media::fanout::Emission;
 mod feedback;
 pub(super) mod wan;
 
 use crate::{
     entity::{ProjectRoomKey, PublicationKey},
-    id::ShardId,
     log::{RelayEvidence, RelayNode},
+    route::RoutePartition,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub(super) struct RouteScope {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Endpoint {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub room: ProjectRoomKey,
     pub publication: PublicationKey,
     pub peer: NetworkId,
@@ -58,7 +58,7 @@ impl EndpointAdmission {
 
 #[derive(Clone, Copy)]
 pub(super) struct WanIngressDemand {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub room: ProjectRoomKey,
     pub source: PublicationSource,
     pub peer: NetworkId,
@@ -74,7 +74,7 @@ pub(super) enum TransitKind {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct TransitIngress {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub room: ProjectRoomKey,
     pub source: PublicationSource,
     pub peer: NetworkId,
@@ -95,7 +95,7 @@ impl TransitIngress {
 
 #[derive(Clone, Copy)]
 pub(super) struct PublisherOrigin {
-    pub origin: ShardId,
+    pub origin: RoutePartition,
     pub room: ProjectRoomKey,
     pub source: PublicationSource,
 }
@@ -118,7 +118,7 @@ impl PendingInstallation {
         match receipt {
             Some(receipt)
                 if receipt.target == self.action.route
-                    && receipt.address.shard() == receipt.target.attempt.shard =>
+                    && receipt.address.partition() == receipt.target.attempt.shard =>
             {
                 InstallationOutcome::Installed(receipt)
             }
@@ -562,7 +562,7 @@ mod tests {
         let (_, frames) = control.create_port().unwrap();
         let peer = control.reserve_network_id().unwrap();
         let mut links = Links::new(control, Instant::now());
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let room = ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap());
         let publisher = crate::entity::ConnectionId::from_bytes([5; 16]);
         let demand = |name, receivers| WanIngressDemand {
@@ -576,8 +576,9 @@ mod tests {
                 publisher,
             },
         };
-        let (mut writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = crate::shard::core::RoutingFixture::new(
+        let (mut writer, updates) =
+            crate::fabric_node::fabric_owner::revision::revision_channel(shard);
+        let mut core = crate::fabric_node::core::RoutingFixture::new(
             shard,
             4,
             1,
@@ -630,7 +631,7 @@ mod tests {
         let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
         let peer = control.reserve_network_id().unwrap();
         let mut links = Links::new(control, Instant::now());
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let room = ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap());
         let publisher = crate::entity::ConnectionId::from_bytes([7; 16]);
         let publication = publisher.fixture_publication(crate::entity::TrackKind::Video, "camera");
@@ -644,7 +645,8 @@ mod tests {
             publication,
             peer,
         };
-        let (mut writer, _updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
+        let (mut writer, _updates) =
+            crate::fabric_node::fabric_owner::revision::revision_channel(shard);
         let viewer = WanIngressDemand {
             shard,
             room,
@@ -712,7 +714,7 @@ mod tests {
         let mut control = LinkControl::<WanDelivery>::new(|| LinkTime::from_nanos(0)).unwrap();
         let (_, rx) = control.create_port().unwrap();
         let mut links = Links::new(control, Instant::now());
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let endpoint = Endpoint {
             shard,
             room: ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap()),

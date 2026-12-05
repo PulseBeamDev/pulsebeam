@@ -17,8 +17,8 @@ use crate::{
         link::{Endpoint, Links, LiveReceiveSpec, wan::WanLiveReceiveSpec},
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
-    id::ShardId,
     link::{WanDelivery, wan_host},
+    route::RoutePartition,
 };
 use pulsebeam_fabric::media::fanout::Emission;
 
@@ -216,8 +216,10 @@ async fn prove_regional_lanes() {
     let (receiver, router_control) = open_media(router);
     let edge_task = task::spawn(edge_media.run(stop.child_token()));
     let router_task = task::spawn(router_media.run(stop.child_token()));
-    let address =
-        crate::route::NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(0), 0), 0);
+    let address = crate::route::NodeRouteAddress::new(
+        crate::route::RouteId::new(RoutePartition::new(0), 0),
+        0,
+    );
     let local = mailbox
         .local_port()
         .endpoint(crate::link::delivery_tag(address));
@@ -283,7 +285,7 @@ struct TestPeer {
 impl TestPeer {
     fn new() -> Self {
         let (update, _updates) =
-            crate::shard::fabric_owner::revision::revision_channel(ShardId::new(0));
+            crate::fabric_node::fabric_owner::revision::revision_channel(RoutePartition::new(0));
         Self {
             network: PeerNetwork::new(),
             io: PeerIo::new(vec![update]),
@@ -365,7 +367,7 @@ async fn send_data(
     };
     receiver.register_endpoint(
         Endpoint {
-            shard: ShardId::new(0),
+            shard: RoutePartition::new(0),
             room,
             publication,
             peer: receiver_peer,

@@ -10,10 +10,10 @@ use pulsebeam_agent_quic::{
 };
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
-use super::{
+use crate::fabric_node::{
     core::RoutingState,
     participants::QuicGrant,
-    routing_port::{RenewalToken, ShardEvent},
+    routing_port::{RenewalToken, RoutingFact},
 };
 use crate::{
     control::{
@@ -98,20 +98,20 @@ pub(crate) struct OutputAuthority {
 enum OutputResource {
     Connection,
     Publisher {
-        source: super::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         sequence: u64,
     },
     Subscriber {
         reference: u64,
         sequence: u64,
-        branch: super::router::FabricLocalBranch,
+        branch: crate::fabric_node::router::FabricLocalBranch,
         ingress: Option<NonZeroU64>,
         reliable: bool,
     },
     SubscriberControl(crate::participant::data_fabric::SubscriberLease),
 }
 
-pub(crate) struct QuicShard {
+pub(crate) struct NativeProjection {
     starts: mailbox::Receiver<NativeStart>,
     work: mailbox::Receiver<owner::FabricRequest>,
     retired: mailbox::Receiver<bootstrap::lifetimes::RetiredAssociation>,
@@ -187,7 +187,7 @@ impl Installed {
     fn stage_stream(
         &mut self,
         serial: NonZeroU64,
-        core: &mut super::core::RoutingState,
+        core: &mut RoutingState,
     ) -> Result<Option<(stream::Record, OutputAuthority)>, ()> {
         let revision = self.output_revision(serial, core).ok_or(())?;
         let authority = OutputAuthority {
@@ -232,7 +232,7 @@ impl Installed {
     fn next_data_control(
         &mut self,
         association: NonZeroU64,
-        core: &mut super::core::RoutingState,
+        core: &mut RoutingState,
     ) -> Option<(Vec<u8>, OutputAuthority)> {
         let Some(revision) = self.output_revision(association, core) else {
             self.admissions.clear();
@@ -264,7 +264,7 @@ impl Installed {
         None
     }
 
-    fn output_revision(&self, serial: NonZeroU64, core: &super::core::RoutingState) -> Option<u64> {
+    fn output_revision(&self, serial: NonZeroU64, core: &RoutingState) -> Option<u64> {
         if self.failed || self.handoff.execution_stopped() {
             return None;
         }
@@ -278,7 +278,7 @@ impl Installed {
         serial: NonZeroU64,
         authority: OutputAuthority,
         now: Instant,
-        execution: &mut super::core::RoutingState,
+        execution: &mut RoutingState,
     ) -> bool {
         let Some(now_unix) = execution.fabric_unix_time() else {
             return false;
@@ -292,7 +292,7 @@ impl Installed {
         serial: NonZeroU64,
         authority: OutputAuthority,
         now: Instant,
-        execution: &mut super::core::RoutingState,
+        execution: &mut RoutingState,
     ) -> Option<WireAuthority> {
         if self.failed
             || self.handoff.execution_stopped()
@@ -355,7 +355,7 @@ impl Installed {
     }
 }
 
-impl QuicShard {
+impl NativeProjection {
     pub fn new(
         lifecycle: bootstrap::NativeLifecycle,
         work: mailbox::Receiver<owner::FabricRequest>,
@@ -371,7 +371,7 @@ impl QuicShard {
         }
     }
 
-    fn install(&mut self, core: &mut super::core::RoutingState, request: owner::Install) {
+    fn install(&mut self, core: &mut RoutingState, request: owner::Install) {
         let owner::Install {
             association,
             bootstrap,
@@ -385,7 +385,7 @@ impl QuicShard {
         } = request;
         let accepted = !ack.is_closed()
             && self.links.get_mut(&association).is_some_and(|link| {
-                if transport.shard() != core.shard_id()
+                if transport.partition() != core.shard_id()
                     || link.binding.bootstrap() != bootstrap
                     || link.identity.is_some()
                     || !link.is_redeeming()
@@ -441,10 +441,7 @@ impl QuicShard {
     }
 
     /// Wait only for offers that could still hold revoked application bytes.
-    pub fn fence_output(
-        &mut self,
-        execution: &mut super::core::RoutingState,
-    ) -> Option<oneshot::Receiver<()>> {
+    pub fn fence_output(&mut self, execution: &mut RoutingState) -> Option<oneshot::Receiver<()>> {
         debug_assert!(self.cutoff.is_none());
         let now = Instant::now();
         let wall = execution.fabric_unix_time();
@@ -527,11 +524,7 @@ impl QuicShard {
         }
     }
 
-    pub fn poll(
-        &mut self,
-        now: Instant,
-        core: &mut super::core::RoutingState,
-    ) -> std::io::Result<()> {
+    pub fn poll(&mut self, now: Instant, core: &mut RoutingState) -> std::io::Result<()> {
         self.collect_starts();
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
@@ -564,7 +557,7 @@ impl QuicShard {
     fn service_fabric(
         &mut self,
         now: Instant,
-        core: &mut super::core::RoutingState,
+        core: &mut RoutingState,
         owner::FabricWork {
             handle,
             response,
@@ -704,7 +697,7 @@ impl QuicShard {
         }
     }
 
-    fn closed(&mut self, handle: ConnectionHandle, core: &mut super::core::RoutingState) {
+    fn closed(&mut self, handle: ConnectionHandle, core: &mut RoutingState) {
         let Some(link) = self.links.get_mut(&handle) else {
             return;
         };
@@ -723,7 +716,7 @@ impl QuicShard {
         }
         core.retire_quic_owner(identity.connection, identity.transport, handle);
         if link.retirement.is_none() {
-            core.emit_topology(ShardEvent::ParticipantClosed {
+            core.emit_topology(RoutingFact::ParticipantClosed {
                 participant: identity.participant,
                 connection_id: identity.connection,
             });
@@ -737,7 +730,7 @@ impl Installed {
         serial: NonZeroU64,
         datagrams: impl IntoIterator<Item = data::FabricInput>,
         now: Instant,
-        core: &mut super::core::RoutingState,
+        core: &mut RoutingState,
     ) {
         let Some(revision) = self.output_revision(serial, core) else {
             return;
@@ -858,7 +851,7 @@ impl Installed {
             response,
             stream: input,
         }: ApplicationInput<'_>,
-        core: &mut super::core::RoutingState,
+        core: &mut RoutingState,
         output: &mut ApplicationOutput,
     ) -> Result<bool, ()> {
         if self.failed
@@ -927,7 +920,7 @@ impl Installed {
                     result: None,
                     staged: false,
                 });
-                core.emit_topology(ShardEvent::RenewAuthorization {
+                core.emit_topology(RoutingFact::RenewAuthorization {
                     participant: self.participant,
                     connection_id: self.connection,
                     request: revision,

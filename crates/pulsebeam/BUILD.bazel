@@ -16,11 +16,11 @@ exports_files(
         "src/link/mod.rs",
         "src/link/wan_host.rs",
         "src/node.rs",
-        "src/shard/fabric_owner/worker_media.rs",
-        "src/shard/core.rs",
-        "src/shard/quic/receivers.rs",
-        "src/shard/router.rs",
-        "src/shard/routing_port.rs",
+        "src/fabric_node/fabric_owner/worker_media.rs",
+        "src/fabric_node/core.rs",
+        "src/native_quic/projection/receivers.rs",
+        "src/fabric_node/router.rs",
+        "src/fabric_node/routing_port.rs",
         "src/socket_ingress.rs",
     ],
     visibility = ["//tools:__pkg__"],
@@ -765,7 +765,7 @@ test_suite(
             "media_expectations::replay_does_not_add_or_confirm_a_replacement_hop",
         ]),
         ("data_receipt_shard_owner", ":unit_tests", [
-            "shard::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
+            "fabric_node::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
         ]),
         ("data_receipt_wire_owner", "//crates/pulsebeam-proto:default_unit_tests", [
             "data_control::tests::literal_expectation_preserves_zero_identity_and_matches_exact_lifetime",
@@ -827,7 +827,7 @@ py_test(
 
 filegroup(
     name = "calibration_inputs",
-    srcs = ["src/control/controller.rs", "src/shard/router.rs", "//crates/pulsebeam-fabric:src/media/fanout.rs"],
+    srcs = ["src/control/controller.rs", "src/fabric_node/router.rs", "//crates/pulsebeam-fabric:src/media/fanout.rs"],
 )
 SFU_VARIANTS = [variant for variant in VARIANTS if variant != "local-fanout"]
 calibration_variant_sources(glob(["README.md", "src/**"], exclude = ["src/bin/**"]), SFU_VARIANTS)
@@ -904,7 +904,7 @@ rust_test(
     crate_features = ["transport-conformance"],
     args = [
         "node::transport_conformance::",
-        "shard::quic::tests::",
+        "native_quic::projection::tests::",
         "ice_tcp::tests::adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split",
         "ice_tcp::tests::first_stun_is_delivered_once_and_ack_fences_following_frames",
         "registered_rtc_turn_keeps_its_passive_tcp_ingress_across_a_move",

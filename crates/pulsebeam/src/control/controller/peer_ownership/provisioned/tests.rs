@@ -6,7 +6,6 @@ use pulsebeam_link::NodeRouteKey;
 use crate::{
     control::{controller::ownership::ClaimRank, native::fixture::audio_track},
     entity::{ConnectionId, EndpointKey, ParticipantId, RoomId, TrackId, TrackKind},
-    id::ShardId,
     link::{
         routing::{
             CompiledPublisherSend,
@@ -14,6 +13,7 @@ use crate::{
         },
         wan_host::SendFixture,
     },
+    route::RoutePartition,
     route::publication::PublisherAnchor,
 };
 use pulsebeam_fabric::{
@@ -181,7 +181,7 @@ fn ready_requires_an_announced_exact_single_use_location() {
                             incarnation: scope.source,
                             emission: Emission::data(false),
                         },
-                        shard: ShardId::new(0),
+                        shard: RoutePartition::new(0),
                         next: LiveNextHop {
                             peer,
                             key: scope.key

@@ -29,11 +29,16 @@ use pulsebeam_runtime::time::Instant;
 
 use super::{
     ApplicationOutput, Fact, Feedback, FeedbackOffer, Installed, OutputAuthority, OutputResource,
-    ResourceGeneration, ShardEvent,
+    ResourceGeneration, RoutingFact,
 };
 use crate::{
     control::native::{Preparation, ReceiveTransport, ReceiverPreparation, ResourceExecution},
     entity::ProjectRoomKey,
+    fabric_node::{
+        core::{QuicDataReceipt, QuicRead, RoutingState},
+        participants::{ParticipantHandle, QuicFabricChanges},
+        router::{FabricLocalBranch, FabricRtpReceipt},
+    },
     native_quic::fabric::ReaderGrant,
     participant::{
         data_fabric::project_record,
@@ -44,11 +49,6 @@ use crate::{
         },
     },
     rtp::fabric_egress::timeline,
-    shard::{
-        core::{QuicDataReceipt, QuicRead, RoutingState},
-        participants::{ParticipantHandle, QuicFabricChanges},
-        router::{FabricLocalBranch, FabricRtpReceipt},
-    },
     track::Track,
 };
 use pulsebeam_fabric::media::fanout::{
@@ -1055,7 +1055,7 @@ impl Installed {
         if let Some(receiver) = core.quic_owner_handle(self.transport) {
             subscriber.reconcile_branch(reference, &mut self.subscribers.by_branch, receiver, core);
         }
-        core.emit_topology(ShardEvent::OwnedSubscriptionSet {
+        core.emit_topology(RoutingFact::OwnedSubscriptionSet {
             connection_id: self.connection,
             request: crate::control::topology::OwnedSubscription {
                 source_room: subscriber.source_room,
@@ -1089,7 +1089,7 @@ impl Installed {
                 core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
             }
         }
-        core.emit_topology(ShardEvent::OwnedSubscriptionRemoved {
+        core.emit_topology(RoutingFact::OwnedSubscriptionRemoved {
             source_room: subscriber.source_room,
             subscriber: self.participant,
             connection_id: self.connection,
@@ -1381,18 +1381,18 @@ impl Installed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shard::core::RoutingFixture;
+    use crate::fabric_node::core::RoutingFixture;
     use crate::{
         clock::WallAnchor,
         control::native::handoff,
         entity::{ConnectionId, ParticipantId, TrackKind as PublicationKind},
-        id::ShardId,
-        participant::data_fabric::{QuicInstallation, SubscriberLease},
-        route::{NodeTransportAddress, TransportRoute},
-        shard::{
+        fabric_node::{
             fabric_owner::{membership::ReceiverUpdate, revision::revision_channel},
             participants::QuicGrant,
         },
+        participant::data_fabric::{QuicInstallation, SubscriberLease},
+        route::RoutePartition,
+        route::{NodeTransportAddress, TransportRoute},
     };
     use pulsebeam_core::{auth::AuthorizationExpiry, identity::RoomId};
     use pulsebeam_proto::data_endpoint::{DATA_V1, Format};
@@ -1401,7 +1401,7 @@ mod tests {
 
     #[test]
     fn data_subscription_follows_plan_lifecycle_without_polling_output() {
-        let shard = ShardId::new(0);
+        let shard = RoutePartition::new(0);
         let now = Instant::now();
         let (_updates, reader) = revision_channel(shard);
         let mut core = RoutingFixture::new(
@@ -1496,7 +1496,7 @@ mod tests {
             },
             [receiver],
         );
-        assert_eq!(core.quic_execution().apply_receiver_update(&plan), 1);
+        assert_eq!(core.apply_fixture_receiver_update(&plan), 1);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         let branch = installed.subscribers.owned[&reference].branch().unwrap();
         assert!(installed.subscriber_output_live(reference, 1, branch));
@@ -1531,7 +1531,7 @@ mod tests {
             matches!(controller.fact(), Some(Fact::Resource(ResourceObservation::Receiver { binding, execution })) if binding == reference && execution.ready)
         );
 
-        core.quic_execution().apply_receiver_update(&plan);
+        core.apply_fixture_receiver_update(&plan);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         assert_eq!(
             installed.subscribers.owned[&reference].branch(),
@@ -1540,8 +1540,7 @@ mod tests {
         assert!(controller.fact().is_none());
 
         core.rearm_quic_fabric_reader(receiver_handle, branch, true);
-        core.quic_execution()
-            .apply_receiver_update(&ReceiverUpdate::withdraw(plan.source, [receiver]));
+        core.apply_fixture_receiver_update(&ReceiverUpdate::withdraw(plan.source, [receiver]));
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         assert!(installed.subscribers.owned[&reference].branch().is_none());
         assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
@@ -1556,7 +1555,7 @@ mod tests {
             matches!(controller.fact(), Some(Fact::Resource(ResourceObservation::Receiver { binding, execution })) if binding == reference && !execution.ready)
         );
 
-        core.quic_execution().apply_receiver_update(&plan);
+        core.apply_fixture_receiver_update(&plan);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         let replacement = installed.subscribers.owned[&reference].branch().unwrap();
         assert_ne!(branch, replacement);

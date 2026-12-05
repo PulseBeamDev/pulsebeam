@@ -132,11 +132,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     let receiver = ConnectionId::from_bytes([7; 16]);
     let publication = receiver.fixture_publication(TrackKind::Data, "wan");
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
+    let address = NodeRouteAddress::new(RouteId::new(RoutePartition::new(0), 1), 1);
     let (committed, receipt) = oneshot::channel();
     let target = LinkRouteSpec {
         attempt: LinkRouteAttempt {
-            shard: address.shard(),
+            shard: address.partition(),
             serial: 1,
         },
         publication,
@@ -611,11 +611,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     links.retire_routed_wan_receive(peer, live_window);
     assert!(routed_cutoff.is_live());
     assert!(links.retain_routed_wan_receive(peer, routed_window, now + timeout, now));
-    let added = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 3), 1);
+    let added = NodeRouteAddress::new(RouteId::new(RoutePartition::new(0), 3), 1);
     let (committed, receipt) = oneshot::channel();
     let added_target = LinkRouteSpec {
         attempt: LinkRouteAttempt {
-            shard: added.shard(),
+            shard: added.partition(),
             serial: 2,
         },
         publication,
@@ -668,7 +668,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut replacement = spec();
     replacement.live.publication = receiver.fixture_publication(TrackKind::Data, "replacement");
     replacement.live.incarnation = NonZeroU64::new(2).unwrap();
-    let replacement_address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 2), 1);
+    let replacement_address = NodeRouteAddress::new(RouteId::new(RoutePartition::new(0), 2), 1);
     let replacement_source = WanSourceWindow {
         publisher: PublisherAnchor {
             publication: replacement.live.publication,
@@ -680,7 +680,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (committed, receipt) = oneshot::channel();
     let target = LinkRouteSpec {
         attempt: LinkRouteAttempt {
-            shard: replacement_address.shard(),
+            shard: replacement_address.partition(),
             serial: 3,
         },
         publication: replacement_source.publisher.publication,

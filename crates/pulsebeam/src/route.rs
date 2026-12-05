@@ -20,7 +20,8 @@
 use pulsebeam_runtime::time::{Duration, Instant};
 use std::collections::VecDeque;
 
-use crate::id::ShardId;
+mod partition;
+pub use partition::RoutePartition;
 
 pub(crate) mod publication;
 
@@ -54,11 +55,9 @@ const _: () = assert!(
         >= ASSUMED_MAX_SEGMENT_LIFETIME_SECS.saturating_mul(500)
 );
 
-/// `shard(12) | slot(20)`, so a packet landing on the wrong shard — which
-/// happens on every node, because `SO_REUSEPORT` picks the shard by 5-tuple
-/// hash and knows nothing about routes — is steered by reading 12 bits
-/// instead of hashing a name back to a shard. 4096 shards, 1M slots per
-/// shard: core counts grow predictably, per-shard route counts don't.
+/// `partition(12) | slot(20)`. The prefix selects a node-local routing
+/// partition and the slot selects a record in its table. A partition is part
+/// of the address and does not identify the worker running a connection.
 ///
 /// This is the one place route bits are packed and unpacked. The two route
 /// families ([`TransportRoute`] and [`RouteId`]) wrap it rather than
@@ -79,10 +78,10 @@ impl PackedRoute {
     pub const MAX_SLOT: u32 = ROUTE_SLOT_MASK;
     pub const MAX_SHARD: u32 = ROUTE_SHARD_MASK;
 
-    /// Packs a shard and its local slot. Invalid values are a programming or
+    /// Packs a partition and its local slot. Invalid values are a programming or
     /// configuration error: truncating either one would address a different
-    /// worker or slot.
-    pub const fn new(shard: ShardId, slot: u32) -> Self {
+    /// partition or slot.
+    pub const fn new(shard: RoutePartition, slot: u32) -> Self {
         assert!(slot <= Self::MAX_SLOT, "route slot overflows 20 bits");
         assert!(
             shard.index() <= Self::MAX_SHARD as usize,
@@ -93,32 +92,22 @@ impl PackedRoute {
         Self((shard_bits << ROUTE_SLOT_BITS) | slot)
     }
 
-    /// The checked constructor, for anywhere the shard or slot is derived
-    /// from configuration or arithmetic rather than from an allocator that
-    /// already bounds them.
-    pub const fn try_new(shard: ShardId, slot: u32) -> Option<Self> {
-        if slot > Self::MAX_SLOT {
+    /// Checks configuration-derived values before packing them.
+    pub const fn try_new(partition: RoutePartition, slot: u32) -> Option<Self> {
+        if slot > Self::MAX_SLOT || partition.index() > Self::MAX_SHARD as usize {
             return None;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let shard_bits = shard.index() as u32;
-        if shard_bits > Self::MAX_SHARD {
-            return None;
-        }
-        Some(Self((shard_bits << ROUTE_SLOT_BITS) | slot))
+        Some(Self::new(partition, slot))
     }
 
-    /// Reconstructs from a wire representation. Unlike `new`, this trusts the
-    /// bits as given — the network handed them to us already packed, and
-    /// re-deriving shard/slot from them is exactly `shard()`/`slot()`. Every
-    /// bit pattern is a syntactically valid packed route; whether that shard
-    /// exists and that slot is live is the receiver's check, not this one's.
+    /// Accepts the encoded address without checking whether its partition
+    /// exists or the slot is live. The receiver performs those checks.
     pub const fn from_raw(bits: u32) -> Self {
         Self(bits)
     }
 
-    pub const fn shard(self) -> ShardId {
-        ShardId::new((self.0 >> ROUTE_SLOT_BITS) as usize)
+    pub const fn partition(self) -> RoutePartition {
+        RoutePartition::new((self.0 >> ROUTE_SLOT_BITS) as usize)
     }
 
     pub const fn slot(self) -> u32 {
@@ -150,11 +139,11 @@ macro_rules! route_family {
         pub struct $name(PackedRoute);
 
         impl $name {
-            pub const fn new(shard: ShardId, slot: u32) -> Self {
+            pub const fn new(shard: RoutePartition, slot: u32) -> Self {
                 Self(PackedRoute::new(shard, slot))
             }
 
-            pub const fn try_new(shard: ShardId, slot: u32) -> Option<Self> {
+            pub const fn try_new(shard: RoutePartition, slot: u32) -> Option<Self> {
                 match PackedRoute::try_new(shard, slot) {
                     Some(packed) => Some(Self(packed)),
                     None => None,
@@ -173,8 +162,8 @@ macro_rules! route_family {
                 self.0
             }
 
-            pub const fn shard(self) -> ShardId {
-                self.0.shard()
+            pub const fn partition(self) -> RoutePartition {
+                self.0.partition()
             }
 
             pub const fn slot(self) -> u32 {
@@ -232,8 +221,8 @@ impl NodeRouteAddress {
         Self { route, epoch }
     }
 
-    pub const fn shard(self) -> ShardId {
-        self.route.shard()
+    pub const fn partition(self) -> RoutePartition {
+        self.route.partition()
     }
 }
 
@@ -255,8 +244,8 @@ impl NodeTransportAddress {
         Self { route, epoch }
     }
 
-    pub const fn shard(self) -> ShardId {
-        self.route.shard()
+    pub const fn partition(self) -> RoutePartition {
+        self.route.partition()
     }
 }
 
@@ -283,7 +272,7 @@ pub(crate) struct TransportCutoffTarget {
 /// room for.
 #[derive(Debug)]
 pub(crate) struct SlotAllocator {
-    shard_id: ShardId,
+    shard_id: RoutePartition,
     /// One entry per slot ever handed out; its length *is* the slot high-water
     /// mark, which is what makes a fresh allocation a push.
     epochs: Vec<u16>,
@@ -296,7 +285,7 @@ pub(crate) struct SlotAllocator {
 }
 
 impl SlotAllocator {
-    pub(crate) fn with_max_slots(shard_id: ShardId, max_slots: u32) -> Self {
+    pub(crate) fn with_max_slots(shard_id: RoutePartition, max_slots: u32) -> Self {
         let prealloc = usize::try_from(max_slots)
             .unwrap_or(usize::MAX)
             .min(1 << 14);
@@ -405,7 +394,7 @@ impl SlotAllocator {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct LinkRouteAttempt {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub serial: u64,
 }
 
@@ -434,7 +423,7 @@ mod tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     #[should_panic(expected = "already quarantined")]
     async fn a_double_retire_is_refused() {
-        let mut alloc = SlotAllocator::with_max_slots(ShardId::new(0), 8);
+        let mut alloc = SlotAllocator::with_max_slots(RoutePartition::new(0), 8);
         let now = Instant::now();
         let (slot, _) = alloc.allocate(now);
         alloc.retire(slot, now);
@@ -445,7 +434,7 @@ mod tests {
     /// quarantine, and the slot comes back exactly once with a fresh epoch.
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn a_retired_slot_returns_once_with_a_new_epoch() {
-        let mut alloc = SlotAllocator::with_max_slots(ShardId::new(0), 8);
+        let mut alloc = SlotAllocator::with_max_slots(RoutePartition::new(0), 8);
         let (slot, first_epoch) = alloc.allocate(Instant::now());
         alloc.retire(slot, Instant::now());
 
@@ -467,26 +456,26 @@ mod tests {
 
     #[test]
     fn route_id_shard_and_slot_round_trip() {
-        let id = RouteId::new(ShardId::new(0xABC), 0xF_FFFF);
-        assert_eq!(id.shard(), ShardId::new(0xABC));
+        let id = RouteId::new(RoutePartition::new(0xABC), 0xF_FFFF);
+        assert_eq!(id.partition(), RoutePartition::new(0xABC));
         assert_eq!(id.slot(), 0xF_FFFF);
 
-        let zero = RouteId::new(ShardId::new(0), 0);
-        assert_eq!(zero.shard(), ShardId::new(0));
+        let zero = RouteId::new(RoutePartition::new(0), 0);
+        assert_eq!(zero.partition(), RoutePartition::new(0));
         assert_eq!(zero.slot(), 0);
     }
 
     #[test]
     fn route_id_shard_bits_do_not_bleed_into_the_slot() {
         let same_slot_different_shards: Vec<RouteId> = (0..8)
-            .map(|shard| RouteId::new(ShardId::new(shard), 42))
+            .map(|shard| RouteId::new(RoutePartition::new(shard), 42))
             .collect();
         for id in &same_slot_different_shards {
             assert_eq!(id.slot(), 42, "the slot must not depend on the shard bits");
         }
         let mut shards: Vec<_> = same_slot_different_shards
             .iter()
-            .map(|id| id.shard())
+            .map(|id| id.partition())
             .collect();
         shards.dedup();
         assert_eq!(
@@ -498,12 +487,15 @@ mod tests {
 
     #[test]
     fn route_id_wire_value_round_trips_through_from_raw() {
-        let id = RouteId::new(ShardId::new(3), 100);
+        let id = RouteId::new(RoutePartition::new(3), 100);
         assert_eq!(RouteId::from_raw(id.get()), id);
     }
 
     fn alloc(shard: usize) -> SlotAllocator {
-        SlotAllocator::with_max_slots(ShardId::new(shard), PackedRoute::MAX_SLOT.saturating_add(1))
+        SlotAllocator::with_max_slots(
+            RoutePartition::new(shard),
+            PackedRoute::MAX_SLOT.saturating_add(1),
+        )
     }
 
     /// An address handed out for a shard must carry that shard, so a
@@ -513,15 +505,15 @@ mod tests {
         let mut allocator = alloc(41);
         let (slot, _) = allocator.allocate(Instant::now());
         assert_eq!(
-            RouteId::new(ShardId::new(41), slot).shard(),
-            ShardId::new(41)
+            RouteId::new(RoutePartition::new(41), slot).partition(),
+            RoutePartition::new(41)
         );
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     #[should_panic(expected = "route table exhausted")]
     async fn an_allocator_at_its_cap_crashes() {
-        let mut allocator = SlotAllocator::with_max_slots(ShardId::new(0), 2);
+        let mut allocator = SlotAllocator::with_max_slots(RoutePartition::new(0), 2);
         let now = Instant::now();
 
         for _ in 0..2 {
@@ -571,10 +563,10 @@ mod tests {
             (1, 1),
         ];
         for (shard, slot) in corners {
-            let packed = PackedRoute::new(ShardId::new(shard), slot);
+            let packed = PackedRoute::new(RoutePartition::new(shard), slot);
             assert_eq!(
-                packed.shard(),
-                ShardId::new(shard),
+                packed.partition(),
+                RoutePartition::new(shard),
                 "shard {shard} slot {slot}"
             );
             assert_eq!(packed.slot(), slot, "shard {shard} slot {slot}");
@@ -590,8 +582,8 @@ mod tests {
     /// and none to neither, or a route would decode as a different one.
     #[test]
     fn the_two_fields_partition_the_whole_word() {
-        let all_slot = PackedRoute::new(ShardId::new(0), PackedRoute::MAX_SLOT);
-        let all_shard = PackedRoute::new(ShardId::new(PackedRoute::MAX_SHARD as usize), 0);
+        let all_slot = PackedRoute::new(RoutePartition::new(0), PackedRoute::MAX_SLOT);
+        let all_shard = PackedRoute::new(RoutePartition::new(PackedRoute::MAX_SHARD as usize), 0);
         assert_eq!(
             all_slot.get() & all_shard.get(),
             0,
@@ -606,16 +598,19 @@ mod tests {
 
     #[test]
     fn try_new_rejects_out_of_range_rather_than_truncating() {
-        assert!(PackedRoute::try_new(ShardId::new(0), PackedRoute::MAX_SLOT).is_some());
+        assert!(PackedRoute::try_new(RoutePartition::new(0), PackedRoute::MAX_SLOT).is_some());
         assert!(
-            PackedRoute::try_new(ShardId::new(0), PackedRoute::MAX_SLOT.saturating_add(1))
-                .is_none(),
+            PackedRoute::try_new(
+                RoutePartition::new(0),
+                PackedRoute::MAX_SLOT.saturating_add(1)
+            )
+            .is_none(),
             "a slot one past the field must fail, not wrap into the shard bits"
         );
         let max_shard = PackedRoute::MAX_SHARD as usize;
-        assert!(PackedRoute::try_new(ShardId::new(max_shard), 0).is_some());
+        assert!(PackedRoute::try_new(RoutePartition::new(max_shard), 0).is_some());
         assert!(
-            PackedRoute::try_new(ShardId::new(max_shard.saturating_add(1)), 0).is_none(),
+            PackedRoute::try_new(RoutePartition::new(max_shard.saturating_add(1)), 0).is_none(),
             "a shard one past the field must fail, not truncate"
         );
     }
@@ -626,10 +621,10 @@ mod tests {
     /// implicitly.
     #[test]
     fn the_two_route_families_share_bits_but_not_identity() {
-        let bits = PackedRoute::new(ShardId::new(9), 1234);
+        let bits = PackedRoute::new(RoutePartition::new(9), 1234);
         let transport = TransportRoute::from_packed(bits);
         let endpoint = RouteId::from_packed(bits);
-        assert_eq!(transport.shard(), endpoint.shard());
+        assert_eq!(transport.partition(), endpoint.partition());
         assert_eq!(transport.slot(), endpoint.slot());
         assert_eq!(transport.get(), endpoint.get());
         assert_ne!(
@@ -660,8 +655,8 @@ mod tests {
                 "shard {shard}: reuse must bump the epoch"
             );
             assert_eq!(
-                RouteId::new(ShardId::new(shard), reused).shard(),
-                ShardId::new(shard),
+                RouteId::new(RoutePartition::new(shard), reused).partition(),
+                RoutePartition::new(shard),
                 "shard {shard}: a reused route still carries its owner"
             );
         }

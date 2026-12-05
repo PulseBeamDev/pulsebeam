@@ -1,9 +1,9 @@
 use crate::{
     control::native::handoff::ExecutionAuthority,
+    native_quic::projection::OutputAuthority,
     participant::media_authority::{
         MediaAuthority, MediaGrant, PublisherOutputAuthority, RtpWritePermission, unix_now,
     },
-    shard::quic::OutputAuthority,
 };
 use pulsebeam_fabric::media::fanout::BranchAuthority;
 

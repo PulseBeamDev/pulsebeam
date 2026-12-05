@@ -333,9 +333,9 @@ impl RtpIngressShadow {
 
     pub(crate) fn source_encoding(
         &self,
-    ) -> Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding> {
+    ) -> Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding> {
         Some(
-            crate::shard::fabric_owner::worker_media::RtpSourceEncoding {
+            crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding {
                 primary: self.binding.primary_ssrc.into(),
                 rid: self
                     .binding

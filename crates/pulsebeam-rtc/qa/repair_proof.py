@@ -29,7 +29,7 @@ WITNESSES = {
     "//crates/pulsebeam:unit_tests": (
         "participant::downstream::video::slot_switch_tests::stable_receiver_retries_until_a_fresh_usable_keyframe_arrives",
         "participant::downstream::video::slot_switch_tests::withdrawing_a_publication_fences_the_old_encoder_and_rebases_on_the_new_keyframe",
-        "shard::core::fabric_tests::fabric_refresh_budget_is_shared_by_live_branches_of_one_source",
+        "fabric_node::core::fabric_tests::fabric_refresh_budget_is_shared_by_live_branches_of_one_source",
     ),
     "//crates/pulsebeam-rtc/simulation:interop": (
         "sdpless::sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp",

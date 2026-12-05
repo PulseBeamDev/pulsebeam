@@ -19,11 +19,11 @@ use super::*;
 pub(crate) type WanHost = fabric::fixture::SocketFixture<ShardDelivery>;
 use crate::{
     entity::{ConnectionId, TrackKind},
-    id::ShardId,
     link::routing::{
         LiveNetworkChild,
         repair::{Demand, MediaRepairChild, RepairChild, RepairRoute},
     },
+    route::RoutePartition,
     route::{NodeRouteAddress, RouteId},
 };
 use pulsebeam_fabric::{
@@ -591,7 +591,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
     let start = (1 << 32) | 0x18000;
     let window = Window::new(Profile::H264, start, 0, ssrc, 0).unwrap();
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
+    let address = NodeRouteAddress::new(RouteId::new(RoutePartition::new(0), 1), 1);
     let (port, mut rx) = control.create_port().unwrap();
     let (_, tx) = control
         .bind_send(LinkDestination::Local {
@@ -905,7 +905,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
     let start = 0x18000;
     let dd = ExtensionKind::DependencyDescriptor;
     let window = Window::new(Profile::Vp9, start, 1, ssrc, dd.bit()).unwrap();
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
+    let address = NodeRouteAddress::new(RouteId::new(RoutePartition::new(0), 1), 1);
     let (port, mut rx) = control.create_port().unwrap();
     let (_, tx) = control
         .bind_send(LinkDestination::Local {
@@ -1045,7 +1045,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     let live = window(7);
     let repair = window(8);
     let key = |window: Window| NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes());
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
+    let address = NodeRouteAddress::new(RouteId::new(RoutePartition::new(0), 1), 1);
     let receiver = ConnectionId::from_bytes([7; 16]);
     let parent = LiveNetworkChild {
         ingress: pulsebeam_link::FabricIngress {

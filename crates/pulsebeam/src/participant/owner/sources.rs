@@ -1,17 +1,17 @@
 use pulsebeam_core::fabric::media_source::MediaIdentity;
 
 use crate::{
+    fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
     keys::TrackHandle,
     participant::{
         Connection,
         effect::{AttachRtpIngress, AttachedRtpIngress, RtpPublicationOffers},
     },
-    shard::fabric_owner::worker_media::RtpSourceEncoding,
     track::{MAX_SIMULCAST_LAYERS, TrackMeta},
 };
 use pulsebeam_fabric::media::fanout::Emission;
 
-use crate::shard::router::FabricSourceHandle;
+use crate::fabric_node::router::FabricSourceHandle;
 
 pub(crate) type RtpSourceHandles = arrayvec::ArrayVec<FabricSourceHandle, MAX_SIMULCAST_LAYERS>;
 

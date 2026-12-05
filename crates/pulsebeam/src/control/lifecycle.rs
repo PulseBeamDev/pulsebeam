@@ -18,10 +18,10 @@ use crate::{
         topology::{NamedTrack, PublicationCatalog, Subscriber, TrackAncestry},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
-    id::ShardId,
+    fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
     participant::ParticipantEffect,
+    route::RoutePartition,
     route::publication::PublicationSource,
-    shard::fabric_owner::worker_media::RtpSourceEncoding,
     track::{Track, TrackFilter, TrackSelector},
 };
 use pulsebeam_fabric::media::fanout::Emission;
@@ -36,7 +36,7 @@ pub(super) struct SelectorPage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoundParticipantLocation {
-    shard: ShardId,
+    shard: RoutePartition,
     participant: ParticipantId,
     connection: ConnectionId,
 }
@@ -76,7 +76,7 @@ impl BoundParticipantLocation {
 }
 
 pub(super) struct ParticipantSignal {
-    pub shard: ShardId,
+    pub shard: RoutePartition,
     pub connection: ConnectionId,
     #[cfg(test)]
     pub participant: ParticipantId,
@@ -98,7 +98,7 @@ impl TrackLifecycleOutcome {
         }
     }
 
-    pub(super) fn affected_shards(&self) -> impl Iterator<Item = ShardId> + '_ {
+    pub(super) fn affected_shards(&self) -> impl Iterator<Item = RoutePartition> + '_ {
         self.signals
             .iter()
             .map(|signal| signal.shard)
@@ -609,7 +609,7 @@ impl TrackLifecycle {
         room_id: ProjectRoomKey,
         track: PublicationKey,
         registry: &RoomRegistry,
-    ) -> Option<ShardId> {
+    ) -> Option<RoutePartition> {
         let source = self.catalog.source(room_id, track)?;
         if self
             .ingress
@@ -624,7 +624,7 @@ impl TrackLifecycle {
         &self,
         room: ProjectRoomKey,
         source: PublicationSource,
-    ) -> impl Iterator<Item = ShardId> + '_ {
+    ) -> impl Iterator<Item = RoutePartition> + '_ {
         self.distribution.worker_destinations(room, source)
     }
 
@@ -633,7 +633,7 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         source: PublicationSource,
         registry: &RoomRegistry,
-    ) -> Option<(ShardId, super::fabric_workers::MediaOffers)> {
+    ) -> Option<(RoutePartition, super::fabric_workers::MediaOffers)> {
         use super::fabric_workers::{MediaOffer, MediaOffers, MediaPolicy};
         let track = self.source_exact(room, source.publication)?;
         let identity = TrackAncestry::from_track(track);
@@ -679,7 +679,7 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         publication: PublicationKey,
         registry: &RoomRegistry,
-    ) -> Option<(ShardId, crate::route::publication::PublisherAnchor)> {
+    ) -> Option<(RoutePartition, crate::route::publication::PublisherAnchor)> {
         let shard = self.network_source(room, publication, registry)?;
         let track = self.source_exact(room, publication)?;
         let (incarnation, emission) = match track {
@@ -785,7 +785,7 @@ impl TrackLifecycle {
     ) -> (
         Option<(
             ProjectRoomKey,
-            ShardId,
+            RoutePartition,
             crate::route::publication::PublisherAnchor,
         )>,
         Option<NamedTrack>,
@@ -1384,7 +1384,7 @@ mod tests {
     use super::*;
     use crate::{
         entity::{RoomId, TrackKind},
-        shard::fabric_owner::membership::{ReceiverChange, ReceiverUpdate},
+        fabric_node::fabric_owner::membership::{ReceiverChange, ReceiverUpdate},
         track::{DataLane, SelectionPolicy, Topic, TrackMeta},
     };
 
@@ -1417,7 +1417,7 @@ mod tests {
 
     fn register(registry: &mut RoomRegistry, seed: u8, room_id: ProjectRoomKey, shard: usize) {
         let participant = participant(seed);
-        registry.add_participant(participant, room_id.room, ShardId::new(shard), None);
+        registry.add_participant(participant, room_id.room, RoutePartition::new(shard), None);
         registry.mark_materialized(&participant);
     }
 
@@ -1480,7 +1480,7 @@ mod tests {
             .receiver_demand
             .iter()
             .any(|(target, update)| {
-                *target == ShardId::new(shard)
+                *target == RoutePartition::new(shard)
                     && (update.remote_demand_change == Some(false)
                         || update
                             .receiver_changes
@@ -1494,7 +1494,7 @@ mod tests {
             .demand
             .mirror_ends
             .iter()
-            .any(|holder| holder.shard == ShardId::new(shard))
+            .any(|holder| holder.shard == RoutePartition::new(shard))
     }
 
     fn receiver_updates_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Vec<PublicationKey> {
@@ -1502,7 +1502,7 @@ mod tests {
             .demand
             .receiver_demand
             .iter()
-            .filter(|(target, _)| *target == ShardId::new(shard))
+            .filter(|(target, _)| *target == RoutePartition::new(shard))
             .map(|(_, update)| update.source.publication)
             .collect()
     }
@@ -1512,12 +1512,13 @@ mod tests {
             .demand
             .ingress
             .iter()
-            .any(|demand| demand.shard == ShardId::new(shard))
+            .any(|demand| demand.shard == RoutePartition::new(shard))
     }
 
     fn has_publisher_feedback(outcome: &TrackLifecycleOutcome, shard: usize) -> bool {
         outcome.demand.feedback.iter().any(|demand| {
-            demand.consumer == ShardId::new(shard) && demand.publisher.origin == demand.consumer
+            demand.consumer == RoutePartition::new(shard)
+                && demand.publisher.origin == demand.consumer
         })
     }
 
@@ -1571,7 +1572,7 @@ mod tests {
     fn residence(
         lifecycle: &TrackLifecycle,
         identity: TrackAncestry,
-        shard: ShardId,
+        shard: RoutePartition,
     ) -> Option<Option<ConnectionId>> {
         let source = PublicationSource::from(lifecycle.catalog.track(identity)?);
         lifecycle
@@ -1651,7 +1652,7 @@ mod tests {
         assert!(catalog_candidates(&lifecycle, identity).is_empty());
         assert!(granted_subscribers(&lifecycle, identity).is_empty());
 
-        assert!(residence(&lifecycle, identity, ShardId::new(0)).is_some());
+        assert!(residence(&lifecycle, identity, RoutePartition::new(0)).is_some());
         assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
         assert!(receiver_updates_on(&outcome, 0).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
@@ -1772,7 +1773,7 @@ mod tests {
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateAdded]);
         assert!(!has_ingress_demand(&outcome, 1));
         assert!(matches!(outcome.demand.mirror_installs.as_slice(), [holder]
-            if holder.shard == ShardId::new(1) && holder.publication == identity.publication_id));
+            if holder.shard == RoutePartition::new(1) && holder.publication == identity.publication_id));
         assert!(receiver_updates_on(&outcome, 1).is_empty());
         assert_eq!(lifecycle.distribution.residence_count(), 2);
         assert_internal_invariants(&lifecycle, &registry);
@@ -1808,7 +1809,7 @@ mod tests {
                 .receiver_demand
                 .iter()
                 .filter(|(shard, update)| {
-                    *shard == ShardId::new(0)
+                    *shard == RoutePartition::new(0)
                         && update.source.publication == identity.publication_id
                 })
                 .filter_map(|(_, update)| update.remote_demand_change)
@@ -1907,7 +1908,7 @@ mod tests {
         assert_eq!(
             anchor(&lifecycle),
             Some((
-                ShardId::new(0),
+                RoutePartition::new(0),
                 crate::route::publication::PublisherAnchor {
                     publication: identity.publication_id,
                     connection,
@@ -1924,7 +1925,7 @@ mod tests {
         let (origin, offers) = lifecycle
             .worker_media_offers(room(1), source, &registry)
             .unwrap();
-        assert_eq!(origin, ShardId::new(0));
+        assert_eq!(origin, RoutePartition::new(0));
         let [offer] = offers.as_slice() else {
             panic!("expected only the committed source");
         };
@@ -2015,7 +2016,7 @@ mod tests {
             );
             assert_eq!(
                 lifecycle.network_source(room(1), id, &registry),
-                Some(ShardId::new(0))
+                Some(RoutePartition::new(0))
             );
             assert_eq!(lifecycle.network_source(room(2), id, &registry), None);
             assert!(
@@ -2154,7 +2155,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateRemoved]);
-        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(!residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
         assert!(catalog_candidates(&lifecycle, identity).is_empty());
         assert!(!receiver_updates_on(&outcome, 1).contains(&remote_track_id));
         assert!(withdrew_mirror(&outcome, 1));
@@ -2170,7 +2171,7 @@ mod tests {
                 )
                 .is_some()
         );
-        registry.add_participant(participant(2), room(1).room, ShardId::new(1), None);
+        registry.add_participant(participant(2), room(1).room, RoutePartition::new(1), None);
         assert!(
             lifecycle
                 .source(
@@ -2205,7 +2206,7 @@ mod tests {
                 )
                 .is_some()
         );
-        registry.add_participant(participant(1), room(1).room, ShardId::new(0), None);
+        registry.add_participant(participant(1), room(1).room, RoutePartition::new(0), None);
         assert!(
             lifecycle
                 .source(
@@ -2296,7 +2297,7 @@ mod tests {
             outcome
                 .signals
                 .iter()
-                .filter(|signal| signal.shard == ShardId::new(1))
+                .filter(|signal| signal.shard == RoutePartition::new(1))
                 .map(|signal| effect_kind(&signal.effect))
                 .collect::<Vec<_>>(),
             [EffectKind::CandidateRemoved]
@@ -2309,11 +2310,11 @@ mod tests {
                 .demand
                 .receiver_demand
                 .iter()
-                .any(|(shard, update)| *shard == ShardId::new(1)
+                .any(|(shard, update)| *shard == RoutePartition::new(1)
                     && update.source.publication == identity.publication_id
                     && update.receiver_changes == [ReceiverChange::Withdraw(receiver)])
         );
-        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(!residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2338,7 +2339,7 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
         assert_eq!(lifecycle.distribution.residence_count(), 2);
 
         let first_remove = lifecycle
@@ -2353,7 +2354,7 @@ mod tests {
             .unwrap();
         assert!(withdrew_receivers(&first_remove, 1));
         assert!(!withdrew_mirror(&first_remove, 1));
-        assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
 
         let second_remove = lifecycle
             .unsubscribe(
@@ -2367,7 +2368,7 @@ mod tests {
             .unwrap();
         assert!(withdrew_receivers(&second_remove, 1));
         assert!(withdrew_mirror(&second_remove, 1));
-        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(!residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2392,8 +2393,8 @@ mod tests {
             Instant::now(),
         );
 
-        assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
-        assert!(residence(&lifecycle, identity, ShardId::new(2)).is_some());
+        assert!(residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
+        assert!(residence(&lifecycle, identity, RoutePartition::new(2)).is_some());
 
         let outcome = lifecycle
             .unsubscribe(
@@ -2408,8 +2409,8 @@ mod tests {
 
         assert!(withdrew_receivers(&outcome, 1));
         assert!(!withdrew_receivers(&outcome, 2));
-        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
-        assert!(residence(&lifecycle, identity, ShardId::new(2)).is_some());
+        assert!(!residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
+        assert!(residence(&lifecycle, identity, RoutePartition::new(2)).is_some());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2442,7 +2443,7 @@ mod tests {
             .unwrap();
         assert_eq!(effect_kinds(&first), [EffectKind::CandidateAdded]);
         assert_eq!(receiver_updates_on(&first, 1), [identity.publication_id]);
-        assert_eq!(placements(&lifecycle), [ShardId::new(1)]);
+        assert_eq!(placements(&lifecycle), [RoutePartition::new(1)]);
 
         let second = lifecycle
             .subscribe(
@@ -2457,14 +2458,14 @@ mod tests {
             .unwrap();
         assert!(effect_kinds(&second).is_empty());
         assert!(receiver_updates_on(&second, 1).is_empty());
-        assert_eq!(placements(&lifecycle), [ShardId::new(1)]);
+        assert_eq!(placements(&lifecycle), [RoutePartition::new(1)]);
 
         let remove_exact = lifecycle
             .unsubscribe(room(1), participant(2), exact, &registry, Instant::now())
             .pop()
             .unwrap();
         assert!(effect_kinds(&remove_exact).is_empty());
-        assert_eq!(placements(&lifecycle), [ShardId::new(1)]);
+        assert_eq!(placements(&lifecycle), [RoutePartition::new(1)]);
         assert!(catalog_candidates(&lifecycle, identity).contains(&endpoint(2, 1).into()));
         assert!(granted_subscribers(&lifecycle, identity).contains(&endpoint(2, 1).into()));
 
@@ -2728,8 +2729,8 @@ mod tests {
             .commit_candidate(
                 publisher,
                 room_id,
-                ShardId::new(0),
-                NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 7), 1),
+                RoutePartition::new(0),
+                NodeTransportAddress::new(TransportRoute::new(RoutePartition::new(0), 7), 1),
                 connection,
                 SignalingProtocol::State,
             )
@@ -2762,8 +2763,11 @@ mod tests {
                 .commit_candidate(
                     other,
                     room_id,
-                    ShardId::new(0),
-                    NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), index + 9), 1),
+                    RoutePartition::new(0),
+                    NodeTransportAddress::new(
+                        TransportRoute::new(RoutePartition::new(0), index + 9),
+                        1,
+                    ),
                     connection,
                     SignalingProtocol::State,
                 )
@@ -2861,8 +2865,8 @@ mod tests {
             .commit_candidate(
                 publisher,
                 room_id,
-                ShardId::new(0),
-                NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 8), 1),
+                RoutePartition::new(0),
+                NodeTransportAddress::new(TransportRoute::new(RoutePartition::new(0), 8), 1),
                 replacement,
                 SignalingProtocol::State,
             )
@@ -2888,7 +2892,7 @@ mod tests {
         lifecycle.publish(old.clone(), &registry, now).unwrap();
 
         let current = ConnectionId::new();
-        let shard = ShardId::new(1);
+        let shard = RoutePartition::new(1);
         registry
             .commit_candidate(
                 endpoint.participant,
@@ -2980,7 +2984,7 @@ mod tests {
 
         assert!(effect_kinds(&outcome).is_empty());
         assert!(catalog_candidates(&lifecycle, identity).is_empty());
-        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(!residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
         assert_internal_invariants(&lifecycle, &registry);
 
         let connection = registry.get_endpoint(endpoint(2, 2)).unwrap().connection_id;
@@ -3061,7 +3065,7 @@ mod tests {
     fn unbound_subscriber_is_not_compiled_into_the_track() {
         let mut registry = RoomRegistry::new();
         register(&mut registry, 1, room(1), 0);
-        registry.add_participant(participant(2), room(1).room, ShardId::new(1), None);
+        registry.add_participant(participant(2), room(1).room, RoutePartition::new(1), None);
         let mut lifecycle = TrackLifecycle::new(UpdateSequence::default());
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
@@ -3079,7 +3083,7 @@ mod tests {
 
         assert!(effect_kinds(&outcome).is_empty());
         assert!(catalog_candidates(&lifecycle, identity).is_empty());
-        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(!residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
     }
 
     #[test]
@@ -3157,7 +3161,7 @@ mod tests {
         );
         assert!(withdrew_receivers(&outcome, 0));
         assert!(
-            matches!(outcome.demand.local_ends.as_slice(), [end] if end.origin == ShardId::new(0)
+            matches!(outcome.demand.local_ends.as_slice(), [end] if end.origin == RoutePartition::new(0)
                 && end.room == room(1) && end.source.publication == identity.publication_id)
         );
         assert!(outcome.demand.feedback.is_empty());
@@ -3200,7 +3204,7 @@ mod tests {
             outcome
                 .signals
                 .iter()
-                .filter(|signal| signal.shard == ShardId::new(1))
+                .filter(|signal| signal.shard == RoutePartition::new(1))
                 .map(|signal| effect_kind(&signal.effect))
                 .collect::<Vec<_>>(),
             [EffectKind::CandidateRemoved]
@@ -3235,7 +3239,7 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert_eq!(effect_kinds(&outcomes[0]), [EffectKind::CandidateRemoved]);
         assert!(withdrew_receivers(&outcomes[0], 1));
-        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(!residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
         assert!(catalog_candidates(&lifecycle, identity).is_empty());
         assert!(granted_subscribers(&lifecycle, identity).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
@@ -3341,7 +3345,7 @@ mod tests {
         );
         assert_eq!(outcomes.len(), 1);
         assert!(effect_kinds(&outcomes[0]).is_empty());
-        assert!(!residence(&lifecycle, identity, ShardId::new(1)).is_some());
+        assert!(!residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
         assert!(catalog_candidates(&lifecycle, identity).is_empty());
         assert!(granted_subscribers(&lifecycle, identity).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
@@ -3431,7 +3435,7 @@ mod tests {
         assert!(
             second_deactivate
                 .affected_shards()
-                .all(|shard| shard != ShardId::new(1))
+                .all(|shard| shard != RoutePartition::new(1))
         );
         assert_internal_invariants(&lifecycle, &registry);
     }
@@ -3579,7 +3583,7 @@ mod tests {
             );
             assert!(effect_kinds(&activate).is_empty());
             assert_eq!(receiver_updates_on(&activate, 1), [identity.publication_id]);
-            assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
+            assert!(residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
             assert_internal_invariants(&lifecycle, &registry);
 
             let deactivate = lifecycle.deactivate(
@@ -3592,7 +3596,7 @@ mod tests {
             );
             assert!(effect_kinds(&deactivate).is_empty());
             assert!(withdrew_receivers(&deactivate, 1));
-            assert!(residence(&lifecycle, identity, ShardId::new(1)).is_some());
+            assert!(residence(&lifecycle, identity, RoutePartition::new(1)).is_some());
             assert_internal_invariants(&lifecycle, &registry);
         }
     }
@@ -3615,7 +3619,7 @@ mod tests {
                 .pop()
                 .unwrap();
             let shard = usize::from(subscriber - 1);
-            assert!(residence(&lifecycle, identity, ShardId::new(shard)) == Some(None));
+            assert!(residence(&lifecycle, identity, RoutePartition::new(shard)) == Some(None));
             assert!(!has_ingress_demand(&outcome, shard));
             assert_internal_invariants(&lifecycle, &registry);
         }
@@ -3667,7 +3671,7 @@ mod tests {
         let effect_track_id = outcome
             .signals
             .iter()
-            .filter(|signal| signal.shard == ShardId::new(1))
+            .filter(|signal| signal.shard == RoutePartition::new(1))
             .find_map(|signal| match &signal.effect {
                 ParticipantEffect::TrackCandidateAdded { track } => Some(track.id()),
                 _ => None,
@@ -3714,7 +3718,7 @@ mod tests {
             updates,
             [
                 (
-                    ShardId::new(0),
+                    RoutePartition::new(0),
                     &ReceiverUpdate {
                         source,
                         receiver_changes: vec![],
@@ -3722,7 +3726,7 @@ mod tests {
                     }
                 ),
                 (
-                    ShardId::new(1),
+                    RoutePartition::new(1),
                     &ReceiverUpdate {
                         source,
                         receiver_changes: vec![ReceiverChange::Install(receiver)],

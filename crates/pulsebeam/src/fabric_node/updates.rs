@@ -3,13 +3,13 @@ use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_queue as mailbox;
 
 use crate::entity::ConnectionId;
-use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
-use crate::participant::ParticipantEffect;
-use crate::route::publication::PublicationResidence;
-use crate::shard::fabric_owner::revision::{
+use crate::fabric_node::fabric_owner::revision::{
     LinkRouteChange, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff,
     TopologyRevision, TransportCutoff,
 };
+use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
+use crate::participant::ParticipantEffect;
+use crate::route::publication::PublicationResidence;
 
 use super::{
     core::RoutingState, fabric_owner::FabricOwnerReceiver,
@@ -17,7 +17,7 @@ use super::{
 };
 
 pub(crate) struct RevisionApplication {
-    shard_id: crate::id::ShardId,
+    shard_id: crate::route::RoutePartition,
     generation: u64,
     update_rx: mailbox::Receiver<Box<TopologyRevision>>,
     pending_update: Option<Box<TopologyRevision>>,
@@ -26,7 +26,7 @@ pub(crate) struct RevisionApplication {
     pending_cutoff: Option<CutoffAcknowledgements>,
 }
 
-pub(super) enum QuicUpdate {
+pub(crate) enum QuicUpdate {
     Retire(ConnectionId, crate::route::NodeTransportAddress),
     FenceOutput,
 }
@@ -53,7 +53,7 @@ impl CutoffAcknowledgements {
 
 impl RevisionApplication {
     pub(crate) fn new(
-        shard_id: crate::id::ShardId,
+        shard_id: crate::route::RoutePartition,
         update_rx: mailbox::Receiver<Box<TopologyRevision>>,
     ) -> Self {
         Self {
@@ -465,10 +465,10 @@ mod tests {
         reason = "record a wake without polling the shard again"
     )]
     fn cutoff_receipt_waits_for_physical_writer_retirement() {
-        use crate::shard::fabric_owner::worker_media::{
+        use crate::fabric_node::fabric_owner::worker_media::{
             WorkerMediaRelation, WorkerMediaRetirement, WorkerMediaWithdrawal,
         };
-        use crate::shard::fabric_owner::{self, WithdrawalBatch};
+        use crate::fabric_node::fabric_owner::{self, WithdrawalBatch};
         use pulsebeam_fabric::media::worker::{
             MediaAdmission as WorkerMediaCutoff, MediaOwner as WorkerMediaOwner,
         };
@@ -478,7 +478,7 @@ mod tests {
             pulsebeam_runtime::testing::test_host_ip("192.168.250.195"),
             async {
                 let (_tx, rx) = mailbox::bounded(NonZeroUsize::MIN);
-                let shard = crate::id::ShardId::new(0);
+                let shard = crate::route::RoutePartition::new(0);
                 let mut updates = RevisionApplication::new(shard, rx);
                 let mut execution = RoutingState::new(
                     shard,
@@ -496,7 +496,7 @@ mod tests {
                 let target = crate::route::TransportCutoffTarget {
                     connection: ConnectionId::new(),
                     transport: crate::route::NodeTransportAddress::new(
-                        crate::route::TransportRoute::new(crate::id::ShardId::new(0), 1),
+                        crate::route::TransportRoute::new(crate::route::RoutePartition::new(0), 1),
                         1,
                     ),
                 };
@@ -526,7 +526,7 @@ mod tests {
                                 publisher: target.connection,
                                 binding: WorkerMediaRelation {
                                     origin: shard,
-                                    destination: crate::id::ShardId::new(1),
+                                    destination: crate::route::RoutePartition::new(1),
                                     publication,
                                     incarnation: NonZeroU64::MIN,
                                 },

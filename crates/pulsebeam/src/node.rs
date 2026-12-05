@@ -25,8 +25,8 @@ use crate::control::api;
 pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
 use crate::control::controller::{ControllerActor, FabricRuntime, PeerNetwork};
 use crate::control::steering::Steering;
-use crate::id::ShardId;
-use crate::shard::routing_port::{self, RoutingPorts};
+use crate::fabric_node::routing_port::{self, RoutingPorts};
+use crate::route::RoutePartition;
 
 /// Defines how a service listener is acquired.
 enum ListenerSource {
@@ -113,7 +113,7 @@ pub(crate) struct AdmissionPlacement {
 
 #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
 pub(crate) struct AdmissionPort {
-    pub(crate) route: ShardId,
+    pub(crate) route: RoutePartition,
     pub(crate) service: usize,
     pub(crate) worker: usize,
     pub(crate) socket_service: Option<usize>,
@@ -894,7 +894,7 @@ impl NodeBuilder {
                 socket.local_addr(),
                 move |packet, shard_count| {
                     let target = aliases.resolve(0, 0, packet).ok()??;
-                    let owner = u16::try_from(target.address.shard().index()).ok()?;
+                    let owner = u16::try_from(target.address.partition().index()).ok()?;
                     (owner < shard_count).then_some(owner)
                 },
             );
@@ -945,7 +945,7 @@ impl NodeBuilder {
 
 
         let (shard_event_tx, mut shard_event_rx) = mailbox::bounded(
-            const { core::num::NonZeroUsize::new(crate::shard::routing_port::SHARD_EVENT_CAPACITY).unwrap() },
+            const { core::num::NonZeroUsize::new(crate::fabric_node::routing_port::SHARD_EVENT_CAPACITY).unwrap() },
         );
         let clock_origin = pulsebeam_runtime::time::Instant::now();
         let mut links = pulsebeam_link::LinkControl::new(move || {
@@ -1010,8 +1010,8 @@ impl NodeBuilder {
         let udp_sockets = udp_sockets.into_iter().map(Some).chain(std::iter::repeat_with(|| None));
         for (shard_idx, (udp_sock, frame_rx)) in udp_sockets.zip(frame_rxs).enumerate()
         {
-            let shard_id = ShardId::new(shard_idx);
-            let (port, resident) = crate::shard::fabric_owner::attach(shard_id);
+            let shard_id = RoutePartition::new(shard_idx);
+            let (port, resident) = crate::fabric_node::fabric_owner::attach(shard_id);
             resident_ports.push(port);
             let shard_event_tx = shard_event_tx.clone();
             let clock_rx = global_clock.subscribe();
@@ -1082,7 +1082,7 @@ impl NodeBuilder {
                     Ok(pulsebeam_runtime::rt::ManagedService::new(service))
                 }).await?;
                 quic_bootstraps.push(address);
-                Some(crate::shard::quic::QuicShard::new(lifecycle, work))
+                Some(crate::native_quic::projection::NativeProjection::new(lifecycle, work))
             } else {
                 None
             };

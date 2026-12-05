@@ -13,6 +13,7 @@ use crate::{
     control::controller::peer_ownership::relay::{
         fabric::WanLiveRouteAck, wan_source::WanSourceWindow,
     },
+    fabric_node::fabric_owner::FabricOwnerSender,
     link::{
         routing::{
             LiveNetworkChild,
@@ -22,7 +23,6 @@ use crate::{
         },
         wan_host::{self, ChildInstall, Commands, ReceiveCommand},
     },
-    shard::fabric_owner::FabricOwnerSender,
 };
 
 mod target_demand;
@@ -73,7 +73,7 @@ impl<'a> WanIngress<'a> {
         links
             .stage_wan_live_receive(now, spec, |child, lifetime, result| {
                 if let Some((owner, after)) =
-                    Self::owner_at(owners, updates, child.destination.shard())
+                    Self::owner_at(owners, updates, child.destination.partition())
                 {
                     owner.prepare_live_child(after, child, lifetime, result);
                 }
@@ -92,7 +92,8 @@ impl<'a> WanIngress<'a> {
             owners,
             updates,
         } = self;
-        let (owner, after) = Self::owner_at(owners, updates, interest.parent.destination.shard())?;
+        let (owner, after) =
+            Self::owner_at(owners, updates, interest.parent.destination.partition())?;
         links
             .stage_wan_repair_receive(now, interest, sequence, |child, lifetime, result| {
                 owner.prepare_data_repair(after, child, lifetime, result);
@@ -112,7 +113,7 @@ impl<'a> WanIngress<'a> {
             owners,
             updates,
         } = self;
-        let (owner, after) = Self::owner_at(owners, updates, parent.destination.shard())?;
+        let (owner, after) = Self::owner_at(owners, updates, parent.destination.partition())?;
         links
             .stage_wan_media_repair_receive(
                 now,
@@ -129,7 +130,7 @@ impl<'a> WanIngress<'a> {
     fn owner_at(
         owners: &'a [FabricOwnerSender],
         updates: &[TopologyWriter],
-        shard: ShardId,
+        shard: RoutePartition,
     ) -> Option<(&'a FabricOwnerSender, u64)> {
         let index = shard.index();
         let writer = updates.get(index).filter(|writer| !writer.is_closed())?;
@@ -477,7 +478,7 @@ impl Links {
         &self,
         upstream: NetworkId,
         source: WanSourceWindow,
-        shard: ShardId,
+        shard: RoutePartition,
         routed: bool,
         now: Instant,
     ) -> Option<(LiveNetworkChild, Instant)> {
@@ -497,7 +498,7 @@ impl Links {
                 }
                 live.children.iter().find_map(|child| {
                     let endpoint = self.installed_endpoint(child.destination)?;
-                    (child.destination.shard() == shard
+                    (child.destination.partition() == shard
                         && receive
                             .bindings
                             .iter()

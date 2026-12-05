@@ -108,13 +108,13 @@ impl Grant {
         };
         match *path {
             MediaRepairParent::Publisher(route) => {
-                let _ = crate::shard::fabric_owner::FabricOwnerSender::change_publisher_send(
+                let _ = crate::fabric_node::fabric_owner::FabricOwnerSender::change_publisher_send(
                     &io.fabric_owners,
                     PublisherSendChange::Demand(route, update),
                 );
             }
             MediaRepairParent::Relay(route) => {
-                let _ = crate::shard::fabric_owner::FabricOwnerSender::change_live_relay(
+                let _ = crate::fabric_node::fabric_owner::FabricOwnerSender::change_live_relay(
                     &io.fabric_owners,
                     LiveRelayChange::Demand(route, update),
                 );
@@ -246,11 +246,11 @@ mod tests {
     use super::*;
     use crate::{
         entity::{ConnectionId, TrackKind},
-        id::ShardId,
         link::routing::{
             CompiledPublisherSend,
             relay::{MediaRepairLookup, PeerRepairLookup},
         },
+        route::RoutePartition,
         route::publication::PublisherAnchor,
     };
     use pulsebeam_core::fabric::{Profile, wan::Window};
@@ -285,7 +285,7 @@ mod tests {
                         incarnation: demand.source,
                         emission: Emission::new(Profile::H264, &[]).unwrap(),
                     },
-                    shard: ShardId::new(0),
+                    shard: RoutePartition::new(0),
                     next: LiveNextHop {
                         peer,
                         key: NodeRouteKey::from_bytes(demand.live.get().to_be_bytes()),

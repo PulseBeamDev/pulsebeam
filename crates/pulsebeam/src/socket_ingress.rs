@@ -6,8 +6,8 @@ use pulsebeam_runtime::{
 
 use crate::{
     ice_aliases::{Addressed as IceIngress, IceAliases},
-    id::ShardId,
     quic_routes::{QuicRoutes, Routed},
+    route::RoutePartition,
 };
 
 pub(crate) const UDP_INPUT_CAPACITY: usize = 256;
@@ -17,13 +17,13 @@ pub(crate) enum SocketInput {
     Rtc {
         target: crate::ice_aliases::Target,
         batch: RecvPacketBatch,
-        socket: ShardId,
+        socket: RoutePartition,
     },
     Native {
         target: crate::quic_routes::Target,
         datagram: OwnedUdpDatagram,
         #[cfg(feature = "sim")]
-        socket: ShardId,
+        socket: RoutePartition,
     },
 }
 
@@ -32,12 +32,16 @@ pub(crate) type SocketAddress = pulsebeam_runtime::rt::IngressAddress<SocketInpu
 pub(crate) struct Classifier {
     routes: Option<QuicRoutes>,
     aliases: IceAliases,
-    socket: ShardId,
+    socket: RoutePartition,
     rtc: Vec<RecvPacketBatch>,
 }
 
 impl Classifier {
-    pub(crate) fn new(routes: Option<QuicRoutes>, aliases: IceAliases, socket: ShardId) -> Self {
+    pub(crate) fn new(
+        routes: Option<QuicRoutes>,
+        aliases: IceAliases,
+        socket: RoutePartition,
+    ) -> Self {
         Self {
             routes,
             aliases,

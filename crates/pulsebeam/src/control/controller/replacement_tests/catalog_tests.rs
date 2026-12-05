@@ -299,9 +299,10 @@ fn register_viewer(
     let viewer_room = RoomId::new("viewer-room").unwrap();
     let participant = ParticipantId::new("alice").unwrap();
     let connection = connection_id(200);
-    let transport = actor
-        .core
-        .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+    let transport = actor.core.reserve_transport(
+        RoutePartition::new(0),
+        pulsebeam_runtime::time::Instant::now(),
+    );
     actor
         .core
         .registry
@@ -311,7 +312,7 @@ fn register_viewer(
                 project,
                 room: viewer_room,
             },
-            ShardId::new(0),
+            RoutePartition::new(0),
             transport,
             connection,
             SignalingProtocol::State,
@@ -373,16 +374,17 @@ fn publish_catalog_audio_at(
 ) -> crate::track::Track {
     let ProjectRoomKey { project, room } = room_key;
     let publisher = ParticipantId::new(name).unwrap();
-    let transport = actor
-        .core
-        .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+    let transport = actor.core.reserve_transport(
+        RoutePartition::new(0),
+        pulsebeam_runtime::time::Instant::now(),
+    );
     actor
         .core
         .registry
         .commit_candidate(
             publisher,
             room_key,
-            ShardId::new(0),
+            RoutePartition::new(0),
             transport,
             connection,
             SignalingProtocol::State,
@@ -412,7 +414,10 @@ fn publish_catalog_audio_at(
         connection_id: connection,
         track_id: Some(crate::entity::TrackId::new("events").unwrap()),
     });
-    actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track.clone())));
+    actor.handle_shard_event((
+        RoutePartition::new(0),
+        RoutingFact::TrackPublished(track.clone()),
+    ));
     track
 }
 
@@ -682,7 +687,7 @@ async fn neighbor_get_requires_a_live_interest_and_reads_a_filtered_owner_cut() 
         track_id: Some(crate::entity::TrackId::new("hidden").unwrap()),
         ..visible.meta().clone()
     });
-    actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(hidden)));
+    actor.handle_shard_event((RoutePartition::new(0), RoutingFact::TrackPublished(hidden)));
     let owner::NeighborWindow::Row {
         revision,
         candidate,
@@ -770,7 +775,7 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
         track_id: Some(crate::entity::TrackId::new("private").unwrap()),
         ..a.meta().clone()
     });
-    owner.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(hidden)));
+    owner.handle_shard_event((RoutePartition::new(0), RoutingFact::TrackPublished(hidden)));
     let limit = NonZeroUsize::new(REGIONAL_FRAME_BYTES).unwrap();
     let (viewer_lane, mut viewer_stream) = StreamControl::new_authenticated(limit);
     let (owner_lane, mut owner_stream) = StreamControl::new_authenticated(limit);
@@ -1368,9 +1373,10 @@ async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watche
     for index in 1..=80u8 {
         let external = crate::entity::ParticipantId::new(&format!("presence-{index}")).unwrap();
         let participant = external;
-        let transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let transport = actor.core.reserve_transport(
+            RoutePartition::new(0),
+            pulsebeam_runtime::time::Instant::now(),
+        );
         actor
             .core
             .registry
@@ -1380,7 +1386,7 @@ async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watche
                     project,
                     room: source_room,
                 },
-                ShardId::new(0),
+                RoutePartition::new(0),
                 transport,
                 connection_id(index),
                 SignalingProtocol::State,
@@ -1436,7 +1442,10 @@ async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watche
             .pending(),
         "one turn must inspect no more than 64 candidates"
     );
-    actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track.clone())));
+    actor.handle_shard_event((
+        RoutePartition::new(0),
+        RoutingFact::TrackPublished(track.clone()),
+    ));
     let first = receive_page(&mut actor, &mut endpoint, 1, 2);
     assert_eq!(
         first

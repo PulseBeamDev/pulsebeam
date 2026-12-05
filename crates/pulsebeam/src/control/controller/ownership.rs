@@ -1279,7 +1279,7 @@ mod tests {
             participant: principal.participant,
             connection,
             transport: NodeTransportAddress::new(
-                crate::route::TransportRoute::new(crate::id::ShardId::new(0), slot),
+                crate::route::TransportRoute::new(crate::route::RoutePartition::new(0), slot),
                 1,
             ),
         }
@@ -1559,7 +1559,7 @@ mod tests {
         // alone can distinguish a late cutoff from this retried binding.
         let replacement = Incarnation {
             transport: NodeTransportAddress::new(
-                crate::route::TransportRoute::new(crate::id::ShardId::new(0), 2),
+                crate::route::TransportRoute::new(crate::route::RoutePartition::new(0), 2),
                 2,
             ),
             ..rejected

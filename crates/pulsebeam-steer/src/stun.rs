@@ -1,7 +1,7 @@
 //! Minimal STUN parsing: is this STUN, and if so what is the USERNAME
 //! attribute's server ufrag (the token before `:`).
 //!
-//! Ported byte-for-byte from `pulsebeam/src/shard/demux.rs`'s `mod ice`. Every
+//! Parses the ICE username used to steer initial STUN datagrams. Every
 //! read is bounds-checked via `slice::get`, every advance is checked against
 //! the declared STUN message length before it happens, and the traversal is
 //! bounded by that declared length (a `u16`, so at most 65535 bytes of

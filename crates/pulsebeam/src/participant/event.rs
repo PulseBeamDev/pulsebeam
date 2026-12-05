@@ -4,7 +4,7 @@ use crate::track::{Track, TrackMeta};
 
 #[cfg(test)]
 pub(crate) struct FabricPublication {
-    pub source: crate::shard::router::FabricSourceHandle,
+    pub source: crate::fabric_node::router::FabricSourceHandle,
     pub arrival: pulsebeam_runtime::time::Instant,
     pub sequence: u64,
     pub packet: pulsebeam_fabric::media::fanout::OwnedPacket,
@@ -12,7 +12,7 @@ pub(crate) struct FabricPublication {
 }
 
 pub(crate) struct FabricDataPosition<I = pulsebeam_rtc::DataChannelInstallation> {
-    pub source: crate::shard::router::FabricSourceHandle,
+    pub source: crate::fabric_node::router::FabricSourceHandle,
     pub installation: I,
     pub arrival: pulsebeam_runtime::time::Instant,
     pub sequence: u64,
@@ -31,13 +31,13 @@ pub struct ReadyRtpReceiver {
     pub(crate) selected: Option<(crate::track::SourceEncoding, u8)>,
     pub(crate) wan_targets: Option<(u32, pulsebeam_runtime::time::Instant)>,
     pub(crate) branches: Option<(
-        crate::shard::router::FabricLocalBranch,
-        Option<crate::shard::router::FabricLocalBranch>,
+        crate::fabric_node::router::FabricLocalBranch,
+        Option<crate::fabric_node::router::FabricLocalBranch>,
     )>,
 }
 
 pub(crate) struct PublisherInput {
-    pub source: crate::shard::router::FabricSourceHandle,
+    pub source: crate::fabric_node::router::FabricSourceHandle,
     pub at: pulsebeam_runtime::time::Instant,
     pub kind: PublisherInputKind,
 }
@@ -126,7 +126,7 @@ pub(crate) trait ParticipantSink {
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-        source_shard: crate::id::ShardId,
+        source_shard: crate::route::RoutePartition,
     );
     fn activate_track(&mut self, track: TrackMeta);
     fn deactivate_track(&mut self, track: TrackMeta);
@@ -143,7 +143,7 @@ pub(crate) trait ParticipantSink {
     );
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
     fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket);
-    fn request_fabric_refresh(&mut self, branch: crate::shard::router::FabricLocalBranch);
+    fn request_fabric_refresh(&mut self, branch: crate::fabric_node::router::FabricLocalBranch);
     fn exit(&mut self);
 
     #[cfg(test)]
@@ -151,7 +151,7 @@ pub(crate) trait ParticipantSink {
     fn publisher_input(&mut self, input: PublisherInput);
     fn publish_fabric_media(
         &mut self,
-        source: crate::shard::router::FabricSourceHandle,
+        source: crate::fabric_node::router::FabricSourceHandle,
         input: crate::rtp::fabric_ingress::MediaIngress,
     );
     fn sender_report_time(
@@ -161,7 +161,7 @@ pub(crate) trait ParticipantSink {
         None
     }
 
-    fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle);
+    fn fence_fabric_source(&mut self, source: crate::fabric_node::router::FabricSourceHandle);
     fn stage_fabric_receiver(&mut self, stage: super::data_fabric::ReceiverStage);
     fn stage_local_rtp_receiver(&mut self, receiver: ReadyRtpReceiver);
     fn observe_fabric_subscriber(&mut self, feedback: FabricSubscriberFeedback);
@@ -181,7 +181,7 @@ pub mod test_utils {
         pub connected_calls: Vec<(
             std::net::SocketAddr,
             std::net::SocketAddr,
-            crate::id::ShardId,
+            crate::route::RoutePartition,
         )>,
         pub activate_track_calls: Vec<TrackMeta>,
         pub deactivate_track_calls: Vec<TrackMeta>,
@@ -206,7 +206,7 @@ pub mod test_utils {
             &mut self,
             source: std::net::SocketAddr,
             destination: std::net::SocketAddr,
-            source_shard: crate::id::ShardId,
+            source_shard: crate::route::RoutePartition,
         ) {
             self.connected_calls
                 .push((source, destination, source_shard));
@@ -249,7 +249,11 @@ pub mod test_utils {
             self.owned_unsubscribes.push(reference);
         }
 
-        fn request_fabric_refresh(&mut self, _branch: crate::shard::router::FabricLocalBranch) {}
+        fn request_fabric_refresh(
+            &mut self,
+            _branch: crate::fabric_node::router::FabricLocalBranch,
+        ) {
+        }
 
         fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket) {
             self.reverse_requests.push(stream);
@@ -268,13 +272,13 @@ pub mod test_utils {
 
         fn publish_fabric_media(
             &mut self,
-            _source: crate::shard::router::FabricSourceHandle,
+            _source: crate::fabric_node::router::FabricSourceHandle,
             _input: crate::rtp::fabric_ingress::MediaIngress,
         ) {
             panic!("Fabric media requires the shard publication sink");
         }
 
-        fn fence_fabric_source(&mut self, _source: crate::shard::router::FabricSourceHandle) {
+        fn fence_fabric_source(&mut self, _source: crate::fabric_node::router::FabricSourceHandle) {
             panic!("Fabric publications need a shard-owned sink");
         }
 

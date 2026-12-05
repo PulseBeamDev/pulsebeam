@@ -49,12 +49,12 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
     let wall = SystemTime::now();
     let previous = authorization_lease(i64::MAX as u64, wall, now, "sdp-scope", room, participant);
     assert!(previous.allows_current_room());
-    let transport = actor.core.reserve_transport(ShardId::new(0), now);
+    let transport = actor.core.reserve_transport(RoutePartition::new(0), now);
     actor
         .commit_fixture_candidate(
             participant,
             room,
-            ShardId::new(0),
+            RoutePartition::new(0),
             transport,
             connection_id(1),
             Some(previous.clone()),
@@ -106,12 +106,12 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
             ),
             Err(ControllerError::AuthorizationRejected)
         ));
-        let candidate_transport = actor.core.reserve_transport(ShardId::new(0), now);
+        let candidate_transport = actor.core.reserve_transport(RoutePartition::new(0), now);
         assert!(matches!(
             actor.commit_fixture_candidate(
                 participant,
                 room,
-                ShardId::new(0),
+                RoutePartition::new(0),
                 candidate_transport,
                 connection_id(2),
                 Some(lease),
@@ -262,7 +262,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
     use crate::control::sdp::{self, Selection};
     let mut actor_fabric = fixture_fabric(1);
     let mut actor = actor(&mut actor_fabric);
-    let shard = ShardId::new(0);
+    let shard = RoutePartition::new(0);
     let (writer, mut updates) = revision_channel(shard);
     actor.peer.updates[0] = writer;
     actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
@@ -346,7 +346,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 Track::Data(_) => unreachable!(),
             }
             publications.push(track.id());
-            actor.handle_shard_event((shard, ShardEvent::TrackPublished(track)));
+            actor.handle_shard_event((shard, RoutingFact::TrackPublished(track)));
         }
     }
     while updates.try_recv().is_ok() {}
@@ -428,7 +428,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             entry
                 .receiver_changes
                 .contains(
-                    &crate::shard::fabric_owner::membership::ReceiverChange::Install(
+                    &crate::fabric_node::fabric_owner::membership::ReceiverChange::Install(
                         listener_connection,
                     ),
                 )
@@ -499,7 +499,7 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         .into_iter()
         .enumerate()
     {
-        let shard = ShardId::new(shard);
+        let shard = RoutePartition::new(shard);
         let transport = actor.core.reserve_transport(shard, now);
         actor
             .commit_fixture_candidate(
@@ -561,9 +561,9 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
                 .demand
                 .receiver_demand
                 .iter()
-                .any(|(shard, update)| *shard == ShardId::new(1)
+                .any(|(shard, update)| *shard == RoutePartition::new(1)
                     && update.receiver_changes.contains(
-                        &crate::shard::fabric_owner::membership::ReceiverChange::Install(
+                        &crate::fabric_node::fabric_owner::membership::ReceiverChange::Install(
                             connection_id(3)
                         )
                     )),
@@ -573,7 +573,7 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             assert!(
                 outcome
                     .affected_shards()
-                    .all(|shard| shard != ShardId::new(1))
+                    .all(|shard| shard != RoutePartition::new(1))
             );
         }
     }
@@ -614,9 +614,9 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .demand
             .receiver_demand
             .iter()
-            .any(|(shard, update)| *shard == ShardId::new(1)
+            .any(|(shard, update)| *shard == RoutePartition::new(1)
                 && update.receiver_changes.contains(
-                    &crate::shard::fabric_owner::membership::ReceiverChange::Withdraw(
+                    &crate::fabric_node::fabric_owner::membership::ReceiverChange::Withdraw(
                         connection_id(3)
                     )
                 ))
@@ -676,9 +676,9 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .demand
             .receiver_demand
             .iter()
-            .any(|(shard, update)| *shard == ShardId::new(1)
+            .any(|(shard, update)| *shard == RoutePartition::new(1)
                 && update.receiver_changes.contains(
-                    &crate::shard::fabric_owner::membership::ReceiverChange::Install(
+                    &crate::fabric_node::fabric_owner::membership::ReceiverChange::Install(
                         connection_id(3)
                     )
                 ))

@@ -2,11 +2,11 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use crate::{
     entity::{ConnectionId, PublicationKey},
-    id::ShardId,
+    route::RoutePartition,
     route::publication::{PublicationHolder, PublicationResidence},
 };
 
-pub(super) type Residences = HashMap<(ShardId, PublicationKey), PublicationResidence>;
+pub(super) type Residences = HashMap<(RoutePartition, PublicationKey), PublicationResidence>;
 
 #[derive(Default)]
 pub(super) struct PublicationHolders(HashMap<ConnectionId, Residences>);
@@ -31,7 +31,7 @@ impl PublicationHolders {
             .cloned()
     }
 
-    pub(super) fn observe(&mut self, shard: ShardId, drained: PublicationResidence) -> bool {
+    pub(super) fn observe(&mut self, shard: RoutePartition, drained: PublicationResidence) -> bool {
         let holder = drained.holder;
         if shard != holder.shard || !drained.is_drained() {
             return false;
@@ -62,8 +62,8 @@ mod tests {
     #[test]
     fn remote_residence_survives_withdrawal_until_its_exact_owner_drains() {
         let publisher = ConnectionId::new();
-        let remote = ShardId::new(1);
-        let local = ShardId::new(0);
+        let remote = RoutePartition::new(1);
+        let local = RoutePartition::new(0);
         let holder = PublicationHolder {
             publisher,
             shard: remote,

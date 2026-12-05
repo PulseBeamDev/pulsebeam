@@ -1,17 +1,17 @@
-use crate::id::ShardId;
+use crate::fabric_node::feedback::{FeedbackLease, FeedbackSender, FeedbackTarget};
 use crate::keys::ParticipantHandle;
 use crate::link::routes::{ReceiveRoutes, RouteDrain};
 use crate::participant::reverse::ReversePacket;
+use crate::route::RoutePartition;
 use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, NodeRouteAddress};
-use crate::shard::feedback::{FeedbackLease, FeedbackSender, FeedbackTarget};
 use crate::{
+    fabric_node::fabric_owner::worker_media::{
+        OrderedReceiverPermit, ShardDataReady, WorkerMediaControl, WorkerMediaRelation,
+        WorkerMediaRetirement,
+    },
     link::routing::{
         CompiledLiveRelay, CompiledPublisherSend, LiveNetworkChild, relay::LiveRelays,
         repair::Interest,
-    },
-    shard::fabric_owner::worker_media::{
-        OrderedReceiverPermit, ShardDataReady, WorkerMediaControl, WorkerMediaRelation,
-        WorkerMediaRetirement,
     },
 };
 use pulsebeam_fabric::media::fanout::{
@@ -194,7 +194,7 @@ struct NativeMediaBinding {
 
 struct FabricSource {
     track: TrackHandle,
-    encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+    encoding: Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
     ingress: FabricIngress,
     fanout: ResidentSource,
     reliable_installation: Option<pulsebeam_rtc::DataChannelInstallation>,
@@ -313,7 +313,7 @@ pub(super) struct FabricDataReceipt {
     receipt: ReadReceipt<pulsebeam_fabric::media::fanout::DataReceipt>,
 }
 
-pub(super) struct FabricRtpReceipt {
+pub(crate) struct FabricRtpReceipt {
     source: FabricSourceHandle,
     local: ReadReceipt<pulsebeam_fabric::media::fanout::RtpReceipt>,
 }
@@ -524,7 +524,7 @@ impl Drop for PublisherHop {
 }
 
 struct WorkerMediaGroup {
-    bindings: BTreeMap<ShardId, (WorkerMediaCutoff, WorkerMediaBinding)>,
+    bindings: BTreeMap<RoutePartition, (WorkerMediaCutoff, WorkerMediaBinding)>,
     remote: Option<Box<WorkerMediaSend>>,
 }
 
@@ -655,7 +655,7 @@ impl TrackRuntime {
 fn admits_fabric_encoding<'a>(
     mut sources: impl Iterator<Item = Option<&'a FabricSource>> + Clone,
     kind: crate::entity::TrackKind,
-    encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+    encoding: Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
     emission: Emission,
     same_owner: impl Fn(&FabricIngress) -> bool,
 ) -> bool {
@@ -710,7 +710,7 @@ impl FabricSubscribers {
     }
 }
 
-pub(crate) struct ShardRuntime {
+pub(crate) struct MediaRouting {
     subscribers: FabricSubscribers,
     tracks: SlotMap<TrackHandle, TrackRuntime>,
     track_handles: HashMap<crate::entity::PublicationKey, TrackHandle>,
@@ -718,18 +718,18 @@ pub(crate) struct ShardRuntime {
     media: WorkerMedia,
     pub(super) ready_sources: ReadyPort,
     pub(super) ready_feedback: ReadyPort,
-    shard_id: ShardId,
+    shard_id: RoutePartition,
     routes: ReceiveRoutes,
     pub(super) wan_receive: Option<crate::link::receive::ReceiveAddress>,
 }
 
-impl ShardRuntime {
+impl MediaRouting {
     #[cfg(test)]
-    pub fn new(shard_id: ShardId) -> Self {
+    pub fn new(shard_id: RoutePartition) -> Self {
         Self::with_media(shard_id, WorkerMedia::default())
     }
 
-    pub(super) fn with_media(shard_id: ShardId, media: WorkerMedia) -> Self {
+    pub(super) fn with_media(shard_id: RoutePartition, media: WorkerMedia) -> Self {
         Self {
             subscribers: FabricSubscribers(SubscriberSpace::allocate()),
             tracks: SlotMap::with_key(),
@@ -804,11 +804,11 @@ impl ShardRuntime {
 
     pub(super) fn apply_receiver_update(
         &mut self,
-        update: &crate::shard::fabric_owner::membership::ReceiverUpdate,
+        update: &crate::fabric_node::fabric_owner::membership::ReceiverUpdate,
         connection_id: impl Fn(ParticipantHandle) -> Option<crate::entity::ConnectionId>,
         resolve: impl Fn(crate::entity::ConnectionId) -> Option<ParticipantHandle>,
     ) -> Option<AppliedMembership> {
-        use crate::shard::fabric_owner::membership::ReceiverChange;
+        use crate::fabric_node::fabric_owner::membership::ReceiverChange;
         let handle = self.track_handle(update.source.publication)?;
         let track = self.tracks.get_mut(handle)?;
         if track.publisher != update.source.publisher {
@@ -886,7 +886,7 @@ impl ShardRuntime {
         publisher: ParticipantHandle,
         emission: Emission,
         refresh_ssrc: Option<NonZeroU32>,
-        encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+        encoding: Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
     ) -> Option<FabricSourceHandle> {
         self.allocate_local_fabric_source(track, publisher, emission, refresh_ssrc, encoding, false)
     }
@@ -897,7 +897,7 @@ impl ShardRuntime {
         publisher: ParticipantHandle,
         emission: Emission,
         refresh_ssrc: Option<NonZeroU32>,
-        encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
+        encoding: crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
     ) -> Option<FabricSourceHandle> {
         self.allocate_local_fabric_source(
             track,
@@ -923,7 +923,7 @@ impl ShardRuntime {
         publisher: ParticipantHandle,
         emission: Emission,
         refresh_ssrc: Option<NonZeroU32>,
-        encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+        encoding: Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
         reserved: bool,
     ) -> Option<FabricSourceHandle> {
         use crate::entity::TrackKind;
@@ -1237,7 +1237,7 @@ impl ShardRuntime {
         &self,
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
-        member: crate::shard::fabric_owner::worker_media::ShardDataReceiver,
+        member: crate::fabric_node::fabric_owner::worker_media::ShardDataReceiver,
     ) -> Option<ChildPort> {
         let source = self.fabric_sources.get(branch.source)?;
         let FabricIngress::Shard {
@@ -1259,14 +1259,14 @@ impl ShardRuntime {
 
     fn ordered_publisher_source(
         &self,
-        ready: crate::shard::fabric_owner::worker_media::ShardDataReady,
+        ready: crate::fabric_node::fabric_owner::worker_media::ShardDataReady,
     ) -> Option<FabricSourceHandle> {
         self.fabric_source_for_incarnation(ready.binding.publication, ready.binding.incarnation)
     }
 
     pub(super) fn holds_ordered_receiver(
         &self,
-        ready: crate::shard::fabric_owner::worker_media::ShardDataReady,
+        ready: crate::fabric_node::fabric_owner::worker_media::ShardDataReady,
     ) -> bool {
         let Some(source) = self
             .ordered_publisher_source(ready)
@@ -1368,7 +1368,7 @@ impl ShardRuntime {
     pub(super) fn install_worker_media_receiver(
         &mut self,
         binding: WorkerMediaRelation,
-        encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+        encoding: Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
         emission: Emission,
         replica: Option<Replica>,
         control: &WorkerMediaControl,
@@ -2694,7 +2694,7 @@ impl ShardRuntime {
         source: FabricSourceHandle,
     ) -> Option<(
         TrackHandle,
-        crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
+        crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
     )> {
         let source = self.fabric_sources.get(source)?;
         source
@@ -2710,7 +2710,7 @@ impl ShardRuntime {
         branch: FabricLocalBranch,
     ) -> Option<(
         TrackHandle,
-        Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+        Option<crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding>,
     )> {
         let source = self.fabric_sources.get(branch.source)?;
         if let Some((track, encoding)) = self.fabric_dd_source(branch.source) {
@@ -4345,7 +4345,7 @@ impl ShardRuntime {
         source: FabricSourceHandle,
         port: ChildPort,
         now: pulsebeam_runtime::time::Instant,
-        repair: crate::shard::fabric_owner::worker_media::ShardDataRepair,
+        repair: crate::fabric_node::fabric_owner::worker_media::ShardDataRepair,
     ) -> Option<(
         Option<pulsebeam_rtc::DataChannelInstallation>,
         &PreparedOrderedPort,
@@ -4414,7 +4414,7 @@ impl ShardRuntime {
         source: FabricSourceHandle,
         port: ChildPort,
         now: pulsebeam_runtime::time::Instant,
-        receipt: crate::shard::fabric_owner::worker_media::ShardDataReceipt,
+        receipt: crate::fabric_node::fabric_owner::worker_media::ShardDataReceipt,
     ) -> Option<pulsebeam_fabric::media::fanout::ReceiptAcceptance> {
         let bound = self.fabric_sources.get_mut(source)?;
         let FabricIngress::Publisher { destinations, .. } = &bound.ingress else {
@@ -5516,7 +5516,7 @@ impl ShardRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::ShardId;
+    use crate::route::RoutePartition;
     use slotmap::SlotMap;
     fn publication_id(
         kind: crate::entity::TrackKind,
@@ -5527,10 +5527,10 @@ mod tests {
 
     #[test]
     fn ordered_readiness_requires_the_current_worker_port_and_incarnation() {
-        use crate::shard::fabric_owner::worker_media::{ShardDataReady, ShardDataReceiver};
+        use crate::fabric_node::fabric_owner::worker_media::{ShardDataReady, ShardDataReceiver};
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let origin = ShardId::new(0);
-        let mut runtime = ShardRuntime::new(origin);
+        let origin = RoutePartition::new(0);
+        let mut runtime = MediaRouting::new(origin);
         let mut participants = SlotMap::<ParticipantHandle, ()>::with_key();
         let publisher = participants.insert(());
         let publication = publication_id(crate::entity::TrackKind::Data, "ordered");
@@ -5539,7 +5539,7 @@ mod tests {
             .install_fabric_source(track, publisher, Emission::DATA, None, None)
             .unwrap();
         let binding = WorkerMediaRelation {
-            destination: ShardId::new(1),
+            destination: RoutePartition::new(1),
             publication,
             origin,
             incarnation: runtime.fabric_incarnation(source).unwrap(),
@@ -5582,7 +5582,7 @@ mod tests {
         assert_eq!(runtime.set_shard_data_ready(wrong_source, true), None);
         assert_eq!(runtime.set_shard_data_ready(current, true), Some(()));
         assert_eq!(runtime.set_shard_data_ready(current, true), Some(()));
-        use crate::shard::fabric_owner::worker_media::ShardDataReceipt;
+        use crate::fabric_node::fabric_owner::worker_media::ShardDataReceipt;
         use pulsebeam_fabric::media::fanout::{
             DataExpectation, DeliveryOutcome, ExpectationAdmission, ExpectationWrite,
             ReceiptAcceptance,
@@ -5692,7 +5692,7 @@ mod tests {
             );
             assert_eq!(notice.receivers.as_ref(), &[silent.obligation()]);
             retried = true;
-            ShardRuntime::send_shard_data_notice(
+            MediaRouting::send_shard_data_notice(
                 &publisher.fanout,
                 destinations,
                 retry,
@@ -5779,7 +5779,7 @@ mod tests {
     #[test]
     fn reinserting_a_live_track_runtime_preserves_its_forwarding_state() {
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
+        let mut runtime = MediaRouting::new(RoutePartition::new(0));
         let mut participant_keys = SlotMap::<ParticipantHandle, ()>::with_key();
         let origin_key = participant_keys.insert(());
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
@@ -5793,11 +5793,13 @@ mod tests {
 
     #[test]
     fn unlayered_video_has_one_fabric_source_with_its_negotiated_encoding() {
-        use crate::{entity::TrackKind, shard::fabric_owner::worker_media::RtpSourceEncoding};
+        use crate::{
+            entity::TrackKind, fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
+        };
         use pulsebeam_core::fabric::Profile;
 
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
+        let mut runtime = MediaRouting::new(RoutePartition::new(0));
         let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let encoding = RtpSourceEncoding {
             primary: 73_u32.into(),
@@ -5838,8 +5840,8 @@ mod tests {
     #[test]
     fn reserved_rtp_group_becomes_visible_only_after_all_exact_attachments() {
         use crate::{
-            participant::effect::AttachedRtpIngress,
-            shard::fabric_owner::worker_media::RtpSourceEncoding, track::SourceEncoding,
+            fabric_node::fabric_owner::worker_media::RtpSourceEncoding,
+            participant::effect::AttachedRtpIngress, track::SourceEncoding,
         };
         use pulsebeam_core::fabric::{
             ExtensionKind, Profile,
@@ -5847,14 +5849,14 @@ mod tests {
         };
 
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
+        let mut runtime = MediaRouting::new(RoutePartition::new(0));
         let mut participants = SlotMap::<ParticipantHandle, ()>::with_key();
         let publisher = participants.insert(());
         let successor = participants.insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "reserved");
         let track = runtime.install_track(publication, Some(publisher));
         let dd = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
-        let reserve = |runtime: &mut ShardRuntime, ssrc: u32| {
+        let reserve = |runtime: &mut MediaRouting, ssrc: u32| {
             runtime.reserve_fabric_rtp_source(
                 track,
                 publisher,
@@ -5867,7 +5869,7 @@ mod tests {
                 },
             )
         };
-        let bind = |runtime: &mut ShardRuntime, source, primary_ssrc| {
+        let bind = |runtime: &mut MediaRouting, source, primary_ssrc| {
             let identity = MediaIdentity::new(
                 dd.profile(),
                 Anchors::default(),
@@ -5913,10 +5915,10 @@ mod tests {
 
     #[test]
     fn publisher_fabric_sources_require_distinct_dd_encodings_and_retire_individually() {
-        use crate::shard::fabric_owner::worker_media::RtpSourceEncoding;
+        use crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding;
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
+        let mut runtime = MediaRouting::new(RoutePartition::new(0));
         let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "video");
         let track = runtime.install_track(publication, Some(publisher));
@@ -5927,7 +5929,7 @@ mod tests {
             rid: Some(crate::media::Rid::new(rid).unwrap()),
             payload_type: 96_u8.into(),
         };
-        let install = |runtime: &mut ShardRuntime, emission, encoding: RtpSourceEncoding| {
+        let install = |runtime: &mut MediaRouting, emission, encoding: RtpSourceEncoding| {
             runtime.install_fabric_source(
                 track,
                 publisher,
@@ -5971,11 +5973,11 @@ mod tests {
 
     #[test]
     fn retiring_a_worker_binding_removes_only_its_exact_imported_encoding() {
-        use crate::shard::fabric_owner::worker_media::RtpSourceEncoding;
+        use crate::fabric_node::fabric_owner::worker_media::RtpSourceEncoding;
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let shard = ShardId::new(0);
-        let mut runtime = ShardRuntime::new(shard);
+        let shard = RoutePartition::new(0);
+        let mut runtime = MediaRouting::new(shard);
         let receiver = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "imported");
         let track = runtime.install_track(publication, None);
@@ -5989,11 +5991,11 @@ mod tests {
             Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let workers = std::num::NonZeroUsize::new(2).unwrap();
         let (mesh, _inboxes) = pulsebeam_fabric::media::worker::MediaMesh::new(workers, workers);
-        let install = |runtime: &mut ShardRuntime, number: u32| {
+        let install = |runtime: &mut MediaRouting, number: u32| {
             let binding = WorkerMediaRelation {
                 destination: shard,
                 publication,
-                origin: ShardId::new(1),
+                origin: RoutePartition::new(1),
                 incarnation: NonZeroU64::new(u64::from(number)).unwrap(),
             };
             let encoding = RtpSourceEncoding {
@@ -6048,7 +6050,7 @@ mod tests {
     #[test]
     fn reinserting_a_fenced_track_cannot_revive_its_retired_source() {
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
+        let mut runtime = MediaRouting::new(RoutePartition::new(0));
         let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
         let key = runtime.install_track(publication_id, Some(publisher));
@@ -6065,12 +6067,12 @@ mod tests {
 
     #[test]
     fn pending_feedback_waits_for_its_exact_origin_and_coalesces_requests() {
+        use crate::fabric_node::feedback::{FeedbackOriginId, channel};
         use crate::route::publication::PublicationSource;
-        use crate::shard::feedback::{FeedbackOriginId, channel};
-        let shard = ShardId::new(2);
+        let shard = RoutePartition::new(2);
         let (port, mut rx) = channel();
         let publication = publication_id(crate::entity::TrackKind::Video, "feedback");
-        let mut runtime = ShardRuntime::new(ShardId::new(0));
+        let mut runtime = MediaRouting::new(RoutePartition::new(0));
         let track = runtime.install_track(publication, None);
         let now = Instant::now();
         let source = runtime.fixture_source(publication);
