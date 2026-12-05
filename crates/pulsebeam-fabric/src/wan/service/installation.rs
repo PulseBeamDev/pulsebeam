@@ -10,19 +10,19 @@ use super::*;
 
 type Report = oneshot::Sender<Result<Window, Error>>;
 
-pub(crate) struct Commands {
+pub struct Commands<D: Delivery> {
     peer: NetworkId,
-    sender: pulsebeam_queue::Sender<Command>,
-    pub(super) media: super::egress::MediaSenders,
-    budget: super::egress::BudgetReader,
+    sender: pulsebeam_queue::Sender<Command<D>>,
+    pub(super) media: egress::MediaSenders,
+    budget: egress::BudgetReader,
 }
 
-impl Commands {
+impl<D: Delivery> Commands<D> {
     pub(super) fn new(
         peer: NetworkId,
-        sender: pulsebeam_queue::Sender<Command>,
-        media: super::egress::MediaSenders,
-        budget: super::egress::BudgetReader,
+        sender: pulsebeam_queue::Sender<Command<D>>,
+        media: egress::MediaSenders,
+        budget: egress::BudgetReader,
     ) -> Self {
         Self {
             peer,
@@ -32,23 +32,27 @@ impl Commands {
         }
     }
 
-    pub(crate) fn video_share(&self, now: Instant) -> Option<(u32, Instant)> {
+    pub fn video_share(&self, now: Instant) -> Option<(u32, Instant)> {
         (*self.budget.borrow())
             .filter(|budget| now < budget.expires)
             .map(|budget| (budget.share_bps, budget.expires))
     }
 
-    pub(crate) fn peer(&self) -> NetworkId {
+    pub fn try_send(&self, command: ReceiveCommand<D>) -> Result<(), pulsebeam_link::BindError> {
+        self.enqueue(Command::Receive(command))
+    }
+
+    pub fn peer(&self) -> NetworkId {
         self.peer
     }
 
-    pub(crate) fn select_projection(
+    pub fn select_projection(
         &self,
         window: Window,
         incarnation: std::num::NonZeroU64,
     ) -> Result<oneshot::Receiver<bool>, pulsebeam_link::BindError> {
         let (receipt, confirmation) = oneshot::channel();
-        self.try_send(Command::SelectProjection {
+        self.enqueue(Command::SelectProjection {
             window,
             incarnation,
             receipt,
@@ -56,31 +60,26 @@ impl Commands {
         Ok(confirmation)
     }
 
-    pub(crate) fn try_send(
-        &self,
-        command: impl Into<Command>,
-    ) -> Result<(), pulsebeam_link::BindError> {
-        self.sender
-            .try_send(command.into())
-            .map_err(|error| match error {
-                pulsebeam_queue::TrySendError::Full(_) => pulsebeam_link::BindError::Capacity,
-                pulsebeam_queue::TrySendError::Closed(_) => pulsebeam_link::BindError::Closed,
-            })
+    pub(super) fn enqueue(&self, command: Command<D>) -> Result<(), pulsebeam_link::BindError> {
+        self.sender.try_send(command).map_err(|error| match error {
+            pulsebeam_queue::TrySendError::Full(_) => pulsebeam_link::BindError::Capacity,
+            pulsebeam_queue::TrySendError::Closed(_) => pulsebeam_link::BindError::Closed,
+        })
     }
 }
 
-pub(crate) struct ChildInstall<T> {
+pub struct ChildInstall<D: Delivery, T> {
     pub child: T,
-    pub tx: LinkTx<ShardFrame>,
+    pub tx: LinkTx<D::Frame>,
     pub receipt: oneshot::Receiver<Option<T>>,
 }
 
-pub(crate) enum Command {
-    Receive(ReceiveCommand),
-    Send(Box<super::egress::Install>),
-    Warm(super::warm::Install),
-    ForwardWarm(Box<super::warm::Forward>),
-    LookupWarm(super::warm::Lookup),
+pub(super) enum Command<D: Delivery> {
+    Receive(ReceiveCommand<D>),
+    Send(Box<egress::Install>),
+    Warm(warm::Install),
+    ForwardWarm(Box<warm::Forward>),
+    LookupWarm(warm::Lookup),
     SelectProjection {
         window: Window,
         incarnation: std::num::NonZeroU64,
@@ -88,35 +87,29 @@ pub(crate) enum Command {
     },
 }
 
-impl From<ReceiveCommand> for Command {
-    fn from(command: ReceiveCommand) -> Self {
-        Self::Receive(command)
-    }
-}
-
-pub(crate) enum ReceiveCommand {
+pub enum ReceiveCommand<D: Delivery> {
     Live {
         expires: Instant,
         deadline: Option<wan::LiveDeadline>,
-        timing: Option<crate::route::fabric::WindowTiming>,
+        timing: Option<WindowTiming>,
         activity: Option<ReceiveActivity>,
-        children: Vec<ChildInstall<LiveNetworkChild>>,
+        children: Vec<ChildInstall<D, LiveNetworkChild<D::Address>>>,
         report: Report,
     },
     Repair {
-        parent: LiveNetworkChild,
-        install: Box<ChildInstall<RepairChild>>,
+        parent: LiveNetworkChild<D::Address>,
+        install: Box<ChildInstall<D, RepairChild<D::Address>>>,
         report: Report,
     },
     MediaRepair {
-        install: Box<ChildInstall<MediaRepairChild>>,
+        install: Box<ChildInstall<D, MediaRepairChild<D::Address>>>,
         report: Report,
     },
 }
 
-impl ReceiveCommand {
-    fn cutoffs(&self, host: &WanHost) -> Vec<pulsebeam_link::BindingCutoff> {
-        let cutoff = |tx: &LinkTx<ShardFrame>| {
+impl<D: Delivery> ReceiveCommand<D> {
+    fn cutoffs(&self, host: &WanHost<D>) -> Vec<pulsebeam_link::BindingCutoff> {
+        let cutoff = |tx: &LinkTx<D::Frame>| {
             if host.receive_tx_in_use(tx) {
                 None
             } else {
@@ -152,32 +145,32 @@ impl ReceiveCommand {
 
 type Receipts<T> = Vec<(T, oneshot::Receiver<Option<T>>)>;
 
-pub(super) struct Pending {
+pub(super) struct Pending<D: Delivery> {
     path: Lease,
     report: Report,
-    route: Route,
+    route: Route<D>,
     outcome: Poll<bool>,
 }
 
-enum Route {
-    Live(Box<LiveReceive>, Receipts<LiveNetworkChild>),
-    Repair(Box<PendingRepair>),
+enum Route<D: Delivery> {
+    Live(Box<LiveReceive<D>>, Receipts<LiveNetworkChild<D::Address>>),
+    Repair(Box<PendingRepair<D>>),
 }
 
-struct PendingRepair {
-    route: RepairReceive,
-    receipt: RepairReceipt,
+struct PendingRepair<D: Delivery> {
+    route: RepairReceive<D>,
+    receipt: RepairReceipt<D::Address>,
 }
 
-enum RepairReceipt {
-    Data(RepairChild, oneshot::Receiver<Option<RepairChild>>),
+enum RepairReceipt<A> {
+    Data(RepairChild<A>, oneshot::Receiver<Option<RepairChild<A>>>),
     Media(
-        MediaRepairChild,
-        oneshot::Receiver<Option<MediaRepairChild>>,
+        MediaRepairChild<A>,
+        oneshot::Receiver<Option<MediaRepairChild<A>>>,
     ),
 }
 
-impl RepairReceipt {
+impl<A: Copy + Eq> RepairReceipt<A> {
     fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<bool> {
         match self {
             Self::Data(child, receipt) => poll_receipt(*child, receipt, cx),
@@ -186,7 +179,7 @@ impl RepairReceipt {
     }
 }
 
-impl Route {
+impl<D: Delivery> Route<D> {
     fn ticket(&self) -> Staged<Window> {
         match self {
             Self::Live(route, _) => route.window,
@@ -201,7 +194,7 @@ impl Route {
         }
     }
 
-    fn uses(&self, tx: &LinkTx<ShardFrame>) -> bool {
+    fn uses(&self, tx: &LinkTx<D::Frame>) -> bool {
         match self {
             Self::Live(route, _) => route
                 .destinations
@@ -252,7 +245,7 @@ fn poll_receipt<T: Copy + Eq>(
     }
 }
 
-impl Pending {
+impl<D: Delivery> Pending<D> {
     pub(super) fn expires(&self) -> std::time::Instant {
         self.route.ticket().spec().expires
     }
@@ -272,10 +265,10 @@ impl Pending {
     }
 }
 
-impl WanHost {
+impl<D: Delivery> WanHost<D> {
     /// The transport route becomes usable only after all exact child install
     /// receipts arrive from their shard owners.
-    pub(crate) fn install(&mut self, now: Instant, command: ReceiveCommand) {
+    pub(super) fn install(&mut self, now: Instant, command: ReceiveCommand<D>) {
         self.fence_stale(now);
         let cutoffs = command.cutoffs(self);
         let reject = |report: Report, error| {
@@ -372,7 +365,7 @@ impl WanHost {
         }
     }
 
-    pub(super) fn receive_tx_in_use(&self, tx: &LinkTx<ShardFrame>) -> bool {
+    pub(super) fn receive_tx_in_use(&self, tx: &LinkTx<D::Frame>) -> bool {
         self.receives.values().any(|route| {
             route
                 .destinations
@@ -406,7 +399,7 @@ impl WanHost {
         }
     }
 
-    fn finish_install(&mut self, now: Instant, pending: Pending, acknowledged: bool) {
+    fn finish_install(&mut self, now: Instant, pending: Pending<D>, acknowledged: bool) {
         let Pending { route, report, .. } = pending;
         let ticket = route.ticket();
         let live = match &route {
@@ -442,5 +435,23 @@ impl WanHost {
             route.fence();
             self.driver.retire(ticket);
         }
+    }
+}
+
+impl<D: Delivery> Commands<D> {
+    pub fn install_send(
+        &self,
+        cutoff: pulsebeam_link::BindingCutoff,
+        window: Window,
+        acknowledged: Window,
+        spec: WindowSpec,
+        policy: SendPolicy,
+        parent: Option<SendParent>,
+    ) -> Result<PendingTx, pulsebeam_link::BindError> {
+        let (install, pending) =
+            self.media
+                .request(cutoff, window, acknowledged, spec, policy, parent);
+        self.enqueue(Command::Send(Box::new(install)))?;
+        Ok(pending)
     }
 }

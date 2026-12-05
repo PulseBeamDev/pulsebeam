@@ -1,6 +1,4 @@
-use pulsebeam_core::fabric::Profile;
-use pulsebeam_link::{LinkControl, NetworkClass, NodeRouteKey, PeerRole, SecretCredential};
-use pulsebeam_runtime::time::Duration;
+use pulsebeam_link::{NetworkClass, NetworkPeer, PeerRole, SecretCredential};
 
 use crate::link::{ReverseCodec, host};
 
@@ -48,22 +46,7 @@ async fn provisioned_reverse_and_wan_sockets_cannot_activate_either_carrier() {
         );
         let peer = links.reserve_network_id().unwrap();
         let (_commands, mut lane) = provisioner.open(new, peer, NonZeroU64::MIN, now).unwrap();
-        let Service {
-            socket,
-            mut opens,
-            origin,
-            protected_egress_bps,
-        } = service;
-        let Open {
-            driver,
-            commands,
-            media,
-            ..
-        } = opens.try_recv().ok().unwrap();
-        let mut wan = WanHost::attach(socket, peer, origin, driver, LIMITS.active_windows);
-        wan.commands = Some(commands);
-        wan.egress.inbox = Some(media);
-        wan.egress.protected_egress_bps = protected_egress_bps;
+        let mut wan = WanHost::take_pending(service.0).unwrap();
 
         for _ in 0..64 {
             legacy.poll_at(now).unwrap();
@@ -72,7 +55,7 @@ async fn provisioned_reverse_and_wan_sockets_cannot_activate_either_carrier() {
             }
             assert!(!legacy_lane.is_ready() && !lane.is_ready());
             pulsebeam_runtime::select! {
-                ready = wan.socket.readable() => ready.unwrap(),
+                ready = wan.socket().readable() => ready.unwrap(),
                 ready = legacy.test_socket().readable() => ready.unwrap(),
                 () = pulsebeam_runtime::time::sleep(Duration::from_millis(1)) => {},
             }

@@ -4198,6 +4198,7 @@ dependencies = [
  "pulsebeam-proto",
  "pulsebeam-queue",
  "pulsebeam-runtime",
+ "pulsebeam-udp",
  "serde",
  "serde_json",
  "sha3",

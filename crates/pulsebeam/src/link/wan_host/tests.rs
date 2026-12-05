@@ -1,21 +1,31 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
-use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
-use pulsebeam_link::{Destination as LinkDestination, LinkControl, NodeRouteKey};
+use pulsebeam_core::fabric::{
+    FabricPacket, Header, Profile,
+    wan::{OmissionRun, Window},
+};
+use pulsebeam_fabric::wan::{schedule::PACKETS_PER_FLOW, socket::bind_socket};
+use pulsebeam_link::{
+    Destination as LinkDestination, LinkControl, LinkTime, NetworkId, NodeRouteKey,
+};
 use pulsebeam_runtime::{sync::oneshot, time::Duration};
 
-use pulsebeam_link::wan::Submission;
+use pulsebeam_link::wan::{self, Binding, Direction, Purpose, Submission, WindowSpec};
+
+use super::super::delivery_tag;
 
 use super::*;
+
+pub(crate) type WanHost = fabric::fixture::SocketFixture<ShardDelivery>;
 use crate::{
     entity::{ConnectionId, TrackKind},
     id::ShardId,
     route::{
         NodeRouteAddress, RouteId,
         fabric::{
-            NetworkPacket,
+            LiveNetworkChild, NetworkPacket,
             local::{Emission, RepairFragment, RepairRequest},
-            network_repair::{Demand, RepairRoute},
+            network_repair::{Demand, MediaRepairChild, RepairChild, RepairRoute},
         },
     },
 };
@@ -173,8 +183,8 @@ async fn ready_pair_with_windows(
             return Ok((left, right, control));
         }
         pulsebeam_runtime::select! {
-            ready = left.socket.readable() => ready?,
-            ready = right.socket.readable() => ready?,
+            ready = left.socket().readable() => ready?,
+            ready = right.socket().readable() => ready?,
             () = pulsebeam_runtime::time::sleep(Duration::from_millis(1)) => {},
         }
     }
@@ -187,10 +197,8 @@ pub(crate) async fn live_send_fixture(
     expires: Instant,
 ) -> anyhow::Result<(WanHost, WanHost, LinkControl<ShardFrame>, NetworkId, WanTx)> {
     let (mut sender, receiver, mut control) = ready_pair().await?;
-    let peer = sender.id;
-    let (commands, inbox, media) = command_channel(sender.id);
-    sender.commands = Some(inbox);
-    sender.egress.inbox = Some(media);
+    let peer = sender.id();
+    let commands = sender.enable_commands();
     let cutoff = control
         .reserve_wan_send(peer)
         .map_err(|error| anyhow::anyhow!("reserve fixture WAN send: {error:?}"))?;
@@ -223,9 +231,7 @@ pub(crate) async fn live_send_fixture(
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
     let (mut host, _remote, mut control) = ready_pair_with_windows(4).await.unwrap();
-    let (commands, inbox, media) = command_channel(host.id);
-    host.commands = Some(inbox);
-    host.egress.inbox = Some(media);
+    let commands = host.enable_commands();
     let now = Instant::now();
     let expires = now + Duration::from_millis(500);
     let extension = expires + Duration::from_millis(500);
@@ -246,8 +252,10 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
                        deadline: Instant,
                        repeat: Option<&WanTx>| {
         let window = window(label);
-        let cutoff =
-            repeat.map_or_else(|| control.reserve_wan_send(host.id).unwrap(), WanTx::cutoff);
+        let cutoff = repeat.map_or_else(
+            || control.reserve_wan_send(host.id()).unwrap(),
+            WanTx::cutoff,
+        );
         let live = cutoff.is_live();
         let mut pending = commands
             .install_send(
@@ -284,7 +292,7 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
     };
     let first_rate = 550_000;
     assert!(install(&mut host, 100, 1, now, expires, None).is_none());
-    host.egress.protected_egress_bps = NonZeroU64::new(1_000_000);
+    host.set_protected_egress_bps(NonZeroU64::new(1_000_000));
     let first = install(&mut host, 101, first_rate, now, expires, None).unwrap();
     let second = install(&mut host, 102, 450_000, now, expires, None).unwrap();
     assert!(install(&mut host, 103, 1, now, expires, None).is_none());
@@ -310,12 +318,12 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
         host.protection_funding(now, first_id, window(101), expires, udp + 1)
             .is_none()
     );
-    for _ in 0..egress::PACKETS_PER_FLOW {
+    for _ in 0..PACKETS_PER_FLOW {
         assert!(
             quote(&host, now, udp).is_some(),
             "checking funding does not spend it"
         );
-        host.egress.commit_funding(quote(&host, now, udp).unwrap());
+        host.commit_funding(quote(&host, now, udp).unwrap());
     }
     assert!(
         quote(&host, now, udp).is_none(),
@@ -325,7 +333,7 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
     let sibling = host
         .protection_funding(now, second_id, window(102), expires, udp)
         .unwrap();
-    host.egress.commit_funding(sibling);
+    host.commit_funding(sibling);
     assert!(quote(&host, now, udp).is_none());
 
     assert!(install(&mut host, 101, first_rate, now, expires, Some(&first)).is_none());
@@ -405,14 +413,10 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
 
     let (mut left, mut right, _control) = ready_pair().await.unwrap();
     let (mut onward, mut terminal, mut onward_control) = ready_pair().await.unwrap();
-    let (outbound, outbound_commands, outbound_media) = command_channel(onward.id);
-    onward.commands = Some(outbound_commands);
-    onward.egress.inbox = Some(outbound_media);
-    onward.egress.protected_egress_bps = NonZeroU64::new(1_000_000);
-    let (terminal_commands, inbox, _terminal_media) = command_channel(terminal.id);
-    terminal.commands = Some(inbox);
-    let (commands, inbox, _media) = command_channel(right.id);
-    right.commands = Some(inbox);
+    let outbound = onward.enable_commands();
+    onward.set_protected_egress_bps(NonZeroU64::new(1_000_000));
+    let terminal_commands = terminal.enable_commands();
+    let commands = right.enable_commands();
     let mut now = Instant::now();
     let expires = now + Duration::from_secs(2);
     let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
@@ -427,7 +431,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     right.poll(now).unwrap();
     assert_eq!(warm.installed(now), Some(window));
     assert_eq!(warm.last_media_at(now), None);
-    assert!(right.receives.is_empty());
+    assert_eq!(right.live_receives(), 0);
 
     let duplicate = commands
         .stage_warm_receive(window, authority, expires)
@@ -459,7 +463,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     terminal.poll(now).unwrap();
     assert_eq!(downstream_receive.installed(now), Some(downstream));
     assert_eq!(downstream_receive.last_media_at(now), None);
-    let cutoff = onward_control.reserve_wan_send(onward.id).unwrap();
+    let cutoff = onward_control.reserve_wan_send(onward.id()).unwrap();
     let mut pending = outbound
         .install_send(
             cutoff,
@@ -520,13 +524,13 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         submit_paced(&mut left, &mut now, prepared).await,
         Submission::Accepted { .. }
     ));
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket().readable())
         .await
         .unwrap()
         .unwrap();
     right.poll(now).unwrap();
     assert_eq!(warm.last_media_at(now), Some(now));
-    assert!(right.receives.is_empty());
+    assert_eq!(right.live_receives(), 0);
     pulsebeam_runtime::time::timeout(Duration::from_millis(500), async {
         loop {
             let at = Instant::now();
@@ -540,7 +544,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     })
     .await
     .unwrap();
-    assert!(terminal.receives.is_empty());
+    assert_eq!(terminal.live_receives(), 0);
 
     let mut present = commands.lookup_warm(warm.fence(), position).unwrap();
     let mut skipped = commands.lookup_warm(warm.fence(), position - 1).unwrap();
@@ -556,8 +560,8 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     assert!(!cached.is_live(now));
     assert!(!output.is_live());
     right.poll(expires).unwrap();
-    assert!(!right.warm.contains_key(&ssrc));
-    assert!(right.receives.is_empty());
+    assert!(!right.has_warm_receive(ssrc));
+    assert_eq!(right.live_receives(), 0);
 }
 
 async fn submit_paced(
@@ -597,7 +601,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let cutoff = tx.local_cutoff().unwrap();
     let child = LiveNetworkChild {
         ingress: pulsebeam_link::FabricIngress {
-            association: right.id,
+            association: right.id(),
             key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
             purpose: pulsebeam_link::FabricPurpose::Live,
         },
@@ -663,7 +667,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         submit_paced(&mut left, &mut now, early).await,
         Submission::Accepted { bytes: 1215 }
     ));
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket().readable())
         .await
         .unwrap()
         .unwrap();
@@ -689,7 +693,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         assert!(
             matches!(submit_paced(&mut left, &mut now, prepared).await, Submission::Accepted { bytes } if bytes == sealed_len)
         );
-        pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+        pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket().readable())
             .await
             .unwrap()
             .unwrap();
@@ -713,7 +717,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     );
     assert!(left.prepare(now, sender, start + 3, &oversize).is_err());
     assert_eq!(
-        right.socket.local_addr().ip(),
+        right.socket().local_addr().ip(),
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
     );
     assert_eq!(wan::MAX_DATAGRAM_BYTES + 40 + 8, 1280);
@@ -779,7 +783,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         submit_paced(&mut left, &mut now, prepared).await,
         Submission::Accepted { bytes: 1216 }
     ));
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket().readable())
         .await
         .unwrap()
         .unwrap();
@@ -789,7 +793,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     assert!(matches!(frames.pop().unwrap().packet,
         ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window: bound, position: received, packet, .. } }
         if ingress == repair.ingress() && bound == repair_window && received == position && packet.same_content(&original)));
-    left.driver.retire(repair_send);
+    left.retire(repair_send);
     repair_cutoff.fence();
     right.poll(now).unwrap();
 
@@ -860,7 +864,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let mut frames = Vec::new();
     pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
         while frames.len() < positions.len() {
-            right.socket.readable().await.unwrap();
+            right.socket().readable().await.unwrap();
             right.poll(now).unwrap();
             rx.try_recv_batch(&mut frames, positions.len());
         }
@@ -880,7 +884,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         submit_paced(&mut left, &mut now, queued_old).await,
         Submission::Accepted { .. }
     ));
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket().readable())
         .await
         .unwrap()
         .unwrap();
@@ -910,7 +914,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
         .unwrap();
     let child = LiveNetworkChild {
         ingress: pulsebeam_link::FabricIngress {
-            association: right.id,
+            association: right.id(),
             key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
             purpose: pulsebeam_link::FabricPurpose::Live,
         },
@@ -996,7 +1000,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
             submit_paced(&mut left, &mut now, prepared).await,
             Submission::Accepted { bytes: 1232 }
         ));
-        pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+        pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket().readable())
             .await
             .unwrap()
             .unwrap();
@@ -1044,7 +1048,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     let receiver = ConnectionId::from_bytes([7; 16]);
     let parent = LiveNetworkChild {
         ingress: pulsebeam_link::FabricIngress {
-            association: right.id,
+            association: right.id(),
             key: key(live),
             purpose: pulsebeam_link::FabricPurpose::Live,
         },
@@ -1061,7 +1065,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
         parent: parent.ingress,
         route: RepairRoute {
             ingress: pulsebeam_link::FabricIngress {
-                association: right.id,
+                association: right.id(),
                 key: key(repair),
                 purpose: pulsebeam_link::FabricPurpose::RepairOnly,
             },
@@ -1163,10 +1167,8 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
         purpose: Purpose::Repair { position },
         expires: expires.into_std(),
     };
-    let (commands, inbox, media) = command_channel(left.id);
-    left.commands = Some(inbox);
-    left.egress.inbox = Some(media);
-    let parent_cutoff = control.reserve_wan_send(left.id).unwrap();
+    let commands = left.enable_commands();
+    let parent_cutoff = control.reserve_wan_send(left.id()).unwrap();
     let mut parent_send = commands
         .install_send(
             parent_cutoff.clone(),
@@ -1190,7 +1192,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
         cutoff: parent_cutoff.clone(),
         window: live,
     };
-    let refused = control.reserve_wan_send(left.id).unwrap();
+    let refused = control.reserve_wan_send(left.id()).unwrap();
     let mut send = commands
         .install_send(
             refused.clone(),
@@ -1204,7 +1206,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     left.poll(now).unwrap();
     assert!(matches!(send.poll(), std::task::Poll::Ready(None)));
     assert!(!refused.is_live());
-    let cutoff = control.reserve_wan_send(left.id).unwrap();
+    let cutoff = control.reserve_wan_send(left.id()).unwrap();
     let mut send = commands
         .install_send(
             cutoff,
@@ -1241,7 +1243,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     assert!(sender.try_send(later, expires, position, original.clone()));
     left.poll(later).unwrap();
     let now = later;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket().readable())
         .await
         .unwrap()
         .unwrap();
@@ -1274,7 +1276,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     installed.send(Some(queued_child)).unwrap();
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), fresh);
-    let queued_cutoff = control.reserve_wan_send(left.id).unwrap();
+    let queued_cutoff = control.reserve_wan_send(left.id()).unwrap();
     let mut pending = commands
         .install_send(
             queued_cutoff.clone(),
@@ -1306,3 +1308,5 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     right.poll(now).unwrap();
     assert!(!cutoff.is_live());
 }
+
+mod service;

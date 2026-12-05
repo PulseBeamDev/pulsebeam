@@ -3,10 +3,9 @@ use std::{collections::VecDeque, num::NonZeroU64};
 use pulsebeam_link::BindError;
 use pulsebeam_runtime::sync::{oneshot, watch};
 
-pub(crate) use pulsebeam_fabric::wan::WarmFence as Fence;
+use crate::wan::{WarmFence as Fence, repair::MAX_REPAIR_LIFETIME};
 
 use super::*;
-use crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME;
 
 const CACHE_PACKETS: usize = 64;
 
@@ -15,7 +14,6 @@ enum Status {
     #[default]
     Staging,
     Active {
-        #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
         last_media_at: Option<Instant>,
     },
 }
@@ -23,17 +21,17 @@ enum Status {
 /// Receive-only observation of an exact, controller-authorized window. This
 /// handle owns the observation; dropping it revokes the socket-side window.
 /// An install receipt is not proof of a media packet, or of a decodable frame.
-pub(crate) struct WarmReceive {
+pub struct WarmReceive {
     fence: Fence,
     status: watch::Receiver<Status>,
 }
 
 impl WarmReceive {
-    pub(crate) fn peer(&self) -> NetworkId {
+    pub fn peer(&self) -> NetworkId {
         self.fence.peer()
     }
 
-    pub(crate) fn fence(&self) -> Fence {
+    pub fn fence(&self) -> Fence {
         self.fence.clone()
     }
 
@@ -47,23 +45,22 @@ impl WarmReceive {
         Some(*self.status.borrow())
     }
 
-    pub(crate) fn available(&self, now: Instant) -> bool {
+    pub fn available(&self, now: Instant) -> bool {
         self.status(now).is_some()
     }
 
-    pub(crate) fn installed(&self, now: Instant) -> Option<Window> {
+    pub fn installed(&self, now: Instant) -> Option<Window> {
         matches!(self.status(now), Some(Status::Active { .. })).then_some(self.fence.window())
     }
 
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    pub(crate) fn last_media_at(&self, now: Instant) -> Option<Instant> {
+    pub fn last_media_at(&self, now: Instant) -> Option<Instant> {
         match self.status(now)? {
             Status::Active { last_media_at } => last_media_at,
             Status::Staging => None,
         }
     }
 
-    pub(crate) fn renew(&self, now: Instant, expires: Instant) -> bool {
+    pub fn renew(&self, now: Instant, expires: Instant) -> bool {
         self.installed(now).is_some()
             && self
                 .fence
@@ -78,32 +75,32 @@ impl Drop for WarmReceive {
     }
 }
 
-pub(crate) struct Install {
+pub(super) struct Install {
     fence: Fence,
     status: watch::Sender<Status>,
 }
 
-pub(crate) struct Forward {
+pub(super) struct Forward {
     fence: Fence,
     output: WanTx,
 }
 
-pub(crate) struct Lookup {
+pub(super) struct Lookup {
     fence: Fence,
     position: u64,
     reply: oneshot::Sender<Option<CachedPacket>>,
 }
 
 #[derive(Clone)]
-pub(crate) struct CachedPacket {
+pub struct CachedPacket {
     fence: Fence,
-    pub(crate) position: u64,
-    pub(crate) packet: OwnedPacket,
-    pub(crate) expires: Instant,
+    pub position: u64,
+    pub packet: OwnedPacket,
+    pub expires: Instant,
 }
 
 impl CachedPacket {
-    pub(crate) fn is_live(&self, now: Instant) -> bool {
+    pub fn is_live(&self, now: Instant) -> bool {
         self.fence.is_live() && now < self.expires && now.into_std() < self.fence.expires()
     }
 }
@@ -132,7 +129,6 @@ impl Active {
     ) {
         if self.live(now) {
             self.status.send_replace(Status::Active {
-                #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
                 last_media_at: Some(now),
             });
             let (packet, omitted) = image.packet;
@@ -160,7 +156,7 @@ impl Active {
                 }
                 let expiry = Instant::from_std(image.expires);
                 let deadline = now
-                    .checked_add(crate::route::fabric::local::MAX_AGE)
+                    .checked_add(super::super::live::MAX_AGE)
                     .map_or(expiry, |fresh| fresh.min(expiry));
                 let omitted = omitted
                     .filter(|&run| output.accommodates_omission(image.position, &packet, run));
@@ -176,8 +172,8 @@ impl Drop for Active {
     }
 }
 
-impl Commands {
-    pub(crate) fn lookup_warm(
+impl<D: Delivery> Commands<D> {
+    pub fn lookup_warm(
         &self,
         fence: Fence,
         position: u64,
@@ -186,7 +182,7 @@ impl Commands {
             return None;
         }
         let (reply, result) = oneshot::channel();
-        self.try_send(Command::LookupWarm(Lookup {
+        self.enqueue(Command::LookupWarm(Lookup {
             fence,
             position,
             reply,
@@ -197,7 +193,7 @@ impl Commands {
 
     /// The caller must validate the signed source permit and exact path before
     /// staging. The host binds the result to its own current association lease.
-    pub(crate) fn stage_warm_receive(
+    pub fn stage_warm_receive(
         &self,
         window: Window,
         authority: NonZeroU64,
@@ -205,7 +201,7 @@ impl Commands {
     ) -> Result<WarmReceive, BindError> {
         let fence = Fence::new(self.peer(), window, authority, expires.into_std());
         let (status, updates) = watch::channel(Status::Staging);
-        self.try_send(Command::Warm(Install {
+        self.enqueue(Command::Warm(Install {
             fence: fence.clone(),
             status,
         }))?;
@@ -215,18 +211,18 @@ impl Commands {
         })
     }
 
-    pub(crate) fn forward_warm(&self, input: &WarmReceive, output: WanTx) -> Result<(), BindError> {
+    pub fn forward_warm(&self, input: &WarmReceive, output: WanTx) -> Result<(), BindError> {
         if input.peer() != self.peer() || !output.has_warm_parent(&input.fence) {
             return Err(BindError::Closed);
         }
-        self.try_send(Command::ForwardWarm(Box::new(Forward {
+        self.enqueue(Command::ForwardWarm(Box::new(Forward {
             fence: input.fence(),
             output,
         })))
     }
 }
 
-impl WanHost {
+impl<D: Delivery> WanHost<D> {
     pub(super) fn install_warm(&mut self, now: Instant, install: Install) -> Result<(), Error> {
         let Install { fence, status } = install;
         let window = fence.window();
@@ -261,7 +257,6 @@ impl WanHost {
             return Err(error.into());
         }
         status.send_replace(Status::Active {
-            #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
             last_media_at: None,
         });
         self.warm.insert(

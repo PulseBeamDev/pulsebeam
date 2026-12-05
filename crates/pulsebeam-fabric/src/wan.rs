@@ -25,6 +25,7 @@ mod protection;
 pub mod relay;
 pub mod repair;
 pub mod schedule;
+pub mod service;
 pub mod socket;
 
 pub type OwnedPacket = FabricPacket<Box<[u8]>>;
