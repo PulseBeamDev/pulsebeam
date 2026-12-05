@@ -346,6 +346,7 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     pinned
         .send(PinnedStart {
             id: 8,
+            service_type: "fixture",
             ready,
             slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             factory: Box::new(move |_| {

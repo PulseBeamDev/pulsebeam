@@ -866,14 +866,12 @@ impl FabricRtpFixture {
         let now = Instant::now();
         let shard = ShardId::new(0);
         let (_, updates) = crate::shard_update::new_shard_update(shard);
-        let media = WorkerMedia::default();
-        let mut core = ShardCore::with_media(
+        let mut core = ShardCore::new(
             shard,
             8,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
             updates,
-            media,
         );
         let execution = &mut core.execution;
         let publisher_id = publisher.connection_id;
@@ -931,14 +929,12 @@ impl FabricRtpFixture {
         use crate::route::fabric::RtpSourceEncoding;
         let shard = ShardId::new(0);
         let (_writer, updates) = crate::shard_update::new_shard_update(shard);
-        let media = WorkerMedia::default();
-        let mut core = ShardCore::with_media(
+        let mut core = ShardCore::new(
             shard,
             8,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
             updates,
-            media,
         );
         core.execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(
             now,
@@ -2623,8 +2619,8 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     let (_origin_writer, origin_updates) = crate::shard_update::new_shard_update(origin);
     let (mut writer, updates) = crate::shard_update::new_shard_update(shard);
     let mut producer_core =
-        ShardCore::with_media(origin, 8, 2, anchor, origin_updates, media.clone());
-    let mut receiver_core = ShardCore::with_media(shard, 8, 2, anchor, updates, media.clone());
+        ShardCore::fixture_with_media(origin, 8, anchor, origin_updates, media.clone());
+    let mut receiver_core = ShardCore::fixture_with_media(shard, 8, anchor, updates, media.clone());
     let producer = &mut producer_core.execution;
     let execution = &mut receiver_core.execution;
     let (publisher_id, _, publisher) = participant(producer, 1, "publisher");

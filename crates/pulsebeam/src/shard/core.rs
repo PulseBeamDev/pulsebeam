@@ -660,7 +660,24 @@ impl ShardCore {
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
     ) -> Self {
         debug_assert!(shard_count > 0);
-        let mut core = Self::with_media(shard_id.into(), wall, update_rx, Default::default());
+        Self::fixture_with_media(
+            shard_id.into(),
+            max_gso_segments,
+            wall,
+            update_rx,
+            Default::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn fixture_with_media(
+        shard_id: crate::id::ShardId,
+        max_gso_segments: usize,
+        wall: WallAnchor,
+        update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
+        media: pulsebeam_fabric::media::worker::WorkerMedia,
+    ) -> Self {
+        let mut core = Self::with_media(shard_id, wall, update_rx, media);
         core.execution.registry.fixture_gso_segments = max_gso_segments;
         core
     }
