@@ -13,7 +13,7 @@ WITNESSES = (
     "shard_update::tests::queued_generations_remain_in_order",
     "shard::core::wrong_owner_tests::route_retirement_waits_for_all_receiver_withdrawals",
     "shard::core::wrong_owner_tests::replacement_waits_for_exact_receiver_withdrawal",
-    "shard::core::wrong_owner_tests::network_reverse_requires_the_exact_receive_owner",
+    "shard::core::wrong_owner_tests::local_reverse_requires_the_exact_receive_owner",
     "shard::core::fabric_tests::exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff",
     "shard::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
     "shard::core::fabric_tests::wan_child_receipt_requires_membership_or_transit_and_exact_window",

@@ -9070,11 +9070,8 @@ mod wrong_owner_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn network_reverse_requires_the_exact_receive_owner() {
-        use crate::shard_update::{
-            LinkRouteAttempt, LinkRouteSpec, LocalFeedbackUpdate, NetworkReverseChange,
-            NetworkReverseUpdate,
-        };
+    async fn local_reverse_requires_the_exact_receive_owner() {
+        use crate::shard_update::{LinkRouteAttempt, LinkRouteSpec, LocalFeedbackUpdate};
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
         let origin = Instant::now();
@@ -9090,7 +9087,7 @@ mod wrong_owner_tests {
         let handle = core.execution.runtime.install_track(publication_id, None);
         let mut control =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        use pulsebeam_link::{Destination, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
+        use pulsebeam_link::Destination;
         let (port, _rx) = control.create_port().unwrap();
         let attempt = LinkRouteAttempt { shard, serial: 1 };
         let spec = LinkRouteSpec {
@@ -9110,30 +9107,6 @@ mod wrong_owner_tests {
             .unwrap();
         let local = crate::shard_update::CompiledRoute {
             address,
-            tx,
-            clock_origin: origin,
-        };
-        let credential = SecretCredential::generate().unwrap();
-        let peer = control
-            .open_network(
-                NetworkPeer {
-                    endpoint: "127.0.0.1:17001".parse().unwrap(),
-                    expected_peer: credential.fingerprint(),
-                    credential,
-                    role: PeerRole::Initiator,
-                    class: NetworkClass::Wan,
-                },
-                crate::link::ReverseCodec,
-            )
-            .unwrap();
-        let (_, tx) = control
-            .bind_send(Destination::Network {
-                peer,
-                address: pulsebeam_link::NodeRouteKey::from_bytes([1, 0, 0, 0]),
-            })
-            .unwrap();
-        let reverse = crate::shard_update::CompiledRoute {
-            address: crate::route::NodeRouteAddress::new(crate::route::RouteId::from_raw(0), 0),
             tx,
             clock_origin: origin,
         };
@@ -9157,69 +9130,6 @@ mod wrong_owner_tests {
             .runtime
             .update_local_feedback(&local_feedback(Some(local.clone())));
         assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
-        let install_reverse = |owner| NetworkReverseUpdate {
-            owner,
-            change: NetworkReverseChange::Install(reverse.clone()),
-        };
-        writer.stage_network_feedback(2, install_reverse(stale));
-        writer.publish().unwrap();
-        assert_eq!(core.apply_updates(1), 1);
-        assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
-
-        writer.stage_network_feedback(3, install_reverse(address));
-        writer.stage_network_feedback(
-            3,
-            NetworkReverseUpdate {
-                owner: address,
-                change: NetworkReverseChange::Withdraw(local.clone()),
-            },
-        );
-        writer.publish().unwrap();
-        assert_eq!(core.apply_updates(1), 1);
-        core.execution
-            .apply_receiver_update(&crate::shard_update::ReceiverUpdate {
-                source: core.execution.runtime.fixture_source(publication_id),
-                receiver_changes: vec![],
-                remote_demand_change: Some(true),
-            });
-        assert_eq!(
-            core.execution.runtime.feedback_route(handle),
-            Some(&reverse)
-        );
-        writer.stage_network_feedback(
-            4,
-            NetworkReverseUpdate {
-                owner: address,
-                change: NetworkReverseChange::Withdraw(reverse.clone()),
-            },
-        );
-        let mut retired = writer.stage_link_route_cutoff(4, attempt, Vec::new());
-        writer.publish().unwrap();
-        assert_eq!(core.apply_updates(1), 1);
-        assert_eq!(retired.try_recv(), Ok(attempt));
-        assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
-
-        let mut mirror = writer.stage_link_route_install(
-            5,
-            LinkRouteSpec {
-                attempt: LinkRouteAttempt { shard, serial: 2 },
-                publication: publication_id,
-                kind: crate::link::ReceiveKind::Forward,
-            },
-        );
-        writer.stage_network_feedback(5, install_reverse(address));
-        writer.publish().unwrap();
-        assert_eq!(core.apply_updates(1), 1);
-        assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
-
-        let mirror = mirror.try_recv().unwrap().address;
-        writer.stage_network_feedback(6, install_reverse(mirror));
-        writer.publish().unwrap();
-        assert_eq!(core.apply_updates(1), 1);
-        assert_eq!(
-            core.execution.runtime.feedback_route(handle),
-            Some(&reverse)
-        );
     }
 
     #[cfg(debug_assertions)]

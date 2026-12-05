@@ -899,21 +899,11 @@ mod tests {
 
     #[test]
     fn media_loss_does_not_transfer_authority_and_closed_control_cannot_replay() {
-        use pulsebeam_link::{
-            LinkControl, LinkTime, NetworkClass, NetworkPeer, PeerRole, SecretCredential,
-        };
+        use pulsebeam_link::{LinkControl, LinkTime};
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
-        let mut link = LinkControl::new(|| LinkTime(0)).unwrap();
-        let peer = NetworkPeer {
-            endpoint: "127.0.0.1:4000".parse().unwrap(),
-            credential: SecretCredential::generate().unwrap(),
-            expected_peer: SecretCredential::generate().unwrap().fingerprint(),
-            role: PeerRole::Initiator,
-            class: NetworkClass::Lan,
-        };
-        let codec = || crate::link::ReverseCodec;
-        let network = link.open_network(peer.clone(), codec()).unwrap();
+        let mut link = LinkControl::<()>::new(|| LinkTime(0)).unwrap();
+        let network = link.reserve_network_id().unwrap();
         let mut view = Observations::new(2, 1, 2);
         let remote = NodeId::new();
         let alice = endpoint("alice");
@@ -955,7 +945,7 @@ mod tests {
         view.close(session).unwrap();
         assert_eq!(view.highest(alice, now, |_| true), Some(weaker));
         assert_eq!(install(&mut view, session, 3), Err(Error::Stale));
-        let next_network = link.open_network(peer, codec()).unwrap();
+        let next_network = link.reserve_network_id().unwrap();
         let next_session = view.open(remote, revision(1), Some(next_network)).unwrap();
         assert_eq!(install(&mut view, next_session, 2), Err(Error::Stale));
         install(&mut view, next_session, 3).unwrap();

@@ -33,7 +33,7 @@ async fn border_media_network_cannot_back_an_ownership_session() {
     let origin = Instant::now();
     let control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
     let mut links = Links::new(control, Vec::new(), origin);
-    let (_host, provisioner) = wan_host::Service::bind("[::1]:0".parse().unwrap(), origin, None)
+    let (_host, provisioner) = wan_host::bind("[::1]:0".parse().unwrap(), origin, None)
         .await
         .unwrap();
     let network = links.reserve_wan_peer().unwrap();
@@ -68,10 +68,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (port, mut mailbox) = control.create_port().unwrap();
     let mut links = Links::new(control, vec![port], origin);
     let address = "127.0.0.1:0".parse().unwrap();
-    let (sender_host, sender) = wan_host::Service::bind(address, origin, None)
+    let (sender_host, sender) = wan_host::bind(address, origin, None)
         .await
         .unwrap();
-    let (receiver_host, provisioner) = wan_host::Service::bind(address, origin, None)
+    let (receiver_host, provisioner) = wan_host::bind(address, origin, None)
         .await
         .unwrap();
     let left = SecretCredential::generate().unwrap();

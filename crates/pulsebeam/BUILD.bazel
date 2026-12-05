@@ -909,7 +909,6 @@ rust_test(
         "warm_receive_relays_authenticated_media_without_installing_a_shard_route",
         "omission_metadata_requires_explicit_selection_on_the_live_window",
         "sparse_repair_requires_exact_receipt_and_live_parent",
-        "provisioned_reverse_and_wan_sockets_cannot_activate_either_carrier",
         "wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
         "regional_control_is_ready_before_pinned_wan_media_delivery",
         "filtered_fabric_dd_switch_on_installed_fid_and_nonfragmenting_socket",

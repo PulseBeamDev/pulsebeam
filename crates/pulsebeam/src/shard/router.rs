@@ -602,7 +602,6 @@ struct TrackRuntime {
     publisher: crate::entity::ConnectionId,
     origin: Option<ParticipantHandle>,
     local_feedback: Option<Box<LocalFeedback>>,
-    network_feedback: Option<crate::shard_update::CompiledRoute>,
     wan_transit: Option<NodeRouteAddress>,
     edge_mirror: bool,
     remote_receiver_demand: bool,
@@ -5117,7 +5116,6 @@ impl ShardRuntime {
             publisher,
             origin,
             local_feedback: None,
-            network_feedback: None,
             wan_transit: None,
             edge_mirror: false,
             remote_receiver_demand: false,
@@ -5167,36 +5165,8 @@ impl ShardRuntime {
         let now = Instant::now();
         for (expires, packet) in std::mem::take(&mut feedback.pending) {
             if now < expires {
-                Self::send_reverse(track.network_feedback.as_ref().unwrap_or(route), packet);
+                Self::send_reverse(route, packet);
             }
-        }
-    }
-
-    pub(super) fn update_network_feedback(
-        &mut self,
-        update: &crate::shard_update::NetworkReverseUpdate,
-    ) {
-        use crate::{route::RouteAction, shard_update::NetworkReverseChange};
-        let Some(RouteAction::Reverse { target } | RouteAction::Forward { target }) =
-            self.routes.resolve(update.owner)
-        else {
-            return;
-        };
-        let Some(track) = self.tracks.get_mut(target) else {
-            return;
-        };
-        match &update.change {
-            NetworkReverseChange::Install(route)
-                if route.tx.local_delivery_tag().is_none() && route.tx.is_live() =>
-            {
-                track.network_feedback = Some(route.clone());
-            }
-            NetworkReverseChange::Withdraw(route)
-                if track.network_feedback.as_ref() == Some(route) =>
-            {
-                track.network_feedback = None;
-            }
-            _ => {}
         }
     }
 
@@ -5206,20 +5176,13 @@ impl ShardRuntime {
         track: TrackHandle,
     ) -> Option<&crate::shard_update::CompiledRoute> {
         let track = self.tracks.get(track)?;
-        track
-            .network_feedback
-            .as_ref()
-            .or_else(|| track.local_feedback.as_ref()?.route.as_ref())
+        track.local_feedback.as_ref()?.route.as_ref()
     }
 
     pub fn route_reverse(&mut self, track: TrackHandle, packet: ReversePacket, now: Instant) {
         let Some(track) = self.tracks.get_mut(track) else {
             return;
         };
-        if let Some(route) = &track.network_feedback {
-            Self::send_reverse(route, packet);
-            return;
-        }
         let Some(local) = &mut track.local_feedback else {
             return;
         };

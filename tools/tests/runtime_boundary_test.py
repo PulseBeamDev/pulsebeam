@@ -132,6 +132,21 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("poll_inline_rtc", worker)
         self.assertNotIn("bind_inline_udp", worker)
 
+    def test_nodes_use_only_admitted_fabric_wan_hosts(self):
+        app = CRATES / "pulsebeam" / "src"
+        node = (app / "node.rs").read_text()
+        link = (app / "link/mod.rs").read_text()
+        adapter = (app / "link/wan_host.rs").read_text()
+        for retired in ("mod host;", "mod codec;", "ReverseCodec"):
+            self.assertNotIn(retired, link)
+        for retired in ("SocketHost", "link_listen", "with_link_listener", "with_link_control"):
+            self.assertNotIn(retired, node)
+        self.assertIn("wan_host::bind(", node)
+        self.assertIn("fabric::Service::bind(", adapter)
+        self.assertNotIn("struct Service", adapter)
+        self.assertIn("add_enrolled_border", node)
+        self.assertIn("add_enrolled_ownership_peer", node)
+
     def test_workspace_does_not_resolve_retired_noq_backend(self):
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         noq = [pkg["name"] for pkg in lock["package"]

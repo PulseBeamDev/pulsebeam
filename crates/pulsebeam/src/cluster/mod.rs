@@ -14,6 +14,8 @@ pub(crate) mod regional;
 
 pub(crate) use pulsebeam_fabric::regional::frames::REGIONAL_FRAME_BYTES;
 
+pub(crate) const MAX_ACTIVE_PEER_LANES: usize = 64;
+
 pub use config::{
     EnrolledPeer, Options, ProvisionedPeer, RegionalControlConfig, ServerConfig, Topology,
 };

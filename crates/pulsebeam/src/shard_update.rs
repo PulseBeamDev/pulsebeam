@@ -33,18 +33,6 @@ pub(crate) struct LocalFeedbackUpdate {
     pub route: Option<CompiledRoute>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum NetworkReverseChange {
-    Install(CompiledRoute),
-    Withdraw(CompiledRoute),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct NetworkReverseUpdate {
-    pub owner: NodeRouteAddress,
-    pub change: NetworkReverseChange,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiverChange {
     Install(ConnectionId),
@@ -138,7 +126,6 @@ pub(crate) enum LinkRouteChange {
     Cutoff {
         receipt: LinkRouteCutoff,
         bindings: Vec<pulsebeam_link::BindingCutoff>,
-        reverse: Option<Box<NetworkReverseUpdate>>,
     },
 }
 
@@ -147,14 +134,7 @@ impl LinkRouteChange {
         match self {
             Self::Install { target, .. } => target.attempt.shard == shard,
             Self::Transit { attempt, .. } => attempt.shard == shard,
-            Self::Cutoff {
-                receipt, reverse, ..
-            } => {
-                receipt.target.shard == shard
-                    && reverse
-                        .as_ref()
-                        .is_none_or(|update| update.owner.shard() == shard)
-            }
+            Self::Cutoff { receipt, .. } => receipt.target.shard == shard,
         }
     }
 }
@@ -364,7 +344,6 @@ pub(crate) struct ShardUpdate {
     pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
     pub local_feedback: Vec<LocalFeedbackUpdate>,
-    pub network_feedback: Vec<NetworkReverseUpdate>,
     pub data_expectations: Vec<ObserveNetworkDataExpectation>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub publisher_interests: Vec<PublisherInterest>,
@@ -391,7 +370,6 @@ impl ShardUpdate {
             worker_media_retirements: Vec::new(),
             receiver_updates: Vec::new(),
             local_feedback: Vec::new(),
-            network_feedback: Vec::new(),
             data_expectations: Vec::new(),
             publisher_observations: Vec::new(),
             publisher_interests: Vec::new(),
@@ -415,7 +393,6 @@ impl ShardUpdate {
             && self.worker_media_retirements.is_empty()
             && self.receiver_updates.is_empty()
             && self.local_feedback.is_empty()
-            && self.network_feedback.is_empty()
             && self.data_expectations.is_empty()
             && self.publisher_observations.is_empty()
             && self.publisher_interests.is_empty()
@@ -456,10 +433,6 @@ impl ShardUpdate {
                 .transport_cutoffs
                 .iter()
                 .all(|cutoff| cutoff.target.transport.shard() == shard)
-            && self
-                .network_feedback
-                .iter()
-                .all(|feedback| feedback.owner.shard() == shard)
             && self
                 .link_routes
                 .iter()
@@ -508,20 +481,6 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("local feedback must target its shard generation");
         }
         commit.local_feedback.push(feedback);
-    }
-
-    pub(crate) fn stage_network_feedback(
-        &mut self,
-        generation: u64,
-        feedback: NetworkReverseUpdate,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || feedback.owner.shard() != self.shard {
-            pulsebeam_runtime::fatal!("network feedback must target its shard generation");
-        }
-        commit.network_feedback.push(feedback);
     }
 
     pub(crate) fn stage_publisher_interest(
@@ -780,22 +739,11 @@ impl ShardUpdateWriter {
         receipt
     }
 
-    #[cfg(test)]
     pub(crate) fn stage_link_route_cutoff(
         &mut self,
         generation: u64,
         target: LinkRouteAttempt,
         bindings: Vec<pulsebeam_link::BindingCutoff>,
-    ) -> oneshot::Receiver<LinkRouteAttempt> {
-        self.stage_link_route_retirement(generation, target, bindings, None)
-    }
-
-    pub(crate) fn stage_link_route_retirement(
-        &mut self,
-        generation: u64,
-        target: LinkRouteAttempt,
-        bindings: Vec<pulsebeam_link::BindingCutoff>,
-        reverse: Option<NetworkReverseUpdate>,
     ) -> oneshot::Receiver<LinkRouteAttempt> {
         let commit = self
             .staged
@@ -807,7 +755,6 @@ impl ShardUpdateWriter {
         commit.link_routes.push(LinkRouteChange::Cutoff {
             receipt: LinkRouteCutoff { target, applied },
             bindings,
-            reverse: reverse.map(Box::new),
         });
         receipt
     }

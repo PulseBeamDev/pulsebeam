@@ -194,10 +194,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     use crate::route::LinkRouteAttempt;
     use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
     use crate::shard_update::{LinkRouteSpec, new_shard_update};
-    use pulsebeam_link::{
-        DeliveryTag, FabricIngress, LinkControl, LinkTime, NetworkClass, NetworkPeer, NodeRouteKey,
-        PeerRole, SecretCredential,
-    };
+    use pulsebeam_link::{FabricIngress, LinkControl, LinkTime, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -231,27 +228,10 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     assert_eq!(installed.target, target);
     let destination = installed.address;
     let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
-    let credential = SecretCredential::generate().unwrap();
-    let association = link
-        .open_network(
-            NetworkPeer {
-                endpoint: "127.0.0.1:17001".parse().unwrap(),
-                expected_peer: credential.fingerprint(),
-                credential,
-                role: PeerRole::Initiator,
-                class: NetworkClass::Wan,
-            },
-            crate::link::ReverseCodec,
-        )
-        .unwrap();
-    let (port, _receiver) = link.create_port().unwrap();
-    let (binding, _) = link
-        .bind_receive(association, &[(port, DeliveryTag::from_raw(1))])
-        .unwrap();
-    let (adjacent, _) = link
-        .bind_receive(association, &[(port, DeliveryTag::from_raw(1))])
-        .unwrap();
-    let lifetime = || link.receive_port_cutoff(binding, port).unwrap();
+    let association = link.reserve_network_id().unwrap();
+    let binding = link.reserve_wan_send(association).unwrap();
+    let adjacent = link.reserve_wan_send(association).unwrap();
+    let lifetime = || binding.clone();
     let window = pulsebeam_core::fabric::wan::Window::new(
         Profile::Opus,
         1 << 32,
@@ -424,11 +404,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         )
         .unwrap(),
     };
-    let mut receipt = prepare(
-        writer.published_through(),
-        next,
-        link.receive_port_cutoff(adjacent, port).unwrap(),
-    );
+    let mut receipt = prepare(writer.published_through(), next, adjacent.clone());
     assert_eq!(
         core.execution.runtime.offer_live_network(
             destination,
@@ -483,11 +459,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
 
     let mut retired = writer.stage_link_route_cutoff(5, target.attempt, Vec::new());
     assert_eq!(writer.publish(), Some(5));
-    let mut delayed = prepare(
-        writer.published_through(),
-        next,
-        link.receive_port_cutoff(adjacent, port).unwrap(),
-    );
+    let mut delayed = prepare(writer.published_through(), next, adjacent.clone());
     owner_requests.drain(&mut core);
     assert!(delayed.try_recv().is_err());
     assert_eq!(core.apply_updates(1), 1);
@@ -528,15 +500,12 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     );
     assert!(core.execution.runtime.receivers(track).is_empty());
 
-    let (transit_binding, _) = link
-        .bind_receive(association, &[(port, DeliveryTag::from_raw(1))])
-        .unwrap();
+    let cutoff = link.reserve_wan_send(association).unwrap();
     let child = LiveNetworkChild {
         destination,
         publication: transit.publication,
         ..child
     };
-    let cutoff = link.receive_port_cutoff(transit_binding, port).unwrap();
     let mut rejected = prepare(
         writer.published_through(),
         LiveNetworkChild {

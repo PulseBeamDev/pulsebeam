@@ -84,22 +84,6 @@ pub(crate) struct RelayNode {
     pub(crate) incarnation: u64,
 }
 
-impl RelayNode {
-    pub(crate) fn ephemeral() -> Self {
-        Self {
-            node: NodeId::new(),
-            incarnation: 1,
-        }
-    }
-
-    pub(crate) fn unknown_label(self, peer: Option<NodeId>, link: NetworkId, label: NodeRouteKey) {
-        tracing::info!(target: "pulsebeam::incident::unattributed", event = "relay_unknown_label",
-            node = %self.node, incarnation = self.incarnation,
-            peer = peer.as_ref().map(tracing::field::display), epoch = link.epoch(),
-            label = u32::from_be_bytes(label.to_bytes()));
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct RelayEvidence {
     pub(crate) local: RelayNode,

@@ -1308,5 +1308,3 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     right.poll(now).unwrap();
     assert!(!cutoff.is_live());
 }
-
-mod service;

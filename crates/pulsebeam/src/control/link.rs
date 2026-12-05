@@ -10,11 +10,11 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::link::ReceiveKind;
 use crate::route::fabric::local::Emission;
-use crate::route::{NodeRouteAddress, RouteId};
+use crate::route::NodeRouteAddress;
 use crate::shard::worker::ShardFrame;
 use crate::shard_update::{
     CompiledRoute, InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, LocalFeedbackUpdate,
-    NetworkReverseChange, NetworkReverseUpdate, PublicationSource, ShardUpdateWriter,
+    PublicationSource, ShardUpdateWriter,
 };
 pub(super) mod wan;
 
@@ -23,22 +23,6 @@ use crate::{
     id::ShardId,
     log::{RelayEvidence, RelayNode},
 };
-
-struct SendBranch {
-    binding: BindingId,
-    peer: pulsebeam_link::NetworkId,
-    owner: NodeRouteAddress,
-    route: CompiledRoute,
-}
-
-impl SendBranch {
-    fn withdrawal(&self) -> NetworkReverseUpdate {
-        NetworkReverseUpdate {
-            owner: self.owner,
-            change: NetworkReverseChange::Withdraw(self.route.clone()),
-        }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct RouteScope {
@@ -180,38 +164,7 @@ pub(super) struct LiveReceiveSpec {
 type IngressRoutes =
     HashMap<NetworkId, HashMap<(ProjectRoomKey, PublicationKey), BTreeSet<NodeRouteAddress>>>;
 
-struct ReceiveBranch {
-    peer: NetworkId,
-    addresses: Vec<NodeRouteAddress>,
-    live: usize,
-    evidence: Option<RelayEvidence>,
-}
-
-impl ReceiveBranch {
-    fn record(&self, event: &'static str, destinations: usize) {
-        if let Some(evidence) = self.evidence {
-            evidence.record(event, destinations);
-        }
-    }
-}
-
-enum Retirement {
-    Binding(BindingId),
-    ReceivePort(BindingId, PortId),
-}
-
-impl Retirement {
-    fn binding(&self) -> Option<BindingId> {
-        match *self {
-            Self::Binding(binding) | Self::ReceivePort(binding, _) => Some(binding),
-        }
-    }
-}
-
-enum RetirementReceipt {
-    Bindings(oneshot::Receiver<()>),
-    Route(LinkRouteAttempt, oneshot::Receiver<LinkRouteAttempt>),
-}
+struct RetirementReceipt(LinkRouteAttempt, oneshot::Receiver<LinkRouteAttempt>);
 
 impl RetirementReceipt {
     fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<bool> {
@@ -228,23 +181,20 @@ impl RetirementReceipt {
                 },
             }
         }
-        match self {
-            Self::Bindings(rx) => received(rx, cx).map(|ack| ack.is_some()),
-            Self::Route(target, rx) => received(rx, cx).map(|address| address == Some(*target)),
-        }
+        received(&mut self.1, cx).map(|attempt| attempt == Some(self.0))
     }
 }
 
 struct PendingRetirement {
-    actions: Vec<Retirement>,
+    binding: BindingId,
     receipt: RetirementReceipt,
     confirmed: Option<bool>,
 }
 
 impl PendingRetirement {
-    fn new(actions: Vec<Retirement>, receipt: RetirementReceipt) -> Self {
+    fn new(binding: BindingId, receipt: RetirementReceipt) -> Self {
         Self {
-            actions,
+            binding,
             receipt,
             confirmed: None,
         }
@@ -262,9 +212,7 @@ impl PendingRetirement {
 
 pub(super) struct Links {
     control: LinkControl<ShardFrame>,
-    host: Option<pulsebeam_queue::Sender<crate::link::host::Command>>,
     wan: HashMap<NetworkId, wan::WanPeer>,
-    peers: HashMap<NetworkId, std::net::SocketAddr>,
     peer_ids: HashMap<NetworkId, NodeId>,
     node: Option<RelayNode>,
     ports: Vec<PortId>,
@@ -274,11 +222,9 @@ pub(super) struct Links {
     feedback_pending: HashMap<LinkRouteAttempt, BTreeMap<ShardId, PublicationSource>>,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
     ingress_routes: IngressRoutes,
-    sends: Vec<SendBranch>,
     addresses: HashMap<LinkRouteAttempt, NodeRouteAddress>,
     route_actions: HashMap<NodeRouteAddress, ReceiveAction>,
     installations: HashMap<LinkRouteAttempt, PendingInstallation>,
-    receives: HashMap<BindingId, ReceiveBranch>,
     retirements: Vec<PendingRetirement>,
 }
 
@@ -290,9 +236,7 @@ impl Links {
     ) -> Self {
         Self {
             control,
-            host: None,
             wan: HashMap::new(),
-            peers: HashMap::new(),
             peer_ids: HashMap::new(),
             node: None,
             ports,
@@ -302,17 +246,11 @@ impl Links {
             feedback_pending: HashMap::new(),
             routes: HashMap::new(),
             ingress_routes: IngressRoutes::new(),
-            sends: Vec::new(),
             addresses: HashMap::new(),
             route_actions: HashMap::new(),
             installations: HashMap::new(),
-            receives: HashMap::new(),
             retirements: Vec::new(),
         }
-    }
-
-    pub(super) fn set_host(&mut self, host: pulsebeam_queue::Sender<crate::link::host::Command>) {
-        self.host = Some(host);
     }
 
     pub(super) fn set_node(&mut self, node: RelayNode) {
@@ -323,222 +261,22 @@ impl Links {
         self.peer_ids.insert(link, node);
     }
 
-    pub(super) fn inspect(
-        &self,
-        reply: oneshot::Sender<Result<crate::link::HostHealth, pulsebeam_link::LinkError>>,
-    ) {
-        let Some(host) = &self.host else {
-            let _ = reply.send(Err(pulsebeam_link::LinkError::Closed));
-            return;
-        };
-        if let Err(error) = host.try_send(crate::link::host::Command::Inspect(reply)) {
-            let (failure, command) = match error {
-                pulsebeam_queue::TrySendError::Full(command) => {
-                    (pulsebeam_link::LinkError::Capacity, command)
-                }
-                pulsebeam_queue::TrySendError::Closed(command) => {
-                    (pulsebeam_link::LinkError::Closed, command)
-                }
-            };
-            if let crate::link::host::Command::Inspect(reply) = command {
-                let _ = reply.send(Err(failure));
-            }
-        }
-    }
-
-    pub(super) fn open_peer(
-        &mut self,
-        peer: impl Into<pulsebeam_link::PeerConfig>,
-    ) -> Result<pulsebeam_link::NetworkId, pulsebeam_link::LinkError> {
-        let peer = peer.into();
-        if matches!(peer, pulsebeam_link::PeerConfig::Fabric(_)) {
-            return Err(pulsebeam_link::LinkError::UnsupportedProfile);
-        }
-        self.open_association(peer, None, |control, peer| {
-            control
-                .open_network(peer, crate::link::ReverseCodec)
-                .map(|id| (id, ()))
-        })
-        .map(|(id, ())| id)
-    }
-
-    fn open_association<T>(
-        &mut self,
-        peer: pulsebeam_link::PeerConfig,
-        peer_node: Option<NodeId>,
-        open: impl FnOnce(
-            &mut LinkControl<ShardFrame>,
-            pulsebeam_link::PeerConfig,
-        ) -> Result<(NetworkId, T), pulsebeam_link::LinkError>,
-    ) -> Result<(NetworkId, T), pulsebeam_link::LinkError> {
-        let host = self
-            .host
-            .as_ref()
-            .ok_or(pulsebeam_link::LinkError::Closed)?;
-        if self
-            .peers
-            .values()
-            .any(|endpoint| *endpoint == peer.endpoint())
-        {
-            return Err(pulsebeam_link::LinkError::AlreadyOpen);
-        }
-        if self.peers.len() >= crate::link::host::PEERS {
-            return Err(pulsebeam_link::LinkError::Capacity);
-        }
-        let endpoint = peer.endpoint();
-        let (id, lane) = open(&mut self.control, peer)?;
-        let Some(driver) = self.control.take_network_driver(id) else {
-            self.control.close_network(id);
-            return Err(pulsebeam_link::LinkError::Closed);
-        };
-        if host
-            .try_send(crate::link::host::Command::Install(Box::new(
-                crate::link::host::Install {
-                    id,
-                    endpoint,
-                    driver,
-                    node: self.node,
-                    peer_node,
-                },
-            )))
-            .is_err()
-        {
-            self.control.close_network(id);
-            return Err(pulsebeam_link::LinkError::Capacity);
-        }
-        self.peers.insert(id, endpoint);
-        Ok((id, lane))
-    }
-
     pub(super) fn clock_origin(&self) -> Instant {
         self.clock_origin
     }
 
-    pub(super) fn close_peer(
-        &mut self,
-        peer: pulsebeam_link::NetworkId,
-    ) -> Vec<NetworkReverseUpdate> {
+    pub(super) fn close_peer(&mut self, peer: NetworkId) {
         self.control.close_network(peer);
         if let Some(wan) = self.wan.remove(&peer) {
             wan.retire(&mut self.control);
         }
-        self.peers.remove(&peer);
         self.peer_ids.remove(&peer);
-        self.receives.retain(|_, branch| {
-            if branch.peer != peer {
-                return true;
-            }
-            branch.record("relay_removed", 0);
-            false
-        });
-        let mut updates = Vec::new();
-        self.sends.retain(|branch| {
-            if branch.peer != peer {
-                return true;
-            }
-            updates.push(branch.withdrawal());
-            false
-        });
-        updates
-    }
-
-    pub(super) fn bind_admitted_ingress_reverse(
-        &mut self,
-        shard: ShardId,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        peer: NetworkId,
-        address: pulsebeam_link::NodeRouteKey,
-    ) -> Result<(BindingId, NetworkReverseUpdate), pulsebeam_link::BindError> {
-        let endpoint = Endpoint {
-            shard,
-            room,
-            publication,
-            role: EndpointRole::Ingress(peer),
-        };
-        if !self
-            .endpoints
-            .get(&endpoint)
-            .and_then(|entry| entry.admission)
-            .is_some_and(|grant| grant.reverse)
-        {
-            return Err(pulsebeam_link::BindError::Closed);
-        }
-        self.bind_reverse(endpoint, peer, address)
-    }
-
-    fn bind_reverse(
-        &mut self,
-        endpoint: Endpoint,
-        peer: NetworkId,
-        address: pulsebeam_link::NodeRouteKey,
-    ) -> Result<(BindingId, NetworkReverseUpdate), pulsebeam_link::BindError> {
-        self.reap();
-        if !self.peers.contains_key(&peer)
-            || matches!(endpoint.role, EndpointRole::Ingress(ingress) if ingress != peer)
-        {
-            return Err(pulsebeam_link::BindError::Closed);
-        }
-        let &owner = self
-            .endpoints
-            .get(&endpoint)
-            .and_then(|registration| self.addresses.get(&registration.attempt))
-            .ok_or(pulsebeam_link::BindError::Closed)?;
-        if self.sends.iter().any(|branch| branch.owner == owner) {
-            return Err(pulsebeam_link::BindError::Capacity);
-        }
-        let (binding, tx) = self
-            .control
-            .bind_send(Destination::Network { peer, address })?;
-        let route = CompiledRoute {
-            // The remote Link receiver supplies its own destination DeliveryTag.
-            address: NodeRouteAddress::new(RouteId::from_raw(0), 0),
-            tx,
-            clock_origin: self.clock_origin,
-        };
-        self.sends.push(SendBranch {
-            binding,
-            peer,
-            owner,
-            route: route.clone(),
-        });
-        Ok((
-            binding,
-            NetworkReverseUpdate {
-                owner,
-                change: NetworkReverseChange::Install(route),
-            },
-        ))
-    }
-
-    pub(super) fn remove_send(&mut self, binding: BindingId) -> Option<NetworkReverseUpdate> {
-        let index = self
-            .sends
-            .iter()
-            .position(|branch| branch.binding == binding)?;
-        let branch = self.sends.remove(index);
-        Some(branch.withdrawal())
-    }
-
-    pub(super) fn retire_bindings_after(
-        &mut self,
-        bindings: Vec<BindingId>,
-        ack: oneshot::Receiver<()>,
-    ) {
-        if !bindings.is_empty() {
-            self.retirements.push(PendingRetirement::new(
-                bindings.into_iter().map(Retirement::Binding).collect(),
-                RetirementReceipt::Bindings(ack),
-            ));
-        }
     }
 
     pub(super) fn accepts_ownership(&self, peer: NetworkId) -> bool {
-        self.peers.contains_key(&peer)
-            || self
-                .wan
-                .get(&peer)
-                .is_some_and(|wan| wan.carriage == wan::Carriage::Ownership)
+        self.wan
+            .get(&peer)
+            .is_some_and(|wan| wan.carriage == wan::Carriage::Ownership)
     }
 
     pub(super) fn has_wan_ingress(
@@ -564,33 +302,6 @@ impl Links {
             !destinations.is_empty()
                 && destinations.len() <= crate::route::fabric::local::MAX_BRANCHES
         })
-    }
-
-    pub(super) fn destinations(
-        &mut self,
-        track: PublicationKey,
-        ingress_peer: Option<pulsebeam_link::NetworkId>,
-    ) -> Vec<crate::link::ReceiveDestination> {
-        self.reap();
-        let mut destinations: Vec<_> = self
-            .route_actions
-            .iter()
-            .filter_map(|(address, action)| {
-                if action.route.publication != track
-                    || action.scope.and_then(|scope| scope.ingress) != ingress_peer
-                {
-                    return None;
-                }
-                Some(crate::link::ReceiveDestination {
-                    address: *address,
-                    kind: action.route.kind,
-                })
-            })
-            .collect();
-        destinations.sort_by_key(|destination| {
-            (destination.address.route.get(), destination.address.epoch)
-        });
-        destinations
     }
 
     pub(super) fn stage_wan_ingress_demand(
@@ -788,8 +499,8 @@ impl Links {
         }
 
         if self.endpoints.contains_key(&endpoint) {
-            self.withdraw_endpoint(endpoint, |attempt, bindings, reverse| {
-                writer.stage_link_route_retirement(generation, attempt, bindings, reverse)
+            self.withdraw_endpoint(endpoint, |attempt, bindings| {
+                writer.stage_link_route_cutoff(generation, attempt, bindings)
             });
         }
         if admitted {
@@ -913,7 +624,6 @@ impl Links {
         stage: impl FnOnce(
             LinkRouteAttempt,
             Vec<pulsebeam_link::BindingCutoff>,
-            Option<NetworkReverseUpdate>,
         ) -> oneshot::Receiver<LinkRouteAttempt>,
     ) {
         let Some(EndpointRegistration { attempt, .. }) = self.endpoints.remove(&endpoint) else {
@@ -922,11 +632,11 @@ impl Links {
         self.installations.remove(&attempt);
         self.feedback_pending.remove(&attempt);
         if let Some(address) = self.addresses.get(&attempt).copied() {
-            self.retire_registration(address, |bindings, reverse| {
-                RetirementReceipt::Route(attempt, stage(attempt, bindings, reverse))
+            self.retire_registration(address, |bindings| {
+                RetirementReceipt(attempt, stage(attempt, bindings))
             });
         } else {
-            drop(stage(attempt, Vec::new(), None));
+            drop(stage(attempt, Vec::new()));
         }
     }
 
@@ -950,69 +660,6 @@ impl Links {
         );
     }
 
-    pub(super) fn bind_receive(
-        &mut self,
-        peer: pulsebeam_link::NetworkId,
-        addresses: Vec<NodeRouteAddress>,
-    ) -> Result<crate::link::ReceiveRoute, pulsebeam_link::BindError> {
-        self.reap();
-        if !self.peers.contains_key(&peer) {
-            return Err(pulsebeam_link::BindError::Closed);
-        }
-        if addresses.is_empty() || addresses.len() > self.ports.len() {
-            return Err(pulsebeam_link::BindError::Capacity);
-        }
-        let mut destinations = Vec::with_capacity(addresses.len());
-        let mut expected = None;
-        for address in &addresses {
-            let action = self
-                .route_actions
-                .get(address)
-                .ok_or(pulsebeam_link::BindError::Closed)?;
-            if action
-                .scope
-                .and_then(|scope| scope.ingress)
-                .is_some_and(|origin| origin != peer)
-            {
-                return Err(pulsebeam_link::BindError::Closed);
-            }
-            if action.route.kind != ReceiveKind::Reverse {
-                return Err(pulsebeam_link::BindError::Closed);
-            }
-            let identity = (action.route.publication, action.scope);
-            if expected.is_some_and(|expected| expected != identity) {
-                return Err(pulsebeam_link::BindError::Closed);
-            }
-            expected = Some(identity);
-            let port = *self
-                .ports
-                .get(address.shard().index())
-                .ok_or(pulsebeam_link::BindError::Closed)?;
-            destinations.push((port, crate::link::delivery_tag(*address)));
-        }
-        let (binding, address) = self.control.bind_receive(peer, &destinations)?;
-        let evidence = expected.and_then(|(publication, scope)| {
-            Some(RelayEvidence {
-                local: self.node?,
-                peer: self.peer_ids.get(&peer).copied(),
-                link: peer,
-                label: address,
-                project: scope?.room.project,
-                publication,
-                reverse: true,
-            })
-        });
-        let branch = ReceiveBranch {
-            peer,
-            live: addresses.len(),
-            addresses,
-            evidence,
-        };
-        branch.record("relay_installed", branch.live);
-        self.receives.insert(binding, branch);
-        Ok(crate::link::ReceiveRoute { binding, address })
-    }
-
     fn allows_live_scope(
         &self,
         peer: NetworkId,
@@ -1029,27 +676,6 @@ impl Links {
                         ingress: Some(peer),
                     })
         })
-    }
-
-    pub(super) fn unbind_receive(&mut self, binding: BindingId) {
-        let removed = self.receives.remove(&binding);
-        let mut owned = removed.is_some();
-        for retirement in &mut self.retirements {
-            retirement.actions.retain(|pending| {
-                if pending.binding() == Some(binding) {
-                    owned = true;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        if owned {
-            self.control.unbind(binding);
-        }
-        if let Some(branch) = removed {
-            branch.record("relay_removed", 0);
-        }
     }
 
     fn compile(&mut self, address: NodeRouteAddress) -> CompiledRoute {
@@ -1082,27 +708,10 @@ impl Links {
         self.addresses.contains_key(&attempt) || self.installations.contains_key(&attempt)
     }
 
-    #[cfg(test)]
-    fn retire_after(
-        &mut self,
-        address: NodeRouteAddress,
-        stage: impl FnOnce(
-            Vec<pulsebeam_link::BindingCutoff>,
-            Option<NetworkReverseUpdate>,
-        ) -> oneshot::Receiver<()>,
-    ) {
-        self.retire_registration(address, |bindings, reverse| {
-            RetirementReceipt::Bindings(stage(bindings, reverse))
-        });
-    }
-
     fn retire_registration(
         &mut self,
         address: NodeRouteAddress,
-        stage: impl FnOnce(
-            Vec<pulsebeam_link::BindingCutoff>,
-            Option<NetworkReverseUpdate>,
-        ) -> RetirementReceipt,
+        stage: impl FnOnce(Vec<pulsebeam_link::BindingCutoff>) -> RetirementReceipt,
     ) {
         if let Some(action) = self.route_actions.remove(&address) {
             let attempt = action.route.attempt;
@@ -1131,46 +740,13 @@ impl Links {
                 }
             }
         }
-        let mut retirements = Vec::new();
-        let withdrawn = self
-            .sends
-            .iter()
-            .position(|branch| branch.owner == address)
-            .map(|index| {
-                let branch = self.sends.remove(index);
-                retirements.push(Retirement::Binding(branch.binding));
-                branch.withdrawal()
-            });
-        let local_cutoff = self.routes.remove(&address).and_then(|(binding, route)| {
-            retirements.push(Retirement::Binding(binding));
-            route.tx.local_cutoff()
-        });
-        if let Some(&port) = self.ports.get(address.shard().index()) {
-            for (binding, branch) in &mut self.receives {
-                if let Some(index) = branch
-                    .addresses
-                    .iter()
-                    .position(|target| *target == address)
-                {
-                    branch.addresses.swap_remove(index);
-                    retirements.push(Retirement::ReceivePort(*binding, port));
-                }
-            }
-        }
-        let bindings = retirements
-            .iter()
-            .filter_map(|action| match *action {
-                Retirement::ReceivePort(binding, port) => {
-                    self.control.receive_port_cutoff(binding, port)
-                }
-                Retirement::Binding(_) => None,
-            })
-            .chain(local_cutoff)
-            .collect();
-        let receipt = stage(bindings, withdrawn);
-        if !retirements.is_empty() {
-            self.retirements
-                .push(PendingRetirement::new(retirements, receipt));
+        let removed = self.routes.remove(&address);
+        let cutoff = removed
+            .as_ref()
+            .and_then(|(_, route)| route.tx.local_cutoff());
+        let receipt = stage(cutoff.into_iter().collect());
+        if let Some((binding, _)) = removed {
+            self.retirements.push(PendingRetirement::new(binding, receipt));
         }
     }
 
@@ -1238,290 +814,17 @@ impl Links {
         self.retirements.retain_mut(|retirement| {
             let retired = retirement.confirm(None);
             if retired {
-                for action in &retirement.actions {
-                    match *action {
-                        Retirement::Binding(binding) => self.control.unbind(binding),
-                        Retirement::ReceivePort(binding, port) => {
-                            self.control.unbind_receive_port(binding, port);
-                            if let Some(branch) = self.receives.get_mut(&binding) {
-                                branch.live = branch.live.checked_sub(1).unwrap_or_else(|| {
-                                    pulsebeam_runtime::fatal!(
-                                        "receive branch lost live placement accounting"
-                                    )
-                                });
-                                if branch.live == 0 {
-                                    branch.record("relay_removed", 0);
-                                    self.receives.remove(&binding);
-                                } else {
-                                    branch.record("relay_changed", branch.live);
-                                }
-                            }
-                        }
-                    }
-                }
+                self.control.unbind(retirement.binding);
             }
             !retired
         });
     }
 }
 
-#[cfg(all(test, feature = "sim"))]
-#[path = "link_simulation.rs"]
-mod simulation;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pulsebeam_link::{LinkTime, SendErrorKind};
-
-    #[test]
-    fn network_provisioning_requires_a_host_and_rolls_back_full_host_admission() {
-        use pulsebeam_link::{LinkError, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
-        let credential = SecretCredential::generate().unwrap();
-        let peer = || NetworkPeer {
-            endpoint: "127.0.0.1:17001".parse().unwrap(),
-            expected_peer: credential.fingerprint(),
-            credential: credential.clone(),
-            role: PeerRole::Initiator,
-            class: NetworkClass::Lan,
-        };
-        let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, _rx) = control.create_port().unwrap();
-        let (second_port, _second_rx) = control.create_port().unwrap();
-        let mut links = Links::new(control, vec![port, second_port], Instant::now());
-        assert_eq!(links.open_peer(peer()), Err(LinkError::Closed));
-        let (sender, mut installs) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
-        links.set_host(sender);
-        let obsolete = peer().with_fabric_path(pulsebeam_link::FabricPath {
-            udp_payload_limit: 1200,
-            additional_overhead: 0,
-        });
-        assert_eq!(
-            links.open_peer(obsolete),
-            Err(LinkError::UnsupportedProfile)
-        );
-        assert!(links.peers.is_empty());
-        assert!(installs.try_recv().is_err());
-        let first = links.open_peer(peer()).unwrap();
-        assert_eq!(links.open_peer(peer()), Err(LinkError::AlreadyOpen));
-        links.close_peer(first);
-        // The closed driver's pending host command still occupies the one slot.
-        assert_eq!(links.open_peer(peer()), Err(LinkError::Capacity));
-        assert!(links.peers.is_empty());
-        drop(installs.try_recv().unwrap());
-        let replacement = links.open_peer(peer()).unwrap();
-        assert_ne!(first, replacement);
-
-        let address =
-            NodeRouteAddress::new(crate::route::RouteId::new(crate::id::ShardId::new(0), 1), 1);
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        let track = crate::entity::ConnectionId::from_bytes([5; 16])
-            .fixture_publication(crate::entity::TrackKind::Video, "network-source");
-        let target = LinkRouteSpec {
-            attempt: LinkRouteAttempt {
-                shard: address.shard(),
-                serial: 1,
-            },
-            publication: track,
-            kind: ReceiveKind::Reverse,
-        };
-        let endpoint = Endpoint {
-            shard: address.shard(),
-            room: ProjectRoomKey::fixture(crate::entity::RoomId::new("network-source").unwrap()),
-            publication: track,
-            role: EndpointRole::Feedback,
-        };
-        let (installed, wait) = oneshot::channel();
-        links.register_endpoint(endpoint, None, |issued| {
-            assert_eq!(issued, target);
-            wait
-        });
-        assert!(links.destinations(track, None).is_empty());
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        installed
-            .send(InstalledLinkRoute { target, address })
-            .unwrap();
-        let receive = links.bind_receive(replacement, vec![address]).unwrap();
-        assert!(links.receives.contains_key(&receive.binding));
-        let other_address =
-            NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(1), 2), 1);
-        let other_track = crate::entity::ConnectionId::from_bytes([5; 16])
-            .fixture_publication(crate::entity::TrackKind::Video, "other-source");
-        for (serial, publication, kind) in [
-            (2, track, ReceiveKind::Forward),
-            (3, other_track, ReceiveKind::Reverse),
-        ] {
-            let target = LinkRouteSpec {
-                attempt: LinkRouteAttempt {
-                    shard: other_address.shard(),
-                    serial,
-                },
-                publication,
-                kind,
-            };
-            let (ack, wait) = oneshot::channel();
-            links.install_after(target, None, wait);
-            ack.send(InstalledLinkRoute {
-                target,
-                address: other_address,
-            })
-            .unwrap();
-            assert_eq!(
-                links.bind_receive(replacement, vec![address, other_address]),
-                Err(pulsebeam_link::BindError::Closed)
-            );
-            let (ack, wait) = oneshot::channel();
-            links.retire_after(other_address, |_, _| wait);
-            let _ = ack.send(());
-            links.reap();
-        }
-
-        assert_eq!(
-            links.destinations(track, None),
-            vec![crate::link::ReceiveDestination {
-                address,
-                kind: crate::link::ReceiveKind::Reverse,
-            }]
-        );
-        let other_scope = Endpoint {
-            room: ProjectRoomKey::fixture(crate::entity::RoomId::new("other-room").unwrap()),
-            ..endpoint
-        };
-        assert!(matches!(
-            links.bind_reverse(other_scope, replacement, receive.address),
-            Err(pulsebeam_link::BindError::Closed)
-        ));
-        let (reverse_binding, reverse) = links
-            .bind_reverse(endpoint, replacement, receive.address)
-            .unwrap();
-        assert!(matches!(
-            links.bind_reverse(endpoint, replacement, receive.address),
-            Err(pulsebeam_link::BindError::Capacity)
-        ));
-        assert_eq!(reverse.owner, address);
-        let NetworkReverseChange::Install(route) = reverse.change else {
-            panic!("expected reverse installation")
-        };
-        let reverse_tx = route.tx.clone();
-        let withdrawn = links.remove_send(reverse_binding).unwrap();
-        assert_eq!(withdrawn.owner, address);
-        assert!(matches!(withdrawn.change, NetworkReverseChange::Withdraw(held) if held == route));
-        let (reverse_cutoff, wait) = oneshot::channel();
-        links.retire_bindings_after(vec![reverse_binding], wait);
-        reverse_cutoff.send(()).unwrap();
-        links.reap();
-        let reverse_frame = ShardFrame::Reverse {
-            address,
-            packet: crate::participant::reverse::ReversePacket::keyframe(
-                None,
-                crate::media::KeyframeRequestKind::Pli,
-            ),
-        };
-        assert_eq!(
-            reverse_tx
-                .try_send(reverse_frame, LinkTime::from_nanos(u64::MAX))
-                .unwrap_err()
-                .kind,
-            SendErrorKind::Stale
-        );
-        let (next_binding, next) = links
-            .bind_reverse(endpoint, replacement, receive.address)
-            .unwrap();
-        let NetworkReverseChange::Install(route) = next.change else {
-            panic!("expected reverse installation")
-        };
-        let tx = route.tx.clone();
-        let (cleared, wait) = oneshot::channel();
-        links.retire_after(address, |_, reverse| {
-            let reverse = reverse.expect("the retiring registration owns the reverse binding");
-            assert_eq!(reverse.owner, address);
-            assert!(
-                matches!(reverse.change, NetworkReverseChange::Withdraw(held) if held == route)
-            );
-            wait
-        });
-        assert!(links.retirements.iter().any(|retirement| {
-            retirement
-                .actions
-                .iter()
-                .any(|action| action.binding() == Some(next_binding))
-                && retirement
-                    .actions
-                    .iter()
-                    .any(|action| action.binding() == Some(receive.binding))
-        }));
-        assert!(matches!(
-            links.bind_reverse(endpoint, replacement, receive.address),
-            Err(pulsebeam_link::BindError::Closed)
-        ));
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        links.reap();
-        let frame = || ShardFrame::Reverse {
-            address,
-            packet: crate::participant::reverse::ReversePacket::keyframe(
-                None,
-                crate::media::KeyframeRequestKind::Pli,
-            ),
-        };
-        assert_eq!(
-            tx.try_send(frame(), LinkTime::from_nanos(u64::MAX))
-                .unwrap_err()
-                .kind,
-            SendErrorKind::NotReady
-        );
-        cleared.send(()).unwrap();
-        links.reap();
-        assert_eq!(
-            tx.try_send(frame(), LinkTime::from_nanos(u64::MAX))
-                .unwrap_err()
-                .kind,
-            SendErrorKind::Stale
-        );
-        assert!(matches!(
-            links.bind_reverse(endpoint, replacement, receive.address),
-            Err(pulsebeam_link::BindError::Closed)
-        ));
-
-        assert!(links.retirements.is_empty());
-        assert!(links.destinations(track, None).is_empty());
-        for receipt in [
-            None,
-            Some(InstalledLinkRoute {
-                target: LinkRouteSpec {
-                    publication: other_track,
-                    ..target
-                },
-                address,
-            }),
-            Some(InstalledLinkRoute {
-                target,
-                address: other_address,
-            }),
-        ] {
-            let (ack, wait) = oneshot::channel();
-            links.install_after(target, None, wait);
-            if let Some(receipt) = receipt {
-                ack.send(receipt).unwrap();
-            } else {
-                drop(ack);
-            }
-            assert_eq!(
-                links.bind_receive(replacement, vec![address]),
-                Err(pulsebeam_link::BindError::Closed)
-            );
-            assert!(!links.route_actions.contains_key(&address));
-        }
-        links.close_peer(replacement);
-    }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn link_quarantines_an_endpoint_slot_only_after_its_cutoff() {
@@ -1734,13 +1037,12 @@ mod tests {
         let attempt = links.endpoints[&endpoint].attempt;
         assert!(links.contains(attempt));
         let (_retired, retirement) = oneshot::channel();
-        links.withdraw_endpoint(endpoint, |target, bindings, reverse| {
+        links.withdraw_endpoint(endpoint, |target, bindings| {
             assert_eq!(target, attempt);
             assert!(bindings.is_empty());
-            assert!(reverse.is_none());
             retirement
         });
-        let address = NodeRouteAddress::new(RouteId::new(shard, 7), 1);
+        let address = NodeRouteAddress::new(crate::route::RouteId::new(shard, 7), 1);
         assert!(
             installed
                 .send(InstalledLinkRoute {
@@ -1756,7 +1058,6 @@ mod tests {
         links.reap();
         assert!(!links.contains(attempt));
         assert!(!links.route_actions.contains_key(&address));
-        assert!(links.destinations(endpoint.publication, None).is_empty());
     }
 
     #[test]
@@ -1780,7 +1081,7 @@ mod tests {
             serial: 2,
         };
         let (ack, wait) = oneshot::channel();
-        links.retire_registration(address, |_, _| RetirementReceipt::Route(attempt, wait));
+        links.retire_registration(address, |_| RetirementReceipt(attempt, wait));
         links.reap();
         assert!(
             compiled
@@ -1806,7 +1107,7 @@ mod tests {
         assert_eq!(rx.drop_counts().stale, 1);
 
         let (ack, wait) = oneshot::channel();
-        links.retire_registration(address, |_, _| RetirementReceipt::Route(attempt, wait));
+        links.retire_registration(address, |_| RetirementReceipt(attempt, wait));
         ack.send(LinkRouteAttempt {
             serial: 1,
             ..attempt

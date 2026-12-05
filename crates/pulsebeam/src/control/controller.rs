@@ -257,8 +257,6 @@ struct AuthorizationExpiryWork {
 
 #[derive(Debug, derive_more::From)]
 pub enum ControllerCommand {
-    OpenLink(crate::link::OpenPeer),
-    InspectLinks(oneshot::Sender<Result<crate::link::HostHealth, pulsebeam_link::LinkError>>),
     InspectMediaProtection {
         room: ProjectRoomKey,
         publication: PublicationKey,
@@ -270,12 +268,6 @@ pub enum ControllerCommand {
         relay: (pulsebeam_core::identity::NodeId, std::num::NonZeroU64),
         reply: oneshot::Sender<bool>,
     },
-    LinkDestinations(crate::link::Destinations),
-    CloseLink(pulsebeam_link::NetworkId),
-    BindLinkReceive(crate::link::BindReceive),
-    BindLinkReverse(crate::link::BindReverse),
-    UnbindLinkSend(crate::link::UnbindSend),
-    UnbindLinkReceive(pulsebeam_link::BindingId),
     Admission(AdmissionCommand),
     PeerOwnership(peer_ownership::Command),
     PublisherHandoff(PublisherHandoffCommand),
@@ -1126,25 +1118,6 @@ impl<'fabric> ControllerActor<'fabric> {
             return None;
         };
         match command {
-            ControllerCommand::LinkDestinations(command) => {
-                let ingress = self.lifecycle.ingress_peer(command.room, command.track);
-                let result = if ingress.is_some()
-                    || self
-                        .lifecycle
-                        .network_source(command.room, command.track, &self.core.registry)
-                        .is_some()
-                {
-                    self.peer
-                        .links
-                        .as_mut()
-                        .ok_or(pulsebeam_link::BindError::Closed)
-                        .map(|links| links.destinations(command.track, ingress))
-                } else {
-                    Err(pulsebeam_link::BindError::Closed)
-                };
-                let _ = command.reply.send(result);
-                None
-            }
             ControllerCommand::InspectMediaProtection {
                 room,
                 publication,
@@ -1184,13 +1157,6 @@ impl<'fabric> ControllerActor<'fabric> {
                 let _ = reply.send(drained);
                 None
             }
-            ControllerCommand::OpenLink(_)
-            | ControllerCommand::BindLinkReverse(_)
-            | ControllerCommand::UnbindLinkSend(_)
-            | ControllerCommand::BindLinkReceive(_)
-            | ControllerCommand::UnbindLinkReceive(_)
-            | ControllerCommand::CloseLink(_)
-            | ControllerCommand::InspectLinks(_) => unreachable!(),
             ControllerCommand::Admission(command) => {
                 self.process_admission(command, SystemTime::now());
                 None

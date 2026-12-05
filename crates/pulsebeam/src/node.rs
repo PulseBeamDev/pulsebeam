@@ -167,7 +167,6 @@ pub struct NodeBuilder {
         Vec<crate::cluster::EnrolledPeer>,
     )>,
     publisher_handoff_store: Option<crate::cluster::handoff::Store>,
-    link_listen: Option<SocketAddr>,
     link_control: Option<pulsebeam_runtime::sync::oneshot::Sender<crate::link::Control>>,
     http_api: Option<ListenerSource>,
     key_registry: Option<KeyRegistry>,
@@ -238,7 +237,6 @@ impl NodeBuilder {
             provisioned_peers: Vec::new(),
             enrolled_boot: None,
             publisher_handoff_store: None,
-            link_listen: None,
             link_control: None,
             http_api: None,
             key_registry: None,
@@ -415,26 +413,7 @@ impl NodeBuilder {
         self
     }
 
-    /// Enable one Link UDP socket. Peers require explicit trusted controller provisioning.
-    pub fn with_link_listener(mut self, address: SocketAddr) -> Self {
-        self.link_listen = Some(address);
-        self
-    }
-
-    /// Enable Link hosting and hand a restricted provisioning capability to the
-    /// trusted process owner once the controller mailbox exists. This is not an
-    /// HTTP administration endpoint and does not authorize tenant-supplied peers.
-    pub fn with_link_control(
-        mut self,
-        address: SocketAddr,
-        ready: pulsebeam_runtime::sync::oneshot::Sender<crate::link::Control>,
-    ) -> Self {
-        self.link_listen = Some(address);
-        self.with_provisioned_link_control(ready)
-    }
-
-    /// Expose Link control to the trusted process owner without opening a legacy
-    /// listener. Provisioned peers keep their individually configured listeners.
+    /// Expose regional media controls to the trusted process owner.
     pub fn with_provisioned_link_control(
         mut self,
         ready: pulsebeam_runtime::sync::oneshot::Sender<crate::link::Control>,
@@ -655,10 +634,6 @@ impl NodeBuilder {
         };
         let has_configured_links =
             !options.ownership_peers.is_empty() || !options.enrolled_peers.is_empty();
-        anyhow::ensure!(
-            !has_configured_links || self.link_listen.is_none(),
-            "an explicit Link listener cannot be combined with provisioned Fabric WAN peers"
-        );
         self.provisioned_peers = options.ownership_peers.clone();
         self.region_tree = options.region_tree.clone();
         self.protected_base_stream_bps = options.protected_base_stream_bps;
@@ -1180,16 +1155,7 @@ impl NodeBuilder {
         if let Some(node) = relay_node {
             peer_io.set_link_node(node);
         }
-        enum SocketHost {
-            Legacy(crate::link::host::Host),
-            Wan(crate::link::wan_host::Service),
-        }
         let mut hosts = Vec::new();
-        if let Some(address) = self.link_listen {
-            let (host, installs) = crate::link::host::Host::bind(address, clock_origin).await.context("binding Link UDP")?;
-            peer_io.set_link_host(installs, relay_node.unwrap_or_else(crate::log::RelayNode::ephemeral));
-            hosts.push(SocketHost::Legacy(host));
-        }
 
         let mut network = if role.has_edge() {
             PeerNetwork::with_ownership_mode(ownership_mode, &mut controller_rng)
@@ -1254,9 +1220,9 @@ impl NodeBuilder {
                 };
                 #[cfg(feature = "sim")]
                 let remote = peer.remote.0;
-                let (host, provisioner) = crate::link::wan_host::Service::bind(peer.listen, clock_origin, peer.protected_egress_bps)
+                let (host, provisioner) = crate::link::wan_host::bind(peer.listen, clock_origin, peer.protected_egress_bps)
                     .await.context("binding enrolled Fabric WAN UDP")?;
-                hosts.push(SocketHost::Wan(host));
+                hosts.push(host);
                 let credentials = MediaCredentials::new(peer.transport, boot.media.clone(), boot.member.node, peer.remote.0);
                 if scope.is_border() {
                     network.add_enrolled_border(peer.remote.0, credentials, provisioner)?;
@@ -1325,10 +1291,10 @@ impl NodeBuilder {
                 }
                 port
             };
-            let (host, provisioner) = crate::link::wan_host::Service::bind(
+            let (host, provisioner) = crate::link::wan_host::bind(
                 peer.listen, clock_origin, peer.protected_egress_bps,
             ).await.context("binding nonfragmenting Fabric WAN UDP")?;
-            hosts.push(SocketHost::Wan(host));
+            hosts.push(host);
             if scope.is_some_and(|scope| scope.is_border()) {
                 let remote = member(peer.remote);
                 network.add_regional_border(remote, regional.context("region border requires regional control")?)?;
@@ -1348,10 +1314,7 @@ impl NodeBuilder {
             let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
             link_results.push(result);
             let task = async move {
-                let result = match host {
-                    SocketHost::Legacy(host) => host.run(cancellation).await,
-                    SocketHost::Wan(host) => host.run(cancellation).await,
-                };
+                let result = host.run(cancellation).await;
                 if result.is_err() { node_shutdown.cancel(); }
                 let _ = report.send(result);
             };
@@ -1933,9 +1896,6 @@ mod internal {
 #[path = "node/transport_conformance.rs"]
 mod transport_conformance;
 
-#[cfg(all(test, feature = "sim"))]
-#[path = "node/link_conformance.rs"]
-mod link_conformance;
 
 #[cfg(test)]
 mod tests {

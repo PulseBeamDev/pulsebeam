@@ -308,86 +308,11 @@ impl PeerTurn<'_, '_> {
         command: ControllerCommand,
     ) -> Result<(), ControllerCommand> {
         match command {
-            ControllerCommand::InspectLinks(reply) => {
-                if let Some(links) = &self.io().links {
-                    links.inspect(reply);
-                } else {
-                    let _ = reply.send(Err(pulsebeam_link::LinkError::Closed));
-                }
-            }
-            ControllerCommand::OpenLink(command) => {
-                let result = self
-                    .parts()
-                    .1
-                    .links
-                    .as_mut()
-                    .ok_or(pulsebeam_link::LinkError::Closed)
-                    .and_then(|links| links.open_peer(command.peer));
-                if let Err(Ok(peer)) = command.reply.send(result)
-                    && let Some(links) = &mut self.parts().1.links
-                {
-                    let _ = links.close_peer(peer);
-                }
-            }
-            ControllerCommand::BindLinkReverse(command) => {
-                let result = self
-                    .parts()
-                    .1
-                    .links
-                    .as_mut()
-                    .ok_or(pulsebeam_link::BindError::Closed)
-                    .and_then(|links| {
-                        links.bind_admitted_ingress_reverse(
-                            command.shard,
-                            command.room,
-                            command.track,
-                            command.peer,
-                            command.address,
-                        )
-                    })
-                    .map(|(binding, reverse)| {
-                        let generation = self.io().sequence.next();
-                        self.parts().1.stage_network_feedback(generation, reverse);
-                        self.parts().1.publish_staged();
-                        binding
-                    });
-                if let Err(Ok(binding)) = command.reply.send(result) {
-                    self.parts().1.retire_network_send(binding);
-                }
-            }
-            ControllerCommand::UnbindLinkSend(command) => {
-                self.parts().1.retire_network_send(command.0);
-            }
-            ControllerCommand::BindLinkReceive(command) => {
-                let result = self
-                    .parts()
-                    .1
-                    .links
-                    .as_mut()
-                    .ok_or(pulsebeam_link::BindError::Closed)
-                    .and_then(|links| links.bind_receive(command.peer, command.destinations));
-                if let Err(Ok(route)) = command.reply.send(result)
-                    && let Some(links) = &mut self.parts().1.links
-                {
-                    links.unbind_receive(route.binding);
-                }
-            }
-            ControllerCommand::UnbindLinkReceive(binding) => {
-                if let Some(links) = &mut self.parts().1.links {
-                    links.unbind_receive(binding);
-                }
-            }
-            ControllerCommand::CloseLink(peer) => {
-                self.close_link_peer(peer);
-            }
             ControllerCommand::InspectMediaProtection { reply, .. }
             | ControllerCommand::DrainMediaRelay { reply, .. }
                 if matches!(self, Self::Transit(_)) =>
             {
                 let _ = reply.send(false);
-            }
-            ControllerCommand::LinkDestinations(command) if matches!(self, Self::Transit(_)) => {
-                let _ = command.reply.send(Err(pulsebeam_link::BindError::Closed));
             }
             other => return Err(other),
         }

@@ -79,10 +79,10 @@ async fn prove_regional_lanes() {
     }))
     .unwrap();
 
-    let (edge_media, edge_port) = wan_host::Service::bind(loopback, origin, None)
+    let (edge_media, edge_port) = wan_host::bind(loopback, origin, None)
         .await
         .unwrap();
-    let (router_media, router_port) = wan_host::Service::bind(loopback, origin, None)
+    let (router_media, router_port) = wan_host::bind(loopback, origin, None)
         .await
         .unwrap();
     let media_addr = [edge_media.local_addr(), router_media.local_addr()];

@@ -100,17 +100,6 @@ impl PeerIo {
         }
     }
 
-    pub(crate) fn set_link_host(
-        &mut self,
-        host: pulsebeam_queue::Sender<crate::link::host::Command>,
-        node: log::RelayNode,
-    ) {
-        if let Some(links) = &mut self.links {
-            links.set_node(node);
-            links.set_host(host);
-        }
-    }
-
     pub(crate) fn set_fabric_owners(&mut self, owners: Vec<FabricOwnerSender>) {
         self.fabric_owners = owners;
     }
@@ -299,61 +288,10 @@ impl PeerIo {
         Some(receipts)
     }
 
-    pub(super) fn close_link(
-        &mut self,
-        peer: pulsebeam_link::NetworkId,
-    ) -> Vec<crate::shard_update::NetworkReverseUpdate> {
-        self.links
-            .as_mut()
-            .map(|links| links.close_peer(peer))
-            .unwrap_or_default()
-    }
-
-    pub(super) fn commit_network_withdrawals(
-        &mut self,
-        withdrawals: Vec<crate::shard_update::NetworkReverseUpdate>,
-    ) {
-        if withdrawals.is_empty() {
-            return;
+    pub(super) fn close_link(&mut self, peer: pulsebeam_link::NetworkId) {
+        if let Some(links) = &mut self.links {
+            links.close_peer(peer);
         }
-        let generation = self.sequence.next();
-        for reverse in withdrawals {
-            self.stage_network_feedback(generation, reverse);
-        }
-        self.publish_staged();
-    }
-
-    pub(super) fn stage_network_feedback(
-        &mut self,
-        generation: u64,
-        reverse: crate::shard_update::NetworkReverseUpdate,
-    ) {
-        let shard = reverse.owner.shard();
-        let Some(writer) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "reverse feedback must target a configured shard");
-            return;
-        };
-        writer.stage_network_feedback(generation, reverse);
-        self.mark_update_touched(shard);
-    }
-
-    pub(super) fn retire_network_send(&mut self, binding: pulsebeam_link::BindingId) {
-        let Some(reverse) = self
-            .links
-            .as_mut()
-            .and_then(|links| links.remove_send(binding))
-        else {
-            return;
-        };
-        let shard = reverse.owner.shard();
-        let generation = self.sequence.next();
-        self.stage_network_feedback(generation, reverse);
-        if let (Some(update), Some(links)) =
-            (self.updates.get_mut(shard.index()), self.links.as_mut())
-        {
-            links.retire_bindings_after(vec![binding], update.stage_cutoff(generation));
-        }
-        self.publish_staged();
     }
 
     pub(super) fn stage_publisher_data_observations(

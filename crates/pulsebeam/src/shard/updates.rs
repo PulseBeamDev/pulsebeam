@@ -209,9 +209,6 @@ impl ShardUpdateApplication {
             for feedback in delta.local_feedback.drain(..) {
                 execution.runtime.update_local_feedback(&feedback);
             }
-            for feedback in delta.network_feedback.drain(..) {
-                execution.runtime.update_network_feedback(&feedback);
-            }
             let mut link_installs = Vec::new();
             let mut link_cutoffs = Vec::new();
             for change in delta.link_routes.drain(..) {
@@ -230,17 +227,7 @@ impl ShardUpdateApplication {
                             .runtime
                             .update_transit_route(attempt, source, enabled);
                     }
-                    LinkRouteChange::Cutoff {
-                        receipt,
-                        bindings,
-                        reverse,
-                    } => {
-                        if let Some(update) = reverse
-                            && execution.runtime.routes.address(receipt.target)
-                                == Some(update.owner)
-                        {
-                            execution.runtime.update_network_feedback(&update);
-                        }
+                    LinkRouteChange::Cutoff { receipt, bindings } => {
                         for binding in bindings {
                             binding.fence();
                         }

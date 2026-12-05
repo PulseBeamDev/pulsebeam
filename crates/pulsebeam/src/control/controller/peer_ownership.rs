@@ -660,9 +660,8 @@ impl super::PeerTurn<'_, '_> {
             return;
         }
         let (peers, io) = self.parts();
-        let withdrawals = io.close_link(network);
+        io.close_link(network);
         let _ = peers.detach_media_observations(network);
-        io.commit_network_withdrawals(withdrawals);
     }
 
     pub(super) fn apply_ownership_snapshot(
@@ -785,10 +784,9 @@ impl ControllerActor<'_> {
     }
 
     pub(super) fn close_link_peer(&mut self, network: NetworkId) {
-        let withdrawals = self.peer.close_link(network);
+        self.peer.close_link(network);
         let affected = self.network.detach_media_observations(network);
         self.reconcile_peer_source_changes(affected, Instant::now());
-        self.peer.commit_network_withdrawals(withdrawals);
     }
 
     pub(super) fn reconcile_peer_source_changes(
