@@ -541,7 +541,9 @@ pub(crate) fn new_shard_update(
     shard: ShardId,
 ) -> (ShardUpdateWriter, mailbox::Receiver<Box<ShardUpdate>>) {
     let (tx, rx) = mailbox::bounded(
-        const { core::num::NonZeroUsize::new(crate::shard::worker::SHARD_UPDATE_CAPACITY).unwrap() },
+        const {
+            core::num::NonZeroUsize::new(crate::shard::routing_port::SHARD_UPDATE_CAPACITY).unwrap()
+        },
     );
     (
         ShardUpdateWriter {
@@ -611,24 +613,24 @@ mod tests {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
         let (source, _) = receiver_update();
-        for generation in 1..=(crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64 {
+        for generation in 1..=(crate::shard::routing_port::SHARD_UPDATE_CAPACITY + 1) as u64 {
             writer.stage_local_publication_end(generation, source);
             assert_eq!(writer.publish(), Some(generation));
         }
-        let fence_generation = (crate::shard::worker::SHARD_UPDATE_CAPACITY + 2) as u64;
+        let fence_generation = (crate::shard::routing_port::SHARD_UPDATE_CAPACITY + 2) as u64;
         let mut cutoff = writer.stage_cutoff(fence_generation);
         assert_eq!(writer.publish(), None);
         assert!(matches!(
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
         ));
-        for expected in 1..=crate::shard::worker::SHARD_UPDATE_CAPACITY as u64 {
+        for expected in 1..=crate::shard::routing_port::SHARD_UPDATE_CAPACITY as u64 {
             assert_eq!(rx.try_recv().unwrap().generation, expected);
         }
         assert!(writer.flush_one());
         assert_eq!(
             rx.try_recv().unwrap().generation,
-            (crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64
+            (crate::shard::routing_port::SHARD_UPDATE_CAPACITY + 1) as u64
         );
         assert!(writer.flush_one());
         let mut fence = rx.try_recv().unwrap();

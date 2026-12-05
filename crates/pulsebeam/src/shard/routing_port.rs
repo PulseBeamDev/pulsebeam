@@ -1,4 +1,5 @@
-use pulsebeam_runtime::rt::{ManagedIo, Service};
+use pulsebeam_fabric::media::worker::{RoutingProjection, WorkerMedia};
+use pulsebeam_runtime::rt::ManagedIo;
 use std::{
     future::Future,
     task::{Context, Poll},
@@ -112,14 +113,6 @@ fn describe_shard_metrics() {
     );
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ShardError {
-    #[error("IO error: {0}")]
-    IO(#[from] std::io::Error),
-    #[error("Manager hung up")]
-    ManagerDisconnected,
-}
-
 pub(crate) struct RenewalToken(pub(crate) String);
 
 impl std::fmt::Debug for RenewalToken {
@@ -201,7 +194,7 @@ pub(crate) enum ShardEvent {
     },
 }
 
-pub(crate) struct ShardWorker {
+struct RoutingPort {
     core: ShardCore,
     media_ready: pulsebeam_fabric::media::worker::ReadyPort,
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
@@ -248,25 +241,86 @@ impl ShardHealthMetrics {
     }
 }
 
-impl Service for ShardWorker {
-    fn poll_service(
-        &mut self,
-        io: &mut ManagedIo,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let ready = {
-            let wait = self.wait_for_inputs(io);
-            pulsebeam_runtime::pin!(wait);
-            wait.as_mut().poll(cx)
-        };
-        match ready {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(std::io::Error::other(error))),
-            Poll::Ready(Ok(())) => {
-                self.media_ready.begin_turn();
-                self.media_feedback.begin_turn();
+pub(crate) struct Binding {
+    pub(crate) id: ShardId,
+    pub(crate) updates: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
+    pub(crate) owner: super::fabric_owner::FabricOwnerReceiver,
+    pub(crate) events: mailbox::Sender<ShardEventMessage>,
+    pub(crate) wan: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
+    pub(crate) stats: Option<mailbox::Sender<Box<ShardStatsReport>>>,
+    pub(crate) clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
+    pub(crate) rtc: Option<crate::participant::lifetimes::Residence>,
+    pub(crate) native: Option<super::quic::QuicShard>,
+}
+
+pub(crate) struct RoutingPorts {
+    ports: Vec<RoutingPort>,
+    next: usize,
+}
+
+impl RoutingPorts {
+    pub(crate) fn attach(
+        bindings: Vec<Binding>,
+        origin: Instant,
+        wall: WallAnchor,
+        worker: WorkerMedia,
+    ) -> Self {
+        Self {
+            ports: bindings
+                .into_iter()
+                .map(|binding| RoutingPort::attach(binding, origin, wall, worker.clone()))
+                .collect(),
+            next: 0,
+        }
+    }
+}
+
+impl RoutingProjection for RoutingPorts {
+    fn drive(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> std::io::Result<bool> {
+        let count = self.ports.len();
+        let now = Instant::now();
+        let mut earliest: Option<Instant> = None;
+        let (before, after) = self
+            .ports
+            .split_at_mut_checked(self.next)
+            .ok_or_else(|| std::io::Error::other("invalid Fabric routing cursor"))?;
+        for (offset, port) in after.iter_mut().chain(before).enumerate() {
+            let deadline = port.next_wait_deadline();
+            let ready = if deadline.is_some_and(|at| at <= now) {
+                true
+            } else {
+                if let Some(at) = deadline {
+                    earliest = Some(earliest.map_or(at, |other| other.min(at)));
+                }
+                let wait = port.wait_for_inputs();
+                pulsebeam_runtime::pin!(wait);
+                match wait.as_mut().poll(cx) {
+                    Poll::Ready(result) => {
+                        result?;
+                        true
+                    }
+                    Poll::Pending => false,
+                }
+            };
+            if ready {
+                let next = self.next.saturating_add(offset).saturating_add(1);
+                self.next = if next < count {
+                    next
+                } else {
+                    next.saturating_sub(count)
+                };
+                port.drive()?;
+                return Ok(true);
             }
         }
+        Ok(io.poll_deadline(cx, earliest).is_ready())
+    }
+}
+
+impl RoutingPort {
+    fn drive(&mut self) -> std::io::Result<()> {
+        self.media_ready.begin_turn();
+        self.media_feedback.begin_turn();
         let at = pulsebeam_runtime::net::ReceiveTime::now();
         let busy_start = at.monotonic;
         let previous_busy = self.last_busy;
@@ -279,38 +333,34 @@ impl Service for ShardWorker {
             }
             self.flush_shard_events()
         });
-        if let Err(error) = result {
-            return Poll::Ready(Err(std::io::Error::other(error)));
-        }
+        result?;
         let end = Instant::now();
         self.last_busy = end.saturating_duration_since(busy_start);
         self.report_stats(end, self.last_busy);
-        // End every bounded tick at an explicit poll boundary, even under permanent readiness.
-        io.yield_after_tick(cx);
-        Poll::Pending
+        Ok(())
     }
-}
 
-impl ShardWorker {
-    // Every argument is a distinct resource the worker takes ownership of —
-    // sockets, channel ends, clock. Grouping them into
-    // a parameter struct would move the same list one level out and add a type
-    // whose only purpose is to be destructured here.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        shard_id: ShardId,
-        update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
-        fabric_owner: super::fabric_owner::FabricOwnerReceiver,
-        event_tx: mailbox::Sender<ShardEventMessage>,
-        wan_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
+    fn attach(
+        Binding {
+            id: shard_id,
+            updates,
+            owner: fabric_owner,
+            events: event_tx,
+            wan: wan_rx,
+            stats: stats_tx,
+            clock: mut clock_rx,
+            rtc,
+            native,
+        }: Binding,
         clock_origin: Instant,
-        stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
         wall: WallAnchor,
-        mut clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
-        media: pulsebeam_fabric::media::worker::WorkerMedia,
+        media: WorkerMedia,
     ) -> Self {
-        let mut core = ShardCore::with_media(shard_id, wall, update_rx, media);
+        let mut core = ShardCore::with_media(shard_id, wall, updates, media);
         core.set_global_clock(clock_rx.borrow_and_update().clone());
+        if let Some(rtc) = rtc {
+            core.enable_registered_rtc(rtc);
+        }
         core.set_wan_receive(crate::link::receive::ReceiveAddress::new(shard_id, &wan_rx));
         let wan_receive = crate::link::receive::ReceivePort::new(shard_id, wan_rx, clock_origin);
         let recorder = ShardRecorder::shared();
@@ -321,7 +371,7 @@ impl ShardWorker {
             media_ready: core.media_ready_port().clone(),
             media_feedback: core.media_feedback_port().clone(),
             core,
-            quic: None,
+            quic: native,
             fabric_owner,
             wan_receive,
             clock_rx,
@@ -336,14 +386,6 @@ impl ShardWorker {
                 .unwrap_or_else(Instant::now),
             last_busy: Duration::ZERO,
         }
-    }
-
-    pub(crate) fn enable_rtc(&mut self, residence: crate::participant::lifetimes::Residence) {
-        self.core.enable_registered_rtc(residence);
-    }
-
-    pub(crate) fn enable_quic(&mut self, quic: super::quic::QuicShard) {
-        self.quic = Some(quic);
     }
 
     /// What every shard reports whether or not it is carrying traffic.
@@ -394,11 +436,10 @@ impl ShardWorker {
         }
     }
 
-    async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> Result<(), ShardError> {
+    async fn wait_for_inputs(&mut self) -> std::io::Result<()> {
         if self.retry_event.is_some() || self.core.has_pending_events() {
             return Ok(());
         }
-        let deadline = self.next_wait_deadline();
         let quic_enabled = self.quic.is_some();
 
         // Block until at least one source is ready.
@@ -413,9 +454,8 @@ impl ShardWorker {
                 () = async {
                     if let Some(quic) = &mut self.quic { quic.ready().await; }
                 }, if quic_enabled => false,
-                () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => false,
                 true = self.wan_receive.readable() => false,
-                else => return Err(ShardError::ManagerDisconnected),
+                else => return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Fabric routing inputs closed")),
             }
         };
         if clock_changed {
@@ -479,7 +519,7 @@ impl ShardWorker {
 
     /// Hand this tick's topology events to the controller without dropping
     /// lifecycle state when the controller mailbox is temporarily full.
-    fn flush_shard_events(&mut self) -> Result<(), ShardError> {
+    fn flush_shard_events(&mut self) -> std::io::Result<()> {
         for _ in 0..SHARD_EVENT_BUDGET {
             let event = self
                 .retry_event
@@ -492,7 +532,10 @@ impl ShardWorker {
                 Ok(()) => {}
                 Err(mailbox::TrySendError::Closed(_)) => {
                     tracing::warn!("shard event channel is closed, exiting");
-                    return Err(ShardError::ManagerDisconnected);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "Fabric topology event channel closed",
+                    ));
                 }
                 Err(mailbox::TrySendError::Full(ev)) => {
                     self.retry_event = Some(ev.1);

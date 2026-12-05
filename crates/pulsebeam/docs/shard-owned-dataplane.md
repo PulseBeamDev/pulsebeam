@@ -11,12 +11,11 @@ worker can make a handoff cheaper. It does not change these answers.
 | Connection drivers | RTC or QUIC protocol state, framing, output acceptance, and transport feedback. |
 | Controller | Identity, authorization, publication and receiver lifecycle, replacement, and native signaling. |
 
-The node still pins the shard service to its initial worker. That service
-applies compiled topology, adapts existing shard and peer routes, and drives
-some delivery turns. It calls the Fabric store directly rather than keeping
-another payload queue. Registered connection drivers can move at a quiescent
-poll boundary independently of the shared socket service. The remaining shard
-adapters are not the ownership model for new work.
+Each worker has one Fabric ingress service. It receives worker-to-worker media
+and drives the local routing ports, which still apply compiled topology and
+adapt existing routes. Those ports use the Fabric store directly rather than
+keeping another payload queue. Registered connection drivers can move at a
+quiescent poll boundary independently of the socket service and routing ports.
 
 ## Media and delivery
 

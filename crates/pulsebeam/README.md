@@ -41,11 +41,11 @@ bindings and per-stream policy before sending bounded execution commands to the
 shard. Native participants use the controller's canonical room topology rather
 than an endpoint visibility catalog or default room-wide subscriptions.
 
-The shard owns applied bindings, eligible source descriptors, actual routes, and
-adaptive allocation. Layer selection, bandwidth filtering, demand, and physical
-handover remain local. Route activation and retirement reflect actual active,
-staging, draining, and desired streams, not merely a new controller assignment.
-The shared shard owns installed ingress routes and final socket submission.
+Worker-local Fabric routing ports own applied bindings, eligible source descriptors,
+actual routes, and adaptive allocation. Layer selection, bandwidth filtering,
+demand, and physical handover remain local. Route activation and retirement
+reflect active, staging, draining, and desired streams, not merely a new
+controller assignment. Socket services classify ingress and submit packets.
 Registered RTC owners drive their protocol engines and data channels; registered
 native QUIC owners drive each quiche connection and its session together.
 

@@ -20,7 +20,7 @@ exports_files(
         "src/shard/core.rs",
         "src/shard/quic/receivers.rs",
         "src/shard/router.rs",
-        "src/shard/worker.rs",
+        "src/shard/routing_port.rs",
         "src/socket_ingress.rs",
     ],
     visibility = ["//tools:__pkg__"],

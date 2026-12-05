@@ -942,7 +942,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
             )
             .collect(),
         active,
-        services: Vec::new(),
+        ports: Vec::new(),
     });
     let runtime_control = if candidate.checks_resident_move() {
         builder = builder.with_runtime_control(control);

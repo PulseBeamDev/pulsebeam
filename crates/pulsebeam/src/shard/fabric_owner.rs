@@ -565,7 +565,7 @@ mod tests {
             DataPublisher, PublicationSource, WorkerMediaControl, WorkerMediaCutoff,
             WorkerMediaOwner, WorkerMediaRelation,
         },
-        shard::worker::{SHARD_RECEIVER_UPDATE_BUDGET, ShardEvent},
+        shard::routing_port::{SHARD_RECEIVER_UPDATE_BUDGET, ShardEvent},
         shard_update::new_shard_update,
     };
     use std::{num::NonZeroU64, time::SystemTime};

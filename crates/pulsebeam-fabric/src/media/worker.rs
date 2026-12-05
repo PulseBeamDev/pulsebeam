@@ -29,7 +29,7 @@ mod reader;
 pub use admission::{MediaAdmission, MediaBindingId, MediaOwner};
 pub use ingress::{
     FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedFeedback, OrderedRepairImage,
-    PreparedFeedback, PreparedMediaGroup, PreparedOrderedPort, Replica,
+    PreparedFeedback, PreparedMediaGroup, PreparedOrderedPort, Replica, RoutingProjection,
 };
 pub use reader::{LocalReader, ReadPort, ReadReceipt};
 

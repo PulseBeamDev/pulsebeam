@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::worker::ShardEvent;
+use super::routing_port::ShardEvent;
 use crate::entity::{ConnectionId, ParticipantId};
 use crate::keys::ParticipantHandle;
 use crate::keys::TrackHandle;

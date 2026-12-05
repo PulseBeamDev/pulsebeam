@@ -383,10 +383,17 @@ struct Media {
     packet: OwnedPacket,
 }
 
+/// Bounded worker-local routing driven by the Fabric ingress turn.
+pub trait RoutingProjection {
+    /// Drive one ready routing turn, or register its readiness with `cx`.
+    fn drive(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> io::Result<bool>;
+}
+
 /// The sole receive owner for a worker's prepared media groups.
 pub struct MediaIngress {
     inbox: MeshInbox<Incoming>,
     media: WorkerMedia,
+    routing: Option<Box<dyn RoutingProjection>>,
 }
 
 impl MediaIngress {
@@ -397,7 +404,16 @@ impl MediaIngress {
         Ok(Self {
             inbox: input.inbox,
             media: WorkerMedia::attach(startup)?,
+            routing: None,
         })
+    }
+
+    pub fn with_routing<P: RoutingProjection + 'static>(
+        mut self,
+        attach: impl FnOnce(WorkerMedia) -> P,
+    ) -> Self {
+        self.routing = Some(Box::new(attach(self.media.clone())));
+        self
     }
 
     fn receive(&self, now: Instant, input: Incoming) {
@@ -459,23 +475,30 @@ impl MediaIngress {
 
 impl Service for MediaIngress {
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut progressed = false;
         for _ in 0..RECEIVE_BUDGET {
             match self.inbox.try_recv() {
-                Ok(input) => self.receive(Instant::now(), input),
+                Ok(input) => {
+                    self.receive(Instant::now(), input);
+                    progressed = true;
+                }
                 Err(TryRecvError::Closed) => return Poll::Ready(Ok(())),
                 Err(TryRecvError::Empty) => {
-                    return match pin!(self.inbox.readable()).poll(cx) {
-                        Poll::Ready(true) => {
-                            io.yield_after_tick(cx);
-                            Poll::Pending
-                        }
-                        Poll::Ready(false) => Poll::Ready(Ok(())),
-                        Poll::Pending => Poll::Pending,
-                    };
+                    match pin!(self.inbox.readable()).poll(cx) {
+                        Poll::Ready(true) => progressed = true,
+                        Poll::Ready(false) => return Poll::Ready(Ok(())),
+                        Poll::Pending => {}
+                    }
+                    break;
                 }
             }
         }
-        io.yield_after_tick(cx);
+        if let Some(routing) = &mut self.routing {
+            progressed |= routing.drive(io, cx)?;
+        }
+        if progressed {
+            io.yield_after_tick(cx);
+        }
         Poll::Pending
     }
 }
@@ -501,6 +524,7 @@ mod tests {
         let mut origin = MediaIngress {
             inbox: inboxes.pop().unwrap().inbox,
             media: WorkerMedia::default(),
+            routing: None,
         };
         let emission = Emission::new(Profile::H264, &[]).unwrap();
         let first = origin.media.insert(SourceFanout::new(emission));
@@ -561,10 +585,12 @@ mod tests {
         let mut remote = MediaIngress {
             inbox: inboxes.pop().unwrap().inbox,
             media: WorkerMedia::default(),
+            routing: None,
         };
         let mut origin = MediaIngress {
             inbox: inboxes.pop().unwrap().inbox,
             media: WorkerMedia::default(),
+            routing: None,
         };
         let media = origin.media.clone();
         let publisher = media.insert(SourceFanout::new(Emission::DATA));
@@ -734,6 +760,7 @@ mod tests {
         let mut remote = MediaIngress {
             inbox: inboxes.pop().unwrap().inbox,
             media: WorkerMedia::default(),
+            routing: None,
         };
         let mut unrelated = inboxes.pop().unwrap().inbox;
         let emission = Emission::new(Profile::H264, &[]).unwrap();

@@ -65,11 +65,8 @@ pub(super) async fn run_observed_peer(node: NodeBuilder, workers: usize) -> anyh
                     "peer-only Fabric port composition: {services:?}"
                 );
                 anyhow::ensure!(
-                    services.iter().all(|&(_, _, kind)| {
-                        !kind.contains("::socket_ingress::Classifier")
-                            && !kind.ends_with("::native_quic::bootstrap::service::SocketService")
-                    }),
-                    "peer-only node started an Edge client socket service: {services:?}"
+                    services.len() == workers,
+                    "peer-only node started pinned services besides its Fabric ports: {services:?}"
                 );
                 tracing::info!(
                     ?services,

@@ -37,7 +37,7 @@ use crate::{
     },
 };
 
-use super::worker::ShardEvent;
+use super::routing_port::ShardEvent;
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
     RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage, RtcOwnerEvent,
@@ -9308,7 +9308,7 @@ mod wrong_owner_tests {
         let connection = crate::entity::ConnectionId::new();
         let _link = core.set_fixture_wan_receive();
         let (receiver, _, _) = super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
-        let track_ids = (0..=crate::shard::worker::SHARD_RECEIVER_UPDATE_BUDGET)
+        let track_ids = (0..=crate::shard::routing_port::SHARD_RECEIVER_UPDATE_BUDGET)
             .map(|index| {
                 connection.fixture_publication(crate::entity::TrackKind::Audio, &index.to_string())
             })

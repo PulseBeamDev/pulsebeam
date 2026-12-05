@@ -12,7 +12,8 @@ use crate::shard_update::{
 };
 
 use super::{
-    core::ShardExecution, fabric_owner::FabricOwnerReceiver, worker::SHARD_RECEIVER_UPDATE_BUDGET,
+    core::ShardExecution, fabric_owner::FabricOwnerReceiver,
+    routing_port::SHARD_RECEIVER_UPDATE_BUDGET,
 };
 
 pub(crate) struct ShardUpdateApplication {

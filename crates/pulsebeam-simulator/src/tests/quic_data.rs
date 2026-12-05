@@ -1114,6 +1114,12 @@ impl ReliableOwners {
                     .any(|(_, _, kind)| kind.ends_with("::MediaIngress")),
             "native clients did not use the expected independent pinned services: {pinned:?}"
         );
+        ensure!(
+            pinned
+                .iter()
+                .all(|(_, _, kind)| !kind.ends_with("::ShardWorker")),
+            "native clients started a separate shard scheduler: {pinned:?}"
+        );
         tracing::info!(
             ?pinned,
             ?publisher,

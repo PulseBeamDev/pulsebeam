@@ -28,7 +28,7 @@ async fn check_local_publication_feedback_owner() {
     use crate::shard::{
         fabric_owner::{self, LocalFeedback},
         feedback::{FeedbackOriginId, FeedbackTarget},
-        worker::SHARD_RECEIVER_UPDATE_BUDGET,
+        routing_port::SHARD_RECEIVER_UPDATE_BUDGET,
     };
     use crate::shard_update::new_shard_update;
     use pulsebeam_runtime::{

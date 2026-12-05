@@ -81,12 +81,12 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("WriterRetirementWake", resident)
         self.assertNotIn("poll_disposition", resident)
         self.assertNotIn("RtcLink::register", resident)
-        self.assertNotIn("rtc_install::Resident", (shard / "worker.rs").read_text())
+        self.assertNotIn("rtc_install::Resident", (shard / "routing_port.rs").read_text())
 
     def test_socket_classification_uses_exact_runtime_recipients(self):
         source = CRATES / "pulsebeam" / "src"
         classifier = (source / "socket_ingress.rs").read_text()
-        worker = (source / "shard/worker.rs").read_text()
+        worker = (source / "shard/routing_port.rs").read_text()
         native = (source / "shard/quic.rs").read_text()
         bootstrap = (source / "native_quic/bootstrap/service.rs").read_text()
         native_owner = (source / "native_quic/owner.rs").read_text()
@@ -118,7 +118,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
 
     def test_shard_command_lane_is_retired(self):
         app = CRATES / "pulsebeam" / "src"
-        worker = (app / "shard/worker.rs").read_text()
+        worker = (app / "shard/routing_port.rs").read_text()
         controller = (app / "control/controller.rs").read_text()
         core = (app / "shard/core.rs").read_text()
         node = (app / "node.rs").read_text()
@@ -127,6 +127,17 @@ class RuntimeBoundaryTests(unittest.TestCase):
         for retired in ("MaterializeQuic", "AuthorizationResult", "PublicationCutoffResult"):
             self.assertNotIn(retired, worker + controller)
         self.assertNotIn("NativeReady", worker)
+
+    def test_worker_fabric_ingress_drives_routing_without_a_second_service(self):
+        app = CRATES / "pulsebeam" / "src"
+        node = (app / "node.rs").read_text()
+        routing = (app / "shard/routing_port.rs").read_text()
+        ingress = (CRATES / "pulsebeam-fabric" / "src/media/worker/ingress.rs").read_text()
+        self.assertNotIn("ShardWorker", node + routing)
+        self.assertIn("ingress.with_routing(routes)", node)
+        self.assertIn("impl RoutingProjection for RoutingPorts", routing)
+        self.assertNotIn("impl Service", routing)
+        self.assertIn("routing.drive(io, cx)", ingress)
 
     def test_owner_delivery_does_not_use_retired_view_updates(self):
         app = CRATES / "pulsebeam" / "src"
@@ -153,7 +164,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
 
     def test_fabric_owner_work_uses_the_resident_not_shard_updates(self):
         app = CRATES / "pulsebeam" / "src"
-        worker = (app / "shard/worker.rs").read_text()
+        worker = (app / "shard/routing_port.rs").read_text()
         node = (app / "node.rs").read_text()
         owner = (app / "shard/fabric_owner.rs").read_text()
         updates = (app / "shard_update.rs").read_text() + (
@@ -186,7 +197,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         native = (source / "quic.rs").read_text()
         native_owner = (source.parent / "native_quic/owner.rs").read_text()
         native_output = (source.parent / "native_quic/output.rs").read_text()
-        worker = (source / "worker.rs").read_text()
+        worker = (source / "routing_port.rs").read_text()
         self.assertIn("turn.poll_submit(io, cx)", rtc)
         registration = (source.parent / "participant/lifetimes.rs").read_text()
         self.assertIn(".attach(who, transport, port, config, installed)", core)

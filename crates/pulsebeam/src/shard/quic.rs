@@ -13,7 +13,7 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use super::{
     core::ShardCore,
     participants::QuicGrant,
-    worker::{RenewalToken, ShardEvent},
+    routing_port::{RenewalToken, ShardEvent},
 };
 use crate::{
     control::{

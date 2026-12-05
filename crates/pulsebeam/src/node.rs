@@ -26,7 +26,7 @@ pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
 use crate::control::controller::{ControllerActor, FabricRuntime, PeerNetwork};
 use crate::control::steering::Steering;
 use crate::id::ShardId;
-use crate::shard::worker::ShardWorker;
+use crate::shard::routing_port::{self, RoutingPorts};
 
 /// Defines how a service listener is acquired.
 enum ListenerSource {
@@ -108,7 +108,15 @@ pub struct AdmissionResidence {
 pub(crate) struct AdmissionPlacement {
     pub(crate) order: std::collections::VecDeque<usize>,
     pub(crate) active: pulsebeam_runtime::sync::mpsc::Sender<AdmissionResidence>,
-    pub(crate) services: Vec<(usize, usize, Option<usize>)>,
+    pub(crate) ports: Vec<AdmissionPort>,
+}
+
+#[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+pub(crate) struct AdmissionPort {
+    pub(crate) route: ShardId,
+    pub(crate) service: usize,
+    pub(crate) worker: usize,
+    pub(crate) socket_service: Option<usize>,
 }
 
 pub struct NodeBuilder {
@@ -276,7 +284,7 @@ impl NodeBuilder {
         self.admission_placement = Some(AdmissionPlacement {
             order: workers.into_iter().collect(),
             active,
-            services: Vec::new(),
+            ports: Vec::new(),
         });
         self
     }
@@ -856,7 +864,7 @@ impl NodeBuilder {
         let occupancies = shard_executor.worker_occupancies();
         let workers = NonZeroUsize::new(shard_executor.worker_count())
             .context("missing dataplane workers")?;
-        use pulsebeam_fabric::media::worker::{MediaIngress, MediaMesh, WorkerMedia};
+        use pulsebeam_fabric::media::worker::{MediaIngress, MediaMesh};
         let (media_mesh, media_inboxes) =
             MediaMesh::new(workers, const { NonZeroUsize::new(256).unwrap() });
         let rtc_registrar = shard_executor.runnable_registrar();
@@ -876,14 +884,8 @@ impl NodeBuilder {
         let media_service_base = shard_count.checked_mul(3).context("media service identity exhausted")?;
         let bootstrap_service_base = media_service_base.checked_add(shard_executor.worker_count())
             .context("bootstrap service identity exhausted")?;
-        for inbox in media_inboxes {
-            let worker = inbox.worker();
-            let id = media_service_base.checked_add(worker).context("media service identity exhausted")?;
-            shard_executor.spawn_on(id, worker, move |startup| {
-                let ingress = MediaIngress::attach(startup, inbox)?;
-                Ok(pulsebeam_runtime::rt::ManagedService::new(ingress))
-            }).await?;
-        }
+        let mut routing: Vec<Vec<routing_port::Binding>> =
+            std::iter::repeat_with(Vec::new).take(workers.get()).collect();
         let ice_aliases = role.has_edge().then(crate::ice_aliases::IceAliases::new);
         #[cfg(feature = "sim")]
         if let Some((socket, aliases)) = udp_sockets.first().zip(ice_aliases.as_ref()) {
@@ -943,7 +945,7 @@ impl NodeBuilder {
 
 
         let (shard_event_tx, mut shard_event_rx) = mailbox::bounded(
-            const { core::num::NonZeroUsize::new(crate::shard::worker::SHARD_EVENT_CAPACITY).unwrap() },
+            const { core::num::NonZeroUsize::new(crate::shard::routing_port::SHARD_EVENT_CAPACITY).unwrap() },
         );
         let clock_origin = pulsebeam_runtime::time::Instant::now();
         let mut links = pulsebeam_link::LinkControl::new(move || {
@@ -981,7 +983,7 @@ impl NodeBuilder {
                 Box<crate::shard::recorder::ShardStatsReport>,
             >(
                 core::num::NonZeroUsize::new(
-                    crate::shard::worker::STATS_CAPACITY.saturating_mul(shard_count.max(1)),
+                    crate::shard::routing_port::STATS_CAPACITY.saturating_mul(shard_count.max(1)),
                 )
                 .ok_or_else(|| anyhow::anyhow!("stats queue capacity must be nonzero"))?,
             ))
@@ -1103,53 +1105,38 @@ impl NodeBuilder {
                 rtc_installs.push(port);
                 residence
             });
-            let (publish_worker, attached_worker) = pulsebeam_runtime::sync::oneshot::channel();
+            routing.get_mut(worker).context("missing Fabric worker routing slot")?.push(routing_port::Binding {
+                id: shard_id,
+                updates: update_reader,
+                owner: fabric_owner_rx,
+                events: shard_event_tx,
+                wan: frame_rx,
+                stats: shard_stats_tx,
+                clock: clock_rx,
+                rtc: rtc_admission,
+                native,
+            });
+            fabric_workers.push(worker);
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
-            let (record, residence) = if admission_placement.is_some() {
-                let (tx, rx) = pulsebeam_runtime::sync::oneshot::channel();
-                (Some(tx), Some(rx))
-            } else {
-                (None, None)
-            };
-
-            let launch =
-                move |_: &mut pulsebeam_runtime::rt::WorkerStartup<'_>| -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
-                    let worker = pulsebeam_runtime::rt::current_worker()
-                        .ok_or_else(|| std::io::Error::other("missing worker startup scope"))?;
-                    let media = WorkerMedia::current()?;
-                    let mut shard = ShardWorker::new(
-                        shard_id,
-                        update_reader,
-                        fabric_owner_rx,
-                        shard_event_tx,
-                        frame_rx,
-                        clock_origin,
-                        shard_stats_tx,
-                        wall_anchor,
-                        clock_rx,
-                        media,
-                    );
-                    if let Some(native) = native {
-                        shard.enable_quic(native);
-                    }
-                    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
-                    if let Some(record) = record {
-                        let socket_service = socket_output.as_ref().map(|output| output.service);
-                        let _ = record.send((shard_id.index(), worker, socket_service));
-                    }
-                    if let Some(residence) = rtc_admission {
-                        shard.enable_rtc(residence);
-                    }
-                    let _ = publish_worker.send(worker);
-                    Ok(pulsebeam_runtime::rt::ManagedService::new(shard))
-                };
-
-            shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
-            fabric_workers.push(attached_worker.await.context("Fabric consumer attachment")?);
-            #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
-            if let (Some(placement), Some(residence)) = (admission_placement.as_mut(), residence) {
-                placement.services.push(residence.await.context("pinned service residence")?);
+            if let Some(placement) = admission_placement.as_mut() {
+                placement.ports.push(AdmissionPort {
+                    route: shard_id,
+                    service: media_service_base.checked_add(worker).context("Fabric service identity exhausted")?,
+                    worker,
+                    socket_service: socket_output.as_ref().map(|output| output.service),
+                });
             }
+        }
+
+        for inbox in media_inboxes {
+            let worker = inbox.worker();
+            let id = media_service_base.checked_add(worker).context("Fabric service identity exhausted")?;
+            let bindings = std::mem::take(routing.get_mut(worker).context("Fabric inbox has no routing slot")?);
+            shard_executor.spawn_on(id, worker, move |startup| {
+                let ingress = MediaIngress::attach(startup, inbox)?;
+                let routes = |media| RoutingPorts::attach(bindings, clock_origin, wall_anchor, media);
+                Ok(pulsebeam_runtime::rt::ManagedService::new(ingress.with_routing(routes)))
+            }).await?;
         }
 
         control_tasks.spawn(global_clock.run(service_shutdown.child_token()));

@@ -43,7 +43,7 @@ use crate::{
     log::{self, ConnectionEnd},
     participant::rtc_install,
     route::TransportCutoffTarget,
-    shard::worker::{ShardEvent, ShardEventMessage},
+    shard::routing_port::{ShardEvent, ShardEventMessage},
 };
 use pulsebeam_core::auth::{
     AuthorizationExpiry, KeyRegistry, MAX_COMPACT_TOKEN_LEN, TokenError, VerifiedAuthorization,
@@ -4594,16 +4594,13 @@ impl ControllerActor<'_> {
         rtc_resident: Option<usize>,
     ) {
         if let Some(placement) = &self.admission_placement
-            && let Some(&(service, worker, socket_service)) = placement
-                .services
-                .iter()
-                .find(|(service, _, _)| *service == shard.index())
+            && let Some(port) = placement.ports.iter().find(|port| port.route == shard)
         {
             let _ = placement.active.try_send(crate::node::AdmissionResidence {
                 connection,
-                service,
-                worker,
-                socket_service,
+                service: port.service,
+                worker: port.worker,
+                socket_service: port.socket_service,
                 rtc_resident,
             });
         }
@@ -9655,7 +9652,7 @@ mod replacement_tests {
                     participant,
                     connection_id: connection,
                     request,
-                    token: crate::shard::worker::RenewalToken(token.clone()),
+                    token: crate::shard::routing_port::RenewalToken(token.clone()),
                 }
             )
             .contains(&token)
@@ -9666,7 +9663,7 @@ mod replacement_tests {
                 participant,
                 connection_id: connection,
                 request,
-                token: crate::shard::worker::RenewalToken(token),
+                token: crate::shard::routing_port::RenewalToken(token),
             },
         ));
         let result =
