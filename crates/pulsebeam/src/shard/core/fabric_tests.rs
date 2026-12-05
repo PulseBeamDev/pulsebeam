@@ -140,7 +140,11 @@ async fn check_local_publication_feedback_owner() {
         publication_id: publication,
     };
 
-    assert!(!core.execution.apply_participant_effect(publisher, effect));
+    assert!(
+        !core
+            .execution
+            .apply_participant_effect(publisher, effect.clone())
+    );
     assert!(core.execution.runtime.track_handle(publication).is_none());
 
     writer.stage_local_publication_install(

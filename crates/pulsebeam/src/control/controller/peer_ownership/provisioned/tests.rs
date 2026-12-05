@@ -22,7 +22,7 @@ mod regional;
 
 #[test]
 fn local_claim_withdrawal_and_successor_publication_queue_bounded_image_refresh() {
-    use ownership::observations::{EndpointFact, PublicationFact};
+    use crate::control::controller::ownership::observations::{EndpointFact, PublicationFact};
 
     let now = Instant::now();
     let mut refresh = WanRefresh::new(now);
@@ -45,8 +45,8 @@ fn local_claim_withdrawal_and_successor_publication_queue_bounded_image_refresh(
     };
     let send = |frame: Box<[u8]>| {
         assert!(matches!(
-            Frame::decode(&frame),
-            Some(Frame::WanImageChanged)
+            transfer::Frame::decode(&frame),
+            Some(transfer::Frame::WanImageChanged)
         ));
         true
     };
