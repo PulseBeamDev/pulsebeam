@@ -2802,11 +2802,10 @@ async fn prove_takeover(
             loop {
                 let held = pending_write::held(connection);
                 let registered = admitted_resident(connection);
-                let request =
-                    provisioned::pending_viewer_cutoff(trace, incumbent_id.as_ref(), &viewer_id)
-                        .with_context(|| {
-                            format!("viewer write held={held:?}, resident={registered:?}")
-                        })?;
+                let request = provisioned::pending_viewer_cutoff(trace, incumbent_id, &viewer_id)
+                    .with_context(|| {
+                    format!("viewer write held={held:?}, resident={registered:?}")
+                })?;
                 if let Some(request) = request
                     && held == Some(true)
                 {

@@ -149,6 +149,7 @@ WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STAT
 config_setting(name = "native_data_host", constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"])
 
 NATIVE_OWNER_REPAIR_MOVE = "tests::quic_data::reliable_reports_exact_delivery"
+DATA_RECEIPT_EXPIRY = "tests::native_runtime::provisioned::local_ordered_shared_worker_delivery_and_repair"
 
 py_test(
     name = "native_owner_repair_move",
@@ -174,6 +175,7 @@ py_test(
         "--exclude-prefix", ROUTED_RECOVERY_CASE,
         "--exclude-prefix", "tests::native_runtime::application_profile::capacity::node_capacity_",
         "--skip", NATIVE_OWNER_REPAIR_MOVE,
+        "--skip", DATA_RECEIPT_EXPIRY,
     ] + [arg for case in ENDPOINT_MEDIA_CASES.values() + PUBLIC_RTC_CASES.values() for arg in ["--skip", case]] + INCIDENT_ARGS + select({
         ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
         "//conditions:default": [],
@@ -352,7 +354,7 @@ py_test(
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)",
-        "--filter", "tests::native_runtime::provisioned::local_ordered_shared_worker_delivery_and_repair",
+        "--filter", DATA_RECEIPT_EXPIRY,
         "--exact",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,

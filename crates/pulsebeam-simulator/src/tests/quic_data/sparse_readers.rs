@@ -163,7 +163,7 @@ pub(super) async fn exercise(
             before[0] - installed_before == (2 * installed) as u64,
             "expected {installed} installed bindings per transport: {before:?}"
         );
-        let timestamp = opus.timestamp + 960 * window as u32;
+        let timestamp = opus.timestamp + 960 * u32::try_from(window)?;
         loop {
             match publisher.send_opus("voice", timestamp, true, &opus.payload) {
                 Ok(()) => break,

@@ -774,19 +774,7 @@ async fn observe_shared_hop_opus(
         let mut ready = Some(ready);
         loop {
             let max_gap = Duration::from_secs(6);
-            let audio_egress = || {
-                [
-                    "fabric_wan_opus_intake",
-                    "fabric_wan_opus_intake_full",
-                    "fabric_wan_opus_intake_stale",
-                    "fabric_wan_opus_schedule_full",
-                    "fabric_wan_opus_deferred",
-                    "fabric_wan_opus_sent",
-                    "fabric_wan_opus_transport_dropped",
-                ]
-                .map(pulsebeam::sim_metrics::routing_counter)
-            };
-            let egress_before = audio_egress();
+            let egress_before = wan_opus_egress();
             let packets_before = counter();
             tokio::time::timeout(max_gap, async {
                 loop {
@@ -805,7 +793,7 @@ async fn observe_shared_hop_opus(
             .await
             .with_context(|| {
                 let link = pulsebeam_runtime::net::shaper::directed_stats((ingress, 7443).into(), (egress, 7443).into());
-                format!("decoded PCM stalled on the shared WAN hop: Opus WAN receives {} -> {}; egress (admitted/full/stale/schedule-full/deferred/sent/dropped)={egress_before:?} -> {:?}; link={link:?}", packets_before, counter(), audio_egress())
+                format!("decoded PCM stalled on the shared WAN hop: Opus WAN receives {} -> {}; egress (admitted/full/stale/schedule-full/deferred/sent/dropped)={egress_before:?} -> {:?}; link={link:?}", packets_before, counter(), wan_opus_egress())
             })??;
             progress.decoded();
             if let Some(ready) = ready.take() {
@@ -3180,6 +3168,19 @@ async fn next_reliable_sdk_event(
     }
 }
 
+fn wan_opus_egress() -> [u64; 7] {
+    [
+        "fabric_wan_opus_intake",
+        "fabric_wan_opus_intake_full",
+        "fabric_wan_opus_intake_stale",
+        "fabric_wan_opus_schedule_full",
+        "fabric_wan_opus_deferred",
+        "fabric_wan_opus_sent",
+        "fabric_wan_opus_transport_dropped",
+    ]
+    .map(pulsebeam::sim_metrics::routing_counter)
+}
+
 async fn prove_wan_opus_repair(
     origin: &Agent,
     track: &str,
@@ -3251,11 +3252,12 @@ async fn prove_wan_opus_repair(
     })
     .await
     .with_context(|| format!(
-        "fresh Native PCM from the provisioned Opus primary: endpoint RTP={:?}, WAN peak={}, WAN enqueued={}, WAN encode rejected={}, endpoint enqueued={}, egress too large={}, PCM={decoded_pcm}",
+        "fresh Native PCM from the provisioned Opus primary: endpoint RTP={:?}, WAN peak={}, WAN received={}, WAN encode rejected={}, WAN egress (admitted/full/stale/schedule-full/deferred/sent/dropped)={:?}, enqueued={}, egress too large={}, PCM={decoded_pcm}",
         observation.peaks(),
         wan_opus_wire_peak(),
         routing_counter("fabric_network_opus_receive").saturating_sub(before),
         routing_counter("fabric_wan_opus_encode_rejected"),
+        wan_opus_egress(),
         routing_counter("fabric_rtp_enqueued"),
         routing_counter("fabric_rtp_egress_too_large"),
     ))??;

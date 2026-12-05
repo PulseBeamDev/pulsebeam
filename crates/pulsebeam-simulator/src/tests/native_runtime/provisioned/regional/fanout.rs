@@ -78,6 +78,7 @@ impl<'a> Receiver<'a> {
         delivery: Delivery,
         payload: &[u8],
         deadline: Instant,
+        on_receive: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<Option<(u64, Instant)>> {
         let first = timeout_at(deadline, self.next()).await;
         if matches!(delivery, Delivery::Forbidden) {
@@ -94,6 +95,7 @@ impl<'a> Receiver<'a> {
         let (sequence, data) = first.with_context(|| format!("{} missing unit", self.name))??;
         let at = Instant::now();
         anyhow::ensure!(data == payload, "{} wrong unit at {sequence}", self.name);
+        on_receive()?;
         let extra = timeout_at(deadline, self.next()).await;
         anyhow::ensure!(extra.is_err(), "{} extra output: {extra:?}", self.name);
         Ok(Some((sequence, at)))
@@ -207,6 +209,37 @@ impl<'a, const N: usize> World<'a, N> {
                     },
                 )
             }),
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    pub(super) async fn capture_with_held_link(
+        &self,
+        phase: &str,
+        unblocked: &Receiver<'_>,
+        blocked: &Receiver<'_>,
+        release: impl Fn(),
+    ) -> anyhow::Result<Observation> {
+        let released = Cell::new(false);
+        self.capture_delivery(
+            phase,
+            [
+                (blocked, Delivery::Required),
+                (unblocked, Delivery::Required),
+            ],
+            |receiver| {
+                if receiver == 1 {
+                    release();
+                    released.set(true);
+                } else {
+                    anyhow::ensure!(
+                        released.get(),
+                        "held receiver delivered before its link was released"
+                    );
+                }
+                Ok(())
+            },
         )
         .await
     }
@@ -223,6 +256,7 @@ impl<'a, const N: usize> World<'a, N> {
                 (unaffected, Delivery::Required),
                 (affected, Delivery::MayBeAbsent),
             ],
+            |_| Ok(()),
         )
         .await
     }
@@ -231,6 +265,7 @@ impl<'a, const N: usize> World<'a, N> {
         &self,
         phase: &str,
         receivers: impl IntoIterator<Item = (&'receiver Receiver<'receiver>, Delivery)>,
+        on_receive: impl Fn(usize) -> anyhow::Result<()>,
     ) -> anyhow::Result<Observation> {
         let mut payload = vec![0xa5; BODY_BYTES];
         payload
@@ -260,11 +295,12 @@ impl<'a, const N: usize> World<'a, N> {
         let start = Instant::now();
         let deadline = start + WINDOW;
         self.source.send(payload.clone(), None).await?;
-        let received = try_join_all(
-            receivers
-                .into_iter()
-                .map(|(receiver, delivery)| receiver.observe(delivery, &payload, deadline)),
-        )
+        let received = try_join_all(receivers.into_iter().enumerate().map(
+            |(index, (receiver, delivery))| {
+                let on_receive = &on_receive;
+                receiver.observe(delivery, &payload, deadline, move || on_receive(index))
+            },
+        ))
         .await
         .with_context(|| format!("{phase}: exact receiver content"))?;
         sleep_until(deadline).await;

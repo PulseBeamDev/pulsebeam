@@ -1662,19 +1662,12 @@ async fn prove_weighted(
     // Stall just viewer B's last mile. Both WAN branches must still carry
     // exactly one copy, and viewer A must receive before B's link is released.
     turmoil::hold(ips[3], client);
-    let (impaired, released_at) = tokio::join!(
-        world.probe("viewer-b-held", &both, [0, 0, 1, 1, 1]),
-        async {
-            tokio::time::sleep(Duration::from_millis(140)).await;
+    let impaired = world
+        .capture_with_held_link("viewer-b-held", &receiver_a, &receiver_b, || {
             turmoil::release(ips[3], client);
-            tokio::time::Instant::now()
-        },
-    );
-    let impaired = impaired?;
-    anyhow::ensure!(
-        impaired.arrival(0)? < released_at && impaired.arrival(1)? >= released_at,
-        "last-mile hold did not isolate viewer B"
-    );
+        })
+        .await?;
+    world.require("viewer-b-held", &impaired, [0, 0, 1, 1, 1])?;
 
     feed_a.close().await?;
     let b_only = [(&receiver_b, true)];
