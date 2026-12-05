@@ -1,8 +1,8 @@
-//! Folds per-shard metric reports and runtime occupancy into one Prometheus exposition.
+//! Folds per-worker metric reports and runtime occupancy into one Prometheus exposition.
 //!
 //! Runs on the control runtime, separate from the controller loop so a scrape
 //! can never add latency to participant handling. It reads snapshot values,
-//! not live shard state.
+//! not live worker state.
 
 use std::collections::BTreeMap;
 
@@ -11,29 +11,28 @@ use pulsebeam_runtime::rt::{WorkerOccupancies, WorkerOccupancy};
 use pulsebeam_runtime::sync::CancellationToken;
 use pulsebeam_runtime::sync::oneshot;
 
-use crate::id::ShardId;
-use crate::shard::recorder::{
-    Description, HistSnapshot, MetricSeries, Schema, ShardStatsReport, bucket_le_label,
+use crate::control::worker_metrics::{
+    Description, HistSnapshot, MetricSeries, Schema, WorkerStatsReport, bucket_le_label,
     hist_buckets,
 };
 
-const PREFIX: &str = "pulsebeam_shard_";
+const PREFIX: &str = "pulsebeam_worker_";
 
-/// Metrics that keep a `shard` label instead of being summed.
+/// Metrics that keep a `worker` label instead of being summed.
 ///
-/// Aggregation is the default because a shard dimension on every series
+/// Aggregation is the default because a worker dimension on every series
 /// multiplies cardinality by core count. These are the exceptions: imbalance
-/// between shards is the one question summing destroys, and it is the question
+/// between workers is the one question summing destroys, and it is the question
 /// a thread-per-core node most needs to answer. Ratios belong here too — an
-/// intensive quantity summed across shards is meaningless.
-const PER_SHARD: &[&str] = &["tick_us", "participants_live"];
+/// intensive quantity summed across workers is meaningless.
+const PER_WORKER: &[&str] = &["tick_us", "participants_live"];
 
-fn is_per_shard(name: &str) -> bool {
-    PER_SHARD.contains(&name)
+fn is_per_worker(name: &str) -> bool {
+    PER_WORKER.contains(&name)
 }
 
 #[derive(Default)]
-struct ShardEntry {
+struct WorkerEntry {
     schema: Option<Schema>,
     schema_epoch: Option<u64>,
     counters: Vec<u64>,
@@ -71,7 +70,7 @@ struct Group {
 }
 
 pub(crate) struct StatsAggregator {
-    shards: Vec<ShardEntry>,
+    workers: Vec<WorkerEntry>,
     /// Last value rendered for each counter series, to catch the one way this
     /// design can corrupt a `rate()`: an exported counter going backwards.
     #[cfg(debug_assertions)]
@@ -79,26 +78,26 @@ pub(crate) struct StatsAggregator {
 }
 
 impl StatsAggregator {
-    pub(crate) fn new(shard_count: usize) -> Self {
+    pub(crate) fn new(worker_count: usize) -> Self {
         Self {
-            shards: (0..shard_count).map(|_| ShardEntry::default()).collect(),
+            workers: (0..worker_count).map(|_| WorkerEntry::default()).collect(),
             #[cfg(debug_assertions)]
             last_counters: std::collections::HashMap::new(),
         }
     }
 
-    /// Absorb one shard's report.
+    /// Absorb one worker's report.
     ///
-    /// A report **replaces** that shard's contribution and never adds to it —
+    /// A report **replaces** that worker's contribution and never adds to it —
     /// the values are already cumulative. An entry is never cleared, because a
-    /// shard dropping out of the sum would make the exported counter fall, and
+    /// worker dropping out of the sum would make the exported counter fall, and
     /// Prometheus reads any counter decrease as a reset.
-    pub(crate) fn absorb(&mut self, report: ShardStatsReport) {
-        let idx = report.shard.index();
-        let Some(entry) = self.shards.get_mut(idx) else {
+    pub(crate) fn absorb(&mut self, report: WorkerStatsReport) {
+        let idx = report.worker;
+        let Some(entry) = self.workers.get_mut(idx) else {
             debug_assert!(
                 false,
-                "report from shard {idx}, which this node has no slot for"
+                "report from worker {idx}, which this node has no slot for"
             );
             return;
         };
@@ -109,7 +108,7 @@ impl StatsAggregator {
         }
 
         // A schema report can be dropped by the lossy lane, leaving values we
-        // cannot name. Keep the previous ones rather than guessing; the shard
+        // cannot name. Keep the previous ones rather than guessing; the worker
         // resends the schema on a heartbeat.
         if entry.schema_epoch != Some(report.schema_epoch) {
             return;
@@ -156,18 +155,17 @@ impl StatsAggregator {
             }
         }
 
-        for (shard_idx, entry) in self.shards.iter().enumerate() {
+        for (worker, entry) in self.workers.iter().enumerate() {
             let Some(schema) = &entry.schema else {
                 continue;
             };
-            let shard = ShardId::new(shard_idx);
 
             for (key, value) in schema.counters.iter().zip(entry.counters.iter()) {
                 merge(
                     &mut groups,
                     schema,
                     key,
-                    shard,
+                    worker,
                     Kind::Counter,
                     Agg::Counter(*value),
                 );
@@ -177,7 +175,7 @@ impl StatsAggregator {
                     &mut groups,
                     schema,
                     key,
-                    shard,
+                    worker,
                     Kind::Gauge,
                     Agg::Gauge(*value),
                 );
@@ -187,7 +185,7 @@ impl StatsAggregator {
                     &mut groups,
                     schema,
                     key,
-                    shard,
+                    worker,
                     Kind::Histogram,
                     Agg::Histogram(Box::new(*value)),
                 );
@@ -223,7 +221,7 @@ impl StatsAggregator {
                         debug_assert!(
                             v >= previous,
                             "counter {series} went backwards ({previous} -> {v}); \
-                             a shard's contribution left the sum and Prometheus will read a reset"
+                             a worker's contribution left the sum and Prometheus will read a reset"
                         );
                     }
                     self.last_counters.insert(series, *v);
@@ -262,14 +260,14 @@ fn merge(
     groups: &mut BTreeMap<String, Group>,
     schema: &Schema,
     key: &MetricSeries,
-    shard: ShardId,
+    worker: usize,
     kind: Kind,
     value: Agg,
 ) {
     let name = format!("{PREFIX}{}", key.name);
     let mut labels = key.labels.clone();
-    if is_per_shard(&key.name) {
-        labels.push(("shard".to_string(), shard.index().to_string()));
+    if is_per_worker(&key.name) {
+        labels.push(("worker".to_string(), worker.to_string()));
     }
     labels.sort();
 
@@ -294,7 +292,7 @@ fn merge(
     }
 }
 
-/// Fold one shard's contribution into the running total for a series.
+/// Fold one worker's contribution into the running total for a series.
 ///
 /// Counters and extensive gauges sum. Histograms merge bucket-wise, which is
 /// exact — the payoff for fixed buckets over sampled quantiles.
@@ -365,13 +363,13 @@ fn format_float(v: f64) -> String {
 
 /// Owns the aggregator and answers scrapes.
 pub(crate) async fn run(
-    shard_count: usize,
+    worker_count: usize,
     occupancies: WorkerOccupancies,
-    mut stats_rx: mailbox::Receiver<Box<ShardStatsReport>>,
+    mut stats_rx: mailbox::Receiver<Box<WorkerStatsReport>>,
     mut scrape_rx: mailbox::Receiver<oneshot::Sender<String>>,
     shutdown: CancellationToken,
 ) {
-    let mut aggregator = StatsAggregator::new(shard_count);
+    let mut aggregator = StatsAggregator::new(worker_count);
 
     loop {
         pulsebeam_runtime::select! {
@@ -409,13 +407,13 @@ mod tests {
     }
 
     fn report(
-        shard: usize,
+        worker: usize,
         epoch: u64,
         schema: Option<Schema>,
         counters: &[u64],
-    ) -> ShardStatsReport {
-        ShardStatsReport {
-            shard: ShardId::new(shard),
+    ) -> WorkerStatsReport {
+        WorkerStatsReport {
+            worker,
             schema_epoch: epoch,
             schema,
             counters: counters.to_vec(),
@@ -438,10 +436,10 @@ mod tests {
         agg.absorb(report(1, 1, Some(schema(&["drops"], &[])), &[5]));
 
         let out = agg.render();
-        assert_eq!(value_of(&out, "pulsebeam_shard_drops"), Some(12.0));
+        assert_eq!(value_of(&out, "pulsebeam_worker_drops"), Some(12.0));
         assert!(
-            !out.contains("shard=\""),
-            "a non-allowlisted metric must not carry a shard label:\n{out}"
+            !out.contains("worker=\""),
+            "a non-allowlisted metric must not carry a worker label:\n{out}"
         );
     }
 
@@ -463,11 +461,11 @@ mod tests {
 
         let out = agg.render();
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_participants_live{shard=\"0\"}"),
+            value_of(&out, "pulsebeam_worker_participants_live{worker=\"0\"}"),
             Some(3.0)
         );
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_participants_live{shard=\"1\"}"),
+            value_of(&out, "pulsebeam_worker_participants_live{worker=\"1\"}"),
             Some(9.0)
         );
     }
@@ -516,27 +514,33 @@ mod tests {
     #[test]
     fn a_newer_report_replaces_rather_than_adds() {
         // The property that makes the lossy lane free: reports are cumulative,
-        // so absorbing two from one shard must not double-count.
+        // so absorbing two from one worker must not double-count.
         let mut agg = StatsAggregator::new(1);
         agg.absorb(report(0, 1, Some(schema(&["drops"], &[])), &[7]));
         agg.absorb(report(0, 1, None, &[9]));
 
-        assert_eq!(value_of(&agg.render(), "pulsebeam_shard_drops"), Some(9.0));
+        assert_eq!(value_of(&agg.render(), "pulsebeam_worker_drops"), Some(9.0));
     }
 
     #[test]
     fn a_silent_shard_keeps_contributing_its_last_totals() {
-        // If a shard's contribution left the sum the exported counter would
+        // If a worker's contribution left the sum the exported counter would
         // fall, and Prometheus reads any counter decrease as a reset —
         // silently corrupting every rate() spanning that scrape.
         let mut agg = StatsAggregator::new(2);
         agg.absorb(report(0, 1, Some(schema(&["drops"], &[])), &[7]));
         agg.absorb(report(1, 1, Some(schema(&["drops"], &[])), &[5]));
-        assert_eq!(value_of(&agg.render(), "pulsebeam_shard_drops"), Some(12.0));
+        assert_eq!(
+            value_of(&agg.render(), "pulsebeam_worker_drops"),
+            Some(12.0)
+        );
 
-        // Shard 1 goes silent; only shard 0 reports again.
+        // Worker 1 goes silent; only worker 0 reports again.
         agg.absorb(report(0, 1, None, &[8]));
-        assert_eq!(value_of(&agg.render(), "pulsebeam_shard_drops"), Some(13.0));
+        assert_eq!(
+            value_of(&agg.render(), "pulsebeam_worker_drops"),
+            Some(13.0)
+        );
     }
 
     #[test]
@@ -544,15 +548,15 @@ mod tests {
         let mut agg = StatsAggregator::new(3);
         let mut previous = 0.0;
         for round in 1..=5u64 {
-            for shard in 0..3 {
-                // Shard 2 stops reporting after the second round.
-                if shard == 2 && round > 2 {
+            for worker in 0..3 {
+                // Worker 2 stops reporting after the second round.
+                if worker == 2 && round > 2 {
                     continue;
                 }
                 let s = (round == 1).then(|| schema(&["drops"], &[]));
-                agg.absorb(report(shard, 1, s, &[round * 10]));
+                agg.absorb(report(worker, 1, s, &[round * 10]));
             }
-            let now = value_of(&agg.render(), "pulsebeam_shard_drops").expect("series");
+            let now = value_of(&agg.render(), "pulsebeam_worker_drops").expect("series");
             assert!(now >= previous, "counter fell from {previous} to {now}");
             previous = now;
         }
@@ -566,7 +570,7 @@ mod tests {
         agg.absorb(report(0, 2, None, &[999]));
 
         assert_eq!(
-            value_of(&agg.render(), "pulsebeam_shard_drops"),
+            value_of(&agg.render(), "pulsebeam_worker_drops"),
             Some(7.0),
             "values from an unknown schema epoch must be ignored"
         );
@@ -585,9 +589,9 @@ mod tests {
         b.count = 5;
 
         let mut agg = StatsAggregator::new(2);
-        for (shard, hist) in [(0, a), (1, b)] {
-            agg.absorb(ShardStatsReport {
-                shard: ShardId::new(shard),
+        for (worker, hist) in [(0, a), (1, b)] {
+            agg.absorb(WorkerStatsReport {
+                worker,
                 schema_epoch: 1,
                 schema: Some(schema(&[], &["delay_us"])),
                 counters: Vec::new(),
@@ -597,12 +601,12 @@ mod tests {
         }
 
         let out = agg.render();
-        assert_eq!(value_of(&out, "pulsebeam_shard_delay_us_count"), Some(8.0));
-        assert_eq!(value_of(&out, "pulsebeam_shard_delay_us_sum"), Some(15.0));
+        assert_eq!(value_of(&out, "pulsebeam_worker_delay_us_count"), Some(8.0));
+        assert_eq!(value_of(&out, "pulsebeam_worker_delay_us_sum"), Some(15.0));
 
         let buckets: Vec<f64> = out
             .lines()
-            .filter(|l| l.starts_with("pulsebeam_shard_delay_us_bucket"))
+            .filter(|l| l.starts_with("pulsebeam_worker_delay_us_bucket"))
             .filter_map(|l| l.rsplit_once(' ')?.1.parse().ok())
             .collect();
         assert_eq!(buckets.len(), hist_buckets());
@@ -637,15 +641,15 @@ mod tests {
 
         let out = agg.render();
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_drops{reason=\"late\"}"),
+            value_of(&out, "pulsebeam_worker_drops{reason=\"late\"}"),
             Some(11.0)
         );
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_drops{reason=\"full\"}"),
+            value_of(&out, "pulsebeam_worker_drops{reason=\"full\"}"),
             Some(22.0)
         );
         assert_eq!(
-            out.matches("# TYPE pulsebeam_shard_drops ").count(),
+            out.matches("# TYPE pulsebeam_worker_drops ").count(),
             1,
             "a metric name must carry exactly one TYPE line:\n{out}"
         );
@@ -657,31 +661,31 @@ mod tests {
         // values positionally against the schema, so a misalignment between
         // what the recorder allocates and what it names would silently
         // mislabel every series.
-        use crate::shard::recorder::ShardRecorder;
+        use crate::control::worker_metrics::WorkerRecorder;
         use metrics::{counter, histogram, with_local_recorder};
 
         let mut agg = StatsAggregator::new(2);
-        for shard in 0..2usize {
-            let recorder = ShardRecorder::new();
+        for worker in 0..2usize {
+            let recorder = WorkerRecorder::new();
             with_local_recorder(&recorder, || {
                 metrics::describe_counter!("packets", "packets forwarded");
-                counter!("packets").increment(shard.saturating_add(1) as u64);
+                counter!("packets").increment(worker.saturating_add(1) as u64);
                 counter!("drops", "reason" => "late").increment(1);
                 histogram!("delay_us").record(3.0);
             });
-            agg.absorb(recorder.snapshot(ShardId::new(shard)));
+            agg.absorb(recorder.snapshot(worker));
         }
 
         let out = agg.render();
-        assert_eq!(value_of(&out, "pulsebeam_shard_packets"), Some(3.0));
+        assert_eq!(value_of(&out, "pulsebeam_worker_packets"), Some(3.0));
         assert_eq!(
-            value_of(&out, "pulsebeam_shard_drops{reason=\"late\"}"),
+            value_of(&out, "pulsebeam_worker_drops{reason=\"late\"}"),
             Some(2.0)
         );
-        assert_eq!(value_of(&out, "pulsebeam_shard_delay_us_count"), Some(2.0));
-        assert_eq!(value_of(&out, "pulsebeam_shard_delay_us_sum"), Some(6.0));
+        assert_eq!(value_of(&out, "pulsebeam_worker_delay_us_count"), Some(2.0));
+        assert_eq!(value_of(&out, "pulsebeam_worker_delay_us_sum"), Some(6.0));
         assert!(
-            out.contains("# HELP pulsebeam_shard_packets packets forwarded"),
+            out.contains("# HELP pulsebeam_worker_packets packets forwarded"),
             "descriptions must survive the trip:\n{out}"
         );
     }

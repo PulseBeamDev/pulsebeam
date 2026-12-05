@@ -17,7 +17,7 @@ fn retirement_fences_execution_and_failure_revokes_retirement() {
 
 #[test]
 fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
-    let recorder = crate::shard::recorder::ShardRecorder::new();
+    let recorder = crate::control::worker_metrics::WorkerRecorder::new();
     metrics::with_local_recorder(&recorder, || {
         let (sender, _ready) = mailbox::bounded(NonZeroUsize::MIN);
         let (controller, endpoint) = pair(ConnectionId::new(), sender);
@@ -36,7 +36,7 @@ fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
         assert!(!endpoint.input([2]));
         assert!(!endpoint.input([3]));
     });
-    let report = recorder.snapshot(crate::id::ShardId::new(0));
+    let report = recorder.snapshot(0);
     let schema = report.schema.unwrap();
     let value = |name: &str, lane: &str| {
         schema

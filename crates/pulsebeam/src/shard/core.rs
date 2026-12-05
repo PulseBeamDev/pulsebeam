@@ -49,12 +49,9 @@ use crate::participant::owner::{
 };
 use crate::participant::rtc_install;
 #[cfg(test)]
-use crate::{
-    participant::{
-        batcher::GsoSendBatch,
-        transport::{RtcIngress, RtcWriteResult},
-    },
-    shard::timer::TimerWheel,
+use crate::participant::{
+    batcher::GsoSendBatch,
+    transport::{RtcIngress, RtcWriteResult},
 };
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
@@ -93,6 +90,8 @@ enum PublisherLookupResult {
 
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+use fixture::FixtureTimers;
 #[cfg(test)]
 pub(crate) use fixture::RoutingFixture;
 
@@ -626,7 +625,7 @@ pub(crate) struct RoutingState {
     wan_vp9_followups: BTreeSet<(Instant, FabricSourceHandle)>,
     publisher_interests: Vec<ActivePublisherInterest>,
     #[cfg(test)]
-    timers: TimerWheel,
+    timers: FixtureTimers,
     dirty: DirtyTracker,
     ready_rtc_fabric: RtcFabricReaders,
     #[cfg(test)]
@@ -1947,7 +1946,7 @@ impl RoutingState {
             runtime,
             publisher_interests: Vec::new(),
             #[cfg(test)]
-            timers: TimerWheel::new(PARTICIPANT_CAPACITY_HINT),
+            timers: FixtureTimers::new(PARTICIPANT_CAPACITY_HINT),
             dirty: DirtyTracker::with_capacity(PARTICIPANT_CAPACITY_HINT),
             ready_rtc_fabric: RtcFabricReaders::default(),
             #[cfg(test)]

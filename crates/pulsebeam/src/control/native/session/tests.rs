@@ -1892,7 +1892,7 @@ fn initial_enumeration_is_finite_fair_and_not_a_live_catchup_barrier() {
 
 #[test]
 fn output_admission_metric_requires_a_matching_receipt() {
-    let recorder = crate::shard::recorder::ShardRecorder::new();
+    let recorder = crate::control::worker_metrics::WorkerRecorder::new();
     metrics::with_local_recorder(&recorder, || {
         let mut session = session();
         session.poll().unwrap().unwrap();
@@ -1913,7 +1913,7 @@ fn output_admission_metric_requires_a_matching_receipt() {
         assert!(session.commit_sent(receipt).unwrap());
         assert!(!session.commit_sent(receipt).unwrap());
     });
-    let report = recorder.snapshot(crate::id::ShardId::new(0));
+    let report = recorder.snapshot(0);
     let schema = report.schema.unwrap();
     let index = schema
         .histograms

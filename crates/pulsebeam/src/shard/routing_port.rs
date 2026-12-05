@@ -5,22 +5,13 @@ use std::{
     task::{Context, Poll},
 };
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "shard-owned recorder; temporary clones never escape a poll"
-)]
-use std::{sync::Arc, time::Duration};
-
 use crate::clock::WallAnchor;
 
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
-    entity::ParticipantId,
-    id::ShardId,
-    shard::recorder::{ShardRecorder, ShardStatsReport},
-    track::Track,
+    control::worker_metrics::WorkerStats, entity::ParticipantId, id::ShardId, track::Track,
 };
 
 use super::{core::RoutingState, updates::RevisionApplication};
@@ -37,46 +28,8 @@ pub(crate) const SHARD_RECEIVER_UPDATE_BUDGET: usize = 256;
 pub(crate) const SHARD_PIPELINE_BUDGET: usize = 512;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
 
-/// How often a shard hands its metrics to the control plane.
-///
-/// The values are cumulative and absolute, so this is a staleness bound and
-/// nothing more — a lost report costs a stale scrape, never a lost count.
-pub(crate) const STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Depth of the shard -> aggregator metrics queue.
-///
-/// Shallow on purpose. At one report per second per shard a backlog means the
-/// aggregator is wedged, and the newest report supersedes every older one, so
-/// queueing them would only export staler numbers more slowly.
-pub(crate) const STATS_CAPACITY: usize = 4;
-
-/// A tick busier than this defers its metrics report to the next one.
-///
-/// The snapshot is sub-microsecond, but there is no reason to spend it on top
-/// of a tick that is already long when the next tick will almost certainly be
-/// cheaper. [`STATS_DEADLINE_SLACK`] bounds how long that can go on.
-const STATS_BUSY_TICK: Duration = Duration::from_micros(200);
-const LONG_TICK: Duration = Duration::from_millis(10);
-
-/// How far past its due time a report may be deferred waiting for a cheap
-/// tick. A shard saturated for this long reports anyway: stale metrics from a
-/// struggling shard are exactly the ones worth having.
-const STATS_DEADLINE_SLACK: Duration = STATS_REPORT_INTERVAL;
-
-/// Registered once per shard so `/metrics` carries `# HELP` for what every
-/// shard always reports. Repeating these per tick would be harmless but
-/// pointless; the recorder ignores a description it already has.
-fn describe_shard_metrics() {
+fn describe_routing_metrics() {
     crate::control::native::handoff::describe_metrics();
-    metrics::describe_gauge!(
-        "participants_live",
-        "participants this shard currently owns"
-    );
-    metrics::describe_histogram!(
-        "tick_us",
-        metrics::Unit::Microseconds,
-        "how long one shard loop iteration took"
-    );
     metrics::describe_counter!(
         "routing_drop",
         "recoverable packet or topology drops by lane, stage, and origin"
@@ -86,12 +39,8 @@ fn describe_shard_metrics() {
         "Fabric RTP branches committed by their first successful bounded RTC enqueue"
     );
     metrics::describe_counter!(
-        "shard_tick_budget_hit",
-        "ticks that exhausted a bounded work phase before its queue drained"
-    );
-    metrics::describe_counter!(
-        "shard_long_tick",
-        "ticks longer than the realtime latency alarm threshold"
+        "routing_budget_hit",
+        "Routing turns that exhausted a bounded work phase before its queue drained"
     );
     metrics::describe_counter!(
         "upstream_route_miss",
@@ -196,40 +145,6 @@ struct RoutingPort {
     event_tx: mailbox::Sender<ShardEventMessage>,
     retry_event: Option<ShardEvent>,
     shard_id: ShardId,
-    health_metrics: ShardHealthMetrics,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "shard-owned recorder; temporary clones never escape a poll"
-    )]
-    recorder: Arc<ShardRecorder>,
-    stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
-    stats_due: Instant,
-    last_busy: Duration,
-}
-
-struct ShardHealthMetrics {
-    participants_live: metrics::Gauge,
-    tick_us: metrics::Histogram,
-    shard_long_tick: metrics::Counter,
-}
-
-impl ShardHealthMetrics {
-    fn register(recorder: &ShardRecorder) -> Self {
-        metrics::with_local_recorder(recorder, || Self {
-            participants_live: metrics::gauge!("participants_live"),
-            tick_us: metrics::histogram!("tick_us"),
-            shard_long_tick: metrics::counter!("shard_long_tick"),
-        })
-    }
-
-    fn observe(&self, participants: usize, previous_busy: Duration) {
-        self.participants_live.set(participants as f64);
-        self.tick_us
-            .record(u64::try_from(previous_busy.as_micros()).unwrap_or(u64::MAX) as f64);
-        if previous_busy >= LONG_TICK {
-            self.shard_long_tick.increment(1);
-        }
-    }
 }
 
 pub(crate) struct Binding {
@@ -237,7 +152,6 @@ pub(crate) struct Binding {
     pub(crate) owner: super::fabric_owner::ResidentInbox,
     pub(crate) events: mailbox::Sender<ShardEventMessage>,
     pub(crate) wan: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
-    pub(crate) stats: Option<mailbox::Sender<Box<ShardStatsReport>>>,
     pub(crate) clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     pub(crate) rtc: Option<crate::participant::lifetimes::Residence>,
     pub(crate) native: Option<super::quic::QuicShard>,
@@ -246,6 +160,7 @@ pub(crate) struct Binding {
 pub(crate) struct RoutingPorts {
     ports: Vec<RoutingPort>,
     next: usize,
+    stats: Option<WorkerStats>,
 }
 
 impl RoutingPorts {
@@ -254,13 +169,18 @@ impl RoutingPorts {
         origin: Instant,
         wall: WallAnchor,
         worker: WorkerMedia,
+        stats: Option<WorkerStats>,
     ) -> Self {
+        if let Some(stats) = &stats {
+            stats.register(describe_routing_metrics);
+        }
         Self {
             ports: bindings
                 .into_iter()
                 .map(|binding| RoutingPort::attach(binding, origin, wall, worker.clone()))
                 .collect(),
             next: 0,
+            stats,
         }
     }
 }
@@ -269,7 +189,14 @@ impl RoutingProjection for RoutingPorts {
     fn drive(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> std::io::Result<bool> {
         let count = self.ports.len();
         let now = Instant::now();
-        let mut earliest: Option<Instant> = None;
+        let mut earliest = self.stats.as_mut().map(|stats| {
+            stats.report(now, || {
+                self.ports.iter().fold(0usize, |count, port| {
+                    count.saturating_add(port.core.participant_count())
+                })
+            });
+            stats.deadline()
+        });
         let (before, after) = self
             .ports
             .split_at_mut_checked(self.next)
@@ -299,7 +226,11 @@ impl RoutingProjection for RoutingPorts {
                 } else {
                     next.saturating_sub(count)
                 };
-                port.drive()?;
+                if let Some(stats) = &mut self.stats {
+                    stats.record_turn(|| port.drive())?;
+                } else {
+                    port.drive()?;
+                }
                 return Ok(true);
             }
         }
@@ -312,22 +243,11 @@ impl RoutingPort {
         self.media_ready.begin_turn();
         self.media_feedback.begin_turn();
         let at = pulsebeam_runtime::net::ReceiveTime::now();
-        let busy_start = at.monotonic;
-        let previous_busy = self.last_busy;
-        let recorder = self.recorder.clone();
-        let result = metrics::with_local_recorder(&*recorder, || {
-            self.observe_health(previous_busy);
-            self.tick(at)?;
-            if let Some(quic) = &mut self.quic {
-                quic.poll(Instant::now(), &mut self.core)?;
-            }
-            self.flush_shard_events()
-        });
-        result?;
-        let end = Instant::now();
-        self.last_busy = end.saturating_duration_since(busy_start);
-        self.report_stats(end, self.last_busy);
-        Ok(())
+        self.tick(at)?;
+        if let Some(quic) = &mut self.quic {
+            quic.poll(Instant::now(), &mut self.core)?;
+        }
+        self.flush_shard_events()
     }
 
     fn attach(
@@ -340,7 +260,6 @@ impl RoutingPort {
                 },
             events: event_tx,
             wan: wan_rx,
-            stats: stats_tx,
             clock: mut clock_rx,
             rtc,
             native,
@@ -357,9 +276,6 @@ impl RoutingPort {
         }
         core.set_wan_receive(crate::link::receive::ReceiveAddress::new(shard_id, &wan_rx));
         let wan_receive = crate::link::receive::ReceivePort::new(shard_id, wan_rx, clock_origin);
-        let recorder = ShardRecorder::shared();
-        metrics::with_local_recorder(&*recorder, describe_shard_metrics);
-        let health_metrics = ShardHealthMetrics::register(&recorder);
 
         Self {
             media_ready: core.media_ready_port().clone(),
@@ -373,62 +289,11 @@ impl RoutingPort {
             event_tx,
             retry_event: None,
             shard_id,
-            health_metrics,
-            recorder,
-            stats_tx,
-            stats_due: Instant::now()
-                .checked_add(STATS_REPORT_INTERVAL)
-                .unwrap_or_else(Instant::now),
-            last_busy: Duration::ZERO,
         }
-    }
-
-    /// What every shard reports whether or not it is carrying traffic.
-    ///
-    /// Without these a quiet shard registers no metrics at all, and `/metrics`
-    /// cannot distinguish a healthy idle shard from one that died — which is
-    /// the first question worth asking of a thread-per-core node.
-    ///
-    /// Recorded for the previous tick so it costs one recorder scope per loop
-    /// rather than two.
-    fn observe_health(&self, previous_busy: Duration) {
-        self.health_metrics
-            .observe(self.core.participant_count(), previous_busy);
-    }
-
-    /// Hand this shard's cumulative metrics to the control plane.
-    ///
-    /// Runs after the tick's work is done and the shard is on its way back to
-    /// the park, never between packets. It waits for a cheap tick when it can,
-    /// so the snapshot lands in slack rather than on top of a long tick, and
-    /// gives up waiting after [`STATS_DEADLINE_SLACK`] so a saturated shard —
-    /// the one whose numbers matter most — still reports.
-    fn report_stats(&mut self, now: Instant, busy: Duration) {
-        let Some(tx) = &self.stats_tx else {
-            return;
-        };
-        if now < self.stats_due {
-            return;
-        }
-        let hard_deadline = self.stats_due.checked_add(STATS_DEADLINE_SLACK);
-        if busy > STATS_BUSY_TICK && hard_deadline.is_some_and(|hard| now < hard) {
-            return;
-        }
-
-        // Dropping is free: the values are cumulative and absolute, so the
-        // next report carries everything this one would have.
-        let _ = tx.try_send(Box::new(self.recorder.snapshot(self.shard_id)));
-        self.stats_due = now.checked_add(STATS_REPORT_INTERVAL).unwrap_or(now);
     }
 
     fn next_wait_deadline(&mut self) -> Option<Instant> {
-        // A quiet shard must still wake to report, or its metrics would freeze
-        // at whatever it last had traffic for.
-        let stats_deadline = self.stats_tx.as_ref().map(|_| self.stats_due);
-        match (self.core.next_timer_deadline(), stats_deadline) {
-            (Some(timer), Some(stats)) => Some(timer.min(stats)),
-            (timer, stats) => timer.or(stats),
-        }
+        self.core.next_timer_deadline()
     }
 
     async fn wait_for_inputs(&mut self) -> std::io::Result<()> {
@@ -551,16 +416,15 @@ impl RoutingPort {
     }
 
     fn tick_budget_hit(&self, phase: &'static str) {
-        metrics::counter!("shard_tick_budget_hit", "phase" => phase).increment(1);
+        metrics::counter!("routing_budget_hit", "phase" => phase).increment(1);
         #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_counter("shard_tick_budget_hit");
+        crate::sim_metrics::record_routing_counter("routing_budget_hit");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shard::recorder::MetricSeries;
 
     #[test]
     fn shared_udp_classifies_headers_and_uses_the_exact_live_cid_recipient() {
@@ -601,37 +465,5 @@ mod tests {
         );
         assert!(routes.retire(cid, binding.target(), now));
         assert_eq!(classify(&header), None);
-    }
-
-    fn find(keys: &[MetricSeries], name: &str) -> usize {
-        for (idx, key) in keys.iter().enumerate() {
-            if key.name == name {
-                return idx;
-            }
-        }
-        panic!("missing metric {name}");
-    }
-
-    #[test]
-    fn cached_health_handles_preserve_observations() {
-        let recorder = ShardRecorder::new();
-        let health = ShardHealthMetrics::register(&recorder);
-
-        health.observe(4, Duration::from_micros(50));
-        health.observe(7, LONG_TICK);
-
-        let report = recorder.snapshot(ShardId::new(0));
-        let schema = report.schema.expect("first report carries schema");
-        let participants = find(&schema.gauges, "participants_live");
-        let long_tick = find(&schema.counters, "shard_long_tick");
-        let tick = find(&schema.histograms, "tick_us");
-
-        assert_eq!(report.gauges[participants], 7.0);
-        assert_eq!(report.counters[long_tick], 1);
-        assert_eq!(report.histograms[tick].count, 2);
-        assert_eq!(
-            report.histograms[tick].sum,
-            50 + u64::try_from(LONG_TICK.as_micros()).expect("long tick fits microseconds")
-        );
     }
 }

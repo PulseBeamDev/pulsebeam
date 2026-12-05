@@ -980,10 +980,10 @@ impl NodeBuilder {
         // internal server never pays for a snapshot it would throw away.
         let stats_lane = if internal_ctx.is_some() {
             Some(mailbox::bounded::<
-                Box<crate::shard::recorder::ShardStatsReport>,
+                Box<crate::control::worker_metrics::WorkerStatsReport>,
             >(
                 core::num::NonZeroUsize::new(
-                    crate::shard::routing_port::STATS_CAPACITY.saturating_mul(shard_count.max(1)),
+                    crate::control::worker_metrics::REPORT_CAPACITY.saturating_mul(workers.get()),
                 )
                 .ok_or_else(|| anyhow::anyhow!("stats queue capacity must be nonzero"))?,
             ))
@@ -1014,7 +1014,6 @@ impl NodeBuilder {
             let (port, resident) = crate::shard::fabric_owner::attach(shard_id);
             resident_ports.push(port);
             let shard_event_tx = shard_event_tx.clone();
-            let shard_stats_tx = stats_tx.clone();
             let clock_rx = global_clock.subscribe();
             let rtc_clock = clock_rx.clone();
             let quic = if let Some(tls) = &quic_tls {
@@ -1107,7 +1106,6 @@ impl NodeBuilder {
                 owner: resident,
                 events: shard_event_tx,
                 wan: frame_rx,
-                stats: shard_stats_tx,
                 clock: clock_rx,
                 rtc: rtc_admission,
                 native,
@@ -1128,9 +1126,11 @@ impl NodeBuilder {
             let worker = inbox.worker();
             let id = media_service_base.checked_add(worker).context("Fabric service identity exhausted")?;
             let bindings = std::mem::take(routing.get_mut(worker).context("Fabric inbox has no routing slot")?);
+            let stats_tx = stats_tx.clone();
             shard_executor.spawn_on(id, worker, move |startup| {
                 let ingress = MediaIngress::attach(startup, inbox)?;
-                let routes = |media| RoutingPorts::attach(bindings, clock_origin, wall_anchor, media);
+                let stats = stats_tx.map(|tx| crate::control::worker_metrics::WorkerStats::new(worker, tx));
+                let routes = |media| RoutingPorts::attach(bindings, clock_origin, wall_anchor, media, stats);
                 Ok(pulsebeam_runtime::rt::ManagedService::new(ingress.with_routing(routes)))
             }).await?;
         }
@@ -1139,7 +1139,7 @@ impl NodeBuilder {
 
         if let (Some(ctx), Some(stats_rx)) = (internal_ctx, stats_rx) {
             control_tasks.spawn(ignore(ctx.serve_internal_http(
-                shard_count,
+                workers.get(),
                 occupancies,
                 stats_rx,
                 shutdown.child_token(),
@@ -1735,9 +1735,9 @@ mod internal {
 
         pub async fn serve_internal_http(
             self,
-            shard_count: usize,
+            workers: usize,
             occupancies: WorkerOccupancies,
-            stats_rx: mailbox::Receiver<Box<crate::shard::recorder::ShardStatsReport>>,
+            stats_rx: mailbox::Receiver<Box<crate::control::worker_metrics::WorkerStatsReport>>,
             shutdown: CancellationToken,
         ) -> Result<()> {
             const INDEX_HTML: &str = r#"
@@ -1757,7 +1757,7 @@ mod internal {
                 mailbox::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
             let mut services = JoinSet::new();
             services.spawn(crate::control::stats_aggregator::run(
-                shard_count,
+                workers,
                 occupancies,
                 stats_rx,
                 scrape_rx,

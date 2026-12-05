@@ -7,9 +7,6 @@ pub(crate) mod fabric_owner;
 pub(crate) mod feedback;
 pub(crate) mod participants;
 pub(crate) mod quic;
-pub(crate) mod recorder;
 pub(crate) mod router;
 pub(crate) mod routing_port;
-#[cfg(test)]
-mod timer;
 mod updates;

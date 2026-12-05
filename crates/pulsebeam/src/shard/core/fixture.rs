@@ -1,8 +1,11 @@
 use super::*;
+
+mod timers;
 use crate::shard::{
     fabric_owner::{FabricOwnerReceiver, revision::RevisionInbox},
     updates::QuicUpdate,
 };
+pub(super) use timers::FixtureTimers;
 
 pub(crate) struct RoutingFixture {
     pub(super) execution: RoutingState,

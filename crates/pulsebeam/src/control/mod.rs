@@ -18,6 +18,7 @@ pub(crate) mod stats_aggregator;
 pub mod steering;
 pub(crate) mod topology;
 pub mod ufrag;
+pub(crate) mod worker_metrics;
 
 const MAX_ACTIVE_PEER_LANES: usize = 64;
 

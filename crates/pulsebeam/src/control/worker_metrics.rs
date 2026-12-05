@@ -1,7 +1,7 @@
-//! A `metrics` recorder that a single shard owns outright.
+//! A `metrics` recorder that a single worker owns outright.
 //!
 //! The `metrics::*` macros stay exactly as written at every call site; what
-//! changes is which recorder they resolve against. Each shard installs this one
+//! changes is which recorder they resolve against. Each worker installs this one
 //! around its own tick, so an increment lands in memory only that core touches
 //! and never in the process-global registry, whose sharded locks and
 //! render-time walks are what put spikes in the forwarding tail.
@@ -12,19 +12,20 @@
 //! allocations. See `crates/pulsebeam/docs/thread-per-core.md`.
 #![allow(
     clippy::disallowed_types,
-    reason = "the handles are Arc<AtomicU64> because metrics::Counter::from_arc demands Send + Sync. Each slot is registered, written and read by exactly one shard on one core, so nothing is shared between cores and nothing contends. See crates/pulsebeam/docs/thread-per-core.md."
+    reason = "the handles are Arc<AtomicU64> because metrics::Counter::from_arc demands Send + Sync. Each slot is registered, written and read by exactly one worker on one core, so nothing is shared between cores and nothing contends."
 )]
 
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+use pulsebeam_queue as mailbox;
+use pulsebeam_runtime::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use metrics::{
     Counter, CounterFn, Gauge, GaugeFn, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
     SharedString, Unit,
 };
-
-use crate::id::ShardId;
 
 /// Slots per arena chunk. One chunk is 512 bytes — eight cache lines — so a
 /// full sweep of 64 counters touches eight lines rather than 64 allocations.
@@ -40,7 +41,7 @@ const HIST_BUCKETS: usize = 26;
 /// Reports that carry the schema even though it did not change.
 ///
 /// The schema rides along whenever it changes, but the lane is lossy, so a
-/// dropped report could otherwise strand a shard whose names the aggregator
+/// dropped report could otherwise strand a worker whose names the aggregator
 /// never learned. Resending on a slow heartbeat makes that self-healing at a
 /// cost of one string-cloning report every half minute.
 const SCHEMA_RESEND_EVERY: u32 = 30;
@@ -293,13 +294,13 @@ impl Default for HistSnapshot {
     }
 }
 
-/// One shard's cumulative view of itself, as a value.
+/// One worker's cumulative view of itself, as a value.
 ///
 /// Absolute, never a delta — which is what lets the lane carrying it drop
 /// freely. A lost report costs staleness until the next one, and nothing else.
 #[derive(Debug, Clone)]
-pub struct ShardStatsReport {
-    pub shard: ShardId,
+pub struct WorkerStatsReport {
+    pub worker: usize,
     pub schema_epoch: u64,
     pub schema: Option<Schema>,
     pub counters: Vec<u64>,
@@ -324,26 +325,114 @@ struct Registry {
     reports_since_schema: u32,
 }
 
-pub(crate) struct ShardRecorder {
+pub(crate) struct WorkerRecorder {
     registry: Mutex<Registry>,
 }
 
-impl ShardRecorder {
+pub(crate) const REPORT_CAPACITY: usize = 4;
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+const BUSY_TURN: Duration = Duration::from_micros(200);
+const LONG_TURN: Duration = Duration::from_millis(10);
+
+pub(crate) struct WorkerStats {
+    worker: usize,
+    output: mailbox::Sender<Box<WorkerStatsReport>>,
+    recorder: WorkerRecorder,
+    participants: Gauge,
+    turn_us: Histogram,
+    long_turns: Counter,
+    due: Instant,
+    last_busy: Duration,
+}
+
+impl WorkerStats {
+    pub(crate) fn new(worker: usize, output: mailbox::Sender<Box<WorkerStatsReport>>) -> Self {
+        let recorder = WorkerRecorder::new();
+        let (participants, turn_us, long_turns) = metrics::with_local_recorder(&recorder, || {
+            metrics::describe_gauge!(
+                "participants_live",
+                "Participants attached to this Fabric worker"
+            );
+            metrics::describe_histogram!(
+                "tick_us",
+                metrics::Unit::Microseconds,
+                "Duration of a Fabric routing turn"
+            );
+            metrics::describe_counter!(
+                "long_turns",
+                "Routing turns longer than the realtime latency alarm threshold"
+            );
+            (
+                metrics::gauge!("participants_live"),
+                metrics::histogram!("tick_us"),
+                metrics::counter!("long_turns"),
+            )
+        });
+        let now = Instant::now();
+        Self {
+            worker,
+            output,
+            recorder,
+            participants,
+            turn_us,
+            long_turns,
+            due: now.checked_add(REPORT_INTERVAL).unwrap_or(now),
+            last_busy: Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn register(&self, register: impl FnOnce()) {
+        metrics::with_local_recorder(&self.recorder, register);
+    }
+
+    pub(crate) fn record_turn<T>(&mut self, drive: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = metrics::with_local_recorder(&self.recorder, drive);
+        self.record_busy(Instant::now().saturating_duration_since(start));
+        result
+    }
+
+    fn record_busy(&mut self, duration: Duration) {
+        self.last_busy = duration;
+        self.turn_us
+            .record(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX) as f64);
+        if duration >= LONG_TURN {
+            self.long_turns.increment(1);
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        if self.last_busy > BUSY_TURN {
+            return self.due.checked_add(REPORT_INTERVAL).unwrap_or(self.due);
+        }
+        self.due
+    }
+
+    pub(crate) fn report(&mut self, now: Instant, count: impl FnOnce() -> usize) {
+        if now < self.deadline() {
+            return;
+        }
+        self.participants.set(count() as f64);
+        // A full queue may drop a snapshot: the next one is cumulative.
+        let _ = self
+            .output
+            .try_send(Box::new(self.recorder.snapshot(self.worker)));
+        self.due = now.checked_add(REPORT_INTERVAL).unwrap_or(now);
+    }
+}
+
+impl WorkerRecorder {
     pub(crate) fn new() -> Self {
         Self {
             registry: Mutex::new(Registry::default()),
         }
     }
 
-    pub(crate) fn shared() -> Arc<Self> {
-        Arc::new(Self::new())
-    }
-
-    /// Copy out everything this shard has recorded.
+    /// Copy out everything this worker has recorded.
     ///
     /// A linear scan of the arenas, not a walk of the lookup maps. The maps
     /// exist only for registration, which happens once per call site.
-    pub(crate) fn snapshot(&self, shard: ShardId) -> ShardStatsReport {
+    pub(crate) fn snapshot(&self, worker: usize) -> WorkerStatsReport {
         let mut reg = self.registry.lock();
 
         let mut counters = Vec::new();
@@ -380,8 +469,8 @@ impl ShardRecorder {
             None
         };
 
-        ShardStatsReport {
-            shard,
+        WorkerStatsReport {
+            worker,
             schema_epoch: reg.epoch,
             schema,
             counters,
@@ -398,7 +487,7 @@ impl Registry {
             text: description.to_string(),
         };
         // Only a *change* bumps the epoch. `describe_*!` in a loop would
-        // otherwise mark the schema dirty on every tick, and the shard would
+        // otherwise mark the schema dirty on every tick, and the worker would
         // pay the string-cloning report every second instead of every thirty.
         if self.descriptions.get(key.as_str()) == Some(&desc) {
             return;
@@ -412,7 +501,7 @@ impl Registry {
     }
 }
 
-impl Recorder for ShardRecorder {
+impl Recorder for WorkerRecorder {
     fn describe_counter(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
         self.registry.lock().describe(key, unit, description);
     }
@@ -488,7 +577,7 @@ mod tests {
     use super::*;
     use metrics::{counter, gauge, histogram, with_local_recorder};
 
-    const SHARD: ShardId = ShardId::new(0);
+    const WORKER: usize = 0;
 
     fn find(keys: &[MetricSeries], name: &str) -> Option<usize> {
         // A plain loop, not `.position`: the architecture guard scans this
@@ -502,14 +591,46 @@ mod tests {
     }
 
     #[test]
+    fn one_worker_snapshot_covers_its_turns_and_samples_participants_only_when_due() {
+        let (output, mut reports) = mailbox::bounded(std::num::NonZeroUsize::MIN);
+        let worker = 3;
+        let mut stats = WorkerStats::new(worker, output);
+        let soft = stats.deadline();
+        stats.record_busy(Duration::from_micros(50));
+        stats.record_busy(LONG_TURN);
+
+        stats.report(soft, || {
+            panic!("busy worker should not sample before the hard deadline")
+        });
+        assert!(reports.try_recv().is_err());
+
+        stats.report(stats.deadline(), || 7);
+        let first = reports.try_recv().unwrap();
+        assert_eq!(first.worker, worker);
+        let schema = first.schema.expect("first report carries schema");
+        let participants = find(&schema.gauges, "participants_live").unwrap();
+        let long_turns = find(&schema.counters, "long_turns").unwrap();
+        let tick = find(&schema.histograms, "tick_us").unwrap();
+        assert_eq!(first.gauges[participants], 7.0);
+        assert_eq!(first.counters[long_turns], 1);
+        assert_eq!(first.histograms[tick].count, 2);
+        assert_eq!(first.histograms[tick].sum, 10_050);
+
+        stats.report(stats.deadline(), || 0);
+        let idle = reports.try_recv().unwrap();
+        assert_eq!(idle.gauges[participants], 0.0);
+        assert_eq!(idle.counters[long_turns], 1);
+    }
+
+    #[test]
     fn increments_accumulate_in_the_local_recorder() {
-        let recorder = ShardRecorder::new();
+        let recorder = WorkerRecorder::new();
         with_local_recorder(&recorder, || {
             counter!("packets").increment(3);
             counter!("packets").increment(4);
         });
 
-        let report = recorder.snapshot(SHARD);
+        let report = recorder.snapshot(WORKER);
         let schema = report.schema.expect("first report carries the schema");
         let idx = find(&schema.counters, "packets").expect("counter registered");
         assert_eq!(report.counters[idx], 7);
@@ -517,36 +638,36 @@ mod tests {
 
     #[test]
     fn two_recorders_on_one_thread_stay_independent() {
-        // The property the sim path depends on: under SharedRuntime every shard
+        // The property the sim path depends on: under SharedRuntime every worker
         // of a node runs on the same thread, so attribution must come from the
         // installed recorder rather than from thread identity.
-        let a = ShardRecorder::new();
-        let b = ShardRecorder::new();
+        let a = WorkerRecorder::new();
+        let b = WorkerRecorder::new();
 
         with_local_recorder(&a, || counter!("packets").increment(10));
         with_local_recorder(&b, || counter!("packets").increment(1));
 
-        let (ra, rb) = (a.snapshot(ShardId::new(0)), b.snapshot(ShardId::new(1)));
+        let (ra, rb) = (a.snapshot(0), b.snapshot(1));
         assert_eq!(ra.counters, vec![10]);
         assert_eq!(rb.counters, vec![1]);
     }
 
     #[test]
     fn recording_outside_the_scope_does_not_reach_the_recorder() {
-        let recorder = ShardRecorder::new();
+        let recorder = WorkerRecorder::new();
         counter!("escaped").increment(1);
-        assert!(recorder.snapshot(SHARD).counters.is_empty());
+        assert!(recorder.snapshot(WORKER).counters.is_empty());
     }
 
     #[test]
     fn labels_distinguish_series_under_one_name() {
-        let recorder = ShardRecorder::new();
+        let recorder = WorkerRecorder::new();
         with_local_recorder(&recorder, || {
             counter!("drops", "reason" => "late").increment(2);
             counter!("drops", "reason" => "full").increment(5);
         });
 
-        let report = recorder.snapshot(SHARD);
+        let report = recorder.snapshot(WORKER);
         let schema = report.schema.expect("schema");
         assert_eq!(schema.counters.len(), 2);
         assert_eq!(report.counters.iter().sum::<u64>(), 7);
@@ -554,7 +675,7 @@ mod tests {
 
     #[test]
     fn gauges_round_trip_through_bit_storage() {
-        let recorder = ShardRecorder::new();
+        let recorder = WorkerRecorder::new();
         with_local_recorder(&recorder, || {
             gauge!("ratio").set(0.75);
             gauge!("ratio").increment(0.25);
@@ -562,7 +683,7 @@ mod tests {
             gauge!("depth").decrement(1.5);
         });
 
-        let report = recorder.snapshot(SHARD);
+        let report = recorder.snapshot(WORKER);
         let schema = report.schema.expect("schema");
         let ratio = find(&schema.gauges, "ratio").expect("gauge");
         let depth = find(&schema.gauges, "depth").expect("gauge");
@@ -572,7 +693,7 @@ mod tests {
 
     #[test]
     fn histogram_buckets_are_exact_and_bounded() {
-        let recorder = ShardRecorder::new();
+        let recorder = WorkerRecorder::new();
         let samples = [0u64, 1, 2, 3, 4, 1_000, u64::from(u32::MAX)];
         with_local_recorder(&recorder, || {
             for s in samples {
@@ -580,7 +701,7 @@ mod tests {
             }
         });
 
-        let report = recorder.snapshot(SHARD);
+        let report = recorder.snapshot(WORKER);
         let hist = report.histograms[0];
         assert_eq!(hist.count, samples.len() as u64);
         assert_eq!(hist.sum, samples.iter().sum::<u64>());
@@ -618,7 +739,7 @@ mod tests {
 
     #[test]
     fn the_arena_survives_growing_past_one_chunk() {
-        let recorder = ShardRecorder::new();
+        let recorder = WorkerRecorder::new();
         let total = CHUNK_SLOTS * 3 + 7;
         with_local_recorder(&recorder, || {
             for i in 0..total {
@@ -626,7 +747,7 @@ mod tests {
             }
         });
 
-        let report = recorder.snapshot(SHARD);
+        let report = recorder.snapshot(WORKER);
         assert_eq!(report.counters.len(), total);
         assert_eq!(
             report.counters.iter().sum::<u64>(),
@@ -637,18 +758,18 @@ mod tests {
 
     #[test]
     fn the_schema_rides_only_when_it_changes() {
-        let recorder = ShardRecorder::new();
+        let recorder = WorkerRecorder::new();
         with_local_recorder(&recorder, || counter!("a").increment(1));
 
-        assert!(recorder.snapshot(SHARD).schema.is_some(), "first report");
+        assert!(recorder.snapshot(WORKER).schema.is_some(), "first report");
         assert!(
-            recorder.snapshot(SHARD).schema.is_none(),
+            recorder.snapshot(WORKER).schema.is_none(),
             "unchanged schema should not be resent"
         );
 
         with_local_recorder(&recorder, || counter!("b").increment(1));
         assert!(
-            recorder.snapshot(SHARD).schema.is_some(),
+            recorder.snapshot(WORKER).schema.is_some(),
             "a new metric must resend the schema"
         );
     }
@@ -656,24 +777,24 @@ mod tests {
     #[test]
     fn the_schema_is_resent_on_a_heartbeat() {
         // The lane is lossy, so a dropped schema report must not strand a
-        // shard whose names the aggregator never learned.
-        let recorder = ShardRecorder::new();
+        // worker whose names the aggregator never learned.
+        let recorder = WorkerRecorder::new();
         with_local_recorder(&recorder, || counter!("a").increment(1));
-        recorder.snapshot(SHARD);
+        recorder.snapshot(WORKER);
 
-        let resent = (0..=SCHEMA_RESEND_EVERY).any(|_| recorder.snapshot(SHARD).schema.is_some());
+        let resent = (0..=SCHEMA_RESEND_EVERY).any(|_| recorder.snapshot(WORKER).schema.is_some());
         assert!(resent, "schema was never resent");
     }
 
     #[test]
     fn descriptions_reach_the_schema() {
-        let recorder = ShardRecorder::new();
+        let recorder = WorkerRecorder::new();
         with_local_recorder(&recorder, || {
             metrics::describe_counter!("packets", Unit::Count, "packets forwarded");
             counter!("packets").increment(1);
         });
 
-        let schema = recorder.snapshot(SHARD).schema.expect("schema");
+        let schema = recorder.snapshot(WORKER).schema.expect("schema");
         let mut found = None;
         for (name, desc) in &schema.descriptions {
             if name == "packets" {

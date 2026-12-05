@@ -65,8 +65,8 @@ pub async fn wait_for_fabric_rtp_admissions(address: SocketAddr) -> TestResult<(
                         .is_some_and(|count| count > 0)
                 })
             };
-            if admitted("pulsebeam_shard_fabric_rtp_branch_admissions{profile=\"h264\"}")
-                && admitted("pulsebeam_shard_fabric_rtp_branch_admissions{profile=\"opus\"}")
+            if admitted("pulsebeam_worker_fabric_rtp_branch_admissions{profile=\"h264\"}")
+                && admitted("pulsebeam_worker_fabric_rtp_branch_admissions{profile=\"opus\"}")
             {
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
             }

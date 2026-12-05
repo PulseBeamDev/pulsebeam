@@ -43,7 +43,7 @@ def wait_for_cleanup(nodes, specs):
     for node, ports in zip(nodes, specs, strict=True):
         def participants_gone():
             status, report = request(ports["internal"], "/metrics")
-            counts = metric_values(report, "pulsebeam_shard_participants_live")
+            counts = metric_values(report, "pulsebeam_worker_participants_live")
             return status == 200 and counts and all(count == 0 for count in counts)
 
         wait_for(node, participants_gone, "publisher or viewer state did not return to baseline")
