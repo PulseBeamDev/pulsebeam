@@ -541,7 +541,7 @@ impl QuicShard {
         let links = &self.links;
         pulsebeam_runtime::select! {
             true = self.starts.readable() => {},
-            _ = self.work.readable() => {},
+            true = self.work.readable() => {},
             () = self.joins.readable() => {},
             () = std::future::poll_fn(|cx| {
                 for handle in draining {
