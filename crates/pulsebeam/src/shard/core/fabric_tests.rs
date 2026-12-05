@@ -1219,6 +1219,34 @@ impl FabricRtpFixture {
             .unwrap()
     }
 
+    pub(crate) fn detach_rtp_offer(
+        &mut self,
+        now: Instant,
+    ) -> (
+        FabricLocalBranch,
+        RtpVideoSelection,
+        crate::route::fabric::local::OwnedRtpOffer,
+    ) {
+        let FixtureRtpBinding { track, branch, .. } = self.binding();
+        let target = self.execution.runtime.fabric_branch_target(branch).unwrap();
+        let (offer, _) = self
+            .execution
+            .runtime
+            .with_fabric_rtp(branch, self.receiver, now, None, |offer, _| {
+                offer.into_owned()
+            })
+            .unwrap();
+        (
+            branch,
+            RtpVideoSelection {
+                track,
+                encoding: None,
+                target,
+            },
+            offer,
+        )
+    }
+
     pub(crate) fn bind_output(
         &mut self,
         leg: crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,

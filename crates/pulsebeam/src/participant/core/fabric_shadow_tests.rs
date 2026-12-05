@@ -1777,6 +1777,97 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
 }
 
 #[test]
+fn owned_vp9_offer_distinguishes_unselected_projection_from_expired_offer() {
+    use crate::participant::OwnedRtpAdmission;
+    use crate::rtp::fabric_egress::{
+        AdmissionError, CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad,
+        timeline,
+    };
+    use crate::shard::core::FabricRtpFixture;
+    use pulsebeam_core::{
+        dd::evidence::DecodeTarget,
+        fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile},
+    };
+    use str0m::media::{Direction, MediaKind};
+
+    let (_, publisher, _, _, _) = media_pair(MediaKind::Video, Direction::SendOnly, true);
+    let ((mut peer, receiver, mid, _, _, _), _) = endpoint_pair_at(
+        MediaKind::Video,
+        Direction::RecvOnly,
+        true,
+        None,
+        false,
+        Some(Profile::Vp9),
+        [
+            "127.0.0.1:6000".parse().unwrap(),
+            "127.0.0.1:5000".parse().unwrap(),
+        ],
+    );
+    let mut shard = FabricRtpFixture::with_selection(
+        publisher,
+        receiver,
+        Profile::Vp9,
+        None,
+        DecodeTarget::new(0),
+    );
+    peer.connect(shard.receiver());
+    let leg = SenderLeg::new(
+        OutputLeg {
+            mid,
+            primary: None,
+            max_wire_bytes: 1200,
+            replace_queued: false,
+        },
+        EndpointHints::new(Profile::Vp9, ExtensionForm::OneByte, &[]).unwrap(),
+        timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
+    );
+    let now = peer.clock.monotonic;
+    let packet = FabricPacket::new(
+        Header {
+            profile: Profile::Vp9,
+            sequence: 0,
+            timestamp: 90_000,
+            marker: true,
+        },
+        &[Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: &[0xc0, 0, 0, 0x80, 0, 0x3b, 0x40, 0],
+        }],
+        Box::from(&b"opaque VP9 payload"[..]),
+    )
+    .unwrap();
+    // Queue before attaching so the in-shard reader does not take the offer.
+    shard.offer(now, now, 0, packet);
+    assert!(shard.bind_output(
+        leg,
+        SourceMetadata {
+            vad: Vad::On,
+            capture: CaptureClock::Unmapped,
+            same_topology: false,
+        },
+    ));
+    let (branch, selection, offer) = shard.detach_rtp_offer(now);
+    let expires = offer.expires;
+    assert_eq!(
+        shard
+            .receiver()
+            .accept_owned_fabric_rtp(branch, offer, Some(selection), now),
+        Ok(OwnedRtpAdmission::Unselected)
+    );
+    assert_eq!(
+        shard.receiver().transport.fabric_primary_progress(mid),
+        None
+    );
+    let (_, _, offer) = shard.detach_rtp_offer(now);
+    assert_eq!(
+        shard
+            .receiver()
+            .accept_owned_fabric_rtp(branch, offer, Some(selection), expires),
+        Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidState))
+    );
+}
+
+#[test]
 fn filtered_fabric_dd_retries_overbudget_entry_and_rebootstraps_after_feedback() {
     use str0m::media::{Direction, MediaKind};
 

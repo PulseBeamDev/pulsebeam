@@ -24,7 +24,7 @@ use crate::{
     clock::reference::{ShardClock, Snapshot},
     ice_tcp::{FlowRoute, PreparedTcpWrite, WriterRetirement},
     participant::{
-        Connection, ConnectionTurn, ParticipantInput,
+        Connection, ConnectionTurn, OwnedRtpAdmission, ParticipantInput,
         batcher::{AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue},
         data_fabric::{DataReceiverBinding, ReceiverStage, SubscriberLease},
         effect::ApplyEffect,
@@ -229,8 +229,7 @@ pub(crate) struct WanDownshiftResult {
 pub(crate) struct RtcRtpAdmission {
     pub(crate) branch: FabricLocalBranch,
     pub(crate) sequence: u64,
-    pub(crate) settled:
-        Result<Option<FabricLocalBranch>, crate::rtp::fabric_egress::AdmissionError>,
+    pub(crate) settled: Result<OwnedRtpAdmission, crate::rtp::fabric_egress::AdmissionError>,
 }
 
 pub(crate) struct RtcNotice {
@@ -1118,7 +1117,7 @@ impl RunnableService for RtcOwner {
                             video,
                             Instant::now(),
                         );
-                        if settled.is_ok() {
+                        if matches!(&settled, Ok(OwnedRtpAdmission::Queued { .. })) {
                             if !self.permissions.contains_key(&key) {
                                 self.permissions
                                     .retain(|_, permission| permission.is_live());

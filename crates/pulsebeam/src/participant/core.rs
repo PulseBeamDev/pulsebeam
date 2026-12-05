@@ -189,6 +189,12 @@ impl BoundFabricOutput {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OwnedRtpAdmission {
+    Queued { replaced: Option<FabricLocalBranch> },
+    Unselected,
+}
+
 struct BoundFabricIngress {
     publication: PublicationKey,
     fanout: TrackHandle,
@@ -1378,23 +1384,31 @@ impl Connection {
         offer: crate::route::fabric::local::OwnedRtpOffer,
         video: Option<super::owner::RtpVideoSelection>,
         now: Instant,
-    ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
-        if now >= offer.expires
-            || !self.fabric_io_authorized()
-            || video.is_some_and(|selection| {
-                !self.fabric_video_output_selects(
-                    branch,
-                    selection.track,
-                    selection.encoding,
-                    selection.target,
-                )
-            })
+    ) -> Result<OwnedRtpAdmission, AdmissionError> {
+        if now >= offer.expires || !self.fabric_io_authorized() {
+            return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidState));
+        }
+        if let Some(selection) = video
+            && !self.fabric_video_output_selects(
+                branch,
+                selection.track,
+                selection.encoding,
+                selection.target,
+            )
         {
+            if offer.packet.header().profile == pulsebeam_core::fabric::Profile::Vp9
+                && offer.evidence.mode
+                    == pulsebeam_core::dd::output::Mode::Filtered(selection.target)
+                && self.has_fabric_rtp_output(branch)
+            {
+                return Ok(OwnedRtpAdmission::Unselected);
+            }
             return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidState));
         }
         let packet = offer.packet.into_payload_storage::<bytes::Bytes>();
         let source = video.map(|selection| (selection.track, selection.encoding));
-        self.admit_fabric_rtp(branch, (&packet, offer.evidence), source, now)
+        let replaced = self.admit_fabric_rtp(branch, (&packet, offer.evidence), source, now)?;
+        Ok(OwnedRtpAdmission::Queued { replaced })
     }
 
     fn admit_fabric_rtp<P: crate::rtp::fabric_egress::RtpPayload, E: AsRef<[u8]>>(

@@ -5417,9 +5417,13 @@ impl ShardExecution {
                 self.runtime.retire_fabric_branch(branch, destination);
                 return;
             };
-            if owner.managed_rtp.get(&branch).is_some_and(|route| {
-                route.fact.reference == fact.reference && route.fact.selected == fact.selected
-            }) {
+            // The resident reported a different bound branch. A previous install
+            // of this branch (including the committed predecessor) cannot ack a rebind.
+            if owner
+                .managed_rtp
+                .get(&branch)
+                .is_some_and(|route| !route.installed && route.fact == fact)
+            {
                 return;
             }
             if owner
@@ -6115,6 +6119,7 @@ impl ShardExecution {
         destination: ParticipantHandle,
         admission: RtcRtpAdmission,
     ) {
+        use crate::participant::OwnedRtpAdmission;
         use crate::rtp::fabric_egress::AdmissionError;
         let Some(owner) = self
             .registered_rtc_path
@@ -6144,14 +6149,20 @@ impl ShardExecution {
         if wanted && deferred {
             owner.blocked_rtp.insert(branch);
         }
+        let unselected = matches!(&admission.settled, Ok(OwnedRtpAdmission::Unselected));
         for next in std::mem::take(&mut owner.ready_rtp) {
-            self.schedule_rtc_fabric_reader(next, destination);
+            if !unselected || next != branch {
+                self.schedule_rtc_fabric_reader(next, destination);
+            }
         }
         if !wanted || deferred {
             return;
         }
         let replaced = match admission.settled {
-            Ok(replaced) => replaced,
+            Ok(OwnedRtpAdmission::Queued { replaced }) => replaced,
+            // No RTC write took place. Keep the exact Fabric head and its DD ancestry;
+            // binding activation can schedule the reader if this projection is selected again.
+            Ok(OwnedRtpAdmission::Unselected) => return,
             Err(reason) => {
                 tracing::debug!(?reason, "Dropping rejected RTC RTP offer");
                 if !self.runtime.discard_whole_fabric_rtp(pending.receipt) {
