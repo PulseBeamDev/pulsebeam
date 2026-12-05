@@ -348,6 +348,7 @@ impl ShardWorker {
     pub(crate) fn enable_rtc(
         &mut self,
         installs: crate::participant::rtc_install::Resident,
+        residence: crate::participant::lifetimes::Residence,
         writer: pulsebeam_runtime::rt::UdpWritePort<crate::participant::batcher::Handoff>,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
@@ -355,7 +356,7 @@ impl ShardWorker {
     ) {
         self.rtc_installs = Some(installs);
         self.core
-            .enable_registered_rtc(registrar, worker, Some(writer), clock);
+            .enable_registered_rtc(registrar, worker, Some(writer), clock, residence);
     }
 
     pub(crate) fn enable_quic(&mut self, quic: super::quic::QuicShard) {

@@ -1088,10 +1088,19 @@ impl NodeBuilder {
             } else {
                 None
             };
-            let rtc_install = socket_output.as_ref().map(|_| {
-                let (port, resident) = crate::participant::rtc_install::rendezvous();
+            let rtc_admission = socket_output.as_ref().map(|_| {
+                let (port, installs) = crate::participant::rtc_install::rendezvous();
+                let (residence, monitor) = crate::participant::lifetimes::channel();
+                let stop = service_shutdown.child_token();
+                let node_shutdown = shutdown.clone();
+                control_tasks.spawn(async move {
+                    if let Err(error) = monitor.run(stop).await {
+                        tracing::error!(%error, "RTC owner lifecycle failed");
+                        node_shutdown.cancel();
+                    }
+                });
                 rtc_installs.push(port);
-                resident
+                (installs, residence)
             });
             let rtc_registrar = rtc_registrar.clone();
             let (publish_worker, attached_worker) = pulsebeam_runtime::sync::oneshot::channel();
@@ -1128,8 +1137,8 @@ impl NodeBuilder {
                         let socket_service = socket_output.as_ref().map(|output| output.service);
                         let _ = record.send((shard_id.index(), worker, socket_service));
                     }
-                    if let Some((output, installs)) = socket_output.zip(rtc_install) {
-                        shard.enable_rtc(installs, output.writer, rtc_registrar, worker, rtc_clock);
+                    if let Some((output, (installs, residence))) = socket_output.zip(rtc_admission) {
+                        shard.enable_rtc(installs, residence, output.writer, rtc_registrar, worker, rtc_clock);
                     }
                     let _ = publish_worker.send(worker);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard))

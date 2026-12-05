@@ -14,7 +14,7 @@ use pulsebeam_runtime::{
     rt::{
         IngressInbox, IngressRead, PendingUdpDrain, PreparedUdpWrite, Recipient, ResidentReceiver,
         ResidentSender, RunnableIo, RunnableJoin, RunnablePorts, RunnableRegistrar,
-        RunnableRegistration, RunnableService, UdpDrainObserver, UdpWritePort,
+        RunnableRegistration, RunnableRetirement, RunnableService, UdpDrainObserver, UdpWritePort,
     },
     sync::{CancellationToken, oneshot},
     time::Instant,
@@ -100,7 +100,8 @@ pub(crate) enum RtcControl {
 
 pub(crate) enum RtcMessage {
     Notice(Box<RtcNotice>),
-    Joined(ParticipantBinding),
+    Started(super::lifetimes::Ready),
+    Joined(ParticipantBinding, RunnableRetirement),
 }
 
 pub(crate) struct DdObservation {
@@ -321,17 +322,36 @@ pub(crate) struct RtcStart {
     activate: oneshot::Sender<()>,
 }
 
+pub(crate) struct RtcActivation(oneshot::Sender<()>);
+
+impl RtcActivation {
+    pub(crate) fn activate(self) -> io::Result<()> {
+        self.0.send(()).map_err(|()| {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "RTC owner stopped before activation",
+            )
+        })
+    }
+}
+
 impl RtcStart {
-    pub(crate) async fn confirm(mut self) -> (RunnableJoin, io::Result<()>) {
-        let outcome = self.registration.wait_started().await.and_then(|()| {
-            self.activate.send(()).map_err(|()| {
-                io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "RTC owner stopped before activation",
-                )
-            })
-        });
-        (self.registration.into_join(), outcome)
+    pub(crate) async fn wait_ready(self) -> (RunnableJoin, io::Result<RtcActivation>) {
+        let Self {
+            mut registration,
+            activate,
+        } = self;
+        let outcome = registration
+            .wait_started()
+            .await
+            .map(|()| RtcActivation(activate));
+        (registration.into_join(), outcome)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn confirm(self) -> (RunnableJoin, io::Result<()>) {
+        let (join, ready) = self.wait_ready().await;
+        (join, ready.and_then(RtcActivation::activate))
     }
 }
 

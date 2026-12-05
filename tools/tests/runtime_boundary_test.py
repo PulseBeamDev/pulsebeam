@@ -75,6 +75,9 @@ class RuntimeBoundaryTests(unittest.TestCase):
                 self.assertIn("pop_fabric_live_readiness(source)", dispatch)
                 self.assertNotIn(f"fn drain_fabric_{plane}(", source)
         self.assertNotIn("fn fabric_destinations(", router)
+        resident = source.split("mod fabric_tests;", 1)[0]
+        self.assertNotIn("RunnableJoins", resident)
+        self.assertNotIn("JoinSet<StartedRtc>", resident)
 
     def test_socket_classification_uses_exact_runtime_recipients(self):
         source = CRATES / "pulsebeam" / "src"

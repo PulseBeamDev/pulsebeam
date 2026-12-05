@@ -57,7 +57,9 @@ async fn check_local_publication_feedback_owner() {
         pulsebeam_clock::time::GlobalInstant::from_nanos(1_700_000_000_000_000),
     );
     let (_clock_tx, clock_rx) = pulsebeam_runtime::sync::watch::channel(clock.snapshot().clone());
-    core.enable_registered_rtc(executor.runnable_registrar(), 0, None, clock_rx);
+    let (residence, monitor) = crate::participant::lifetimes::channel();
+    let _lifetime = pulsebeam_runtime::task::spawn(monitor.run(CancellationToken::new()));
+    core.enable_registered_rtc(executor.runnable_registrar(), 0, None, clock_rx, residence);
     let (replacement, _, _) = participant(&mut core.execution, 2, "replacement");
     let publisher = ConnectionId::new();
     let transport = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
@@ -118,7 +120,7 @@ async fn check_local_publication_feedback_owner() {
                 port: crate::socket_ingress::SocketAddress::prepare(NonZeroUsize::MIN).unwrap(),
             },
             clock: path.clock.clone(),
-            output: path.to_shard.clone(),
+            output: path.residence.notice_sender(),
             udp_port: None,
         },
         |_| {

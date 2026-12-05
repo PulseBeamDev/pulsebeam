@@ -4,6 +4,7 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{net, time::Instant};
 use slotmap::SecondaryMap;
 use std::collections::{BTreeSet, VecDeque};
+#[cfg(test)]
 use std::num::NonZeroUsize;
 
 #[cfg(test)]
@@ -40,8 +41,8 @@ use super::worker::ShardEvent;
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
     RtcAdmission, RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage,
-    RtcRegistration, RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer, RtcStart,
-    RtpVideoSelection, WanDownshiftProbe, WanDownshiftResult, WhepOutput,
+    RtcRegistration, RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer, RtpVideoSelection,
+    WanDownshiftProbe, WanDownshiftResult, WhepOutput,
     sources::{
         RtpOwnerEvent, RtpPublicationInstall, RtpPublicationInstalled, RtpSourceHandles,
         RtpSourceInstall,
@@ -58,7 +59,6 @@ use crate::{
 };
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
-const RTC_NOTICE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const RTC_NOTICE_BUDGET: usize = 64;
 
 fn record_routing_drop(lane: &'static str, stage: &'static str, origin: &'static str) {
@@ -365,12 +365,7 @@ struct RegisteredRtcPath {
     registrar: pulsebeam_runtime::rt::RunnableRegistrar,
     worker: usize,
     clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
-    output: mailbox::Receiver<RtcMessage>,
-    to_shard: mailbox::Sender<RtcMessage>,
-    joins: pulsebeam_runtime::rt::RunnableJoins<crate::shard::events::ParticipantBinding>,
-    pending_join: Option<crate::shard::events::ParticipantBinding>,
-    starts: pulsebeam_runtime::task::JoinSet<StartedRtc>,
-    started: Option<Result<StartedRtc, pulsebeam_runtime::task::JoinError>>,
+    residence: crate::participant::lifetimes::Residence,
     lost_owner: Option<crate::entity::ConnectionId>,
     owners: RegisteredRtcOwners,
     retiring: VecDeque<(ParticipantHandle, TransportCutoffTarget)>,
@@ -380,14 +375,6 @@ struct RegisteredRtcPath {
         crate::entity::ConnectionId,
         pulsebeam_runtime::rt::UdpDrainObserver,
     )>,
-}
-
-struct StartedRtc {
-    who: crate::shard::events::ParticipantBinding,
-    profile: crate::control::controller::SignalingProtocol,
-    installed: pulsebeam_runtime::sync::oneshot::Sender<rtc_install::Receipt>,
-    join: pulsebeam_runtime::rt::RunnableJoin,
-    outcome: std::io::Result<()>,
 }
 
 #[derive(Default)]
@@ -427,7 +414,6 @@ impl RegisteredRtcPath {
     }
 
     fn finish_stops(&mut self, mut drained: impl FnMut(TransportCutoffTarget)) -> bool {
-        self.collect_retirements();
         if self.lost_owner.is_some() {
             return false;
         }
@@ -470,12 +456,13 @@ impl RegisteredRtcPath {
     fn absorb_output(&mut self, pipeline: &mut EventPipeline) -> RtcNotices {
         let mut ready = RtcNotices::default();
         for _ in 0..RTC_NOTICE_BUDGET {
-            let Ok(message) = self.output.try_recv() else {
+            let Some(message) = self.residence.take() else {
                 break;
             };
             let who = match &message {
                 RtcMessage::Notice(batch) => batch.who,
-                RtcMessage::Joined(who) => *who,
+                RtcMessage::Started(ready) => ready.who,
+                RtcMessage::Joined(who, _) => *who,
             };
             let Some(owner) = self
                 .owners
@@ -520,7 +507,20 @@ impl RegisteredRtcPath {
                     }
                 }
                 RtcMessage::Notice(_) => {}
-                RtcMessage::Joined(_) => {
+                RtcMessage::Started(ready) => Self::activate(owner, ready),
+                RtcMessage::Joined(_, result) => {
+                    use pulsebeam_runtime::rt::RunnableRetirement;
+                    match result {
+                        RunnableRetirement::Joined(Ok(())) => {}
+                        RunnableRetirement::Joined(Err(error)) => {
+                            tracing::warn!(%error, "RTC owner's execution ended");
+                        }
+                        RunnableRetirement::Lost => {
+                            self.lost_owner = Some(who.connection_id);
+                            owner.link.stop();
+                            continue;
+                        }
+                    }
                     debug_assert!(!owner.joined);
                     owner.joined = true;
                     #[cfg(feature = "sim")]
@@ -535,125 +535,39 @@ impl RegisteredRtcPath {
         ready
     }
 
-    fn track_start(
-        &mut self,
-        who: crate::shard::events::ParticipantBinding,
-        start: RtcStart,
-        profile: crate::control::controller::SignalingProtocol,
-        installed: pulsebeam_runtime::sync::oneshot::Sender<rtc_install::Receipt>,
-    ) {
-        self.starts.spawn_local(async move {
-            let (join, outcome) = start.confirm().await;
-            StartedRtc {
-                who,
-                profile,
-                installed,
-                join,
-                outcome,
-            }
-        });
-    }
-
-    fn collect_starts(&mut self) {
-        while let Some(started) = self.started.take().or_else(|| self.starts.try_join_next()) {
-            let Ok(StartedRtc {
-                who,
-                profile,
-                installed,
-                join,
-                outcome,
-            }) = started
-            else {
-                pulsebeam_runtime::fatal!("RTC startup acknowledgement task failed");
-            };
-            let Some(owner) = self
-                .owners
-                .get(who.handle)
-                .filter(|owner| owner.who.connection_id == who.connection_id)
-            else {
-                continue;
-            };
-            self.joins.track(who, join);
-            match outcome {
-                Ok(()) if owner.is_live() => {
-                    #[cfg(feature = "sim")]
-                    crate::sim_metrics::residence::admitted(
-                        who.connection_id,
-                        owner.link.resident_id,
-                    );
-                    use crate::control::controller::SignalingProtocol::{Whep, Whip};
-                    let counter = match profile {
-                        Whip => Some("rtc_publisher_registered"),
-                        Whep => Some("rtc_whep_registered"),
-                        _ => None,
-                    };
-                    if let Some(counter) = counter {
-                        metrics::counter!(counter).increment(1);
-                        #[cfg(feature = "sim")]
-                        crate::sim_metrics::record_routing_counter(counter);
-                    }
-                    let _ = installed.send((
-                        who.connection_id,
-                        owner.address,
-                        Some(owner.link.resident_id),
-                    ));
-                }
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "RTC owner failed to start");
-                    owner.link.stop();
-                }
-            }
-        }
-    }
-
-    fn collect_retirements(&mut self) {
-        use pulsebeam_runtime::rt::RunnableRetirement;
-        if let Some(who) = self.pending_join.take()
-            && !self.enqueue_join(who)
-        {
+    fn activate(owner: &RegisteredRtc, ready: crate::participant::lifetimes::Ready) {
+        if !owner.is_live() {
             return;
         }
-        while let Some((who, retirement)) = self.joins.try_recv() {
-            let Some(owner) = self
-                .owners
-                .get(who.handle)
-                .filter(|owner| owner.who.connection_id == who.connection_id)
-            else {
-                continue;
-            };
-            if let RunnableRetirement::Joined(result) = retirement {
-                if let Err(error) = result {
-                    tracing::warn!(%error, "RTC owner's execution ended");
-                }
-                if self.enqueue_join(who) {
-                    continue;
-                }
-                break;
-            }
+        if let Err(error) = ready
+            .activation
+            .and_then(crate::participant::owner::RtcActivation::activate)
+        {
+            tracing::warn!(%error, "RTC owner failed to start");
             owner.link.stop();
-            self.lost_owner = Some(who.connection_id);
+            return;
         }
-    }
-
-    fn enqueue_join(&mut self, who: crate::shard::events::ParticipantBinding) -> bool {
-        match self.to_shard.try_send(RtcMessage::Joined(who)) {
-            Ok(()) => true,
-            Err(mailbox::TrySendError::Full(_)) => {
-                self.pending_join = Some(who);
-                false
-            }
-            Err(mailbox::TrySendError::Closed(_)) => {
-                self.lost_owner = Some(who.connection_id);
-                false
-            }
+        #[cfg(feature = "sim")]
+        crate::sim_metrics::residence::admitted(ready.who.connection_id, owner.link.resident_id);
+        use crate::control::controller::SignalingProtocol::{Whep, Whip};
+        let counter = match ready.profile {
+            Whip => Some("rtc_publisher_registered"),
+            Whep => Some("rtc_whep_registered"),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            metrics::counter!(counter).increment(1);
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_counter(counter);
         }
+        let _ = ready.installed.send((
+            ready.who.connection_id,
+            owner.address,
+            Some(owner.link.resident_id),
+        ));
     }
 
     async fn readable(&mut self) -> bool {
-        if self.started.is_some() {
-            return true;
-        }
         let retired = self
             .retiring
             .front()
@@ -665,11 +579,6 @@ impl RegisteredRtcPath {
             return true;
         }
         pulsebeam_runtime::select! {
-            () = self.joins.readable() => true,
-            started = self.starts.join_next(), if !self.starts.is_empty() => {
-                self.started = started;
-                true
-            },
             () = std::future::poll_fn(|cx| {
                 let mut ready = false;
                 for (_, drain) in &self.udp_cutoffs {
@@ -681,7 +590,7 @@ impl RegisteredRtcPath {
                 retiring_udp.as_ref().map_or(
                     std::task::Poll::Pending, |write| write.drain.poll_disposition(cx))
             }), if retiring_udp.is_some() => true,
-            ready = self.output.readable() => ready,
+            ready = self.residence.readable() => ready,
             () = std::future::poll_fn(|cx| {
                 self.writer_wake.poll(cx, retiring_writer.as_ref())
             }), if retiring_writer.is_some() => true,
@@ -808,18 +717,13 @@ impl ShardCore {
         worker: usize,
         udp_port: Option<pulsebeam_runtime::rt::UdpWritePort<Handoff>>,
         clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
+        residence: crate::participant::lifetimes::Residence,
     ) {
-        let (to_shard, output) = mailbox::bounded(RTC_NOTICE_CAPACITY);
         self.execution.registered_rtc_path = Some(Box::new(RegisteredRtcPath {
             registrar,
             worker,
             clock,
-            output,
-            to_shard,
-            joins: Default::default(),
-            pending_join: None,
-            starts: Default::default(),
-            started: None,
+            residence,
             lost_owner: None,
             owners: SecondaryMap::new(),
             retiring: VecDeque::new(),
@@ -2221,8 +2125,6 @@ impl ShardExecution {
         let Some(path) = &mut self.registered_rtc_path else {
             return;
         };
-        path.collect_starts();
-        path.collect_retirements();
         if path.lost_owner.is_some() {
             return;
         }
@@ -7457,7 +7359,7 @@ impl ShardExecution {
                     port,
                 },
                 clock: path.clock.clone(),
-                output: path.to_shard.clone(),
+                output: path.residence.notice_sender(),
                 udp_port: path.udp_port.clone(),
             },
             config,
@@ -7466,6 +7368,11 @@ impl ShardExecution {
             self.registry.remove(who.connection_id, transport);
             return false;
         };
+        if !path.residence.start(who, start, profile, installed) {
+            link.stop();
+            self.registry.remove(who.connection_id, transport);
+            return false;
+        }
         self.registry
             .grant_rtc_data_io(who.handle, authority.clone());
         path.owners.insert(
@@ -7481,7 +7388,6 @@ impl ShardExecution {
                 }),
             ),
         );
-        path.track_start(who, start, profile, installed);
         true
     }
 
@@ -8369,6 +8275,7 @@ mod wrong_owner_tests {
     }
 
     async fn check_registered_rtc_replacement_barriers() {
+        use oneshot::error::TryRecvError;
         use pulsebeam_runtime::{
             rt::{
                 DataExecutor, ExecutionConfig, ManagedService, PreparedUdpWrite, RunnableIo,
@@ -8378,6 +8285,27 @@ mod wrong_owner_tests {
         };
         use slotmap::Key;
         use std::task::{Context, Poll};
+
+        async fn wait_installed(
+            core: &mut ShardCore,
+            mut installed: oneshot::Receiver<rtc_install::Receipt>,
+        ) -> rtc_install::Receipt {
+            pulsebeam_runtime::time::timeout(std::time::Duration::from_secs(5), async {
+                let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
+                loop {
+                    match installed.try_recv() {
+                        Ok(receipt) => break receipt,
+                        Err(TryRecvError::Empty) => {
+                            assert!(path.readable().await);
+                            path.absorb_output(&mut core.execution.pipeline);
+                        }
+                        Err(error) => panic!("RTC owner did not activate: {error}"),
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
 
         struct ProtectedProducer(PreparedUdpWrite<Handoff>);
         impl RunnableService for ProtectedProducer {
@@ -8436,7 +8364,15 @@ mod wrong_owner_tests {
         );
         let (_clock_tx, clock_rx) =
             pulsebeam_runtime::sync::watch::channel(clock.snapshot().clone());
-        core.enable_registered_rtc(executor.runnable_registrar(), 0, Some(port), clock_rx);
+        let (residence, monitor) = crate::participant::lifetimes::channel();
+        let _lifetime = pulsebeam_runtime::task::spawn(monitor.run(CancellationToken::new()));
+        core.enable_registered_rtc(
+            executor.runnable_registrar(),
+            0,
+            Some(port),
+            clock_rx,
+            residence,
+        );
         let participant = crate::entity::fixture_participant_id();
         let scope = crate::entity::ProjectRoomKey::fixture(
             crate::entity::RoomId::new("registered-replace").unwrap(),
@@ -8454,7 +8390,9 @@ mod wrong_owner_tests {
         };
         let previous = crate::entity::ConnectionId::new();
         let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
-        assert!(core.execution.add_participant(address, config(previous)));
+        let previous_config = config(previous);
+        let previous_profile = previous_config.profile;
+        assert!(core.execution.add_participant(address, previous_config));
         let registry = &mut core.execution.registry;
         let handle = registry.resolve_connection(previous).unwrap();
         let who = crate::shard::events::ParticipantBinding {
@@ -8479,7 +8417,7 @@ mod wrong_owner_tests {
                     port: ingress.clone(),
                 },
                 clock: path.clock.clone(),
-                output: path.to_shard.clone(),
+                output: path.residence.notice_sender(),
                 udp_port: path.udp_port.clone(),
             },
             |_| {
@@ -8488,9 +8426,20 @@ mod wrong_owner_tests {
             },
         )
         .unwrap();
-        let (join, started) = start.confirm().await;
-        started.unwrap();
-        path.joins.track(who, join);
+        let resident_id = link.resident_id;
+        let (installed, started) = oneshot::channel();
+        assert!(
+            path.residence
+                .start(who, start, previous_profile, installed)
+        );
+        path.owners.insert(
+            handle,
+            RegisteredRtc::new(who, address, link, authority, None),
+        );
+        assert_eq!(
+            wait_installed(&mut core, started).await,
+            (previous, address, Some(resident_id))
+        );
 
         // The RTC service acknowledges adoption directly, while this shard is not polled.
         use crate::ice_tcp::{TcpIngress, TcpPacket, fixture};
@@ -8544,6 +8493,7 @@ mod wrong_owner_tests {
         let handoff = UdpHandoff { permit, ticket };
         let mut batch = Box::new(GsoSendBatch::preallocated());
         assert!(batch.append_from(&mut queue));
+        let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
         let (turn, receipt) = path
             .udp_port
             .as_ref()
@@ -8562,11 +8512,9 @@ mod wrong_owner_tests {
             .unwrap();
         let mut receipt = receipt;
         let observer = receipt.observer();
-        link.track_udp_fixture(handoff, observer.clone());
-        path.owners.insert(
-            handle,
-            RegisteredRtc::new(who, address, link, authority, None),
-        );
+        path.owners[handle]
+            .link
+            .track_udp_fixture(handoff, observer.clone());
 
         let next = crate::entity::ConnectionId::new();
         let next_address = NodeTransportAddress::new(TransportRoute::new(shard, 2), 1);
@@ -8608,7 +8556,6 @@ mod wrong_owner_tests {
             ),))),
             Err(pulsebeam_runtime::rt::OfferError::Closed(_))
         ));
-        use oneshot::error::TryRecvError;
         assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(
@@ -8620,7 +8567,6 @@ mod wrong_owner_tests {
             let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
             while !path.owners.get(handle).unwrap().joined {
                 assert!(path.readable().await);
-                path.collect_retirements();
                 path.absorb_output(&mut core.execution.pipeline);
             }
         })
@@ -8696,11 +8642,9 @@ mod wrong_owner_tests {
         );
         assert!(resident.readable().await);
         assert_eq!(core.drain_rtc_installs(&mut resident), 1);
-        let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
-        path.started = path.starts.join_next().await;
-        path.collect_starts();
+        let installed = wait_installed(&mut core, installed).await;
         assert!(
-            matches!(installed.try_recv(), Ok((id, address, Some(_))) if (id, address) == (next, next_address))
+            matches!(installed, (id, address, Some(_)) if (id, address) == (next, next_address))
         );
         assert!(
             core.execution
