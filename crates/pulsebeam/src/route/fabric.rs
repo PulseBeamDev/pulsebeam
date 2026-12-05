@@ -15,6 +15,7 @@ use pulsebeam_runtime::time::Instant;
 use crate::{entity::PublicationKey, id::ShardId, route::NodeRouteAddress};
 
 pub use pulsebeam_fabric::media::fanout as local;
+pub(crate) mod membership;
 pub(crate) mod network_repair;
 pub(crate) mod relay;
 

@@ -9,7 +9,7 @@ use crate::{
     route::TransportRoute,
     route::fabric::PublicationSource,
     route::fabric::WorkerMediaInstall,
-    shard_update::ReceiverUpdate,
+    route::fabric::membership::ReceiverUpdate,
 };
 
 #[test]
@@ -24,12 +24,13 @@ fn local_publication_acceptance_binds_the_exact_feedback_owner() {
 
 async fn check_local_publication_feedback_owner() {
     use crate::participant::{ParticipantEffect, reverse::ReversePacket};
+    use crate::route::fabric::membership::ReceiverChange;
     use crate::shard::{
         fabric_owner::{self, LocalFeedback},
         feedback::{FeedbackOriginId, FeedbackTarget},
         worker::SHARD_RECEIVER_UPDATE_BUDGET,
     };
-    use crate::shard_update::{ReceiverChange, new_shard_update};
+    use crate::shard_update::new_shard_update;
     use pulsebeam_runtime::{
         rt::{DataExecutor, ExecutionConfig},
         sync::{CancellationToken, oneshot},

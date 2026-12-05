@@ -581,12 +581,13 @@ mod tests {
         clock::WallAnchor,
         entity::{ConnectionId, TrackKind},
         id::ShardId,
+        route::fabric::membership::{ReceiverChange, ReceiverUpdate},
         route::fabric::{
             DataPublisher, PublicationSource, WorkerMediaControl, WorkerMediaCutoff,
             WorkerMediaOwner, WorkerMediaRelation,
         },
         shard::worker::{SHARD_RECEIVER_UPDATE_BUDGET, ShardEvent},
-        shard_update::{ReceiverChange, ReceiverUpdate, new_shard_update},
+        shard_update::new_shard_update,
     };
     use std::{num::NonZeroU64, time::SystemTime};
 

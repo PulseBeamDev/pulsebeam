@@ -2751,7 +2751,7 @@ impl ShardExecution {
     }
 
     fn has_receiver_demand(&self, track: crate::keys::TrackHandle) -> bool {
-        self.runtime.remote_receiver_demand(track) || !self.runtime.receivers(track).is_empty()
+        self.runtime.has_receiver_demand(track)
     }
 
     fn has_publisher_interest(&self, track: crate::keys::TrackHandle, now: Instant) -> bool {
@@ -3360,56 +3360,18 @@ impl ShardExecution {
             .install_network_repair(child, target, lifetime, Instant::now())
     }
 
-    pub(super) fn install_link_route(&mut self, route: crate::route::LinkRouteSpec) {
-        if let Some(track) = self.runtime.track_handle(route.publication) {
-            self.runtime
-                .routes
-                .open(route.attempt, track, Instant::now());
-        }
-    }
-
-    pub(super) fn install_transit_route(
+    pub(super) fn prepare_link_route(
         &mut self,
         target: crate::route::LinkRouteSpec,
-        source: crate::route::fabric::PublicationSource,
+        transit: Option<crate::route::fabric::PublicationSource>,
     ) {
-        if target.publication != source.publication
-            || self.registry.resolve_connection(source.publisher).is_some()
+        if transit
+            .is_some_and(|source| self.registry.resolve_connection(source.publisher).is_some())
         {
             return;
         }
-        let Some(track) = self.runtime.prepare_transit_track(source) else {
-            return;
-        };
-        self.install_link_route(target);
-        if self.link_route_address(target).is_some() {
-            self.runtime
-                .update_transit_route(target.attempt, source, true);
-        } else {
-            self.runtime.release_unheld_remote_track(track);
-        }
-    }
-
-    pub(super) fn link_route_installed(
-        &self,
-        target: crate::route::LinkRouteSpec,
-    ) -> Option<crate::route::InstalledLinkRoute> {
-        let address = self.link_route_address(target)?;
-        let endpoint = self.runtime.wan_receive.as_ref()?.endpoint(address)?;
-        Some(crate::route::InstalledLinkRoute {
-            target,
-            address,
-            endpoint,
-        })
-    }
-
-    fn link_route_address(
-        &self,
-        target: crate::route::LinkRouteSpec,
-    ) -> Option<crate::route::NodeRouteAddress> {
-        let address = self.runtime.routes.address(target.attempt)?;
-        let track = self.runtime.track_handle(target.publication)?;
-        (self.runtime.routes.resolve(address) == Some(track)).then_some(address)
+        self.runtime
+            .prepare_link_route(target, transit, Instant::now());
     }
 
     pub(super) fn withdraw_link_route(
@@ -3949,97 +3911,44 @@ impl ShardExecution {
 
     pub(super) fn apply_receiver_update(
         &mut self,
-        operation: &crate::shard_update::ReceiverUpdate,
+        operation: &crate::route::fabric::membership::ReceiverUpdate,
     ) -> usize {
-        let source = operation.source;
-        let Some(track_handle) = self.runtime.track_handle(source.publication) else {
-            // A QUIC owner can fence a lost association before queued changes arrive.
+        let Some(applied) = self.runtime.apply_receiver_update(
+            operation,
+            |receiver| self.registry.connection_id(receiver),
+            |connection| self.registry.resolve_connection(connection),
+        ) else {
             return 0;
         };
-        if self.runtime.publication_publisher(track_handle) != Some(source.publisher) {
-            return 0;
-        }
-        if !operation.is_valid() {
-            tracing::warn!("ignored conflicting receiver changes");
-            return 0;
-        }
-        let previous = self.has_receiver_demand(track_handle);
-        self.notify_quic_fabric_change(track_handle, source.publication);
-        use crate::shard_update::ReceiverChange;
-        let origin = self.runtime.source_origin(track_handle);
-        let Some(receivers) = self.runtime.receivers_mut(track_handle) else {
-            return 0;
-        };
-        let withdrawn: std::collections::HashSet<_> = operation
-            .receiver_changes
-            .iter()
-            .filter_map(|change| match *change {
-                ReceiverChange::Withdraw(connection) => Some(connection),
-                ReceiverChange::Install(_) => None,
-            })
-            .collect();
-        let mut membership = Vec::new();
-        receivers.retain(|&handle| {
-            let Some(connection) = self.registry.connection_id(handle) else {
-                return false;
-            };
-            if withdrawn.contains(&connection) {
-                membership.push((handle, false));
-                return false;
+        let publication = operation.source.publication;
+        let track = applied.track;
+        for (receiver, admitted) in applied.endpoints {
+            if !admitted && self.registry.quic_fabric_changed(receiver, publication) {
+                continue;
             }
-            true
-        });
-        for change in &operation.receiver_changes {
-            if let ReceiverChange::Install(connection) = *change
-                && let Some(receiver) = self.registry.resolve_connection(connection)
-                && Some(receiver) != origin
-                && !receivers.contains(&receiver)
-            {
-                receivers.push(receiver);
-                membership.push((receiver, true));
-            }
-        }
-        if let Some(enabled) = operation.remote_demand_change {
-            self.runtime
-                .set_remote_receiver_demand(track_handle, enabled);
-        }
-        let cost = operation
-            .receiver_changes
-            .len()
-            .saturating_add(usize::from(operation.remote_demand_change.is_some()));
-        self.runtime.reconcile_fabric_receivers(track_handle);
-        // Membership drives receiver negotiation. The media branch is installed separately.
-        for (receiver, admitted) in membership {
             if let Some(owner) = self.registered_rtc(receiver) {
                 owner.send(RtcControl::ReceiverMembership {
-                    publication: source.publication,
-                    track: track_handle,
+                    publication,
+                    track,
                     admitted,
                 });
             } else if let Some(owner) = self.registry.resolve_mut(receiver) {
-                owner.set_receiver_membership(source.publication, track_handle, admitted);
+                owner.set_receiver_membership(publication, track, admitted);
                 self.dirty.mark(receiver, owner);
             }
         }
-        let active = self.has_receiver_demand(track_handle);
-        if previous != active
-            && let Some(publisher) = self.runtime.source_origin(track_handle)
-        {
-            let now = Instant::now();
-            let remotely_demanded = self
-                .publisher_interests
-                .iter()
-                .any(|entry| entry.track == track_handle && now < entry.lease.expires);
+        if let Some((publisher, active)) = applied.demand {
+            let demanded = active || self.has_publisher_interest(track, Instant::now());
             self.dispatch_rtc_control_to_handle(
                 publisher,
                 ParticipantInput::RtpDemand {
-                    publication: source.publication,
-                    demanded: active || remotely_demanded,
+                    publication,
+                    demanded,
                 },
             );
         }
-        self.bind_installed_fabric_rtp_receivers(track_handle, source.publication);
-        cost
+        self.bind_installed_fabric_rtp_receivers(track, publication);
+        applied.cost
     }
 
     fn bind_installed_fabric_rtp_receivers(
@@ -8256,7 +8165,7 @@ mod wrong_owner_tests {
         );
         let (receiver, handle, _) =
             super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
-        let receiver_updates = vec![crate::shard_update::ReceiverUpdate::install(
+        let receiver_updates = vec![crate::route::fabric::membership::ReceiverUpdate::install(
             core.execution.runtime.fixture_source(publication_id),
             [receiver],
         )];
@@ -8273,7 +8182,10 @@ mod wrong_owner_tests {
         );
         let track_handle = core.execution.runtime.track_handle(publication_id).unwrap();
         assert_eq!(
-            core.execution.runtime.routes.resolve(route),
+            core.execution
+                .runtime
+                .fixture_receive_routes()
+                .resolve(route),
             Some(track_handle)
         );
         assert_eq!(core.execution.runtime.receivers(track_handle), [handle]);
@@ -8783,7 +8695,7 @@ mod wrong_owner_tests {
     #[test]
     fn replacement_waits_for_exact_receiver_withdrawal() {
         use crate::route::NodeTransportAddress;
-        use crate::shard_update::ReceiverUpdate;
+        use crate::route::fabric::membership::ReceiverUpdate;
         use std::io::{Read, Seek};
         use std::time::Duration;
         use tracing_subscriber::fmt::format::FmtSpan;
@@ -9180,11 +9092,12 @@ mod wrong_owner_tests {
             .fixture_publication(crate::entity::TrackKind::Audio, "audio");
         core.execution.runtime.install_track(publication_id, None);
         let (receiver, _, _) = super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
-        core.execution
-            .apply_receiver_update(&crate::shard_update::ReceiverUpdate::install(
+        core.execution.apply_receiver_update(
+            &crate::route::fabric::membership::ReceiverUpdate::install(
                 core.execution.runtime.fixture_source(publication_id),
                 [receiver],
-            ));
+            ),
+        );
         core.execution.retire_publication(publication_id);
     }
 
@@ -9426,7 +9339,7 @@ mod wrong_owner_tests {
         let receiver_updates = track_ids
             .iter()
             .map(|publication_id| {
-                crate::shard_update::ReceiverUpdate::install(
+                crate::route::fabric::membership::ReceiverUpdate::install(
                     core.execution.runtime.fixture_source(*publication_id),
                     [receiver],
                 )
@@ -9446,10 +9359,16 @@ mod wrong_owner_tests {
         let route = core
             .execution
             .runtime
-            .routes
+            .fixture_receive_routes()
             .address(target.attempt)
             .unwrap();
-        assert!(core.execution.runtime.routes.resolve(route).is_some());
+        assert!(
+            core.execution
+                .runtime
+                .fixture_receive_routes()
+                .resolve(route)
+                .is_some()
+        );
         assert_eq!(
             install.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
@@ -9484,7 +9403,13 @@ mod wrong_owner_tests {
             1
         );
         assert!(receipt.is_none());
-        assert!(core.execution.runtime.routes.resolve(route).is_none());
+        assert!(
+            core.execution
+                .runtime
+                .fixture_receive_routes()
+                .resolve(route)
+                .is_none()
+        );
         assert_eq!(
             install.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
@@ -9516,7 +9441,7 @@ mod wrong_owner_tests {
             track_ids
                 .iter()
                 .map(|publication_id| {
-                    crate::shard_update::ReceiverUpdate::withdraw(
+                    crate::route::fabric::membership::ReceiverUpdate::withdraw(
                         core.execution.runtime.fixture_source(*publication_id),
                         [receiver],
                     )
@@ -9549,8 +9474,16 @@ mod wrong_owner_tests {
         assert_eq!(writer.publish(), Some(3));
         assert_eq!(core.apply_updates(1), 0);
         let runtime = &core.execution.runtime;
-        assert!(runtime.routes.address(target.attempt).is_none());
-        let next_route = runtime.routes.address(next.attempt).unwrap();
+        assert!(
+            runtime
+                .fixture_receive_routes()
+                .address(target.attempt)
+                .is_none()
+        );
+        let next_route = runtime
+            .fixture_receive_routes()
+            .address(next.attempt)
+            .unwrap();
         assert_ne!(next_route.route, route.route);
         let held_receivers = track_ids
             .iter()
@@ -9559,7 +9492,13 @@ mod wrong_owner_tests {
             .count();
         assert_eq!(held_receivers, 1);
         assert!(!residence.is_drained());
-        assert!(core.execution.runtime.routes.resolve(next_route).is_some());
+        assert!(
+            core.execution
+                .runtime
+                .fixture_receive_routes()
+                .resolve(next_route)
+                .is_some()
+        );
         assert!(
             track_ids
                 .iter()
@@ -9568,7 +9507,13 @@ mod wrong_owner_tests {
 
         assert_eq!(core.apply_updates(1), 1);
         assert!(residence.is_drained());
-        assert!(core.execution.runtime.routes.resolve(next_route).is_none());
+        assert!(
+            core.execution
+                .runtime
+                .fixture_receive_routes()
+                .resolve(next_route)
+                .is_none()
+        );
         assert_eq!(next_cutoff.try_recv(), Ok(next.attempt));
         for install in [&mut obsolete, &mut next_install] {
             assert_eq!(

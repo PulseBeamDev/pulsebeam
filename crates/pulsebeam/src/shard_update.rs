@@ -1,10 +1,11 @@
 #![deny(clippy::arithmetic_side_effects)]
 #![deny(clippy::manual_find, clippy::manual_flatten)]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::entity::ConnectionId;
 use crate::id::ShardId;
+use crate::route::fabric::membership::ReceiverUpdate;
 use crate::route::fabric::{
     OrderedReceiverPermit, PublicationHolder, PublicationResidence, PublicationSource,
     ShardDataReady,
@@ -12,69 +13,6 @@ use crate::route::fabric::{
 use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, TransportCutoffTarget};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReceiverChange {
-    Install(ConnectionId),
-    Withdraw(ConnectionId),
-}
-
-impl ReceiverChange {
-    fn connection(self) -> ConnectionId {
-        match self {
-            Self::Install(connection) | Self::Withdraw(connection) => connection,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReceiverUpdate {
-    pub source: PublicationSource,
-    pub receiver_changes: Vec<ReceiverChange>,
-    // Commit both changes before notifying the publisher so a receiver handoff
-    // cannot temporarily deactivate native RTP.
-    pub remote_demand_change: Option<bool>,
-}
-
-impl ReceiverUpdate {
-    #[cfg(test)]
-    pub(crate) fn install(
-        source: PublicationSource,
-        receivers: impl IntoIterator<Item = ConnectionId>,
-    ) -> Self {
-        Self {
-            source,
-            receiver_changes: receivers.into_iter().map(ReceiverChange::Install).collect(),
-            remote_demand_change: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn withdraw(
-        source: PublicationSource,
-        receivers: impl IntoIterator<Item = ConnectionId>,
-    ) -> Self {
-        Self {
-            source,
-            receiver_changes: receivers
-                .into_iter()
-                .map(ReceiverChange::Withdraw)
-                .collect(),
-            remote_demand_change: None,
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.receiver_changes.is_empty() && self.remote_demand_change.is_none()
-    }
-
-    pub(crate) fn is_valid(&self) -> bool {
-        let mut seen = HashSet::with_capacity(self.receiver_changes.len());
-        self.receiver_changes
-            .iter()
-            .all(|change| seen.insert(change.connection()))
-    }
-}
 
 #[derive(Debug)]
 pub(crate) enum LinkRouteChange {
@@ -637,6 +575,8 @@ mod tests {
     fn one_track_has_at_most_one_entry_per_local_connection() {
         let receiver = crate::entity::ConnectionId::new();
         let (source, _) = receiver_update();
+        use crate::route::fabric::membership::ReceiverChange;
+
         let mut plan = ReceiverUpdate {
             source,
             receiver_changes: vec![

@@ -11,7 +11,7 @@ use crate::route::fabric::{
     OrderedReceiverPermit, ShardDataReady, WorkerMediaControl, WorkerMediaCutoff,
     WorkerMediaRelation, WorkerMediaRetirement, network_repair::Interest, relay::LiveRelays,
 };
-use crate::route::{LinkRouteAttempt, NodeRouteAddress};
+use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, NodeRouteAddress};
 use crate::shard::feedback::{FeedbackLease, FeedbackSender, FeedbackTarget};
 use pulsebeam_fabric::{
     distribution::{ChildPort, Subscriber, SubscriberSpace},
@@ -157,6 +157,13 @@ pub(super) enum WanReady {
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
     },
+}
+
+pub(super) struct AppliedMembership {
+    pub(super) track: TrackHandle,
+    pub(super) endpoints: Vec<(ParticipantHandle, bool)>,
+    pub(super) demand: Option<(ParticipantHandle, bool)>,
+    pub(super) cost: usize,
 }
 
 pub(super) enum FabricRepairSource {
@@ -703,7 +710,7 @@ pub(crate) struct ShardRuntime {
     pub(super) ready_sources: ReadyPort,
     pub(super) ready_feedback: ReadyPort,
     shard_id: ShardId,
-    pub(super) routes: ReceiveRoutes,
+    routes: ReceiveRoutes,
     pub(super) wan_receive: Option<crate::link::receive::ReceivePort>,
 }
 
@@ -780,23 +787,76 @@ impl ShardRuntime {
             .map_or(&[], |track| track.receivers.as_slice())
     }
 
-    pub(super) fn receivers_mut(
-        &mut self,
-        track: TrackHandle,
-    ) -> Option<&mut Vec<ParticipantHandle>> {
-        Some(&mut self.tracks.get_mut(track)?.receivers)
-    }
-
-    pub(super) fn remote_receiver_demand(&self, track: TrackHandle) -> bool {
+    pub(super) fn has_receiver_demand(&self, track: TrackHandle) -> bool {
         self.tracks
             .get(track)
-            .is_some_and(|track| track.remote_receiver_demand)
+            .is_some_and(|track| track.remote_receiver_demand || !track.receivers.is_empty())
     }
 
-    pub(super) fn set_remote_receiver_demand(&mut self, track: TrackHandle, enabled: bool) {
-        if let Some(track) = self.tracks.get_mut(track) {
+    pub(super) fn apply_receiver_update(
+        &mut self,
+        update: &crate::route::fabric::membership::ReceiverUpdate,
+        connection_id: impl Fn(ParticipantHandle) -> Option<crate::entity::ConnectionId>,
+        resolve: impl Fn(crate::entity::ConnectionId) -> Option<ParticipantHandle>,
+    ) -> Option<AppliedMembership> {
+        use crate::route::fabric::membership::ReceiverChange;
+        let handle = self.track_handle(update.source.publication)?;
+        let track = self.tracks.get_mut(handle)?;
+        if track.publisher != update.source.publisher {
+            return None;
+        }
+        if !update.is_valid() {
+            tracing::warn!("ignored conflicting receiver changes");
+            return None;
+        }
+        let previous = track.remote_receiver_demand || !track.receivers.is_empty();
+        let withdrawn: std::collections::HashSet<_> = update
+            .receiver_changes
+            .iter()
+            .filter_map(|change| match *change {
+                ReceiverChange::Withdraw(connection) => Some(connection),
+                ReceiverChange::Install(_) => None,
+            })
+            .collect();
+        let mut endpoints = Vec::new();
+        track.receivers.retain(|&receiver| {
+            let Some(connection) = connection_id(receiver) else {
+                return false;
+            };
+            if withdrawn.contains(&connection) {
+                endpoints.push((receiver, false));
+                return false;
+            }
+            true
+        });
+        for change in &update.receiver_changes {
+            if let ReceiverChange::Install(connection) = *change
+                && let Some(receiver) = resolve(connection)
+                && Some(receiver) != track.origin
+                && !track.receivers.contains(&receiver)
+            {
+                track.receivers.push(receiver);
+                endpoints.push((receiver, true));
+            }
+        }
+        if let Some(enabled) = update.remote_demand_change {
             track.remote_receiver_demand = enabled;
         }
+        let active = track.remote_receiver_demand || !track.receivers.is_empty();
+        let demand = track
+            .origin
+            .filter(|_| previous != active)
+            .map(|publisher| (publisher, active));
+        self.reconcile_fabric_receivers(handle);
+        Some(AppliedMembership {
+            track: handle,
+            endpoints,
+            demand,
+            cost: update
+                .receiver_changes
+                .len()
+                .saturating_add(usize::from(update.remote_demand_change.is_some())),
+        })
     }
 
     pub(crate) fn retire_track(&mut self, publication_id: crate::entity::PublicationKey) {
@@ -2299,6 +2359,62 @@ impl ShardRuntime {
             });
         }
         Ok(report)
+    }
+
+    pub(super) fn prepare_link_route(
+        &mut self,
+        target: LinkRouteSpec,
+        transit: Option<crate::route::fabric::PublicationSource>,
+        now: Instant,
+    ) {
+        if let Some(source) = transit {
+            if target.publication != source.publication {
+                return;
+            }
+            let Some(track) = self.install_track_for(source.publication, source.publisher, None)
+            else {
+                return;
+            };
+            self.routes.open(target.attempt, track, now);
+            if self.link_route_address(target).is_some() {
+                self.update_transit_route(target.attempt, source, true);
+            } else {
+                self.release_unheld_remote_track(track);
+            }
+        } else if let Some(track) = self.track_handle(target.publication) {
+            self.routes.open(target.attempt, track, now);
+        }
+    }
+
+    pub(super) fn link_route_installed(&self, target: LinkRouteSpec) -> Option<InstalledLinkRoute> {
+        let address = self.link_route_address(target)?;
+        let endpoint = self.wan_receive.as_ref()?.endpoint(address)?;
+        Some(InstalledLinkRoute {
+            target,
+            address,
+            endpoint,
+        })
+    }
+
+    fn link_route_address(&self, target: LinkRouteSpec) -> Option<NodeRouteAddress> {
+        let address = self.routes.address(target.attempt)?;
+        let track = self.track_handle(target.publication)?;
+        (self.routes.resolve(address) == Some(track)).then_some(address)
+    }
+
+    pub(super) fn confirm_link_route_drain(
+        &mut self,
+        target: LinkRouteAttempt,
+        drain: Option<RouteDrain>,
+        now: Instant,
+    ) -> bool {
+        self.routes.address(target).is_none()
+            && drain.is_none_or(|drain| self.routes.finish_withdrawal(drain, now))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_receive_routes(&self) -> &ReceiveRoutes {
+        &self.routes
     }
 
     pub(super) fn withdraw_link_route(
@@ -5195,13 +5311,6 @@ impl ShardRuntime {
         Some(handle)
     }
 
-    pub(super) fn prepare_transit_track(
-        &mut self,
-        source: crate::route::fabric::PublicationSource,
-    ) -> Option<TrackHandle> {
-        self.install_track_for(source.publication, source.publisher, None)
-    }
-
     pub(super) fn edge_mirror_drained(
         &self,
         source: crate::route::fabric::PublicationSource,
@@ -5223,7 +5332,7 @@ impl ShardRuntime {
         self.release_unheld_remote_track(target);
     }
 
-    pub(super) fn release_unheld_remote_track(&mut self, target: TrackHandle) {
+    fn release_unheld_remote_track(&mut self, target: TrackHandle) {
         if let Some(track) = self.tracks.get(target)
             && track.origin.is_none()
             && track.edge_mirror.is_none()
@@ -5858,7 +5967,12 @@ mod tests {
         let receiver = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "imported");
         let track = runtime.install_track(publication, None);
-        runtime.receivers_mut(track).unwrap().push(receiver);
+        runtime
+            .tracks
+            .get_mut(track)
+            .unwrap()
+            .receivers
+            .push(receiver);
         let emission =
             Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let workers = std::num::NonZeroUsize::new(2).unwrap();

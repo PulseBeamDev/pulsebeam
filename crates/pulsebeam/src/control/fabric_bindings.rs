@@ -5,8 +5,8 @@ use pulsebeam_link::NetworkId;
 use crate::{
     entity::{ConnectionId, ProjectRoomKey},
     id::ShardId,
+    route::fabric::membership::{ReceiverChange, ReceiverUpdate},
     route::fabric::{PublicationHolder, PublicationSource},
-    shard_update::{ReceiverChange, ReceiverUpdate},
 };
 
 use super::{

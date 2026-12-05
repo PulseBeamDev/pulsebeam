@@ -3934,7 +3934,7 @@ impl ControllerActor<'_> {
         &mut self,
         shard: ShardId,
         generation: u64,
-        receiver_update: crate::shard_update::ReceiverUpdate,
+        receiver_update: crate::route::fabric::membership::ReceiverUpdate,
     ) {
         let Some(update) = self.peer.updates.get_mut(shard.index()) else {
             debug_assert!(false, "receiver updates must target a live shard");

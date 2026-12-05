@@ -427,7 +427,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         forwarded.extend(update.receiver_updates.iter().filter_map(|entry| {
             entry
                 .receiver_changes
-                .contains(&crate::shard_update::ReceiverChange::Install(
+                .contains(&crate::route::fabric::membership::ReceiverChange::Install(
                     listener_connection,
                 ))
                 .then_some(entry.source.publication)
@@ -561,7 +561,9 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
                 .iter()
                 .any(|(shard, update)| *shard == ShardId::new(1)
                     && update.receiver_changes.contains(
-                        &crate::shard_update::ReceiverChange::Install(connection_id(3))
+                        &crate::route::fabric::membership::ReceiverChange::Install(connection_id(
+                            3
+                        ))
                     )),
             index < 2
         );
@@ -612,7 +614,7 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .iter()
             .any(|(shard, update)| *shard == ShardId::new(1)
                 && update.receiver_changes.contains(
-                    &crate::shard_update::ReceiverChange::Withdraw(connection_id(3))
+                    &crate::route::fabric::membership::ReceiverChange::Withdraw(connection_id(3))
                 ))
     );
     let preserved = actor.lifecycle.reconcile(
@@ -672,7 +674,7 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .iter()
             .any(|(shard, update)| *shard == ShardId::new(1)
                 && update.receiver_changes.contains(
-                    &crate::shard_update::ReceiverChange::Install(connection_id(3))
+                    &crate::route::fabric::membership::ReceiverChange::Install(connection_id(3))
                 ))
     );
 }

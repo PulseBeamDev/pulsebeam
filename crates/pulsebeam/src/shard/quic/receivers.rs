@@ -1390,9 +1390,10 @@ mod tests {
         entity::{ConnectionId, ParticipantId, TrackKind as PublicationKind},
         id::ShardId,
         participant::data_fabric::{QuicInstallation, SubscriberLease},
+        route::fabric::membership::ReceiverUpdate,
         route::{NodeTransportAddress, TransportRoute},
         shard::participants::QuicGrant,
-        shard_update::{ReceiverUpdate, new_shard_update},
+        shard_update::new_shard_update,
     };
     use pulsebeam_core::{auth::AuthorizationExpiry, identity::RoomId};
     use pulsebeam_proto::data_endpoint::{DATA_V1, Format};

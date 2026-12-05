@@ -1383,7 +1383,7 @@ mod tests {
     use super::*;
     use crate::{
         entity::{RoomId, TrackKind},
-        shard_update::{ReceiverChange, ReceiverUpdate},
+        route::fabric::membership::{ReceiverChange, ReceiverUpdate},
         track::{DataLane, SelectionPolicy, Topic, TrackMeta},
     };
 

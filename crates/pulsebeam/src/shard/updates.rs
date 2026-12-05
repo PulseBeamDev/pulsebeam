@@ -157,11 +157,7 @@ impl ShardUpdateApplication {
                         LinkRouteChange::Install {
                             target, transit, ..
                         } => {
-                            if let Some(source) = transit {
-                                execution.install_transit_route(*target, *source);
-                            } else {
-                                execution.install_link_route(*target);
-                            }
+                            execution.prepare_link_route(*target, *transit);
                         }
                         LinkRouteChange::Transit {
                             attempt,
@@ -289,7 +285,7 @@ impl ShardUpdateApplication {
             self.generation = delta.generation;
             execution.retry_participant_effects();
             for (target, applied) in link_installs {
-                if let Some(receipt) = execution.link_route_installed(target) {
+                if let Some(receipt) = execution.runtime.link_route_installed(target) {
                     let _ = applied.send(receipt);
                 }
             }
@@ -397,9 +393,9 @@ impl ShardUpdateApplication {
             }
             let now = pulsebeam_runtime::time::Instant::now();
             for (LinkRouteCutoff { target, applied }, drain) in cutoff.link_routes {
-                if execution.runtime.routes.address(target).is_none()
-                    && drain
-                        .is_none_or(|drain| execution.runtime.routes.finish_withdrawal(drain, now))
+                if execution
+                    .runtime
+                    .confirm_link_route_drain(target, drain, now)
                 {
                     let _ = applied.send(target);
                 }
@@ -504,10 +500,13 @@ mod tests {
                     .connection
                     .fixture_publication(crate::entity::TrackKind::Video, "cutoff");
                 execution.runtime.install_track(publication, None);
-                execution.install_link_route(crate::route::LinkRouteSpec {
-                    attempt: route,
-                    publication,
-                });
+                execution.prepare_link_route(
+                    crate::route::LinkRouteSpec {
+                        attempt: route,
+                        publication,
+                    },
+                    None,
+                );
                 let route_drain = execution.withdraw_link_route(route).unwrap();
                 let (route_applied, mut route_retired) = oneshot::channel();
                 let cutoff = WorkerMediaCutoff::default();
