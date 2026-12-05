@@ -88,6 +88,21 @@ pub(crate) struct WorkerMediaRetirement {
     pub(crate) cutoff: WorkerMediaCutoff,
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkerMediaWithdrawal {
+    pub(crate) retirement: WorkerMediaRetirement,
+    pub(crate) owner: WorkerMediaOwner,
+}
+
+impl WorkerMediaWithdrawal {
+    pub(crate) fn shard(&self) -> ShardId {
+        match self.owner {
+            WorkerMediaOwner::Sender => self.retirement.binding.origin,
+            WorkerMediaOwner::Receiver => self.retirement.binding.destination,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerMediaControl {
     pub(crate) cutoff: WorkerMediaCutoff,

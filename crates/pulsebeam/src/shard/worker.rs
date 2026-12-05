@@ -457,9 +457,10 @@ impl ShardWorker {
         // phase 1: input
         self.fabric_owner.drain_rtc(&mut self.core);
         let quic = &mut self.quic;
-        if self
-            .core
-            .apply_updates_with_retirement(SHARD_UPDATE_OP_BUDGET, |update| {
+        if self.core.apply_updates_with_retirement(
+            SHARD_UPDATE_OP_BUDGET,
+            Some(&mut self.fabric_owner),
+            |update| {
                 let quic = quic.as_mut()?;
                 match update {
                     super::updates::QuicUpdate::Retire(connection, transport) => {
@@ -467,8 +468,8 @@ impl ShardWorker {
                     }
                     super::updates::QuicUpdate::FenceOutput => quic.fence_output(),
                 }
-            })
-            >= SHARD_UPDATE_OP_BUDGET
+            },
+        ) >= SHARD_UPDATE_OP_BUDGET
         {
             self.tick_budget_hit("shard_update");
         }

@@ -9,6 +9,7 @@ use crate::{
     route::fabric::{
         LiveNetworkChild, LiveRelayChange, PublisherAnchor, PublisherInterest,
         PublisherObservation, PublisherPosition, PublisherSendChange, WorkerMediaInstall,
+        WorkerMediaWithdrawal,
         network_repair::{MediaRepairChild, RepairChild},
         relay::{LocatedRepair, MediaRepairLookup, PeerRepairHandoff, PeerRepairLookup},
         target_demand::Observation,
@@ -16,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    core::ShardCore,
+    core::{ShardCore, ShardExecution},
     feedback::{FeedbackSender, FeedbackTarget},
     rtc_install,
 };
@@ -26,6 +27,7 @@ const BUDGET: usize = 32;
 
 pub(crate) struct FabricOwnerSender {
     mailbox: mailbox::Sender<Request>,
+    withdrawals: mailbox::Sender<WithdrawalBatch>,
     rtc: rtc_install::Port,
     resident: oneshot::Sender<()>,
 }
@@ -33,8 +35,19 @@ pub(crate) struct FabricOwnerSender {
 pub(crate) struct FabricOwnerReceiver {
     mailbox: mailbox::Receiver<Request>,
     waiting: Option<Request>,
+    withdrawals: mailbox::Receiver<WithdrawalBatch>,
+    withdrawal_waiting: Option<WithdrawalBatch>,
+    withdrawal_needs_turn: bool,
+    settling: Vec<WorkerMediaWithdrawal>,
     rtc: rtc_install::Resident,
     _resident: oneshot::Receiver<()>,
+}
+
+// One batch at a product frontier; its commands use the holder credits already
+// reserved before either install escaped. Ordinary Fabric traffic cannot fill this lane.
+pub(crate) struct WithdrawalBatch {
+    pub(crate) after: u64,
+    pub(crate) requests: Vec<WorkerMediaWithdrawal>,
 }
 
 pub(crate) enum LocalFeedback {
@@ -101,17 +114,23 @@ enum Operation {
 
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
     let (sender, mailbox) = mailbox::bounded(CAPACITY);
+    let (withdrawals, withdrawal_rx) = mailbox::bounded(CAPACITY);
     let (install, rtc) = rtc_install::rendezvous();
     let (resident, lifetime) = oneshot::channel();
     (
         FabricOwnerSender {
             mailbox: sender,
+            withdrawals,
             rtc: install,
             resident,
         },
         FabricOwnerReceiver {
             mailbox,
             waiting: None,
+            withdrawals: withdrawal_rx,
+            withdrawal_waiting: None,
+            withdrawal_needs_turn: false,
+            settling: Vec::new(),
             rtc,
             _resident: lifetime,
         },
@@ -129,6 +148,13 @@ impl FabricOwnerSender {
         install: &WorkerMediaInstall,
     ) -> Result<(), mailbox::TrySendError<()>> {
         self.try_enqueue(after, Operation::WorkerMedia(Box::new(install.clone())))
+    }
+
+    pub(crate) fn try_withdraw_worker_media(
+        &self,
+        batch: WithdrawalBatch,
+    ) -> Result<(), mailbox::TrySendError<WithdrawalBatch>> {
+        self.withdrawals.try_send(batch)
     }
 
     pub(crate) fn install_rtc(
@@ -383,11 +409,73 @@ impl FabricOwnerReceiver {
     }
 
     pub(super) async fn readable(&mut self) -> bool {
+        if std::mem::take(&mut self.withdrawal_needs_turn) {
+            return true;
+        }
         pulsebeam_runtime::select! {
             true = self.rtc.readable() => true,
+            true = self.withdrawals.readable(), if self.withdrawal_waiting.is_none() => {
+                // A later frontier or an in-flight writer may still block this
+                // batch. Retain it instead of waking on it again while parked.
+                self.withdrawal_waiting = self.withdrawals.try_recv().ok();
+                self.withdrawal_waiting.is_some()
+            },
             true = self.mailbox.readable(), if self.waiting.is_none() => true,
             else => false,
         }
+    }
+
+    fn poll_withdrawals(&mut self) -> bool {
+        if self.withdrawal_waiting.is_none() {
+            self.withdrawal_waiting = self.withdrawals.try_recv().ok();
+            // Normal install processing can discover this work after the
+            // cutoff turn has run. Wake once even though the lane is now empty.
+            self.withdrawal_needs_turn = self.withdrawal_waiting.is_some();
+        }
+        self.withdrawal_waiting.is_some()
+    }
+
+    pub(super) fn begin_withdrawals(
+        &mut self,
+        execution: &mut ShardExecution,
+        through: u64,
+    ) -> bool {
+        debug_assert!(self.settling.is_empty());
+        let waiting = self.poll_withdrawals();
+        self.withdrawal_needs_turn = false;
+        if !waiting
+            || self
+                .withdrawal_waiting
+                .as_ref()
+                .is_some_and(|batch| batch.after > through)
+        {
+            return false;
+        }
+        if let Some(batch) = self.withdrawal_waiting.take() {
+            self.settling = batch.requests;
+            self.settling.retain(|request| {
+                request.shard() == execution.shard_id
+                    && !request.retirement.cutoff.is_live()
+                    && !request.retirement.cutoff.owner_drained(request.owner)
+            });
+            for request in &self.settling {
+                execution.retire_worker_media(request);
+            }
+        }
+        !self.settling.is_empty()
+    }
+
+    pub(super) fn finish_withdrawals(&mut self, execution: &mut ShardExecution) {
+        for request in self.settling.drain(..) {
+            execution.confirm_worker_media_drain(request.retirement, request.owner);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_withdrawals(&mut self) -> Option<WithdrawalBatch> {
+        self.withdrawal_waiting
+            .take()
+            .or_else(|| self.withdrawals.try_recv().ok())
     }
 
     #[cfg(test)]
@@ -422,7 +510,12 @@ impl FabricOwnerReceiver {
             {
                 continue;
             }
-            if core.applied_update_generation() < request.after {
+            // Inspect the priority lane after receiving the install: its sender
+            // may have published a withdrawal since the update turn checked it.
+            if (matches!(request.operation, Operation::WorkerMedia(_))
+                && (!self.settling.is_empty() || self.poll_withdrawals()))
+                || core.applied_update_generation() < request.after
+            {
                 self.waiting = Some(request);
                 return false;
             }

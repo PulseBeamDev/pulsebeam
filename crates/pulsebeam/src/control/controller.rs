@@ -3729,7 +3729,7 @@ impl ControllerActor<'_> {
         for holder in demand.mirror_ends {
             self.stage_mirror_withdrawal(generation, holder);
         }
-        self.stage_worker_media_changes(generation, worker_changes, affected);
+        self.stage_worker_media_changes(worker_changes, affected);
         for feedback in demand.feedback {
             self.peer.demand_feedback(feedback);
         }
@@ -3743,7 +3743,7 @@ impl ControllerActor<'_> {
             return;
         };
         let origin = owner.shard_id;
-        let mut generation = None;
+        let mut changed = false;
         for publication in deferred {
             let source = crate::route::fabric::PublicationSource {
                 publication,
@@ -3771,12 +3771,11 @@ impl ControllerActor<'_> {
                 self.lifecycle.worker_destinations(room, source),
             );
             if !changes.is_empty() {
-                let generation =
-                    *generation.get_or_insert_with(|| self.lifecycle.next_generation());
-                self.stage_worker_media_changes(generation, changes, &mut []);
+                changed = true;
+                self.stage_worker_media_changes(changes, &mut []);
             }
         }
-        if generation.is_some() {
+        if changed {
             self.publish_staged();
         }
     }
@@ -3797,8 +3796,7 @@ impl ControllerActor<'_> {
         match progress {
             WorkerMediaProgress::PrepareReceiver(install) => self.peer.stage_worker_media(install),
             WorkerMediaProgress::Fence(retirement) => {
-                let generation = self.lifecycle.next_generation();
-                self.stage_worker_media_retirement(generation, retirement);
+                self.peer.stage_worker_media_retirement(retirement);
             }
             WorkerMediaProgress::Active {
                 publisher,
@@ -3814,7 +3812,6 @@ impl ControllerActor<'_> {
 
     fn stage_worker_media_changes(
         &mut self,
-        generation: u64,
         changes: super::fabric_workers::WorkerMediaChanges,
         affected: &mut [bool],
     ) {
@@ -3824,34 +3821,13 @@ impl ControllerActor<'_> {
                     *touched = true;
                 }
             }
-            self.stage_worker_media_retirement(generation, retirement);
+            self.peer.stage_worker_media_retirement(retirement);
         }
         for install in changes.installs {
             if let Some(touched) = affected.get_mut(install.shard().index()) {
                 *touched = true;
             }
             self.peer.stage_worker_media(install);
-        }
-    }
-
-    fn stage_worker_media_retirement(
-        &mut self,
-        generation: u64,
-        retirement: crate::route::fabric::WorkerMediaRetirement,
-    ) {
-        use crate::{route::fabric::WorkerMediaOwner, shard_update::RetireWorkerMedia};
-        self.peer.cancel_worker_media(&retirement);
-        for (retirement, owner) in [
-            (retirement.clone(), WorkerMediaOwner::Sender),
-            (retirement, WorkerMediaOwner::Receiver),
-        ] {
-            let request = RetireWorkerMedia { retirement, owner };
-            let shard = request.shard();
-            let Some(writer) = self.peer.updates.get_mut(shard.index()) else {
-                pulsebeam_runtime::fatal!("worker-media retirement must target its owner");
-            };
-            writer.stage_worker_media_retirement(generation, request);
-            self.mark_update_touched(shard);
         }
     }
 
@@ -4100,9 +4076,8 @@ impl ControllerActor<'_> {
             .collect::<Vec<_>>();
         if !retirements.is_empty() {
             self.peer.publish_staged();
-            let generation = self.lifecycle.next_generation();
             for retirement in retirements {
-                self.stage_worker_media_retirement(generation, retirement);
+                self.peer.stage_worker_media_retirement(retirement);
             }
             self.peer.publish_staged();
         }
@@ -7035,13 +7010,11 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_delete_fences_former_owners_without_touching_the_replacement() {
-        let mut actor_fabric = fixture_fabric(1);
-        let mut actor = actor(&mut actor_fabric);
+        let mut actor_fabric = fixture_fabric(2);
+        let mut actor = actor_with_shards(&mut actor_fabric, 2);
         let (writer, mut current_rx) = new_shard_update(ShardId::new(0));
         let (former_writer, mut former_rx) = new_shard_update(ShardId::new(1));
         actor.peer.updates = vec![writer, former_writer];
-        actor.peer.update_touched = vec![false; 2];
-        actor.peer.update_queued = vec![false; 2];
         let room_id = RoomId::new("delete").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let transport = actor
@@ -7187,7 +7160,7 @@ mod replacement_tests {
                 WorkerMediaControl, WorkerMediaInstall, WorkerMediaOwner, WorkerMediaRelation,
                 local::Emission,
             },
-            shard::fabric_owner,
+            shard::fabric_owner::{self, WithdrawalBatch},
             track::{DataLane, Track},
         };
         use pulsebeam_fabric::media::worker::MediaMesh;
@@ -7202,11 +7175,11 @@ mod replacement_tests {
             let (receiver, _receiver_updates) = new_shard_update(destination);
             actor.peer.updates = vec![sender, receiver];
             let (sender, mut sender_owner) = fabric_owner::channel();
-            let (receiver, _receiver_owner) = fabric_owner::channel();
+            let (receiver, mut receiver_owner) = fabric_owner::channel();
             actor.peer.set_fabric_owners(vec![sender, receiver]);
-            let (mesh, _inboxes) = MediaMesh::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+            let (mesh, _inboxes) = MediaMesh::new(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN);
             let mut workers =
-                FabricWorkers::new(mesh, vec![0, 0]).with_holder_limit(NonZeroUsize::MIN);
+                FabricWorkers::new(mesh, vec![0, 1]).with_holder_limit(NonZeroUsize::MIN);
             let publisher = ParticipantId::new("publisher").unwrap();
             let viewer = ParticipantId::new("viewer").unwrap();
             let publisher_connection = connection_id(1);
@@ -7324,6 +7297,49 @@ mod replacement_tests {
                 filled += 1;
             }
             assert!(filled > 0);
+
+            // Exhaust the reserved lane on one owner as well. Its companion
+            // continues, but the co-staged cutoff must wait for exact admission.
+            while sender_updates.try_recv().is_ok() {}
+            while actor.peer.fabric_owners[0]
+                .try_withdraw_worker_media(WithdrawalBatch {
+                    after: 0,
+                    requests: Vec::new(),
+                })
+                .is_ok()
+            {}
+            let generation = actor.lifecycle.next_generation();
+            let _shard_cutoff = actor.peer.updates[0].stage_cutoff(generation);
+            actor.mark_update_touched(origin);
+            actor.peer.stage_worker_media_retirement(retired.clone());
+            actor.publish_staged();
+            assert!(!retired.cutoff.is_live());
+            assert!(sender_updates.try_recv().is_err());
+            let receiver_batch = receiver_owner.take_withdrawals().unwrap();
+            assert_eq!(receiver_batch.requests.len(), 1);
+            assert_eq!(receiver_batch.requests[0].owner, WorkerMediaOwner::Receiver);
+            assert!(
+                receiver_batch.requests[0]
+                    .retirement
+                    .cutoff
+                    .same_lifetime(&retired.cutoff)
+            );
+            assert!(!actor.flush_update_backlogs());
+            while let Some(batch) = sender_owner.take_withdrawals() {
+                assert!(batch.requests.is_empty());
+            }
+            assert!(actor.flush_update_backlogs());
+            let sender_batch = sender_owner.take_withdrawals().unwrap();
+            assert_eq!(sender_batch.after, generation);
+            assert_eq!(sender_batch.requests.len(), 1);
+            assert_eq!(sender_batch.requests[0].owner, WorkerMediaOwner::Sender);
+            assert!(
+                sender_batch.requests[0]
+                    .retirement
+                    .cutoff
+                    .same_lifetime(&retired.cutoff)
+            );
+            assert_eq!(sender_updates.try_recv().unwrap().generation, generation);
             assert!(
                 !retired
                     .cutoff
@@ -7367,11 +7383,17 @@ mod replacement_tests {
                         .unwrap()
                         .contains_key(&control.cutoff.id())
                 );
+                let survivor = receiver_owner.take_withdrawals().unwrap();
+                assert_eq!(survivor.requests.len(), 1);
+                assert_eq!(survivor.requests[0].owner, WorkerMediaOwner::Receiver);
                 assert!(
-                    std::iter::from_fn(|| sender_updates.try_recv().ok())
-                        .flat_map(|update| update.worker_media_retirements)
-                        .any(|request| request.retirement.cutoff.same_lifetime(&control.cutoff))
+                    survivor.requests[0]
+                        .retirement
+                        .cutoff
+                        .same_lifetime(&control.cutoff)
                 );
+                assert!(!control.cutoff.owner_drained(WorkerMediaOwner::Sender));
+                assert!(actor.peer.updates[0].is_closed());
             }
         }
     }

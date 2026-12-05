@@ -145,14 +145,27 @@ class RuntimeBoundaryTests(unittest.TestCase):
         worker = (app / "shard/worker.rs").read_text()
         node = (app / "node.rs").read_text()
         owner = (app / "shard/fabric_owner.rs").read_text()
-        updates = (app / "shard_update.rs").read_text() + (app / "shard/updates.rs").read_text()
+        updates = (app / "shard_update.rs").read_text() + (
+            (app / "shard/updates.rs").read_text().split("\n#[cfg(test)]\nmod tests", 1)[0]
+        )
         self.assertNotIn("feedback_rx", worker)
         self.assertNotIn("FeedbackRequest", worker)
         self.assertNotIn("feedback::channel()", node)
-        for owner_work in ("LocalFeedback", "local_feedback", "WorkerMediaInstall", "worker_media_install", "install_worker_media"):
+        for owner_work in (
+            "LocalFeedback", "local_feedback", "WorkerMediaInstall", "worker_media_install",
+            "install_worker_media", "RetireWorkerMedia", "WorkerMediaWithdrawal",
+            "worker_media_retirements", "stage_worker_media_retirement",
+        ):
             self.assertNotIn(owner_work, updates)
         self.assertIn("core.receive_local_feedback(feedback, request.after)", owner)
         self.assertIn("Operation::WorkerMedia(install) => core.install_worker_media(&install)", owner)
+        self.assertIn("self.withdrawals.try_send(batch)", owner)
+        self.assertIn("execution.retire_worker_media(request)", owner)
+        self.assertIn("execution.confirm_worker_media_drain(request.retirement, request.owner)", owner)
+        self.assertIn("Some(&mut self.fabric_owner)", worker)
+        self.assertEqual(updates.count("quic_update(QuicUpdate::FenceOutput)"), 1)
+        self.assertNotIn("fence_udp_writes", owner)
+        self.assertNotIn("fence_tcp_writes", owner)
 
     def test_registered_udp_uses_the_runtime_writer_at_the_runnable(self):
         source = CRATES / "pulsebeam" / "src" / "shard"

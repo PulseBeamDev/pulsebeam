@@ -6,14 +6,14 @@ use crate::entity::ConnectionId;
 use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
 use crate::route::fabric::PublicationResidence;
-use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
 use crate::shard_update::{
     LinkRouteChange, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff, ShardUpdate,
     TransportCutoff,
 };
 
-use super::core::ShardExecution;
-use super::worker::SHARD_RECEIVER_UPDATE_BUDGET;
+use super::{
+    core::ShardExecution, fabric_owner::FabricOwnerReceiver, worker::SHARD_RECEIVER_UPDATE_BUDGET,
+};
 
 pub(crate) struct ShardUpdateApplication {
     shard_id: crate::id::ShardId,
@@ -30,6 +30,7 @@ pub(super) enum QuicUpdate {
     FenceOutput,
 }
 
+#[derive(Default)]
 struct CutoffAcknowledgements {
     _residences: Vec<pulsebeam_runtime::rt::ResidentReservation>,
     writers: Vec<WriterRetirement>,
@@ -39,7 +40,7 @@ struct CutoffAcknowledgements {
     link_routes: Vec<(LinkRouteCutoff, Option<crate::route::NodeRouteAddress>)>,
     publications: Vec<PublicationResidence>,
     ordered_receivers: Vec<OrderedReceiverCutoff>,
-    media: Vec<(WorkerMediaRetirement, WorkerMediaOwner)>,
+    owner_withdrawals: bool,
     quic: Vec<oneshot::Receiver<()>>,
 }
 
@@ -71,13 +72,14 @@ impl ShardUpdateApplication {
 
     #[cfg(test)]
     pub(crate) fn apply(&mut self, execution: &mut ShardExecution, budget: usize) -> usize {
-        self.apply_with_retirement(execution, budget, |_| None)
+        self.apply_with_retirement(execution, budget, None, |_| None)
     }
 
     pub(super) fn apply_with_retirement(
         &mut self,
         execution: &mut ShardExecution,
         budget: usize,
+        mut owner: Option<&mut FabricOwnerReceiver>,
         mut quic_update: impl FnMut(QuicUpdate) -> Option<oneshot::Receiver<()>>,
     ) -> usize {
         debug_assert!(budget > 0);
@@ -85,12 +87,11 @@ impl ShardUpdateApplication {
         while applied < budget
             && execution.finish_registered_udp_cutoff()
             && execution.finish_registered_rtc_retirement()
-            && self.finish_cutoff(execution)
+            && self.finish_cutoff(execution, owner.as_deref_mut())
         {
-            if self.pending_update.is_none() {
-                let Ok(delta) = self.update_rx.try_recv() else {
-                    break;
-                };
+            if self.pending_update.is_none()
+                && let Ok(delta) = self.update_rx.try_recv()
+            {
                 if !delta.validate_for(self.shard_id, self.generation) {
                     debug_assert_eq!(delta.shard, self.shard_id);
                     debug_assert!(
@@ -101,8 +102,26 @@ impl ShardUpdateApplication {
                 }
                 self.pending_update = Some(delta);
             }
+            // Check after receiving the next delta too: the sender publishes
+            // its owner work first, including standalone work at our frontier.
+            if !self.pending_update_prepared
+                && owner
+                    .as_deref_mut()
+                    .is_some_and(|resident| resident.begin_withdrawals(execution, self.generation))
+            {
+                self.start_cutoff(
+                    execution,
+                    CutoffAcknowledgements {
+                        owner_withdrawals: true,
+                        ..Default::default()
+                    },
+                    &mut quic_update,
+                );
+                self.try_finish_cutoff(execution, owner.as_deref_mut());
+                applied = applied.saturating_add(1);
+                continue;
+            }
             let Some(mut delta) = self.pending_update.take() else {
-                debug_assert!(false, "a readable view delta must be retained");
                 break;
             };
             if !self.pending_update_prepared {
@@ -247,9 +266,11 @@ impl ShardUpdateApplication {
                         .end_mirror(source.publication, source.publisher);
                 }
             }
-            for request in &delta.worker_media_retirements {
-                execution.retire_worker_media(request);
-            }
+            // Same-frontier owner withdrawals run after membership and
+            // publication removal and join this delta's physical cutoff.
+            let owner_withdrawals = owner
+                .as_deref_mut()
+                .is_some_and(|resident| resident.begin_withdrawals(execution, delta.generation));
             let mut retiring_writers = Vec::new();
             let mut residences = Vec::new();
             let mut quic_cutoffs = Vec::new();
@@ -272,47 +293,34 @@ impl ShardUpdateApplication {
                     let _ = applied.send(receipt);
                 }
             }
-            let media = delta
-                .worker_media_retirements
-                .drain(..)
-                .filter_map(|request| {
-                    let retirement = request.retirement;
-                    let owner = request.owner;
-                    (!retirement.cutoff.is_live() && !retirement.cutoff.owner_drained(owner))
-                        .then_some((retirement, owner))
-                })
-                .collect::<Vec<_>>();
             if local_publication_ended
                 || !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
                 || !link_cutoffs.is_empty()
                 || !delta.publication_cutoffs.is_empty()
                 || !ordered_receivers.is_empty()
-                || !media.is_empty()
+                || owner_withdrawals
                 || !retiring_writers.is_empty()
                 || !residences.is_empty()
                 || !quic_cutoffs.is_empty()
             {
-                execution.fence_udp_writes();
-                retiring_writers.extend(execution.fence_tcp_writes());
-                quic_cutoffs.extend(quic_update(QuicUpdate::FenceOutput));
-                self.pending_cutoff = Some(CutoffAcknowledgements {
-                    _residences: residences,
-                    writers: retiring_writers,
-                    wake: Default::default(),
-                    replies: std::mem::take(&mut delta.cutoff_acks),
-                    transports: std::mem::take(&mut delta.transport_cutoffs),
-                    link_routes: link_cutoffs,
-                    publications: std::mem::take(&mut delta.publication_cutoffs),
-                    ordered_receivers,
-                    media,
-                    quic: quic_cutoffs,
-                });
-                if execution.finish_registered_udp_cutoff()
-                    && execution.finish_registered_rtc_retirement()
-                {
-                    self.finish_cutoff(execution);
-                }
+                self.start_cutoff(
+                    execution,
+                    CutoffAcknowledgements {
+                        _residences: residences,
+                        writers: retiring_writers,
+                        wake: Default::default(),
+                        replies: std::mem::take(&mut delta.cutoff_acks),
+                        transports: std::mem::take(&mut delta.transport_cutoffs),
+                        link_routes: link_cutoffs,
+                        publications: std::mem::take(&mut delta.publication_cutoffs),
+                        ordered_receivers,
+                        owner_withdrawals,
+                        quic: quic_cutoffs,
+                    },
+                    &mut quic_update,
+                );
+                self.try_finish_cutoff(execution, owner.as_deref_mut());
             }
             self.reset_pending();
             applied = applied.saturating_add(1);
@@ -320,9 +328,36 @@ impl ShardUpdateApplication {
         applied
     }
 
-    fn finish_cutoff(&mut self, execution: &mut ShardExecution) -> bool {
+    fn start_cutoff(
+        &mut self,
+        execution: &mut ShardExecution,
+        mut cutoff: CutoffAcknowledgements,
+        quic_update: &mut impl FnMut(QuicUpdate) -> Option<oneshot::Receiver<()>>,
+    ) {
+        execution.fence_udp_writes();
+        cutoff.writers.extend(execution.fence_tcp_writes());
+        cutoff.quic.extend(quic_update(QuicUpdate::FenceOutput));
+        self.pending_cutoff = Some(cutoff);
+    }
+
+    fn try_finish_cutoff(
+        &mut self,
+        execution: &mut ShardExecution,
+        owner: Option<&mut FabricOwnerReceiver>,
+    ) {
+        if execution.finish_registered_udp_cutoff() && execution.finish_registered_rtc_retirement()
+        {
+            self.finish_cutoff(execution, owner);
+        }
+    }
+
+    fn finish_cutoff(
+        &mut self,
+        execution: &mut ShardExecution,
+        owner: Option<&mut FabricOwnerReceiver>,
+    ) -> bool {
         if let Some(cutoff) = &mut self.pending_cutoff {
-            if cutoff.active_writer().is_some() {
+            if cutoff.active_writer().is_some() || (cutoff.owner_withdrawals && owner.is_none()) {
                 return false;
             }
             while let Some(quic) = cutoff.quic.last_mut() {
@@ -333,8 +368,10 @@ impl ShardUpdateApplication {
             }
         }
         if let Some(cutoff) = self.pending_cutoff.take() {
-            for (retirement, owner) in cutoff.media {
-                execution.confirm_worker_media_drain(retirement, owner);
+            if cutoff.owner_withdrawals
+                && let Some(resident) = owner
+            {
+                resident.finish_withdrawals(execution);
             }
             for reply in cutoff.replies {
                 let _ = reply.send(());
@@ -429,6 +466,13 @@ mod tests {
         reason = "record a wake without polling the shard again"
     )]
     fn cutoff_receipt_waits_for_physical_writer_retirement() {
+        use crate::route::fabric::{
+            WorkerMediaCutoff, WorkerMediaOwner, WorkerMediaRelation, WorkerMediaRetirement,
+            WorkerMediaWithdrawal,
+        };
+        use crate::shard::fabric_owner::{self, WithdrawalBatch};
+        use std::num::NonZeroU64;
+
         pulsebeam_runtime::testing::run_local(
             pulsebeam_runtime::testing::test_host_ip("192.168.250.195"),
             async {
@@ -466,6 +510,31 @@ mod tests {
                 });
                 let address = execution.retire_link_route(route).unwrap();
                 let (route_applied, mut route_retired) = oneshot::channel();
+                let cutoff = WorkerMediaCutoff::default();
+                cutoff.fence();
+                let (port, mut resident) = fabric_owner::channel();
+                assert!(
+                    port.try_withdraw_worker_media(WithdrawalBatch {
+                        after: 0,
+                        requests: vec![WorkerMediaWithdrawal {
+                            owner: WorkerMediaOwner::Sender,
+                            retirement: WorkerMediaRetirement {
+                                publisher: target.connection,
+                                binding: WorkerMediaRelation {
+                                    origin: shard,
+                                    destination: crate::id::ShardId::new(1),
+                                    publication,
+                                    incarnation: NonZeroU64::MIN,
+                                },
+                                replica: None,
+                                cutoff: cutoff.clone(),
+                            },
+                        }],
+                    })
+                    .is_ok()
+                );
+                let owner_withdrawals = resident.begin_withdrawals(&mut execution, 0);
+                assert!(owner_withdrawals);
                 first.cancel();
                 second.cancel();
                 updates.pending_cutoff = Some(CutoffAcknowledgements {
@@ -483,17 +552,18 @@ mod tests {
                     )],
                     publications: Vec::new(),
                     ordered_receivers: Vec::new(),
-                    media: Vec::new(),
+                    owner_withdrawals,
                     quic: Vec::new(),
                 });
 
-                assert!(!updates.finish_cutoff(&mut execution));
+                assert!(!updates.finish_cutoff(&mut execution, Some(&mut resident)));
                 assert!(matches!(
                     result.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
                 stopped_first.cancel();
-                assert!(!updates.finish_cutoff(&mut execution));
+                assert!(!updates.finish_cutoff(&mut execution, Some(&mut resident)));
+                assert!(!cutoff.owner_drained(WorkerMediaOwner::Sender));
                 assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Empty));
                 assert_eq!(
                     route_retired.try_recv(),
@@ -512,7 +582,11 @@ mod tests {
                     signal.0.load(Ordering::Relaxed),
                     "writer retirement wakes a parked shard"
                 );
-                assert!(updates.finish_cutoff(&mut execution));
+                assert!(!updates.finish_cutoff(&mut execution, None));
+                assert!(!cutoff.owner_drained(WorkerMediaOwner::Sender));
+                assert!(updates.finish_cutoff(&mut execution, Some(&mut resident)));
+                assert!(cutoff.owner_drained(WorkerMediaOwner::Sender));
+                assert!(!cutoff.owner_drained(WorkerMediaOwner::Receiver));
                 assert_eq!(result.try_recv(), Ok(()));
                 assert_eq!(retired.try_recv(), Ok(target));
                 assert_eq!(route_retired.try_recv(), Ok(route));

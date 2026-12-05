@@ -1479,12 +1479,13 @@ impl ShardCore {
     pub(super) fn apply_updates_with_retirement(
         &mut self,
         budget: usize,
+        owner: Option<&mut super::fabric_owner::FabricOwnerReceiver>,
         quic_update: impl FnMut(
             super::updates::QuicUpdate,
         ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>>,
     ) -> usize {
         self.updates
-            .apply_with_retirement(&mut self.execution, budget, quic_update)
+            .apply_with_retirement(&mut self.execution, budget, owner, quic_update)
     }
 
     pub(super) fn applied_update_generation(&self) -> u64 {
@@ -3496,7 +3497,10 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn retire_worker_media(&mut self, request: &crate::shard_update::RetireWorkerMedia) {
+    pub(super) fn retire_worker_media(
+        &mut self,
+        request: &crate::route::fabric::WorkerMediaWithdrawal,
+    ) {
         use crate::route::fabric::WorkerMediaOwner;
         debug_assert_eq!(request.shard(), self.shard_id);
         let retirement = &request.retirement;
@@ -9274,12 +9278,19 @@ mod wrong_owner_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn worker_media_withdrawal_confirms_only_its_side_after_output_drains() {
+        check_worker_media_drain(true).await;
+        check_worker_media_drain(false).await;
+    }
+
+    async fn check_worker_media_drain(settled: bool) {
         use crate::route::fabric::{
-            ShardDataReady, ShardDataReceiver, WorkerMediaCutoff, WorkerMediaOwner,
-            WorkerMediaRelation, WorkerMediaRetirement,
+            ShardDataReady, ShardDataReceiver, WorkerMediaControl, WorkerMediaCutoff,
+            WorkerMediaInstall, WorkerMediaOwner, WorkerMediaRelation, WorkerMediaRetirement,
+            WorkerMediaWithdrawal, local::Emission,
         };
+        use crate::shard::fabric_owner::{self, WithdrawalBatch};
         use crate::shard::updates::QuicUpdate;
-        use crate::shard_update::RetireWorkerMedia;
+        use pulsebeam_fabric::media::worker::PreparedMediaControl;
 
         let origin = ShardId::new(0);
         let destination = ShardId::new(1);
@@ -9295,24 +9306,50 @@ mod wrong_owner_tests {
             .fixture_publication(crate::entity::TrackKind::Audio, "retired");
         let cutoff = WorkerMediaCutoff::default();
         let replacement = WorkerMediaCutoff::default();
+        let binding = WorkerMediaRelation {
+            destination,
+            publication,
+            origin,
+            incarnation: std::num::NonZeroU64::MIN,
+        };
         cutoff.fence();
-        writer.stage_worker_media_retirement(
-            1,
-            RetireWorkerMedia {
-                owner: WorkerMediaOwner::Receiver,
-                retirement: WorkerMediaRetirement {
-                    publisher: crate::entity::ConnectionId::new(),
-                    binding: WorkerMediaRelation {
-                        destination,
-                        publication,
-                        origin,
-                        incarnation: std::num::NonZeroU64::MIN,
+        let (port, mut resident) = fabric_owner::channel();
+        assert!(
+            port.try_withdraw_worker_media(WithdrawalBatch {
+                after: 1,
+                requests: vec![WorkerMediaWithdrawal {
+                    owner: WorkerMediaOwner::Receiver,
+                    retirement: WorkerMediaRetirement {
+                        publisher: crate::entity::ConnectionId::new(),
+                        binding,
+                        replica: None,
+                        cutoff: cutoff.clone(),
                     },
-                    replica: None,
-                    cutoff: cutoff.clone(),
-                },
-            },
+                }],
+            })
+            .is_ok()
         );
+        assert!(
+            port.try_install_worker_media(
+                1,
+                &WorkerMediaInstall::Receiver {
+                    binding,
+                    encoding: None,
+                    emission: Emission::data(false),
+                    replica: None,
+                    control: WorkerMediaControl {
+                        cutoff: replacement.clone(),
+                        prepared: PreparedMediaControl::Unsequenced,
+                    },
+                }
+            )
+            .is_ok()
+        );
+        resident.drain(&mut core);
+        assert!(core.pop_shard_event().is_none());
+        use futures_lite::future::poll_once;
+        assert_eq!(poll_once(resident.readable()).await, Some(true));
+        assert_eq!(poll_once(resident.readable()).await, None);
         let receiver = crate::entity::ConnectionId::new();
         let ready = ShardDataReady {
             binding: WorkerMediaRelation {
@@ -9337,9 +9374,9 @@ mod wrong_owner_tests {
         let (drained, receipt) = pulsebeam_runtime::sync::oneshot::channel();
         let mut receipt = Some(receipt);
         assert_eq!(
-            core.apply_updates_with_retirement(1, |event| {
+            core.apply_updates_with_retirement(1, Some(&mut resident), |event| {
                 assert!(matches!(event, QuicUpdate::FenceOutput));
-                receipt.take()
+                Some(receipt.take().unwrap())
             }),
             1
         );
@@ -9354,13 +9391,42 @@ mod wrong_owner_tests {
                 .await
                 .is_none()
         );
-        drained.send(()).unwrap();
-        assert_eq!(core.apply_updates(1), 0);
-        assert_eq!(ordered.try_recv(), Ok(ready));
-        assert!(permit.is_drained());
-        assert!(cutoff.owner_drained(WorkerMediaOwner::Receiver));
+        resident.drain(&mut core);
+        assert!(core.pop_shard_event().is_none());
+        if settled {
+            drained.send(()).unwrap();
+        } else {
+            drop(drained);
+        }
+        assert_eq!(
+            core.apply_updates_with_retirement(1, Some(&mut resident), |_| {
+                panic!("same-generation owner work and ordered receiver share one fence")
+            }),
+            0
+        );
+        resident.drain(&mut core);
+        assert_eq!(permit.is_drained(), settled);
+        assert_eq!(cutoff.owner_drained(WorkerMediaOwner::Receiver), settled);
         assert!(!cutoff.owner_drained(WorkerMediaOwner::Sender));
         assert!(!replacement.owner_drained(WorkerMediaOwner::Receiver));
+        if settled {
+            assert_eq!(ordered.try_recv(), Ok(ready));
+            // The side is settled, but the aggregate event requires both sides.
+            assert!(matches!(
+                core.pop_shard_event(),
+                Some(ShardEvent::OrderedReceiverDrained(_))
+            ));
+            assert!(
+                matches!(core.pop_shard_event(), Some(ShardEvent::WorkerMediaInstalled(receipt))
+                if receipt.cutoff.same_lifetime(&replacement))
+            );
+        } else {
+            assert_eq!(
+                ordered.try_recv(),
+                Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+            );
+            assert!(core.pop_shard_event().is_none());
+        }
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

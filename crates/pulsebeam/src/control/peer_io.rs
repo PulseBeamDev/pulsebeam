@@ -1,10 +1,4 @@
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{collections::VecDeque, sync::atomic::Ordering};
 
 use indexmap::IndexMap;
 use pulsebeam_fabric::media::target_demand::Advertisement;
@@ -18,9 +12,9 @@ use crate::{
     route::fabric::PublicationSource,
     route::fabric::{
         NetworkDataExpectation, PublisherInterest, PublisherObservation, WorkerMediaBindingId,
-        WorkerMediaInstall, WorkerMediaRetirement,
+        WorkerMediaInstall, WorkerMediaOwner, WorkerMediaRetirement, WorkerMediaWithdrawal,
     },
-    shard::fabric_owner::FabricOwnerSender,
+    shard::fabric_owner::{FabricOwnerSender, WithdrawalBatch},
     shard_update::ShardUpdateWriter,
 };
 
@@ -39,7 +33,7 @@ fn succeeding_generation(current: u64) -> (next: Option<u64>)
     clippy::disallowed_types,
     reason = "Edge projections and peer updates share one monotonic control-plane counter; no media state is shared"
 )]
-pub(crate) struct UpdateSequence(Arc<AtomicU64>);
+pub(crate) struct UpdateSequence(std::sync::Arc<std::sync::atomic::AtomicU64>);
 
 impl UpdateSequence {
     #[allow(
@@ -67,6 +61,71 @@ pub(super) struct SelectedIngress {
     pub routed: bool,
 }
 
+struct PendingWithdrawals {
+    // Updates through the previous frontier may run while this batch waits
+    // for admission. The matching delta (if any) and newer deltas may not.
+    previous: u64,
+    batch: WithdrawalBatch,
+}
+
+#[derive(Default)]
+struct WorkerMediaEgress {
+    // One pending offer per reserved lifetime. Withdrawal cancels the offer
+    // and retains that same credit until both sides settle.
+    installs: IndexMap<WorkerMediaBindingId, (u64, WorkerMediaInstall)>,
+    staged: Vec<WorkerMediaWithdrawal>,
+    withdrawals: VecDeque<PendingWithdrawals>,
+    lost: bool,
+}
+
+impl WorkerMediaEgress {
+    fn publish(&mut self, writer: &ShardUpdateWriter) {
+        if !self.staged.is_empty() {
+            self.withdrawals.push_back(PendingWithdrawals {
+                previous: writer.published_through(),
+                batch: WithdrawalBatch {
+                    after: writer.staged_through(),
+                    requests: std::mem::take(&mut self.staged),
+                },
+            });
+        }
+    }
+
+    fn flush_withdrawals(
+        &mut self,
+        owner: Option<&FabricOwnerSender>,
+        writer: &mut ShardUpdateWriter,
+    ) -> bool {
+        let Some(PendingWithdrawals { previous, batch }) = self.withdrawals.pop_front() else {
+            return false;
+        };
+        if let Some(owner) = owner.filter(|owner| !owner.is_closed()) {
+            match owner.try_withdraw_worker_media(batch) {
+                Ok(()) => return true,
+                Err(pulsebeam_queue::TrySendError::Full(batch)) => {
+                    self.withdrawals
+                        .push_front(PendingWithdrawals { previous, batch });
+                    return false;
+                }
+                Err(pulsebeam_queue::TrySendError::Closed(_)) => {}
+            }
+        }
+        self.withdrawals.clear();
+        writer.close();
+        false
+    }
+
+    fn update_limit(&self) -> u64 {
+        self.withdrawals
+            .front()
+            .map_or(u64::MAX, |pending| pending.previous)
+    }
+
+    fn has_output(&self, writer: &ShardUpdateWriter) -> bool {
+        !self.withdrawals.is_empty() || writer.has_backlog()
+    }
+}
+
 pub(crate) struct PeerIo {
     pub(super) sequence: UpdateSequence,
     pub(super) links: Option<super::link::Links>,
@@ -75,10 +134,7 @@ pub(crate) struct PeerIo {
     pub(super) update_touched: Vec<bool>,
     pending_updates: VecDeque<ShardId>,
     pub(super) update_queued: Vec<bool>,
-    // One pending offer per reserved lifetime per owner. Further demand changes
-    // coalesce here; withdrawal removes the offer before the credit is released.
-    worker_media: Vec<IndexMap<WorkerMediaBindingId, (u64, WorkerMediaInstall)>>,
-    worker_media_owner_lost: Vec<bool>,
+    worker_media: Vec<WorkerMediaEgress>,
     pub(super) worker_media_ready: bool,
 }
 
@@ -93,8 +149,7 @@ impl PeerIo {
             update_touched: vec![false; shards],
             pending_updates: VecDeque::new(),
             update_queued: vec![false; shards],
-            worker_media: (0..shards).map(|_| IndexMap::new()).collect(),
-            worker_media_owner_lost: vec![false; shards],
+            worker_media: (0..shards).map(|_| WorkerMediaEgress::default()).collect(),
             worker_media_ready: false,
         }
     }
@@ -120,30 +175,55 @@ impl PeerIo {
 
     pub(super) fn stage_worker_media(&mut self, install: WorkerMediaInstall) {
         let index = install.shard().index();
-        let Some(writer) = self.updates.get(index) else {
+        let Some((writer, media)) = self
+            .updates
+            .get(index)
+            .zip(self.worker_media.get_mut(index))
+        else {
             pulsebeam_runtime::fatal!("worker-media install must target its exact owner");
         };
-        self.worker_media[index].insert(install.cutoff().id(), (writer.staged_through(), install));
+        media
+            .installs
+            .insert(install.cutoff().id(), (writer.staged_through(), install));
     }
 
-    pub(super) fn cancel_worker_media(&mut self, retirement: &WorkerMediaRetirement) {
+    pub(super) fn stage_worker_media_retirement(&mut self, retirement: WorkerMediaRetirement) {
         let id = retirement.cutoff.id();
-        for shard in [retirement.binding.origin, retirement.binding.destination] {
-            self.worker_media[shard.index()].swap_remove(&id);
+        for (retirement, owner) in [
+            (retirement.clone(), WorkerMediaOwner::Sender),
+            (retirement, WorkerMediaOwner::Receiver),
+        ] {
+            let request = WorkerMediaWithdrawal { retirement, owner };
+            let Some(media) = self.worker_media.get_mut(request.shard().index()) else {
+                pulsebeam_runtime::fatal!("worker-media withdrawal must target its exact owner");
+            };
+            media.installs.swap_remove(&id);
+            if !media.lost {
+                media.staged.push(request);
+            }
         }
     }
 
     pub(super) fn worker_media_owner_losses(&mut self) -> Vec<ShardId> {
         let mut lost = Vec::new();
-        for (index, observed) in self.worker_media_owner_lost.iter_mut().enumerate() {
-            if !*observed
-                && (self.updates[index].is_closed()
-                    || self
-                        .fabric_owners
-                        .get(index)
-                        .is_none_or(FabricOwnerSender::is_closed))
+        for (index, (media, writer)) in self
+            .worker_media
+            .iter_mut()
+            .zip(&mut self.updates)
+            .enumerate()
+        {
+            let owner = self.fabric_owners.get(index);
+            if !media.lost && (writer.is_closed() || owner.is_none_or(FabricOwnerSender::is_closed))
             {
-                *observed = true;
+                *media = WorkerMediaEgress {
+                    lost: true,
+                    ..Default::default()
+                };
+                if owner.is_some() {
+                    // The Fabric port and the update receiver are one resident.
+                    // Do not release a stranded cutoff delta without its owner work.
+                    writer.close();
+                }
                 lost.push(ShardId::new(index));
             }
         }
@@ -152,14 +232,12 @@ impl PeerIo {
 
     pub(super) fn flush_worker_media(&mut self, budget: usize) {
         self.worker_media_ready = false;
-        for (index, pending) in self.worker_media.iter_mut().enumerate() {
-            let Some(owner) = self.fabric_owners.get(index) else {
-                continue;
-            };
-            if self.worker_media_owner_lost[index] {
+        for (owner, media) in self.fabric_owners.iter().zip(&mut self.worker_media) {
+            if media.lost || !media.staged.is_empty() || !media.withdrawals.is_empty() {
                 continue;
             }
-            let mut consumed = 0;
+            let pending = &mut media.installs;
+            let mut consumed = 0usize;
             for (after, install) in pending.values().take(budget) {
                 if install.cutoff().is_live()
                     && owner.try_install_worker_media(*after, install).is_err()
@@ -168,7 +246,7 @@ impl PeerIo {
                     // observed separately; it never stands in for a receipt.
                     break;
                 }
-                consumed += 1;
+                consumed = consumed.saturating_add(1);
             }
             pending.drain(..consumed);
             self.worker_media_ready |= consumed == budget && !pending.is_empty();
@@ -409,19 +487,24 @@ impl PeerIo {
 
     pub(super) fn publish_staged(&mut self) {
         for index in 0..self.updates.len() {
-            let Some(touched) = self.update_touched.get_mut(index) else {
-                debug_assert!(false, "every update writer must have a touched flag");
-                continue;
+            let Some(((writer, media), touched)) = self
+                .updates
+                .get_mut(index)
+                .zip(self.worker_media.get_mut(index))
+                .zip(self.update_touched.get_mut(index))
+            else {
+                pulsebeam_runtime::fatal!("every shard must have matching egress state");
             };
-            if !std::mem::take(touched) {
+            let touched = std::mem::take(touched);
+            if !touched && media.staged.is_empty() {
                 continue;
             }
-            let Some(update) = self.updates.get_mut(index) else {
-                debug_assert!(false, "every touched update writer must exist");
-                continue;
-            };
-            let _ = update.publish();
-            if update.has_backlog() {
+            media.publish(writer);
+            media.flush_withdrawals(self.fabric_owners.get(index), writer);
+            if touched {
+                let _ = writer.publish_up_to(media.update_limit());
+            }
+            if media.has_output(writer) {
                 self.schedule_update(ShardId::new(index));
             }
         }
@@ -460,13 +543,19 @@ impl PeerIo {
             };
             debug_assert!(*queued, "scheduled update must set its queue flag");
             *queued = false;
-            let Some(update) = self.updates.get_mut(shard.index()) else {
-                debug_assert!(false, "scheduled update must target a configured shard");
-                continue;
+            let index = shard.index();
+            let Some((writer, media)) = self
+                .updates
+                .get_mut(index)
+                .zip(self.worker_media.get_mut(index))
+            else {
+                pulsebeam_runtime::fatal!("a scheduled shard must have matching egress state");
             };
-            let flushed = update.flush_one();
+            let withdrew = media.flush_withdrawals(self.fabric_owners.get(index), writer);
+            let flushed =
+                (writer.has_backlog() && writer.flush_one_up_to(media.update_limit())) || withdrew;
             sent |= flushed;
-            if update.has_backlog() {
+            if media.has_output(writer) {
                 if flushed {
                     self.schedule_update(shard);
                 } else {

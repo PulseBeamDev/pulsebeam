@@ -10,7 +10,7 @@ use crate::{
     route::TransportRoute,
     route::fabric::PublicationSource,
     route::fabric::WorkerMediaInstall,
-    shard_update::{ReceiverUpdate, RetireWorkerMedia},
+    shard_update::ReceiverUpdate,
 };
 
 #[test]
@@ -2603,8 +2603,9 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     };
     use crate::route::fabric::{
         ShardDataReceiver, WorkerMediaControl, WorkerMediaCutoff, WorkerMediaOwner,
-        WorkerMediaRelation, WorkerMediaRetirement,
+        WorkerMediaRelation, WorkerMediaRetirement, WorkerMediaWithdrawal,
     };
+    use crate::shard::fabric_owner::{self, WithdrawalBatch};
     use pulsebeam_fabric::media::{
         reliable::PortNotice,
         worker::{MediaMesh, OrderedFeedback, PreparedMediaControl, WorkerMedia},
@@ -2619,11 +2620,16 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     let media = WorkerMedia::default();
     // Distinct logical shards share one worker here. The worker ingress tests
     // exercise projection and feedback between distinct workers.
-    let mut producer = ShardExecution::with_media(origin, 8, 2, anchor, media.clone());
-    let mut execution = ShardExecution::with_media(shard, 8, 2, anchor, media.clone());
-    let (publisher_id, _, publisher) = participant(&mut producer, 1, "publisher");
-    let (receiver_id, _, receiver_handle) = participant(&mut execution, 1, "current");
-    let (replacement_id, _, replacement) = participant(&mut execution, 2, "replaced");
+    let (_origin_writer, origin_updates) = crate::shard_update::new_shard_update(origin);
+    let (mut writer, updates) = crate::shard_update::new_shard_update(shard);
+    let mut producer_core =
+        ShardCore::with_media(origin, 8, 2, anchor, origin_updates, media.clone());
+    let mut receiver_core = ShardCore::with_media(shard, 8, 2, anchor, updates, media.clone());
+    let producer = &mut producer_core.execution;
+    let execution = &mut receiver_core.execution;
+    let (publisher_id, _, publisher) = participant(producer, 1, "publisher");
+    let (receiver_id, _, receiver_handle) = participant(execution, 1, "current");
+    let (replacement_id, _, replacement) = participant(execution, 2, "replaced");
     let publication = publisher_id.fixture_publication(TrackKind::Data, "remote-ordered");
     let publisher_track = producer.runtime.install_track(publication, Some(publisher));
     let emission = Emission::data(false);
@@ -2865,16 +2871,74 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         ExpectationWrite::Revoked
     );
     control.cutoff.fence();
-    execution.retire_worker_media(&RetireWorkerMedia {
-        owner: WorkerMediaOwner::Receiver,
-        retirement: WorkerMediaRetirement {
-            publisher: publisher_id,
-            binding,
-            replica: None,
-            cutoff: control.cutoff,
-        },
-    });
     assert!(execution.runtime.shard_fabric_source(binding).is_none());
+    let retirement = WorkerMediaRetirement {
+        publisher: publisher_id,
+        binding,
+        replica: None,
+        cutoff: control.cutoff.clone(),
+    };
+    let (sender, mut sender_owner) = fabric_owner::channel();
+    let (receiver, mut receiver_owner) = fabric_owner::channel();
+    assert!(
+        sender
+            .try_withdraw_worker_media(WithdrawalBatch {
+                after: 0,
+                requests: vec![WorkerMediaWithdrawal {
+                    owner: WorkerMediaOwner::Sender,
+                    retirement: retirement.clone()
+                }],
+            })
+            .is_ok()
+    );
+    assert!(
+        receiver
+            .try_withdraw_worker_media(WithdrawalBatch {
+                after: 1,
+                requests: vec![WorkerMediaWithdrawal {
+                    owner: WorkerMediaOwner::Receiver,
+                    retirement
+                }],
+            })
+            .is_ok()
+    );
+    assert_eq!(
+        producer_core.apply_updates_with_retirement(1, Some(&mut sender_owner), |_| None),
+        1
+    );
+    assert!(control.cutoff.owner_drained(WorkerMediaOwner::Sender));
+    assert!(!control.cutoff.is_drained());
+    assert_eq!(
+        receiver_core.apply_updates_with_retirement(1, Some(&mut receiver_owner), |_| None),
+        0
+    );
+    assert!(
+        receiver_core
+            .execution
+            .runtime
+            .fabric_incarnation(source)
+            .is_some()
+    );
+    writer.stage_receiver_updates(
+        1,
+        vec![ReceiverUpdate::withdraw(
+            receiver_core.execution.runtime.fixture_source(publication),
+            [receiver_id, replacement_id],
+        )],
+    );
+    assert_eq!(writer.publish(), Some(1));
+    assert_eq!(
+        receiver_core.apply_updates_with_retirement(1, Some(&mut receiver_owner), |_| None),
+        1
+    );
+    assert!(
+        receiver_core
+            .execution
+            .runtime
+            .fabric_incarnation(source)
+            .is_none()
+    );
+    assert!(control.cutoff.is_drained());
     assert_eq!(project(now, port.id(), stale), ExpectationWrite::Revoked);
 }
 

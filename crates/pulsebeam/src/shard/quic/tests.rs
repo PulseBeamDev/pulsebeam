@@ -158,7 +158,7 @@ async fn check_exact_quic_retirement() {
     let mut cutoff = writer.stage_transport_cutoff(1, target);
     assert_eq!(writer.publish(), Some(1));
     let apply = |core: &mut ShardCore, quic: &mut QuicShard| {
-        core.apply_updates_with_retirement(1, |update| match update {
+        core.apply_updates_with_retirement(1, None, |update| match update {
             super::super::updates::QuicUpdate::Retire(connection, transport) => {
                 quic.retire(connection, transport)
             }

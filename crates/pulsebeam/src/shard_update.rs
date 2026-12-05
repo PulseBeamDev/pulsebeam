@@ -102,22 +102,6 @@ impl LinkRouteChange {
 }
 
 #[derive(Debug)]
-pub(crate) struct RetireWorkerMedia {
-    pub retirement: crate::route::fabric::WorkerMediaRetirement,
-    pub owner: crate::route::fabric::WorkerMediaOwner,
-}
-
-impl RetireWorkerMedia {
-    pub(crate) fn shard(&self) -> ShardId {
-        use crate::route::fabric::WorkerMediaOwner;
-        match self.owner {
-            WorkerMediaOwner::Sender => self.retirement.binding.origin,
-            WorkerMediaOwner::Receiver => self.retirement.binding.destination,
-        }
-    }
-}
-
-#[derive(Debug)]
 pub(crate) struct TransportCutoff {
     pub target: TransportCutoffTarget,
     pub applied: oneshot::Sender<TransportCutoffTarget>,
@@ -158,7 +142,6 @@ pub(crate) struct ShardUpdate {
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub ordered_receivers: Vec<OrderedReceiverChange>,
     pub participant_retirements: Vec<TransportCutoffTarget>,
-    pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub transport_cutoffs: Vec<TransportCutoff>,
@@ -177,7 +160,6 @@ impl ShardUpdate {
             participant_effects: Vec::new(),
             ordered_receivers: Vec::new(),
             participant_retirements: Vec::new(),
-            worker_media_retirements: Vec::new(),
             receiver_updates: Vec::new(),
             cutoff_acks: Vec::new(),
             transport_cutoffs: Vec::new(),
@@ -193,7 +175,6 @@ impl ShardUpdate {
         self.participant_effects.is_empty()
             && self.ordered_receivers.is_empty()
             && self.participant_retirements.is_empty()
-            && self.worker_media_retirements.is_empty()
             && self.receiver_updates.is_empty()
             && self.cutoff_acks.is_empty()
             && self.transport_cutoffs.is_empty()
@@ -207,10 +188,6 @@ impl ShardUpdate {
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
         self.shard == shard
             && self.generation > current_revision
-            && self
-                .worker_media_retirements
-                .iter()
-                .all(|retirement| retirement.shard() == shard)
             && self
                 .ordered_receivers
                 .iter()
@@ -467,20 +444,6 @@ impl ShardUpdateWriter {
         receipt
     }
 
-    pub(crate) fn stage_worker_media_retirement(
-        &mut self,
-        generation: u64,
-        retirement: RetireWorkerMedia,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || retirement.shard() != self.shard {
-            pulsebeam_runtime::fatal!("worker-media retirement must target its shard generation");
-        }
-        commit.worker_media_retirements.push(retirement);
-    }
-
     pub(crate) fn stage_participant_retirement(
         &mut self,
         generation: u64,
@@ -529,14 +492,16 @@ impl ShardUpdateWriter {
         commit.receiver_updates.extend(updates);
     }
 
-    pub fn publish(&mut self) -> Option<u64> {
+    // An independently owned operation can hold later deltas in the ordinary
+    // backlog until its owner has accepted the operation.
+    pub(crate) fn publish_up_to(&mut self, through: u64) -> Option<u64> {
         let commit = self.staged.take()?;
-        if commit.is_empty() {
+        if commit.is_empty() || self.closed {
             return None;
         }
         let generation = commit.generation;
         self.published_through = generation;
-        if self.closed || !self.flush_backlog() {
+        if generation > through || !self.flush_backlog() {
             self.backlog.push_back(commit);
             return None;
         }
@@ -555,6 +520,11 @@ impl ShardUpdateWriter {
     }
 
     #[cfg(test)]
+    pub fn publish(&mut self) -> Option<u64> {
+        self.publish_up_to(u64::MAX)
+    }
+
+    #[cfg(test)]
     pub fn enqueue(&mut self) -> Option<u64> {
         let commit = self.staged.take()?;
         if commit.is_empty() {
@@ -565,8 +535,13 @@ impl ShardUpdateWriter {
         Some(generation)
     }
 
-    pub fn flush_one(&mut self) -> bool {
-        if self.closed {
+    pub(crate) fn flush_one_up_to(&mut self, through: u64) -> bool {
+        if self.closed
+            || self
+                .backlog
+                .front()
+                .is_some_and(|delta| delta.generation > through)
+        {
             return false;
         }
         let Some(commit) = self.backlog.pop_front() else {
@@ -584,6 +559,18 @@ impl ShardUpdateWriter {
                 false
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_one(&mut self) -> bool {
+        self.flush_one_up_to(u64::MAX)
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.tx.close();
+        self.closed = true;
+        self.staged = None;
+        self.backlog.clear();
     }
 
     fn flush_backlog(&mut self) -> bool {
