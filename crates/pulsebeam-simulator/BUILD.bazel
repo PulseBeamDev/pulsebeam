@@ -370,7 +370,7 @@ py_test(
 
 test_suite(
     name = "regional_receipt_history",
-    tests = [":routed_media_recovery", "//agents/pulsebeam-agent-quic:data_receipt_contract"],
+    tests = [":data_receipt_expiry", ":routed_media_recovery", "//agents/pulsebeam-agent-quic:data_receipt_contract"],
 )
 
 test_suite(

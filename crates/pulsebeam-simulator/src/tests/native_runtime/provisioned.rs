@@ -121,7 +121,9 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
         .take()
         .context("missing takeover result")?;
     let cutoff_viewer = takeover.cutoff_viewer.context("missing cutoff viewer")?;
-    let viewer_udp = takeover.viewer_udp.context("missing cutoff viewer UDP hold")?;
+    let viewer_udp = takeover
+        .viewer_udp
+        .context("missing cutoff viewer UDP hold")?;
     let events = takeover_fields(&records)?;
     let cutoff = viewer_udp.cutoff;
     let acknowledgements = events
@@ -197,7 +199,9 @@ pub(super) fn pending_viewer_cutoff(
         "cutoff viewer is not on a second shard"
     );
     anyhow::ensure!(
-        !events.iter().any(|e| e["event"] == "retired" && e["predecessor"] == incumbent),
+        !events
+            .iter()
+            .any(|e| e["event"] == "retired" && e["predecessor"] == incumbent),
         "incumbent retired before releasing the viewer write"
     );
     let Some((index, request)) = events.iter().enumerate().find(|(_, e)| {
@@ -213,15 +217,17 @@ pub(super) fn pending_viewer_cutoff(
         .find(|e| e["event"] == "reserved" && e["predecessor"] == incumbent)
         .context("viewer cutoff before successor reservation")?;
     anyhow::ensure!(
-        events[..index].iter().any(|e| {
-            e["event"] == "submitted" && e["candidate"] == reservation["candidate"]
-        }),
+        events[..index]
+            .iter()
+            .any(|e| { e["event"] == "submitted" && e["candidate"] == reservation["candidate"] }),
         "viewer cutoff before successor submission"
     );
     anyhow::ensure!(
         !events.iter().any(|e| {
-            e["event"] == "cutoff_observed" && e["predecessor"] == incumbent
-                && e["shard"] == shard && e["generation"] == generation
+            e["event"] == "cutoff_observed"
+                && e["predecessor"] == incumbent
+                && e["shard"] == shard
+                && e["generation"] == generation
         }),
         "viewer cutoff ACK preceded the release of its held write"
     );

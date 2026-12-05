@@ -2744,7 +2744,9 @@ async fn prove_takeover(
         let frames = subscription.frames()?;
         let submit_frame = || async {
             let timestamp = video.capture_time_us().await?;
-            video.submit(mixed_raw_frame(320, 180, timestamp, 0, 0)).await
+            video
+                .submit(mixed_raw_frame(320, 180, timestamp, 0, 0))
+                .await
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -2777,7 +2779,8 @@ async fn prove_takeover(
         })
         .await
         .context("cutoff viewer did not decode and hold a prepared incumbent UDP write")??;
-        let resident = admitted_resident(connection).context("missing cutoff viewer RTC resident")?;
+        let resident =
+            admitted_resident(connection).context("missing cutoff viewer RTC resident")?;
         Some((runtime, subscription, connection, resident, trace))
     } else {
         None
@@ -2801,7 +2804,9 @@ async fn prove_takeover(
                 let registered = admitted_resident(connection);
                 let request =
                     provisioned::pending_viewer_cutoff(trace, incumbent_id.as_ref(), &viewer_id)
-                        .with_context(|| format!("viewer write held={held:?}, resident={registered:?}"))?;
+                        .with_context(|| {
+                            format!("viewer write held={held:?}, resident={registered:?}")
+                        })?;
                 if let Some(request) = request
                     && held == Some(true)
                 {
@@ -2891,7 +2896,10 @@ async fn prove_takeover(
     let cutoff_viewer = if let Some((viewer, subscription, connection, _, _)) = cutoff_viewer {
         let connection = connection.as_str();
         anyhow::ensure!(
-            viewer.snapshot().connection_id.is_some_and(|id| id.as_str() == connection),
+            viewer
+                .snapshot()
+                .connection_id
+                .is_some_and(|id| id.as_str() == connection),
             "cutoff viewer changed connection during takeover"
         );
         subscription.close().await?;
