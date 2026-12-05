@@ -1,5 +1,6 @@
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
+use crate::link::routes::{ReceiveRoutes, RouteDrain};
 use crate::participant::reverse::ReversePacket;
 use crate::route::fabric::local::{
     BranchAuthority, Emission, FabricBranchHandle, MAX_BRANCHES, NetworkOffer, Offers, OwnedPacket,
@@ -10,7 +11,7 @@ use crate::route::fabric::{
     OrderedReceiverPermit, ShardDataReady, WorkerMediaControl, WorkerMediaCutoff,
     WorkerMediaRelation, WorkerMediaRetirement, network_repair::Interest, relay::LiveRelays,
 };
-use crate::route::{NodeRouteAddress, RouteRuntime};
+use crate::route::{LinkRouteAttempt, NodeRouteAddress};
 use crate::shard::feedback::{FeedbackLease, FeedbackSender, FeedbackTarget};
 use pulsebeam_fabric::{
     distribution::{ChildPort, Subscriber, SubscriberSpace},
@@ -143,6 +144,19 @@ pub(super) enum FabricOwner {
     Local(ParticipantHandle),
     Shard(WorkerMediaRelation),
     Network,
+}
+
+pub(super) enum WanReady {
+    Rtp {
+        source: FabricSourceHandle,
+        repair: Option<crate::route::fabric::network_repair::MediaInterest>,
+        refresh: bool,
+    },
+    Data(FabricSourceHandle),
+    DataRepair {
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+    },
 }
 
 pub(super) enum FabricRepairSource {
@@ -689,7 +703,8 @@ pub(crate) struct ShardRuntime {
     pub(super) ready_sources: ReadyPort,
     pub(super) ready_feedback: ReadyPort,
     shard_id: ShardId,
-    pub(crate) routes: RouteRuntime,
+    pub(super) routes: ReceiveRoutes,
+    pub(super) wan_receive: Option<crate::link::receive::ReceivePort>,
 }
 
 impl ShardRuntime {
@@ -708,7 +723,8 @@ impl ShardRuntime {
             ready_sources: ReadyPort::default(),
             ready_feedback: ReadyPort::default(),
             shard_id,
-            routes: RouteRuntime::new(shard_id),
+            routes: ReceiveRoutes::new(shard_id),
+            wan_receive: None,
         }
     }
 
@@ -1557,11 +1573,119 @@ impl ShardRuntime {
         Some(child)
     }
 
+    pub(super) fn receive_wan(
+        &mut self,
+        arrival: crate::link::receive::Arrival,
+        now: Instant,
+        clock: Option<&crate::clock::reference::ShardClock>,
+        authorize_repair: impl FnOnce(
+            ParticipantHandle,
+            FabricLocalBranch,
+            crate::route::fabric::network_repair::RepairChild,
+            &OwnedPacket,
+        ) -> bool,
+    ) -> Option<WanReady> {
+        let crate::link::receive::Arrival {
+            address,
+            at,
+            delivery,
+        } = arrival;
+        let crate::link::WanDelivery { ingress, image } = delivery;
+        let repair = ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly;
+        let (ingress, image) = if !repair {
+            (ingress, image)
+        } else if image.window.profile() != pulsebeam_core::fabric::Profile::Data {
+            self.take_media_repair(address, ingress, image, now)?
+        } else {
+            let (child, branch, destination) = self.network_repair_target(address, ingress, now)?;
+            let packet = child.accept_image(image)?;
+            return (authorize_repair(destination, branch, child, &packet)
+                && self.offer_network_repair(child, now, packet))
+            .then_some(WanReady::DataRepair {
+                branch,
+                destination,
+            });
+        };
+        let profile = image.packet.header().profile;
+        let data = profile == pulsebeam_core::fabric::Profile::Data;
+        #[cfg(feature = "sim")]
+        let wan_protected_bytes = image.packet.wan_received_bytes();
+        let position = image.position;
+        #[cfg(feature = "sim")]
+        let timestamp = image.packet.header().timestamp;
+        let omitted = image.omitted;
+        let capture = image.capture;
+        let report = self
+            .offer_live_network(address, ingress, now, at, image)
+            .ok()?;
+        let source = self.network_fabric_source(address)?;
+        #[cfg(feature = "sim")]
+        if profile == pulsebeam_core::fabric::Profile::Vp9 {
+            crate::sim_metrics::record_routing_counter("fabric_network_vp9_receive");
+            if report.dd_structure.is_some() {
+                crate::sim_metrics::record_routing_counter("fabric_network_vp9_dd_structure");
+            }
+            if report.enqueued != 0 {
+                crate::sim_metrics::record_routing_counter("fabric_network_vp9_branch_offer");
+            }
+        }
+        if !data {
+            if let Some(capture) = capture
+                && report.enqueued != 0
+            {
+                crate::link::receive::record_wan_capture_age(clock, capture, at, "ingress");
+            }
+            #[cfg(feature = "sim")]
+            if profile == pulsebeam_core::fabric::Profile::Opus && report.enqueued != 0 {
+                crate::sim_metrics::record_routing_counter("fabric_network_opus_receive");
+                if let Some(bytes) = wan_protected_bytes {
+                    crate::sim_metrics::record_wan_opus_wire_bytes(usize::from(bytes.get()));
+                }
+            }
+            #[cfg(feature = "sim")]
+            if matches!(
+                profile,
+                pulsebeam_core::fabric::Profile::Opus | pulsebeam_core::fabric::Profile::Vp9
+            ) {
+                crate::sim_metrics::wan_repair::admitted(
+                    profile,
+                    ingress.association,
+                    position,
+                    repair,
+                    report.enqueued,
+                );
+            }
+            #[cfg(feature = "sim")]
+            if profile == pulsebeam_core::fabric::Profile::H264 && repair {
+                crate::sim_metrics::wan_repair::admitted_protected_repair(
+                    ingress.association,
+                    position,
+                    timestamp,
+                    report.enqueued,
+                );
+            }
+            let repair =
+                self.observe_network_media_position(address, ingress, position, omitted, now);
+            let refresh = profile == pulsebeam_core::fabric::Profile::Vp9
+                && (report.awaiting_entry != 0 || report.suspended != 0);
+            Some(WanReady::Rtp {
+                source,
+                repair,
+                refresh,
+            })
+        } else {
+            (report.enqueued != 0).then_some(WanReady::Data(source))
+        }
+    }
+
     pub(super) fn network_fabric_source(
         &self,
         address: NodeRouteAddress,
     ) -> Option<FabricSourceHandle> {
-        let target = self.routes.resolve(address)?;
+        self.network_source_for_track(self.routes.resolve(address)?)
+    }
+
+    fn network_source_for_track(&self, target: TrackHandle) -> Option<FabricSourceHandle> {
         let source = self.tracks.get(target)?.media.fabric()?;
         let bound = self.fabric_sources.get(source)?;
         matches!(&bound.ingress, FabricIngress::Network { .. }).then_some(source)
@@ -1847,7 +1971,7 @@ impl ShardRuntime {
         true
     }
 
-    pub(super) fn network_repair_target(
+    fn network_repair_target(
         &self,
         address: NodeRouteAddress,
         ingress: pulsebeam_link::FabricIngress,
@@ -1881,7 +2005,7 @@ impl ShardRuntime {
         ))
     }
 
-    pub(super) fn offer_network_repair(
+    fn offer_network_repair(
         &mut self,
         child: crate::route::fabric::network_repair::RepairChild,
         now: pulsebeam_runtime::time::Instant,
@@ -1987,7 +2111,7 @@ impl ShardRuntime {
         true
     }
 
-    pub(super) fn take_media_repair(
+    fn take_media_repair(
         &mut self,
         address: NodeRouteAddress,
         ingress: pulsebeam_link::FabricIngress,
@@ -2034,7 +2158,7 @@ impl ShardRuntime {
         ))
     }
 
-    pub(super) fn observe_network_media_position(
+    fn observe_network_media_position(
         &mut self,
         address: NodeRouteAddress,
         ingress: pulsebeam_link::FabricIngress,
@@ -2177,21 +2301,31 @@ impl ShardRuntime {
         Ok(report)
     }
 
-    pub(super) fn retire_fabric_route(
+    pub(super) fn withdraw_link_route(
         &mut self,
+        attempt: LinkRouteAttempt,
+        changed: impl FnMut(crate::entity::PublicationKey, &[ParticipantHandle]),
+    ) -> Option<RouteDrain> {
+        let (target, drain) = self.routes.withdraw(attempt)?;
+        self.withdraw_network_route(target, drain.address(), changed);
+        Some(drain)
+    }
+
+    fn withdraw_network_route(
+        &mut self,
+        target: TrackHandle,
         address: NodeRouteAddress,
         mut changed: impl FnMut(crate::entity::PublicationKey, &[ParticipantHandle]),
     ) {
-        if let Some(target) = self.routes.resolve(address)
-            && self
-                .tracks
-                .get(target)
-                .is_some_and(|track| track.wan_transit == Some(address))
+        if self
+            .tracks
+            .get(target)
+            .is_some_and(|track| track.wan_transit == Some(address))
         {
             self.set_transit_route(target, None);
         }
         let Some(bound) = self
-            .network_fabric_source(address)
+            .network_source_for_track(target)
             .and_then(|source| self.fabric_sources.get_mut(source))
         else {
             return;

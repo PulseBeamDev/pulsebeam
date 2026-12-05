@@ -2,6 +2,8 @@
 
 mod control;
 pub use control::Control;
+pub(crate) mod receive;
+pub(crate) mod routes;
 pub(crate) mod wan_host;
 
 use crate::route::{NodeRouteAddress, RouteId};

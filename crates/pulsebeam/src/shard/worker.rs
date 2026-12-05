@@ -42,7 +42,6 @@ pub(crate) const SHARD_EVENT_CAPACITY: usize = 65_536;
 /// holding a second of stale video.
 pub(crate) const SHARD_UPDATE_CAPACITY: usize = 1024;
 
-pub(crate) const SHARD_FRAME_BUDGET: usize = 256;
 pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
 pub(crate) const SHARD_RECEIVER_UPDATE_BUDGET: usize = 256;
 pub(crate) const SHARD_PIPELINE_BUDGET: usize = 512;
@@ -212,10 +211,7 @@ pub(crate) struct ShardWorker {
     clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     event_tx: mailbox::Sender<ShardEventMessage>,
     shard_event_backlog: VecDeque<ShardEvent>,
-    frame_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
-    frame_batch: Vec<pulsebeam_link::Received<crate::link::WanDelivery>>,
     shard_id: ShardId,
-    clock_origin: Instant,
     health_metrics: ShardHealthMetrics,
     #[allow(
         clippy::disallowed_types,
@@ -310,7 +306,7 @@ impl ShardWorker {
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         fabric_owner: super::fabric_owner::FabricOwnerReceiver,
         event_tx: mailbox::Sender<ShardEventMessage>,
-        frame_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
+        wan_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
         clock_origin: Instant,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
         wall: WallAnchor,
@@ -319,6 +315,11 @@ impl ShardWorker {
     ) -> Self {
         let mut core = ShardCore::with_media(shard_id, wall, update_rx, media);
         core.set_global_clock(clock_rx.borrow_and_update().clone());
+        core.set_wan_receive(crate::link::receive::ReceivePort::new(
+            shard_id,
+            wan_rx,
+            clock_origin,
+        ));
         let recorder = ShardRecorder::shared();
         metrics::with_local_recorder(&*recorder, describe_shard_metrics);
         let health_metrics = ShardHealthMetrics::register(&recorder);
@@ -332,10 +333,7 @@ impl ShardWorker {
             clock_rx,
             event_tx,
             shard_event_backlog: VecDeque::new(),
-            frame_rx,
-            frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
             shard_id,
-            clock_origin,
             health_metrics,
             recorder,
             stats_tx,
@@ -417,21 +415,26 @@ impl ShardWorker {
         let quic_enabled = self.quic.is_some();
 
         // Block until at least one source is ready.
-        pulsebeam_runtime::select! {
-            biased;
-            true = self.core.update_readable() => {}
-            true = self.fabric_owner.readable() => {}
-            Ok(()) = self.clock_rx.changed() => {
-                self.core.set_global_clock(self.clock_rx.borrow_and_update().clone());
+        let clock_changed = {
+            let (updates, wan) = self.core.update_and_wan_readiness();
+            pulsebeam_runtime::select! {
+                biased;
+                true = updates => false,
+                true = self.fabric_owner.readable() => false,
+                Ok(()) = self.clock_rx.changed() => true,
+                () = std::future::poll_fn(|cx| self.media_ready.poll_readable(cx)) => false,
+                () = std::future::poll_fn(|cx| self.media_feedback.poll_readable(cx)) => false,
+                () = async {
+                    if let Some(quic) = &mut self.quic { quic.ready().await; }
+                }, if quic_enabled => false,
+                () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => false,
+                true = wan => false,
+                else => return Err(ShardError::ManagerDisconnected),
             }
-            () = std::future::poll_fn(|cx| self.media_ready.poll_readable(cx)) => {}
-            () = std::future::poll_fn(|cx| self.media_feedback.poll_readable(cx)) => {}
-            () = async {
-                if let Some(quic) = &mut self.quic { quic.ready().await; }
-            }, if quic_enabled => {}
-            () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => {}
-            true = self.frame_rx.readable() => {}
-            else => return Err(ShardError::ManagerDisconnected),
+        };
+        if clock_changed {
+            self.core
+                .set_global_clock(self.clock_rx.borrow_and_update().clone());
         }
 
         Ok(())
@@ -468,23 +471,7 @@ impl ShardWorker {
         if self.fabric_owner.drain(&mut self.core) {
             self.tick_budget_hit("fabric_owner");
         }
-        self.frame_batch.clear();
-        let frames = self
-            .frame_rx
-            .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
-        for received in self.frame_batch.drain(..) {
-            let crate::link::WanDelivery { ingress, image } = received.packet;
-            if let Some(address) = crate::link::delivery_address(received.tag)
-                .filter(|address| address.shard() == self.shard_id)
-                && let Some(arrival) = self.clock_origin.checked_add(Duration::from_nanos(
-                    received.received_at.monotonic.as_nanos(),
-                ))
-            {
-                self.core
-                    .on_network_fabric(address, ingress, now, arrival, image);
-            }
-        }
-        if frames == SHARD_FRAME_BUDGET {
+        if self.core.drain_wan_receive(now) {
             self.tick_budget_hit("frames");
         }
         self.core.drain_worker_fabric_readiness(now);

@@ -37,7 +37,7 @@ struct CutoffAcknowledgements {
     wake: WriterRetirementWake,
     replies: Vec<oneshot::Sender<()>>,
     transports: Vec<TransportCutoff>,
-    link_routes: Vec<(LinkRouteCutoff, Option<crate::route::NodeRouteAddress>)>,
+    link_routes: Vec<(LinkRouteCutoff, Option<crate::link::routes::RouteDrain>)>,
     publications: Vec<PublicationResidence>,
     ordered_receivers: Vec<OrderedReceiverCutoff>,
     owner_withdrawals: bool,
@@ -242,8 +242,8 @@ impl ShardUpdateApplication {
                             .update_transit_route(attempt, source, enabled);
                     }
                     LinkRouteChange::Cutoff(receipt) => {
-                        let address = execution.retire_link_route(receipt.target);
-                        link_cutoffs.push((receipt, address));
+                        let drain = execution.withdraw_link_route(receipt.target);
+                        link_cutoffs.push((receipt, drain));
                     }
                 }
             }
@@ -396,10 +396,10 @@ impl ShardUpdateApplication {
                 execution.confirm_publication_drain(residence, self.generation);
             }
             let now = pulsebeam_runtime::time::Instant::now();
-            for (LinkRouteCutoff { target, applied }, address) in cutoff.link_routes {
+            for (LinkRouteCutoff { target, applied }, drain) in cutoff.link_routes {
                 if execution.runtime.routes.address(target).is_none()
-                    && address
-                        .is_none_or(|address| execution.runtime.routes.confirm_closed(address, now))
+                    && drain
+                        .is_none_or(|drain| execution.runtime.routes.finish_withdrawal(drain, now))
                 {
                     let _ = applied.send(target);
                 }
@@ -508,7 +508,7 @@ mod tests {
                     attempt: route,
                     publication,
                 });
-                let address = execution.retire_link_route(route).unwrap();
+                let route_drain = execution.withdraw_link_route(route).unwrap();
                 let (route_applied, mut route_retired) = oneshot::channel();
                 let cutoff = WorkerMediaCutoff::default();
                 cutoff.fence();
@@ -548,7 +548,7 @@ mod tests {
                             target: route,
                             applied: route_applied,
                         },
-                        Some(address),
+                        Some(route_drain),
                     )],
                     publications: Vec::new(),
                     ordered_receivers: Vec::new(),

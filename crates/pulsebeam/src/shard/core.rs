@@ -1700,15 +1700,46 @@ impl ShardCore {
         Ok(())
     }
 
+    pub(super) fn update_and_wan_readiness(
+        &mut self,
+    ) -> (
+        impl Future<Output = bool> + '_,
+        impl Future<Output = bool> + '_,
+    ) {
+        let updates = Self::wait_for_update(
+            &mut self.updates,
+            self.execution.registered_rtc_path.as_deref_mut(),
+        );
+        let wan = self.execution.runtime.wan_receive.as_mut();
+        (updates, async {
+            match wan {
+                Some(port) => port.readable().await,
+                None => false,
+            }
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) async fn update_readable(&mut self) -> bool {
-        let Some(path) = &mut self.execution.registered_rtc_path else {
-            return self.updates.readable().await;
+        Self::wait_for_update(
+            &mut self.updates,
+            self.execution.registered_rtc_path.as_deref_mut(),
+        )
+        .await
+    }
+
+    async fn wait_for_update(
+        updates: &mut ShardUpdateApplication,
+        path: Option<&mut RegisteredRtcPath>,
+    ) -> bool {
+        let Some(path) = path else {
+            return updates.readable().await;
         };
         if !path.retiring.is_empty() || !path.udp_cutoffs.is_empty() {
             return path.readable().await;
         }
         pulsebeam_runtime::select! {
-            ready = self.updates.readable() => ready,
+            ready = updates.readable() => ready,
             ready = path.readable() => ready,
         }
     }
@@ -1726,143 +1757,65 @@ impl ShardCore {
         activated
     }
 
-    pub(super) fn on_network_fabric(
-        &mut self,
-        address: crate::route::NodeRouteAddress,
-        ingress: pulsebeam_link::FabricIngress,
-        now: Instant,
-        arrival: Instant,
-        image: crate::route::fabric::NetworkPacket,
-    ) {
-        let repair = ingress.purpose == pulsebeam_link::FabricPurpose::RepairOnly;
-        let (ingress, image) = if repair {
-            if image.window.profile() != pulsebeam_core::fabric::Profile::Data {
-                let Some(repaired) = self
-                    .execution
-                    .runtime
-                    .take_media_repair(address, ingress, image, now)
-                else {
-                    return;
-                };
-                repaired
-            } else {
-                self.execution
-                    .receive_network_repair(address, ingress, now, image);
-                return;
-            }
-        } else {
-            (ingress, image)
-        };
-        let profile = image.packet.header().profile;
-        let data = profile == pulsebeam_core::fabric::Profile::Data;
-        #[cfg(feature = "sim")]
-        let wan_protected_bytes = image.packet.wan_received_bytes();
-        let position = image.position;
-        #[cfg(feature = "sim")]
-        let timestamp = image.packet.header().timestamp;
-        let omitted = image.omitted;
-        let capture = image.capture;
-        let result = self
-            .execution
-            .runtime
-            .offer_live_network(address, ingress, now, arrival, image);
-        if let Ok(report) = result
-            && let Some(source) = self.execution.runtime.network_fabric_source(address)
-        {
-            #[cfg(feature = "sim")]
-            if profile == pulsebeam_core::fabric::Profile::Vp9 {
-                crate::sim_metrics::record_routing_counter("fabric_network_vp9_receive");
-                if report.dd_structure.is_some() {
-                    crate::sim_metrics::record_routing_counter("fabric_network_vp9_dd_structure");
-                }
-                if report.enqueued != 0 {
-                    crate::sim_metrics::record_routing_counter("fabric_network_vp9_branch_offer");
-                }
-            }
-            if !data {
-                if let Some(capture) = capture
-                    && report.enqueued != 0
-                {
-                    Self::record_wan_capture_age(
-                        self.execution.global_clock.as_ref(),
-                        capture,
-                        arrival,
-                        "ingress",
-                    );
-                }
-                #[cfg(feature = "sim")]
-                if profile == pulsebeam_core::fabric::Profile::Opus && report.enqueued != 0 {
-                    crate::sim_metrics::record_routing_counter("fabric_network_opus_receive");
-                    if let Some(bytes) = wan_protected_bytes {
-                        crate::sim_metrics::record_wan_opus_wire_bytes(usize::from(bytes.get()));
-                    }
-                }
-                #[cfg(feature = "sim")]
-                if matches!(
-                    profile,
-                    pulsebeam_core::fabric::Profile::Opus | pulsebeam_core::fabric::Profile::Vp9
-                ) {
-                    crate::sim_metrics::wan_repair::admitted(
-                        profile,
-                        ingress.association,
-                        position,
-                        repair,
-                        report.enqueued,
-                    );
-                }
-                #[cfg(feature = "sim")]
-                if profile == pulsebeam_core::fabric::Profile::H264 && repair {
-                    crate::sim_metrics::wan_repair::admitted_protected_repair(
-                        ingress.association,
-                        position,
-                        timestamp,
-                        report.enqueued,
-                    );
-                }
-                if let Some(interest) = self
-                    .execution
-                    .runtime
-                    .observe_network_media_position(address, ingress, position, omitted, now)
-                {
-                    self.execution.pipeline.push_network_media_repair(interest);
-                }
-                self.execution.dispatch_fabric_rtp_ready(source, now);
-                if profile == pulsebeam_core::fabric::Profile::Vp9 {
-                    self.execution
-                        .refresh_after_fabric_offer(source, now, &report);
-                }
-            } else if report.enqueued != 0 {
-                self.execution.dispatch_fabric_data_ready(source, now);
-            }
-        }
+    pub(super) fn set_wan_receive(&mut self, receive: crate::link::receive::ReceivePort) {
+        self.execution.runtime.wan_receive = Some(receive);
     }
 
-    fn record_wan_capture_age(
-        clock: Option<&crate::clock::reference::ShardClock>,
-        capture: pulsebeam_clock::deadline::Timing,
-        observed_at: Instant,
-        stage: &'static str,
-    ) {
-        use pulsebeam_clock::{deadline, domain::Quality};
-        let age = clock.and_then(|clock| {
-            let reference = clock.estimate_at(observed_at)?;
-            let uncertainty_ns = reference.uncertainty_ns?;
-            let now = deadline::Timing {
-                instant: reference.global,
-                absolute_uncertainty_ns: Some(uncertainty_ns),
-                quality: Quality::Synchronized,
-            };
-            deadline::capture_age(capture, now).ok().flatten()
-        });
-        let limit = crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME;
-        if let Some(age) = age
-            && let Ok(latest) = u64::try_from(age.latest.as_nanos())
-            && std::time::Duration::from_nanos(latest) < limit
-        {
-            metrics::histogram!("wan_capture_age_upper_seconds", "stage" => stage)
-                .record(std::time::Duration::from_nanos(latest).as_secs_f64());
-        } else {
-            metrics::counter!("wan_capture_age_inconclusive", "stage" => stage).increment(1);
+    pub(super) fn drain_wan_receive(&mut self, now: Instant) -> bool {
+        let Some(mut receive) = self.execution.runtime.wan_receive.take() else {
+            return false;
+        };
+        let saturated = receive.drain(|arrival| self.receive_wan(arrival, now));
+        self.execution.runtime.wan_receive = Some(receive);
+        saturated
+    }
+
+    fn receive_wan(&mut self, arrival: crate::link::receive::Arrival, now: Instant) {
+        use super::router::WanReady;
+        let execution = &mut self.execution;
+        let registry = &mut execution.registry;
+        let ready = execution.runtime.receive_wan(
+            arrival,
+            now,
+            execution.global_clock.as_ref(),
+            |destination, branch, child, packet| {
+                if let Some(route) = registry.rtc_data_receiver(destination, branch) {
+                    registry.connection_id(destination) == Some(child.receiver)
+                        && route.reliable.is_some_and(|lease| {
+                            lease.endpoint.source == child.route.source
+                                && lease.endpoint.branch == child.route.branch
+                        })
+                } else {
+                    registry.resolve_mut(destination).is_some_and(|receiver| {
+                        receiver.matches_network_repair(branch, child, packet)
+                    })
+                }
+            },
+        );
+        match ready {
+            Some(WanReady::Rtp {
+                source,
+                repair,
+                refresh,
+            }) => {
+                if let Some(interest) = repair {
+                    execution.pipeline.push_network_media_repair(interest);
+                }
+                execution.dispatch_fabric_rtp_ready(source, now);
+                if refresh
+                    && let Some((branch, destination)) = execution.fabric_refresh_candidate(source)
+                {
+                    execution.request_fabric_refresh(destination, branch, now);
+                }
+            }
+            Some(WanReady::Data(source)) => execution.dispatch_fabric_data_ready(source, now),
+            Some(WanReady::DataRepair {
+                branch,
+                destination,
+            }) => {
+                execution.drain_fabric_data_branch(branch, destination, now);
+            }
+            None => {}
         }
     }
 
@@ -3433,19 +3386,16 @@ impl ShardExecution {
             .then_some(crate::route::InstalledLinkRoute { target, address })
     }
 
-    pub(super) fn retire_link_route(
+    pub(super) fn withdraw_link_route(
         &mut self,
         target: crate::route::LinkRouteAttempt,
-    ) -> Option<crate::route::NodeRouteAddress> {
-        let address = self.runtime.routes.close(target)?;
+    ) -> Option<crate::link::routes::RouteDrain> {
         self.runtime
-            .retire_fabric_route(address, |publication, receivers| {
+            .withdraw_link_route(target, |publication, receivers| {
                 for &receiver in receivers {
                     self.registry.quic_fabric_changed(receiver, publication);
                 }
-            });
-        let _ = self.runtime.routes.retire(address);
-        Some(address)
+            })
     }
 
     pub(super) fn install_worker_media(
@@ -6289,7 +6239,7 @@ impl ShardExecution {
             self.retire_bound_fabric_rtp(destination, previous);
         }
         if let Some(capture) = pending.capture {
-            ShardCore::record_wan_capture_age(
+            crate::link::receive::record_wan_capture_age(
                 self.global_clock.as_ref(),
                 capture,
                 Instant::now(),
@@ -6395,7 +6345,12 @@ impl ShardExecution {
             "inline RTC admission must still own the exact queue position"
         );
         if let Some(capture) = capture {
-            ShardCore::record_wan_capture_age(self.global_clock.as_ref(), capture, now, "handoff");
+            crate::link::receive::record_wan_capture_age(
+                self.global_clock.as_ref(),
+                capture,
+                now,
+                "handoff",
+            );
         }
         #[cfg(feature = "sim")]
         if header.profile == pulsebeam_core::fabric::Profile::Vp9 {
@@ -6473,37 +6428,6 @@ impl ShardExecution {
                 "fabric_data_drain_candidates_beyond_first",
                 candidates.saturating_sub(1),
             );
-        }
-    }
-
-    fn receive_network_repair(
-        &mut self,
-        address: crate::route::NodeRouteAddress,
-        ingress: pulsebeam_link::FabricIngress,
-        now: Instant,
-        image: crate::route::fabric::NetworkPacket,
-    ) {
-        let Some((child, branch, destination)) =
-            self.runtime.network_repair_target(address, ingress, now)
-        else {
-            return;
-        };
-        let Some(packet) = child.accept_image(image) else {
-            return;
-        };
-        let current = if let Some(route) = self.registry.rtc_data_receiver(destination, branch) {
-            self.registry.connection_id(destination) == Some(child.receiver)
-                && route.reliable.is_some_and(|lease| {
-                    lease.endpoint.source == child.route.source
-                        && lease.endpoint.branch == child.route.branch
-                })
-        } else {
-            self.registry
-                .resolve_mut(destination)
-                .is_some_and(|receiver| receiver.matches_network_repair(branch, child, &packet))
-        };
-        if current && self.runtime.offer_network_repair(child, now, packet) {
-            self.drain_fabric_data_branch(branch, destination, now);
         }
     }
 
@@ -6873,7 +6797,7 @@ impl ShardExecution {
                 let capture = evidence.capture;
                 let result = write(receiver, sequence, packet, evidence)?;
                 if let Some(capture) = capture {
-                    ShardCore::record_wan_capture_age(clock, capture, now, "handoff");
+                    crate::link::receive::record_wan_capture_age(clock, capture, now, "handoff");
                 }
                 Ok(result)
             })
@@ -9498,6 +9422,10 @@ mod wrong_owner_tests {
             .address(target.attempt)
             .unwrap();
         assert!(core.execution.runtime.routes.resolve(route).is_some());
+        assert_eq!(
+            install.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+        );
         assert!(matches!(
             retirement.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
@@ -9515,19 +9443,39 @@ mod wrong_owner_tests {
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
         ));
 
-        assert_eq!(core.apply_updates(1), 1);
+        let (settled, receipt) = pulsebeam_runtime::sync::oneshot::channel();
+        let mut receipt = Some(receipt);
+        assert_eq!(
+            core.apply_updates_with_retirement(1, None, |update| {
+                assert!(matches!(
+                    update,
+                    super::super::updates::QuicUpdate::FenceOutput
+                ));
+                receipt.take()
+            }),
+            1
+        );
+        assert!(receipt.is_none());
         assert!(core.execution.runtime.routes.resolve(route).is_none());
-        assert_eq!(retirement.try_recv(), Ok(target.attempt));
         assert_eq!(
             install.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
         );
-        assert!(matches!(
+
+        pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
+        assert_eq!(core.apply_updates(1), 0);
+        assert_eq!(
+            retirement.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
-        ));
+        );
+        settled.send(()).unwrap();
         assert_eq!(core.apply_updates(1), 1);
-        assert_eq!(cutoff.await, Ok(()));
+        assert_eq!(retirement.try_recv(), Ok(target.attempt));
+        assert_eq!(cutoff.try_recv(), Ok(()));
 
         let mut obsolete = writer.stage_link_route_install(3, target);
         let next = crate::route::LinkRouteSpec {

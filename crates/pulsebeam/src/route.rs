@@ -18,9 +18,9 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use pulsebeam_runtime::time::{Duration, Instant};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
-use crate::{id::ShardId, keys::TrackHandle};
+use crate::id::ShardId;
 
 pub mod fabric;
 
@@ -272,12 +272,6 @@ pub(crate) struct TransportCutoffTarget {
     pub(crate) transport: NodeTransportAddress,
 }
 
-#[derive(Debug)]
-struct RouteRuntimeEntry {
-    epoch: u16,
-    track: TrackHandle,
-}
-
 /// Hands out `(slot, epoch)` pairs within one shard's slot namespace.
 ///
 /// Split out from the tables it serves because the two route families need
@@ -305,7 +299,7 @@ impl SlotAllocator {
     pub(crate) fn with_max_slots(shard_id: ShardId, max_slots: u32) -> Self {
         let prealloc = usize::try_from(max_slots)
             .unwrap_or(usize::MAX)
-            .min(ROUTE_TABLE_PREALLOCATED_SLOTS);
+            .min(1 << 14);
         Self {
             shard_id,
             epochs: Vec::with_capacity(prealloc),
@@ -329,7 +323,7 @@ impl SlotAllocator {
         clippy::expect_used,
         reason = "a quarantined slot is allocated from the route table that owns its metadata"
     )]
-    fn try_allocate(&mut self, now: Instant) -> Option<(u32, u16)> {
+    pub(crate) fn try_allocate(&mut self, now: Instant) -> Option<(u32, u16)> {
         // FIFO from the oldest retirement, so a slot is only reused once no
         // datagram addressed to its previous incarnation could still arrive.
         if let Some(&(slot, retired_at)) = self.quarantine.front()
@@ -427,126 +421,6 @@ pub(crate) struct InstalledLinkRoute {
     pub address: NodeRouteAddress,
 }
 
-/// The shard's route table, addressed by slot.
-#[derive(Debug)]
-pub(crate) struct RouteRuntime {
-    shard_id: ShardId,
-    // Link delivery selects one local track, independent of its subscribers.
-    slots: Vec<Option<RouteRuntimeEntry>>,
-    allocator: SlotAllocator,
-    attempts: HashMap<LinkRouteAttempt, NodeRouteAddress>,
-    last_attempt: u64,
-}
-
-/// Working set preallocated up front so steady-state operation never
-/// allocates.
-const ROUTE_TABLE_PREALLOCATED_SLOTS: usize = 1 << 14;
-
-impl RouteRuntime {
-    pub fn new(shard_id: ShardId) -> Self {
-        Self {
-            shard_id,
-            slots: Vec::with_capacity(ROUTE_TABLE_PREALLOCATED_SLOTS),
-            allocator: SlotAllocator::with_max_slots(
-                shard_id,
-                PackedRoute::MAX_SLOT.saturating_add(1),
-            ),
-            attempts: HashMap::new(),
-            last_attempt: 0,
-        }
-    }
-
-    pub(crate) fn open(&mut self, attempt: LinkRouteAttempt, track: TrackHandle, now: Instant) {
-        if attempt.shard != self.shard_id || attempt.serial <= self.last_attempt {
-            return;
-        }
-        self.last_attempt = attempt.serial;
-        let Some((slot, epoch)) = self.allocator.try_allocate(now) else {
-            return;
-        };
-        let address = NodeRouteAddress::new(RouteId::new(self.shard_id, slot), epoch);
-        self.install(address, track);
-        self.attempts.insert(attempt, address);
-    }
-
-    pub(crate) fn address(&self, attempt: LinkRouteAttempt) -> Option<NodeRouteAddress> {
-        self.attempts.get(&attempt).copied()
-    }
-
-    pub(crate) fn close(&mut self, attempt: LinkRouteAttempt) -> Option<NodeRouteAddress> {
-        if attempt.shard != self.shard_id {
-            return None;
-        }
-        self.last_attempt = self.last_attempt.max(attempt.serial);
-        self.attempts.remove(&attempt)
-    }
-
-    pub(crate) fn confirm_closed(&mut self, address: NodeRouteAddress, now: Instant) -> bool {
-        if address.shard() != self.shard_id || self.resolve(address).is_some() {
-            return false;
-        }
-        self.allocator
-            .retire_placement(address.route.slot(), address.epoch, now);
-        true
-    }
-
-    fn ensure_slot(&mut self, index: usize) {
-        if index >= self.slots.len() {
-            let len = index.saturating_add(1);
-            self.slots.resize_with(len, || None);
-        }
-    }
-
-    fn install(&mut self, address: NodeRouteAddress, track: TrackHandle) {
-        debug_assert_eq!(address.shard(), self.shard_id);
-        let idx = address.route.index();
-        self.ensure_slot(idx);
-        let Some(slot) = self.slots.get_mut(idx) else {
-            debug_assert!(false, "the resize above guarantees this slot exists");
-            return;
-        };
-        if slot.is_some() {
-            return;
-        }
-        *slot = Some(RouteRuntimeEntry {
-            epoch: address.epoch,
-            track,
-        });
-    }
-
-    /// Idempotent, and epoch-checked: a redelivered teardown must not drop the
-    /// accounting of the incarnation that replaced the one it names.
-    pub fn retire(&mut self, address: NodeRouteAddress) -> bool {
-        if address.shard() != self.shard_id {
-            return false;
-        }
-        let Some(slot) = self.slots.get_mut(address.route.index()) else {
-            return false;
-        };
-        match slot {
-            Some(entry) if entry.epoch == address.epoch => {}
-            _ => return false,
-        }
-        *slot = None;
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_counter("route_retired");
-        true
-    }
-
-    pub fn resolve(&self, address: NodeRouteAddress) -> Option<TrackHandle> {
-        if address.shard() != self.shard_id {
-            return None;
-        }
-        let entry = self.slots.get(address.route.index())?.as_ref()?;
-        (address.epoch == entry.epoch).then_some(entry.track)
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -631,10 +505,6 @@ mod tests {
         SlotAllocator::with_max_slots(ShardId::new(shard), PackedRoute::MAX_SLOT.saturating_add(1))
     }
 
-    fn address(shard: usize, slot: u32, epoch: u16) -> NodeRouteAddress {
-        NodeRouteAddress::new(RouteId::new(ShardId::new(shard), slot), epoch)
-    }
-
     /// An address handed out for a shard must carry that shard, so a
     /// misdelivered packet is recognised by reading its high bits alone.
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -685,89 +555,6 @@ mod tests {
 
         let (next, _) = allocator.allocate(now);
         assert_ne!(next, slot, "must not reuse a slot still in quarantine");
-    }
-
-    /// The accounting behind a route is epoch-checked the same way its
-    /// resolution is: a frame for a superseded incarnation must not fold into
-    /// the counters of the one that replaced it.
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn accounting_is_scoped_to_one_incarnation() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install(address(0, 0, 1), TrackHandle::default());
-        assert!(!runtime.retire(address(1, 0, 1)));
-        assert_eq!(
-            runtime.resolve(address(0, 0, 1)),
-            Some(TrackHandle::default())
-        );
-        assert!(runtime.resolve(address(0, 0, 2)).is_none());
-        assert!(runtime.resolve(address(0, 9, 1)).is_none());
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_closed_attempt_holds_capacity_until_drained_and_quarantined() {
-        let shard = ShardId::new(0);
-        let mut runtime = RouteRuntime::new(shard);
-        runtime.allocator = SlotAllocator::with_max_slots(shard, 1);
-        let attempt = |serial| LinkRouteAttempt { shard, serial };
-        let track = TrackHandle::default();
-        runtime.open(attempt(1), track, Instant::now());
-        let old = runtime.close(attempt(1)).unwrap();
-        assert!(runtime.retire(old));
-        pulsebeam_runtime::time::advance(ROUTE_QUARANTINE).await;
-        runtime.open(attempt(2), track, Instant::now());
-        assert!(runtime.address(attempt(2)).is_none());
-        assert!(runtime.confirm_closed(old, Instant::now()));
-        runtime.open(attempt(3), track, Instant::now());
-        assert!(runtime.address(attempt(3)).is_none());
-        pulsebeam_runtime::time::advance(ROUTE_QUARANTINE).await;
-        runtime.open(attempt(1), track, Instant::now());
-        assert!(runtime.address(attempt(1)).is_none());
-        runtime.open(attempt(4), track, Instant::now());
-        let new = runtime.address(attempt(4)).unwrap();
-        assert_eq!(new.route, old.route);
-        assert_ne!(new.epoch, old.epoch);
-        assert_eq!(runtime.resolve(new), Some(track));
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_live_route_cannot_be_retargeted() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        let route = address(0, 0, 7);
-        let original = TrackHandle::default();
-        runtime.install(route, original);
-        let mut tracks = slotmap::SlotMap::<TrackHandle, ()>::with_key();
-        runtime.install(route, tracks.insert(()));
-        assert_eq!(runtime.resolve(route), Some(original));
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_new_epoch_cannot_displace_a_live_route() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        let old = address(0, 0, 7);
-        runtime.install(old, TrackHandle::default());
-        let replacement = address(0, 0, 8);
-        runtime.install(replacement, TrackHandle::default());
-        assert!(runtime.resolve(replacement).is_none());
-        assert!(runtime.resolve(old).is_some());
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn retiring_accounting_is_idempotent_and_epoch_checked() {
-        let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install(address(0, 0, 4), TrackHandle::default());
-
-        assert!(
-            !runtime.retire(address(0, 0, 3)),
-            "a teardown for a superseded incarnation must not touch this one"
-        );
-        assert!(runtime.resolve(address(0, 0, 4)).is_some());
-
-        assert!(runtime.retire(address(0, 0, 4)));
-        assert!(
-            !runtime.retire(address(0, 0, 4)),
-            "a redelivered teardown is a no-op"
-        );
-        assert_eq!(runtime.len(), 0);
     }
 
     // ── Phase 1: packed route primitives ─────────────────────────────────
@@ -877,23 +664,5 @@ mod tests {
                 "shard {shard}: a reused route still carries its owner"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod layout {
-    use super::*;
-
-    /// A packet touches exactly one runtime entry and one view binding. Both
-    /// are indexed inline, so the only way either costs more than a single
-    /// cache line is if it grows past one — which is what this pins.
-    #[test]
-    fn the_per_packet_entries_each_fit_a_cache_line() {
-        const CACHE_LINE: usize = 64;
-        assert!(
-            size_of::<Option<RouteRuntimeEntry>>() <= CACHE_LINE,
-            "route accounting is {} bytes; a packet would straddle two lines",
-            size_of::<Option<RouteRuntimeEntry>>()
-        );
     }
 }
