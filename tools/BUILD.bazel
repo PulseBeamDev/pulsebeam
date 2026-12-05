@@ -226,6 +226,7 @@ py_test(
         "//crates/pulsebeam:src/ice_tcp.rs",
         "//crates/pulsebeam:src/link/mod.rs",
         "//crates/pulsebeam:src/link/wan_host.rs",
+        "//crates/pulsebeam:src/native_quic/bootstrap/service.rs",
         "//crates/pulsebeam:src/native_quic/output.rs",
         "//crates/pulsebeam:src/node.rs",
         "//crates/pulsebeam:src/participant/owner.rs",

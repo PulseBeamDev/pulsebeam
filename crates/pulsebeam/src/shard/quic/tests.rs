@@ -13,8 +13,18 @@ use crate::{
     shard_update::new_shard_update,
 };
 
-fn ingress() -> mailbox::Receiver<NativeStart> {
-    mailbox::bounded(NonZeroUsize::MIN).1
+fn lifecycle() -> (
+    bootstrap::lifetimes::Associations,
+    bootstrap::NativeLifecycle,
+) {
+    let (associations, retired) = bootstrap::lifetimes::Associations::new();
+    (
+        associations,
+        bootstrap::NativeLifecycle {
+            starts: mailbox::bounded(NonZeroUsize::MIN).1,
+            retired,
+        },
+    )
 }
 
 #[test]
@@ -30,7 +40,8 @@ fn cutoff_waits_for_the_revoked_offer_not_other_live_offers() {
         updates,
     );
     let (_work, requests) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(ingress(), requests);
+    let (_associations, lifecycle) = lifecycle();
+    let mut quic = QuicShard::new(lifecycle, requests);
     let (wake, _ready) = mailbox::bounded(NonZeroUsize::MIN);
     let mut offer = |id| {
         let handle = NonZeroU64::new(u64::from(id)).unwrap();
@@ -180,7 +191,8 @@ async fn check_exact_quic_retirement() {
         updates,
     );
     let (work, requests) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(ingress(), requests);
+    let (mut associations, lifecycle) = lifecycle();
+    let mut quic = QuicShard::new(lifecycle, requests);
     let connection = ConnectionId::new();
     let transport = NodeTransportAddress::new(TransportRoute::new(shard, 0), 1);
     let handle = NonZeroU64::MIN;
@@ -255,10 +267,24 @@ async fn check_exact_quic_retirement() {
         .runnable_registrar()
         .try_register_on(0, EndedOwner)
         .unwrap();
-    quic.joins.track(handle, owner.into_join());
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), quic.ready())
-        .await
-        .unwrap();
+    associations.track(
+        handle,
+        owner.into_join(),
+        quic.links[&handle].output.clone(),
+    );
+    pulsebeam_runtime::time::timeout(
+        Duration::from_secs(1),
+        std::future::poll_fn(|cx| {
+            associations.poll(cx).unwrap();
+            if associations.awaiting_output(handle) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .unwrap();
     quic.poll(Instant::now(), &mut events, &mut core).unwrap();
     assert_eq!(apply(&mut core, &mut quic), 0);
     assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));
@@ -270,6 +296,9 @@ async fn check_exact_quic_retirement() {
         if completion.ticket.is_none()
             && completion.permit.is_none()
             && completion.outcome == pulsebeam_runtime::net::UdpOutcome::Cutoff));
+    std::future::poll_fn(|cx| Poll::Ready(associations.poll(cx)))
+        .await
+        .unwrap();
     quic.poll(Instant::now(), &mut events, &mut core).unwrap();
     assert_eq!(apply(&mut core, &mut quic), 0);
     assert_eq!(cutoff.try_recv(), Ok(target));
@@ -294,7 +323,8 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         updates,
     );
     let (work, requests) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(ingress(), requests);
+    let (_associations, lifecycle) = lifecycle();
+    let mut quic = QuicShard::new(lifecycle, requests);
     let (ready, _ready_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let participant = ParticipantId::new("owner").unwrap();
     let scope = ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into();

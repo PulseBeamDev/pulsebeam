@@ -455,9 +455,6 @@ impl ShardWorker {
             self.core
                 .set_global_clock(self.clock_rx.borrow_and_update().clone());
         }
-        if let Some(quic) = &mut self.quic {
-            quic.collect_starts();
-        }
         // phase 1: input
         if let Some(installs) = &mut self.rtc_installs {
             self.core.drain_rtc_installs(installs);

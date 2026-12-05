@@ -89,12 +89,12 @@ impl Link {
         self.wake();
     }
 
-    pub fn stop(&mut self) -> Option<pulsebeam_runtime::rt::UdpDrainObserver> {
+    pub fn stop(&mut self) {
         self.retiring = true;
         self.binding.withdraw();
         self.ready.close();
         self.completion.close();
-        self.output.fence()
+        let _ = self.output.fence();
     }
 
     pub fn is_redeeming(&self) -> bool {

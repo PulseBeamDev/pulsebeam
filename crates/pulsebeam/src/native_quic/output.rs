@@ -86,10 +86,6 @@ impl OutputFrontier {
         self.0.lock().last
     }
 
-    pub(crate) fn observer(&self) -> Option<UdpDrainObserver> {
-        self.0.lock().active.clone()
-    }
-
     pub(crate) fn finish(&self) -> io::Result<()> {
         let mut frontier = self.0.lock();
         if frontier

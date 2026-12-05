@@ -1,7 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     num::{NonZeroU16, NonZeroU64},
-    task::Poll,
 };
 
 use pulsebeam_agent_quic::{
@@ -9,11 +8,7 @@ use pulsebeam_agent_quic::{
     records::{Lease, PictureLossIndication, RenewResult, RtcpSenderReport},
     transport::DatagramAdmission,
 };
-use pulsebeam_runtime::{
-    rt::{RunnableJoins, RunnableRetirement},
-    sync::oneshot,
-    time::Instant,
-};
+use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use super::{
     core::ShardCore,
@@ -119,11 +114,10 @@ enum OutputResource {
 pub(crate) struct QuicShard {
     starts: mailbox::Receiver<NativeStart>,
     work: mailbox::Receiver<owner::FabricRequest>,
-    joins: RunnableJoins<ConnectionHandle>,
+    retired: mailbox::Receiver<bootstrap::lifetimes::RetiredAssociation>,
     links: HashMap<ConnectionHandle, Link>,
     connections: HashMap<ConnectionId, ConnectionHandle>,
     protected: BTreeMap<ConnectionHandle, OutputGrants>,
-    draining: BTreeSet<ConnectionHandle>,
     cutoff: Option<(HashMap<ConnectionHandle, u64>, oneshot::Sender<()>)>,
 }
 
@@ -363,17 +357,16 @@ impl Installed {
 
 impl QuicShard {
     pub fn new(
-        starts: mailbox::Receiver<NativeStart>,
+        lifecycle: bootstrap::NativeLifecycle,
         work: mailbox::Receiver<owner::FabricRequest>,
     ) -> Self {
         Self {
-            starts,
+            starts: lifecycle.starts,
             work,
-            joins: RunnableJoins::default(),
+            retired: lifecycle.retired,
             links: HashMap::new(),
             connections: HashMap::new(),
             protected: BTreeMap::new(),
-            draining: BTreeSet::new(),
             cutoff: None,
         }
     }
@@ -443,7 +436,7 @@ impl QuicShard {
         }
         let (retired, receipt) = oneshot::channel();
         link.retirement = Some(retired);
-        let _ = link.stop();
+        link.stop();
         Some(receipt)
     }
 
@@ -501,33 +494,23 @@ impl QuicShard {
     }
 
     pub async fn ready(&mut self) {
-        let draining = &self.draining;
-        let links = &self.links;
         pulsebeam_runtime::select! {
             true = self.starts.readable() => {},
             true = self.work.readable() => {},
-            () = self.joins.readable() => {},
-            () = std::future::poll_fn(|cx| {
-                for handle in draining {
-                    if let Some(observer) = links.get(handle).and_then(|link| link.output.observer())
-                        && observer.poll_disposition(cx).is_ready()
-                    {
-                        return Poll::Ready(());
-                    }
-                }
-                Poll::Pending
-            }) => {},
+            true = self.retired.readable() => {},
+            else => std::future::pending().await,
         }
     }
 
-    pub fn collect_starts(&mut self) {
+    fn collect_starts(&mut self) {
         // The listener is pinned to this worker and cannot enqueue another
         // start until we yield. Adopt queued starts before servicing resident work.
         for _ in 0..bootstrap::MAX_PRE_ADMISSION {
             let Ok(NativeStart {
                 handle,
                 channels,
-                registered,
+                #[cfg(feature = "sim")]
+                resident_id,
                 admission,
             }) = self.starts.try_recv()
             else {
@@ -537,10 +520,9 @@ impl QuicShard {
             #[cfg(feature = "sim")]
             let link = {
                 let mut link = link;
-                link.resident = Some(registered.id());
+                link.resident = Some(resident_id);
                 link
             };
-            self.joins.track(handle, registered.into_join());
             self.links.insert(handle, link);
         }
     }
@@ -551,57 +533,17 @@ impl QuicShard {
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
     ) -> std::io::Result<()> {
+        self.collect_starts();
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
         }
         for _ in 0..POLL_BUDGET {
-            let Some((handle, retirement)) = self.joins.try_recv() else {
+            let Ok(retired) = self.retired.try_recv() else {
                 break;
             };
-            if let Some(link) = self.links.get_mut(&handle) {
-                match retirement {
-                    RunnableRetirement::Joined(Ok(())) => {}
-                    RunnableRetirement::Joined(Err(error)) => {
-                        tracing::warn!(%error, "QUIC owner execution ended");
-                    }
-                    RunnableRetirement::Lost => {
-                        return Err(std::io::Error::other(
-                            "QUIC owner lost its retirement receipt",
-                        ));
-                    }
-                }
-                if link.stop().is_some() {
-                    self.draining.insert(handle);
-                } else {
-                    self.closed(handle, events, core);
-                    self.unlink(handle)?;
-                }
-            }
-        }
-        let mut settled = arrayvec::ArrayVec::<_, POLL_BUDGET>::new();
-        for &handle in &self.draining {
-            let Some(output) = self
-                .links
-                .get(&handle)
-                .and_then(|link| link.output.observer())
-            else {
-                return Err(std::io::Error::other("missing retiring QUIC writer"));
-            };
-            if output.is_lost() {
-                return Err(std::io::Error::other(
-                    "retiring QUIC writer lost its disposition",
-                ));
-            }
-            if output.is_settled() {
-                settled.push(handle);
-                if settled.is_full() {
-                    break;
-                }
-            }
-        }
-        for handle in settled {
+            let handle = retired.handle();
             self.closed(handle, events, core);
-            self.unlink(handle)?;
+            self.unlink(handle);
         }
         for _ in 0..POLL_BUDGET {
             let Ok(work) = self.work.try_recv() else {
@@ -642,7 +584,7 @@ impl QuicShard {
             return Ok(());
         }
         if status.closed {
-            let _ = link.stop();
+            link.stop();
             return Ok(());
         }
         if status.admitted {
@@ -748,35 +690,21 @@ impl QuicShard {
             permit,
             grants,
         }) {
-            let _ = link.stop();
+            link.stop();
         }
         Ok(())
     }
 
-    fn unlink(&mut self, handle: ConnectionHandle) -> std::io::Result<()> {
-        // Only the join path unlinks the owner. Outstanding writes can
-        // outlive the owner and drain via `self.draining`.
-        if self
-            .links
-            .get(&handle)
-            .and_then(|link| link.output.observer())
-            .is_some_and(|out| !out.is_settled())
-        {
-            return Err(std::io::Error::other(
-                "QUIC unlinked before UDP disposition",
-            ));
-        }
+    fn unlink(&mut self, handle: ConnectionHandle) {
         let retirement = self.links.remove(&handle).and_then(|link| {
             link.binding.withdraw();
             link.retirement
         });
         self.protected.remove(&handle);
-        self.draining.remove(&handle);
         self.fenced(handle, None);
         if let Some(retired) = retirement {
             let _ = retired.send(());
         }
-        Ok(())
     }
 
     fn closed(

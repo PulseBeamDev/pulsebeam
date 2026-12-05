@@ -9,8 +9,8 @@ use std::{
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
     rt::{
-        IngressInbox, IngressRead, ManagedIo, RunnableRegistrar, RunnableRegistration, Service,
-        UdpPort, UdpWritePort,
+        IngressInbox, IngressRead, ManagedIo, RunnableJoin, RunnableRegistrar, Service, UdpPort,
+        UdpWritePort,
     },
     sync::{CancellationToken, OwnedSemaphorePermit, Semaphore},
     time::Instant,
@@ -25,7 +25,10 @@ use crate::{
     socket_ingress::{SocketAddress, SocketInput},
 };
 
-use super::{Bootstrap, ConnectionHandle, MAX_CONNECTIONS, MAX_PRE_ADMISSION, Started};
+use super::{
+    Bootstrap, ConnectionHandle, MAX_CONNECTIONS, MAX_PRE_ADMISSION, Started,
+    lifetimes::{Associations, RetiredAssociation},
+};
 
 const INPUT_BUDGET: usize = 32;
 const START_CAPACITY: NonZeroUsize = NonZeroUsize::new(MAX_PRE_ADMISSION).unwrap();
@@ -80,7 +83,8 @@ impl Admission {
 pub(crate) struct NativeStart {
     pub(crate) handle: ConnectionHandle,
     pub(crate) channels: Channels,
-    pub(crate) registered: RunnableRegistration,
+    #[cfg(feature = "sim")]
+    pub(crate) resident_id: usize,
     pub(crate) admission: Admission,
 }
 
@@ -99,7 +103,7 @@ impl Residents {
         started: Started<OutputAuthority>,
         admission: Admission,
         now: Instant,
-    ) -> Option<NativeStart> {
+    ) -> Option<(NativeStart, RunnableJoin)> {
         let Started(handle, ref aliases, _) = started;
         let inbox = aliases.binding().ingress().install_inbox().ok()?;
         if !aliases.publish_initial(now) {
@@ -114,12 +118,16 @@ impl Residents {
             self.controller.clone(),
         );
         let registered = self.registrar.try_register_on(self.worker, owner).ok()?;
-        Some(NativeStart {
-            handle,
-            channels,
-            registered,
-            admission,
-        })
+        Some((
+            NativeStart {
+                handle,
+                channels,
+                #[cfg(feature = "sim")]
+                resident_id: registered.id(),
+                admission,
+            },
+            registered.into_join(),
+        ))
     }
 }
 
@@ -129,6 +137,7 @@ pub(crate) struct SocketService {
     ingress: Option<IngressInbox<SocketInput>>,
     admission_stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
     starts: mailbox::Sender<NativeStart>,
+    lifetimes: Associations,
     admissions: AdmissionPool,
     residents: Residents,
 }
@@ -140,9 +149,10 @@ impl SocketService {
         address: &SocketAddress,
         residents: Residents,
         shutdown: CancellationToken,
-    ) -> io::Result<(Self, mailbox::Receiver<NativeStart>)> {
+    ) -> io::Result<(Self, NativeLifecycle)> {
         let ingress = address.install_inbox()?;
         let (starts, accepted) = mailbox::bounded(START_CAPACITY);
+        let (lifetimes, retired) = Associations::new();
         Ok((
             Self {
                 bootstrap,
@@ -150,31 +160,46 @@ impl SocketService {
                 ingress: Some(ingress),
                 admission_stopped: Box::pin(shutdown.cancelled_owned()),
                 starts,
+                lifetimes,
                 admissions: AdmissionPool::new(MAX_CONNECTIONS, MAX_PRE_ADMISSION),
                 residents,
             },
-            accepted,
+            NativeLifecycle {
+                starts: accepted,
+                retired,
+            },
         ))
     }
 }
 
+pub(crate) struct NativeLifecycle {
+    pub(crate) starts: mailbox::Receiver<NativeStart>,
+    pub(crate) retired: mailbox::Receiver<RetiredAssociation>,
+}
+
 impl Service for SocketService {
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut again = self.lifetimes.poll(cx)?;
+        if self.ingress.is_some() && self.admission_stopped.as_mut().poll(cx).is_ready() {
+            // Stop accepting new associations but keep watching exact exits.
+            self.ingress = None;
+        }
         let Some(ingress) = &mut self.ingress else {
+            let _ = io.poll_deadline(cx, None);
+            if again {
+                io.yield_after_tick(cx);
+            }
             return Poll::Pending;
         };
-        if self.admission_stopped.as_mut().poll(cx).is_ready() {
-            // Withdraw just the placement listener. Admitted associations own
-            // separate CID inboxes and still use the shared socket to drain.
-            self.ingress = None;
-            let _ = io.poll_deadline(cx, None);
-            return Poll::Pending;
-        }
         let mut budget = INPUT_BUDGET;
         while budget != 0 {
-            let next = match pin!(ingress.recv()).poll(cx) {
+            let receive = pin!(ingress.recv()).poll(cx);
+            let next = match receive {
                 Poll::Pending => break,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(None) => {
+                    self.ingress = None;
+                    break;
+                }
                 Poll::Ready(Some(next)) => next,
             };
             budget = budget.saturating_sub(1);
@@ -201,17 +226,29 @@ impl Service for SocketService {
             if let Some(started) =
                 self.bootstrap
                     .receive(recipient, target, datagram.as_received(), now, true)
-                && let Some(start) = self.residents.launch(started, admission, now)
-                && let Err(mailbox::TrySendError::Closed(_)) = self.starts.try_send(start)
+                && let Some((start, join)) = self.residents.launch(started, admission, now)
             {
-                return Poll::Ready(Ok(()));
+                let handle = start.handle;
+                let output = start.channels.frontier.clone();
+                match self.starts.try_send(start) {
+                    Ok(()) => {
+                        self.lifetimes.track(handle, join, output);
+                        again = true;
+                    }
+                    Err(mailbox::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                    Err(mailbox::TrySendError::Full(_)) => {
+                        return Poll::Ready(Err(io::Error::other(
+                            "QUIC start exceeded its pre-admission credit",
+                        )));
+                    }
+                }
             }
         }
         self.bootstrap
             .flush_reply(Instant::now(), |source, peer, payload| {
                 self.socket.submit_bootstrap(source, peer, payload)
             })?;
-        let mut again = budget == 0;
+        again |= budget == 0;
         if self.bootstrap.wants_write() {
             if let Poll::Ready(writable) = self.socket.poll_writable(cx) {
                 writable?;
