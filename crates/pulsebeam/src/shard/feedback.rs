@@ -94,17 +94,13 @@ pub(crate) fn channel() -> (FeedbackPort, FeedbackInbox) {
 }
 
 impl FeedbackPort {
-    // Only the exact transport link binds the publication to its resident inbox.
+    // Only the exact publishing owner binds a production sender.
     pub(crate) fn bind(&self, track: TrackHandle, target: FeedbackTarget) -> FeedbackSender {
         FeedbackSender {
             target,
             track,
             tx: self.0.clone(),
         }
-    }
-
-    pub(crate) fn close(&self) {
-        self.0.close();
     }
 }
 
@@ -180,6 +176,7 @@ impl FeedbackSender {
         &self.target
     }
 
+    #[cfg(test)]
     pub(crate) fn track(&self) -> TrackHandle {
         self.track
     }

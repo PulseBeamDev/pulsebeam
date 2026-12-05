@@ -59,7 +59,8 @@ pub(crate) enum RtcControl {
     Input(ParticipantInput),
     Effect(ApplyEffect),
     InstallFeedback {
-        sender: FeedbackSender,
+        track: TrackHandle,
+        target: FeedbackTarget,
         applied: oneshot::Sender<FeedbackSender>,
     },
     ReceiverMembership {
@@ -300,7 +301,6 @@ pub(crate) struct RtcLink {
     pub(crate) resident_id: usize,
     ingress: SocketAddress,
     control: ResidentSender<RtcControl>,
-    feedback: FeedbackPort,
     active_tcp: SharedWrite<TrackedTcpWrite>,
     active_udp: SharedWrite<TrackedUdpWrite>,
     stop: CancellationToken,
@@ -353,8 +353,6 @@ impl RtcLink {
         // One registered producer for control and one for the movable UDP writer.
         let ports = RunnablePorts::new(NonZeroUsize::new(2).unwrap());
         let (control, commands) = ports.mailbox(INPUT_CAPACITY)?;
-        // Best-effort feedback travels with the resident without joining the move frontier.
-        let (feedback, feedback_inbox) = feedback::channel();
         let writers = SharedWrite::default();
         let stop = CancellationToken::new();
         let active_tcp = SharedWrite::default();
@@ -383,7 +381,7 @@ impl RtcLink {
                     inbox,
                     target,
                     commands,
-                    feedback: feedback_inbox,
+                    feedback: None,
                     writers: writers.clone(),
                     active_tcp: active_tcp.clone(),
                     output,
@@ -420,7 +418,6 @@ impl RtcLink {
             Self {
                 ingress: port,
                 control,
-                feedback,
                 active_tcp,
                 active_udp,
                 stop,
@@ -450,8 +447,11 @@ impl RtcLink {
         target: FeedbackTarget,
         applied: oneshot::Sender<FeedbackSender>,
     ) {
-        let sender = self.feedback.bind(track, target);
-        self.send(RtcControl::InstallFeedback { sender, applied });
+        let _ = self.control.try_send(RtcControl::InstallFeedback {
+            track,
+            target,
+            applied,
+        });
     }
 
     pub(crate) fn try_data(&self, control: RtcDataControl) -> bool {
@@ -494,7 +494,6 @@ impl RtcLink {
         }
         self.ingress.withdraw();
         self.control.close();
-        self.feedback.close();
         if let Some(writers) = self.writers.load().as_deref() {
             for writer in writers {
                 writer.cancel();
@@ -519,7 +518,7 @@ struct RtcOwner {
     inbox: IngressInbox<SocketInput>,
     target: Target,
     commands: ResidentReceiver<RtcControl>,
-    feedback: FeedbackInbox,
+    feedback: Option<(FeedbackPort, FeedbackInbox)>,
     writers: SharedWrite<Vec<WriterRetirement>>,
     active_tcp: SharedWrite<TrackedTcpWrite>,
     output: mailbox::Sender<RtcMessage>,
@@ -973,7 +972,9 @@ impl RunnableService for RtcOwner {
             self.sending = None;
         }
         let control_ready = std::pin::pin!(self.commands.readable()).poll(cx);
-        let feedback_ready = std::pin::pin!(self.feedback.readable()).poll(cx);
+        let feedback_ready = self.feedback.as_mut().is_some_and(|(_, inbox)| {
+            matches!(std::pin::pin!(inbox.readable()).poll(cx), Poll::Ready(true))
+        });
         // Withdrawing the socket alias does not stop the resident; cutoff does.
         let network_ready = std::pin::pin!(self.inbox.readable()).poll(cx);
         let clock_ready = self.clock.poll_refresh(cx);
@@ -982,7 +983,7 @@ impl RunnableService for RtcOwner {
             && !clock_ready
             && !native_ready
             && control_ready.is_pending()
-            && !matches!(feedback_ready, Poll::Ready(true))
+            && !feedback_ready
             && !matches!(network_ready, Poll::Ready(true))
             && io.poll_deadline(cx, self.wake).is_pending()
         {
@@ -1014,21 +1015,28 @@ impl RunnableService for RtcOwner {
                     if matches!(
                         effect.effect,
                         crate::participant::ParticipantEffect::TrackUnpublished { .. }
-                    ) {
-                        self.feedback.retire(effect.track);
+                    ) && let Some((_, inbox)) = &mut self.feedback
+                    {
+                        inbox.retire(effect.track);
                     }
                     if let Some(offers) = self.connection.apply_routed_effect(effect) {
                         batch.rtp.push(RtpOwnerEvent::Offered(Box::new(offers)));
                     }
                 }
-                RtcControl::InstallFeedback { sender, applied } => {
+                RtcControl::InstallFeedback {
+                    track,
+                    target,
+                    applied,
+                } => {
                     if self.authority.authorizes_now()
-                        && self
-                            .connection
-                            .owns_feedback_source(sender.track(), sender.target())
-                        && self.feedback.install(&sender)
+                        && !applied.is_closed()
+                        && self.connection.owns_feedback_source(track, &target)
                     {
-                        let _ = applied.send(sender);
+                        let (port, inbox) = self.feedback.get_or_insert_with(feedback::channel);
+                        let sender = port.bind(track, target);
+                        if inbox.install(&sender) {
+                            let _ = applied.send(sender);
+                        }
                     }
                 }
                 RtcControl::ReceiverMembership {
@@ -1252,14 +1260,13 @@ impl RunnableService for RtcOwner {
             }
         }
         let now = Instant::now();
-        if matches!(feedback_ready, Poll::Ready(true)) {
+        if feedback_ready && let Some((_, inbox)) = &mut self.feedback {
             let authorized = self.authority.authorizes_now();
-            self.feedback
-                .drain(INPUT_BUDGET, now, |track, target, packet| {
-                    if authorized {
-                        self.connection.on_reverse(track, target, packet);
-                    }
-                });
+            inbox.drain(INPUT_BUDGET, now, |track, target, packet| {
+                if authorized {
+                    self.connection.on_reverse(track, target, packet);
+                }
+            });
         }
         let mut sink = batch.events.participant_sink(batch.who);
         let data_time =

@@ -112,6 +112,14 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("NativeReady", worker)
         self.assertNotIn("ShardCommand::NativeReady", native_service)
 
+    def test_local_publisher_feedback_has_no_shard_ingress_lane(self):
+        app = CRATES / "pulsebeam" / "src"
+        worker = (app / "shard/worker.rs").read_text()
+        node = (app / "node.rs").read_text()
+        self.assertNotIn("feedback_rx", worker)
+        self.assertNotIn("FeedbackRequest", worker)
+        self.assertNotIn("feedback::channel()", node)
+
     def test_registered_udp_uses_the_runtime_writer_at_the_runnable(self):
         source = CRATES / "pulsebeam" / "src" / "shard"
         core = (source / "core.rs").read_text().split("\nmod fabric_tests;", 1)[0]
