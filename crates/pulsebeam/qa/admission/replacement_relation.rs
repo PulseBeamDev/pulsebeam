@@ -4,7 +4,8 @@ verus! {
 
 pub struct Domain {
     pub peers: Set<nat>,
-    pub shards: Set<nat>,
+    // Opaque slots in one frozen retirement roster, including pending permits and physical writers.
+    pub holders: Set<nat>,
     pub candidates: Set<nat>,
     pub incumbent: nat,
 }
@@ -74,7 +75,7 @@ pub enum Action {
 }
 
 pub open spec fn valid(d: Domain) -> bool {
-    d.peers != Set::empty() && d.shards != Set::empty() && d.candidates != Set::empty()
+    d.peers != Set::empty() && d.holders != Set::empty() && d.candidates != Set::empty()
         && !d.candidates.contains(d.incumbent)
 }
 
@@ -108,17 +109,17 @@ pub open spec fn clear(s: State) -> State {
 }
 
 pub open spec fn accounted(d: Domain, batch: Batch) -> bool {
-    d.shards.subset_of(batch.observed.union(batch.failed))
+    d.holders.subset_of(batch.observed.union(batch.failed))
 }
 
 // The stamp covers one predecessor incarnation in this single-endpoint relation.
 // Abort may leave it retired; only installation consumes that physical evidence.
-pub open spec fn issued_for(s: State, shards: Set<nat>, stamp: Stamp) -> bool {
-    forall |shard: nat| #[trigger] shards.contains(shard) ==> s.issued.contains((shard, stamp))
+pub open spec fn issued_for(s: State, holders: Set<nat>, stamp: Stamp) -> bool {
+    forall |holder: nat| #[trigger] holders.contains(holder) ==> s.issued.contains((holder, stamp))
 }
 
 pub open spec fn complete(d: Domain, s: State, proof: Retirement) -> bool {
-    proof.observed == d.shards
+    proof.observed == d.holders
         && issued_for(s, proof.observed, proof.stamp)
         && owner(d, proof.stamp.predecessor)
         && 0 < proof.stamp.generation <= s.generation
@@ -158,7 +159,7 @@ pub open spec fn step(d: Domain, s: State, action: Action) -> Option<State> {
             } else { None }
         },
         Action::RequestCutoff(shard, generation) => match s.pending {
-            Some(p) if d.shards.contains(shard) && s.reserved == Some(selected(s, p)) => {
+            Some(p) if d.holders.contains(shard) && s.reserved == Some(selected(s, p)) => {
                 let stamp = Stamp { generation, ..current_stamp(s, p) };
                 let batch = match s.batch {
                     None if revalidated(d, s, p) && generation == s.generation + 1 => Some(Batch {
@@ -247,7 +248,7 @@ pub open spec fn replacement_safe(d: Domain, s: State) -> bool {
                 Some(b) => {
                     &&& s.reserved == Some(selected(s, p))
                     &&& b.stamp == current_stamp(s, p) && s.generation > 0
-                    &&& b.requested.subset_of(d.shards) && issued_for(s, b.requested, b.stamp)
+                    &&& b.requested.subset_of(d.holders) && issued_for(s, b.requested, b.stamp)
                     &&& b.observed.subset_of(b.requested) && b.failed.subset_of(b.requested)
                     &&& b.observed.disjoint(b.failed)
                     &&& (b.retired ==> s.retirement == Some(Retirement { stamp: b.stamp, observed: b.observed }))
@@ -303,7 +304,7 @@ pub proof fn replacement_induction(d: Domain, prior: Option<(State, Action)>, po
             },
             Action::RetirePredecessor => {
                 let b = s.batch.unwrap();
-                assert(b.observed =~= d.shards);
+                assert(b.observed =~= d.holders);
                 assert(post.live =~= Set::empty());
                 assert(replacement_safe(d, post));
             },
@@ -319,7 +320,7 @@ pub proof fn replacement_induction(d: Domain, prior: Option<(State, Action)>, po
     }
 }
 
-// The finite view uses the safety model's two peers, shards and candidates,
+// The finite view uses the safety model's two peers, obligation slots and candidates,
 // two attempts, revisions 0..=1 and two cutoff generations. Peer and shard
 // identities start at 0 in separate namespaces; owner 0 is the incumbent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -396,7 +397,7 @@ pub enum EdgeAction {
 
 pub open spec fn edge_domain() -> Domain {
     Domain {
-        peers: edge_pair((true, true)), shards: edge_pair((true, true)),
+        peers: edge_pair((true, true)), holders: edge_pair((true, true)),
         candidates: Set::empty().insert(1).insert(2), incumbent: 0,
     }
 }
@@ -405,7 +406,7 @@ proof fn edge_domain_valid()
     ensures valid(edge_domain()),
 {
     let d = edge_domain();
-    assert(d.peers.contains(0) && d.shards.contains(0) && d.candidates.contains(1));
+    assert(d.peers.contains(0) && d.holders.contains(0) && d.candidates.contains(1));
     assert(!Set::<nat>::empty().contains(0) && !Set::<nat>::empty().contains(1));
 }
 
@@ -669,10 +670,10 @@ fn edge_revalidated(s: &EdgeState, p: EdgeSelection) -> (out: bool)
 }
 
 fn edge_accounted(o: (bool, bool), f: (bool, bool)) -> (out: bool)
-    ensures out == edge_domain().shards.subset_of(edge_pair(o).union(edge_pair(f))),
+    ensures out == edge_domain().holders.subset_of(edge_pair(o).union(edge_pair(f))),
 {
     proof {
-        let all = edge_domain().shards;
+        let all = edge_domain().holders;
         let seen = edge_pair(o).union(edge_pair(f));
         assert(all.contains(0) && all.contains(1));
         assert(seen.contains(0) == (o.0 || f.0));

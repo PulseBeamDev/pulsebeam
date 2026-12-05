@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     task::{Context, Poll},
@@ -10,12 +10,23 @@ use pulsebeam_runtime::sync::oneshot;
 use super::cutoff::HolderProofs;
 use crate::{
     entity::{ConnectionId, EndpointKey},
-    id::ShardId,
     shard::worker::RtcPredecessor,
 };
 
 pub(super) struct Submission {
     pub(super) predecessor: Option<RtcPredecessor>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LocalCutoffResult {
+    Failed,
+    WaitingForHolders,
+    Drained,
+}
+
+struct RetiringPredecessor {
+    target: RtcPredecessor,
+    failed: bool,
 }
 
 struct LocalCutoff {
@@ -32,9 +43,9 @@ struct DrainingTransport {
 }
 
 pub(super) struct RetiringTransports {
-    // One still-reserved transport per entry. This is only the withdrawn tail
-    // of an endpoint, never a second index of its logical incumbent.
-    withdrawn: HashMap<EndpointKey, arrayvec::ArrayVec<RtcPredecessor, 2>>,
+    reserved: HashSet<RtcPredecessor>,
+    // Only the withdrawn tail of an endpoint, never its logical incumbent.
+    withdrawn: HashMap<EndpointKey, arrayvec::ArrayVec<RetiringPredecessor, 2>>,
     local_cutoffs: Vec<VecDeque<LocalCutoff>>,
     draining: HashMap<ConnectionId, DrainingTransport>,
 }
@@ -42,15 +53,35 @@ pub(super) struct RetiringTransports {
 impl RetiringTransports {
     pub(super) fn new(shards: usize) -> Self {
         Self {
+            reserved: HashSet::new(),
             withdrawn: HashMap::new(),
             local_cutoffs: (0..shards).map(|_| VecDeque::new()).collect(),
             draining: HashMap::new(),
         }
     }
 
+    pub(super) fn retain(&mut self, target: RtcPredecessor) {
+        self.reserved.insert(target);
+    }
+
+    pub(super) fn reserved_count(&self) -> usize {
+        self.reserved.len()
+    }
+
+    pub(super) fn release(&mut self, target: RtcPredecessor) -> bool {
+        self.reserved.remove(&target)
+    }
+
     pub(super) fn withdraw(&mut self, endpoint: EndpointKey, target: RtcPredecessor) {
         let tail = self.withdrawn.entry(endpoint).or_default();
-        if !tail.contains(&target) && tail.try_push(target).is_err() {
+        if !tail.iter().any(|prior| prior.target == target)
+            && tail
+                .try_push(RetiringPredecessor {
+                    target,
+                    failed: false,
+                })
+                .is_err()
+        {
             pulsebeam_runtime::fatal!("materialization must serialize against retiring transports");
         }
     }
@@ -58,27 +89,39 @@ impl RetiringTransports {
     pub(super) fn contains(&self, endpoint: EndpointKey, target: RtcPredecessor) -> bool {
         self.withdrawn
             .get(&endpoint)
-            .is_some_and(|tail| tail.contains(&target))
+            .is_some_and(|tail| tail.iter().any(|prior| prior.target == target))
     }
 
     pub(super) fn submission(
         &self,
         endpoint: EndpointKey,
         incumbent: Option<RtcPredecessor>,
-        shard: ShardId,
-    ) -> Option<Submission> {
+    ) -> Result<Option<Submission>, super::ControllerError> {
         let tail = self
             .withdrawn
             .get(&endpoint)
             .map_or(&[][..], |tail| tail.as_slice());
+        if tail.iter().any(|prior| prior.failed) {
+            return Err(super::ControllerError::ServiceUnavailable);
+        }
         let predecessor = match (incumbent, tail) {
-            (incumbent, []) => incumbent.filter(|prior| prior.transport.shard() == shard),
-            (None, [prior]) if prior.transport.shard() == shard => Some(*prior),
-            // Two unresolved removals cannot identify one physical predecessor,
-            // nor can this shard verify the retirement of a foreign transport.
-            _ => return None,
+            (incumbent, []) => incumbent,
+            (None, [prior]) => Some(prior.target),
+            // Two unresolved removals cannot identify one physical predecessor.
+            _ => return Ok(None),
         };
-        Some(Submission { predecessor })
+        Ok(Some(Submission { predecessor }))
+    }
+
+    pub(super) fn reject(&mut self, endpoint: EndpointKey, target: RtcPredecessor) -> bool {
+        let Some(prior) = self
+            .withdrawn
+            .get_mut(&endpoint)
+            .and_then(|tail| tail.iter_mut().find(|prior| prior.target == target))
+        else {
+            return false;
+        };
+        !std::mem::replace(&mut prior.failed, true)
     }
 
     pub(super) fn complete(&mut self, endpoint: EndpointKey, target: RtcPredecessor) -> bool {
@@ -87,7 +130,7 @@ impl RetiringTransports {
             return false;
         };
         let tail = entry.get_mut();
-        let Some(index) = tail.iter().position(|prior| *prior == target) else {
+        let Some(index) = tail.iter().position(|prior| prior.target == target) else {
             return false;
         };
         tail.swap_remove(index);
@@ -118,7 +161,7 @@ impl RetiringTransports {
     pub(super) fn next_local_cutoff(
         &mut self,
         mut cx: Option<&mut Context<'_>>,
-    ) -> Option<(Option<EndpointKey>, RtcPredecessor, bool)> {
+    ) -> Option<(Option<EndpointKey>, RtcPredecessor, LocalCutoffResult)> {
         // Lifecycle cutoffs on each writer complete in generation order.
         for queue in &mut self.local_cutoffs {
             let Some(next) = queue.front_mut() else {
@@ -140,10 +183,10 @@ impl RetiringTransports {
             let holders = next.holders.take();
             queue.pop_front();
             let Some(holders) = holders.filter(|_| positive) else {
-                return Some((endpoint, target, false));
+                return Some((endpoint, target, LocalCutoffResult::Failed));
             };
             if holders.is_drained() {
-                return Some((endpoint, target, true));
+                return Some((endpoint, target, LocalCutoffResult::Drained));
             }
             // A remote holder must not stall other transport receipts on this writer.
             if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -157,7 +200,7 @@ impl RetiringTransports {
             } else {
                 pulsebeam_runtime::fatal!("multiple live transport retirements for one connection");
             }
-            return Some((endpoint, target, false));
+            return Some((endpoint, target, LocalCutoffResult::WaitingForHolders));
         }
         None
     }
@@ -183,6 +226,7 @@ mod tests {
     use super::*;
     use crate::{
         entity::{ConnectionId, ProjectRoomKey, RoomId, fixture_participant_id},
+        id::ShardId,
         route::{NodeTransportAddress, TransportRoute},
     };
 
@@ -205,19 +249,20 @@ mod tests {
         retiring.withdraw(endpoint, first);
         assert_eq!(
             retiring
-                .submission(endpoint, None, shard)
+                .submission(endpoint, None)
+                .unwrap()
                 .unwrap()
                 .predecessor,
             Some(first)
         );
         assert!(
             retiring
-                .submission(endpoint, None, ShardId::new(1))
+                .submission(endpoint, Some(second))
+                .unwrap()
                 .is_none()
         );
-        assert!(retiring.submission(endpoint, Some(second), shard).is_none());
         retiring.withdraw(endpoint, second);
-        assert!(retiring.submission(endpoint, None, shard).is_none());
+        assert!(retiring.submission(endpoint, None).unwrap().is_none());
         let (respond, applied) = oneshot::channel();
         retiring.expect_local_cutoff(
             Some(endpoint),
@@ -233,9 +278,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             retiring.next_local_cutoff(None),
-            Some((Some(endpoint), second, false))
+            Some((Some(endpoint), second, LocalCutoffResult::Failed))
         );
-        assert!(retiring.submission(endpoint, None, shard).is_none());
+        assert!(retiring.reject(endpoint, second));
+        assert!(retiring.submission(endpoint, None).is_err());
+        assert!(!retiring.reject(endpoint, second));
         let (respond, applied) = oneshot::channel();
         retiring.expect_local_cutoff(
             Some(endpoint),
@@ -246,12 +293,13 @@ mod tests {
         respond.send(second).unwrap();
         assert_eq!(
             retiring.next_local_cutoff(None),
-            Some((Some(endpoint), second, true))
+            Some((Some(endpoint), second, LocalCutoffResult::Drained))
         );
         assert!(retiring.complete(endpoint, second));
         assert_eq!(
             retiring
-                .submission(endpoint, None, shard)
+                .submission(endpoint, None)
+                .unwrap()
                 .unwrap()
                 .predecessor,
             Some(first)
@@ -260,7 +308,8 @@ mod tests {
         assert!(retiring.complete(endpoint, first));
         assert!(
             retiring
-                .submission(endpoint, None, shard)
+                .submission(endpoint, None)
+                .unwrap()
                 .unwrap()
                 .predecessor
                 .is_none()

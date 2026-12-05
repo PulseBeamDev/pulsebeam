@@ -234,7 +234,11 @@ impl ParticipantRegistry {
         Some(handle)
     }
 
-    fn can_install(&self, connection: ConnectionId, ingress: NodeTransportAddress) -> bool {
+    pub(super) fn can_install(
+        &self,
+        connection: ConnectionId,
+        ingress: NodeTransportAddress,
+    ) -> bool {
         ingress.shard() == self.shard_id
             && self.resolve_connection(connection).is_none()
             && self

@@ -30,6 +30,16 @@ proof fn cutoff_issue_refines_step(d: Domain, s: State, shard: nat, generation: 
 {
 }
 
+proof fn retirement_waits_for_every_holder(d: Domain, s: State, b: Batch, holder: nat)
+    requires s.batch == Some(b), d.holders.contains(holder), !b.observed.contains(holder),
+    ensures step(d, s, Action::RetirePredecessor) == None,
+{
+    if b.failed == Set::empty() {
+        assert(!b.observed.union(b.failed).contains(holder));
+        assert(!accounted(d, b));
+    }
+}
+
 proof fn cutoff_ack_refines_step<E>(
     d: Domain, s: State, endpoint: E, requested_shard: nat,
     received_endpoint: E, received_shard: nat, received_stamp: Stamp, applied: bool,

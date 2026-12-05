@@ -829,6 +829,16 @@ impl Authority {
         self.book.ticket(&incarnation).is_some()
     }
 
+    pub(super) fn retirement_failed(&self, incarnation: Incarnation) -> bool {
+        self.book
+            .ticket(&incarnation)
+            .and_then(|ticket| self.work(ticket))
+            .and_then(|work| work.data.physical())
+            .is_some_and(|physical| {
+                physical.incarnation == incarnation && matches!(physical.phase, Phase::Failed)
+            })
+    }
+
     pub(super) fn submit_bound(
         &mut self,
         ticket: &Ticket,

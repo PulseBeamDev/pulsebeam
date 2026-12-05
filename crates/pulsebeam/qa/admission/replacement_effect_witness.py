@@ -1,4 +1,4 @@
-"""Run the existing delayed shard ACK witness against the production controller."""
+"""Run exact delayed-owner and physical writer retirement witnesses."""
 
 import os
 from pathlib import Path
@@ -8,9 +8,11 @@ from regional_boot_contract import exact_test
 
 
 if __name__ == "__main__":
-    log = exact_test(
-        Path(sys.argv[1]).absolute(),
-        "control::controller::replacement_tests::"
-        "native_delete_waits_for_late_materialization_and_applied_cleanup",
-    )
-    (Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]) / "delayed-owner-ack.log").write_text(log)
+    owner = Path(sys.argv[1]).absolute()
+    artifacts = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
+    for name, case in (
+        ("delayed-owner-ack", "native_delete_waits_for_late_materialization_and_applied_cleanup"),
+        ("cross-residence-writer", "cross_residence::cross_residence_rejoin_waits_for_last_original_writer"),
+    ):
+        log = exact_test(owner, f"control::controller::replacement_tests::{case}")
+        (artifacts / f"{name}.log").write_text(log)

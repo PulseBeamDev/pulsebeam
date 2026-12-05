@@ -230,9 +230,10 @@ impl ShardUpdateApplication {
             for address in delta.transport_alias_retirements.drain(..) {
                 execution.retire_transport_alias(address);
             }
+            let mut retiring_writers = Vec::new();
             for target in delta.participant_retirements.drain(..) {
                 quic_update(QuicUpdate::Retire(target.connection, target.transport));
-                execution.retire_participant(target);
+                retiring_writers.extend(execution.retire_participant(target));
                 self.pending_participant_effects
                     .retain(|(pending, _)| *pending != target.connection);
             }
@@ -289,11 +290,13 @@ impl ShardUpdateApplication {
                 || !delta.publication_cutoffs.is_empty()
                 || !ordered_receivers.is_empty()
                 || !media.is_empty()
+                || !retiring_writers.is_empty()
             {
                 execution.fence_udp_writes();
+                retiring_writers.extend(execution.fence_tcp_writes());
                 let quic = quic_update(QuicUpdate::FenceOutput);
                 self.pending_cutoff = Some(CutoffAcknowledgements {
-                    writers: execution.fence_tcp_writes(),
+                    writers: retiring_writers,
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
                     transports: std::mem::take(&mut delta.transport_cutoffs),

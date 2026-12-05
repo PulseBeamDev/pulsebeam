@@ -151,7 +151,7 @@ pub(crate) enum ShardError {
     ManagerDisconnected,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RtcPredecessor {
     pub(crate) connection: crate::entity::ConnectionId,
     pub(crate) transport: crate::route::NodeTransportAddress,
@@ -175,11 +175,14 @@ pub(crate) enum ShardCommand {
         transport: crate::route::NodeTransportAddress,
         ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
         config: Box<ConnectionConfig>,
-        predecessor: Option<RtcPredecessor>,
+        defer_install: bool,
         ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
         installed: Option<
             pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
         >,
+    },
+    ActivatePreparedRtc {
+        target: RtcPredecessor,
     },
     NativeReady {
         connection_id: crate::entity::ConnectionId,

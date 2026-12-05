@@ -2848,10 +2848,14 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
     execution
         .offer_fabric(source, publisher, now, now, 3, packet(3))
         .unwrap();
-    execution.retire_participant(RtcPredecessor {
-        connection: publisher_id,
-        transport: publisher_address,
-    });
+    assert!(
+        execution
+            .retire_participant(RtcPredecessor {
+                connection: publisher_id,
+                transport: publisher_address,
+            })
+            .is_empty()
+    );
     assert_eq!(
         execution.admit_fabric(successor, receiver, now, must_not_write),
         Ok(None)

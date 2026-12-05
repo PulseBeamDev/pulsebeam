@@ -784,6 +784,19 @@ impl RtcSettlement {
     }
 }
 
+struct RtcPredecessorBarrier {
+    endpoint: EndpointKey,
+    target: RtcPredecessor,
+    drained: Option<bool>,
+    phase: RtcReplacementPhase,
+}
+
+enum RtcReplacementPhase {
+    Preparing,
+    Draining,
+    Activating(Option<Option<crate::shard_update::RtcInstallReceipt>>),
+}
+
 struct MaterializationWork {
     pending: PendingMaterialization,
     reply: MaterializationReply,
@@ -791,6 +804,7 @@ struct MaterializationWork {
     rtc_install: Option<oneshot::Receiver<crate::shard_update::RtcInstallReceipt>>,
     ready: Option<bool>,
     awaiting_predecessor_cutoff: bool,
+    rtc_barrier: Option<RtcPredecessorBarrier>,
     superseded: bool,
     cutoffs: MaterializationCutoffs,
     started: pulsebeam_runtime::time::Instant,
@@ -1097,7 +1111,7 @@ impl ControllerActor {
             self.max_connections.map(std::num::NonZeroUsize::get),
             self.core.registry.connection_count(),
             self.materializations.len(),
-            self.retiring_native.len(),
+            self.retiring_transports.reserved_count(),
         ) {
             Ok(())
         } else {
@@ -1208,9 +1222,7 @@ impl ControllerActor {
                     (endpoint, target, applied) = poll_fn(|cx| {
                         self.retiring_transports.next_local_cutoff(Some(cx)).map_or(Poll::Pending, Poll::Ready)
                     }) => {
-                        if applied {
-                            self.complete_local_transport_cutoff(endpoint, target);
-                        }
+                        self.observe_local_transport_cutoff(endpoint, target, applied);
                         false
                     },
                     () = poll_fn(|cx| {
@@ -2002,7 +2014,11 @@ impl ControllerActor {
         }
         if endpoint.is_some_and(|endpoint| {
             self.materializations.iter().any(|work| {
-                work.awaiting_predecessor_cutoff && work.pending.endpoint() == Some(endpoint)
+                (work.awaiting_predecessor_cutoff
+                    || work.rtc_barrier.as_ref().is_some_and(|barrier| {
+                        !matches!(barrier.phase, RtcReplacementPhase::Preparing)
+                    }))
+                    && work.pending.endpoint() == Some(endpoint)
             })
         }) {
             return Err(ownership::Error::QuiescencePending.into());
@@ -2302,14 +2318,18 @@ impl ControllerActor {
                     transport: meta.transport?,
                 })
             });
-            self.retiring_transports
-                .submission(endpoint, incumbent, pending.shard)
+            self.retiring_transports.submission(endpoint, incumbent)?
         } else {
             Some(transport_retirement::Submission { predecessor: None })
         };
         let Some(submission) = submission else {
             return Ok(None);
         };
+        if submission.predecessor.is_some_and(|prior| {
+            prior.connection == pending.connection_id() || prior.transport == pending.transport
+        }) {
+            return Err(ControllerError::Superseded);
+        }
         let Some(owned) = pending.owned.as_ref() else {
             return Ok(Some(submission));
         };
@@ -2348,10 +2368,28 @@ impl ControllerActor {
         }
     }
 
+    fn rtc_predecessor_barrier(
+        pending: &PendingMaterialization,
+        submission: &transport_retirement::Submission,
+    ) -> Option<RtcPredecessorBarrier> {
+        if !matches!(
+            pending.command,
+            Some(ShardCommand::MaterializeParticipant { .. })
+        ) {
+            return None;
+        }
+        Some(RtcPredecessorBarrier {
+            endpoint: pending.endpoint()?,
+            target: submission.predecessor?,
+            drained: None,
+            phase: RtcReplacementPhase::Preparing,
+        })
+    }
+
     fn issue_materialization(
         &mut self,
         pending: &mut PendingMaterialization,
-        submission: transport_retirement::Submission,
+        defer_rtc: bool,
     ) -> Option<oneshot::Receiver<crate::shard_update::RtcInstallReceipt>> {
         let Some(mut command) = pending.command.take() else {
             pulsebeam_runtime::fatal!("materialization must retain its shard command");
@@ -2366,12 +2404,12 @@ impl ControllerActor {
             sequence = pending.owned.as_ref().map(|owned| owned.ticket.sequence().get()));
         let mut rtc_install = None;
         if let ShardCommand::MaterializeParticipant {
-            predecessor,
+            defer_install,
             installed,
             ..
         } = &mut command
         {
-            *predecessor = submission.predecessor;
+            *defer_install = defer_rtc;
             if pending.owned.is_some() || pending.endpoint().is_some() {
                 let (applied, received) = oneshot::channel();
                 *installed = Some(applied);
@@ -2403,8 +2441,11 @@ impl ControllerActor {
         let Some(ack) = pending.ack.take() else {
             pulsebeam_runtime::fatal!("materialization must retain its acknowledgement receiver");
         };
+        let rtc_barrier = submitted
+            .as_ref()
+            .and_then(|submission| Self::rtc_predecessor_barrier(&pending, submission));
         let rtc_install =
-            submitted.and_then(|submission| self.issue_materialization(&mut pending, submission));
+            submitted.and_then(|_| self.issue_materialization(&mut pending, rtc_barrier.is_some()));
         self.materializations.push_back(MaterializationWork {
             pending,
             reply,
@@ -2412,6 +2453,7 @@ impl ControllerActor {
             rtc_install,
             ready: None,
             awaiting_predecessor_cutoff: false,
+            rtc_barrier,
             superseded: false,
             cutoffs: MaterializationCutoffs::new(),
             started: pulsebeam_runtime::time::Instant::now(),
@@ -2423,6 +2465,24 @@ impl ControllerActor {
         cx: &mut Context<'_>,
     ) -> Poll<()> {
         for pending in work {
+            if let Some(barrier) = &mut pending.rtc_barrier {
+                match &mut barrier.phase {
+                    RtcReplacementPhase::Preparing => {}
+                    RtcReplacementPhase::Draining => continue,
+                    RtcReplacementPhase::Activating(applied) => {
+                        if applied.is_some() {
+                            return Poll::Ready(());
+                        }
+                        if let Some(receipt) = &mut pending.rtc_install
+                            && let Poll::Ready(result) = Pin::new(receipt).poll(cx)
+                        {
+                            *applied = Some(result.ok());
+                            return Poll::Ready(());
+                        }
+                        continue;
+                    }
+                }
+            }
             if pending.awaiting_predecessor_cutoff {
                 continue;
             }
@@ -2451,9 +2511,7 @@ impl ControllerActor {
             else {
                 break;
             };
-            if applied {
-                self.complete_local_transport_cutoff(endpoint, target);
-            }
+            self.observe_local_transport_cutoff(endpoint, target, applied);
         }
         let settled: Vec<_> = self
             .rtc_settlements
@@ -2470,6 +2528,14 @@ impl ControllerActor {
             let Some(mut work) = self.materializations.pop_front() else {
                 break;
             };
+            if work
+                .rtc_barrier
+                .as_ref()
+                .is_some_and(|barrier| !matches!(barrier.phase, RtcReplacementPhase::Preparing))
+            {
+                self.advance_rtc_replacement(work);
+                continue;
+            }
             if work.awaiting_predecessor_cutoff {
                 if work.superseded
                     || !work.cutoffs.is_empty()
@@ -2502,8 +2568,10 @@ impl ControllerActor {
                         continue;
                     }
                     Ok(Some(submission)) => {
-                        work.rtc_install =
-                            self.issue_materialization(&mut work.pending, submission);
+                        work.rtc_barrier =
+                            Self::rtc_predecessor_barrier(&work.pending, &submission);
+                        work.rtc_install = self
+                            .issue_materialization(&mut work.pending, work.rtc_barrier.is_some());
                     }
                 }
             }
@@ -2513,7 +2581,10 @@ impl ControllerActor {
                 Err(oneshot::error::TryRecvError::Empty) => None,
             });
             if let Some(materialized) = ready {
-                if materialized && self.begin_predecessor_cutoff(&mut work) {
+                if materialized && work.rtc_barrier.is_some() {
+                    self.fence_rtc_predecessor(&mut work);
+                    self.advance_rtc_replacement(work);
+                } else if materialized && self.begin_predecessor_cutoff(&mut work) {
                     self.materializations.push_back(work);
                 } else {
                     self.finish_materialization(work, materialized);
@@ -2522,6 +2593,128 @@ impl ControllerActor {
                 self.materializations.push_back(work);
             }
         }
+    }
+
+    fn fence_rtc_predecessor(&mut self, work: &mut MaterializationWork) {
+        let Some(barrier) = &mut work.rtc_barrier else {
+            return;
+        };
+        barrier.phase = RtcReplacementPhase::Draining;
+        if barrier.drained.is_some() || work.superseded || !work.cutoffs.is_empty() {
+            return;
+        }
+        let pending = &work.pending;
+        if !self.rtc_successor_is_current(pending, barrier.endpoint) {
+            barrier.drained = Some(false);
+            return;
+        }
+        if let Some(meta) = self
+            .core
+            .registry
+            .get_endpoint(barrier.endpoint)
+            .filter(|meta| {
+                meta.connection_id == barrier.target.connection
+                    && meta.transport == Some(barrier.target.transport)
+            })
+            .cloned()
+        {
+            self.retire_defeated_lineage(&meta, pending.claim);
+            self.terminate_incarnation(
+                barrier.endpoint.participant,
+                meta,
+                true,
+                ConnectionEnd::Replaced(Some(pending.connection_id())),
+            );
+        }
+        if !self
+            .retiring_transports
+            .contains(barrier.endpoint, barrier.target)
+        {
+            barrier.drained = Some(false);
+        }
+    }
+
+    fn rtc_successor_is_current(
+        &self,
+        pending: &PendingMaterialization,
+        endpoint: EndpointKey,
+    ) -> bool {
+        let now = SystemTime::now();
+        self.candidate_is_newer(endpoint, pending.claim)
+            && pending.partition_index.is_some_and(|slot| {
+                self.core.registry.partition_reserved(
+                    endpoint.room,
+                    endpoint.participant,
+                    pending.connection_id(),
+                    pending.shard,
+                    slot,
+                )
+            })
+            && pending
+                .owned
+                .as_ref()
+                .is_none_or(|owned| self.ownership.selected(&owned.ticket))
+            && pending.authorization.as_ref().is_none_or(|lease| {
+                !lease.is_expired_at(now)
+                    && lease.matches_endpoint(endpoint.room, endpoint.participant)
+                    && lease.allows_current_room()
+                    && (pending.profile != SignalingProtocol::State
+                        || lease.native_expiry().is_ok())
+            })
+            && self
+                .validate_pending_successor(pending, pending.owned.as_ref(), now)
+                .is_ok()
+    }
+
+    fn advance_rtc_replacement(&mut self, mut work: MaterializationWork) {
+        let Some(barrier) = &mut work.rtc_barrier else {
+            return;
+        };
+        match &mut barrier.phase {
+            RtcReplacementPhase::Preparing => {}
+            RtcReplacementPhase::Draining => {
+                if work.superseded || !work.cutoffs.is_empty() || barrier.drained == Some(false) {
+                    self.finish_materialization(work, true);
+                    return;
+                }
+                if barrier.drained == Some(true) {
+                    if !self.rtc_successor_is_current(&work.pending, barrier.endpoint) {
+                        self.finish_materialization(work, true);
+                        return;
+                    }
+                    if work
+                        .pending
+                        .owned
+                        .as_ref()
+                        .is_none_or(|owned| self.ownership.predecessors_retired(&owned.ticket))
+                    {
+                        let target = RtcPredecessor {
+                            connection: work.pending.connection_id(),
+                            transport: work.pending.transport,
+                        };
+                        self.command_backlog.push_back((
+                            work.pending.shard,
+                            ShardCommand::ActivatePreparedRtc { target },
+                        ));
+                        barrier.phase = RtcReplacementPhase::Activating(None);
+                    }
+                }
+            }
+            RtcReplacementPhase::Activating(applied) => {
+                if applied.is_none() {
+                    *applied = match work.rtc_install.as_mut().map(oneshot::Receiver::try_recv) {
+                        Some(Ok(receipt)) => Some(Some(receipt)),
+                        Some(Err(oneshot::error::TryRecvError::Empty)) => None,
+                        _ => Some(None),
+                    };
+                }
+                if applied.is_some() {
+                    self.finish_materialization(work, true);
+                    return;
+                }
+            }
+        }
+        self.materializations.push_back(work);
     }
 
     fn begin_predecessor_cutoff(&mut self, work: &mut MaterializationWork) -> bool {
@@ -2567,13 +2760,12 @@ impl ControllerActor {
             mut pending,
             reply,
             mut rtc_install,
+            rtc_barrier,
             started,
             superseded,
             cutoffs,
             ..
         } = work;
-        // Immediate insertion precedes the preparation ack. Deferred insertion occurs in
-        // the predecessor removal operation, before that shard acknowledges its cutoff.
         use ownership::install::{self, Finish, InstallObservation};
         let incarnation = pending.incarnation();
         let endpoint = pending.endpoint();
@@ -2583,8 +2775,22 @@ impl ControllerActor {
             .is_some()
             .then(|| rtc_install.take())
             .flatten();
-        let observation = match owned_receipt {
-            Some(mut receipt) => InstallObservation::Rtc {
+        let observation = if let Some(barrier) = rtc_barrier {
+            let applied = match barrier.phase {
+                RtcReplacementPhase::Activating(receipt) => receipt.flatten(),
+                _ => None,
+            };
+            rtc_install = None;
+            InstallObservation::Rtc {
+                prepared,
+                applied: applied.map(|(connection, transport)| ownership::Incarnation {
+                    participant: incarnation.participant,
+                    connection,
+                    transport,
+                }),
+            }
+        } else if let Some(mut receipt) = owned_receipt {
+            InstallObservation::Rtc {
                 prepared,
                 applied: receipt.try_recv().ok().map(|(connection, transport)| {
                     ownership::Incarnation {
@@ -2593,8 +2799,9 @@ impl ControllerActor {
                         transport,
                     }
                 }),
-            },
-            None => InstallObservation::Command(prepared),
+            }
+        } else {
+            InstallObservation::Command(prepared)
         };
         let (shard, transport) = (pending.shard, pending.transport);
         let (scope, slot) = (pending.scope, pending.partition_index);
@@ -2782,6 +2989,7 @@ impl ControllerActor {
             connection,
             transport,
         };
+        self.retiring_transports.retain(target);
         update.stage_participant_retirement(generation, target);
         self.mark_update_touched(shard);
         self.publish_staged();
@@ -3250,6 +3458,7 @@ impl ControllerActor {
         if let Some(result) = completed.ownership {
             let generation = result.generation;
             let endpoint = result.ticket.principal.endpoint();
+            let retiring = result.incarnation;
             if let Some(incarnation) = result.finish(&mut self.ownership, Instant::now()) {
                 if let Some(endpoint) = endpoint {
                     self.complete_transport_retirement(
@@ -3263,6 +3472,17 @@ impl ControllerActor {
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "retired", predecessor = %incarnation.connection, generation);
                 self.publisher_handoffs.cutoff_applied(incarnation);
+            } else if let Some(endpoint) = endpoint
+                && self.ownership.retirement_failed(retiring)
+            {
+                self.observe_local_transport_cutoff(
+                    Some(endpoint),
+                    RtcPredecessor {
+                        connection: retiring.connection,
+                        transport: retiring.transport,
+                    },
+                    transport_retirement::LocalCutoffResult::Failed,
+                );
             }
         }
         if let Some(result) = completed.publication
@@ -5060,7 +5280,7 @@ impl ControllerActor {
                 transport: address,
                 ingress_key,
                 config: Box::new(config),
-                predecessor: None,
+                defer_install: false,
                 ack: ack_tx,
                 installed: None,
             }),
@@ -5468,14 +5688,13 @@ impl ControllerActor {
                 address: transport,
                 connection: meta.connection_id,
             });
+            let target = RtcPredecessor {
+                connection: meta.connection_id,
+                transport,
+            };
+            self.retiring_transports.retain(target);
             if let Some(endpoint) = meta.endpoint() {
-                self.retiring_transports.withdraw(
-                    endpoint,
-                    RtcPredecessor {
-                        connection: meta.connection_id,
-                        transport,
-                    },
-                );
+                self.retiring_transports.withdraw(endpoint, target);
             }
             self.ownership.withdraw_incarnation(
                 ownership::Incarnation {
@@ -5611,6 +5830,26 @@ impl ControllerActor {
         }
     }
 
+    fn observe_local_transport_cutoff(
+        &mut self,
+        endpoint: Option<EndpointKey>,
+        target: RtcPredecessor,
+        result: transport_retirement::LocalCutoffResult,
+    ) {
+        use transport_retirement::LocalCutoffResult;
+        match result {
+            LocalCutoffResult::Drained => self.complete_local_transport_cutoff(endpoint, target),
+            LocalCutoffResult::Failed => {
+                if let Some(endpoint) = endpoint
+                    && self.retiring_transports.reject(endpoint, target)
+                {
+                    self.observe_rtc_predecessor(endpoint, target, false);
+                }
+            }
+            LocalCutoffResult::WaitingForHolders => {}
+        }
+    }
+
     fn complete_local_transport_cutoff(
         &mut self,
         endpoint: Option<EndpointKey>,
@@ -5619,15 +5858,38 @@ impl ControllerActor {
         if let Some(endpoint) = endpoint {
             self.complete_transport_retirement(endpoint, target);
         } else {
-            self.core
-                .release_transport(target.transport, Instant::now());
+            self.release_retiring_transport(target);
         }
     }
 
     fn complete_transport_retirement(&mut self, endpoint: EndpointKey, target: RtcPredecessor) {
         if self.retiring_transports.complete(endpoint, target) {
+            self.release_retiring_transport(target);
+            self.observe_rtc_predecessor(endpoint, target, true);
+        }
+    }
+
+    fn release_retiring_transport(&mut self, target: RtcPredecessor) {
+        if self.retiring_transports.release(target) {
             self.core
                 .release_transport(target.transport, Instant::now());
+        }
+    }
+
+    fn observe_rtc_predecessor(
+        &mut self,
+        endpoint: EndpointKey,
+        target: RtcPredecessor,
+        drained: bool,
+    ) {
+        for work in &mut self.materializations {
+            if let Some(barrier) = &mut work.rtc_barrier
+                && barrier.endpoint == endpoint
+                && barrier.target == target
+                && barrier.drained.is_none()
+            {
+                barrier.drained = Some(drained);
+            }
         }
     }
 
@@ -5764,6 +6026,7 @@ mod replacement_tests {
     };
 
     mod catalog_tests;
+    mod cross_residence;
     mod permissions;
 
     impl ControllerActor {
@@ -5930,6 +6193,15 @@ mod replacement_tests {
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
         let shard = ShardId::new(0);
+        let (writer, updates) = new_shard_update(shard);
+        actor.updates[0] = writer;
+        let mut execution = crate::shard::core::ShardCore::new(
+            shard,
+            4,
+            1,
+            crate::clock::WallAnchor::new(wall, now),
+            updates,
+        );
         actor.set_quic_authority(
             Some(("edge.example".to_owned(), 9443)),
             crate::quic_routes::QuicRoutes::new(),
@@ -6123,6 +6395,12 @@ mod replacement_tests {
             result_rx.try_recv().unwrap(),
             Err(Denial::Capacity)
         ));
+        assert!(matches!(
+            actor.check_connection_capacity(),
+            Err(ControllerError::ConnectionCapacity)
+        ));
+        execution.apply_updates(usize::MAX);
+        actor.advance_materializations();
         assert!(actor.check_connection_capacity().is_ok());
         assert!(
             actor.core.registry.get_room_shard(&scope).is_some(),
@@ -7083,7 +7361,10 @@ mod replacement_tests {
             pulsebeam_runtime::time::advance(Duration::from_millis(100)).await;
             actor.service_native_connections();
             assert!(actor.retiring_native.is_empty());
-            assert!(actor.check_connection_capacity().is_ok());
+            assert!(matches!(
+                actor.check_connection_capacity(),
+                Err(ControllerError::ConnectionCapacity)
+            ));
             assert!(actor.native_resource_lease(old).is_none());
             assert!(actor.native_deadlines.is_empty());
             assert!(endpoint.failed());
@@ -7094,6 +7375,7 @@ mod replacement_tests {
             assert!(execution.apply_updates(usize::MAX) > 0);
             actor.advance_materializations();
             assert!(!actor.retiring_transports.contains(scope, retired));
+            assert!(actor.check_connection_capacity().is_ok());
             if revoke_join {
                 assert!(actor.core.registry.get_participant(&participant).is_none());
             } else {
@@ -7171,6 +7453,16 @@ mod replacement_tests {
     #[test]
     fn pending_materialization_does_not_block_other_completion_or_teardown() {
         let (mut actor, _receivers) = actor_with_receivers(2);
+        let shard = ShardId::new(1);
+        let (writer, updates) = new_shard_update(shard);
+        actor.updates[shard.index()] = writer;
+        let mut execution = crate::shard::core::ShardCore::new(
+            shard,
+            4,
+            2,
+            crate::clock::WallAnchor::new(SystemTime::UNIX_EPOCH, Instant::now()),
+            updates,
+        );
         actor.set_max_connections(std::num::NonZeroUsize::new(2));
         assert!(actor.check_connection_capacity().is_ok());
         let room_id = RoomId::new("materializations").unwrap();
@@ -7223,6 +7515,7 @@ mod replacement_tests {
                 rtc_install: None,
                 ready: None,
                 awaiting_predecessor_cutoff: false,
+                rtc_barrier: None,
                 superseded: false,
                 cutoffs: MaterializationCutoffs::new(),
                 started: pulsebeam_runtime::time::Instant::now(),
@@ -7282,6 +7575,12 @@ mod replacement_tests {
             )
             .unwrap();
         actor.tick(&mut commands, &mut events, false);
+        assert!(matches!(
+            actor.check_connection_capacity(),
+            Err(ControllerError::ConnectionCapacity)
+        ));
+        execution.apply_updates(usize::MAX);
+        actor.advance_materializations();
         assert!(actor.check_connection_capacity().is_ok());
         assert!(
             actor
@@ -7321,12 +7620,7 @@ mod replacement_tests {
     }
 
     async fn exercise_unowned_replacements(mode: UnownedReplacement) {
-        struct NoFrames;
-        impl crate::shard::core::IngressTransport for NoFrames {
-            fn send_frame(&self, _: ShardId, _: crate::shard::worker::ShardFrame) {
-                panic!("unexpected frame");
-            }
-        }
+        use cross_residence::NoFrames;
 
         let shard = ShardId::new(0);
         let mut actor = actor_with_shards(2);
@@ -7347,64 +7641,7 @@ mod replacement_tests {
         let lookup =
             |ufrag: crate::control::ufrag::IceUfrag| aliases.lookup(ufrag.token(), ufrag.epoch());
         let start = |actor: &mut ControllerActor, connection| {
-            let transport = actor.core.reserve_transport(shard, now);
-            let ufrag = actor
-                .core
-                .reserve_ice_ufrag(
-                    0,
-                    0,
-                    crate::ice_aliases::Target {
-                        address: transport,
-                        connection,
-                    },
-                    now,
-                )
-                .unwrap();
-            actor
-                .core
-                .registry
-                .reserve_partition(room, participant, connection, shard, 0);
-            let (ack, received) = oneshot::channel();
-            let (reply, response) = oneshot::channel();
-            let profile = SignalingProtocol::Whip;
-            actor.start_materialization(RequiredAction::Materialize {
-                pending: PendingMaterialization {
-                    native: None,
-                    shard,
-                    partition_index: Some(0),
-                    command: Some(ShardCommand::MaterializeParticipant {
-                        transport,
-                        ingress_key: actor.core.ice_ingress_key(crate::ice_aliases::Target {
-                            address: transport,
-                            connection,
-                        }),
-                        config: Box::new(crate::participant::ConnectionConfig {
-                            scope: room.into(),
-                            participant_id: participant,
-                            connection_id: connection,
-                            profile,
-                            authorization_expiry: None,
-                            rtc: crate::control::application_only_test_connection(),
-                            resources: crate::control::NegotiatedResources::empty_for_test(),
-                        }),
-                        predecessor: None,
-                        ack,
-                        installed: None,
-                    }),
-                    ack: Some(received),
-                    participant,
-                    claim: ownership::ClaimRank::root(connection),
-                    authorization: None,
-                    profile,
-                    transport,
-                    scope: room.into(),
-                    answer: "answer".to_owned(),
-                    whep_bindings: Default::default(),
-                    owned: None,
-                },
-                reply: MaterializationReply::Create(reply),
-            });
-            (transport, ufrag, response)
+            cross_residence::start(actor, room, participant, shard, connection)
         };
         let take_command = |actor: &mut ControllerActor| {
             let (destination, command) = actor.command_backlog.pop_front().unwrap();
@@ -7430,12 +7667,14 @@ mod replacement_tests {
             let ShardCommand::MaterializeParticipant { installed, .. } = &mut command else {
                 panic!("expected replacement preparation");
             };
-            installed
-                .take()
-                .unwrap()
-                .send((first, first_address))
-                .unwrap();
+            let (actual, _unused) = oneshot::channel();
+            let original = installed.replace(actual).unwrap();
             execution.on_command(command, &NoFrames);
+            actor.advance_materializations();
+            assert!(execution.apply_updates(usize::MAX) > 0);
+            actor.advance_materializations();
+            execution.on_command(take_command(&mut actor), &NoFrames);
+            original.send((first, first_address)).unwrap();
             actor.advance_materializations();
             assert!(matches!(
                 response.try_recv().unwrap(),
@@ -7492,9 +7731,13 @@ mod replacement_tests {
                 connection: first,
                 transport: first_address,
             };
-            assert!(
-                matches!(&command, ShardCommand::MaterializeParticipant { predecessor: Some(prior), .. } if *prior == retired)
-            );
+            assert!(matches!(
+                &command,
+                ShardCommand::MaterializeParticipant {
+                    defer_install: true,
+                    ..
+                }
+            ));
             execution.on_command(command, &NoFrames);
             actor.advance_materializations();
             assert!(matches!(
@@ -7516,26 +7759,39 @@ mod replacement_tests {
                 actor.retiring_transports.contains(endpoint, retired),
                 "a local receipt alone cannot recycle the predecessor transport"
             );
-            assert_eq!(lookup(alias).map(|target| target.connection), Some(second));
-            assert!(response.await.unwrap().is_ok());
+            assert_eq!(lookup(alias), None);
+            assert!(actor.command_backlog.is_empty());
+            assert!(matches!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
             assert_eq!(remote_execution.apply_updates(1), 1);
             let event = remote_execution.pop_shard_event().unwrap();
             assert!(matches!(event, ShardEvent::PublicationResidenceDrained(_)));
             actor.handle_shard_event((remote, event));
             assert!(!actor.retiring_transports.contains(endpoint, retired));
+            actor.advance_materializations();
+            execution.on_command(take_command(&mut actor), &NoFrames);
+            actor.advance_materializations();
+            assert_eq!(lookup(alias).map(|target| target.connection), Some(second));
+            assert!(response.await.unwrap().is_ok());
             assert_eq!(execution.participant_count(), 1);
             return;
         }
 
         let second = connection_id(3);
-        let (second_address, second_alias, mut response) = start(&mut actor, second);
+        let (_, second_alias, mut response) = start(&mut actor, second);
         let (_, _, stale) = start(&mut actor, connection_id(2));
         let third = connection_id(4);
         let (_, third_alias, mut third_response) = start(&mut actor, third);
         let replacing = take_command(&mut actor);
-        assert!(matches!(&replacing, ShardCommand::MaterializeParticipant {
-            predecessor: Some(RtcPredecessor { connection, transport }), ..
-        } if *connection == first && *transport == first_address));
+        assert!(matches!(
+            &replacing,
+            ShardCommand::MaterializeParticipant {
+                defer_install: true,
+                ..
+            }
+        ));
         execution.on_command(replacing, &NoFrames);
         actor.advance_materializations();
         assert!(matches!(
@@ -7544,11 +7800,7 @@ mod replacement_tests {
         ));
         assert_eq!(lookup(second_alias), None);
         assert_eq!(lookup(first_alias), None);
-        assert!(actor.current_incarnation(participant, second));
-        assert!(matches!(
-            stale.await.unwrap(),
-            Err(ControllerError::Superseded)
-        ));
+        assert!(!actor.current_incarnation(participant, second));
         assert!(matches!(
             third_response.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -7559,15 +7811,25 @@ mod replacement_tests {
         // The third command cannot be prepared against an uninstalled incumbent.
         assert!(execution.apply_updates(usize::MAX) > 0);
         actor.advance_materializations();
+        execution.on_command(take_command(&mut actor), &NoFrames);
+        actor.advance_materializations();
         assert_eq!(
             lookup(second_alias).map(|target| target.connection),
             Some(second)
         );
         assert!(response.await.unwrap().is_ok());
+        assert!(matches!(
+            stale.await.unwrap(),
+            Err(ControllerError::Superseded)
+        ));
         let replacing = take_command(&mut actor);
-        assert!(matches!(&replacing, ShardCommand::MaterializeParticipant {
-            predecessor: Some(RtcPredecessor { connection, transport }), ..
-        } if *connection == second && *transport == second_address));
+        assert!(matches!(
+            &replacing,
+            ShardCommand::MaterializeParticipant {
+                defer_install: true,
+                ..
+            }
+        ));
         execution.on_command(replacing, &NoFrames);
         actor.advance_materializations();
         assert!(matches!(
@@ -7575,8 +7837,10 @@ mod replacement_tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         assert_eq!(lookup(third_alias), None);
-        assert!(actor.current_incarnation(participant, third));
+        assert!(!actor.current_incarnation(participant, third));
         assert!(execution.apply_updates(usize::MAX) > 0);
+        actor.advance_materializations();
+        execution.on_command(take_command(&mut actor), &NoFrames);
         actor.advance_materializations();
         assert_eq!(
             lookup(third_alias).map(|target| target.connection),
@@ -8007,7 +8271,7 @@ mod replacement_tests {
                     connection: incarnation.connection,
                     transport: incarnation.transport,
                 },
-                false
+                transport_retirement::LocalCutoffResult::Failed
             ))
         );
     }
@@ -8194,7 +8458,7 @@ mod replacement_tests {
                     transport,
                     ingress_key: None,
                     config: old_config,
-                    predecessor: None,
+                    defer_install: false,
                     ack,
                     installed: None,
                 }),
@@ -8233,7 +8497,7 @@ mod replacement_tests {
                 transport: other_transport,
                 ingress_key: None,
                 config: other_config,
-                predecessor: None,
+                defer_install: false,
                 ack,
                 installed: None,
             },
@@ -10388,7 +10652,7 @@ mod replacement_tests {
                     rtc: crate::control::application_only_test_connection(),
                     resources,
                 }),
-                predecessor: None,
+                defer_install: false,
                 ack,
                 installed: None,
             },
@@ -10857,6 +11121,7 @@ mod replacement_tests {
             rtc_install: None,
             ready: None,
             awaiting_predecessor_cutoff: false,
+            rtc_barrier: None,
             superseded: false,
             cutoffs: MaterializationCutoffs::new(),
             started: pulsebeam_runtime::time::Instant::now(),
