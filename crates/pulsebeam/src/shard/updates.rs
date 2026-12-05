@@ -544,7 +544,7 @@ mod tests {
                     publications: Vec::new(),
                     ordered_receivers: Vec::new(),
                     media: Vec::new(),
-                    quic: None,
+                    quic: Vec::new(),
                 });
 
                 assert!(!updates.finish_cutoff(&mut execution));

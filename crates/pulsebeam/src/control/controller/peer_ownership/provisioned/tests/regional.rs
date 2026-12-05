@@ -186,6 +186,7 @@ async fn prove_regional_lanes() {
             origin,
             candidate,
             stop.child_token(),
+            stop.child_token(),
         )));
     }
 
