@@ -1082,7 +1082,9 @@ impl NodeBuilder {
                     controller,
                     fabric,
                 };
-                let (service, starts) = SocketService::attach(bootstrap, socket.port, &address, residents)?;
+                let (service, starts) = SocketService::attach(
+                    bootstrap, socket.port, &address, residents, shutdown.clone(),
+                )?;
                 shard_executor.spawn_on(id, worker, move |_| {
                     Ok(pulsebeam_runtime::rt::ManagedService::new(service))
                 }).await?;

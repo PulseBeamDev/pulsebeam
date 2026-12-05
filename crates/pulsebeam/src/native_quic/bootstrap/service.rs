@@ -2,7 +2,7 @@ use std::{
     future::Future,
     io,
     num::NonZeroUsize,
-    pin::pin,
+    pin::{Pin, pin},
     task::{Context, Poll},
 };
 
@@ -12,7 +12,7 @@ use pulsebeam_runtime::{
         IngressInbox, IngressRead, ManagedIo, RunnableRegistrar, RunnableRegistration, Service,
         UdpPort, UdpWritePort,
     },
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{CancellationToken, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 
@@ -126,7 +126,8 @@ impl Residents {
 pub(crate) struct SocketService {
     bootstrap: Bootstrap,
     socket: UdpPort,
-    ingress: IngressInbox<SocketInput>,
+    ingress: Option<IngressInbox<SocketInput>>,
+    admission_stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
     starts: mailbox::Sender<NativeStart>,
     admissions: AdmissionPool,
     residents: Residents,
@@ -138,6 +139,7 @@ impl SocketService {
         socket: UdpPort,
         address: &SocketAddress,
         residents: Residents,
+        shutdown: CancellationToken,
     ) -> io::Result<(Self, mailbox::Receiver<NativeStart>)> {
         let ingress = address.install_inbox()?;
         let (starts, accepted) = mailbox::bounded(START_CAPACITY);
@@ -145,7 +147,8 @@ impl SocketService {
             Self {
                 bootstrap,
                 socket,
-                ingress,
+                ingress: Some(ingress),
+                admission_stopped: Box::pin(shutdown.cancelled_owned()),
                 starts,
                 admissions: AdmissionPool::new(MAX_CONNECTIONS, MAX_PRE_ADMISSION),
                 residents,
@@ -157,9 +160,19 @@ impl SocketService {
 
 impl Service for SocketService {
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(ingress) = &mut self.ingress else {
+            return Poll::Pending;
+        };
+        if self.admission_stopped.as_mut().poll(cx).is_ready() {
+            // Withdraw just the placement listener. Admitted associations own
+            // separate CID inboxes and still use the shared socket to drain.
+            self.ingress = None;
+            let _ = io.poll_deadline(cx, None);
+            return Poll::Pending;
+        }
         let mut budget = INPUT_BUDGET;
         while budget != 0 {
-            let next = match pin!(self.ingress.recv()).poll(cx) {
+            let next = match pin!(ingress.recv()).poll(cx) {
                 Poll::Pending => break,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(next)) => next,
