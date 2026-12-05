@@ -146,7 +146,6 @@ impl std::fmt::Debug for ConnectionConfig {
 }
 
 pub(crate) enum ParticipantInput {
-    NativeReady,
     RtpDemand {
         publication: PublicationKey,
         demanded: bool,
@@ -514,7 +513,6 @@ impl Connection {
 
     pub(crate) fn input(&mut self, input: ParticipantInput) {
         match input {
-            ParticipantInput::NativeReady => self.native_ready(),
             ParticipantInput::RtpDemand {
                 publication,
                 demanded,
@@ -2729,11 +2727,15 @@ impl Connection {
         Ok(SignalingWrite::Idle)
     }
 
-    fn native_ready(&mut self) {
-        self.observe_native_terminal();
-        if let Some(handoff) = &self.native_handoff {
-            handoff.acknowledge_wakeup();
+    pub(super) fn poll_native_wakeup(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        let ready = self
+            .native_handoff
+            .as_mut()
+            .is_some_and(|handoff| handoff.poll_wakeup(cx));
+        if ready {
+            self.observe_native_terminal();
         }
+        ready
     }
 
     fn native_channel_id(&self) -> Option<crate::media::ChannelId> {

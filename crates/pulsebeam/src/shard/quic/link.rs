@@ -23,7 +23,7 @@ pub(super) struct Link {
     pub admission: Admission,
     redeeming: Redemption,
     pub identity: Option<InstallIdentity>,
-    activation: mailbox::Sender<()>,
+    activation: mailbox::Sender<mailbox::Receiver<()>>,
     pub installed: Option<Box<Installed>>,
     pub retiring: bool,
 }
@@ -90,8 +90,13 @@ impl Link {
         self.redeeming.load(Ordering::Acquire)
     }
 
-    pub fn install(&mut self, installed: Installed) -> bool {
-        if self.installed.is_some() || self.activation.try_send(()).is_err() {
+    pub fn install(&mut self, mut installed: Installed) -> bool {
+        if self.installed.is_some()
+            || !installed
+                .handoff
+                .take_wakeup()
+                .is_some_and(|wake| self.activation.try_send(wake).is_ok())
+        {
             return false;
         }
         self.installed = Some(Box::new(installed));

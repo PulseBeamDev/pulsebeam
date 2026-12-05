@@ -954,8 +954,10 @@ impl RunnableService for RtcOwner {
         // Withdrawing the socket alias does not stop the resident; cutoff does.
         let network_ready = std::pin::pin!(self.inbox.readable()).poll(cx);
         let clock_ready = self.clock.poll_refresh(cx);
+        let native_ready = self.connection.poll_native_wakeup(cx);
         if !completed_udp
             && !clock_ready
+            && !native_ready
             && control_ready.is_pending()
             && !matches!(network_ready, Poll::Ready(true))
             && io.poll_deadline(cx, self.wake).is_pending()
@@ -1211,7 +1213,8 @@ impl RunnableService for RtcOwner {
         }
         let now = Instant::now();
         let mut sink = batch.events.participant_sink(batch.who);
-        let data_time = crate::participant::data_fabric::DataTime::from_reference(self.clock.now(now));
+        let data_time =
+            crate::participant::data_fabric::DataTime::from_reference(self.clock.now(now));
         sink.set_clock(data_time, Some(self.clock.snapshot()));
         let mut tcp = None;
         match self.connection.poll(now, &mut sink) {

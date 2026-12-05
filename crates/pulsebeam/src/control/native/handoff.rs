@@ -1,5 +1,10 @@
 use core::num::NonZeroUsize;
-use std::sync::atomic::Ordering;
+use std::{
+    future::Future,
+    pin::pin,
+    sync::atomic::Ordering,
+    task::{Context, Poll},
+};
 
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
@@ -15,8 +20,7 @@ const FACTS: usize = 256;
 const COMMANDS: usize = 32;
 const READY: u8 = 1;
 const FAILED: u8 = 2;
-const ENDPOINT_READY: u8 = 4;
-const EXECUTION_STOPPED: u8 = 8;
+const EXECUTION_STOPPED: u8 = 4;
 
 pub(crate) fn describe_metrics() {
     metrics::describe_counter!(
@@ -132,6 +136,7 @@ pub(crate) struct ControllerHandoff {
     progress: mailbox::Receiver<SignalingProgress>,
     commands: mailbox::Sender<ExecutionCommand>,
     output: mailbox::Sender<SignalingOutput>,
+    wake: mailbox::Sender<()>,
     next_input: Option<Vec<u8>>,
     next_fact: Option<Fact>,
     next_opened: Option<Opened>,
@@ -146,6 +151,7 @@ pub(crate) struct EndpointHandoff {
     progress: mailbox::Sender<SignalingProgress>,
     commands: mailbox::Receiver<ExecutionCommand>,
     output: mailbox::Receiver<SignalingOutput>,
+    wake: Option<mailbox::Receiver<()>>,
     first_opened: Option<ChannelId>,
     next_command: Option<ExecutionCommand>,
     signal: Signal,
@@ -162,6 +168,7 @@ pub(crate) fn pair(
     let (commands_tx, commands_rx) =
         mailbox::bounded(const { NonZeroUsize::new(COMMANDS).unwrap() });
     let (output_tx, output_rx) = mailbox::bounded(NonZeroUsize::MIN);
+    let (wake_tx, wake_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let signal = Signal::new(Readiness {
         state: 0.into(),
         connection,
@@ -174,6 +181,7 @@ pub(crate) fn pair(
         progress: progress_rx,
         commands: commands_tx,
         output: output_tx,
+        wake: wake_tx,
         next_input: None,
         next_fact: None,
         next_opened: None,
@@ -187,6 +195,7 @@ pub(crate) fn pair(
         progress: progress_tx,
         commands: commands_rx,
         output: output_rx,
+        wake: Some(wake_rx),
         first_opened: None,
         next_command: None,
         signal,
@@ -203,15 +212,15 @@ impl ControllerHandoff {
 
     pub(crate) fn stop(&self) {
         self.signal.fail();
+        self.wake_endpoint();
     }
 
     pub(crate) fn schedule(&self) -> bool {
         self.signal.notify()
     }
 
-    // One metadata-only shard wake may be outstanding, including in controller egress.
     pub(crate) fn wake_endpoint(&self) -> bool {
-        self.signal.state.fetch_or(ENDPOINT_READY, Ordering::AcqRel) & ENDPOINT_READY == 0
+        self.wake.try_send(()).is_ok()
     }
 
     pub(crate) fn input(&mut self) -> Option<Vec<u8>> {
@@ -300,10 +309,23 @@ impl std::fmt::Debug for EndpointHandoff {
 }
 
 impl EndpointHandoff {
-    pub(crate) fn acknowledge_wakeup(&self) {
-        self.signal
-            .state
-            .fetch_and(!ENDPOINT_READY, Ordering::AcqRel);
+    pub(crate) fn take_wakeup(&mut self) -> Option<mailbox::Receiver<()>> {
+        self.wake.take()
+    }
+
+    pub(crate) fn poll_wakeup(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(wake) = &mut self.wake else {
+            return false;
+        };
+        let ready = pin!(wake.recv()).poll(cx);
+        match ready {
+            Poll::Ready(Some(())) => true,
+            Poll::Ready(None) => {
+                self.wake = None;
+                false
+            }
+            Poll::Pending => false,
+        }
     }
 
     pub(crate) fn execution_stopped(&self) -> bool {

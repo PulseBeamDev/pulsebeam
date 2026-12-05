@@ -109,7 +109,7 @@ impl StateProtocolHandler {
         self.model.close(reason)
     }
 
-    pub(in crate::control) fn service_terminal(&mut self) -> Result<bool, InputError> {
+    pub(in crate::control) fn service_terminal(&mut self) -> Result<(), InputError> {
         if self.handoff.failed() {
             return Err(OutputError::InvalidObservation.into());
         }
@@ -133,7 +133,7 @@ impl StateProtocolHandler {
             if !self.handoff.rearm_for(false) {
                 return Err(OutputError::Capacity.into());
             }
-            return Ok(false);
+            return Ok(());
         }
         self.model.poll()?;
         let mut wake = false;
@@ -146,10 +146,12 @@ impl StateProtocolHandler {
         if !self.handoff.rearm_for(false) {
             return Err(OutputError::Capacity.into());
         }
-        Ok(wake && self.handoff.wake_endpoint())
+        if wake {
+            self.handoff.wake_endpoint();
+        }
+        Ok(())
     }
 
-    // Returns whether a coalesced endpoint wake is needed. Queue admission is not execution.
     pub(in crate::control) fn service<'a>(
         &mut self,
         unix_now: u64,
@@ -165,7 +167,7 @@ impl StateProtocolHandler {
             SubscriptionSelector,
             Option<NamedTrack>,
         ) -> Option<SelectorPage>,
-    ) -> Result<bool, InputError> {
+    ) -> Result<(), InputError> {
         if self.handoff.failed() {
             return Err(OutputError::InvalidObservation.into());
         }
@@ -273,7 +275,10 @@ impl StateProtocolHandler {
         {
             return Err(OutputError::Capacity.into());
         }
-        Ok(wake && self.handoff.wake_endpoint())
+        if wake {
+            self.handoff.wake_endpoint();
+        }
+        Ok(())
     }
 }
 

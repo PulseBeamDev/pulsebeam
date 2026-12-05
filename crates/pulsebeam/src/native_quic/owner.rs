@@ -90,11 +90,12 @@ pub(crate) struct Channels {
     pub binding: AssociationBinding,
     pub frontier: OutputFrontier,
     pub redeeming: Redemption,
-    pub activation: mailbox::Sender<()>,
+    pub activation: mailbox::Sender<mailbox::Receiver<()>>,
 }
 
 pub(crate) struct Owner {
-    activation: mailbox::Receiver<()>,
+    activation: mailbox::Receiver<mailbox::Receiver<()>>,
+    signaling_ready: Option<mailbox::Receiver<()>>,
     handle: ConnectionHandle,
     aliases: Aliases,
     home: ShardId,
@@ -149,6 +150,7 @@ impl Owner {
             },
             Self {
                 activation,
+                signaling_ready: None,
                 handle,
                 aliases,
                 home,
@@ -354,15 +356,29 @@ impl RunnableService for Owner {
         if let Some(response) = response {
             self.response = Some(response);
         }
-        let control_work = !self.active
-            && match pin!(self.activation.recv()).poll(cx) {
-                Poll::Ready(Some(())) => {
+        let control_work = if let Some(ready) = &mut self.signaling_ready {
+            let ready = pin!(ready.recv()).poll(cx);
+            match ready {
+                Poll::Ready(Some(())) => true,
+                Poll::Ready(None) => {
+                    self.signaling_ready = None;
+                    false
+                }
+                Poll::Pending => false,
+            }
+        } else if !self.active {
+            match pin!(self.activation.recv()).poll(cx) {
+                Poll::Ready(Some(ready)) => {
+                    self.signaling_ready = Some(ready);
                     self.active = true;
                     true
                 }
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Pending => false,
-            };
+            }
+        } else {
+            false
+        };
         let transport_now = std::time::Instant::now();
         let runtime_now = Instant::now();
         // The runtime timer and the QUIC clock can disagree in simulation.

@@ -133,7 +133,6 @@ struct InstallIdentity {
 enum Control {
     Authorization(Option<Lease>),
     PublicationCutoff { reference: u64, success: bool },
-    NativeReady,
 }
 
 pub(super) struct Installed {
@@ -503,10 +502,6 @@ impl QuicShard {
         )
     }
 
-    pub fn native_ready(&mut self, connection: ConnectionId) -> bool {
-        self.queue_control(connection, Control::NativeReady)
-    }
-
     fn queue_control(&mut self, connection: ConnectionId, control: Control) -> bool {
         let Some(link) = self
             .connections
@@ -858,7 +853,6 @@ impl Installed {
             Control::PublicationCutoff { reference, success } => {
                 self.publication_cutoff_result(reference, success)
             }
-            Control::NativeReady => self.handoff.acknowledge_wakeup(),
         }
     }
 

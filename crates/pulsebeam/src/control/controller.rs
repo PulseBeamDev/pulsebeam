@@ -6145,7 +6145,7 @@ mod replacement_tests {
                 )
                 .unwrap();
             let initial = endpoint.output().expect("initial session output in flight");
-            endpoint.acknowledge_wakeup();
+            assert_eq!(endpoint.take_wakeup().unwrap().try_recv(), Ok(()));
             actor.native_connections.insert(
                 old,
                 NativeService {

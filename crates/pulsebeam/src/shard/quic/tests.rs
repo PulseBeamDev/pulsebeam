@@ -72,8 +72,10 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         expiry: AuthorizationExpiry::from_unix_seconds(100),
         revision: 1,
     };
-    let (old_control, old_handoff) = handoff::pair(old_connection, ready.clone());
-    let (live_control, live_handoff) = handoff::pair(live_connection, ready);
+    let (old_control, mut old_handoff) = handoff::pair(old_connection, ready.clone());
+    let (live_control, mut live_handoff) = handoff::pair(live_connection, ready);
+    let mut old_wake = old_handoff.take_wakeup().unwrap();
+    let mut live_wake = live_handoff.take_wakeup().unwrap();
     let installation = |connection, transport, endpoint| {
         let mut installed = Installed::new(
             connection,
@@ -145,7 +147,8 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         1
     );
 
-    assert!(!quic.native_ready(old_connection));
+    assert_eq!(old_wake.try_recv(), Ok(()));
+    assert!(old_control.wake_endpoint());
     assert!(!quic.authorization_result(old_connection, 2, Some(200)));
     assert!(!quic.publication_cutoff_result(old_connection, 1, true));
     quic.retire(old_connection, old_transport);
@@ -157,7 +160,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     assert_eq!(live.renewal.as_ref().unwrap().result, None);
     assert!(!live.handoff.execution_stopped());
 
-    assert!(quic.native_ready(live_connection));
+    assert_eq!(live_wake.try_recv(), Ok(()));
     assert!(live_control.wake_endpoint());
     let old_authority = OutputAuthority {
         revision: 1,

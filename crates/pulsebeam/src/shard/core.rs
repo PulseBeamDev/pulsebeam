@@ -7319,9 +7319,6 @@ impl ShardExecution {
                 }
             }
 
-            ShardCommand::NativeReady { connection_id } => {
-                self.dispatch_rtc_control(connection_id, ParticipantInput::NativeReady);
-            }
             ShardCommand::PublicationCutoffResult {
                 connection_id,
                 reference,

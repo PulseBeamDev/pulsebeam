@@ -167,9 +167,6 @@ pub(crate) enum ShardCommand {
     ActivatePreparedRtc {
         target: RtcPredecessor,
     },
-    NativeReady {
-        connection_id: crate::entity::ConnectionId,
-    },
     PublicationCutoffResult {
         connection_id: crate::entity::ConnectionId,
         reference: u64,
@@ -588,11 +585,6 @@ impl ShardWorker {
                 {
                     self.core.update_quic_grant(connection_id, revision, expiry);
                 }
-                ShardCommand::NativeReady { connection_id }
-                    if self
-                        .quic
-                        .as_mut()
-                        .is_some_and(|quic| quic.native_ready(connection_id)) => {}
                 cmd => {
                     let _ = self.core.on_command(cmd);
                 }

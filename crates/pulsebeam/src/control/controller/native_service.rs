@@ -484,7 +484,7 @@ impl ControllerActor<'_> {
                     },
                 )
             }) {
-            Ok(wake) => {
+            Ok(()) => {
                 self.catalog.sync(
                     connection,
                     participant,
@@ -524,9 +524,6 @@ impl ControllerActor<'_> {
                         deadline,
                     },
                 );
-                if wake {
-                    self.wake_native_endpoint(connection);
-                }
             }
             Err(error) => {
                 if matches!(
@@ -543,13 +540,6 @@ impl ControllerActor<'_> {
                 self.source_watches.remove_connection(connection);
                 self.remove_incarnation(participant, connection);
             }
-        }
-    }
-
-    fn wake_native_endpoint(&mut self, connection_id: ConnectionId) {
-        if let Some((_, meta)) = self.core.registry.get_connection(connection_id) {
-            self.command_backlog
-                .push_back((meta.shard_id, ShardCommand::NativeReady { connection_id }));
         }
     }
 
@@ -613,15 +603,6 @@ impl ControllerActor<'_> {
             self.retire_participant_transport(retiring.handler.participant, &retiring.meta);
             return;
         }
-        if matches!(result, Ok(true)) {
-            // Wake terminal output by the retained location, even after registry removal.
-            self.command_backlog.push_back((
-                retiring.meta.shard_id,
-                ShardCommand::NativeReady {
-                    connection_id: connection,
-                },
-            ));
-        }
         self.retiring_native.insert(connection, retiring);
     }
 
@@ -637,7 +618,6 @@ impl ControllerActor<'_> {
         if result.is_err() || !native.handoff.schedule() {
             tracing::warn!(?result, connection_id = %connection, "native controller observation failed");
             native.handoff.stop();
-            let wake = native.handoff.wake_endpoint();
             if let Some(deadline) = service.deadline.take() {
                 self.native_deadlines.remove(&(deadline, connection));
             }
@@ -645,9 +625,6 @@ impl ControllerActor<'_> {
             let deadline = pulsebeam_runtime::time::Instant::now();
             service.deadline = Some(deadline);
             self.native_deadlines.insert((deadline, connection));
-            if wake {
-                self.wake_native_endpoint(connection);
-            }
         }
     }
 

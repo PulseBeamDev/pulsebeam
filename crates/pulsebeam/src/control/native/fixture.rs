@@ -173,7 +173,7 @@ impl NativeControl {
         reason: pulsebeam_proto::state::CloseReason,
     ) -> Result<(), InputError> {
         self.handler.close(reason)?;
-        self.handler.service_terminal().map(|_| ())
+        self.handler.service_terminal()
     }
 
     pub(crate) fn service<'a>(
@@ -194,34 +194,32 @@ impl NativeControl {
             .unwrap()
             .as_secs();
         let publishers = &self.publishers;
-        self.handler
-            .service(
-                now,
-                &self.data_branches,
-                |id| {
-                    let track = source(id)?;
-                    Some(ResolvedSource {
-                        track,
-                        publisher: publishers.get(&track.meta().origin)?,
-                    })
-                },
-                |_, id| {
-                    let track = source(id)?;
-                    Some(ResolvedSource {
-                        track,
-                        publisher: publishers.get(&track.meta().origin)?,
-                    })
-                },
-                |address| {
-                    let track = lookup(address)?;
-                    Some(ResolvedSource {
-                        track,
-                        publisher: &track.meta().origin,
-                    })
-                },
-                |_, _, _, _| None,
-            )
-            .map(|_| ())
+        self.handler.service(
+            now,
+            &self.data_branches,
+            |id| {
+                let track = source(id)?;
+                Some(ResolvedSource {
+                    track,
+                    publisher: publishers.get(&track.meta().origin)?,
+                })
+            },
+            |_, id| {
+                let track = source(id)?;
+                Some(ResolvedSource {
+                    track,
+                    publisher: publishers.get(&track.meta().origin)?,
+                })
+            },
+            |address| {
+                let track = lookup(address)?;
+                Some(ResolvedSource {
+                    track,
+                    publisher: &track.meta().origin,
+                })
+            },
+            |_, _, _, _| None,
+        )
     }
 }
 
