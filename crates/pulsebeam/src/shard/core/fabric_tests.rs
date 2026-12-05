@@ -1,5 +1,4 @@
 use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Header, Profile};
-use pulsebeam_fabric::media::worker::WorkerMedia;
 
 use super::*;
 use crate::link::WanDelivery;
