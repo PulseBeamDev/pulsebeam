@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use pulsebeam_agent_quic::{
@@ -268,7 +268,6 @@ impl Installed {
         association: NonZeroU64,
         action: ExecutionAction,
         core: &mut ShardCore,
-        events: &mut VecDeque<ShardEvent>,
     ) -> bool {
         let fact = match action {
             ExecutionAction::Prepare { work, resource } => {
@@ -278,14 +277,12 @@ impl Installed {
                 {
                     let result = match resource {
                         PreparedResource::Publication(Publication::Data(plan)) => {
-                            self.prepare_publisher(association, work, *plan, core, events)
+                            self.prepare_publisher(association, work, *plan, core)
                         }
                         PreparedResource::Publication(Publication::QuicRtp(plan)) => {
-                            self.prepare_rtp_publisher(association, work, *plan, core, events)
+                            self.prepare_rtp_publisher(association, work, *plan, core)
                         }
-                        PreparedResource::Receiver(plan) => {
-                            self.prepare_receiver(work, plan, core, events)
-                        }
+                        PreparedResource::Receiver(plan) => self.prepare_receiver(work, plan, core),
                         _ => Err(ExecutionFailureKind::Unsupported.into()),
                     };
                     Fact::Completion(ExecutionCompletion {
@@ -309,7 +306,7 @@ impl Installed {
                 }
             }
             ExecutionAction::Retire(scope) => {
-                match self.retire_receiver(scope, core, events) {
+                match self.retire_receiver(scope, core) {
                     Some(super::receivers::ReceiverRetirement::Stale) => return true,
                     Some(super::receivers::ReceiverRetirement::Removed) => {
                         return self
@@ -331,7 +328,7 @@ impl Installed {
                     if previous.rtp.is_some() {
                         core.set_quic_media_enabled(previous.source, association, false);
                     }
-                    events.push_back(ShardEvent::OwnedTrackUnpublished {
+                    core.emit_topology(ShardEvent::OwnedTrackUnpublished {
                         meta,
                         reference: scope.binding,
                     });
@@ -354,7 +351,6 @@ impl Installed {
         work: Preparation,
         plan: DataPublication,
         core: &mut ShardCore,
-        events: &mut VecDeque<ShardEvent>,
     ) -> Result<ResourceExecution, ExecutionFailure> {
         let room = self
             .scope
@@ -434,7 +430,7 @@ impl Installed {
             plan.capture_clock,
             binding.record_dd,
         );
-        events.push_back(ShardEvent::TrackPublished(track.clone()));
+        core.emit_topology(ShardEvent::TrackPublished(track.clone()));
         let execution = PublicationExecution {
             track,
             data_v1_source: Some(incarnation),
@@ -463,7 +459,6 @@ impl Installed {
         work: Preparation,
         plan: QuicRtpPublication,
         core: &mut ShardCore,
-        events: &mut VecDeque<ShardEvent>,
     ) -> Result<ResourceExecution, ExecutionFailure> {
         use crate::{entity::TrackKind, route::fabric::RtpSourceEncoding, track::AudioTrack};
         let kind = match plan.kind {
@@ -562,8 +557,8 @@ impl Installed {
             track
         };
         core.attach_quic_spatial_monitor(source, &track);
-        events.push_back(ShardEvent::TrackPublished(track.clone()));
-        events.push_back(ShardEvent::LocalFabricRtpSourceReady {
+        core.emit_topology(ShardEvent::TrackPublished(track.clone()));
+        core.emit_topology(ShardEvent::LocalFabricRtpSourceReady {
             meta,
             encoding,
             incarnation,

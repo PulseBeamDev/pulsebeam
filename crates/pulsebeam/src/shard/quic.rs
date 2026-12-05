@@ -527,12 +527,7 @@ impl QuicShard {
         }
     }
 
-    pub fn poll(
-        &mut self,
-        now: Instant,
-        events: &mut VecDeque<ShardEvent>,
-        core: &mut super::core::ShardCore,
-    ) -> std::io::Result<()> {
+    pub fn poll(&mut self, now: Instant, core: &mut super::core::ShardCore) -> std::io::Result<()> {
         self.collect_starts();
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
@@ -542,7 +537,7 @@ impl QuicShard {
                 break;
             };
             let handle = retired.handle();
-            self.closed(handle, events, core);
+            self.closed(handle, core);
             self.unlink(handle);
         }
         for _ in 0..POLL_BUDGET {
@@ -552,7 +547,7 @@ impl QuicShard {
             match work {
                 owner::FabricRequest::Install(install) => self.install(core, *install),
                 owner::FabricRequest::Application(work) => {
-                    self.service_fabric(now, events, core, work)?;
+                    self.service_fabric(now, core, work)?;
                 }
             }
         }
@@ -565,7 +560,6 @@ impl QuicShard {
     fn service_fabric(
         &mut self,
         now: Instant,
-        events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
         owner::FabricWork {
             handle,
@@ -629,7 +623,6 @@ impl QuicShard {
                         response,
                         stream: input,
                     },
-                    events,
                     core,
                     &mut output,
                 ) {
@@ -707,12 +700,7 @@ impl QuicShard {
         }
     }
 
-    fn closed(
-        &mut self,
-        handle: ConnectionHandle,
-        events: &mut VecDeque<ShardEvent>,
-        core: &mut super::core::ShardCore,
-    ) {
+    fn closed(&mut self, handle: ConnectionHandle, core: &mut super::core::ShardCore) {
         let Some(link) = self.links.get_mut(&handle) else {
             return;
         };
@@ -731,7 +719,7 @@ impl QuicShard {
         }
         core.retire_quic_owner(identity.connection, identity.transport, handle);
         if link.retirement.is_none() {
-            events.push_back(ShardEvent::ParticipantClosed {
+            core.emit_topology(ShardEvent::ParticipantClosed {
                 participant: identity.participant,
                 connection_id: identity.connection,
             });
@@ -866,7 +854,6 @@ impl Installed {
             response,
             stream: input,
         }: ApplicationInput<'_>,
-        events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
         output: &mut ApplicationOutput,
     ) -> Result<bool, ()> {
@@ -898,7 +885,7 @@ impl Installed {
         }
         if let Some(command) = self.handoff.command() {
             self.ingress_changed = true;
-            if !self.execute(serial, command.into_action(), core, events) {
+            if !self.execute(serial, command.into_action(), core) {
                 return Err(());
             }
         }
@@ -936,7 +923,7 @@ impl Installed {
                     result: None,
                     staged: false,
                 });
-                events.push_back(ShardEvent::RenewAuthorization {
+                core.emit_topology(ShardEvent::RenewAuthorization {
                     participant: self.participant,
                     connection_id: self.connection,
                     request: revision,

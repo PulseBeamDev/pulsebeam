@@ -7,20 +7,30 @@ use std::{
 
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
-    rt::{RunnableJoin, RunnableJoins, UdpDrainObserver},
-    sync::{CancellationToken, oneshot},
+    rt::{RunnableJoin, RunnableJoins, RunnableRegistrar, UdpDrainObserver, UdpWritePort},
+    sync::{CancellationToken, oneshot, watch},
     task::JoinSet,
 };
 
 use crate::{
+    clock::reference::Snapshot,
     control::controller::SignalingProtocol,
     entity::ConnectionId,
+    ice_aliases::{Addressed, Target},
     ice_tcp::{WriterRetirement, WriterRetirementWake},
+    route::NodeTransportAddress,
     shard::events::ParticipantBinding,
+    socket_ingress::SocketAddress,
 };
 
 use super::{
-    owner::{RtcActivation, RtcMessage, RtcOwnerEvent, RtcStart},
+    ConnectionConfig,
+    batcher::Handoff,
+    media_authority::MediaAuthority,
+    owner::{
+        RtcActivation, RtcAdmission, RtcLink, RtcMessage, RtcOwnerEvent, RtcRegistration, RtcStart,
+        WhepOutput,
+    },
     rtc_install,
 };
 
@@ -77,7 +87,18 @@ impl Drain {
     }
 }
 
+pub(crate) struct Attached {
+    pub(crate) link: RtcLink,
+    pub(crate) authority: MediaAuthority,
+    pub(crate) whep: Option<WhepOutput>,
+}
+
 pub(crate) struct Residence {
+    registrar: RunnableRegistrar,
+    worker: usize,
+    udp: Option<UdpWritePort<Handoff>>,
+    clock: watch::Receiver<Snapshot>,
+    installs: rtc_install::Resident,
     starts: mailbox::Sender<PendingStart>,
     drains: mailbox::Sender<Drain>,
     notices: mailbox::Sender<RtcMessage>,
@@ -85,11 +106,76 @@ pub(crate) struct Residence {
 }
 
 impl Residence {
-    pub(crate) fn notice_sender(&self) -> mailbox::Sender<RtcMessage> {
-        self.notices.clone()
+    fn registration(
+        &self,
+        who: ParticipantBinding,
+        transport: NodeTransportAddress,
+        port: SocketAddress,
+    ) -> RtcRegistration {
+        RtcRegistration {
+            who,
+            ingress: Addressed {
+                target: Target {
+                    address: transport,
+                    connection: who.connection_id,
+                },
+                port,
+            },
+            clock: self.clock.clone(),
+            output: self.notices.clone(),
+            udp_port: self.udp.clone(),
+        }
     }
 
-    pub(crate) fn start(
+    pub(crate) fn attach(
+        &self,
+        who: ParticipantBinding,
+        transport: NodeTransportAddress,
+        ingress: SocketAddress,
+        config: ConnectionConfig,
+        installed: oneshot::Sender<rtc_install::Receipt>,
+    ) -> io::Result<Attached> {
+        let profile = config.profile;
+        let RtcAdmission {
+            link,
+            start,
+            authority,
+            whep,
+        } = RtcLink::register(
+            &self.registrar,
+            self.worker,
+            self.registration(who, transport, ingress),
+            config,
+        )?;
+        if !self.start(who, start, profile, installed) {
+            link.stop();
+            return Err(io::Error::other("RTC activation monitor is unavailable"));
+        }
+        Ok(Attached {
+            link,
+            authority,
+            whep,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_fixture(
+        &self,
+        who: ParticipantBinding,
+        transport: NodeTransportAddress,
+        ingress: SocketAddress,
+        take: impl FnOnce(usize) -> Option<(super::Connection, MediaAuthority)>,
+    ) -> io::Result<(RtcLink, RtcStart, MediaAuthority)> {
+        RtcLink::register_with(
+            &self.registrar,
+            self.worker,
+            &mut None,
+            self.registration(who, transport, ingress),
+            take,
+        )
+    }
+
+    fn start(
         &self,
         who: ParticipantBinding,
         start: RtcStart,
@@ -123,7 +209,19 @@ impl Residence {
     }
 
     pub(crate) async fn readable(&mut self) -> bool {
-        self.events.readable().await
+        pulsebeam_runtime::select! {
+            true = self.events.readable() => true,
+            true = self.installs.readable() => true,
+            else => false,
+        }
+    }
+
+    pub(crate) fn take_install(&mut self) -> Option<rtc_install::Offer> {
+        self.installs.take()
+    }
+
+    pub(crate) fn activation_released(&mut self) -> bool {
+        self.installs.activated()
     }
 
     pub(crate) fn take(&mut self) -> Option<RtcMessage> {
@@ -137,12 +235,24 @@ pub(crate) struct Monitor {
     notices: mailbox::Sender<RtcMessage>,
 }
 
-pub(crate) fn channel() -> (Residence, Monitor) {
+pub(crate) fn channel(
+    registrar: RunnableRegistrar,
+    worker: usize,
+    udp: Option<UdpWritePort<Handoff>>,
+    clock: watch::Receiver<Snapshot>,
+) -> (rtc_install::Port, Residence, Monitor) {
+    let (port, installs) = rtc_install::rendezvous();
     let (starts, requests) = mailbox::bounded(LIFETIME_CAPACITY);
     let (drains, drain_requests) = mailbox::bounded(LIFETIME_CAPACITY);
     let (notices, events) = mailbox::bounded(EVENT_CAPACITY);
     (
+        port,
         Residence {
+            registrar,
+            worker,
+            udp,
+            clock,
+            installs,
             starts,
             drains,
             notices: notices.clone(),

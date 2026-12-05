@@ -1,6 +1,5 @@
 use pulsebeam_runtime::rt::{ManagedIo, Service};
 use std::{
-    collections::VecDeque,
     future::Future,
     task::{Context, Poll},
 };
@@ -208,11 +207,10 @@ pub(crate) struct ShardWorker {
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
     quic: Option<super::quic::QuicShard>,
     fabric_owner: super::fabric_owner::FabricOwnerReceiver,
-    rtc_installs: Option<crate::participant::rtc_install::Resident>,
     wan_receive: crate::link::receive::ReceivePort,
     clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     event_tx: mailbox::Sender<ShardEventMessage>,
-    shard_event_backlog: VecDeque<ShardEvent>,
+    retry_event: Option<ShardEvent>,
     shard_id: ShardId,
     health_metrics: ShardHealthMetrics,
     #[allow(
@@ -277,11 +275,7 @@ impl Service for ShardWorker {
             self.observe_health(previous_busy);
             self.tick(at)?;
             if let Some(quic) = &mut self.quic {
-                quic.poll(
-                    Instant::now(),
-                    &mut self.shard_event_backlog,
-                    &mut self.core,
-                )?;
+                quic.poll(Instant::now(), &mut self.core)?;
             }
             self.flush_shard_events()
         });
@@ -329,11 +323,10 @@ impl ShardWorker {
             core,
             quic: None,
             fabric_owner,
-            rtc_installs: None,
             wan_receive,
             clock_rx,
             event_tx,
-            shard_event_backlog: VecDeque::new(),
+            retry_event: None,
             shard_id,
             health_metrics,
             recorder,
@@ -345,18 +338,8 @@ impl ShardWorker {
         }
     }
 
-    pub(crate) fn enable_rtc(
-        &mut self,
-        installs: crate::participant::rtc_install::Resident,
-        residence: crate::participant::lifetimes::Residence,
-        writer: pulsebeam_runtime::rt::UdpWritePort<crate::participant::batcher::Handoff>,
-        registrar: pulsebeam_runtime::rt::RunnableRegistrar,
-        worker: usize,
-        clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
-    ) {
-        self.rtc_installs = Some(installs);
-        self.core
-            .enable_registered_rtc(registrar, worker, Some(writer), clock, residence);
+    pub(crate) fn enable_rtc(&mut self, residence: crate::participant::lifetimes::Residence) {
+        self.core.enable_registered_rtc(residence);
     }
 
     pub(crate) fn enable_quic(&mut self, quic: super::quic::QuicShard) {
@@ -412,12 +395,11 @@ impl ShardWorker {
     }
 
     async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> Result<(), ShardError> {
-        if !self.shard_event_backlog.is_empty() || self.core.has_pending_events() {
+        if self.retry_event.is_some() || self.core.has_pending_events() {
             return Ok(());
         }
         let deadline = self.next_wait_deadline();
         let quic_enabled = self.quic.is_some();
-        let rtc_enabled = self.rtc_installs.is_some();
 
         // Block until at least one source is ready.
         let clock_changed = {
@@ -425,12 +407,6 @@ impl ShardWorker {
                 biased;
                 true = self.core.update_readable() => false,
                 true = self.fabric_owner.readable() => false,
-                true = async {
-                    match &mut self.rtc_installs {
-                        Some(port) => port.readable().await,
-                        None => false,
-                    }
-                }, if rtc_enabled => false,
                 Ok(()) = self.clock_rx.changed() => true,
                 () = std::future::poll_fn(|cx| self.media_ready.poll_readable(cx)) => false,
                 () = std::future::poll_fn(|cx| self.media_feedback.poll_readable(cx)) => false,
@@ -457,9 +433,7 @@ impl ShardWorker {
                 .set_global_clock(self.clock_rx.borrow_and_update().clone());
         }
         // phase 1: input
-        if let Some(installs) = &mut self.rtc_installs {
-            self.core.drain_rtc_installs(installs);
-        }
+        self.core.apply_rtc_bindings();
         let quic = &mut self.quic;
         if self.core.apply_updates_with_retirement(
             SHARD_UPDATE_OP_BUDGET,
@@ -508,8 +482,8 @@ impl ShardWorker {
     fn flush_shard_events(&mut self) -> Result<(), ShardError> {
         for _ in 0..SHARD_EVENT_BUDGET {
             let event = self
-                .shard_event_backlog
-                .pop_front()
+                .retry_event
+                .take()
                 .or_else(|| self.core.pop_shard_event());
             let Some(event) = event else {
                 break;
@@ -521,13 +495,13 @@ impl ShardWorker {
                     return Err(ShardError::ManagerDisconnected);
                 }
                 Err(mailbox::TrySendError::Full(ev)) => {
-                    self.shard_event_backlog.push_front(ev.1);
+                    self.retry_event = Some(ev.1);
                     break;
                 }
             }
         }
 
-        if !self.shard_event_backlog.is_empty() || self.core.has_pending_events() {
+        if self.retry_event.is_some() || self.core.has_pending_events() {
             self.tick_budget_hit("shard_events");
         }
 

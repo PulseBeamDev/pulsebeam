@@ -57,9 +57,10 @@ async fn check_local_publication_feedback_owner() {
         pulsebeam_clock::time::GlobalInstant::from_nanos(1_700_000_000_000_000),
     );
     let (_clock_tx, clock_rx) = pulsebeam_runtime::sync::watch::channel(clock.snapshot().clone());
-    let (residence, monitor) = crate::participant::lifetimes::channel();
+    let (_admissions, residence, monitor) =
+        crate::participant::lifetimes::channel(executor.runnable_registrar(), 0, None, clock_rx);
     let _lifetime = pulsebeam_runtime::task::spawn(monitor.run(CancellationToken::new()));
-    core.enable_registered_rtc(executor.runnable_registrar(), 0, None, clock_rx, residence);
+    core.enable_registered_rtc(residence);
     let (replacement, _, _) = participant(&mut core.execution, 2, "replacement");
     let publisher = ConnectionId::new();
     let transport = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
@@ -106,31 +107,20 @@ async fn check_local_publication_feedback_owner() {
     let owner = who.handle;
     let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
     let mut publication = None;
-    let (link, start, authority) = RtcLink::register_with(
-        &path.registrar,
-        path.worker,
-        &mut None,
-        RtcRegistration {
+    let (link, start, authority) = path
+        .residence
+        .register_fixture(
             who,
-            ingress: crate::ice_aliases::Addressed {
-                target: crate::ice_aliases::Target {
-                    address: transport,
-                    connection: publisher,
-                },
-                port: crate::socket_ingress::SocketAddress::prepare(NonZeroUsize::MIN).unwrap(),
+            transport,
+            crate::socket_ingress::SocketAddress::prepare(NonZeroUsize::MIN).unwrap(),
+            |_| {
+                let mut connection = crate::participant::Connection::new(config, transport, 1);
+                publication = connection.activate_sdp_sender_fixture(mid);
+                let authority = connection.acquire_rtc_authority()?;
+                Some((connection, authority))
             },
-            clock: path.clock.clone(),
-            output: path.residence.notice_sender(),
-            udp_port: None,
-        },
-        |_| {
-            let mut connection = crate::participant::Connection::new(config, transport, 1);
-            publication = connection.activate_sdp_sender_fixture(mid);
-            let authority = connection.acquire_rtc_authority()?;
-            Some((connection, authority))
-        },
-    )
-    .unwrap();
+        )
+        .unwrap();
     let resident = link.resident_id;
     let (mut join, started) = start.confirm().await;
     started.unwrap();

@@ -1088,9 +1088,10 @@ impl NodeBuilder {
             } else {
                 None
             };
-            let rtc_admission = socket_output.as_ref().map(|_| {
-                let (port, installs) = crate::participant::rtc_install::rendezvous();
-                let (residence, monitor) = crate::participant::lifetimes::channel();
+            let rtc_admission = socket_output.as_ref().map(|output| {
+                let (port, residence, monitor) = crate::participant::lifetimes::channel(
+                    rtc_registrar.clone(), worker, Some(output.writer.clone()), rtc_clock,
+                );
                 let stop = service_shutdown.child_token();
                 let node_shutdown = shutdown.clone();
                 control_tasks.spawn(async move {
@@ -1100,9 +1101,8 @@ impl NodeBuilder {
                     }
                 });
                 rtc_installs.push(port);
-                (installs, residence)
+                residence
             });
-            let rtc_registrar = rtc_registrar.clone();
             let (publish_worker, attached_worker) = pulsebeam_runtime::sync::oneshot::channel();
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             let (record, residence) = if admission_placement.is_some() {
@@ -1137,8 +1137,8 @@ impl NodeBuilder {
                         let socket_service = socket_output.as_ref().map(|output| output.service);
                         let _ = record.send((shard_id.index(), worker, socket_service));
                     }
-                    if let Some((output, (installs, residence))) = socket_output.zip(rtc_admission) {
-                        shard.enable_rtc(installs, residence, output.writer, rtc_registrar, worker, rtc_clock);
+                    if let Some(residence) = rtc_admission {
+                        shard.enable_rtc(residence);
                     }
                     let _ = publish_worker.send(worker);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard))

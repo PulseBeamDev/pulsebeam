@@ -879,24 +879,6 @@ impl ParticipantRegistry {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn take_rtc_for_registration(
-        &mut self,
-        handle: ParticipantHandle,
-    ) -> Option<Connection> {
-        let owner = self.participants.get_mut(handle)?;
-        let ShardOwner::Rtc(meta) = &**owner else {
-            return None;
-        };
-        let binding = meta.binding;
-        let ShardOwner::Rtc(meta) =
-            std::mem::replace(&mut **owner, ShardOwner::RegisteredRtc(binding.into()))
-        else {
-            return None;
-        };
-        Some(meta.connection)
-    }
-
     pub(super) fn resolve_rtc(
         &self,
         connection: ConnectionId,

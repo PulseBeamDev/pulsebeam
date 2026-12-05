@@ -80,6 +80,8 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("JoinSet<StartedRtc>", resident)
         self.assertNotIn("WriterRetirementWake", resident)
         self.assertNotIn("poll_disposition", resident)
+        self.assertNotIn("RtcLink::register", resident)
+        self.assertNotIn("rtc_install::Resident", (shard / "worker.rs").read_text())
 
     def test_socket_classification_uses_exact_runtime_recipients(self):
         source = CRATES / "pulsebeam" / "src"
@@ -104,6 +106,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("link.receive(packet)", native)
         self.assertNotIn("RunnableJoins", native)
         self.assertNotIn("poll_disposition", native)
+        self.assertNotIn("VecDeque<ShardEvent>", native + worker)
         self.assertIn("self.lifetimes.track(handle, join, output)", bootstrap)
         self.assertIn("resolve_addressed(self.cluster_id, self.node_id, packet)", tcp)
         self.assertNotIn("SocketInbox", classifier + worker)
@@ -185,7 +188,9 @@ class RuntimeBoundaryTests(unittest.TestCase):
         native_output = (source.parent / "native_quic/output.rs").read_text()
         worker = (source / "worker.rs").read_text()
         self.assertIn("turn.poll_submit(io, cx)", rtc)
-        self.assertIn("RtcLink::register(", core)
+        registration = (source.parent / "participant/lifetimes.rs").read_text()
+        self.assertIn(".attach(who, transport, port, config, installed)", core)
+        self.assertIn("RtcLink::register(", registration)
         self.assertIn("try_register_reserved(reserved", rtc)
         self.assertIn("self.output.poll_settle(&mut self.port, io, cx)", native_owner)
         self.assertNotIn("ServerAssociation", native)

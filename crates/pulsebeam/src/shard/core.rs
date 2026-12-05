@@ -40,9 +40,9 @@ use crate::{
 use super::worker::ShardEvent;
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
-    RtcAdmission, RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage,
-    RtcOwnerEvent, RtcRegistration, RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer,
-    RtpVideoSelection, WanDownshiftProbe, WanDownshiftResult, WhepOutput,
+    RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage, RtcOwnerEvent,
+    RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer, RtpVideoSelection, WanDownshiftProbe,
+    WanDownshiftResult, WhepOutput,
     sources::{
         RtpOwnerEvent, RtpPublicationInstall, RtpPublicationInstalled, RtpSourceHandles,
         RtpSourceInstall,
@@ -362,14 +362,10 @@ type InlineUdpSubmit<'a> = dyn FnMut(
     + 'a;
 
 struct RegisteredRtcPath {
-    registrar: pulsebeam_runtime::rt::RunnableRegistrar,
-    worker: usize,
-    clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     residence: crate::participant::lifetimes::Residence,
     lost_owner: Option<crate::entity::ConnectionId>,
     owners: RegisteredRtcOwners,
     retiring: VecDeque<(ParticipantHandle, TransportCutoffTarget)>,
-    udp_port: Option<pulsebeam_runtime::rt::UdpWritePort<Handoff>>,
     output_drain: RtcDrain,
 }
 
@@ -743,21 +739,13 @@ impl ShardCore {
 
     pub(super) fn enable_registered_rtc(
         &mut self,
-        registrar: pulsebeam_runtime::rt::RunnableRegistrar,
-        worker: usize,
-        udp_port: Option<pulsebeam_runtime::rt::UdpWritePort<Handoff>>,
-        clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
         residence: crate::participant::lifetimes::Residence,
     ) {
         self.execution.registered_rtc_path = Some(Box::new(RegisteredRtcPath {
-            registrar,
-            worker,
-            clock,
             residence,
             lost_owner: None,
             owners: SecondaryMap::new(),
             retiring: VecDeque::new(),
-            udp_port,
             output_drain: RtcDrain::Unscheduled,
         }));
     }
@@ -1720,14 +1708,37 @@ impl ShardCore {
         }
     }
 
+    pub(super) fn apply_rtc_bindings(&mut self) -> usize {
+        let Some(path) = self.execution.registered_rtc_path.as_deref_mut() else {
+            return 0;
+        };
+        let released = path.residence.activation_released();
+        self.drain_rtc_bindings(released, |core| {
+            core.execution
+                .registered_rtc_path
+                .as_deref_mut()?
+                .residence
+                .take_install()
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn drain_rtc_installs(&mut self, installs: &mut rtc_install::Resident) -> usize {
-        let activated = if installs.activated() {
+        self.drain_rtc_bindings(installs.activated(), |_| installs.take())
+    }
+
+    fn drain_rtc_bindings(
+        &mut self,
+        released: bool,
+        mut take: impl FnMut(&mut Self) -> Option<rtc_install::Offer>,
+    ) -> usize {
+        let activated = if released {
             self.activate_released_rtc()
         } else {
             0
         };
         for progressed in activated..rtc_install::PENDING_LIMIT {
-            let Some(offer) = installs.take() else {
+            let Some(offer) = take(self) else {
                 return progressed;
             };
             self.prepare_rtc(offer);
@@ -1876,6 +1887,10 @@ impl ShardCore {
 
     pub(crate) fn has_pending_events(&self) -> bool {
         self.execution.has_pending_events()
+    }
+
+    pub(super) fn emit_topology(&mut self, event: ShardEvent) {
+        self.execution.pipeline.push_shard_event(event);
     }
 
     pub(crate) fn pop_shard_event(&mut self) -> Option<ShardEvent> {
@@ -7380,39 +7395,17 @@ impl ShardExecution {
         let Some(who) = self.registry.reserve_rtc(&config, transport) else {
             return false;
         };
-        let profile = config.profile;
-        let Ok(RtcAdmission {
+        let Ok(crate::participant::lifetimes::Attached {
             link,
-            start,
             authority,
             whep,
-        }) = RtcLink::register(
-            &path.registrar,
-            path.worker,
-            RtcRegistration {
-                who,
-                ingress: crate::ice_aliases::Addressed {
-                    target: crate::ice_aliases::Target {
-                        address: transport,
-                        connection: who.connection_id,
-                    },
-                    port,
-                },
-                clock: path.clock.clone(),
-                output: path.residence.notice_sender(),
-                udp_port: path.udp_port.clone(),
-            },
-            config,
-        )
+        }) = path
+            .residence
+            .attach(who, transport, port, config, installed)
         else {
             self.registry.remove(who.connection_id, transport);
             return false;
         };
-        if !path.residence.start(who, start, profile, installed) {
-            link.stop();
-            self.registry.remove(who.connection_id, transport);
-            return false;
-        }
         self.registry
             .grant_rtc_data_io(who.handle, authority.clone());
         path.owners.insert(
@@ -8404,15 +8397,14 @@ mod wrong_owner_tests {
         );
         let (_clock_tx, clock_rx) =
             pulsebeam_runtime::sync::watch::channel(clock.snapshot().clone());
-        let (residence, monitor) = crate::participant::lifetimes::channel();
-        let _lifetime = pulsebeam_runtime::task::spawn(monitor.run(CancellationToken::new()));
-        core.enable_registered_rtc(
+        let (admissions, residence, monitor) = crate::participant::lifetimes::channel(
             executor.runnable_registrar(),
             0,
-            Some(port),
+            Some(port.clone()),
             clock_rx,
-            residence,
         );
+        let _lifetime = pulsebeam_runtime::task::spawn(monitor.run(CancellationToken::new()));
+        core.enable_registered_rtc(residence);
         let participant = crate::entity::fixture_participant_id();
         let scope = crate::entity::ProjectRoomKey::fixture(
             crate::entity::RoomId::new("registered-replace").unwrap(),
@@ -8430,56 +8422,22 @@ mod wrong_owner_tests {
         };
         let previous = crate::entity::ConnectionId::new();
         let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
-        let previous_config = config(previous);
-        let previous_profile = previous_config.profile;
-        assert!(core.execution.add_participant(address, previous_config));
-        let registry = &mut core.execution.registry;
-        let handle = registry.resolve_connection(previous).unwrap();
-        let who = crate::shard::events::ParticipantBinding {
-            participant_id: participant,
-            connection_id: previous,
-            handle,
-        };
-        let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
         use crate::socket_ingress::{SocketAddress, SocketInput};
         let ingress = SocketAddress::prepare(NonZeroUsize::MIN).unwrap();
-        let (link, start, authority) = RtcLink::register_with(
-            &path.registrar,
-            path.worker,
-            &mut None,
-            RtcRegistration {
-                who,
-                ingress: crate::ice_aliases::Addressed {
-                    target: crate::ice_aliases::Target {
-                        address,
-                        connection: previous,
-                    },
-                    port: ingress.clone(),
-                },
-                clock: path.clock.clone(),
-                output: path.residence.notice_sender(),
-                udp_port: path.udp_port.clone(),
-            },
-            |_| {
-                let authority = registry.resolve_mut(handle)?.acquire_rtc_authority()?;
-                Some((registry.take_rtc_for_registration(handle)?, authority))
-            },
-        )
-        .unwrap();
-        let resident_id = link.resident_id;
         let (installed, started) = oneshot::channel();
-        assert!(
-            path.residence
-                .start(who, start, previous_profile, installed)
-        );
-        path.owners.insert(
-            handle,
-            RegisteredRtc::new(who, address, link, authority, None),
-        );
-        assert_eq!(
-            wait_installed(&mut core, started).await,
-            (previous, address, Some(resident_id))
-        );
+        assert!(core.execution.admit_rtc(PendingRtcInstall {
+            transport: address,
+            ingress: Some(ingress.clone()),
+            config: config(previous),
+            installed,
+        }));
+        let handle = core
+            .execution
+            .registry
+            .resolve_connection(previous)
+            .unwrap();
+        assert!(matches!(wait_installed(&mut core, started).await,
+            (connection, installed_at, Some(_)) if (connection, installed_at) == (previous, address)));
 
         // The RTC service acknowledges adoption directly, while this shard is not polled.
         use crate::ice_tcp::{TcpIngress, TcpPacket, fixture};
@@ -8533,16 +8491,12 @@ mod wrong_owner_tests {
         let handoff = UdpHandoff { permit, ticket };
         let mut batch = Box::new(GsoSendBatch::preallocated());
         assert!(batch.append_from(&mut queue));
-        let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
-        let (turn, receipt) = path
-            .udp_port
-            .as_ref()
-            .unwrap()
+        let (turn, receipt) = port
             .prepare(batch, move |check| check == permit)
             .ok()
             .unwrap();
-        let mut origin = path
-            .registrar
+        let mut origin = executor
+            .runnable_registrar()
             .try_register_on(1, ProtectedProducer(turn))
             .unwrap()
             .into_join();
@@ -8551,7 +8505,11 @@ mod wrong_owner_tests {
             .unwrap()
             .unwrap();
         let observer = receipt.observer();
-        path.owners[handle]
+        core.execution
+            .registered_rtc_path
+            .as_deref()
+            .unwrap()
+            .owners[handle]
             .link
             .track_udp_fixture(handoff, observer.clone());
 
@@ -8559,8 +8517,7 @@ mod wrong_owner_tests {
         let next_address = NodeTransportAddress::new(TransportRoute::new(shard, 2), 1);
         let (ack, mut prepared) = oneshot::channel();
         let (applied, mut installed) = oneshot::channel();
-        let (port, mut resident) = rtc_install::rendezvous();
-        let activation = port
+        let activation = admissions
             .offer(
                 rtc_install::Request {
                     transport: next_address,
@@ -8574,8 +8531,8 @@ mod wrong_owner_tests {
                 true,
             )
             .unwrap();
-        assert!(resident.readable().await);
-        assert_eq!(core.drain_rtc_installs(&mut resident), 1);
+        assert!(core.update_readable().await);
+        assert_eq!(core.apply_rtc_bindings(), 1);
         assert_eq!(prepared.try_recv(), Ok(true));
         writer.stage_participant_retirement(
             1,
@@ -8670,7 +8627,7 @@ mod wrong_owner_tests {
         let parked = Arc::new(WakeFlag::default());
         let waker = Waker::from(parked.clone());
         assert!(
-            std::pin::pin!(resident.readable())
+            std::pin::pin!(core.update_readable())
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
@@ -8679,8 +8636,8 @@ mod wrong_owner_tests {
             parked.0.load(Ordering::Relaxed),
             "release must wake a parked shard turn"
         );
-        assert!(resident.readable().await);
-        assert_eq!(core.drain_rtc_installs(&mut resident), 1);
+        assert!(core.update_readable().await);
+        assert_eq!(core.apply_rtc_bindings(), 1);
         let installed = wait_installed(&mut core, installed).await;
         assert!(
             matches!(installed, (id, address, Some(_)) if (id, address) == (next, next_address))

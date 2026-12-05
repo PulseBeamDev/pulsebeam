@@ -229,6 +229,7 @@ py_test(
         "//crates/pulsebeam:src/native_quic/bootstrap/service.rs",
         "//crates/pulsebeam:src/native_quic/output.rs",
         "//crates/pulsebeam:src/node.rs",
+        "//crates/pulsebeam:src/participant/lifetimes.rs",
         "//crates/pulsebeam:src/participant/owner.rs",
         "//crates/pulsebeam:src/route/fabric.rs",
         "//crates/pulsebeam:src/shard/core.rs",

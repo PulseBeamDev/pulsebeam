@@ -257,8 +257,7 @@ async fn check_exact_quic_retirement() {
         },
     }));
     assert!(queued.is_ok());
-    let mut events = VecDeque::new();
-    quic.poll(Instant::now(), &mut events, &mut core).unwrap();
+    quic.poll(Instant::now(), &mut core).unwrap();
     assert!(quic.links.contains_key(&handle));
     assert_eq!(apply(&mut core, &mut quic), 0);
     assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));
@@ -285,7 +284,7 @@ async fn check_exact_quic_retirement() {
     )
     .await
     .unwrap();
-    quic.poll(Instant::now(), &mut events, &mut core).unwrap();
+    quic.poll(Instant::now(), &mut core).unwrap();
     assert_eq!(apply(&mut core, &mut quic), 0);
     assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 
@@ -299,11 +298,11 @@ async fn check_exact_quic_retirement() {
     std::future::poll_fn(|cx| Poll::Ready(associations.poll(cx)))
         .await
         .unwrap();
-    quic.poll(Instant::now(), &mut events, &mut core).unwrap();
+    quic.poll(Instant::now(), &mut core).unwrap();
     assert_eq!(apply(&mut core, &mut quic), 0);
     assert_eq!(cutoff.try_recv(), Ok(target));
     assert!(
-        events.is_empty(),
+        core.pop_shard_event().is_none(),
         "requested retirement must not emit an unsolicited close"
     );
     assert!(core.register_quic_owner(successor, next_transport, handle, grant));
@@ -397,8 +396,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
             resident,
         )
     };
-    let mut events = VecDeque::new();
-    let mut install = |quic: &mut QuicShard, core: &mut ShardCore, offered_bootstrap| {
+    let install = |quic: &mut QuicShard, core: &mut ShardCore, offered_bootstrap| {
         let (control, endpoint) = handoff::pair(live_connection, ready.clone());
         let (ack, mut receipt) = oneshot::channel();
         assert!(
@@ -416,7 +414,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
             .is_ok()
         );
         assert!(receipt.try_recv().is_err());
-        quic.poll(now, &mut events, core).unwrap();
+        quic.poll(now, core).unwrap();
         (receipt.try_recv().unwrap(), control)
     };
     let (link, departed) = redeeming_link();
@@ -458,13 +456,13 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
 
     // A delayed close for the old QUIC handle runs after its route slot has
     // been used again. It emits the old identity and must leave the new owner.
-    quic.closed(old_handle, &mut events, &mut core);
+    quic.closed(old_handle, &mut core);
     assert!(
-        matches!(events.pop_front(), Some(ShardEvent::ParticipantClosed {
+        matches!(core.pop_shard_event(), Some(ShardEvent::ParticipantClosed {
         participant: closed, connection_id
     }) if closed == participant && connection_id == old_connection)
     );
-    assert!(events.is_empty());
+    assert!(core.pop_shard_event().is_none());
     assert!(
         core.current_quic_grant(old_connection, old_transport, old_serial)
             .is_none()

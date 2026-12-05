@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
@@ -869,7 +869,6 @@ impl Installed {
         work: Preparation,
         plan: ReceiverPreparation,
         core: &mut ShardCore,
-        events: &mut VecDeque<ShardEvent>,
     ) -> Result<ResourceExecution, ExecutionFailure> {
         let reference = work.reference;
         let sequence = work.scope().sequence;
@@ -1056,7 +1055,7 @@ impl Installed {
         if let Some(receiver) = core.quic_owner_handle(self.transport) {
             subscriber.reconcile_branch(reference, &mut self.subscribers.by_branch, receiver, core);
         }
-        events.push_back(ShardEvent::OwnedSubscriptionSet {
+        core.emit_topology(ShardEvent::OwnedSubscriptionSet {
             connection_id: self.connection,
             request: crate::control::topology::OwnedSubscription {
                 source_room: subscriber.source_room,
@@ -1073,7 +1072,6 @@ impl Installed {
         &mut self,
         scope: crate::participant::policy::ExecutionScope,
         core: &mut ShardCore,
-        events: &mut VecDeque<ShardEvent>,
     ) -> Option<ReceiverRetirement> {
         let subscriber = self.subscribers.owned.get(&scope.binding)?;
         if subscriber.sequence > scope.sequence {
@@ -1091,7 +1089,7 @@ impl Installed {
                 core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
             }
         }
-        events.push_back(ShardEvent::OwnedSubscriptionRemoved {
+        core.emit_topology(ShardEvent::OwnedSubscriptionRemoved {
             source_room: subscriber.source_room,
             subscriber: self.participant,
             connection_id: self.connection,
