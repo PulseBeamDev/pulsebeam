@@ -17,7 +17,7 @@ const UNIX_NS: i64 = 1_700_000_000_000_000_000;
 
 struct Node {
     discovery: Discovery,
-    clocks: pulsebeam_queue::Sender<Snapshot>,
+    clocks: pulsebeam_runtime::sync::watch::Sender<Snapshot>,
     journal: fixture::Journal,
     tree: RegionTree,
     borders: BTreeMap<Member, Border>,
@@ -34,7 +34,7 @@ impl Node {
         direct: &[NodeId],
         clock: Snapshot,
     ) -> anyhow::Result<Self> {
-        let (clock_updates, clocks) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        let (clock_updates, clock) = pulsebeam_runtime::sync::watch::channel(clock);
         let mut tree = tree.clone();
         tree.begin_boot_admission(local)?;
         Ok(Self {
@@ -47,7 +47,6 @@ impl Node {
                 key,
                 direct.iter().copied().collect(),
                 clock,
-                clocks,
                 port,
             ),
             clocks: clock_updates,
@@ -284,7 +283,8 @@ async fn learns_a_non_neighbor_through_borders_and_fences_its_prior_boot() -> an
     // A fresh clock alone does not reinstate a withdrawn observation.
     sleep(REPORT).await;
     let recovered = snapshot::<{ UNIX_NS + 6_000_000_000 }>().await?;
-    assert!(a.clocks.try_send(recovered).is_ok());
+    assert!(a.clocks.send(clock.clone()).is_ok());
+    assert!(a.clocks.send(recovered).is_ok());
     a.check_report(true, false)?;
     assert_eq!(a.tree.current_member(east), None);
     let wall = a.discovery.time_floor_ms;
@@ -336,7 +336,7 @@ async fn learns_a_non_neighbor_through_borders_and_fences_its_prior_boot() -> an
     // A newer qualified snapshot does not extend the signed lifetime either.
     sleep(Duration::from_millis(VALID_FOR_MS)).await;
     let expired = snapshot::<{ UNIX_NS + 19_000_000_000 }>().await?;
-    assert!(a.clocks.try_send(expired).is_ok());
+    assert!(a.clocks.send(expired).is_ok());
     a.check_report(true, false)?;
     assert_eq!(a.tree.current_member(east), None);
     assert_eq!(a.tree.region(member(hub)), Some("hub"));

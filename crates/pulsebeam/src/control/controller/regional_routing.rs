@@ -931,8 +931,7 @@ impl super::PeerNetwork {
         epoch: [u8; 16],
         key: ApiSigningKey,
         direct: BTreeSet<NodeId>,
-        clock: Snapshot,
-        clocks: pulsebeam_queue::Receiver<Snapshot>,
+        clock: pulsebeam_runtime::sync::watch::Receiver<Snapshot>,
         port: DiscoveryPort,
     ) -> anyhow::Result<()> {
         let routing = self
@@ -957,7 +956,6 @@ impl super::PeerNetwork {
             key,
             direct,
             clock,
-            clocks,
             port,
         ));
         Ok(())

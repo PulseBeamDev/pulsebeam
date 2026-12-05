@@ -549,11 +549,7 @@ impl ClockService {
         self.latest.subscribe()
     }
 
-    pub(crate) async fn run(
-        mut self,
-        senders: Vec<pulsebeam_queue::Sender<Snapshot>>,
-        shutdown: CancellationToken,
-    ) {
+    pub(crate) async fn run(mut self, shutdown: CancellationToken) {
         let mut timer = interval(SAMPLE_INTERVAL);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut next_policy = Instant::now();
@@ -579,9 +575,6 @@ impl ClockService {
                     };
                     self.authority.refresh(Instant::now(), replacement, sample);
                     self.latest.send_replace(self.snapshot());
-                    for sender in &senders {
-                        let _ = sender.try_send(self.snapshot());
-                    }
                 }
             }
         }

@@ -255,7 +255,7 @@ pub(crate) struct ShardWorker {
     quic: Option<super::quic::QuicShard>,
     command_rx: mailbox::Receiver<ShardCommand>,
     fabric_owner: super::fabric_owner::FabricOwnerReceiver,
-    clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
+    clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     event_tx: mailbox::Sender<ShardEventMessage>,
     shard_event_backlog: VecDeque<ShardEvent>,
     frame_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
@@ -363,8 +363,7 @@ impl ShardWorker {
         clock_origin: Instant,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
         wall: WallAnchor,
-        global_clock: crate::clock::reference::Snapshot,
-        clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
+        mut clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
         media: pulsebeam_fabric::media::worker::WorkerMedia,
     ) -> Self {
         let mut core = ShardCore::with_media(
@@ -375,7 +374,7 @@ impl ShardWorker {
             update_rx,
             media,
         );
-        core.set_global_clock(global_clock);
+        core.set_global_clock(clock_rx.borrow_and_update().clone());
         let recorder = ShardRecorder::shared();
         metrics::with_local_recorder(&*recorder, describe_shard_metrics);
         let health_metrics = ShardHealthMetrics::register(&recorder);
@@ -479,7 +478,9 @@ impl ShardWorker {
             biased;
             true = self.core.update_readable() => {}
             true = self.fabric_owner.readable() => {}
-            true = self.clock_rx.readable() => {}
+            Ok(()) = self.clock_rx.changed() => {
+                self.core.set_global_clock(self.clock_rx.borrow_and_update().clone());
+            }
             () = std::future::poll_fn(|cx| self.media_ready.poll_readable(cx)) => {}
             () = std::future::poll_fn(|cx| self.media_feedback.poll_readable(cx)) => {}
             () = async {
@@ -496,8 +497,9 @@ impl ShardWorker {
 
     fn tick(&mut self, at: pulsebeam_runtime::net::ReceiveTime) -> std::io::Result<()> {
         let now = self.core.observe_execution_time(at).monotonic;
-        if let Ok(snapshot) = self.clock_rx.try_recv() {
-            self.core.set_global_clock(snapshot);
+        if self.clock_rx.has_changed().unwrap_or(false) {
+            self.core
+                .set_global_clock(self.clock_rx.borrow_and_update().clone());
         }
         if let Some(quic) = &mut self.quic {
             quic.collect_starts();
