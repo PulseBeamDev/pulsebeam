@@ -370,12 +370,12 @@ fn negotiated_fabric_link_preserves_full_images_through_rekey_and_path_shrink() 
     let (port, mut rx) = pair.b.create_port().unwrap();
     assert_eq!(
         pair.b
-            .stage_fabric_receive(pair.bid, 3, &[(port, DeliveryTag(91))], |_| true),
+            .stage_fabric_receive(pair.bid, &[(port, DeliveryTag(91))], |_| true),
         Err(BindError::UnsupportedProfile)
     );
     assert_eq!(
         pair.a
-            .bind_fabric_send(pair.aid, NodeRouteKey::from_bytes([1, 3, 0, 0]))
+            .bind_fabric_send(pair.aid, NodeRouteKey::from_bytes([1, 0, 0, 0]))
             .unwrap_err(),
         BindError::UnsupportedProfile
     );
@@ -388,7 +388,7 @@ fn negotiated_fabric_link_preserves_full_images_through_rekey_and_path_shrink() 
     );
     let (binding, key) = pair
         .b
-        .stage_fabric_receive(pair.bid, 3, &[(port, DeliveryTag(91))], |_| true)
+        .stage_fabric_receive(pair.bid, &[(port, DeliveryTag(91))], |_| true)
         .unwrap();
     pair.b.activate_fabric_receive(binding).unwrap();
     let (_, tx) = pair.a.bind_fabric_send(pair.aid, key).unwrap();
@@ -479,12 +479,11 @@ fn fabric_route_cutoff_fences_all_queued_members_and_reuse_changes_generation() 
         .b
         .stage_fabric_receive(
             pair.bid,
-            9,
             &[(left, DeliveryTag(1)), (right, DeliveryTag(2))],
             |packet| matches!(packet, Packet::Wire(image) if image.len() == 24),
         )
         .unwrap();
-    assert_eq!(key.to_bytes(), [1, 9, 0, 0]);
+    assert_eq!(key.to_bytes(), [1, 0, 0, 0]);
     let (_, tx) = pair
         .a
         .bind_send(Destination::Network {
@@ -529,16 +528,16 @@ fn fabric_route_cutoff_fences_all_queued_members_and_reuse_changes_generation() 
 
     let (_, other) = pair
         .b
-        .stage_fabric_receive(pair.bid, 9, &[(right, DeliveryTag(3))], |_| true)
+        .stage_fabric_receive(pair.bid, &[(right, DeliveryTag(3))], |_| true)
         .unwrap();
-    assert_eq!(other.to_bytes(), [1, 9, 0, 1]);
+    assert_eq!(other.to_bytes(), [1, 0, 0, 1]);
     pair.ticks.fetch_add(2_000_000_000, Ordering::Relaxed);
     let (successor, replacement) = pair
         .b
-        .stage_fabric_receive(pair.bid, 9, &[(right, DeliveryTag(4))], |_| true)
+        .stage_fabric_receive(pair.bid, &[(right, DeliveryTag(4))], |_| true)
         .unwrap();
     pair.b.activate_fabric_receive(successor).unwrap();
-    assert_eq!(replacement.to_bytes(), [2, 9, 0, 0]);
+    assert_eq!(replacement.to_bytes(), [2, 0, 0, 0]);
     let (_, fresh) = pair
         .a
         .bind_send(Destination::Network {
@@ -546,15 +545,43 @@ fn fabric_route_cutoff_fences_all_queued_members_and_reuse_changes_generation() 
             address: replacement,
         })
         .unwrap();
+    let stale_before = pair.bd.health().stale;
     tx.try_send(image(), LinkTime(u64::MAX)).unwrap();
+    for _ in 0..20 {
+        pair.step();
+    }
+    assert_eq!(pair.bd.take_unknown_label(), Some(key));
+
+    // The retired key differs in generation. Change each remaining byte of
+    // the replacement in isolation to check that none are ignored on ingress.
+    for byte in 1..4 {
+        let mut bytes = replacement.to_bytes();
+        bytes[byte] ^= 1;
+        let unmatched = NodeRouteKey::from_bytes(bytes);
+        let (_, tx) = pair.a.bind_fabric_send(pair.aid, unmatched).unwrap();
+        tx.try_send(image(), LinkTime(u64::MAX)).unwrap();
+        for _ in 0..20 {
+            pair.step();
+        }
+        assert_eq!(pair.bd.take_unknown_label(), Some(unmatched));
+    }
+    assert_eq!(pair.bd.health().stale, stale_before + 4);
+
     fresh.try_send(image(), LinkTime(u64::MAX)).unwrap();
-    for _ in 0..100 {
+    for _ in 0..20 {
         pair.step();
     }
     let mut received = Vec::new();
     assert_eq!(right_rx.try_recv_batch(&mut received, 2), 1);
     assert_eq!(received[0].tag, DeliveryTag(4));
-    assert!(pair.bd.health().stale > 0);
+    assert_eq!(
+        received[0].fabric,
+        Some(FabricIngress {
+            association: pair.bid,
+            key: replacement,
+            purpose: FabricPurpose::Live,
+        })
+    );
 }
 
 #[test]
@@ -777,7 +804,7 @@ fn control_lane_case(profile: Option<FabricPath>) {
     let (media, packet) = if profile.is_some() {
         let (binding, key) = pair
             .b
-            .stage_fabric_receive(pair.bid, 3, &[(port, DeliveryTag(7))], |_| true)
+            .stage_fabric_receive(pair.bid, &[(port, DeliveryTag(7))], |_| true)
             .unwrap();
         pair.b.activate_fabric_receive(binding).unwrap();
         let mut packet = [0; 24];
@@ -852,7 +879,7 @@ fn association_replacement_reuses_pinned_identities_but_not_bindings_or_queued_p
     let (port, mut rx) = pair.b.create_port().unwrap();
     assert_eq!(
         pair.b
-            .stage_fabric_receive(pair.bid, 3, &[(port, DeliveryTag(1))], |_| true),
+            .stage_fabric_receive(pair.bid, &[(port, DeliveryTag(1))], |_| true),
         Err(BindError::UnsupportedProfile)
     );
     let (_, key) = pair
@@ -869,7 +896,7 @@ fn association_replacement_reuses_pinned_identities_but_not_bindings_or_queued_p
     pair.connect();
     assert_eq!(
         pair.a
-            .bind_fabric_send(pair.aid, NodeRouteKey::from_bytes([1, 3, 0, 0]))
+            .bind_fabric_send(pair.aid, NodeRouteKey::from_bytes([1, 0, 0, 0]))
             .unwrap_err(),
         BindError::UnsupportedProfile
     );
@@ -974,7 +1001,7 @@ fn fabric_restart_reuses_route_label_but_never_admits_old_association_work() {
         pair.connect();
         let (binding, key) = pair
             .b
-            .stage_fabric_receive(pair.bid, 3, &[(port, tag)], |_| true)
+            .stage_fabric_receive(pair.bid, &[(port, tag)], |_| true)
             .unwrap();
         pair.b.activate_fabric_receive(binding).unwrap();
         let (_, tx) = pair
@@ -1032,19 +1059,20 @@ fn protected_repair_label_has_one_destination_and_cannot_compile_as_live() {
     pair.connect();
     let (live_port, mut live) = pair.b.create_port().unwrap();
     let (repair_port, mut repair) = pair.b.create_port().unwrap();
-    let (live_binding, _) = pair
+    let (live_binding, live_key) = pair
         .b
-        .stage_fabric_receive(pair.bid, 3, &[(live_port, DeliveryTag(1))], |_| true)
+        .stage_fabric_receive(pair.bid, &[(live_port, DeliveryTag(1))], |_| true)
         .unwrap();
     let (repair_binding, key) = pair
         .b
         .stage_fabric_repair_receive(
             pair.bid,
-            3,
             (repair_port, DeliveryTag(2)),
             |packet| matches!(packet, Packet::Wire(bytes) if bytes.get(1) == Some(&0xe3)),
         )
         .unwrap();
+    assert_eq!(live_key.to_bytes(), [1, 0, 0, 0]);
+    assert_eq!(key.to_bytes(), [1, 0, 0, 1]);
     pair.b.activate_fabric_receive(live_binding).unwrap();
     pair.b.activate_fabric_receive(repair_binding).unwrap();
     assert_eq!(
@@ -1068,6 +1096,8 @@ fn protected_repair_label_has_one_destination_and_cannot_compile_as_live() {
     let (_, tx) = pair.a.bind_fabric_send(pair.aid, key).unwrap();
     let mut image = vec![0; 64];
     image[0] = 0x80;
+    tx.try_send(Packet::Wire(image.clone().into()), LinkTime(u64::MAX))
+        .unwrap();
     image[1] = 0xe3;
     tx.try_send(Packet::Wire(image.into()), LinkTime(u64::MAX))
         .unwrap();
@@ -1075,6 +1105,8 @@ fn protected_repair_label_has_one_destination_and_cannot_compile_as_live() {
         pair.step();
     }
     let mut out = Vec::new();
+    assert_eq!(pair.bd.health().received, 2);
+    assert_eq!(pair.bd.health().invalid, 1);
     assert_eq!(live.try_recv_batch(&mut out, 2), 0);
     assert_eq!(repair.try_recv_batch(&mut out, 2), 1);
     assert_eq!(out[0].tag, DeliveryTag(2));
@@ -1101,11 +1133,11 @@ fn relay_cutoff_cancels_protected_output_at_either_binding() {
         let (output_port, mut output) = pair.b.create_port().unwrap();
         let (input, _) = pair
             .a
-            .stage_fabric_receive(pair.aid, 0, &[(input_port, DeliveryTag(1))], |_| true)
+            .stage_fabric_receive(pair.aid, &[(input_port, DeliveryTag(1))], |_| true)
             .unwrap();
         let (output_binding, key) = pair
             .b
-            .stage_fabric_receive(pair.bid, 1, &[(output_port, DeliveryTag(2))], |_| true)
+            .stage_fabric_receive(pair.bid, &[(output_port, DeliveryTag(2))], |_| true)
             .unwrap();
         pair.b.activate_fabric_receive(output_binding).unwrap();
         assert_eq!(

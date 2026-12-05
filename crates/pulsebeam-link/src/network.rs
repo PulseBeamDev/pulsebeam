@@ -238,7 +238,6 @@ pub(crate) struct ReceiveBinding<P> {
 type FabricAdmission<P> = Box<dyn Fn(&P) -> bool + Send + Sync>;
 
 struct FabricStage<P> {
-    shard: u8,
     purpose: FabricPurpose,
     admits: FabricAdmission<P>,
 }
@@ -508,19 +507,17 @@ impl<P: Clone + Send + 'static> LinkControl<P> {
         self.bind_receive_mode(from, None, destinations)
     }
 
-    /// Reserve a key and bind an immutable policy and exact fanout. The caller
-    /// installs the key at every child before explicitly activating it here.
+    /// Reserve an association-local key and bind an immutable policy and exact
+    /// fanout. The caller installs the key at every child before activating it.
     pub fn stage_fabric_receive(
         &mut self,
         from: NetworkId,
-        shard: u8,
         destinations: &[(PortId, DeliveryTag)],
         admits: impl Fn(&P) -> bool + Send + Sync + 'static,
     ) -> Result<(BindingId, NodeRouteKey), BindError> {
         self.bind_receive_mode(
             from,
             Some(FabricStage {
-                shard,
                 purpose: FabricPurpose::Live,
                 admits: Box::new(admits),
             }),
@@ -533,14 +530,12 @@ impl<P: Clone + Send + 'static> LinkControl<P> {
     pub fn stage_fabric_repair_receive(
         &mut self,
         from: NetworkId,
-        shard: u8,
         destination: (PortId, DeliveryTag),
         admits: impl Fn(&P) -> bool + Send + Sync + 'static,
     ) -> Result<(BindingId, NodeRouteKey), BindError> {
         self.bind_receive_mode(
             from,
             Some(FabricStage {
-                shard,
                 purpose: FabricPurpose::RepairOnly,
                 admits: Box::new(admits),
             }),
@@ -605,7 +600,7 @@ impl<P: Clone + Send + 'static> LinkControl<P> {
                     .ok_or(BindError::UnsupportedProfile)?;
                 let commands = &entry.commands;
                 return keys
-                    .install(now, stage.shard, |key| {
+                    .install(now, |key| {
                         commands
                             .try_send(ReceiveBinding {
                                 key,

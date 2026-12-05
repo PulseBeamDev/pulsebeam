@@ -438,6 +438,8 @@ impl<P: Clone + Send + 'static> NetworkDriver<P> {
             health.invalid = health.invalid.saturating_add(1);
             return;
         };
+        // The association's route table matches the whole wire key, including
+        // the reserved byte. Do not normalize it to the locally minted form.
         let Some(binding) = routes.get(&label) else {
             health.stale = health.stale.saturating_add(1);
             unknown_label.get_or_insert(label);
