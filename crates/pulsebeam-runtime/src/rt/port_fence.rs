@@ -6,9 +6,11 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use pulsebeam_queue::{Receiver, Sender, TryRecvError, TrySendError};
+
 use crate::sync::Mutex;
 
-use super::migration_ownership::{MoveStamp, matches_move};
+use super::migration_ownership::{MoveStamp, in_frozen_frontier, matches_move};
 
 /// Registration for producer lifetimes that may retain work outside a runnable.
 /// Data queues keep their own capacity and receipts. This fence accounts only
@@ -42,17 +44,35 @@ struct Producer {
 
 struct Frontier {
     last_accepted: u64,
-    ack: Option<u64>,
+    unsettled: usize,
 }
 
 impl RunnablePorts {
-    pub(super) fn new(capacity: NonZeroUsize) -> Self {
+    pub fn new(capacity: NonZeroUsize) -> Self {
         Self(Arc::new(Mutex::new(Ports {
             capacity: capacity.get(),
             next: 1,
             producers: HashMap::new(),
             phase: Phase::Open,
         })))
+    }
+
+    /// A resident-owned queue with an independently reserved capacity. During
+    /// a freeze the same mailbox stages arrivals, but the receiver only drains
+    /// the old frontier. The queue and staged suffix travel with the owner.
+    pub fn mailbox<T>(
+        &self,
+        capacity: NonZeroUsize,
+    ) -> io::Result<(ResidentSender<T>, ResidentReceiver<T>)> {
+        let producer = self.register(capacity)?;
+        let (send, recv) = pulsebeam_queue::bounded(capacity);
+        let receiver = ResidentReceiver {
+            producer_id: producer.id,
+            ports: self.clone(),
+            recv,
+            last_read: 0,
+        };
+        Ok((ResidentSender { producer, send }, receiver))
     }
 
     /// Register before first admission. During a freeze no new producer can
@@ -90,7 +110,7 @@ impl RunnablePorts {
                 for producer in ports.producers.values_mut() {
                     producer.frontier = Some(Frontier {
                         last_accepted: producer.accepted,
-                        ack: (producer.outstanding == 0).then_some(producer.accepted),
+                        unsettled: producer.outstanding,
                     });
                 }
                 ports.phase = Phase::Frozen { stamp, wake: None };
@@ -122,10 +142,18 @@ impl RunnablePorts {
         {
             return Err(io::Error::other("move has no acknowledged port frontier"));
         }
-        for producer in ports.producers.values_mut() {
-            producer.frontier = None;
+        ports.reopen();
+        Ok(())
+    }
+
+    pub(super) fn abort(&self, stamp: MoveStamp) -> io::Result<()> {
+        let mut ports = self.0.lock();
+        match &ports.phase {
+            Phase::Open => return Ok(()),
+            Phase::Frozen { stamp: current, .. } if matches_move(*current, stamp) => {}
+            _ => return Err(io::Error::other("port abort belongs to a different move")),
         }
-        ports.phase = Phase::Open;
+        ports.reopen();
         Ok(())
     }
 
@@ -138,13 +166,117 @@ impl RunnablePorts {
     }
 }
 
+pub struct ResidentSender<T> {
+    producer: PortProducer,
+    send: Sender<ResidentEntry<T>>,
+}
+
+pub struct ResidentReceiver<T> {
+    producer_id: u64,
+    ports: RunnablePorts,
+    recv: Receiver<ResidentEntry<T>>,
+    last_read: u64,
+}
+
+pub struct ResidentEntry<T> {
+    value: T,
+    ticket: PortTicket,
+}
+
+impl<T> ResidentEntry<T> {
+    pub fn into_parts(self) -> (T, PortTicket) {
+        (self.value, self.ticket)
+    }
+}
+
+impl<T> ResidentSender<T> {
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        let mut ports = self.producer.ports.0.lock();
+        let id = self.producer.id;
+        if matches!(ports.phase, Phase::Closed) {
+            return Err(TrySendError::Closed(value));
+        }
+        let Some(producer) = ports.producers.get_mut(&id) else {
+            return Err(TrySendError::Closed(value));
+        };
+        if producer.outstanding >= producer.capacity {
+            return Err(TrySendError::Full(value));
+        }
+        let Some(sequence) = producer.accepted.checked_add(1) else {
+            return Err(TrySendError::Closed(value));
+        };
+        let ticket = PortTicket {
+            ports: self.producer.ports.clone(),
+            id,
+            sequence,
+        };
+        match self.send.try_send(ResidentEntry { value, ticket }) {
+            Ok(()) => {
+                producer.accepted = sequence;
+                producer.outstanding += 1;
+                Ok(())
+            }
+            Err(TrySendError::Full(entry)) => Err(TrySendError::Full(entry.unaccepted())),
+            Err(TrySendError::Closed(entry)) => Err(TrySendError::Closed(entry.unaccepted())),
+        }
+    }
+
+    pub fn close(&self) {
+        self.send.close();
+    }
+}
+
+impl<T> ResidentEntry<T> {
+    fn unaccepted(mut self) -> T {
+        // A rejected queue reservation never joins the producer sequence.
+        self.ticket.sequence = 0;
+        self.value
+    }
+}
+
+impl<T> ResidentReceiver<T> {
+    fn can_read(&self) -> bool {
+        let ports = self.ports.0.lock();
+        !matches!(ports.phase, Phase::Frozen { .. })
+            || ports
+                .producers
+                .get(&self.producer_id)
+                .and_then(|producer| producer.frontier.as_ref())
+                .is_some_and(|frontier| self.last_read < frontier.last_accepted)
+    }
+
+    pub fn try_recv(&mut self) -> Result<ResidentEntry<T>, TryRecvError> {
+        if !self.can_read() {
+            return Err(TryRecvError::Empty);
+        }
+        let entry = self.recv.try_recv()?;
+        self.last_read = entry.ticket.sequence();
+        Ok(entry)
+    }
+
+    pub async fn readable(&mut self) -> bool {
+        if !self.can_read() {
+            // The runtime will poll the restored owner after thaw or commit.
+            return std::future::pending().await;
+        }
+        self.recv.readable().await
+    }
+}
+
 impl Ports {
+    fn reopen(&mut self) {
+        for producer in self.producers.values_mut() {
+            producer.frontier = None;
+        }
+        self.phase = Phase::Open;
+    }
+
     fn is_drained(&self) -> bool {
         self.producers.values().all(|producer| {
             producer
                 .frontier
                 .as_ref()
-                .is_some_and(|frontier| frontier.ack == Some(frontier.last_accepted))
+                .is_some_and(|frontier| frontier.unsettled == 0)
         })
     }
 
@@ -225,6 +357,9 @@ impl PortTicket {
 
 impl Drop for PortTicket {
     fn drop(&mut self) {
+        if self.sequence == 0 {
+            return;
+        }
         let wake = {
             let mut ports = self.ports.0.lock();
             let closed = matches!(ports.phase, Phase::Closed);
@@ -232,19 +367,18 @@ impl Drop for PortTicket {
                 crate::fatal!("admitted port ticket has no producer");
             };
             producer.outstanding -= 1;
-            if producer.outstanding != 0 {
-                return;
-            }
-            // The closed admission set and affine tickets prove every sequence
-            // through this frontier has settled, even with out-of-order receipts.
-            if let Some(frontier) = &mut producer.frontier {
-                frontier.ack = Some(frontier.last_accepted);
-            }
-            if producer.withdrawn || closed {
+            let drained = producer.frontier.as_mut().is_some_and(|frontier| {
+                if !in_frozen_frontier(self.sequence, frontier.last_accepted) {
+                    return false;
+                }
+                frontier.unsettled -= 1;
+                frontier.unsettled == 0
+            });
+            if producer.outstanding == 0 && (producer.withdrawn || closed) {
                 ports.producers.remove(&self.id);
             }
             match &mut ports.phase {
-                Phase::Frozen { wake, .. } => wake.take(),
+                Phase::Frozen { wake, .. } if drained => wake.take(),
                 _ => None,
             }
         };
@@ -252,4 +386,50 @@ impl Drop for PortTicket {
             wake.wake();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn mailbox_carries_staged_suffix_across_abort_and_same_generation_retry() {
+    let ports = RunnablePorts::new(NonZeroUsize::new(2).unwrap());
+    let (send, mut recv) = ports.mailbox(NonZeroUsize::new(2).unwrap()).unwrap();
+    let mut writer = ports.register(NonZeroUsize::MIN).unwrap();
+    let write = writer.admit().unwrap();
+    let first = MoveStamp {
+        id: 1,
+        source: 0,
+        destination: 1,
+        previous: 0,
+        generation: 1,
+        attempt: 1,
+    };
+    let cx = Context::from_waker(Waker::noop());
+    send.try_send(10).unwrap();
+    assert!(ports.poll_freeze(first, &cx).is_pending());
+    send.try_send(20).unwrap();
+    assert!(matches!(send.try_send(30), Err(TrySendError::Full(30))));
+    let (value, ticket) = recv.try_recv().unwrap().into_parts();
+    assert_eq!((value, ticket.sequence()), (10, 1));
+    assert!(matches!(recv.try_recv(), Err(TryRecvError::Empty)));
+    drop(ticket);
+    ports.abort(first).unwrap();
+
+    let retry = MoveStamp {
+        attempt: 2,
+        ..first
+    };
+    assert!(ports.poll_freeze(retry, &cx).is_pending());
+    send.try_send(30).unwrap();
+    let (value, ticket) = recv.try_recv().unwrap().into_parts();
+    assert_eq!((value, ticket.sequence()), (20, 2));
+    drop(ticket);
+    assert!(ports.resume(first).is_err());
+    assert!(ports.poll_freeze(retry, &cx).is_pending());
+    drop(write);
+    assert!(matches!(ports.poll_freeze(retry, &cx), Poll::Ready(Ok(()))));
+    assert!(matches!(recv.try_recv(), Err(TryRecvError::Empty)));
+    ports.resume(retry).unwrap();
+    let (value, ticket) = recv.try_recv().unwrap().into_parts();
+    assert_eq!((value, ticket.sequence()), (30, 3));
 }

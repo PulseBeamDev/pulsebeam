@@ -8,7 +8,10 @@ use std::{
 
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
-    rt::{PreparedUdpWrite, RunnableIo, RunnableJoin, RunnableRegistrar, RunnableService},
+    rt::{
+        PreparedUdpWrite, ResidentReceiver, ResidentSender, RunnableIo, RunnableJoin,
+        RunnablePorts, RunnableRegistrar, RunnableService,
+    },
     sync::CancellationToken,
     time::Instant,
 };
@@ -122,8 +125,8 @@ enum OutputCredit {
 }
 
 pub(super) struct RtcLink {
-    ingress: mailbox::Sender<RtcIngress>,
-    control: mailbox::Sender<RtcControl>,
+    ingress: ResidentSender<RtcIngress>,
+    control: ResidentSender<RtcControl>,
     writes: mailbox::Sender<RtcWriteResult>,
     recycle: mailbox::Sender<OutputCredit>,
     stop: CancellationToken,
@@ -140,8 +143,9 @@ impl RtcLink {
         output: mailbox::Sender<RtcMessage>,
         take: impl FnOnce() -> Option<(Connection, MediaAuthority)>,
     ) -> io::Result<(Self, RunnableJoin, MediaAuthority)> {
-        let (ingress, inbox) = mailbox::bounded(INPUT_CAPACITY);
-        let (control, commands) = mailbox::bounded(INPUT_CAPACITY);
+        let ports = RunnablePorts::new(NonZeroUsize::new(3).unwrap());
+        let (ingress, inbox) = ports.mailbox(INPUT_CAPACITY)?;
+        let (control, commands) = ports.mailbox(INPUT_CAPACITY)?;
         // RTC offers at most one protected handoff at a time.
         let (writes, write_results) = mailbox::bounded(NonZeroUsize::MIN);
         let (recycle, return_path) = mailbox::bounded(NonZeroUsize::MIN);
@@ -165,6 +169,7 @@ impl RtcLink {
                 Ok((
                     RtcOwner {
                         connection,
+                        ports,
                         inbox,
                         commands,
                         write_results,
@@ -271,8 +276,9 @@ impl RtcLink {
 
 struct RtcOwner {
     connection: Connection,
-    inbox: mailbox::Receiver<RtcIngress>,
-    commands: mailbox::Receiver<RtcControl>,
+    ports: RunnablePorts,
+    inbox: ResidentReceiver<RtcIngress>,
+    commands: ResidentReceiver<RtcControl>,
     write_results: mailbox::Receiver<RtcWriteResult>,
     return_path: mailbox::Receiver<OutputCredit>,
     output: mailbox::Sender<RtcMessage>,
@@ -305,6 +311,10 @@ impl RtcOwner {
 }
 
 impl RunnableService for RtcOwner {
+    fn resident_ports(&self) -> Option<RunnablePorts> {
+        Some(self.ports.clone())
+    }
+
     fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.stopped.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Ok(()));
@@ -348,9 +358,10 @@ impl RunnableService for RtcOwner {
             return Poll::Ready(Err(io::Error::other("RTC output slot was not returned")));
         };
         for _ in 0..INPUT_BUDGET {
-            let Ok(command) = self.commands.try_recv() else {
+            let Ok(entry) = self.commands.try_recv() else {
                 break;
             };
+            let (command, _admission) = entry.into_parts();
             match command {
                 RtcControl::Input(input) => self.connection.input(input),
                 RtcControl::Effect(effect) => {
@@ -442,9 +453,10 @@ impl RunnableService for RtcOwner {
             }
         }
         for _ in 0..INPUT_BUDGET {
-            let Ok(input) = self.inbox.try_recv() else {
+            let Ok(entry) = self.inbox.try_recv() else {
                 break;
             };
+            let (input, _admission) = entry.into_parts();
             self.connection.accept_ingress(input);
         }
         let mut sink = batch.events.participant_sink(batch.who);

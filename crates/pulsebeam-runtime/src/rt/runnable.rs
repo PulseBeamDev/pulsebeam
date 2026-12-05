@@ -12,7 +12,9 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
-use super::{RunnablePorts, managed::Transferable, migration_ownership::MoveStamp};
+use super::{
+    PortProducer, PortTicket, RunnablePorts, managed::Transferable, migration_ownership::MoveStamp,
+};
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +22,10 @@ mod tests;
 /// A bounded, independently owned driver. Accepted inputs and unfinished work
 /// belong to the runnable, not to the worker that happens to poll it.
 pub trait RunnableService: Unpin + Send + 'static {
+    fn resident_ports(&self) -> Option<RunnablePorts> {
+        None
+    }
+
     fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 }
 
@@ -32,6 +38,7 @@ pub struct RunnableIo {
     runnable_since: Option<Instant>,
     scheduling_wait: Duration,
     ports: Option<RunnablePorts>,
+    udp_writer: Option<PortProducer>,
 }
 
 impl RunnableIo {
@@ -42,6 +49,19 @@ impl RunnableIo {
         self.ports
             .get_or_insert_with(|| RunnablePorts::new(capacity))
             .clone()
+    }
+
+    pub(super) fn admit_udp_write(&mut self) -> io::Result<PortTicket> {
+        const RESIDENT_PORTS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+        if let Some(writer) = &mut self.udp_writer {
+            return writer.admit();
+        }
+        // An output owner offers the next image only after its current
+        // one settles. The physical lane, not the owner, holds this ticket.
+        let mut writer = self.ports(RESIDENT_PORTS).register(NonZeroUsize::MIN)?;
+        let ticket = writer.admit()?;
+        self.udp_writer = Some(writer);
+        Ok(ticket)
     }
 
     pub fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Option<Instant>) -> Poll<()> {
@@ -244,13 +264,21 @@ pub(super) struct RunnableTask<R> {
     completed: Option<oneshot::Sender<io::Result<()>>>,
 }
 
-impl<R> RunnableTask<R> {
+impl<R: RunnableService> RunnableTask<R> {
     pub(super) fn new(service: R) -> (Self, RunnableJoin) {
         let (completed, joined) = oneshot::channel();
+        let io = RunnableIo {
+            ports: service.resident_ports(),
+            timer: None,
+            deadline: None,
+            runnable_since: None,
+            scheduling_wait: Duration::ZERO,
+            udp_writer: None,
+        };
         (
             Self {
                 service,
-                io: RunnableIo::default(),
+                io,
                 completed: Some(completed),
             },
             RunnableJoin(joined),
@@ -279,6 +307,14 @@ impl<R: RunnableService> Transferable for RunnableTask<R> {
             .ports
             .as_ref()
             .map_or(Poll::Ready(Ok(())), |ports| ports.poll_freeze(stamp, cx))
+    }
+
+    fn abort_move(self: Pin<&mut Self>, stamp: MoveStamp) -> io::Result<()> {
+        let this = self.get_mut();
+        if let Some(ports) = &this.io.ports {
+            ports.abort(stamp)?;
+        }
+        Ok(())
     }
 
     fn detach(self: Pin<&mut Self>) -> io::Result<()> {

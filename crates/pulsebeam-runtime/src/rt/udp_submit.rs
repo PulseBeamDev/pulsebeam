@@ -11,7 +11,7 @@ use crate::{
     time::Instant,
 };
 
-use super::{ManagedIo, Service, UdpPort};
+use super::{ManagedIo, PortTicket, Service, UdpPort};
 
 /// An output capability bound to one physical socket. Co-located producers
 /// can submit synchronously; other producers use this socket's bounded lane.
@@ -73,6 +73,7 @@ struct Turn<H> {
     cutoff_wake: Pin<Box<dyn Future<Output = ()> + Send>>,
     authorized: Box<dyn FnMut(Option<H>) -> bool + Send>,
     receipt: oneshot::Sender<UdpDrainReceipt<H>>,
+    residence_ticket: Option<PortTicket>,
     submission: UdpSubmission<H>,
     wake_at: Option<Instant>,
     blocked: bool,
@@ -98,6 +99,9 @@ impl<H: Copy> Turn<H> {
 
     fn finish(self, binding: UdpBinding, via_lane: bool) {
         debug_assert!(self.batch.is_empty());
+        // Physical disposition, not receipt consumption by the potentially
+        // paused owner, advances the old residence's drain frontier.
+        drop(self.residence_ticket);
         let _ = self.receipt.send(UdpDrainReceipt {
             binding,
             via_lane,
@@ -203,14 +207,28 @@ impl<H: Copy + Send + 'static> PreparedUdpWrite<H> {
             .get_or_insert_with(|| Box::pin(self.port.queue.clone().reserve_owned()));
         let result = std::task::ready!(reservation.as_mut().poll(cx));
         self.reservation = None;
-        if let Some(mut turn) = self.turn.take() {
-            match result {
-                Ok(reservation) => {
+        match result {
+            Ok(reservation) => {
+                let ticket = match io.admit_udp_write() {
+                    Ok(ticket) => ticket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        // The move owns the admission freeze. Keep the image
+                        // with the runnable and release the uncommitted slot.
+                        return Poll::Pending;
+                    }
+                    Err(error) => return Poll::Ready(Err(error)),
+                };
+                if let Some(mut turn) = self.turn.take() {
                     turn.wake_at = Some(Instant::now());
                     turn.blocked = false;
+                    turn.residence_ticket = Some(ticket);
                     reservation.send(turn);
                 }
-                Err(_) => turn.abort(self.port.binding()),
+            }
+            Err(_) => {
+                if let Some(turn) = self.turn.take() {
+                    turn.abort(self.port.binding());
+                }
             }
         }
         let _ = io.poll_deadline(cx, None);
@@ -296,6 +314,7 @@ impl<H: Copy> UdpWritePort<H> {
             cutoff_wake,
             authorized: Box::new(authorized),
             receipt,
+            residence_ticket: None,
             submission: UdpSubmission::default(),
             wake_at: Some(Instant::now()),
             blocked: false,
@@ -357,8 +376,8 @@ mod tests {
     use crate::{
         net::{ListenerReceive, TxOffer, TxPath, TxTicket, UdpOutcome, UdpPacketQueue, UdpWindow},
         rt::{
-            DataExecutor, ExecutionConfig, ManagedService, RunnableIo, RunnableService, UdpIngress,
-            UdpPump, current_worker,
+            DataExecutor, ExecutionConfig, ManagedService, RunnableIo, RunnablePorts,
+            RunnableService, UdpIngress, UdpPump, current_worker,
         },
     };
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
@@ -385,6 +404,42 @@ mod tests {
                 let _ = blocked.send(());
             }
             result
+        }
+    }
+
+    struct MovingProducer {
+        write: Option<PreparedUdpWrite<u8>>,
+        queued: Option<oneshot::Sender<()>>,
+        next: oneshot::Receiver<PreparedUdpWrite<u8>>,
+        ports: RunnablePorts,
+    }
+
+    impl RunnableService for MovingProducer {
+        fn resident_ports(&self) -> Option<RunnablePorts> {
+            Some(self.ports.clone())
+        }
+
+        fn poll_runnable(
+            &mut self,
+            io: &mut RunnableIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            loop {
+                if self.write.is_none() {
+                    let turn = std::task::ready!(Pin::new(&mut self.next).poll(cx))
+                        .map_err(io::Error::other)?;
+                    self.write = Some(turn);
+                }
+                let write = self.write.as_mut().unwrap();
+                let worker = usize::from(self.queued.is_some());
+                assert_eq!(current_worker(), Some(worker));
+                std::task::ready!(write.poll_submit(io, cx))?;
+                self.write = None;
+                let Some(queued) = self.queued.take() else {
+                    return Poll::Ready(Ok(()));
+                };
+                let _ = queued.send(());
+            }
         }
     }
 
@@ -455,7 +510,7 @@ mod tests {
     #[tokio::test]
     async fn remote_cancel_wakes_physical_writer_and_returns_exact_drain() {
         let mut executor = DataExecutor::new(
-            ExecutionConfig::new(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN),
+            ExecutionConfig::new(NonZeroUsize::new(2).unwrap(), NonZeroUsize::new(2).unwrap()),
             CancellationToken::new(),
         )
         .await
@@ -523,15 +578,36 @@ mod tests {
         )
         .unwrap();
         let (prepared, mut pending) = remote.prepare(batch, |permit| permit == 7).ok().unwrap();
+        let ports = RunnablePorts::new(NonZeroUsize::new(2).unwrap());
+        let (queued, enqueued) = oneshot::channel();
+        let (local_write, next) = oneshot::channel();
         let mut origin = executor
             .runnable_registrar()
-            .try_register_on(1, Producer(prepared, 1, None))
-            .unwrap()
-            .into_join();
-        tokio::time::timeout(Duration::from_secs(1), origin.wait())
+            .try_register_on(
+                1,
+                MovingProducer {
+                    write: Some(prepared),
+                    queued: Some(queued),
+                    next,
+                    ports: ports.clone(),
+                },
+            )
+            .unwrap();
+        origin.wait_started().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), enqueued)
             .await
             .unwrap()
             .unwrap();
+        let migration = executor.migration_handle().unwrap();
+        let mut moved = migration.try_move_service(origin.id(), 0).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while ports.register(NonZeroUsize::MIN).is_ok() {
+                assert!(!moved.try_complete().unwrap());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(matches!(
             pending.receiver.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -597,7 +673,12 @@ mod tests {
             pending.try_receive(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
+        assert!(!moved.try_complete().unwrap());
         pending.request_cutoff();
+        tokio::time::timeout(Duration::from_secs(1), moved.wait())
+            .await
+            .unwrap()
+            .unwrap();
         let drained = tokio::time::timeout(Duration::from_secs(1), pending)
             .await
             .unwrap()
@@ -615,8 +696,30 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
 
-        let (batch, rejected) =
+        let (batch, local_ticket) =
             stage(drained.batch, source, destination, Instant::now(), false).unwrap();
+        let (turn, receipt) = remote.prepare(batch, |permit| permit == 7).ok().unwrap();
+        assert!(local_write.send(turn).is_ok());
+        let direct = tokio::time::timeout(Duration::from_secs(1), receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.binding, socket.binding());
+        assert!(!direct.via_lane);
+        assert_eq!(direct.submission.accepted, 1);
+        assert!(matches!(direct.submission.completions.as_slice(), [done]
+            if done.ticket == Some(local_ticket) && done.outcome == UdpOutcome::Submitted));
+        let (length, sender) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(sender, source);
+        assert_eq!(bytes.get(..length), Some(b"protected".as_slice()));
+        origin.into_join().join().await.unwrap();
+
+        let (batch, rejected) =
+            stage(direct.batch, source, destination, Instant::now(), false).unwrap();
         let (prepared, pending) = remote.prepare(batch, |permit| permit == 8).ok().unwrap();
         let _last = executor
             .runnable_registrar()

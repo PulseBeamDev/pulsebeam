@@ -22,7 +22,7 @@ async fn test_worker(
 }
 
 struct AttachFault {
-    task: RunnableTask<Probe>,
+    task: RunnableTask<FencedProbe>,
     fail_detach: bool,
     fail_activations: usize,
 }
@@ -38,6 +38,22 @@ impl Future for AttachFault {
 impl Transferable for AttachFault {
     fn take_completion(self: Pin<&mut Self>) -> Option<oneshot::Sender<io::Result<()>>> {
         Pin::new(&mut self.get_mut().task).take_completion()
+    }
+
+    fn poll_move(
+        mut self: Pin<&mut Self>,
+        stamp: MoveStamp,
+        cx: &Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.task).poll_move(stamp, cx)
+    }
+
+    fn abort_move(mut self: Pin<&mut Self>, stamp: MoveStamp) -> io::Result<()> {
+        Pin::new(&mut self.task).abort_move(stamp)
+    }
+
+    fn resume_move(mut self: Pin<&mut Self>, stamp: MoveStamp) -> io::Result<()> {
+        Pin::new(&mut self.task).resume_move(stamp)
     }
 
     fn detach(mut self: Pin<&mut Self>) -> io::Result<()> {
@@ -133,7 +149,7 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     let (send, inbox) = mpsc::channel(1);
     let (observed, mut reports) = mpsc::unbounded_channel();
     let drop_counter = dropped.clone();
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + MOVE_DRAIN_LIMIT + Duration::from_secs(1);
     let (ready, started) = oneshot::channel();
     let (ports, ports_ready) = oneshot::channel();
     source
@@ -189,6 +205,25 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     assert_eq!((first.sequence(), second.sequence()), (1, 2));
     let commands = [source.clone(), destination.clone()];
     request_move(stamp, &commands, &slots).unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(ports.register(NonZeroUsize::MIN).is_err());
+    tokio::time::advance(MOVE_DRAIN_LIMIT).await;
+    assert!(
+        matches!(completed.recv().await, Some(Event::Rejected(rejected, 0)) if matches_move(rejected, stamp))
+    );
+    assert!(destination_rx.try_recv().is_err());
+    assert_eq!(dest_slots.available_permits(), 2);
+    let third = producer.admit().unwrap();
+    assert_eq!(third.sequence(), 3);
+    drop(third);
+    send.send(9).await.unwrap();
+    assert_eq!(reports.recv().await.unwrap(), (address, 9));
+
+    let stamp = MoveStamp {
+        attempt: 2,
+        ..stamp
+    };
+    request_move(stamp, &commands, &slots).unwrap();
     request_move(stamp, &commands, &slots).unwrap();
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(ports.register(NonZeroUsize::MIN).is_err());
@@ -232,7 +267,7 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     let stale = MoveStamp {
         source: 1,
         destination: 0,
-        attempt: 2,
+        attempt: 3,
         ..stamp
     };
     request_move(stale, &commands, &slots).unwrap();
@@ -315,18 +350,22 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
         let deadline = Instant::now() + Duration::from_secs(3600);
         let (ready, started) = oneshot::channel();
         let (join_tx, join_rx) = oneshot::channel();
+        let (ports_tx, ports_rx) = oneshot::channel();
         source
             .send(Command::Start {
                 id: 0,
                 ready,
                 slot: source_slots.clone().try_acquire_owned().unwrap(),
                 factory: Box::new(move || {
-                    let (task, join) = RunnableTask::new(Probe {
-                        inbox,
-                        observed,
-                        dropped: drop_counter,
-                        deadline,
-                        timer_fired: false,
+                    let (task, join) = RunnableTask::new(FencedProbe {
+                        probe: Probe {
+                            inbox,
+                            observed,
+                            dropped: drop_counter,
+                            deadline,
+                            timer_fired: false,
+                        },
+                        ports: Some(ports_tx),
                     });
                     let _ = join_tx.send(join);
                     Ok(Box::pin(AttachFault {
@@ -378,6 +417,40 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
             send.send(2).await.unwrap();
             assert_eq!(reports.recv().await.unwrap(), (address, 2));
             assert_eq!(dest_slots.available_permits(), 2);
+
+            let ports = ports_rx.await.unwrap();
+            let mut writer = ports.register(NonZeroUsize::MIN).unwrap();
+            let unsettled = writer.admit().unwrap();
+            let retry = MoveStamp {
+                attempt: 2,
+                ..stamp
+            };
+            request_move(
+                retry,
+                &[source.clone(), destination.clone()],
+                &[source_slots.clone(), dest_slots.clone()],
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            destination.send(Command::Commit(stamp)).await.unwrap();
+            destination.send(Command::Snapshot(2)).await.unwrap();
+            let Some(Event::Snapshot(snapshot)) = completed.recv().await else {
+                panic!("stale commit changed ownership while the writer was blocked");
+            };
+            assert!(snapshot.services.is_empty());
+            assert!(ports.register(NonZeroUsize::MIN).is_err());
+            drop(unsettled);
+            let Some(Event::Prepared(prepared, 1, commit)) = completed.recv().await else {
+                panic!("retry did not prepare after the writer drained");
+            };
+            assert!(matches_move(prepared, retry));
+            destination.send(Command::Commit(stamp)).await.unwrap();
+            commit.send(Command::Commit(prepared)).unwrap();
+            assert!(
+                matches!(completed.recv().await, Some(Event::Moved(moved, 1)) if matches_move(moved, retry))
+            );
+            send.send(3).await.unwrap();
+            assert_eq!(reports.recv().await.unwrap(), (address, 3));
         }
         shutdown.cancel();
         assert_eq!(source_task.await.unwrap().is_err(), fatal);

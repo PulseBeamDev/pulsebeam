@@ -38,7 +38,9 @@ pub use executor::{
     ServiceSnapshot, WorkerSnapshot,
 };
 pub use managed::{ManagedIo, ManagedService, Service};
-pub use port_fence::{PortProducer, PortTicket, RunnablePorts};
+pub use port_fence::{
+    PortProducer, PortTicket, ResidentEntry, ResidentReceiver, ResidentSender, RunnablePorts,
+};
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};
 pub use udp_pump::{UdpIngress, UdpPort, UdpPump};
 pub use udp_submit::{

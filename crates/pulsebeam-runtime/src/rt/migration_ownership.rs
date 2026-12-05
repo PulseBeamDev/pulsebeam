@@ -27,6 +27,12 @@ pub fn matches_move(expected: MoveStamp, observed: MoveStamp) -> (matches: bool)
         && expected.generation == observed.generation && expected.attempt == observed.attempt
 }
 
+pub fn in_frozen_frontier(sequence: u64, cutoff: u64) -> (included: bool)
+    ensures included == (0 < sequence && sequence <= cutoff),
+{
+    sequence != 0 && sequence <= cutoff
+}
+
 pub fn accepts_move(id: usize, worker: usize, previous: u64, route: MoveStamp) -> (accepted: bool)
     ensures accepted == (route.id == id && route.source == worker && route.destination != worker
         && route.previous == previous && route.attempt != 0

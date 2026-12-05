@@ -71,6 +71,10 @@ pub struct Migration {
 }
 
 impl Migration {
+    pub async fn wait(self) -> io::Result<()> {
+        self.completed.await.map_err(io::Error::other)?
+    }
+
     pub fn try_complete(&mut self) -> io::Result<bool> {
         match self.completed.try_recv() {
             Ok(result) => result.map(|()| true),
@@ -99,10 +103,7 @@ impl MigrationHandle {
     }
 
     pub async fn move_service(&self, id: usize, destination: usize) -> io::Result<()> {
-        self.try_move_service(id, destination)?
-            .completed
-            .await
-            .map_err(io::Error::other)?
+        self.try_move_service(id, destination)?.wait().await
     }
 }
 
@@ -135,6 +136,7 @@ type PinnedFuture = Pin<Box<dyn Future<Output = io::Result<()>>>>;
 type PinnedFactory = Box<dyn FnOnce(&mut WorkerStartup<'_>) -> io::Result<PinnedFuture> + Send>;
 #[cfg(feature = "sim")]
 type PinnedFactory = Box<dyn FnOnce(&mut WorkerStartup<'_>) -> io::Result<PinnedFuture>>;
+const MOVE_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const CONTROL_CAPACITY: usize = 64;
 const CONTROL_LANE: NonZeroUsize = NonZeroUsize::new(CONTROL_CAPACITY).unwrap();
 const PINNED_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
@@ -212,14 +214,20 @@ struct Resident {
     requests: mpsc::Sender<Request>,
 }
 
-struct Departure {
-    owner: ServiceOwner,
-    request: Option<MoveRequest>,
-    result: io::Result<()>,
+enum Departure {
+    Move(ServiceOwner, MoveRequest, DetachResult),
+    Retired(ServiceOwner, io::Result<()>),
+}
+
+enum DetachResult {
+    Detached,
+    FreezeFailed(io::Error),
+    DetachFailed(io::Error),
 }
 
 enum MoveProgress {
     Frozen(io::Result<()>),
+    Expired,
     Retired(io::Result<()>),
 }
 
@@ -248,10 +256,10 @@ async fn envelope(
 ) -> Departure {
     let (id, _, generation) = owner.stamp();
     let mut busy = Duration::ZERO;
-    let (request, result) = loop {
+    loop {
         tokio::select! {
             biased;
-            _ = shutdown.cancelled() => break (None, Ok(())),
+            _ = shutdown.cancelled() => break Departure::Retired(owner, Ok(())),
             request = requests.recv() => match request {
                 Some(Request::Sample(reply)) => {
                     let _ = reply.send(ServiceSnapshot {
@@ -273,24 +281,25 @@ async fn envelope(
                     match tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => MoveProgress::Retired(Ok(())),
+                        _ = tokio::time::sleep(MOVE_DRAIN_LIMIT) => MoveProgress::Expired,
                         progress = drain => progress,
                     } {
-                        MoveProgress::Frozen(result) => {
-                            let result = result.and_then(|()| local.with(|| owner.future_mut().as_mut().detach()));
-                            break (Some(request), result);
+                        MoveProgress::Frozen(Ok(())) => {
+                            let result = match local.with(|| owner.future_mut().as_mut().detach()) {
+                                Ok(()) => DetachResult::Detached,
+                                Err(error) => DetachResult::DetachFailed(error),
+                            };
+                            break Departure::Move(owner, request, result);
                         }
-                        MoveProgress::Retired(result) => break (None, result),
+                        MoveProgress::Frozen(Err(error)) => break Departure::Move(owner, request, DetachResult::FreezeFailed(error)),
+                        MoveProgress::Expired => break Departure::Move(owner, request, DetachResult::FreezeFailed(io::ErrorKind::TimedOut.into())),
+                        MoveProgress::Retired(result) => break Departure::Retired(owner, result),
                     }
                 }
-                None => break (None, Err(io::Error::other("service control channel closed"))),
+                None => break Departure::Retired(owner, Err(io::Error::other("service control channel closed"))),
             },
-            result = (Measured { local: &local, future: owner.future_mut(), busy: &mut busy }) => break (None, result),
+            result = (Measured { local: &local, future: owner.future_mut(), busy: &mut busy }) => break Departure::Retired(owner, result),
         }
-    };
-    Departure {
-        owner,
-        request,
-        result,
     }
 }
 
@@ -358,31 +367,41 @@ async fn worker_loop(
             biased;
             _ = shutdown.cancelled() => break Ok(()),
             Some(result) = tasks.join_next() => {
-                let mut departure = match result {
-                    Ok(departure) => departure,
+                let (mut source, moving, retirement) = match result {
+                    Ok(Departure::Move(owner, request, result)) => (owner, Some((request, result)), None),
+                    Ok(Departure::Retired(owner, result)) => (owner, None, Some(result)),
                     Err(error) => break Err(io::Error::other(error)),
                 };
-                let (id, _, generation) = departure.owner.stamp();
+                let (id, _, generation) = source.stamp();
                 let Some(resident) = residents.remove(&id) else { break Err(io::Error::other("departing service has no resident owner")); };
-                if let Some(request) = departure.request {
+                if let Some((request, result)) = moving {
                     let stamp = request.stamp;
                     if !resident.moving.is_some_and(|moving| matches_move(moving, stamp)) {
                         break Err(io::Error::other("departing service has no matching move"));
                     }
-                    let Some(owner) = departure.owner.depart(stamp, request.slot) else {
+                    let Some(owner) = source.depart(stamp, request.slot) else {
                         break Err(io::Error::other("departing owner does not match the move"));
                     };
-                    if let Err(error) = departure.result {
+                    let rollback = match result {
+                        DetachResult::Detached => None,
+                        DetachResult::FreezeFailed(error) => Some((false, error)),
+                        DetachResult::DetachFailed(error) => Some((true, error)),
+                    };
+                    if let Some((reattach, error)) = rollback {
                         let Some(mut owner) = owner.rollback() else {
                             break Err(io::Error::other("invalid source restoration"));
                         };
                         if let Err(restore) = local.with(|| {
-                            owner.future_mut().as_mut().attach()?;
-                            owner.future_mut().as_mut().resume_move(stamp)
+                            if reattach {
+                                owner.future_mut().as_mut().attach()?;
+                                owner.future_mut().as_mut().resume_move(stamp)
+                            } else {
+                                owner.future_mut().as_mut().abort_move(stamp)
+                            }
                         }) {
                             let joined = owner.future_mut().as_mut().take_completion();
                             drop(owner);
-                            break Err(failed_restoration(joined, format!("source detach failed ({error}) and restoration failed: {restore}")));
+                            break Err(failed_restoration(joined, format!("source move failed ({error}) and restoration failed: {restore}")));
                         }
                         let Some(owner) = owner.install(worker, true) else {
                             break Err(io::Error::other("restored owner does not belong to the source"));
@@ -397,16 +416,16 @@ async fn worker_loop(
                             break coordinator_stopped(&shutdown, "destination stopped during handoff");
                         }
                     }
-                } else {
-                    let joined = departure.owner.future_mut().as_mut().take_completion();
-                    departure.owner.retire();
+                } else if let Some(result) = retirement {
+                    let joined = source.future_mut().as_mut().take_completion();
+                    source.retire();
                     if let Some(joined) = joined {
-                        if events.send(Event::Retired { id, worker, generation, joined, result: departure.result }).await.is_err() {
+                        if events.send(Event::Retired { id, worker, generation, joined, result }).await.is_err() {
                             break coordinator_stopped(&shutdown, "execution coordinator stopped during retirement");
                         }
                         continue;
                     }
-                    if let Err(error) = departure.result { break Err(error); }
+                    if let Err(error) = result { break Err(error); }
                     if !shutdown.is_cancelled() {
                         break Err(io::Error::other("managed service exited before node shutdown"));
                     }

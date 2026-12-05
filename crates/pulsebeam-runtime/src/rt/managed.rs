@@ -63,6 +63,9 @@ pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
     fn poll_move(self: Pin<&mut Self>, _: MoveStamp, _: &Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+    fn abort_move(self: Pin<&mut Self>, _: MoveStamp) -> io::Result<()> {
+        Ok(())
+    }
     fn detach(self: Pin<&mut Self>) -> io::Result<()>;
     fn attach(self: Pin<&mut Self>) -> io::Result<()>;
     fn resume_move(self: Pin<&mut Self>, _: MoveStamp) -> io::Result<()> {

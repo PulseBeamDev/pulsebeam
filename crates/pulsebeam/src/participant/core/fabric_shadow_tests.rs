@@ -3910,7 +3910,7 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
         fabric::{FabricPacket, Header, Profile},
     };
     use pulsebeam_runtime::{
-        rt::{DataExecutor, RunnableIo, RunnableService},
+        rt::{DataExecutor, RunnableIo, RunnablePorts, RunnableService, current_worker},
         sync::CancellationToken,
         testing::{run_local, test_host_ip},
     };
@@ -3923,11 +3923,16 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
 
     struct WaitingForReceipt {
         connection: Connection,
+        ports: RunnablePorts,
         ticket: Handoff,
         ingress: pulsebeam_queue::Receiver<RtcIngress>,
     }
 
     impl RunnableService for WaitingForReceipt {
+        fn resident_ports(&self) -> Option<RunnablePorts> {
+            Some(self.ports.clone())
+        }
+
         fn poll_runnable(
             &mut self,
             _: &mut RunnableIo,
@@ -3937,6 +3942,7 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
                 return Poll::Pending;
             };
             let result = self.ingress.try_recv().expect("one reader owns this inlet");
+            assert_eq!(current_worker(), Some(1));
             assert!(self.connection.owns_handoff(self.ticket));
             assert!(self.connection.accept_ingress(result));
             assert!(!self.connection.owns_handoff(self.ticket));
@@ -4043,8 +4049,12 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
         .await
         .unwrap();
         let (to_owner, ingress) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        let ports = RunnablePorts::new(NonZeroUsize::new(2).unwrap());
+        let mut writer = ports.register(NonZeroUsize::MIN).unwrap();
+        let pending_write = writer.admit().unwrap();
         let mut resident = Some(WaitingForReceipt {
             connection,
+            ports: ports.clone(),
             ticket,
             ingress,
         });
@@ -4053,12 +4063,15 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
             .try_register_on_with(0, || resident.take().unwrap())
             .unwrap();
         started.wait_started().await.unwrap();
-        executor
+        let mut relocation = executor
             .migration_handle()
             .unwrap()
-            .move_service(started.id(), 1)
-            .await
+            .try_move_service(started.id(), 1)
             .unwrap();
+        while ports.register(NonZeroUsize::MIN).is_ok() {
+            assert!(!relocation.try_complete().unwrap());
+            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+        }
         let submission = socket_batch.submit(
             now,
             |active| active == ticket,
@@ -4085,6 +4098,8 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
         assert_eq!(receipt.permit, Some(ticket));
         assert_eq!(receipt.ticket, Some(handoff.ticket));
         assert_eq!(receipt.outcome, net::UdpOutcome::Submitted);
+        drop(pending_write);
+        relocation.wait().await.unwrap();
         assert!(
             to_owner
                 .try_send(RtcIngress::Write(RtcWriteResult::Udp {
