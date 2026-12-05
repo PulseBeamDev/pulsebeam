@@ -1079,15 +1079,15 @@ impl NodeBuilder {
                 shard_executor.spawn_on(socket_id, worker, move |startup| {
                     let socket = udp_sock.activate()?;
                     let max_gso_segments = socket.capabilities().max_gso_segments;
-                    let (pump, port, remote, writer) = UdpPump::attach_with_writer(startup, socket, classifier)?;
-                    let _ = announce.send((port, remote, writer, max_gso_segments));
+                    let (pump, port, protected, writer) = UdpPump::attach_with_writer(startup, socket, classifier)?;
+                    let _ = announce.send((port, protected, writer, max_gso_segments));
                     Ok(ManagedService::new(pump))
                 }).await?;
-                let (port, remote, writer, max_gso_segments) = port.await.context("socket pump did not publish its writer")?;
+                let (port, protected, writer, max_gso_segments) = port.await.context("socket pump did not publish its writer")?;
                 shard_executor.spawn_on(writer_id, worker, move |_| Ok(ManagedService::new(writer))).await?;
                 (Some(SocketOutput {
                     port,
-                    remote_udp: Some(remote),
+                    protected_udp: Some(protected),
                     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                     service: socket_id,
                 }), max_gso_segments)

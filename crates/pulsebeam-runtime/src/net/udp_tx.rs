@@ -410,10 +410,14 @@ pub struct UdpTxBatch<H> {
 
 impl<H: Copy> UdpTxBatch<H> {
     pub fn preallocated() -> Self {
+        Self::with_reserved_bytes(BATCH_SIZE.saturating_mul(MAX_UDP_GSO_PAYLOAD_SIZE))
+    }
+
+    pub fn with_reserved_bytes(bytes: usize) -> Self {
         Self {
             binding: None,
             source: None,
-            arena: Vec::with_capacity(BATCH_SIZE.saturating_mul(MAX_UDP_GSO_PAYLOAD_SIZE)),
+            arena: Vec::with_capacity(bytes),
             packets: ArrayVec::new(),
             counters: UdpEgressCounters::default(),
         }
@@ -522,21 +526,59 @@ impl<H: Copy> UdpTxBatch<H> {
         })
     }
 
-    pub fn contains_only_ticket(&self, ticket: TxTicket) -> bool {
-        matches!(self.packets.as_slice(), [packet] if packet.ticket == Some(ticket))
+    pub fn tickets(&self) -> impl Iterator<Item = TxTicket> + '_ {
+        self.packets.iter().filter_map(|packet| packet.ticket)
     }
 
-    pub(crate) fn prepare_remote(&mut self, binding: UdpBinding) -> bool {
+    pub(crate) fn expiry(&self) -> Option<Instant> {
+        self.packets
+            .iter()
+            .filter_map(|packet| packet.window.deadline)
+            .min()
+    }
+
+    pub(crate) fn expire(&mut self, now: Instant) -> UdpSubmission<H> {
+        let mut outcomes = [None; BATCH_SIZE];
+        for (packet, outcome) in self.packets.iter().zip(&mut outcomes) {
+            if packet.window.deadline.is_some_and(|at| at <= now) {
+                *outcome = Some(UdpOutcome::Expired);
+            }
+        }
+        self.resolve(0, outcomes)
+    }
+
+    pub(crate) fn prepare_scoped(
+        &mut self,
+        binding: UdpBinding,
+        control_expiry: Option<Instant>,
+    ) -> bool {
         if self.binding.is_some_and(|current| current != binding)
             || self.source.is_none()
             || self.is_empty()
-            || self.packets.iter().any(|packet| {
-                packet.handoff.is_none()
-                    || packet.ticket.is_none()
-                    || packet.window.deadline.is_none()
-            })
+            || self
+                .packets
+                .iter()
+                .any(|packet| match (packet.handoff, packet.ticket) {
+                    (Some(_), Some(_)) => packet.window.deadline.is_none(),
+                    (None, None) => control_expiry.is_none(),
+                    _ => true,
+                })
         {
             return false;
+        }
+        if let Some(deadline) = control_expiry {
+            for packet in self
+                .packets
+                .iter_mut()
+                .filter(|packet| packet.handoff.is_none())
+            {
+                packet.window.deadline = Some(
+                    packet
+                        .window
+                        .deadline
+                        .map_or(deadline, |original| original.min(deadline)),
+                );
+            }
         }
         self.binding = Some(binding);
         true
@@ -548,7 +590,16 @@ impl<H: Copy> UdpTxBatch<H> {
         &mut self,
         writer: &mut UdpWriter<'_>,
         now: Instant,
-        authorized: impl FnMut(H) -> bool,
+        mut authorized: impl FnMut(H) -> bool,
+    ) -> UdpSubmission<H> {
+        self.flush_scoped(writer, now, |permit| permit.is_none_or(&mut authorized))
+    }
+
+    pub(crate) fn flush_scoped(
+        &mut self,
+        writer: &mut UdpWriter<'_>,
+        now: Instant,
+        authorized: impl FnMut(Option<H>) -> bool,
     ) -> UdpSubmission<H> {
         let source = self.source;
         self.submit_bound(writer.binding(), now, authorized, |packets| {
@@ -564,7 +615,7 @@ impl<H: Copy> UdpTxBatch<H> {
         &mut self,
         binding: UdpBinding,
         now: Instant,
-        authorized: impl FnMut(H) -> bool,
+        authorized: impl FnMut(Option<H>) -> bool,
         send: impl FnOnce(&[SendDatagram<'_>]) -> SendReport,
     ) -> UdpSubmission<H> {
         if self
@@ -575,7 +626,7 @@ impl<H: Copy> UdpTxBatch<H> {
         {
             return self.resolve(0, [Some(UdpOutcome::Cutoff); BATCH_SIZE]);
         }
-        self.submit(now, authorized, send)
+        self.submit_scoped(now, authorized, send)
     }
 
     pub fn submit(
@@ -584,11 +635,20 @@ impl<H: Copy> UdpTxBatch<H> {
         mut authorized: impl FnMut(H) -> bool,
         send: impl FnOnce(&[SendDatagram<'_>]) -> SendReport,
     ) -> UdpSubmission<H> {
+        self.submit_scoped(now, |permit| permit.is_none_or(&mut authorized), send)
+    }
+
+    fn submit_scoped(
+        &mut self,
+        now: Instant,
+        mut authorized: impl FnMut(Option<H>) -> bool,
+        send: impl FnOnce(&[SendDatagram<'_>]) -> SendReport,
+    ) -> UdpSubmission<H> {
         let mut packets = ArrayVec::<SendDatagram<'_>, BATCH_SIZE>::new();
         let mut offered = ArrayVec::<_, BATCH_SIZE>::new();
         let mut outcomes = [None; BATCH_SIZE];
         for (packet, outcome) in self.packets.iter().zip(&mut outcomes) {
-            if packet.handoff.is_some_and(|permit| !authorized(permit)) {
+            if !authorized(packet.handoff) {
                 *outcome = Some(UdpOutcome::Cutoff);
             } else if packet.window.deadline.is_some_and(|at| at <= now) {
                 *outcome = Some(UdpOutcome::Expired);
@@ -648,6 +708,10 @@ impl<H: Copy> UdpTxBatch<H> {
             }
         }
         self.resolve(0, outcomes)
+    }
+
+    pub(crate) fn cutoff(&mut self) -> UdpSubmission<H> {
+        self.resolve(0, [Some(UdpOutcome::Cutoff); BATCH_SIZE])
     }
 
     /// Only the exclusive owner may cancel pending entries. An already

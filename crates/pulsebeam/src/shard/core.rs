@@ -1,8 +1,7 @@
 use ahash::{HashMap, HashMapExt};
 use pulsebeam_core::fabric::Profile;
 use pulsebeam_queue as mailbox;
-use pulsebeam_runtime::net;
-use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::{net, rt::UdpPort, time::Instant};
 use slotmap::SecondaryMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
@@ -21,6 +20,7 @@ use crate::{
         ConnectionConfig, ParticipantInput,
         batcher::{GsoSendBatch, Handoff},
         data_fabric::{self, PublisherCommit, PublisherPreparation, PublisherSettlement},
+        media_authority::{MediaAuthority, OutputLifetime},
         transport::{RtcIngress, RtcWriteResult, UdpHandoff},
     },
     shard::{
@@ -81,6 +81,7 @@ enum PublisherLookupResult {
 pub(crate) struct ShardCore {
     execution: ShardExecution,
     updates: ShardUpdateApplication,
+    inline_udp: Option<UdpPort>,
 }
 
 #[derive(Clone, Copy)]
@@ -260,6 +261,36 @@ impl RegisteredRtc {
 
 type RegisteredRtcOwners = SecondaryMap<ParticipantHandle, RegisteredRtc>;
 
+type InlineUdpSubmit<'a> = dyn FnMut(
+        &mut GsoSendBatch,
+        Instant,
+        &mut dyn FnMut(Handoff) -> bool,
+    ) -> std::io::Result<net::UdpSubmission<Handoff>>
+    + 'a;
+
+enum PublisherOutputAuthority {
+    Rtc(MediaAuthority, MediaAuthority),
+    Snapshot(OutputLifetime, Option<MediaAuthority>),
+    Federated,
+}
+
+impl PublisherOutputAuthority {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Rtc(connection, publication) => {
+                connection.authorizes_now() && publication.authorizes_now()
+            }
+            Self::Snapshot(lifetime, publication) => {
+                lifetime.is_live()
+                    && publication
+                        .as_ref()
+                        .is_none_or(MediaAuthority::authorizes_now)
+            }
+            Self::Federated => true,
+        }
+    }
+}
+
 struct RegisteredRtcPath {
     registrar: pulsebeam_runtime::rt::RunnableRegistrar,
     worker: usize,
@@ -271,17 +302,16 @@ struct RegisteredRtcPath {
     retiring: VecDeque<ParticipantHandle>,
     writer_wake: crate::ice_tcp::WriterRetirementWake,
     deferred_promotion: VecDeque<(ParticipantHandle, RtcPromotion)>,
-    udp: Option<Box<GsoSendBatch>>,
-    udp_owner: Option<ParticipantHandle>,
-    remote_udp: Option<pulsebeam_runtime::rt::RemoteUdpPort<Handoff>>,
-    remote_write: Option<RegisteredUdpWrite>,
+    udp_arenas: arrayvec::ArrayVec<Box<GsoSendBatch>, REGISTERED_RTC_LIMIT>,
+    udp_port: Option<pulsebeam_runtime::rt::UdpWritePort<Handoff>>,
+    udp_writes: arrayvec::ArrayVec<RegisteredUdpWrite, REGISTERED_RTC_LIMIT>,
     ready_udp: VecDeque<ParticipantHandle>,
 }
 
 struct RegisteredUdpWrite {
     owner: ParticipantHandle,
     connection: crate::entity::ConnectionId,
-    handoff: UdpHandoff,
+    handoff: Option<UdpHandoff>,
     binding: net::UdpBinding,
     receipt: pulsebeam_runtime::rt::PendingUdpDrain<Handoff>,
     result: Option<RegisteredUdpDrain>,
@@ -296,13 +326,21 @@ impl RegisteredUdpWrite {
         self.receipt.request_cutoff();
     }
 
-    async fn readable(pending: Option<&mut Self>) {
-        let Some(pending) = pending else {
-            return std::future::pending().await;
-        };
-        if pending.result.is_none() {
-            pending.result = Some((&mut pending.receipt).await.map_err(std::io::Error::other));
-        }
+    async fn readable(writes: &mut [Self]) {
+        use std::{future::Future, pin::Pin, task::Poll};
+        std::future::poll_fn(|cx| {
+            for pending in writes.iter_mut() {
+                if pending.result.is_some() {
+                    return Poll::Ready(());
+                }
+                if let Poll::Ready(result) = Pin::new(&mut pending.receipt).poll(cx) {
+                    pending.result = Some(result.map_err(std::io::Error::other));
+                    return Poll::Ready(());
+                }
+            }
+            Poll::Pending
+        })
+        .await;
     }
 
     fn ready(&mut self) -> bool {
@@ -333,8 +371,10 @@ impl RegisteredRtcPath {
 
     fn cancel_udp(&mut self, handle: ParticipantHandle) {
         self.ready_udp.retain(|&key| key != handle);
-        if let Some(write) = &mut self.remote_write
-            && write.owner == handle
+        if let Some(write) = self
+            .udp_writes
+            .iter_mut()
+            .find(|write| write.owner == handle)
         {
             write.request_cutoff();
             return;
@@ -342,12 +382,6 @@ impl RegisteredRtcPath {
         if let Some(owner) = self.owners.get_mut(handle) {
             owner.pending_output = None;
             owner.udp_ticket = None;
-        }
-        if self.udp_owner == Some(handle) {
-            if let Some(udp) = &mut self.udp {
-                udp.cancel();
-            }
-            self.udp_owner = None;
         }
     }
 
@@ -418,18 +452,10 @@ impl RegisteredRtcPath {
         ready
     }
 
-    fn stage_udp(&mut self) -> Option<ParticipantHandle> {
-        if self.remote_write.is_some() {
+    fn stage_udp(&mut self) -> Option<(ParticipantHandle, Box<GsoSendBatch>)> {
+        if self.udp_writes.is_full() {
             return None;
         }
-        if let Some(handle) = self.udp_owner {
-            if self.owners.get(handle).is_some_and(RegisteredRtc::is_live) {
-                return Some(handle);
-            }
-            self.cancel_udp(handle);
-        }
-        let udp = self.udp.as_deref_mut()?;
-        debug_assert!(udp.is_empty());
         while let Some(handle) = self.ready_udp.pop_front() {
             let Some(owner) = self.owners.get_mut(handle) else {
                 continue;
@@ -442,23 +468,30 @@ impl RegisteredRtcPath {
             let Some(batch) = &mut owner.pending_output else {
                 continue;
             };
+            let mut udp = self.udp_arenas.pop().unwrap_or_else(|| {
+                Box::new(GsoSendBatch::with_reserved_bytes(net::MAX_UDP_PAYLOAD_SIZE))
+            });
+            debug_assert!(udp.is_empty());
             while !udp.is_full() && udp.append_from(&mut batch.udp) {}
-            debug_assert!(!udp.is_empty(), "a ready batch has staged UDP");
-            self.udp_owner = Some(handle);
-            return Some(handle);
+            if udp.is_empty() {
+                self.udp_arenas.push(udp);
+                continue;
+            }
+            return Some((handle, udp));
         }
         None
     }
 
-    fn udp_wants_write(&self, now: Instant) -> bool {
-        self.udp.as_ref().is_some_and(|udp| udp.wants_write(now))
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        (!self.udp_writes.is_full() && !self.ready_udp.is_empty()).then_some(now)
     }
 
-    fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        if self.udp_owner.is_none() && !self.ready_udp.is_empty() {
-            return Some(now);
-        }
-        self.udp.as_ref()?.next_deadline(now)
+    fn take_drained_udp(&mut self) -> Option<RegisteredUdpWrite> {
+        let position = self
+            .udp_writes
+            .iter_mut()
+            .position(RegisteredUdpWrite::ready)?;
+        Some(self.udp_writes.remove(position))
     }
 
     fn collect_retirements(&mut self) {
@@ -492,12 +525,12 @@ impl RegisteredRtcPath {
             .filter(|owner| owner.joined);
         pulsebeam_runtime::select! {
             () = self.joins.readable() => true,
-            () = RegisteredUdpWrite::readable(self.remote_write.as_mut()) => true,
+            () = RegisteredUdpWrite::readable(&mut self.udp_writes) => true,
             ready = self.output.readable() => ready,
             () = std::future::poll_fn(|cx| {
                 self.writer_wake.poll(cx, retired.and_then(RegisteredRtc::active_writer))
             }), if retired.is_some()
-                && !self.remote_write.as_ref().is_some_and(|write| write.cutoff) => true,
+                && !self.udp_writes.iter().any(|write| write.cutoff) => true,
         }
     }
 }
@@ -557,6 +590,7 @@ impl ShardCore {
                 media,
             ),
             updates: ShardUpdateApplication::new(shard_id, update_rx),
+            inline_udp: None,
         }
     }
 
@@ -609,7 +643,7 @@ impl ShardCore {
         &mut self,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
-        remote_udp: Option<pulsebeam_runtime::rt::RemoteUdpPort<Handoff>>,
+        udp_port: Option<pulsebeam_runtime::rt::UdpWritePort<Handoff>>,
     ) {
         // One recyclable batch and one FIFO join marker per admitted owner.
         let (to_shard, output) = mailbox::bounded(RTC_OUTPUT_CAPACITY);
@@ -624,10 +658,9 @@ impl ShardCore {
             retiring: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
             writer_wake: Default::default(),
             deferred_promotion: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
-            udp: None,
-            udp_owner: None,
-            remote_udp,
-            remote_write: None,
+            udp_arenas: arrayvec::ArrayVec::new(),
+            udp_port,
+            udp_writes: arrayvec::ArrayVec::new(),
             ready_udp: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
         }));
     }
@@ -1421,8 +1454,8 @@ impl ShardCore {
         self.updates.apply(&mut self.execution, budget)
     }
 
-    pub(super) fn fence_queued_rtc_udp(&mut self) {
-        self.execution.fence_remote_registered_udp();
+    pub(super) fn fence_rtc_output(&mut self) {
+        self.execution.fence_rtc_output();
     }
 
     pub(super) fn rtc_owner_health(&self) -> std::io::Result<()> {
@@ -1443,8 +1476,7 @@ impl ShardCore {
         let Some(path) = &mut self.execution.registered_rtc_path else {
             return self.updates.readable().await;
         };
-        if !path.retiring.is_empty() || path.remote_write.as_ref().is_some_and(|write| write.cutoff)
-        {
+        if !path.retiring.is_empty() || path.udp_writes.iter().any(|write| write.cutoff) {
             return path.readable().await;
         }
         pulsebeam_runtime::select! {
@@ -1754,21 +1786,27 @@ impl ShardCore {
         }
     }
 
-    pub(crate) fn udp_wants_write(&self, now: Instant) -> bool {
-        self.execution.udp_send_batch.wants_write(now)
-            || self
-                .execution
-                .registered_rtc_path
-                .as_ref()
-                .is_some_and(|path| path.udp_wants_write(now))
+    pub(super) fn bind_inline_udp(&mut self, port: UdpPort) {
+        self.inline_udp = Some(port);
     }
 
-    pub(crate) fn poll_and_flush_dirty(
-        &mut self,
-        udp: &mut net::UdpWriter<'_>,
-        budget: usize,
-    ) -> usize {
-        self.execution.poll_and_flush_dirty(udp, budget)
+    pub(super) fn inline_udp_interest(&self, now: Instant) -> Option<UdpPort> {
+        self.inline_udp
+            .filter(|_| self.execution.udp_send_batch.wants_write(now))
+    }
+
+    pub(super) fn poll_registered_rtc(&mut self) {
+        self.execution.poll_registered_rtc()
+    }
+
+    pub(super) fn poll_inline_rtc(&mut self, budget: usize) -> std::io::Result<usize> {
+        let Some(port) = self.inline_udp else {
+            return Ok(0);
+        };
+        self.execution.poll_and_flush_dirty(
+            &mut |batch, now, authorize| port.flush_batch(batch, now, authorize),
+            budget,
+        )
     }
 }
 
@@ -2057,8 +2095,6 @@ impl ShardExecution {
                 pending_data_publishers: Vec::new(),
             },
         );
-        path.udp
-            .get_or_insert_with(|| Box::new(GsoSendBatch::preallocated()));
         let counter = match promotion {
             RtcPromotion::Whip(_) => "rtc_publisher_registered",
             RtcPromotion::Whep { .. } => "rtc_whep_registered",
@@ -2071,9 +2107,9 @@ impl ShardExecution {
         }
     }
 
-    fn flush_registered_rtc(&mut self, writer: &mut net::UdpWriter<'_>) {
+    fn poll_registered_rtc(&mut self) {
         self.collect_registered_udp_drain();
-        self.fence_remote_registered_udp();
+        self.fence_rtc_output();
         let unix_now = self.fabric_unix_time();
         let Some(path) = &mut self.registered_rtc_path else {
             return;
@@ -2103,178 +2139,235 @@ impl ShardExecution {
             let Some(path) = &mut self.registered_rtc_path else {
                 break;
             };
-            let Some(handle) = path.stage_udp() else {
+            let Some((handle, batch)) = path.stage_udp() else {
                 break;
             };
-            if self.try_queue_registered_udp(handle, unix_now) {
-                break;
-            }
-            let Some(path) = &mut self.registered_rtc_path else {
-                break;
-            };
-            let Some(udp) = path.udp.as_deref_mut() else {
-                break;
-            };
-            let submission = udp.flush_checked(writer, Instant::now(), |ticket| {
-                Self::authorize_media_handoff(
-                    &self.runtime,
-                    &mut self.registry,
-                    ticket,
-                    unix_now,
-                    Some(&path.owners),
-                )
-            });
-            let drained = udp.is_empty();
-            self.complete_registered_udp(handle, submission, drained);
-            if !drained {
-                break;
-            }
+            self.submit_registered_udp(handle, batch, unix_now);
         }
     }
 
-    fn try_queue_registered_udp(
+    fn submit_registered_udp(
         &mut self,
         handle: ParticipantHandle,
+        batch: Box<GsoSendBatch>,
         unix_now: Option<u64>,
-    ) -> bool {
-        use crate::shard::router::FabricOwner;
+    ) {
         let Some(path) = &mut self.registered_rtc_path else {
-            return false;
-        };
-        let Some(port) = &path.remote_udp else {
-            return false;
+            return;
         };
         let Some(receiver) = path.owners.get(handle) else {
-            return false;
+            path.cancel_udp(handle);
+            return;
         };
-        let Some(handoff) = receiver.udp_ticket else {
-            return false;
-        };
-        let permit = handoff.permit;
-        if !path
-            .udp
-            .as_ref()
-            .is_some_and(|batch| batch.contains_only_ticket(handoff.ticket))
-        {
-            return false;
+        let connection = receiver.who.connection_id;
+        let receiver_authority = receiver.authority.clone();
+        let handoff = receiver
+            .udp_ticket
+            .filter(|handoff| batch.tickets().any(|ticket| ticket == handoff.ticket));
+        if !batch.tickets().eq(handoff.map(|handoff| handoff.ticket)) {
+            path.lost_owner = Some(connection);
+            return;
         }
-        let Some(FabricOwner::Local(source)) =
-            self.runtime.fabric_handoff_owner(permit.branch, handle)
-        else {
-            return false;
+        let Some(port) = &path.udp_port else {
+            path.lost_owner = Some(connection);
+            return;
         };
-        let Some(publisher) = path.owners.get(source) else {
-            return false;
-        };
-        let Some(publication) = self
-            .runtime
-            .rtc_publisher_authority(permit.branch.source(), source)
-        else {
-            return false;
-        };
-        if !Self::authorize_media_handoff(
+        let control_live = Self::registered_udp_live(
             &self.runtime,
             &mut self.registry,
-            permit,
+            &path.owners,
+            handle,
+            None,
             unix_now,
-            Some(&path.owners),
-        ) {
-            return false;
-        }
-        let connection = receiver.who.connection_id;
-        let receiver = receiver.authority.clone();
-        let publisher = publisher.authority.clone();
-        let publication = publication.clone();
-        let Some(batch) = path.udp.take() else {
-            return false;
+        );
+        let publisher = handoff.and_then(|handoff| {
+            Self::registered_udp_live(
+                &self.runtime,
+                &mut self.registry,
+                &path.owners,
+                handle,
+                Some(handoff),
+                unix_now,
+            )
+            .then(|| {
+                Self::publisher_output_authority(
+                    &self.runtime,
+                    &mut self.registry,
+                    &path.owners,
+                    handle,
+                    handoff.permit,
+                )
+            })
+            .flatten()
+        });
+        let expiry = Instant::now() + std::time::Duration::from_millis(100);
+        let prepared = port.prepare_scoped(batch, Some(expiry), move |check| {
+            receiver_authority.authorizes_now()
+                && match check {
+                    None => control_live,
+                    Some(permit) => {
+                        handoff.is_some_and(|handoff| handoff.permit == permit)
+                            && publisher
+                                .as_ref()
+                                .is_some_and(PublisherOutputAuthority::is_live)
+                    }
+                }
+        });
+        let Ok((turn, receipt)) = prepared else {
+            path.lost_owner = Some(connection);
+            return;
         };
-        match port.try_submit(batch, move |check| {
-            check == permit
-                && receiver.authorizes_now()
-                && publisher.authorizes_now()
-                && publication.authorizes_now()
-        }) {
-            Ok(receipt) => {
-                path.remote_write = Some(RegisteredUdpWrite {
-                    owner: handle,
-                    connection,
-                    handoff,
-                    binding: port.binding(),
-                    receipt,
-                    result: None,
-                    cutoff: false,
-                });
-                true
+        path.udp_writes.push(RegisteredUdpWrite {
+            owner: handle,
+            connection,
+            handoff,
+            binding: port.binding(),
+            receipt,
+            result: None,
+            cutoff: false,
+        });
+        receiver.link.submit_udp(turn);
+    }
+
+    fn registered_udp_live(
+        runtime: &ShardRuntime,
+        registry: &mut ParticipantRegistry,
+        owners: &RegisteredRtcOwners,
+        receiver: ParticipantHandle,
+        handoff: Option<UdpHandoff>,
+        unix_now: Option<u64>,
+    ) -> bool {
+        if let Some(handoff) = handoff {
+            return Self::authorize_media_handoff(
+                runtime,
+                registry,
+                handoff.permit,
+                unix_now,
+                Some(owners),
+            );
+        }
+        owners.get(receiver).is_some_and(|owner| {
+            owner.authorizes_io() && registry.resolve_transport(owner.address) == Some(receiver)
+        })
+    }
+
+    fn publisher_output_authority(
+        runtime: &ShardRuntime,
+        registry: &mut ParticipantRegistry,
+        owners: &RegisteredRtcOwners,
+        receiver: ParticipantHandle,
+        permit: Handoff,
+    ) -> Option<PublisherOutputAuthority> {
+        use crate::shard::router::FabricOwner;
+        let source = permit.branch.source();
+        match runtime.fabric_handoff_owner(permit.branch, receiver)? {
+            FabricOwner::Local(publisher) if registry.is_quic_owner(publisher) => {
+                let association = runtime.quic_media_association(source, publisher)?;
+                Some(PublisherOutputAuthority::Snapshot(
+                    registry.quic_output_lifetime(publisher, association)?,
+                    None,
+                ))
             }
-            Err(batch) => {
-                path.udp = Some(batch);
-                false
+            FabricOwner::Local(publisher) => {
+                let publication = runtime.rtc_publisher_authority(source, publisher).cloned();
+                if let Some(owner) = owners.get(publisher) {
+                    Some(PublisherOutputAuthority::Rtc(
+                        owner.authority.clone(),
+                        publication?,
+                    ))
+                } else {
+                    let lifetime = registry.resolve_mut(publisher)?.output_lifetime();
+                    Some(PublisherOutputAuthority::Snapshot(lifetime, publication))
+                }
+            }
+            FabricOwner::Shard(_) | FabricOwner::Network => {
+                Some(PublisherOutputAuthority::Federated)
             }
         }
     }
 
     fn collect_registered_udp_drain(&mut self) {
+        while let Some(write) = self
+            .registered_rtc_path
+            .as_mut()
+            .and_then(|path| path.take_drained_udp())
+        {
+            self.settle_udp_drain(write);
+        }
+    }
+
+    fn settle_udp_drain(&mut self, write: RegisteredUdpWrite) {
         let Some(path) = &mut self.registered_rtc_path else {
-            return;
-        };
-        let Some(write) = path.remote_write.take_if(RegisteredUdpWrite::ready) else {
             return;
         };
         let Some(Ok(drain)) = write.result else {
             path.lost_owner = Some(write.connection);
             return;
         };
+        let tagged = drain
+            .submission
+            .completions
+            .iter()
+            .filter(|completion| completion.permit.is_some() || completion.ticket.is_some());
+        let expected = tagged
+            .map(|completion| (completion.permit, completion.ticket))
+            .eq(write
+                .handoff
+                .map(|handoff| (Some(handoff.permit), Some(handoff.ticket))));
         if drain.binding != write.binding
             || !drain.batch.is_empty()
-            || !matches!(
-                drain.submission.completions.as_slice(),
-                [completion] if completion.permit == Some(write.handoff.permit)
-                    && completion.ticket == Some(write.handoff.ticket)
-            )
+            || drain.submission.completions.is_empty()
+            || !expected
         {
             path.lost_owner = Some(write.connection);
             return;
         }
         #[cfg(feature = "sim")]
-        if drain.submission.accepted == 1 {
-            crate::sim_metrics::record_routing_counter("rtc_whep_udp_writer_submitted");
+        if drain.submission.completions.iter().any(|completion| {
+            completion.ticket.is_some() && completion.outcome == net::UdpOutcome::Submitted
+        }) {
+            crate::sim_metrics::record_routing_counter(if drain.via_lane {
+                "rtc_whep_udp_writer_submitted"
+            } else {
+                "rtc_whep_udp_fused_submitted"
+            });
         }
-        path.udp = Some(drain.batch);
-        self.complete_registered_udp(write.owner, drain.submission, true);
+        path.udp_arenas.push(drain.batch);
+        self.settle_registered_udp(write.owner, drain.submission);
     }
 
-    fn fence_remote_registered_udp(&mut self) {
+    fn fence_rtc_output(&mut self) {
         let unix_now = self.fabric_unix_time();
         let Some(path) = &mut self.registered_rtc_path else {
             return;
         };
-        if let Some(write) = &mut path.remote_write
-            && !write.cutoff
-            && !Self::authorize_media_handoff(
-                &self.runtime,
-                &mut self.registry,
-                write.handoff.permit,
-                unix_now,
-                Some(&path.owners),
-            )
-        {
-            write.request_cutoff();
+        for write in &mut path.udp_writes {
+            if !write.cutoff
+                && !Self::registered_udp_live(
+                    &self.runtime,
+                    &mut self.registry,
+                    &path.owners,
+                    write.owner,
+                    write.handoff,
+                    unix_now,
+                )
+            {
+                write.request_cutoff();
+            }
         }
     }
 
     pub(super) fn finish_registered_udp_cutoff(&mut self) -> bool {
         self.collect_registered_udp_drain();
         self.registered_rtc_path.as_ref().is_none_or(|path| {
-            path.lost_owner.is_none()
-                && !path.remote_write.as_ref().is_some_and(|write| write.cutoff)
+            path.lost_owner.is_none() && !path.udp_writes.iter().any(|write| write.cutoff)
         })
     }
 
-    fn complete_registered_udp(
+    fn settle_registered_udp(
         &mut self,
         handle: ParticipantHandle,
         submission: net::UdpSubmission<Handoff>,
-        drained: bool,
     ) {
         let Some(owner) = self
             .registered_rtc_path
@@ -2287,16 +2380,14 @@ impl ShardExecution {
             if let Some(result @ RtcWriteResult::Udp { handoff, .. }) =
                 Self::media_submission_result(completion)
                 && owner.udp_ticket == Some(handoff)
-                && let Some(batch) = &mut owner.pending_output
             {
                 owner.udp_ticket = None;
-                debug_assert!(batch.write_completion.is_none());
-                batch.write_completion = Some(result);
+                if owner.is_live() {
+                    owner.link.ingress(RtcIngress::Write(result));
+                }
             }
         }
-        if drained {
-            self.recycle_submitted_rtc_udp(handle);
-        }
+        self.recycle_submitted_rtc_udp(handle);
     }
 
     fn submit_registered_tcp(&mut self, handle: ParticipantHandle, unix_now: Option<u64>) {
@@ -2340,15 +2431,13 @@ impl ShardExecution {
             );
         } else {
             owner.tcp_ticket = None;
-            if let Some(batch) = &mut owner.pending_output {
-                batch.write_completion = Some(RtcWriteResult::Tcp {
-                    route,
-                    completion: WriteCompletion {
-                        ticket,
-                        outcome: WriteOutcome::Cancelled,
-                    },
-                });
-            }
+            owner.link.ingress(RtcIngress::Write(RtcWriteResult::Tcp {
+                route,
+                completion: WriteCompletion {
+                    ticket,
+                    outcome: WriteOutcome::Cancelled,
+                },
+            }));
         }
         if let Some(batch) = owner.pending_output.take_if(|batch| batch.udp.is_empty()) {
             owner.link.recycle(batch);
@@ -2362,7 +2451,6 @@ impl ShardExecution {
         let Some(path) = &mut self.registered_rtc_path else {
             return;
         };
-        path.udp_owner = None;
         let Some(owner) = path.owners.get_mut(handle) else {
             return;
         };
@@ -2384,24 +2472,24 @@ impl ShardExecution {
     fn drain_participant_network(
         &mut self,
         key: ParticipantHandle,
-        udp: &mut net::UdpWriter<'_>,
+        submit: &mut InlineUdpSubmit<'_>,
         can_submit: &mut bool,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         loop {
             let Some(participant) = self.registry.resolve_mut(key) else {
-                return false;
+                return Ok(false);
             };
             participant.drain_network(&mut self.udp_send_batch);
             if !participant.network_pending() {
-                return false;
+                return Ok(false);
             }
             if !*can_submit {
-                return true;
+                return Ok(true);
             }
-            self.flush_udp(udp);
+            self.flush_udp(submit, Instant::now())?;
             *can_submit = self.udp_send_batch.is_empty();
             if !*can_submit {
-                return true;
+                return Ok(true);
             }
         }
     }
@@ -2452,7 +2540,7 @@ impl ShardExecution {
     }
 
     pub(super) fn fence_udp_writes(&mut self) {
-        self.fence_remote_registered_udp();
+        self.fence_rtc_output();
         let unix_now = self.fabric_unix_time();
         let registered = self.registered_rtc_path.as_ref().map(|path| &path.owners);
         let inline = self.udp_send_batch.fence(|ticket| {
@@ -2465,24 +2553,6 @@ impl ShardExecution {
             )
         });
         self.resolve_media_submissions(inline.completions);
-
-        let Some(path) = &mut self.registered_rtc_path else {
-            return;
-        };
-        let (Some(handle), Some(udp)) = (path.udp_owner, path.udp.as_deref_mut()) else {
-            return;
-        };
-        let submission = udp.fence(|ticket| {
-            Self::authorize_media_handoff(
-                &self.runtime,
-                &mut self.registry,
-                ticket,
-                unix_now,
-                Some(&path.owners),
-            )
-        });
-        let drained = udp.is_empty();
-        self.complete_registered_udp(handle, submission, drained);
     }
 
     pub(super) fn fence_tcp_writes(&mut self) -> Vec<crate::ice_tcp::WriterRetirement> {
@@ -2508,20 +2578,20 @@ impl ShardExecution {
             .collect()
     }
 
-    fn flush_udp(&mut self, udp: &mut net::UdpWriter<'_>) -> bool {
-        self.flush_udp_at(udp, Instant::now())
-    }
-
-    fn flush_udp_at(&mut self, udp: &mut net::UdpWriter<'_>, now: Instant) -> bool {
+    fn flush_udp(
+        &mut self,
+        submit: &mut InlineUdpSubmit<'_>,
+        now: Instant,
+    ) -> std::io::Result<bool> {
         let unix_now = self.fabric_unix_time();
         let runtime = &self.runtime;
         let registry = &mut self.registry;
         let registered = self.registered_rtc_path.as_ref().map(|path| &path.owners);
-        let submission = self.udp_send_batch.flush_checked(udp, now, |handoff| {
+        let submission = submit(&mut self.udp_send_batch, now, &mut |handoff| {
             Self::authorize_media_handoff(runtime, registry, handoff, unix_now, registered)
-        });
+        })?;
         self.resolve_media_submissions(submission.completions);
-        submission.accepted != 0
+        Ok(submission.accepted != 0)
     }
 
     fn resolve_media_submissions(
@@ -3617,7 +3687,7 @@ impl ShardExecution {
             self.retire_data_publisher_reservation(pending);
         }
         self.registry.retire_transport(address);
-        self.fence_remote_registered_udp();
+        self.fence_rtc_output();
         let writers = self.fence_tcp_writes();
         if let Some(owner) = self
             .registered_rtc_path
@@ -7311,11 +7381,11 @@ impl ShardExecution {
         self.advance_fabric_control(now);
     }
 
-    pub(crate) fn poll_and_flush_dirty(
+    fn poll_and_flush_dirty(
         &mut self,
-        udp: &mut net::UdpWriter<'_>,
+        submit: &mut InlineUdpSubmit<'_>,
         budget: usize,
-    ) -> usize {
+    ) -> std::io::Result<usize> {
         // Commands and update retirements can create transports after the
         // worker sampled its turn start. Advance the wheel and RTC from one
         // fresh wall-time sample at the poll boundary.
@@ -7323,9 +7393,8 @@ impl ShardExecution {
         self.fire_timers(now);
         debug_assert!(budget > 0);
         self.drive_rtc_fabric_readers(now);
-        self.flush_registered_rtc(udp);
         if !self.udp_send_batch.is_empty() {
-            self.flush_udp(udp);
+            self.flush_udp(submit, Instant::now())?;
         }
         let mut can_submit = self.udp_send_batch.is_empty();
         if can_submit {
@@ -7382,7 +7451,7 @@ impl ShardExecution {
                 }
                 ConnectionTurn::WaitingForWrite | ConnectionTurn::Exited => {}
             }
-            if self.drain_participant_network(key, udp, &mut can_submit) {
+            if self.drain_participant_network(key, submit, &mut can_submit)? {
                 deferred = Some(key);
                 break;
             }
@@ -7417,7 +7486,7 @@ impl ShardExecution {
             self.dirty.mark(key, participant);
         }
         if can_submit && !self.udp_send_batch.is_empty() {
-            self.flush_udp(udp);
+            self.flush_udp(submit, Instant::now())?;
         }
         for (handle, promotion) in promotions {
             self.register_attached_rtc(handle, promotion);
@@ -7425,7 +7494,7 @@ impl ShardExecution {
         for handle in rtp_retries {
             self.rearm_rtc_fabric_readers(handle);
         }
-        processed
+        Ok(processed)
     }
 }
 
@@ -7703,10 +7772,26 @@ mod wrong_owner_tests {
 
     async fn check_registered_rtc_replacement_barriers() {
         use pulsebeam_runtime::{
-            rt::{DataExecutor, ExecutionConfig, ManagedService, UdpIngress, UdpPump},
+            rt::{
+                DataExecutor, ExecutionConfig, ManagedService, PreparedUdpWrite, RunnableIo,
+                RunnableService, UdpIngress, UdpPump,
+            },
             sync::{CancellationToken, oneshot},
         };
         use slotmap::Key;
+        use std::task::{Context, Poll};
+
+        struct ProtectedProducer(PreparedUdpWrite<Handoff>);
+        impl RunnableService for ProtectedProducer {
+            fn poll_runnable(
+                &mut self,
+                io: &mut RunnableIo,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                assert_eq!(pulsebeam_runtime::rt::current_worker(), Some(1));
+                self.0.poll_submit(io, cx)
+            }
+        }
         use std::num::NonZeroU64;
 
         struct IgnoreIngress;
@@ -7716,7 +7801,7 @@ mod wrong_owner_tests {
 
         let shard = ShardId::new(0);
         let mut executor = DataExecutor::new(
-            ExecutionConfig::on_current_runtime(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            ExecutionConfig::on_current_runtime(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN),
             CancellationToken::new(),
         )
         .await
@@ -7816,18 +7901,26 @@ mod wrong_owner_tests {
         let handoff = UdpHandoff { permit, ticket };
         let mut batch = Box::new(GsoSendBatch::preallocated());
         assert!(batch.append_from(&mut queue));
-        let receipt = path
-            .remote_udp
+        let (turn, receipt) = path
+            .udp_port
             .as_ref()
             .unwrap()
-            .try_submit(batch, move |check| check == permit)
+            .prepare(batch, move |check| check == permit)
             .ok()
             .unwrap();
-        path.udp_owner = Some(handle);
-        path.remote_write = Some(RegisteredUdpWrite {
+        let mut origin = path
+            .registrar
+            .try_register_on(1, ProtectedProducer(turn))
+            .unwrap()
+            .into_join();
+        pulsebeam_runtime::time::timeout(std::time::Duration::from_secs(1), origin.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        path.udp_writes.push(RegisteredUdpWrite {
             owner: handle,
             connection: previous,
-            handoff,
+            handoff: Some(handoff),
             binding,
             receipt,
             result: None,
@@ -7914,7 +8007,7 @@ mod wrong_owner_tests {
             .unwrap()
         );
         let path = core.execution.registered_rtc_path.as_deref().unwrap();
-        let write = path.remote_write.as_ref().unwrap();
+        let write = path.udp_writes.first().unwrap();
         assert!(write.cutoff);
         let drain = write.result.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(drain.submission.accepted, 0);
@@ -8147,7 +8240,16 @@ mod wrong_owner_tests {
             let mut udp = net::UdpListener::new(udp);
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
-            assert_eq!(core.poll_and_flush_dirty(&mut udp.writer(), 256), 2);
+            let processed = core
+                .execution
+                .poll_and_flush_dirty(
+                    &mut |batch, now, authorize| {
+                        Ok(batch.flush_checked(&mut udp.writer(), now, authorize))
+                    },
+                    256,
+                )
+                .unwrap();
+            assert_eq!(processed, 2);
             let deadline = core.next_timer_deadline().unwrap();
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));

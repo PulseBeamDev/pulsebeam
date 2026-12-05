@@ -13,17 +13,27 @@ use crate::{
 
 use super::{ManagedIo, Service, UdpPort};
 
-/// A bounded admission lane to one writer incarnation. Admission does not
-/// imply that a datagram reached the kernel.
-pub struct RemoteUdpPort<H> {
-    binding: UdpBinding,
+/// An output capability bound to one physical socket. Co-located producers
+/// can submit synchronously; other producers use this socket's bounded lane.
+pub struct UdpWritePort<H> {
+    socket: UdpPort,
     queue: mpsc::Sender<Turn<H>>,
+}
+
+impl<H> Clone for UdpWritePort<H> {
+    fn clone(&self) -> Self {
+        Self {
+            socket: self.socket,
+            queue: self.queue.clone(),
+        }
+    }
 }
 
 /// Produced only by the writer after it no longer retains any bytes for the
 /// turn. A closed receipt channel is not a drain acknowledgement.
 pub struct UdpDrainReceipt<H> {
     pub binding: UdpBinding,
+    pub via_lane: bool,
     pub submission: UdpSubmission<H>,
     pub batch: Box<UdpTxBatch<H>>,
 }
@@ -61,110 +71,103 @@ struct Turn<H> {
     batch: Box<UdpTxBatch<H>>,
     cutoff: CancellationToken,
     cutoff_wake: Pin<Box<dyn Future<Output = ()> + Send>>,
-    authorized: Box<dyn FnMut(H) -> bool + Send>,
+    authorized: Box<dyn FnMut(Option<H>) -> bool + Send>,
     receipt: oneshot::Sender<UdpDrainReceipt<H>>,
     submission: UdpSubmission<H>,
+    wake_at: Option<Instant>,
+    blocked: bool,
 }
 
-/// Schedules owned submission turns on the worker that owns the socket.
-/// All tickets in a turn share one revocation fence. The producer must close
-/// it on any affected authority change and await the exact drain receipt.
-pub struct PinnedUdpWriter<H> {
-    socket: UdpPort,
-    inbox: mpsc::Receiver<Turn<H>>,
-    active: Option<Turn<H>>,
-}
-
-impl<H: Copy + Send + Unpin + 'static> PinnedUdpWriter<H> {
-    pub(super) fn lane(socket: UdpPort) -> (RemoteUdpPort<H>, Self) {
-        let (queue, inbox) = mpsc::channel(1);
-        (
-            RemoteUdpPort {
-                binding: socket.binding(),
-                queue,
-            },
-            Self {
-                socket,
-                inbox,
-                active: None,
-            },
-        )
-    }
-}
-
-impl<H: Copy> RemoteUdpPort<H> {
-    pub fn binding(&self) -> UdpBinding {
-        self.binding
-    }
-
-    /// `authorized` checks the ticket's authority on the physical worker,
-    /// on every submission attempt, including retries. A topology change not
-    /// represented by the check must request cutoff and await the receipt.
-    pub fn try_submit(
-        &self,
-        mut batch: Box<UdpTxBatch<H>>,
-        authorized: impl FnMut(H) -> bool + Send + 'static,
-    ) -> Result<PendingUdpDrain<H>, Box<UdpTxBatch<H>>> {
-        let Ok(reserved) = self.queue.try_reserve() else {
-            return Err(batch);
-        };
-        if !batch.prepare_remote(self.binding) {
-            return Err(batch);
-        }
-        let (receipt, receiver) = oneshot::channel();
-        let cutoff = CancellationToken::new();
-        let cutoff_wake = Box::pin(cutoff.clone().cancelled_owned());
-        reserved.send(Turn {
-            batch,
-            cutoff: cutoff.clone(),
-            cutoff_wake,
-            authorized: Box::new(authorized),
-            receipt,
-            submission: UdpSubmission::default(),
-        });
-        Ok(PendingUdpDrain { receiver, cutoff })
-    }
-}
-
-impl<H: Copy + Send + Unpin + 'static> Service for PinnedUdpWriter<H> {
-    fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.active.is_none() {
-            self.active = std::task::ready!(self.inbox.poll_recv(cx));
-        }
-        let Some(turn) = &mut self.active else {
-            return Poll::Ready(Ok(()));
-        };
-        let now = Instant::now();
-        let submitted = self.socket.with_writer(|writer| {
-            turn.batch.flush_checked(writer, now, |permit| {
-                !turn.cutoff.is_cancelled() && (turn.authorized)(permit)
+impl<H: Copy> Turn<H> {
+    fn drive(&mut self, socket: UdpPort, now: Instant) -> io::Result<()> {
+        let submitted = socket.with_writer(|writer| {
+            self.batch.flush_scoped(writer, now, |permit| {
+                !self.cutoff.is_cancelled() && (self.authorized)(permit)
             })
         })?;
-        turn.submission.accepted = turn.submission.accepted.saturating_add(submitted.accepted);
-        turn.submission.completions.extend(submitted.completions);
+        self.accumulate(submitted);
+        self.blocked = self.batch.wants_write(now);
+        self.wake_at = self.batch.next_deadline(now);
+        Ok(())
+    }
 
-        if turn.batch.is_empty() {
-            if let Some(Turn {
-                batch,
-                receipt,
-                submission,
-                ..
-            }) = self.active.take()
-            {
-                let _ = receipt.send(UdpDrainReceipt {
-                    binding: self.socket.binding(),
-                    batch,
-                    submission,
-                });
-            }
-            io.yield_after_tick(cx);
+    fn accumulate(&mut self, submitted: UdpSubmission<H>) {
+        self.submission.accepted = self.submission.accepted.saturating_add(submitted.accepted);
+        self.submission.completions.extend(submitted.completions);
+    }
+
+    fn finish(self, binding: UdpBinding, via_lane: bool) {
+        debug_assert!(self.batch.is_empty());
+        let _ = self.receipt.send(UdpDrainReceipt {
+            binding,
+            via_lane,
+            batch: self.batch,
+            submission: self.submission,
+        });
+    }
+
+    fn abort(mut self, binding: UdpBinding) {
+        let submitted = if self.cutoff.is_cancelled() {
+            self.batch.cutoff()
         } else {
-            let cancelled = turn.cutoff_wake.as_mut().poll(cx).is_ready();
-            let timed = io
-                .poll_deadline(cx, turn.batch.next_deadline(now))
-                .is_ready();
-            let writable = if turn.batch.wants_write(now) {
-                match self.socket.poll_queued_writable(cx) {
+            self.batch.cancel()
+        };
+        self.accumulate(submitted);
+        self.finish(binding, false);
+    }
+}
+
+type QueueReservation<H> = Pin<
+    Box<dyn Future<Output = Result<mpsc::OwnedPermit<Turn<H>>, mpsc::error::SendError<()>>> + Send>,
+>;
+
+/// A single unsettled turn. The output owner drives it from its own residence;
+/// the independent drain handle can fence and observe it after that owner joins.
+pub struct PreparedUdpWrite<H: Copy> {
+    port: UdpWritePort<H>,
+    turn: Option<Turn<H>>,
+    reservation: Option<QueueReservation<H>>,
+}
+
+impl<H: Copy> Drop for PreparedUdpWrite<H> {
+    fn drop(&mut self) {
+        if let Some(turn) = self.turn.take() {
+            turn.abort(self.port.binding());
+        }
+    }
+}
+
+impl<H: Copy + Send + 'static> PreparedUdpWrite<H> {
+    /// Ready means the physical writer took the turn or local submission
+    /// drained it. Only the separately reserved receipt settles its tickets.
+    pub fn poll_submit(
+        &mut self,
+        io: &mut super::RunnableIo,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Some(turn) = &mut self.turn else {
+            return Poll::Ready(Ok(()));
+        };
+        if turn.cutoff_wake.as_mut().poll(cx).is_ready() {
+            if let Some(turn) = self.turn.take() {
+                turn.abort(self.port.binding());
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if self.port.socket.is_local() {
+            self.reservation = None;
+            let now = Instant::now();
+            turn.drive(self.port.socket, now)?;
+            if turn.batch.is_empty() {
+                if let Some(turn) = self.turn.take() {
+                    turn.finish(self.port.binding(), false);
+                }
+                let _ = io.poll_deadline(cx, None);
+                return Poll::Ready(Ok(()));
+            }
+            let timed = io.poll_deadline(cx, turn.wake_at).is_ready();
+            let writable = if turn.blocked {
+                match self.port.socket.poll_writable(cx) {
                     Poll::Ready(result) => {
                         result?;
                         true
@@ -174,9 +177,175 @@ impl<H: Copy + Send + Unpin + 'static> Service for PinnedUdpWriter<H> {
             } else {
                 false
             };
-            if cancelled || timed || writable {
+            if timed || writable {
                 io.yield_after_tick(cx);
             }
+            return Poll::Pending;
+        }
+        let now = Instant::now();
+        if turn.batch.expiry().is_some_and(|expiry| expiry <= now) {
+            let expired = turn.batch.expire(now);
+            turn.accumulate(expired);
+            if turn.batch.is_empty() {
+                self.reservation = None;
+                if let Some(turn) = self.turn.take() {
+                    turn.finish(self.port.binding(), false);
+                }
+                let _ = io.poll_deadline(cx, None);
+                return Poll::Ready(Ok(()));
+            }
+        }
+        if io.poll_deadline(cx, turn.batch.expiry()).is_ready() {
+            io.yield_after_tick(cx);
+        }
+        let reservation = self
+            .reservation
+            .get_or_insert_with(|| Box::pin(self.port.queue.clone().reserve_owned()));
+        let result = std::task::ready!(reservation.as_mut().poll(cx));
+        self.reservation = None;
+        if let Some(mut turn) = self.turn.take() {
+            match result {
+                Ok(reservation) => {
+                    turn.wake_at = Some(Instant::now());
+                    turn.blocked = false;
+                    reservation.send(turn);
+                }
+                Err(_) => turn.abort(self.port.binding()),
+            }
+        }
+        let _ = io.poll_deadline(cx, None);
+        Poll::Ready(Ok(()))
+    }
+}
+
+// One paced turn must not occupy the only physical progress slot. The
+// inbox holds at most one more batch while both physical slots are busy.
+const WRITER_TURNS: usize = 2;
+
+/// Schedules owned submission turns on the worker that owns the socket.
+/// All tickets in a turn share one revocation fence. The producer must close
+/// it on any affected authority change and await the exact drain receipt.
+pub struct PinnedUdpWriter<H> {
+    socket: UdpPort,
+    inbox: mpsc::Receiver<Turn<H>>,
+    active: arrayvec::ArrayVec<Turn<H>, WRITER_TURNS>,
+}
+
+impl<H: Copy + Send + Unpin + 'static> PinnedUdpWriter<H> {
+    pub(super) fn lane(socket: UdpPort) -> (UdpWritePort<H>, Self) {
+        let (queue, inbox) = mpsc::channel(1);
+        (
+            UdpWritePort { socket, queue },
+            Self {
+                socket,
+                inbox,
+                active: arrayvec::ArrayVec::new(),
+            },
+        )
+    }
+}
+
+impl<H: Copy> UdpWritePort<H> {
+    pub fn binding(&self) -> UdpBinding {
+        self.socket.binding()
+    }
+
+    pub fn prepare(
+        &self,
+        batch: Box<UdpTxBatch<H>>,
+        mut authorized: impl FnMut(H) -> bool + Send + 'static,
+    ) -> Result<(PreparedUdpWrite<H>, PendingUdpDrain<H>), Box<UdpTxBatch<H>>> {
+        self.prepare_scoped(batch, None, move |permit| {
+            permit.is_some_and(&mut authorized)
+        })
+    }
+
+    /// Reserve a drain for a batch whose application packets have exact
+    /// permits. Connection-scoped housekeeping uses the separate expiry
+    /// and is checked with `None` immediately before physical submission.
+    pub fn prepare_scoped(
+        &self,
+        mut batch: Box<UdpTxBatch<H>>,
+        expiry: Option<Instant>,
+        authorized: impl FnMut(Option<H>) -> bool + Send + 'static,
+    ) -> Result<(PreparedUdpWrite<H>, PendingUdpDrain<H>), Box<UdpTxBatch<H>>> {
+        if !batch.prepare_scoped(self.binding(), expiry) {
+            return Err(batch);
+        }
+        let (turn, receipt) = Self::turn(batch, authorized);
+        Ok((
+            PreparedUdpWrite {
+                port: self.clone(),
+                turn: Some(turn),
+                reservation: None,
+            },
+            receipt,
+        ))
+    }
+
+    fn turn(
+        batch: Box<UdpTxBatch<H>>,
+        authorized: impl FnMut(Option<H>) -> bool + Send + 'static,
+    ) -> (Turn<H>, PendingUdpDrain<H>) {
+        let (receipt, receiver) = oneshot::channel();
+        let cutoff = CancellationToken::new();
+        let cutoff_wake = Box::pin(cutoff.clone().cancelled_owned());
+        let turn = Turn {
+            batch,
+            cutoff: cutoff.clone(),
+            cutoff_wake,
+            authorized: Box::new(authorized),
+            receipt,
+            submission: UdpSubmission::default(),
+            wake_at: Some(Instant::now()),
+            blocked: false,
+        };
+        (turn, PendingUdpDrain { receiver, cutoff })
+    }
+}
+
+impl<H: Copy + Send + Unpin + 'static> Service for PinnedUdpWriter<H> {
+    fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.active.is_full() {
+            match self.inbox.poll_recv(cx) {
+                Poll::Ready(Some(turn)) => self.active.push(turn),
+                Poll::Ready(None) if self.active.is_empty() => return Poll::Ready(Ok(())),
+                Poll::Ready(None) | Poll::Pending => break,
+            }
+        }
+        let now = Instant::now();
+        let writable = if self.active.iter().any(|turn| turn.blocked) {
+            match self.socket.poll_queued_writable(cx) {
+                Poll::Ready(result) => {
+                    result?;
+                    true
+                }
+                Poll::Pending => false,
+            }
+        } else {
+            false
+        };
+        let mut freed_slot = false;
+        let mut needs_write_registration = false;
+        let mut i = 0;
+        while i < self.active.len() {
+            let turn = &mut self.active[i];
+            let cancelled = turn.cutoff_wake.as_mut().poll(cx).is_ready();
+            if cancelled || turn.wake_at.is_some_and(|at| at <= now) || (turn.blocked && writable) {
+                turn.drive(self.socket, now)?;
+                if turn.batch.is_empty() {
+                    self.active.remove(i).finish(self.socket.binding(), true);
+                    freed_slot = true;
+                    continue;
+                }
+                needs_write_registration |= turn.blocked;
+            }
+            i += 1;
+        }
+        let deadline = self.active.iter().filter_map(|turn| turn.wake_at).min();
+        let timed = io.poll_deadline(cx, deadline).is_ready();
+        if freed_slot || needs_write_registration || timed {
+            io.yield_after_tick(cx);
         }
         Poll::Pending
     }
@@ -187,7 +356,10 @@ mod tests {
     use super::*;
     use crate::{
         net::{ListenerReceive, TxOffer, TxPath, TxTicket, UdpOutcome, UdpPacketQueue, UdpWindow},
-        rt::{DataExecutor, ExecutionConfig, ManagedService, UdpIngress, UdpPump},
+        rt::{
+            DataExecutor, ExecutionConfig, ManagedService, RunnableIo, RunnableService, UdpIngress,
+            UdpPump, current_worker,
+        },
     };
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
@@ -195,6 +367,25 @@ mod tests {
 
     impl UdpIngress for Ignore {
         fn receive(&mut self, _: ListenerReceive<'_>) {}
+    }
+
+    struct Producer(PreparedUdpWrite<u8>, usize, Option<oneshot::Sender<()>>);
+
+    impl RunnableService for Producer {
+        fn poll_runnable(
+            &mut self,
+            io: &mut RunnableIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            assert_eq!(current_worker(), Some(self.1));
+            let result = self.0.poll_submit(io, cx);
+            if result.is_pending()
+                && let Some(blocked) = self.2.take()
+            {
+                let _ = blocked.send(());
+            }
+            result
+        }
     }
 
     struct ObserveWriter(PinnedUdpWriter<u8>, Option<oneshot::Sender<()>>);
@@ -237,10 +428,34 @@ mod tests {
         Ok((batch, ticket))
     }
 
+    async fn fuse(
+        executor: &DataExecutor,
+        port: &UdpWritePort<u8>,
+        batch: Box<UdpTxBatch<u8>>,
+        authorized: impl FnMut(u8) -> bool + Send + 'static,
+    ) -> UdpDrainReceipt<u8> {
+        let (turn, receipt) = port.prepare(batch, authorized).ok().unwrap();
+        let mut producer = executor
+            .runnable_registrar()
+            .try_register_on(0, Producer(turn, 0, None))
+            .unwrap()
+            .into_join();
+        tokio::time::timeout(Duration::from_secs(1), producer.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let drain = tokio::time::timeout(Duration::from_secs(1), receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!drain.via_lane);
+        drain
+    }
+
     #[tokio::test]
     async fn remote_cancel_wakes_physical_writer_and_returns_exact_drain() {
         let mut executor = DataExecutor::new(
-            ExecutionConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            ExecutionConfig::new(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN),
             CancellationToken::new(),
         )
         .await
@@ -264,6 +479,41 @@ mod tests {
             .await
             .unwrap();
         let (socket, remote, writer) = port.await.unwrap();
+        // No writer service has been started. Co-located submission
+        // cannot rely on the crossing lane to make progress.
+        let (batch, ticket) = stage(
+            Box::new(UdpTxBatch::preallocated()),
+            source,
+            destination,
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        let UdpDrainReceipt {
+            batch, submission, ..
+        } = fuse(&executor, &remote, batch, |permit| permit == 7).await;
+        assert!(batch.is_empty());
+        assert_eq!(submission.accepted, 1);
+        assert_eq!(submission.completions.len(), 1);
+        assert_eq!(submission.completions[0].ticket, Some(ticket));
+        assert_eq!(submission.completions[0].outcome, UdpOutcome::Submitted);
+        let (batch, ticket) = stage(batch, source, destination, Instant::now(), false).unwrap();
+        let UdpDrainReceipt {
+            batch, submission, ..
+        } = fuse(&executor, &remote, batch, |_| false).await;
+        assert!(batch.is_empty());
+        assert_eq!(submission.accepted, 0);
+        assert_eq!(submission.completions.len(), 1);
+        assert_eq!(submission.completions[0].ticket, Some(ticket));
+        assert_eq!(submission.completions[0].outcome, UdpOutcome::Cutoff);
+        let mut bytes = [0; 32];
+        let (length, sender) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(sender, source);
+        assert_eq!(bytes.get(..length), Some(b"protected".as_slice()));
         let (batch, ticket) = stage(
             Box::new(UdpTxBatch::preallocated()),
             source,
@@ -272,9 +522,41 @@ mod tests {
             true,
         )
         .unwrap();
-        let mut pending = remote.try_submit(batch, |permit| permit == 7).ok().unwrap();
+        let (prepared, mut pending) = remote.prepare(batch, |permit| permit == 7).ok().unwrap();
+        let mut origin = executor
+            .runnable_registrar()
+            .try_register_on(1, Producer(prepared, 1, None))
+            .unwrap()
+            .into_join();
+        tokio::time::timeout(Duration::from_secs(1), origin.wait())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(matches!(
             pending.receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let (blocked, blocked_ticket) = stage(
+            Box::new(UdpTxBatch::preallocated()),
+            source,
+            destination,
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        let (blocked, mut next) = remote.prepare(blocked, |permit| permit == 7).ok().unwrap();
+        let (notify, waiting) = oneshot::channel();
+        let mut second = executor
+            .runnable_registrar()
+            .try_register_on(1, Producer(blocked, 1, Some(notify)))
+            .unwrap()
+            .into_join();
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            next.try_receive(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
         let (observation, polled) = oneshot::channel();
@@ -292,19 +574,42 @@ mod tests {
             pending.receiver.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
+        tokio::time::timeout(Duration::from_secs(1), second.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.submission.accepted, 1);
+        let completed = sent.submission.completions.first().unwrap();
+        assert_eq!(completed.ticket, Some(blocked_ticket));
+        assert_eq!(completed.outcome, UdpOutcome::Submitted);
+        let (length, sender) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(sender, source);
+        assert_eq!(bytes.get(..length), Some(b"protected".as_slice()));
+        assert!(matches!(
+            pending.try_receive(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         pending.request_cutoff();
         let drained = tokio::time::timeout(Duration::from_secs(1), pending)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(drained.binding, socket.binding());
+        assert!(drained.via_lane);
         assert_eq!(drained.submission.accepted, 0);
         let dropped = drained.submission.completions.first().unwrap();
         assert_eq!(dropped.ticket, Some(ticket));
         assert_eq!(dropped.permit, Some(7));
         assert_eq!(dropped.outcome, UdpOutcome::Cutoff);
         assert!(drained.batch.is_empty());
-        let mut bytes = [0; 32];
         assert_eq!(
             peer.try_recv_from(&mut bytes).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -312,7 +617,12 @@ mod tests {
 
         let (batch, rejected) =
             stage(drained.batch, source, destination, Instant::now(), false).unwrap();
-        let pending = remote.try_submit(batch, |permit| permit == 8).ok().unwrap();
+        let (prepared, pending) = remote.prepare(batch, |permit| permit == 8).ok().unwrap();
+        let _last = executor
+            .runnable_registrar()
+            .try_register_on(1, Producer(prepared, 1, None))
+            .unwrap()
+            .into_join();
         let refused = tokio::time::timeout(Duration::from_secs(1), pending)
             .await
             .unwrap()
@@ -326,24 +636,6 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
 
-        let (batch, next) =
-            stage(refused.batch, source, destination, Instant::now(), false).unwrap();
-        let pending = remote.try_submit(batch, |permit| permit == 7).ok().unwrap();
-        let sent = tokio::time::timeout(Duration::from_secs(1), pending)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(sent.submission.accepted, 1);
-        let completed = sent.submission.completions.first().unwrap();
-        assert_eq!(completed.ticket, Some(next));
-        assert_eq!(completed.outcome, UdpOutcome::Submitted);
-        let (length, sender) =
-            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut bytes))
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(sender, source);
-        assert_eq!(bytes.get(..length), Some(b"protected".as_slice()));
         executor.finish().await.unwrap();
     }
 }

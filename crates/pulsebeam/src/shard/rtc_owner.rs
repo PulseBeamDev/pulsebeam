@@ -2,12 +2,13 @@ use std::{
     future::Future,
     io,
     num::NonZeroUsize,
+    pin::Pin,
     task::{Context, Poll},
 };
 
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
-    rt::{RunnableIo, RunnableJoin, RunnableRegistrar, RunnableService},
+    rt::{PreparedUdpWrite, RunnableIo, RunnableJoin, RunnableRegistrar, RunnableService},
     sync::CancellationToken,
     time::Instant,
 };
@@ -17,7 +18,7 @@ use crate::{
     ice_tcp::{PreparedTcpWrite, WriterRetirement},
     participant::{
         Connection, ConnectionTurn, ParticipantInput,
-        batcher::{AppendStatus, NetworkEgress, OwnedPacketQueue},
+        batcher::{AppendStatus, Handoff, NetworkEgress, OwnedPacketQueue},
         effect::ApplyEffect,
         media_authority::MediaAuthority,
         transport::{PreparedHandoff, RtcIngress, RtcWriteResult, UdpHandoff},
@@ -98,7 +99,6 @@ pub(super) struct RtcOutput {
     pub(super) udp_handoff: Option<UdpHandoff>,
     pub(super) admission: Option<WhepAdmission>,
     pub(super) tcp: Option<Box<PreparedTcpWrite>>,
-    pub(super) write_completion: Option<RtcWriteResult>,
     pub(super) terminal: bool,
 }
 
@@ -116,11 +116,16 @@ impl NetworkEgress for RtcOutput {
     }
 }
 
+enum OutputCredit {
+    Recycle(Box<RtcOutput>),
+    Submit(PreparedUdpWrite<Handoff>),
+}
+
 pub(super) struct RtcLink {
     ingress: mailbox::Sender<RtcIngress>,
     control: mailbox::Sender<RtcControl>,
     writes: mailbox::Sender<RtcWriteResult>,
-    recycle: mailbox::Sender<Box<RtcOutput>>,
+    recycle: mailbox::Sender<OutputCredit>,
     stop: CancellationToken,
     writers: Vec<WriterRetirement>,
 }
@@ -165,6 +170,7 @@ impl RtcLink {
                         write_results,
                         return_path,
                         output,
+                        prepared_udp: None,
                         batch: Some(Box::new(RtcOutput {
                             who,
                             events: EventPipeline::with_capacity(PUBLICATIONS_PER_TURN),
@@ -173,11 +179,10 @@ impl RtcLink {
                             udp_handoff: None,
                             admission: None,
                             tcp: None,
-                            write_completion: None,
                             terminal: false,
                         })),
                         clock,
-                        stop: stop.clone(),
+                        stopped: Box::pin(stop.clone().cancelled_owned()),
                         wake: Some(Instant::now()),
                         exited: false,
                     },
@@ -235,7 +240,13 @@ impl RtcLink {
     }
 
     pub(super) fn recycle(&self, batch: Box<RtcOutput>) {
-        let _ = self.recycle.try_send(batch);
+        let _ = self.recycle.try_send(OutputCredit::Recycle(batch));
+    }
+
+    pub(super) fn submit_udp(&self, turn: PreparedUdpWrite<Handoff>) {
+        if self.recycle.try_send(OutputCredit::Submit(turn)).is_err() {
+            self.stop();
+        }
     }
 
     pub(super) fn is_stopped(&self) -> bool {
@@ -263,11 +274,12 @@ struct RtcOwner {
     inbox: mailbox::Receiver<RtcIngress>,
     commands: mailbox::Receiver<RtcControl>,
     write_results: mailbox::Receiver<RtcWriteResult>,
-    return_path: mailbox::Receiver<Box<RtcOutput>>,
+    return_path: mailbox::Receiver<OutputCredit>,
     output: mailbox::Sender<RtcMessage>,
+    prepared_udp: Option<PreparedUdpWrite<Handoff>>,
     batch: Option<Box<RtcOutput>>,
     clock: Option<Snapshot>,
-    stop: CancellationToken,
+    stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
     wake: Option<Instant>,
     exited: bool,
 }
@@ -294,28 +306,29 @@ impl RtcOwner {
 
 impl RunnableService for RtcOwner {
     fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.stop.is_cancelled() {
+        if self.stopped.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Ok(()));
         }
-        if self.batch.is_none() {
-            let ready = std::pin::pin!(self.return_path.readable()).poll(cx);
-            match ready {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(false) => return Poll::Ready(Ok(())),
-                Poll::Ready(true) => self.batch = self.return_path.try_recv().ok(),
+        while self.batch.is_none() {
+            if let Some(turn) = &mut self.prepared_udp {
+                std::task::ready!(turn.poll_submit(io, cx))?;
+                self.prepared_udp = None;
+            }
+            let Some(credit) = std::task::ready!(std::pin::pin!(self.return_path.recv()).poll(cx))
+            else {
+                return Poll::Ready(Ok(()));
+            };
+            match credit {
+                OutputCredit::Recycle(batch) => self.batch = Some(batch),
+                OutputCredit::Submit(turn) => self.prepared_udp = Some(turn),
             }
         }
-        let completed_write = self
-            .batch
-            .as_mut()
-            .and_then(|batch| batch.write_completion.take())
-            .is_some_and(|result| self.connection.accept_ingress(RtcIngress::Write(result)));
         let write_ready = std::pin::pin!(self.write_results.readable()).poll(cx);
-        let completed_write =
-            completed_write
-                || self.write_results.try_recv().ok().is_some_and(|result| {
-                    self.connection.accept_ingress(RtcIngress::Write(result))
-                });
+        let completed_write = self
+            .write_results
+            .try_recv()
+            .ok()
+            .is_some_and(|result| self.connection.accept_ingress(RtcIngress::Write(result)));
         let control_ready = std::pin::pin!(self.commands.readable()).poll(cx);
         let network_ready = std::pin::pin!(self.inbox.readable()).poll(cx);
         if !completed_write

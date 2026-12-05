@@ -92,6 +92,20 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("ShardFrame::Ingress", worker)
         self.assertNotIn("InboxSender", tcp)
 
+    def test_registered_udp_uses_the_runtime_writer_at_the_runnable(self):
+        source = CRATES / "pulsebeam" / "src" / "shard"
+        core = (source / "core.rs").read_text()
+        rtc = (source / "rtc_owner.rs").read_text()
+        native = (source / "quic.rs").read_text()
+        worker = (source / "worker.rs").read_text()
+        self.assertIn("turn.poll_submit(io, cx)", rtc)
+        self.assertIn("socket.submit_datagram(slot, datagram)", native)
+        self.assertNotIn("with_writer(", worker)
+        self.assertNotIn("SocketOutput>,", worker)
+        self.assertNotIn("try_queue_registered_udp", core)
+        self.assertNotIn("fence_remote_registered_udp", core)
+        self.assertNotIn("write_completion:", rtc)
+
     def test_workspace_does_not_resolve_retired_noq_backend(self):
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         noq = [pkg["name"] for pkg in lock["package"]

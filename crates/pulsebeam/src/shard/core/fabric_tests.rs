@@ -1273,7 +1273,14 @@ impl FabricRtpFixture {
         now: Instant,
     ) -> bool {
         self.queue_receiver_datagrams();
-        self.execution.flush_udp_at(&mut listener.writer(), now)
+        self.execution
+            .flush_udp(
+                &mut |batch, now, authorize| {
+                    Ok(batch.flush_checked(&mut listener.writer(), now, authorize))
+                },
+                now,
+            )
+            .expect("fixture writer is active")
     }
 
     pub(crate) fn submit_receiver(

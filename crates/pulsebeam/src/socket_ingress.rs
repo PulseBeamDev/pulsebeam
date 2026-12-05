@@ -29,8 +29,8 @@ pub(crate) type SocketAddress = pulsebeam_runtime::rt::IngressAddress<SocketInpu
 
 pub(crate) struct SocketOutput {
     pub port: UdpPort,
-    pub remote_udp:
-        Option<pulsebeam_runtime::rt::RemoteUdpPort<crate::participant::batcher::Handoff>>,
+    pub protected_udp:
+        Option<pulsebeam_runtime::rt::UdpWritePort<crate::participant::batcher::Handoff>>,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
     pub service: usize,
 }

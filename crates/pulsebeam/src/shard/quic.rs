@@ -15,8 +15,8 @@ use pulsebeam_agent_quic::{
     },
 };
 use pulsebeam_runtime::{
-    net::{DatagramSubmission, UdpWriter},
-    rt::{RunnableJoins, RunnableRegistrar, RunnableRetirement},
+    net::DatagramSubmission,
+    rt::{RunnableJoins, RunnableRegistrar, RunnableRetirement, UdpPort},
     sync::oneshot,
     time::Instant,
 };
@@ -80,6 +80,7 @@ enum OutputResource {
 
 pub(super) struct QuicShard {
     ingress: Ingress,
+    socket: Option<UdpPort>,
     controller: mailbox::Sender<ControllerCommand>,
     registration: Option<(RunnableRegistrar, usize)>,
     to_shard: mailbox::Sender<owner::Turn>,
@@ -264,6 +265,7 @@ impl QuicShard {
         );
         Self {
             ingress,
+            socket: None,
             controller,
             registration,
             to_shard,
@@ -421,8 +423,13 @@ impl QuicShard {
         self.ingress.deadline()
     }
 
-    pub fn wants_write(&self) -> bool {
-        self.ingress.wants_write() || !self.blocked.is_empty()
+    pub fn bind_socket(&mut self, socket: UdpPort) {
+        self.socket = Some(socket);
+    }
+
+    pub fn write_interest(&self) -> Option<UdpPort> {
+        self.socket
+            .filter(|_| self.ingress.wants_write() || !self.blocked.is_empty())
     }
 
     pub async fn ready(&mut self) {
@@ -481,16 +488,20 @@ impl QuicShard {
     pub fn poll(
         &mut self,
         shard: ShardId,
-        writer: &mut UdpWriter<'_>,
         now: Instant,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
         cx: &mut Context<'_>,
     ) -> std::io::Result<()> {
+        let Some(socket) = self.socket else {
+            return Ok(());
+        };
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
         }
-        self.ingress.flush_reply(writer, now)?;
+        self.ingress.flush_reply(now, |source, peer, payload| {
+            socket.submit_bootstrap(source, peer, payload)
+        })?;
         for _ in 0..POLL_BUDGET {
             let Some((handle, retirement)) = self.joins.try_recv() else {
                 break;
@@ -504,7 +515,7 @@ impl QuicShard {
             }
         }
         if !self.blocked.is_empty()
-            && let Poll::Ready(result) = writer.poll_writable(cx)
+            && let Poll::Ready(result) = socket.poll_writable(cx)
         {
             result?;
             for _ in 0..POLL_BUDGET {
@@ -518,7 +529,7 @@ impl QuicShard {
             let Ok(turn) = self.turns.try_recv() else {
                 break;
             };
-            self.service(shard, writer, now, events, core, turn)?;
+            self.service(shard, socket, now, events, core, turn)?;
         }
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
@@ -529,7 +540,7 @@ impl QuicShard {
     fn service(
         &mut self,
         shard: ShardId,
-        writer: &mut UdpWriter<'_>,
+        socket: UdpPort,
         now: Instant,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
@@ -626,9 +637,12 @@ impl QuicShard {
             if port.prepare_output().is_err() {
                 port.close();
             }
-            match ingress::flush(&mut port, &mut link.tx, writer, |tag| {
-                session.authorizes(tag, now, core.quic_execution())
-            })? {
+            match ingress::flush(
+                &mut port,
+                &mut link.tx,
+                |tag| session.authorizes(tag, now, core.quic_execution()),
+                |slot, datagram| socket.submit_datagram(slot, datagram),
+            )? {
                 Some(DatagramSubmission::Blocked) => {
                     self.blocked.insert(handle);
                 }

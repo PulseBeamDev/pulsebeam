@@ -9,7 +9,7 @@ use pulsebeam_agent_quic::{
     transport::{UDP_PAYLOAD_BYTES, server::ServerAssociation, server_tls::ServerTls},
 };
 use pulsebeam_runtime::{
-    net::{DatagramSubmission, TxDatagram, TxPath, UdpTxSlot, UdpWindow, UdpWriter},
+    net::{DatagramSubmission, TxDatagram, TxPath, UdpTxSlot, UdpWindow},
     rt::Recipient,
     time::Instant,
 };
@@ -233,14 +233,17 @@ impl Ingress {
 
     pub(crate) fn flush_reply(
         &mut self,
-        writer: &mut UdpWriter<'_>,
         now: Instant,
+        send: impl FnOnce(
+            std::net::SocketAddr,
+            std::net::SocketAddr,
+            &[u8],
+        ) -> io::Result<DatagramSubmission>,
     ) -> io::Result<()> {
         if let Some(reply) = self.reply.take()
             && reply.expires > now
             && let Some(payload) = self.reply_bytes.get(..reply.len)
-            && writer.submit_from(reply.route.local, reply.route.peer, payload)?
-                == DatagramSubmission::Blocked
+            && send(reply.route.local, reply.route.peer, payload)? == DatagramSubmission::Blocked
         {
             self.reply = Some(reply);
         }
@@ -262,14 +265,16 @@ pub(crate) fn reconcile_output<A: Copy + Eq>(
 pub(crate) fn flush<A: Copy + Eq>(
     port: &mut ServerAssociation<A>,
     tx: &mut UdpTxSlot<OutputId>,
-    writer: &mut UdpWriter<'_>,
     live: impl FnMut(A) -> bool,
+    send: impl FnOnce(
+        &mut UdpTxSlot<OutputId>,
+        TxDatagram<'_, OutputId>,
+    ) -> io::Result<DatagramSubmission>,
 ) -> io::Result<Option<DatagramSubmission>> {
     let outcome = port.submit_output(live, |packet| {
         tx.retain_output(Some(packet.id));
-        let outcome = tx.submit(
-            writer,
-            Instant::now(),
+        let outcome = send(
+            tx,
             TxDatagram {
                 output: packet.id,
                 path: TxPath::from_tuple(packet.from, packet.to),

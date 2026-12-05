@@ -345,7 +345,8 @@ async fn prove_h264(
     let before_refresh = counter("rtc_whip_refresh_requested");
     let before_whip = counter("rtc_publisher_registered");
     let before_whep_owner = counter("rtc_whep_registered");
-    let before_queued_udp = counter("rtc_whep_udp_writer_submitted");
+    let before_fused_udp = counter("rtc_whep_udp_fused_submitted");
+    let mut before_crossed_udp = counter("rtc_whep_udp_writer_submitted");
     let factory = host.raw_peer_factory(Some(VideoEncoderFactoryHandle::builtin()?))?;
     let (mut receiver, _, receive) = camera(&factory, ReceiveOnly, b"1", b"42001f")?;
     let request = SdpRequest::gather(
@@ -496,6 +497,7 @@ async fn prove_h264(
             .await?;
             anyhow::ensure!(moved.1 == target);
             viewer_owner = Some(id);
+            before_crossed_udp = counter("rtc_whep_udp_writer_submitted");
             at_move = Some((frame, udp.peaks(), h264_enqueued() - before_h264));
             luma = AFTER_MOVE;
             decoded.clear();
@@ -522,9 +524,20 @@ async fn prove_h264(
     }
     let peaks = udp.peaks();
     anyhow::ensure!(
-        cross_shard || counter("rtc_whep_udp_writer_submitted") > before_queued_udp,
-        "registered H.264 UDP never settled at the pinned writer"
+        counter("rtc_whep_udp_fused_submitted") > before_fused_udp,
+        "co-located H.264 did not submit directly at its bound socket"
     );
+    if viewer_owner.is_some() {
+        anyhow::ensure!(
+            counter("rtc_whep_udp_writer_submitted") > before_crossed_udp,
+            "moved H.264 owner did not cross back to its original socket's writer"
+        );
+    } else {
+        anyhow::ensure!(
+            counter("rtc_whep_udp_writer_submitted") == before_crossed_udp,
+            "co-located H.264 unexpectedly consumed a writer lane"
+        );
+    }
     anyhow::ensure!(
         decoded.len() >= MIN_DECODED_FRAMES
             && counter("fabric_whep_rtp_enqueued") > before_whep

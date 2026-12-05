@@ -32,7 +32,7 @@ use crate::participant::effect::{
 use crate::participant::event::{
     DataPublisherInput, ParticipantSink, PublisherInput, PublisherInputKind,
 };
-use crate::participant::media_authority::{MediaAuthority, MediaGrant};
+use crate::participant::media_authority::{MediaAuthority, MediaGrant, OutputLifetime};
 use crate::participant::reverse::{ReverseInput, ReversePacket};
 use crate::route::NodeTransportAddress;
 use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
@@ -2111,6 +2111,15 @@ impl Connection {
             }
         }
         true
+    }
+
+    pub(crate) fn output_lifetime(&self) -> OutputLifetime {
+        OutputLifetime::new(
+            self.authorization_expiry,
+            self.native_handoff
+                .as_ref()
+                .map(EndpointHandoff::execution_authority),
+        )
     }
 
     pub(crate) fn fabric_source_authorized(&self, source: FabricSourceHandle) -> bool {

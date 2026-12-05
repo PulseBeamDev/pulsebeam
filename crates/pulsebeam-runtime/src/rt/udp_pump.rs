@@ -2,11 +2,18 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     io,
+    net::SocketAddr,
     rc::{Rc, Weak},
     task::{Context, Poll},
 };
 
-use crate::net::{ListenerReceive, UdpBinding, UdpListener, UdpWriter};
+use crate::{
+    net::{
+        DatagramSubmission, ListenerReceive, TxDatagram, UdpBinding, UdpListener, UdpSubmission,
+        UdpTxBatch, UdpTxSlot, UdpWriter,
+    },
+    time::Instant,
+};
 
 use super::{ManagedIo, Service, WorkerSlot, WorkerStartup, current_worker};
 
@@ -65,7 +72,7 @@ impl<I: UdpIngress> UdpPump<I> {
     ) -> io::Result<(
         Self,
         UdpPort,
-        super::RemoteUdpPort<H>,
+        super::UdpWritePort<H>,
         super::PinnedUdpWriter<H>,
     )> {
         let (pump, port) = Self::attach(startup, socket, ingress)?;
@@ -80,8 +87,12 @@ impl UdpPort {
         self.binding
     }
 
+    pub(super) fn is_local(self) -> bool {
+        current_worker() == Some(self.worker)
+    }
+
     fn with_listener<R>(self, use_socket: impl FnOnce(&mut UdpListener) -> R) -> io::Result<R> {
-        if current_worker() != Some(self.worker) {
+        if !self.is_local() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "writer is on another worker",
@@ -96,6 +107,34 @@ impl UdpPort {
 
     pub fn with_writer<R>(self, write: impl FnOnce(&mut UdpWriter<'_>) -> R) -> io::Result<R> {
         self.with_listener(|listener| write(&mut listener.writer()))
+    }
+
+    pub fn submit_bootstrap(
+        self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        payload: &[u8],
+    ) -> io::Result<DatagramSubmission> {
+        self.with_writer(|writer| writer.submit_from(source, destination, payload))?
+    }
+
+    /// Fused submission for a socket-local producer with an exclusive borrow
+    /// over its authorization state and staged packet image.
+    pub fn flush_batch<H: Copy>(
+        self,
+        batch: &mut UdpTxBatch<H>,
+        now: Instant,
+        authorized: impl FnMut(H) -> bool,
+    ) -> io::Result<UdpSubmission<H>> {
+        self.with_writer(|writer| batch.flush_checked(writer, now, authorized))
+    }
+
+    pub fn submit_datagram<K: Eq>(
+        self,
+        slot: &mut UdpTxSlot<K>,
+        datagram: TxDatagram<'_, K>,
+    ) -> io::Result<DatagramSubmission> {
+        self.with_writer(|writer| slot.submit(writer, Instant::now(), datagram))?
     }
 
     pub(super) fn poll_queued_writable(self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

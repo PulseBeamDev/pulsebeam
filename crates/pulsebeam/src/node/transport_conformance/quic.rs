@@ -274,7 +274,9 @@ async fn witness(ip: IpAddr) -> Result<()> {
                 Err(error) => return Err(error.into()),
             }
             let mut writer = server.writer();
-            ingress.flush_reply(&mut writer, now)?;
+            ingress.flush_reply(now, |source, peer, payload| {
+                writer.submit_from(source, peer, payload)
+            })?;
             if let Some((handle, peer, aliases, binding)) = &mut association {
                 peer.tick(now.into_std());
                 echo.service(*handle, peer, now, &payload, &mut received)?;
@@ -282,8 +284,12 @@ async fn witness(ip: IpAddr) -> Result<()> {
                 ingress.maintain_cids(binding, peer, aliases, now);
                 peer.prepare_output()?;
                 ensure!(
-                    ingress::flush(peer, &mut native_tx, &mut writer, |()| true)?
-                        != Some(DatagramSubmission::PathMtu)
+                    ingress::flush(
+                        peer,
+                        &mut native_tx,
+                        |()| true,
+                        |slot, datagram| { slot.submit(&mut writer, Instant::now(), datagram) }
+                    )? != Some(DatagramSubmission::PathMtu)
                 );
             }
             forward(&upstream, &relay, local)?;

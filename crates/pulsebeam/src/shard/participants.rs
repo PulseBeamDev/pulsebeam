@@ -586,6 +586,22 @@ impl ParticipantRegistry {
                 && !owner.grant.expiry.is_expired_at(now))
     }
 
+    pub(super) fn quic_output_lifetime(
+        &self,
+        handle: ParticipantHandle,
+        association: NonZeroU64,
+    ) -> Option<crate::participant::media_authority::OutputLifetime> {
+        match self.participants.get(handle)?.as_ref() {
+            ShardOwner::Quic(owner) if owner.association == association => {
+                Some(crate::participant::media_authority::OutputLifetime::new(
+                    Some(owner.grant.expiry),
+                    None,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn quic_grant(
         &self,
         connection: ConnectionId,

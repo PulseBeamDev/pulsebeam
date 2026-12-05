@@ -18,6 +18,40 @@ pub(crate) struct MediaAuthority {
     execution: Option<ExecutionAuthority>,
 }
 
+/// The latest expiry an already-admitted image can rely on. Topology
+/// changes still fence the writer and wait for that image's settlement.
+#[derive(Clone)]
+pub(crate) struct OutputLifetime {
+    expiry: Option<AuthorizationExpiry>,
+    execution: Option<ExecutionAuthority>,
+}
+
+impl OutputLifetime {
+    pub(crate) fn new(
+        expiry: Option<AuthorizationExpiry>,
+        execution: Option<ExecutionAuthority>,
+    ) -> Self {
+        Self { expiry, execution }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        !self
+            .expiry
+            .is_some_and(|expiry| expiry.is_expired_at(unix_now()))
+            && self
+                .execution
+                .as_ref()
+                .is_none_or(ExecutionAuthority::is_live)
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl MediaGrant {
     pub(crate) fn pair(expiry: Option<AuthorizationExpiry>) -> (Self, MediaAuthority) {
         let seconds = expiry.map_or(u64::MAX, AuthorizationExpiry::unix_seconds);
@@ -57,11 +91,7 @@ impl MediaAuthority {
     }
 
     pub(crate) fn authorizes_now(&self) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.authorizes(now)
+        self.authorizes(unix_now())
     }
 
     fn authorizes(&self, now: u64) -> bool {
