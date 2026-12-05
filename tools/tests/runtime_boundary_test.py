@@ -105,6 +105,13 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("bind_received_frame(", worker)
         self.assertNotIn("InboxSender", tcp)
 
+    def test_signaling_readiness_does_not_use_shard_commands(self):
+        app = CRATES / "pulsebeam" / "src"
+        worker = (app / "shard/worker.rs").read_text()
+        native_service = (app / "control/controller/native_service.rs").read_text()
+        self.assertNotIn("NativeReady", worker)
+        self.assertNotIn("ShardCommand::NativeReady", native_service)
+
     def test_registered_udp_uses_the_runtime_writer_at_the_runnable(self):
         source = CRATES / "pulsebeam" / "src" / "shard"
         core = (source / "core.rs").read_text().split("\nmod fabric_tests;", 1)[0]

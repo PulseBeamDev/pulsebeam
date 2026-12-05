@@ -471,8 +471,10 @@ fn declaration_without_a_usable_binding_is_not_invented_execution() {
 
 #[test]
 fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output() {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     for in_flight in [false, true] {
         let mut participant = participant();
+        assert!(participant.poll_native_wakeup(&mut cx));
         let initial = participant
             .native_handoff
             .as_mut()
@@ -568,7 +570,8 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
         participant
             .endpoint
             .execute_native_command(delayed, &mut sink);
-        participant.native_ready();
+        assert!(participant.poll_native_wakeup(&mut cx));
+        assert!(!participant.poll_native_wakeup(&mut cx));
         if let Some(installation) = retained {
             assert!(
                 participant
