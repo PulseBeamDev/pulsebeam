@@ -195,10 +195,21 @@ impl Get {
         if !declarations.published_queryable(self.interest, self.project, room, now) {
             return None;
         }
-        self.serve_routed(request, controller)
+        self.serve_body(request, controller)
     }
 
     pub(in crate::control::controller) fn serve_routed(
+        self,
+        request: NonZeroU64,
+        controller: &ControllerActor<'_>,
+    ) -> Option<Box<[u8]>> {
+        if self.interest != super::super::regional_routing::ROUTED.interest {
+            return None;
+        }
+        self.serve_body(request, controller)
+    }
+
+    fn serve_body(
         self,
         request: NonZeroU64,
         controller: &ControllerActor<'_>,

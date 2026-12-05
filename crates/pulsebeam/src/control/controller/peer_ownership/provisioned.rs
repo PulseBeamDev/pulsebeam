@@ -938,15 +938,17 @@ impl Association {
         }
     }
 
+    fn live_catalog_exchange(&self, now: Instant) -> Option<&Exchange> {
+        (self.lane.is_ready() && self.lease.is_live(now) && self.session.is_some())
+            .then_some(self.declarations.as_ref()?)
+    }
+
     fn catalog_declaration(
         &self,
         room: ProjectRoomKey,
         now: Instant,
     ) -> Option<(DeclarationId, Finalized)> {
-        if !self.lane.is_ready() || !self.lease.is_live(now) || self.session.is_none() {
-            return None;
-        }
-        let cut = self.declarations.as_ref()?.ready(
+        let cut = self.live_catalog_exchange(now)?.ready(
             Declaration {
                 project: room.project,
                 room: room.room,
@@ -1614,7 +1616,7 @@ impl Association {
         let direct_interest = self.accepts_direct_interest(turn.network());
         let mut interests = Vec::new();
         let mut sampled = false;
-        let mut catalog_budget = DispatchBudget::new(1);
+        let mut catalog_budget = DispatchBudget::catalog();
         for _ in 0..RECEIVE_BUDGET {
             let Some(bytes) = self.lane.try_recv() else {
                 break;
@@ -1647,7 +1649,7 @@ impl Association {
             if neighbor::recognizes(&bytes) {
                 if turn.network().regional_routing.is_none()
                     && let Some(actor) = turn.edge()
-                    && let Some(declarations) = &self.declarations
+                    && let Some(declarations) = self.live_catalog_exchange(now)
                 {
                     match neighbor::decode(&bytes) {
                         Some(neighbor::MessageOnStream::Get(id, get)) => {

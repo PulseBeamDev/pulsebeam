@@ -1,5 +1,9 @@
 use super::*;
-use crate::entity::{ProjectId, RoomId};
+use crate::{
+    cluster::MAX_CATALOG_MEMBERS,
+    entity::{ProjectId, RoomId},
+};
+use pulsebeam_core::identity::NodeId;
 use std::{collections::BTreeMap, time::Duration};
 
 struct View {
@@ -104,7 +108,8 @@ fn coverage_counts_only_fresh_distinct_expected_incarnations_and_merges_in_order
     )
     .unwrap();
     assert!(missing.cut().partial());
-    assert_eq!(missing.scan_cost(), 2);
+    assert_eq!(missing.scan_cost(), 1);
+    assert!(matches!(missing.next(None).unwrap(), ReadStep::Row(row) if row.canonical == "b"));
     let ready = Responders::at_cut(
         &local,
         [a, b],
@@ -338,9 +343,15 @@ fn configured_cut_requires_current_evidence_from_each_owner() {
     let second = ready(b, &answer, soon);
     let finalized = empty(b, local.scope, soon);
     for (case, observation, revision, deadline, scan_cost) in [
-        ("missing", None, None, later, 2),
-        ("current answer", Some(second), Some(catalog), soon, 3),
-        ("finalized empty", Some(finalized), Some(absent), soon, 2),
+        ("missing", None, None, None, 1),
+        ("current answer", Some(second), Some(catalog), Some(soon), 3),
+        (
+            "finalized empty",
+            Some(finalized),
+            Some(absent),
+            Some(soon),
+            2,
+        ),
     ] {
         let responders = Responders::at_cut(
             &local,
@@ -350,7 +361,10 @@ fn configured_cut_requires_current_evidence_from_each_owner() {
         )
         .unwrap_or_else(|_| panic!("{case}: unexpected cut failure"));
         let partial = revision.is_none();
-        let expected = BTreeMap::from([(a, Some(first_revision.clone())), (b, revision)]);
+        let expected = BTreeMap::from([
+            (a, (!partial).then(|| first_revision.clone())),
+            (b, revision),
+        ]);
         assert_eq!(
             responders.cut(),
             &Cut {
@@ -360,7 +374,7 @@ fn configured_cut_requires_current_evidence_from_each_owner() {
             "{case}"
         );
         assert_eq!(responders.cut().partial(), partial, "{case}");
-        assert_eq!(responders.fresh_until(), Some(deadline), "{case}");
+        assert_eq!(responders.fresh_until(), deadline, "{case}");
         assert_eq!(responders.scan_cost(), scan_cost, "{case}");
     }
 

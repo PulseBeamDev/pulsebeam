@@ -4,6 +4,11 @@ use std::{
 };
 
 use crate::{entity::ConnectionId, log};
+use pulsebeam_fabric::{
+    declarations::Finalized,
+    query::{CatalogCut, CatalogPeer},
+    regional::Member,
+};
 use pulsebeam_link::{NetworkId, PeerControl};
 use pulsebeam_runtime::{
     sync::CancellationToken,
@@ -16,7 +21,13 @@ use super::{
     describe_controller_metrics, mailbox, ownership, peer_ownership, peer_ownership::target_demand,
     publisher_handoffs, regional_routing,
 };
-use crate::control::peer_io::PeerIo;
+use crate::{cluster::MAX_CATALOG_MEMBERS, control::peer_io::PeerIo, entity::ProjectRoomKey};
+
+use super::catalog::{
+    neighbor::client,
+    owner,
+    responders::{DeclarationId, Observation, ReadScope, Reply},
+};
 
 pub(crate) struct PeerNetwork {
     pub(super) provisioned_peers: Vec<peer_ownership::provisioned::Peer>,
@@ -132,6 +143,142 @@ impl PeerNetwork {
     #[cfg(feature = "sim")]
     pub(crate) fn set_sim_ownership_peer(&mut self, peer: ownership::sim::SimOwnershipPeer) {
         self.receipt_trust = Some(ownership::receipt::Authority::Local(peer.trust()));
+    }
+}
+
+/// The authenticated route carrying catalog work. A routed owner is never
+/// replaced by a gateway's declaration or by an unavailable boot.
+enum CatalogRoute<'a> {
+    Routed(&'a regional_routing::Routing, Member),
+    Direct(
+        &'a peer_ownership::provisioned::Peer,
+        DeclarationId,
+        Finalized,
+    ),
+}
+
+impl<'a> CatalogRoute<'a> {
+    fn peer(&self) -> CatalogPeer {
+        match self {
+            Self::Routed(_, member) => (member.node, member.generation),
+            Self::Direct(peer, ..) => peer.catalog_responder(),
+        }
+    }
+
+    fn declaration(&self) -> (DeclarationId, bool) {
+        match self {
+            Self::Routed(..) => (regional_routing::ROUTED, true),
+            Self::Direct(_, id, cut) => (*id, cut.present),
+        }
+    }
+
+    fn observation(
+        self,
+        scope: ReadScope,
+        now: Instant,
+        demand: impl FnOnce(CatalogPeer) -> Option<client::Demand>,
+    ) -> Option<Observation<'a>> {
+        let peer = self.peer();
+        let (declaration, present) = self.declaration();
+        if let Self::Direct(_, _, cut) = &self
+            && !present
+        {
+            return Some(Observation::Empty {
+                peer,
+                scope,
+                stream: declaration.stream,
+                interest: declaration.interest,
+                changed_at: declaration.changed_at,
+                fresh_until: cut.fresh_until,
+            });
+        }
+        let order = client::Order {
+            demand: demand(peer)?,
+            declaration,
+        };
+        let (view, route_until) = match self {
+            Self::Routed(routing, member) => (routing.window(member, order, now)?, None),
+            Self::Direct(peer, _, cut) => (peer.catalog_window(order, now)?, Some(cut.fresh_until)),
+        };
+        let fresh_until =
+            route_until.map_or(view.fresh_until(), |until| until.min(view.fresh_until()));
+        Some(Observation::Ready(Reply {
+            peer,
+            declaration,
+            fresh_until,
+            view,
+        }))
+    }
+}
+
+impl PeerNetwork {
+    pub(super) fn catalog_coverage_members(&self) -> Vec<CatalogPeer> {
+        if let Some(routing) = &self.regional_routing {
+            routing
+                .catalog_coverage_members()
+                .map(|member| (member.node, member.generation))
+                .collect()
+        } else {
+            self.provisioned_peers
+                .iter()
+                .take(MAX_CATALOG_MEMBERS + 1)
+                .map(peer_ownership::provisioned::Peer::catalog_responder)
+                .collect()
+        }
+    }
+
+    fn catalog_routes(
+        &self,
+        room: ProjectRoomKey,
+        now: Instant,
+    ) -> impl Iterator<Item = CatalogRoute<'_>> {
+        let direct_limit = if self.regional_routing.is_none() {
+            MAX_CATALOG_MEMBERS
+        } else {
+            0
+        };
+        self.regional_routing
+            .iter()
+            .flat_map(|routing| {
+                routing
+                    .catalog_members()
+                    .map(move |member| CatalogRoute::Routed(routing, member))
+            })
+            .chain(
+                self.provisioned_peers
+                    .iter()
+                    .take(direct_limit)
+                    .filter_map(move |peer| {
+                        let (id, cut) = peer.catalog_declaration(room, now)?;
+                        Some(CatalogRoute::Direct(peer, id, cut))
+                    }),
+            )
+    }
+
+    pub(super) fn catalog_observations(
+        &self,
+        scope: ReadScope,
+        now: Instant,
+        mut demand: impl FnMut(CatalogPeer) -> Option<client::Demand>,
+    ) -> Vec<Observation<'_>> {
+        self.catalog_routes(scope.room, now)
+            .filter_map(|route| route.observation(scope, now, &mut demand))
+            .collect()
+    }
+
+    pub(super) fn catalog_declarations_match(
+        &self,
+        prior: &CatalogCut<owner::Revision>,
+        room: ProjectRoomKey,
+        now: Instant,
+    ) -> bool {
+        let live: std::collections::BTreeMap<_, _> = self
+            .catalog_routes(room, now)
+            .map(|route| (route.peer(), route.declaration()))
+            .collect();
+        prior.declarations_match(&self.catalog_coverage_members(), |peer| {
+            live.get(&peer).copied()
+        })
     }
 }
 

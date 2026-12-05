@@ -1,6 +1,9 @@
 use super::*;
 use crate::control::controller::ConnectionId;
 use crate::entity::{ProjectId, ProjectRoomKey, RoomId};
+use pulsebeam_fabric::query::{CATALOG_WINDOW_TTL, CatalogDeclaration};
+use pulsebeam_runtime::time::Instant;
+use std::num::NonZeroU64;
 
 fn order() -> Order {
     Order {
@@ -20,7 +23,7 @@ fn order() -> Order {
             after: None,
             revision: None,
         },
-        declaration: DeclarationId {
+        declaration: CatalogDeclaration {
             stream: NonZeroU64::MIN,
             interest: NonZeroU64::MIN,
             changed_at: NonZeroU64::MIN,
@@ -79,7 +82,7 @@ fn exact_live_watch_and_declaration_are_required_and_reply_is_single_use() {
                 .is_none()
         );
         assert!(reads.window(current, start).is_some());
-        reads.prune(&[current], start + WINDOW_TTL, |watch| {
+        reads.prune(&[current], start + CATALOG_WINDOW_TTL, |watch| {
             assert!(watch == current.demand.watch);
         });
         assert!(reads.window(current, start).is_none());

@@ -819,7 +819,12 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
         .authorization(i64::MAX, lease.revision, lease.permissions().clone())
         .unwrap();
     assert!(!changed, "renewal preserves the Discover filter");
-    viewer_stream.directions().1.send(held).await.unwrap();
+    viewer_stream
+        .directions()
+        .1
+        .send(held.clone())
+        .await
+        .unwrap();
     sleep(cadence).await;
     viewer.drive_provisioned_peers(Instant::now());
     let replaced = receive_page(&mut viewer, &mut endpoint, 1, partial.revision + 1);
@@ -849,6 +854,8 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
         })
         .collect();
     assert_eq!(accepted, [a.id().as_str(), b.id().as_str()]);
+    // A replay from the old lease cannot consume the continuation's read slot.
+    viewer_stream.directions().1.send(held).await.unwrap();
     request_limit(&endpoint, 2, page.next_cursor, 2);
     for _ in 0..10 {
         viewer.service_native_connections();

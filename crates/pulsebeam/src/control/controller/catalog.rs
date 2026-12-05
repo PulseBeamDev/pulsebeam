@@ -1,5 +1,6 @@
 use super::*;
 use crate::entity::{ParticipantId, ProjectId, RoomId};
+use pulsebeam_fabric::query::CATALOG_WATCH_LIMIT;
 use pulsebeam_proto::{catalog as limits, prelude::Message, state as wire};
 use pulsebeam_runtime::time::Instant;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -19,7 +20,6 @@ pub(super) mod responders;
 mod tests;
 
 const WATCH_WORK: usize = 16;
-const REGIONAL_WATCHES: usize = 2 * crate::cluster::declarations::MAX_INTERESTS;
 const CANDIDATE_WORK: usize = 64;
 const CURSOR_LIFETIME: Duration = Duration::from_secs(60);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
@@ -260,147 +260,6 @@ pub(super) struct CatalogRuntime {
     regional: BTreeSet<WatchKey>,
 }
 
-fn expected_responders(controller: &ControllerActor<'_>) -> Vec<responders::Peer> {
-    if let Some(routing) = &controller.network.regional_routing {
-        return routing
-            .catalog_coverage_members()
-            .map(|member| (member.node, member.generation))
-            .collect();
-    }
-    controller
-        .network
-        .provisioned_peers
-        .iter()
-        .map(super::peer_ownership::provisioned::Peer::catalog_responder)
-        .collect()
-}
-
-fn regional_observations<'a>(
-    controller: &'a ControllerActor<'a>,
-    watch_id: u64,
-    watch: &Watch,
-    scope: responders::ReadScope,
-    expected: &[responders::Peer],
-    now: Instant,
-) -> Vec<responders::Observation<'a>> {
-    if let Some(routing) = &controller.network.regional_routing {
-        let declaration = super::regional_routing::ROUTED;
-        let observations: Vec<_> = routing
-            .catalog_members()
-            .filter_map(|member| {
-                let peer = (member.node, member.generation);
-                let demand = watch.demand(watch_id, peer)?;
-                let view = routing.window(
-                    member,
-                    client::Order {
-                        demand,
-                        declaration,
-                    },
-                    now,
-                )?;
-                Some(responders::Observation::Ready(responders::Reply {
-                    peer,
-                    declaration,
-                    fresh_until: view.fresh_until(),
-                    view,
-                }))
-            })
-            .collect();
-        // A local partial page must not consume a suffix whose predecessor could
-        // still arrive from a missing owner.
-        return if observations.len() == expected.len() {
-            observations
-        } else {
-            Vec::new()
-        };
-    }
-    let mut observations: Vec<_> = controller
-        .network
-        .provisioned_peers
-        .iter()
-        .filter_map(|peer| {
-            let peer_id = peer.catalog_responder();
-            if !expected.contains(&peer_id) {
-                return None;
-            }
-            let (declaration, cut) = peer.catalog_declaration(scope.room, now)?;
-            if !cut.present {
-                return Some(responders::Observation::Empty {
-                    peer: peer_id,
-                    scope,
-                    stream: declaration.stream,
-                    interest: declaration.interest,
-                    changed_at: declaration.changed_at,
-                    fresh_until: cut.fresh_until,
-                });
-            }
-            let demand = watch.demand(watch_id, peer_id)?;
-            let view = peer.catalog_window(
-                client::Order {
-                    demand,
-                    declaration,
-                },
-                now,
-            )?;
-            Some(responders::Observation::Ready(responders::Reply {
-                peer: peer_id,
-                declaration,
-                fresh_until: cut.fresh_until.min(view.fresh_until()),
-                view,
-            }))
-        })
-        .collect();
-    // Serve a local partial page while the remote heads are being primed. Do not
-    // consume any remote suffix until we can merge against every responder.
-    if observations.len() != expected.len() {
-        observations
-            .retain(|observation| matches!(observation, responders::Observation::Empty { .. }));
-    }
-    observations
-}
-
-fn declarations_match(
-    controller: &ControllerActor<'_>,
-    previous: &CatalogCut,
-    room: ProjectRoomKey,
-    now: Instant,
-) -> bool {
-    let expected = expected_responders(controller);
-    if expected.len() != previous.coverage.peers.len() {
-        return false;
-    }
-    if controller.network.regional_routing.is_some() {
-        return previous.coverage.peers.iter().all(|(peer, old)| {
-            expected.contains(peer) && matches!(old, Some(responders::ReadyRevision::Catalog { declaration, .. }) if *declaration == super::regional_routing::ROUTED)
-        });
-    }
-    previous.coverage.peers.iter().all(|&(peer, ref old)| {
-        let Some((id, cut)) = controller
-            .network
-            .provisioned_peers
-            .iter()
-            .find(|configured| configured.catalog_responder() == peer)
-            .and_then(|configured| configured.catalog_declaration(room, now))
-        else {
-            return false;
-        };
-        match old {
-            Some(responders::ReadyRevision::Empty {
-                stream,
-                interest,
-                changed_at,
-            }) => {
-                !cut.present
-                    && (id.stream, id.interest, id.changed_at) == (*stream, *interest, *changed_at)
-            }
-            Some(responders::ReadyRevision::Catalog { declaration, .. }) => {
-                cut.present && *declaration == id
-            }
-            None => false,
-        }
-    })
-}
-
 impl CatalogRuntime {
     pub(super) fn sync(
         &mut self,
@@ -628,7 +487,8 @@ impl CatalogRuntime {
     }
 
     pub(super) fn service(&mut self, controller: &mut ControllerActor<'_>) {
-        self.service_with_coverage(controller, &expected_responders(controller), &[]);
+        let expected = controller.network.catalog_coverage_members();
+        self.service_with_coverage(controller, &expected, &[]);
     }
 
     pub(super) fn service_with_coverage(
@@ -770,7 +630,9 @@ impl CatalogRuntime {
                 self.begin_remote(watch, now, false)?;
             }
         }
-        if !expected.is_empty() && watch.remote.is_none() && self.regional.len() < REGIONAL_WATCHES
+        if !expected.is_empty()
+            && watch.remote.is_none()
+            && self.regional.len() < CATALOG_WATCH_LIMIT
         {
             self.begin_remote(watch, now, false)?;
             self.regional.insert(key);
@@ -794,7 +656,9 @@ impl CatalogRuntime {
         } else if timed_refresh && watch.remote.as_ref().is_some_and(|remote| !remote.refresh) {
             self.begin_remote(watch, now, true)?;
         }
-        let remote = regional_observations(controller, key.1, watch, read_scope, expected, now);
+        let remote = controller
+            .network
+            .catalog_observations(read_scope, now, |peer| watch.demand(key.1, peer));
         let responders = responders::Responders::at_cut(
             &local,
             expected.iter().copied(),
@@ -818,7 +682,9 @@ impl CatalogRuntime {
             && old.connection == cut.connection
             && old.authorization == cut.authorization
             && old.coverage.local == cut.coverage.local
-            && declarations_match(controller, old, room_scope, now)
+            && controller
+                .network
+                .catalog_declarations_match(&old.coverage, room_scope, now)
             && let Some(read) = &mut watch.remote
             && now.duration_since(*read.missing_since.get_or_insert(now)) < RECONCILE_INTERVAL
         {
@@ -838,7 +704,9 @@ impl CatalogRuntime {
             if watch.cut.is_none()
                 && partial
                 && assembling
-                && declarations_match(controller, prior, room_scope, now)
+                && controller
+                    .network
+                    .catalog_declarations_match(&prior.coverage, room_scope, now)
             {
                 return Ok(());
             }
@@ -855,7 +723,9 @@ impl CatalogRuntime {
             && watch.cut.as_ref().is_some_and(|old| {
                 old.coverage.local == cut.coverage.local
                     && !old.coverage.partial()
-                    && declarations_match(controller, old, room_scope, now)
+                    && controller
+                        .network
+                        .catalog_declarations_match(&old.coverage, room_scope, now)
             })
         {
             // Declarations alone cannot extend a published page's freshness.

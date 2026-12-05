@@ -1,25 +1,22 @@
 use super::{ConnectionId, ProjectRoomKey, owner, wire};
-use pulsebeam_core::identity::NodeId;
-use pulsebeam_fabric::query::{Coverage, CoverageError};
+use pulsebeam_fabric::query::{
+    CatalogAnswer, CatalogCoverage, CatalogCut, CatalogSnapshot, CoverageError,
+};
 use pulsebeam_runtime::time::Instant;
 use std::num::NonZeroU64;
 
-use crate::cluster::MAX_CATALOG_MEMBERS;
+pub(in crate::control::controller) use pulsebeam_fabric::query::{
+    CatalogDeclaration as DeclarationId, CatalogPeer as Peer,
+};
 
-pub(in crate::control::controller) type Peer = (NodeId, NonZeroU64);
+pub(super) type Cut = CatalogCut<owner::Revision>;
+pub(super) type ReadyRevision = pulsebeam_fabric::query::CatalogRevision<owner::Revision>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::control::controller) struct ReadScope {
     pub(in crate::control::controller) room: ProjectRoomKey,
     pub(in crate::control::controller) viewer: ConnectionId,
     pub(in crate::control::controller) authorization: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::control::controller) struct DeclarationId {
-    pub(in crate::control::controller) stream: NonZeroU64,
-    pub(in crate::control::controller) interest: NonZeroU64,
-    pub(in crate::control::controller) changed_at: NonZeroU64,
 }
 
 pub(in crate::control::controller) enum ReadStep {
@@ -72,31 +69,6 @@ impl Observation<'_> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum ReadyRevision {
-    Catalog {
-        declaration: DeclarationId,
-        catalog: owner::Revision,
-    },
-    Empty {
-        stream: NonZeroU64,
-        interest: NonZeroU64,
-        changed_at: NonZeroU64,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Cut {
-    pub(super) local: owner::Revision,
-    pub(super) peers: Box<[(Peer, Option<ReadyRevision>)]>,
-}
-
-impl Cut {
-    pub(super) fn partial(&self) -> bool {
-        self.peers.iter().any(|(_, revision)| revision.is_none())
-    }
-}
-
 pub(super) struct Responders<'a> {
     views: Vec<&'a dyn RoomRead>,
     cut: Cut,
@@ -118,55 +90,55 @@ impl<'a> Responders<'a> {
         }
 
         let mut coverage =
-            Coverage::new(MAX_CATALOG_MEMBERS, expected).map_err(coverage_failure)?;
-        let mut views = vec![local];
+            CatalogCoverage::new(local.scope(), expected).map_err(coverage_failure)?;
         for observation in observations {
-            let ((node, epoch), scope) = observation.peer_and_scope();
-            if !coverage.expects(&node, &epoch) || scope != local.scope() {
-                continue;
-            }
-            let (revision, deadline) = match observation {
+            let (peer, scope) = observation.peer_and_scope();
+            let (declaration, deadline, answer) = match observation {
                 #[cfg(test)]
-                Observation::Gap { .. } => return Err(wire::FailureCode::ResourceGone),
-                Observation::Ready(reply) if reply.fresh_until > now => {
-                    views.push(reply.view);
-                    (
-                        ReadyRevision::Catalog {
-                            declaration: reply.declaration,
-                            catalog: reply.view.revision(),
-                        },
-                        reply.fresh_until,
-                    )
+                Observation::Gap { .. } => {
+                    if coverage.expects(peer, scope) {
+                        return Err(wire::FailureCode::ResourceGone);
+                    }
+                    continue;
                 }
+                Observation::Ready(reply) => (
+                    reply.declaration,
+                    reply.fresh_until,
+                    CatalogAnswer::Head {
+                        revision: reply.view.revision(),
+                        view: reply.view,
+                    },
+                ),
                 Observation::Empty {
                     stream,
                     interest,
                     changed_at,
                     fresh_until,
                     ..
-                } if fresh_until > now => (
-                    ReadyRevision::Empty {
+                } => (
+                    DeclarationId {
                         stream,
                         interest,
                         changed_at,
                     },
                     fresh_until,
+                    CatalogAnswer::DeclaredEmpty,
                 ),
-                _ => continue,
             };
             coverage
-                .observe(&node, &epoch, now, deadline, revision)
+                .observe(peer, scope, now, deadline, declaration, answer)
                 .map_err(coverage_failure)?;
         }
-        let fresh_until = coverage.fresh_until();
-        let peers = coverage.into_entries().collect();
+        let CatalogSnapshot {
+            cut,
+            mut views,
+            fresh_until,
+        } = coverage.finish(local.revision());
+        views.insert(0, local);
         Ok(Self {
             views,
             fresh_until,
-            cut: Cut {
-                local: local.revision(),
-                peers,
-            },
+            cut,
         })
     }
 
