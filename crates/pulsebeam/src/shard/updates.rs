@@ -72,7 +72,7 @@ impl ShardUpdateApplication {
 
     #[cfg(test)]
     pub(crate) fn apply(&mut self, execution: &mut ShardExecution, budget: usize) -> usize {
-        self.apply_with_retirement(execution, budget, None, |_| None)
+        self.apply_with_retirement(execution, budget, None, |_, _| None)
     }
 
     pub(super) fn apply_with_retirement(
@@ -80,7 +80,7 @@ impl ShardUpdateApplication {
         execution: &mut ShardExecution,
         budget: usize,
         mut owner: Option<&mut FabricOwnerReceiver>,
-        mut quic_update: impl FnMut(QuicUpdate) -> Option<oneshot::Receiver<()>>,
+        mut quic_update: impl FnMut(QuicUpdate, &mut ShardExecution) -> Option<oneshot::Receiver<()>>,
     ) -> usize {
         debug_assert!(budget > 0);
         let mut applied = 0;
@@ -271,10 +271,10 @@ impl ShardUpdateApplication {
             let mut residences = Vec::new();
             let mut quic_cutoffs = Vec::new();
             for target in delta.participant_retirements.drain(..) {
-                quic_cutoffs.extend(quic_update(QuicUpdate::Retire(
-                    target.connection,
-                    target.transport,
-                )));
+                quic_cutoffs.extend(quic_update(
+                    QuicUpdate::Retire(target.connection, target.transport),
+                    execution,
+                ));
                 let retired = execution.retire_participant(target);
                 retiring_writers.extend(retired.writers);
                 residences.extend(retired.residence);
@@ -328,11 +328,13 @@ impl ShardUpdateApplication {
         &mut self,
         execution: &mut ShardExecution,
         mut cutoff: CutoffAcknowledgements,
-        quic_update: &mut impl FnMut(QuicUpdate) -> Option<oneshot::Receiver<()>>,
+        quic_update: &mut impl FnMut(QuicUpdate, &mut ShardExecution) -> Option<oneshot::Receiver<()>>,
     ) {
         execution.fence_udp_writes();
         cutoff.writers.extend(execution.fence_tcp_writes());
-        cutoff.quic.extend(quic_update(QuicUpdate::FenceOutput));
+        cutoff
+            .quic
+            .extend(quic_update(QuicUpdate::FenceOutput, execution));
         self.pending_cutoff = Some(cutoff);
     }
 

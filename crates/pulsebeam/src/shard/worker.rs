@@ -466,13 +466,13 @@ impl ShardWorker {
         if self.core.apply_updates_with_retirement(
             SHARD_UPDATE_OP_BUDGET,
             Some(&mut self.fabric_owner),
-            |update| {
+            |update, execution| {
                 let quic = quic.as_mut()?;
                 match update {
                     super::updates::QuicUpdate::Retire(connection, transport) => {
                         quic.retire(connection, transport)
                     }
-                    super::updates::QuicUpdate::FenceOutput => quic.fence_output(),
+                    super::updates::QuicUpdate::FenceOutput => quic.fence_output(execution),
                 }
             },
         ) >= SHARD_UPDATE_OP_BUDGET

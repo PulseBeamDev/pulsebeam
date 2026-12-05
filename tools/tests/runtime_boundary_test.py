@@ -164,7 +164,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertIn("execution.retire_worker_media(request)", owner)
         self.assertIn("execution.confirm_worker_media_drain(request.retirement, request.owner)", owner)
         self.assertIn("Some(&mut self.fabric_owner)", worker)
-        self.assertEqual(updates.count("quic_update(QuicUpdate::FenceOutput)"), 1)
+        self.assertEqual(updates.count("quic_update(QuicUpdate::FenceOutput, execution)"), 1)
         self.assertNotIn("fence_udp_writes", owner)
         self.assertNotIn("fence_tcp_writes", owner)
 

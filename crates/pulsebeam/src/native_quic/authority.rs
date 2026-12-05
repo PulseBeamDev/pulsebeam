@@ -4,6 +4,7 @@ use crate::{
         MediaAuthority, MediaGrant, PublisherOutputAuthority, RtpWritePermission, unix_now,
     },
     route::fabric::local::BranchAuthority,
+    shard::quic::OutputAuthority,
 };
 
 pub(crate) struct ResourceGeneration {
@@ -21,6 +22,39 @@ impl Default for ResourceGeneration {
 impl ResourceGeneration {
     pub(crate) fn fence(&self) {
         self.issuer.fence();
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the Fabric observer and native resident inspect the same immutable output grant set"
+)]
+type SharedOutputGrants = std::sync::Arc<Vec<(OutputAuthority, WireAuthority)>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct OutputGrants(Option<SharedOutputGrants>);
+
+impl OutputGrants {
+    pub(crate) fn new(grants: Vec<(OutputAuthority, WireAuthority)>) -> Self {
+        Self((!grants.is_empty()).then(|| SharedOutputGrants::new(grants)))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn entries(&self) -> &[(OutputAuthority, WireAuthority)] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn get(&self, tag: OutputAuthority) -> Option<&WireAuthority> {
+        self.entries()
+            .iter()
+            .find_map(|(granted, grant)| (*granted == tag).then_some(grant))
+    }
+
+    pub(crate) fn authorizes(&self, tag: OutputAuthority) -> bool {
+        self.get(tag).is_some_and(WireAuthority::is_live)
     }
 }
 

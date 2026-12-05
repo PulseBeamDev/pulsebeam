@@ -2899,13 +2899,13 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
             .is_ok()
     );
     assert_eq!(
-        producer_core.apply_updates_with_retirement(1, Some(&mut sender_owner), |_| None),
+        producer_core.apply_updates_with_retirement(1, Some(&mut sender_owner), |_, _| None),
         1
     );
     assert!(control.cutoff.owner_drained(WorkerMediaOwner::Sender));
     assert!(!control.cutoff.is_drained());
     assert_eq!(
-        receiver_core.apply_updates_with_retirement(1, Some(&mut receiver_owner), |_| None),
+        receiver_core.apply_updates_with_retirement(1, Some(&mut receiver_owner), |_, _| None),
         0
     );
     assert!(
@@ -2924,7 +2924,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     );
     assert_eq!(writer.publish(), Some(1));
     assert_eq!(
-        receiver_core.apply_updates_with_retirement(1, Some(&mut receiver_owner), |_| None),
+        receiver_core.apply_updates_with_retirement(1, Some(&mut receiver_owner), |_, _| None),
         1
     );
     assert!(

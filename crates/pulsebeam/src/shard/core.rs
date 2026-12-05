@@ -1561,6 +1561,7 @@ impl ShardCore {
         owner: Option<&mut super::fabric_owner::FabricOwnerReceiver>,
         quic_update: impl FnMut(
             super::updates::QuicUpdate,
+            &mut ShardExecution,
         ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>>,
     ) -> usize {
         self.updates
@@ -9175,7 +9176,7 @@ mod wrong_owner_tests {
         let (joined, receipt) = pulsebeam_runtime::sync::oneshot::channel();
         let mut receipt = Some(receipt);
         assert_eq!(
-            core.apply_updates_with_retirement(1, None, |operation| match operation {
+            core.apply_updates_with_retirement(1, None, |operation, _| match operation {
                 super::super::updates::QuicUpdate::Retire(owner, address) => {
                     assert_eq!((owner, address), (connection, transport));
                     receipt.take()
@@ -9298,7 +9299,7 @@ mod wrong_owner_tests {
         let (drained, receipt) = pulsebeam_runtime::sync::oneshot::channel();
         let mut receipt = Some(receipt);
         assert_eq!(
-            core.apply_updates_with_retirement(1, Some(&mut resident), |event| {
+            core.apply_updates_with_retirement(1, Some(&mut resident), |event, _| {
                 assert!(matches!(event, QuicUpdate::FenceOutput));
                 Some(receipt.take().unwrap())
             }),
@@ -9323,7 +9324,7 @@ mod wrong_owner_tests {
             drop(drained);
         }
         assert_eq!(
-            core.apply_updates_with_retirement(1, Some(&mut resident), |_| {
+            core.apply_updates_with_retirement(1, Some(&mut resident), |_, _| {
                 panic!("same-generation owner work and ordered receiver share one fence")
             }),
             0
@@ -9435,7 +9436,7 @@ mod wrong_owner_tests {
         let (settled, receipt) = pulsebeam_runtime::sync::oneshot::channel();
         let mut receipt = Some(receipt);
         assert_eq!(
-            core.apply_updates_with_retirement(1, None, |update| {
+            core.apply_updates_with_retirement(1, None, |update, _| {
                 assert!(matches!(
                     update,
                     super::super::updates::QuicUpdate::FenceOutput

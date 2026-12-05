@@ -18,28 +18,77 @@ fn ingress() -> mailbox::Receiver<NativeStart> {
 }
 
 #[test]
-fn cutoff_requires_a_post_fence_application_receipt() {
+fn cutoff_waits_for_the_revoked_offer_not_other_live_offers() {
     let shard = ShardId::new(0);
+    let now = Instant::now();
+    let (_writer, updates) = new_shard_update(shard);
+    let mut core = ShardCore::new(
+        shard,
+        8,
+        1,
+        WallAnchor::new(SystemTime::UNIX_EPOCH, now),
+        updates,
+    );
     let (_work, requests) = mailbox::bounded(NonZeroUsize::MIN);
     let mut quic = QuicShard::new(ingress(), requests);
-    let link = Link::attached_for_test(InstallIdentity {
-        connection: ConnectionId::from_bytes([1; 16]),
-        participant: ParticipantId::new("owner").unwrap(),
-        transport: NodeTransportAddress::new(TransportRoute::new(shard, 0), 1),
-    });
-    let handle = NonZeroU64::MIN;
-    let previous = link.output.offer().unwrap();
-    quic.links.insert(handle, link);
-    quic.protected.insert(handle);
+    let (wake, _ready) = mailbox::bounded(NonZeroUsize::MIN);
+    let mut offer = |id| {
+        let handle = NonZeroU64::new(u64::from(id)).unwrap();
+        let connection = ConnectionId::from_bytes([id; 16]);
+        let participant = ParticipantId::new("owner").unwrap();
+        let transport = NodeTransportAddress::new(TransportRoute::new(shard, u32::from(id)), 1);
+        let scope = ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into();
+        let (control, endpoint) = handoff::pair(connection, wake.clone());
+        assert!(core.register_quic_owner(
+            connection,
+            transport,
+            handle,
+            QuicGrant {
+                revision: 1,
+                expiry: AuthorizationExpiry::from_unix_seconds(u64::MAX),
+            }
+        ));
+        let mut link = Link::attached_for_test(InstallIdentity {
+            connection,
+            participant,
+            transport,
+        });
+        let installed = Installed::new(
+            connection,
+            participant,
+            transport,
+            scope,
+            Box::new(endpoint),
+        );
+        let tag = OutputAuthority {
+            revision: 1,
+            resource: OutputResource::Connection,
+        };
+        let grant = installed
+            .bind_output(handle, tag, now, core.quic_execution())
+            .unwrap();
+        link.installed = Some(Box::new(installed));
+        let permit = link.output.offer().unwrap();
+        quic.links.insert(handle, link);
+        quic.protected
+            .insert(handle, OutputGrants::new(vec![(tag, grant)]));
+        (control, permit, handle)
+    };
+    let (owner, previous, handle) = offer(1_u8);
+    let (_live_owner, unrelated, _) = offer(2);
+    assert!(quic.fence_output(core.quic_execution()).is_none());
 
-    let mut receipt = quic.fence_output().unwrap();
+    owner.stop_execution();
+    let mut receipt = quic.fence_output(core.quic_execution()).unwrap();
     assert!(!previous.is_current());
+    assert!(unrelated.is_current());
     quic.fenced(handle, Some(previous.attempt()));
     assert!(receipt.try_recv().is_err());
 
     let current = quic.links[&handle].output.offer().unwrap();
     quic.fenced(handle, Some(current.attempt()));
     assert_eq!(receipt.try_recv().unwrap(), ());
+    assert!(unrelated.is_current());
 }
 
 #[test]
@@ -165,11 +214,11 @@ async fn check_exact_quic_retirement() {
     let mut cutoff = writer.stage_transport_cutoff(1, target);
     assert_eq!(writer.publish(), Some(1));
     let apply = |core: &mut ShardCore, quic: &mut QuicShard| {
-        core.apply_updates_with_retirement(1, None, |update| match update {
+        core.apply_updates_with_retirement(1, None, |update, execution| match update {
             super::super::updates::QuicUpdate::Retire(connection, transport) => {
                 quic.retire(connection, transport)
             }
-            super::super::updates::QuicUpdate::FenceOutput => quic.fence_output(),
+            super::super::updates::QuicUpdate::FenceOutput => quic.fence_output(execution),
         })
     };
     assert_eq!(apply(&mut core, &mut quic), 1);

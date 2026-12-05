@@ -26,7 +26,7 @@ use crate::{
     entity::{ConnectionId, ConnectionScope, ParticipantId},
     id::ShardId,
     native_quic::{
-        authority::WireAuthority,
+        authority::OutputGrants,
         bootstrap::{Aliases, ConnectionHandle, Started},
         output::{OutputFrontier, OutputPermit, OutputSlot},
         stream::{self, Progress, Stream},
@@ -126,7 +126,7 @@ pub(crate) struct FabricCompletion {
     pub close: bool,
     pub ack_cutoff: bool,
     pub permit: OutputPermit,
-    pub grants: Vec<(OutputAuthority, WireAuthority)>,
+    pub grants: OutputGrants,
 }
 
 pub(crate) struct Channels {
@@ -159,7 +159,7 @@ pub(crate) struct Owner {
     egress: ResidentEgress,
     datagram_budget: usize,
     progress: ApplicationProgress,
-    grants: Vec<(OutputAuthority, WireAuthority)>,
+    grants: OutputGrants,
     applied: Option<u64>,
     stream: Stream,
     output: OutputSlot,
@@ -216,7 +216,7 @@ impl Owner {
                 egress: ResidentEgress::default(),
                 datagram_budget: 0,
                 progress: ApplicationProgress::default(),
-                grants: Vec::new(),
+                grants: OutputGrants::default(),
                 applied: None,
                 stream: Stream::default(),
                 output: OutputSlot::default(),
@@ -244,7 +244,7 @@ impl Owner {
             return Err(());
         }
         if let Some((record, tag)) = completion.output.stream.take() {
-            if !live(&self.grants, tag) {
+            if !self.grants.authorizes(tag) {
                 return Err(());
             }
             self.stream.offer(&mut self.port, record, tag)?;
@@ -273,7 +273,7 @@ impl Owner {
         }
         self.datagram_budget = completion.datagram_budget;
         self.app_deadline = completion.signaling_deadline;
-        self.port.fence_output(|tag| live(&self.grants, tag));
+        self.port.fence_output(|tag| self.grants.authorizes(tag));
         if completion.close {
             self.port.close();
         }
@@ -294,7 +294,7 @@ impl Owner {
             });
         if !self.port.is_closing()
             && let Some(write) = &mut completion.output.receiver
-            && live(&self.grants, write.authority())
+            && self.grants.authorizes(write.authority())
             && self.egress.admit(write, now, |sender, tag| {
                 self.port
                     .offer_packet_authorized(sender, now.into_std(), tag)
@@ -311,12 +311,7 @@ impl Owner {
             self.aliases.binding().clone(),
             completion.permit,
             self.app_deadline,
-            |tag| {
-                self.grants
-                    .iter()
-                    .find(|(granted, _)| *granted == tag)
-                    .map(|(_, grant)| grant.clone())
-            },
+            |tag| self.grants.get(tag).cloned(),
         )?;
         self.again = completion.ack_cutoff
             || !current
@@ -333,11 +328,11 @@ impl Owner {
 
 fn admit_feedback(
     port: &mut Association,
-    grants: &[(OutputAuthority, WireAuthority)],
+    grants: &OutputGrants,
     offer: &FeedbackOffer,
     now: Instant,
 ) -> Result<(), DatagramAdmission> {
-    if now >= offer.deadline || port.is_closing() || !live(grants, offer.authority) {
+    if now >= offer.deadline || port.is_closing() || !grants.authorizes(offer.authority) {
         return Err(DatagramAdmission::Unsupported);
     }
     let pli;
@@ -360,12 +355,6 @@ fn admit_feedback(
         },
         offer.authority,
     )
-}
-
-fn live(grants: &[(OutputAuthority, WireAuthority)], tag: OutputAuthority) -> bool {
-    grants
-        .iter()
-        .any(|(granted, grant)| *granted == tag && grant.is_live())
 }
 
 impl RunnableService for Owner {
@@ -511,7 +500,7 @@ impl RunnableService for Owner {
                 Err(_) => port.close(),
             }
         }
-        port.fence_output(|tag| live(&self.grants, tag));
+        port.fence_output(|tag| self.grants.authorizes(tag));
         self.aliases.maintain(port, runtime_now);
         if !port.is_closing()
             && port.application_ready()

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     num::{NonZeroU16, NonZeroU64},
     task::Poll,
 };
@@ -31,7 +31,7 @@ use crate::{
     entity::{ConnectionId, ParticipantId},
     media::ChannelId,
     native_quic::{
-        authority::{ResourceGeneration, WireAuthority},
+        authority::{OutputGrants, ResourceGeneration, WireAuthority},
         bootstrap::{self, ConnectionHandle, NativeStart},
         owner, stream,
     },
@@ -122,7 +122,7 @@ pub(crate) struct QuicShard {
     joins: RunnableJoins<ConnectionHandle>,
     links: HashMap<ConnectionHandle, Link>,
     connections: HashMap<ConnectionId, ConnectionHandle>,
-    protected: BTreeSet<ConnectionHandle>,
+    protected: BTreeMap<ConnectionHandle, OutputGrants>,
     draining: BTreeSet<ConnectionHandle>,
     cutoff: Option<(HashMap<ConnectionHandle, u64>, oneshot::Sender<()>)>,
 }
@@ -372,7 +372,7 @@ impl QuicShard {
             joins: RunnableJoins::default(),
             links: HashMap::new(),
             connections: HashMap::new(),
-            protected: BTreeSet::new(),
+            protected: BTreeMap::new(),
             draining: BTreeSet::new(),
             cutoff: None,
         }
@@ -447,23 +447,33 @@ impl QuicShard {
         Some(receipt)
     }
 
-    /// Revoke delegated images and wait for those physical dispositions before
-    /// applying the protocol fence and acknowledging the cutoff.
-    pub fn fence_output(&mut self) -> Option<oneshot::Receiver<()>> {
-        if self.protected.is_empty() {
+    /// Wait only for offers that could still hold revoked application bytes.
+    pub fn fence_output(
+        &mut self,
+        execution: &mut super::core::ShardExecution,
+    ) -> Option<oneshot::Receiver<()>> {
+        debug_assert!(self.cutoff.is_none());
+        let now = Instant::now();
+        let wall = execution.fabric_unix_time();
+        let mut pending = HashMap::new();
+        for (&handle, grants) in &self.protected {
+            let Some(link) = self.links.get(&handle) else {
+                continue;
+            };
+            if grants.entries().iter().any(|(tag, original)| {
+                !wall.is_some_and(|wall| original.is_live_at(wall))
+                    || link.installed.as_ref().is_none_or(|owner| {
+                        owner.bind_output(handle, *tag, now, execution).is_none()
+                    })
+            }) {
+                link.fence();
+                pending.insert(handle, link.output.last_offer());
+            }
+        }
+        if pending.is_empty() {
             return None;
         }
-        debug_assert!(self.cutoff.is_none());
         let (done, receipt) = oneshot::channel();
-        let pending = self
-            .protected
-            .iter()
-            .filter_map(|handle| {
-                let link = self.links.get(handle)?;
-                link.fence();
-                Some((*handle, link.output.last_offer()))
-            })
-            .collect();
         self.cutoff = Some((pending, done));
         Some(receipt)
     }
@@ -696,15 +706,6 @@ impl QuicShard {
         } else {
             MAX_PENDING_ADMISSIONS.saturating_sub(installed.admissions.len())
         };
-        if !status.authorities.is_empty()
-            || output.stream.is_some()
-            || output.receiver.is_some()
-            || output.feedback.is_some()
-        {
-            self.protected.insert(handle);
-        } else {
-            self.protected.remove(&handle);
-        }
         let permit = link.output.offer()?;
         let mut grants = Vec::new();
         let mut remember = |tag| {
@@ -725,6 +726,12 @@ impl QuicShard {
         }
         if let Some(feedback) = &output.feedback {
             remember(feedback.authority);
+        }
+        let grants = OutputGrants::new(grants);
+        if !grants.is_empty() {
+            self.protected.insert(handle, grants.clone());
+        } else {
+            self.protected.remove(&handle);
         }
         if !link.deliver_fabric(owner::FabricCompletion {
             output,
