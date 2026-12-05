@@ -412,26 +412,29 @@ impl QuicShard {
         true
     }
 
-    pub fn retire(&mut self, connection: ConnectionId, transport: NodeTransportAddress) {
-        let Some(handle) = self.connections.get(&connection).copied() else {
-            return;
-        };
-        let Some(link) = self.links.get_mut(&handle) else {
-            return;
-        };
+    pub fn retire(
+        &mut self,
+        connection: ConnectionId,
+        transport: NodeTransportAddress,
+    ) -> Option<oneshot::Receiver<()>> {
+        let handle = self.connections.get(&connection).copied()?;
+        let link = self.links.get_mut(&handle)?;
         if link
             .identity
             .is_none_or(|identity| identity.transport != transport)
         {
-            return;
+            return None;
         }
         self.connections.remove(&connection);
         #[cfg(feature = "sim")]
         crate::sim_metrics::residence::retired(connection);
+        let (retired, receipt) = oneshot::channel();
         link.identity = None;
         link.retiring = true;
+        link.retirement = Some(retired);
         link.binding.withdraw();
         link.fence();
+        Some(receipt)
     }
 
     /// Revoke delegated images and wait for those physical dispositions before
@@ -595,7 +598,7 @@ impl QuicShard {
                     self.draining.insert(handle);
                 } else {
                     self.closed(handle, events, core);
-                    self.unlink(handle);
+                    self.unlink(handle)?;
                 }
             }
         }
@@ -622,7 +625,7 @@ impl QuicShard {
         }
         for handle in settled {
             self.closed(handle, events, core);
-            self.unlink(handle);
+            self.unlink(handle)?;
         }
         for _ in 0..POLL_BUDGET {
             let Ok(work) = self.work.try_recv() else {
@@ -656,8 +659,7 @@ impl QuicShard {
         };
         if link.retiring || status.closed {
             self.closed(handle, events, core);
-            self.unlink(handle);
-            return Ok(());
+            return self.unlink(handle);
         }
         if status.admitted {
             link.admission.admit();
@@ -765,18 +767,35 @@ impl QuicShard {
             grants,
         }) {
             self.closed(handle, events, core);
-            self.unlink(handle);
+            self.unlink(handle)?;
         }
         Ok(())
     }
 
-    fn unlink(&mut self, handle: ConnectionHandle) {
-        if let Some(link) = self.links.remove(&handle) {
-            link.binding.withdraw();
+    fn unlink(&mut self, handle: ConnectionHandle) -> std::io::Result<()> {
+        // Live associations submit Fabric work after physical disposition;
+        // joined associations with outstanding writes drain via `self.draining`.
+        if self
+            .links
+            .get(&handle)
+            .and_then(|link| link.output.observer())
+            .is_some_and(|out| !out.is_settled())
+        {
+            return Err(std::io::Error::other(
+                "QUIC unlinked before UDP disposition",
+            ));
         }
+        let retirement = self.links.remove(&handle).and_then(|link| {
+            link.binding.withdraw();
+            link.retirement
+        });
         self.protected.remove(&handle);
         self.draining.remove(&handle);
         self.fenced(handle, None);
+        if let Some(retired) = retirement {
+            let _ = retired.send(());
+        }
+        Ok(())
     }
 
     fn closed(

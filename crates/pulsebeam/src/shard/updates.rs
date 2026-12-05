@@ -42,7 +42,7 @@ struct CutoffAcknowledgements {
     publications: Vec<PublicationResidence>,
     ordered_receivers: Vec<OrderedReceiverCutoff>,
     media: Vec<(WorkerMediaRetirement, WorkerMediaOwner)>,
-    quic: Option<oneshot::Receiver<()>>,
+    quic: Vec<oneshot::Receiver<()>>,
 }
 
 impl CutoffAcknowledgements {
@@ -262,8 +262,12 @@ impl ShardUpdateApplication {
             }
             let mut retiring_writers = Vec::new();
             let mut residences = Vec::new();
+            let mut quic_cutoffs = Vec::new();
             for target in delta.participant_retirements.drain(..) {
-                quic_update(QuicUpdate::Retire(target.connection, target.transport));
+                quic_cutoffs.extend(quic_update(QuicUpdate::Retire(
+                    target.connection,
+                    target.transport,
+                )));
                 let retired = execution.retire_participant(target);
                 retiring_writers.extend(retired.writers);
                 residences.extend(retired.residence);
@@ -311,10 +315,11 @@ impl ShardUpdateApplication {
                 || !media.is_empty()
                 || !retiring_writers.is_empty()
                 || !residences.is_empty()
+                || !quic_cutoffs.is_empty()
             {
                 execution.fence_udp_writes();
                 retiring_writers.extend(execution.fence_tcp_writes());
-                let quic = quic_update(QuicUpdate::FenceOutput);
+                quic_cutoffs.extend(quic_update(QuicUpdate::FenceOutput));
                 self.pending_cutoff = Some(CutoffAcknowledgements {
                     _residences: residences,
                     writers: retiring_writers,
@@ -325,7 +330,7 @@ impl ShardUpdateApplication {
                     publications: std::mem::take(&mut delta.publication_cutoffs),
                     ordered_receivers,
                     media,
-                    quic,
+                    quic: quic_cutoffs,
                 });
                 if execution.finish_registered_udp_cutoff()
                     && execution.finish_registered_rtc_retirement()
@@ -344,11 +349,11 @@ impl ShardUpdateApplication {
             if cutoff.active_writer().is_some() {
                 return false;
             }
-            if let Some(quic) = &mut cutoff.quic {
+            while let Some(quic) = cutoff.quic.last_mut() {
                 if quic.try_recv().is_err() {
                     return false;
                 }
-                cutoff.quic = None;
+                cutoff.quic.pop();
             }
         }
         if let Some(cutoff) = self.pending_cutoff.take() {
@@ -397,12 +402,12 @@ impl ShardUpdateApplication {
 
     pub(crate) async fn readable(&mut self) -> bool {
         if let Some(cutoff) = &mut self.pending_cutoff {
-            if let Some(quic) = &mut cutoff.quic {
+            while let Some(quic) = cutoff.quic.last_mut() {
                 if quic.await.is_err() {
                     // Losing the exact barrier receipt cannot acknowledge a cutoff.
                     return std::future::pending().await;
                 }
-                cutoff.quic = None;
+                cutoff.quic.pop();
             }
             let writer = cutoff.writers.iter().find(|writer| !writer.is_retired());
             std::future::poll_fn(|cx| cutoff.wake.poll(cx, writer)).await;

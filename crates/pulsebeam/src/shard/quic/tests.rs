@@ -42,6 +42,150 @@ fn cutoff_requires_a_post_fence_application_receipt() {
     assert_eq!(receipt.try_recv().unwrap(), ());
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn retiring_association_waits_for_unprotected_udp_disposition() {
+    use pulsebeam_runtime::{
+        net::{ListenerReceive, TxPath, UdpWindow},
+        rt::{
+            DataExecutor, ExecutionConfig, ManagedService, RunnableIo, RunnableService, UdpIngress,
+            UdpPump,
+        },
+        sync::CancellationToken,
+    };
+    use std::{
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    struct IgnoreIngress;
+    impl UdpIngress for IgnoreIngress {
+        fn receive(&mut self, _: ListenerReceive<'_>) {}
+    }
+
+    struct EndedOwner;
+    impl RunnableService for EndedOwner {
+        fn poll_runnable(
+            &mut self,
+            _: &mut RunnableIo,
+            _: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut executor = DataExecutor::new(
+        ExecutionConfig::on_current_runtime(NonZeroUsize::MIN, NonZeroUsize::MIN),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+    let source = socket.local_addr();
+    let (publish_port, port) = oneshot::channel();
+    executor
+        .spawn_on(0, 0, move |startup| {
+            let (pump, _, port, writer) =
+                UdpPump::attach_with_writer(startup, socket.activate()?, IgnoreIngress)?;
+            let _ = publish_port.send((port, writer));
+            Ok(ManagedService::new(pump))
+        })
+        .await
+        .unwrap();
+    let (port, _writer) = port.await.unwrap();
+    let mut batch = Box::new(crate::participant::batcher::GsoSendBatch::with_reserved_bytes(64));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert!(batch.stage_image(
+        TxPath::from_tuple(source, "127.0.0.1:5000".parse().unwrap()),
+        &[0; 64],
+        UdpWindow {
+            send_at: None,
+            deadline: Some(deadline),
+        },
+    ));
+    let (held, mut udp_receipt) = port
+        .prepare_scoped(batch, Some(deadline), |permit| permit.is_none())
+        .ok()
+        .unwrap();
+    let observer = udp_receipt.observer();
+
+    let shard = ShardId::new(0);
+    let (mut writer, updates) = new_shard_update(shard);
+    let mut core = ShardCore::new(
+        shard,
+        8,
+        1,
+        WallAnchor::new(SystemTime::UNIX_EPOCH, Instant::now()),
+        updates,
+    );
+    let (_work, requests) = mailbox::bounded(NonZeroUsize::MIN);
+    let mut quic = QuicShard::new(ingress(), requests);
+    let connection = ConnectionId::new();
+    let transport = NodeTransportAddress::new(TransportRoute::new(shard, 0), 1);
+    let handle = NonZeroU64::MIN;
+    let link = Link::attached_for_test(InstallIdentity {
+        connection,
+        participant: ParticipantId::new("owner").unwrap(),
+        transport,
+    });
+    assert!(
+        link.output
+            .offer()
+            .unwrap()
+            .activate_fixture(observer.clone())
+    );
+    quic.links.insert(handle, link);
+    quic.connections.insert(connection, handle);
+    assert!(quic.protected.is_empty());
+
+    let target = crate::shard::worker::RtcPredecessor {
+        connection,
+        transport,
+    };
+    writer.stage_participant_retirement(1, target);
+    let mut cutoff = writer.stage_transport_cutoff(1, target);
+    assert_eq!(writer.publish(), Some(1));
+    let apply = |core: &mut ShardCore, quic: &mut QuicShard| {
+        core.apply_updates_with_retirement(1, |update| match update {
+            super::super::updates::QuicUpdate::Retire(connection, transport) => {
+                quic.retire(connection, transport)
+            }
+            super::super::updates::QuicUpdate::FenceOutput => quic.fence_output(),
+        })
+    };
+    assert_eq!(apply(&mut core, &mut quic), 1);
+    assert!(observer.cutoff_requested());
+    assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+    let owner = executor
+        .runnable_registrar()
+        .try_register_on(0, EndedOwner)
+        .unwrap();
+    quic.joins.track(handle, owner.into_join());
+    pulsebeam_runtime::time::timeout(Duration::from_secs(1), quic.ready())
+        .await
+        .unwrap();
+    let mut events = VecDeque::new();
+    quic.poll(Instant::now(), &mut events, &mut core).unwrap();
+    assert_eq!(apply(&mut core, &mut quic), 0);
+    assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+    drop(held);
+    assert!(observer.is_settled());
+    let drain = udp_receipt.try_receive().unwrap();
+    assert!(matches!(&drain.submission.completions[..], [completion]
+        if completion.ticket.is_none()
+            && completion.permit.is_none()
+            && completion.outcome == pulsebeam_runtime::net::UdpOutcome::Cutoff));
+    quic.poll(Instant::now(), &mut events, &mut core).unwrap();
+    assert_eq!(apply(&mut core, &mut quic), 0);
+    assert_eq!(cutoff.try_recv(), Ok(target));
+    executor.finish().await.unwrap();
+}
+
 #[test]
 fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     let shard = ShardId::new(0);
@@ -151,7 +295,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     assert!(old_control.wake_endpoint());
     assert!(!quic.authorization_result(old_connection, 2, Some(200)));
     assert!(!quic.publication_cutoff_result(old_connection, 1, true));
-    quic.retire(old_connection, old_transport);
+    assert!(quic.retire(old_connection, old_transport).is_none());
     assert!(
         !live_control.wake_endpoint(),
         "old readiness must not consume the live wake"

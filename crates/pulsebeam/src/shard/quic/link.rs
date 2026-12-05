@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use pulsebeam_queue as mailbox;
+use pulsebeam_runtime::sync::oneshot;
 
 use crate::{
     native_quic::{
@@ -26,6 +27,7 @@ pub(super) struct Link {
     activation: mailbox::Sender<mailbox::Receiver<()>>,
     pub installed: Option<Box<Installed>>,
     pub retiring: bool,
+    pub retirement: Option<oneshot::Sender<()>>,
 }
 
 impl Link {
@@ -51,6 +53,7 @@ impl Link {
             activation,
             installed: None,
             retiring: false,
+            retirement: None,
         }
     }
 

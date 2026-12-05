@@ -116,6 +116,11 @@ impl OutputPermit {
         self.attempt.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn activate_fixture(self, observer: UdpDrainObserver) -> bool {
+        self.activate(observer)
+    }
+
     fn activate(self, observer: UdpDrainObserver) -> bool {
         let mut frontier = self.frontier.lock();
         if frontier.offered != Some(self.attempt) || frontier.active.is_some() {

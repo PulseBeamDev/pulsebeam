@@ -596,8 +596,7 @@ impl ShardWorker {
                 let quic = quic.as_mut()?;
                 match update {
                     super::updates::QuicUpdate::Retire(connection, transport) => {
-                        quic.retire(connection, transport);
-                        None
+                        quic.retire(connection, transport)
                     }
                     super::updates::QuicUpdate::FenceOutput => quic.fence_output(),
                 }
