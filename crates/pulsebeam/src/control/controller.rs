@@ -7309,7 +7309,7 @@ mod replacement_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn materialization_cleanup_cannot_acknowledge_another_transport_generation() {
+    async fn materialization_cleanup_cannot_acknowledge_another_transport_incarnation() {
         use crate::route::{NodeTransportAddress, TransportRoute};
 
         let mut actor_fabric = fixture_fabric(1);
@@ -7326,13 +7326,16 @@ mod replacement_tests {
         let mut cutoffs = MaterializationCutoffs::new();
         cutoffs.push(done);
         actor.cleanup_materialization(incarnation, shard, cutoffs, None);
-        let removal = updates.try_recv().unwrap();
-        let mut cutoff = updates.try_recv().unwrap();
-        assert!(cutoff.generation > removal.generation);
+        let cutoff = updates.try_recv().unwrap();
+        let target = RtcPredecessor {
+            connection: incarnation.connection,
+            transport: incarnation.transport,
+        };
+        assert_eq!(cutoff.participant_retirements, [target]);
         assert!(cutoff.cutoff_acks.is_empty());
-        let receipts = std::mem::take(&mut cutoff.transport_cutoffs);
-        assert_eq!(receipts.len(), 2);
-        for receipt in receipts {
+        assert_eq!(cutoff.transport_cutoffs.len(), 2);
+        for receipt in cutoff.transport_cutoffs {
+            assert_eq!(receipt.target, target);
             receipt
                 .applied
                 .send(RtcPredecessor {
@@ -7909,17 +7912,17 @@ mod replacement_tests {
                 .all(|resident| resident.take_rtc().is_none())
         );
         assert_eq!(shards[1].apply_updates(1), 0);
-        assert_eq!(shards[0].apply_updates(1), 1);
-        assert_eq!(shards[0].participant_count(), 0);
         pulsebeam_runtime::task::yield_now().await;
         assert!(
             matches!(
                 response.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
             ),
-            "removal alone is not its applied receipt"
+            "queued retirement is not an applied owner receipt"
         );
+        assert_eq!(shards[0].participant_count(), 1);
         assert_eq!(shards[0].apply_updates(1), 1);
+        assert_eq!(shards[0].participant_count(), 0);
         assert!(response.await.unwrap().is_ok());
         task.await.unwrap();
         let completed = actor.deletion_rx.recv().await.unwrap();

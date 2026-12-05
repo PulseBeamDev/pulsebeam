@@ -867,9 +867,10 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
             report.outcome,
             pulsebeam_proto::data_control::ControlOutcome::Confirmed as i32
         );
-        let after_retry = (Instant::now() + std::time::Duration::from_millis(101))
+        let after_retry = Instant::now()
             .max(publisher.clock.monotonic)
-            .max(subscriber.clock.monotonic);
+            .max(subscriber.clock.monotonic)
+            + Duration::from_millis(101);
         shard.fire_fabric_control_timers(after_retry);
         let located = peer_lookup.try_recv().unwrap().unwrap();
         assert_eq!(located.sequence, 1);
