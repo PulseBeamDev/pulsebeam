@@ -315,26 +315,17 @@ impl ShardWorker {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         shard_id: ShardId,
-        max_gso_segments: usize,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         fabric_owner: super::fabric_owner::FabricOwnerReceiver,
         event_tx: mailbox::Sender<ShardEventMessage>,
         frame_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
-        shard_count: usize,
         clock_origin: Instant,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
         wall: WallAnchor,
         mut clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
         media: pulsebeam_fabric::media::worker::WorkerMedia,
     ) -> Self {
-        let mut core = ShardCore::with_media(
-            shard_id,
-            max_gso_segments,
-            shard_count,
-            wall,
-            update_rx,
-            media,
-        );
+        let mut core = ShardCore::with_media(shard_id, wall, update_rx, media);
         core.set_global_clock(clock_rx.borrow_and_update().clone());
         let recorder = ShardRecorder::shared();
         metrics::with_local_recorder(&*recorder, describe_shard_metrics);
@@ -363,15 +354,15 @@ impl ShardWorker {
         }
     }
 
-    pub(crate) fn attach_socket(
+    pub(crate) fn enable_rtc(
         &mut self,
-        output: crate::socket_ingress::SocketOutput,
+        writer: pulsebeam_runtime::rt::UdpWritePort<crate::participant::batcher::Handoff>,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
         clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     ) {
         self.core
-            .enable_registered_rtc(registrar, worker, output.protected_udp, clock);
+            .enable_registered_rtc(registrar, worker, Some(writer), clock);
     }
 
     pub(crate) fn enable_quic(&mut self, quic: super::quic::QuicShard) {

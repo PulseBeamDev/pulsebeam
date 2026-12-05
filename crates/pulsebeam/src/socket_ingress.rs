@@ -1,6 +1,6 @@
 use pulsebeam_runtime::{
     net::{self, ListenerReceive, OwnedUdpDatagram, RecvPacketBatch},
-    rt::{UdpIngress, UdpPort},
+    rt::UdpIngress,
     time::Instant,
 };
 
@@ -28,14 +28,6 @@ pub(crate) enum SocketInput {
 }
 
 pub(crate) type SocketAddress = pulsebeam_runtime::rt::IngressAddress<SocketInput>;
-
-pub(crate) struct SocketOutput {
-    pub port: UdpPort,
-    pub protected_udp:
-        Option<pulsebeam_runtime::rt::UdpWritePort<crate::participant::batcher::Handoff>>,
-    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
-    pub service: usize,
-}
 
 pub(crate) struct Classifier {
     routes: Option<QuicRoutes>,

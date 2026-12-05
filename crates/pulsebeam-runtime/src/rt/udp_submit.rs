@@ -22,6 +22,7 @@ use super::{ManagedIo, PortTicket, Service, UdpPort};
 pub struct UdpWritePort<H> {
     socket: UdpPort,
     queue: mpsc::Sender<Turn<H>>,
+    max_gso_segments: usize,
 }
 
 impl<H> Clone for UdpWritePort<H> {
@@ -29,6 +30,7 @@ impl<H> Clone for UdpWritePort<H> {
         Self {
             socket: self.socket,
             queue: self.queue.clone(),
+            max_gso_segments: self.max_gso_segments,
         }
     }
 }
@@ -330,10 +332,14 @@ pub struct PinnedUdpWriter<H> {
 }
 
 impl<H: Copy + Send + Unpin + 'static> PinnedUdpWriter<H> {
-    pub(super) fn lane(socket: UdpPort) -> (UdpWritePort<H>, Self) {
+    pub(super) fn lane(socket: UdpPort, max_gso_segments: usize) -> (UdpWritePort<H>, Self) {
         let (queue, inbox) = mpsc::channel(1);
         (
-            UdpWritePort { socket, queue },
+            UdpWritePort {
+                socket,
+                queue,
+                max_gso_segments,
+            },
             Self {
                 socket,
                 inbox,
@@ -346,6 +352,11 @@ impl<H: Copy + Send + Unpin + 'static> PinnedUdpWriter<H> {
 impl<H: Copy> UdpWritePort<H> {
     pub fn binding(&self) -> UdpBinding {
         self.socket.binding()
+    }
+
+    /// Batch capacity of the original socket, independent of owner residence.
+    pub fn max_gso_segments(&self) -> usize {
+        self.max_gso_segments
     }
 
     pub fn prepare(
@@ -609,14 +620,17 @@ mod tests {
         let (ready, port) = oneshot::channel();
         executor
             .spawn_on(0, 0, move |startup| {
+                let socket = socket.activate()?;
+                let max_gso_segments = socket.capabilities().max_gso_segments;
                 let (pump, port, remote, writer) =
-                    UdpPump::attach_with_writer(startup, socket.activate()?, Ignore)?;
-                let _ = ready.send((port, remote, writer));
+                    UdpPump::attach_with_writer(startup, socket, Ignore)?;
+                let _ = ready.send((port, remote, writer, max_gso_segments));
                 Ok(ManagedService::new(pump))
             })
             .await
             .unwrap();
-        let (socket, remote, writer) = port.await.unwrap();
+        let (socket, remote, writer, max_gso_segments) = port.await.unwrap();
+        assert_eq!(remote.clone().max_gso_segments(), max_gso_segments);
         // No writer service has been started. Co-located submission
         // cannot rely on the crossing lane to make progress.
         let (batch, ticket) = stage(

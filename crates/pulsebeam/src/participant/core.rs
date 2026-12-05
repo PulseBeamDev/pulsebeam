@@ -1223,9 +1223,7 @@ impl Connection {
         Some((media.mid, self.transport.stream_tx_ssrc(media.mid)?.into()))
     }
 
-    pub(crate) fn negotiated_whep_output(
-        &self,
-    ) -> Option<(PublicationKey, Mid, u32, pulsebeam_core::fabric::Profile)> {
+    pub(crate) fn negotiated_whep_output(&self) -> Option<super::owner::WhepOutput> {
         if self.signaling_profile != SignalingProtocol::Whep {
             return None;
         }
@@ -1233,7 +1231,12 @@ impl Connection {
             let publication = media.receive_publication?;
             let profile = self.transport.sdp_fabric_send_profile(media.mid)?;
             let (mid, primary) = self.whep_rtp_output(publication, profile)?;
-            Some((publication, mid, primary, profile))
+            Some(super::owner::WhepOutput {
+                publication,
+                profile,
+                mid,
+                primary,
+            })
         })
     }
 

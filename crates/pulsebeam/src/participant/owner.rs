@@ -25,7 +25,7 @@ use crate::{
     ice_aliases::{Addressed, Target},
     ice_tcp::{FlowRoute, PreparedTcpWrite, TcpIngress, WriterRetirement},
     participant::{
-        Connection, ConnectionTurn, OwnedRtpAdmission, ParticipantInput,
+        Connection, ConnectionConfig, ConnectionTurn, OwnedRtpAdmission, ParticipantInput,
         batcher::{
             AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue, TerminalUdp,
         },
@@ -343,8 +343,52 @@ pub(crate) struct RtcRegistration {
     pub(crate) udp_port: Option<UdpWritePort<Handoff>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WhepOutput {
+    pub(crate) publication: PublicationKey,
+    pub(crate) profile: pulsebeam_core::fabric::Profile,
+    pub(crate) mid: Mid,
+    pub(crate) primary: u32,
+}
+
+pub(crate) struct RtcAdmission {
+    pub(crate) link: RtcLink,
+    pub(crate) start: RtcStart,
+    pub(crate) authority: MediaAuthority,
+    pub(crate) whep: Option<WhepOutput>,
+}
+
 impl RtcLink {
     pub(crate) fn register(
+        registrar: &RunnableRegistrar,
+        worker: usize,
+        registration: RtcRegistration,
+        mut config: ConnectionConfig,
+    ) -> io::Result<RtcAdmission> {
+        let address = registration.ingress.target.address;
+        let mut reserved = config.residence.take();
+        let mut whep = None;
+        let (link, start, authority) = Self::register_with(
+            registrar,
+            worker,
+            &mut reserved,
+            registration,
+            |max_gso_segments| {
+                let mut connection = Connection::new(config, address, max_gso_segments);
+                let authority = connection.acquire_rtc_authority()?;
+                whep = connection.negotiated_whep_output();
+                Some((connection, authority))
+            },
+        )?;
+        Ok(RtcAdmission {
+            link,
+            start,
+            authority,
+            whep,
+        })
+    }
+
+    pub(crate) fn register_with(
         registrar: &RunnableRegistrar,
         worker: usize,
         reserved: &mut Option<pulsebeam_runtime::rt::ResidentReservation>,
@@ -355,7 +399,7 @@ impl RtcLink {
             output,
             udp_port,
         }: RtcRegistration,
-        take: impl FnOnce() -> Option<(Connection, MediaAuthority)>,
+        take: impl FnOnce(usize) -> Option<(Connection, MediaAuthority)>,
     ) -> io::Result<(Self, RtcStart, MediaAuthority)> {
         debug_assert_eq!(target.connection, who.connection_id);
         let (activate, activation) = oneshot::channel();
@@ -379,8 +423,9 @@ impl RtcLink {
         }
         let (registration, authority) = registrar.try_register_reserved(reserved, || {
             let inbox = port.install_inbox()?;
-            let (connection, authority) = take()
-                .ok_or_else(|| io::Error::other("inline RTC connection no longer present"))?;
+            let max_gso_segments = udp_port.as_ref().map_or(1, UdpWritePort::max_gso_segments);
+            let (connection, authority) = take(max_gso_segments)
+                .ok_or_else(|| io::Error::other("RTC admission lost its execution authority"))?;
             writers.store(Some(connection.tcp_writers().into()));
             Ok((
                 RtcOwner {

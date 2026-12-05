@@ -39,9 +39,9 @@ use crate::{
 use super::{rtc_install, worker::ShardEvent};
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
-    RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage, RtcRegistration,
-    RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer, RtcStart, RtpVideoSelection,
-    WanDownshiftProbe, WanDownshiftResult,
+    RtcAdmission, RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage,
+    RtcRegistration, RtcRtpAdmission, RtcRtpBindingResult, RtcRtpOffer, RtcStart, RtpVideoSelection,
+    WanDownshiftProbe, WanDownshiftResult, WhepOutput,
     sources::{
         RtpOwnerEvent, RtpPublicationInstall, RtpPublicationInstalled, RtpSourceHandles,
         RtpSourceInstall,
@@ -152,14 +152,6 @@ struct ActiveTcpWrite {
     retirement: crate::ice_tcp::WriterRetirement,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct WhepBinding {
-    publication: crate::entity::PublicationKey,
-    profile: Profile,
-    mid: crate::media::Mid,
-    primary: u32,
-}
-
 type RtcFabricReader = (ParticipantHandle, FabricLocalBranch);
 type ReaderQueue = pulsebeam_runtime::rt::readiness::Readiness<RtcFabricReader>;
 
@@ -229,7 +221,7 @@ enum RtcFabricRtpStep {
 }
 
 struct WhepRoute {
-    binding: WhepBinding,
+    binding: WhepOutput,
     branch: Option<FabricLocalBranch>,
 }
 
@@ -667,32 +659,20 @@ impl ShardCore {
         wall: WallAnchor,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
     ) -> Self {
-        Self::with_media(
-            shard_id.into(),
-            max_gso_segments,
-            shard_count,
-            wall,
-            update_rx,
-            Default::default(),
-        )
+        debug_assert!(shard_count > 0);
+        let mut core = Self::with_media(shard_id.into(), wall, update_rx, Default::default());
+        core.execution.registry.fixture_gso_segments = max_gso_segments;
+        core
     }
 
     pub(super) fn with_media(
         shard_id: crate::id::ShardId,
-        max_gso_segments: usize,
-        shard_count: usize,
         wall: WallAnchor,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         media: pulsebeam_fabric::media::worker::WorkerMedia,
     ) -> Self {
         Self {
-            execution: ShardExecution::with_media(
-                shard_id,
-                max_gso_segments,
-                shard_count,
-                wall,
-                media,
-            ),
+            execution: ShardExecution::with_media(shard_id, wall, media),
             updates: ShardUpdateApplication::new(shard_id, update_rx),
         }
     }
@@ -2164,31 +2144,21 @@ impl ShardExecution {
         shard_count: usize,
         wall: WallAnchor,
     ) -> Self {
-        Self::with_media(
-            shard_id,
-            max_gso_segments,
-            shard_count,
-            wall,
-            Default::default(),
-        )
+        debug_assert!(shard_count > 0);
+        let mut execution = Self::with_media(shard_id, wall, Default::default());
+        execution.registry.fixture_gso_segments = max_gso_segments;
+        execution
     }
 
     fn with_media(
         shard_id: crate::id::ShardId,
-        max_gso_segments: usize,
-        shard_count: usize,
         wall: WallAnchor,
         media: pulsebeam_fabric::media::worker::WorkerMedia,
     ) -> Self {
-        debug_assert!(shard_count > 0);
-        // A node cannot bind more sockets than `PackedRoute` can address, and
-        // the route's shard field is 12 bits — so this cannot overflow. Clamp
-        // rather than panic: a shard that mis-sizes its own steering table
-        // should drop packets it cannot own, not take the process down.
         let runtime = ShardRuntime::with_media(shard_id, media);
         Self {
             shard_id,
-            registry: ParticipantRegistry::new(shard_id, max_gso_segments),
+            registry: ParticipantRegistry::new(shard_id),
             prepared_rtc: Vec::new(),
             registered_rtc_path: None,
             deferred_effects: Default::default(),
@@ -7549,7 +7519,7 @@ impl ShardExecution {
         let PendingRtcInstall {
             transport,
             ingress,
-            mut config,
+            config,
             installed,
         } = pending;
         #[cfg(test)]
@@ -7568,14 +7538,15 @@ impl ShardExecution {
         let Some(who) = self.registry.reserve_rtc(&config, transport) else {
             return false;
         };
-        let mut slot = config.residence.take();
         let profile = config.profile;
-        let max_gso_segments = self.registry.max_gso_segments();
-        let mut whep = None;
-        let Ok((link, start, authority)) = RtcLink::register(
+        let Ok(RtcAdmission {
+            link,
+            start,
+            authority,
+            whep,
+        }) = RtcLink::register(
             &path.registrar,
             path.worker,
-            &mut slot,
             RtcRegistration {
                 who,
                 ingress: crate::ice_aliases::Addressed {
@@ -7589,23 +7560,7 @@ impl ShardExecution {
                 output: path.to_shard.clone(),
                 udp_port: path.udp_port.clone(),
             },
-            || {
-                let mut connection =
-                    crate::participant::Connection::new(config, transport, max_gso_segments);
-                let authority = connection.acquire_rtc_authority()?;
-                whep = connection.negotiated_whep_output().map(
-                    |(publication, mid, primary, profile)| WhepRoute {
-                        binding: WhepBinding {
-                            publication,
-                            mid,
-                            primary,
-                            profile,
-                        },
-                        branch: None,
-                    },
-                );
-                Some((connection, authority))
-            },
+            config,
         ) else {
             self.registry.remove(who.connection_id, transport);
             return false;
@@ -7614,7 +7569,16 @@ impl ShardExecution {
             .grant_rtc_data_io(who.handle, authority.clone());
         path.owners.insert(
             who.handle,
-            RegisteredRtc::new(who, transport, link, authority, whep),
+            RegisteredRtc::new(
+                who,
+                transport,
+                link,
+                authority,
+                whep.map(|binding| WhepRoute {
+                    binding,
+                    branch: None,
+                }),
+            ),
         );
         path.track_start(who, start, profile, installed);
         true
@@ -8596,7 +8560,7 @@ mod wrong_owner_tests {
         let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
         use crate::socket_ingress::{SocketAddress, SocketInput};
         let ingress = SocketAddress::prepare(NonZeroUsize::MIN).unwrap();
-        let (link, start, authority) = RtcLink::register(
+        let (link, start, authority) = RtcLink::register_with(
             &path.registrar,
             path.worker,
             &mut None,
@@ -8613,7 +8577,7 @@ mod wrong_owner_tests {
                 output: path.to_shard.clone(),
                 udp_port: path.udp_port.clone(),
             },
-            || {
+            |_| {
                 let authority = registry.resolve_mut(handle)?.acquire_rtc_authority()?;
                 Some((registry.take_rtc_for_registration(handle)?, authority))
             },

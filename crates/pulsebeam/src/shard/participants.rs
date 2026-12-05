@@ -228,7 +228,8 @@ impl ShardOwner {
 
 pub(crate) struct ParticipantRegistry {
     shard_id: ShardId,
-    max_gso_segments: usize,
+    #[cfg(test)]
+    pub(super) fixture_gso_segments: usize,
     /// Boxing keeps `SlotMap` growth from copying full participants on the
     /// shard's real-time media thread.
     participants: SlotMap<ParticipantHandle, Box<ShardOwner>>,
@@ -243,10 +244,11 @@ impl ParticipantRegistry {
         self.participants.len()
     }
 
-    pub fn new(shard_id: ShardId, max_gso_segments: usize) -> Self {
+    pub fn new(shard_id: ShardId) -> Self {
         Self {
             shard_id,
-            max_gso_segments,
+            #[cfg(test)]
+            fixture_gso_segments: 1,
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
             #[cfg(test)]
@@ -281,10 +283,6 @@ impl ParticipantRegistry {
         })
     }
 
-    pub(super) fn max_gso_segments(&self) -> usize {
-        self.max_gso_segments
-    }
-
     #[cfg(test)]
     pub(super) fn insert_bound(
         &mut self,
@@ -307,7 +305,7 @@ impl ParticipantRegistry {
             ingress_key,
         };
         let residence = cfg.residence.take();
-        let connection = Connection::new(cfg, ingress, self.max_gso_segments);
+        let connection = Connection::new(cfg, ingress, self.fixture_gso_segments);
         let handle =
             self.participants
                 .insert(Box::new(ShardOwner::Rtc(Box::new(ParticipantMeta {
@@ -974,7 +972,7 @@ mod tests {
     /// this assertion is the place to reconsider it.
     #[test]
     fn the_registry_holds_participants_behind_a_pointer() {
-        let registry = ParticipantRegistry::new(ShardId::new(0), 1);
+        let registry = ParticipantRegistry::new(ShardId::new(0));
         assert_eq!(
             value_size(&registry.participants),
             std::mem::size_of::<usize>(),
@@ -995,7 +993,7 @@ mod tests {
         let shard = ShardId::new(0);
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
-        let mut registry = ParticipantRegistry::new(shard, 1);
+        let mut registry = ParticipantRegistry::new(shard);
         let aliases = crate::ice_aliases::IceAliases::new();
         let mut writer = crate::ice_aliases::IceAliasWriter::new(aliases.clone());
         registry.set_ice_aliases(aliases.clone());
@@ -1098,7 +1096,7 @@ mod tests {
     #[test]
     fn quic_owner_uses_shared_indexes_and_requires_exact_retirement() {
         let shard = ShardId::new(0);
-        let mut registry = ParticipantRegistry::new(shard, 1);
+        let mut registry = ParticipantRegistry::new(shard);
         let connection = ConnectionId::from_bytes([1; 16]);
         let route = crate::route::TransportRoute::new(shard, 7);
         let address = NodeTransportAddress::new(route, 1);

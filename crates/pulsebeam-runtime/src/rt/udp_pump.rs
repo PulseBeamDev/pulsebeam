@@ -75,9 +75,10 @@ impl<I: UdpIngress> UdpPump<I> {
         super::UdpWritePort<H>,
         super::PinnedUdpWriter<H>,
     )> {
+        let max_gso_segments = socket.capabilities().max_gso_segments;
         let (pump, port) = Self::attach(startup, socket, ingress)?;
         pump.listener.borrow_mut().enable_split_write_readiness();
-        let (remote, writer) = super::PinnedUdpWriter::lane(port);
+        let (remote, writer) = super::PinnedUdpWriter::lane(port, max_gso_segments);
         Ok((pump, port, remote, writer))
     }
 }

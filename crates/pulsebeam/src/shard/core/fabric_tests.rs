@@ -104,7 +104,7 @@ async fn check_local_publication_feedback_owner() {
     let owner = who.handle;
     let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
     let mut publication = None;
-    let (link, start, authority) = RtcLink::register(
+    let (link, start, authority) = RtcLink::register_with(
         &path.registrar,
         path.worker,
         &mut None,
@@ -121,7 +121,7 @@ async fn check_local_publication_feedback_owner() {
             output: path.to_shard.clone(),
             udp_port: None,
         },
-        || {
+        |_| {
             let mut connection = crate::participant::Connection::new(config, transport, 1);
             publication = connection.activate_sdp_sender_fixture(mid);
             let authority = connection.acquire_rtc_authority()?;
