@@ -415,6 +415,18 @@ pub(crate) struct LinkRouteAttempt {
     pub serial: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinkRouteSpec {
+    pub attempt: LinkRouteAttempt,
+    pub publication: crate::entity::PublicationKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InstalledLinkRoute {
+    pub target: LinkRouteSpec,
+    pub address: NodeRouteAddress,
+}
+
 /// The shard's route table, addressed by slot.
 #[derive(Debug)]
 pub(crate) struct RouteRuntime {

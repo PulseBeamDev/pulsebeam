@@ -413,8 +413,9 @@ fn candidate_signaling_cannot_create_or_reopen_a_mirror() {
 #[test]
 fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     use crate::route::LinkRouteAttempt;
+    use crate::route::LinkRouteSpec;
     use crate::route::fabric::{LiveNetworkChild, NetworkDataExpectation, NetworkPacket};
-    use crate::shard_update::{LinkRouteSpec, new_shard_update};
+    use crate::shard_update::new_shard_update;
     use pulsebeam_link::{FabricIngress, LinkControl, LinkTime, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);

@@ -6,7 +6,7 @@ use std::collections::{HashSet, VecDeque};
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
 use crate::route::fabric::{OrderedReceiverPermit, ShardDataReady};
-use crate::route::{NodeRouteAddress, TransportCutoffTarget};
+use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, TransportCutoffTarget};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
@@ -71,20 +71,6 @@ impl ReceiverUpdate {
             .iter()
             .all(|change| seen.insert(change.connection()))
     }
-}
-
-pub(crate) use crate::route::LinkRouteAttempt;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LinkRouteSpec {
-    pub attempt: LinkRouteAttempt,
-    pub publication: PublicationKey,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InstalledLinkRoute {
-    pub target: LinkRouteSpec,
-    pub address: NodeRouteAddress,
 }
 
 #[derive(Debug)]

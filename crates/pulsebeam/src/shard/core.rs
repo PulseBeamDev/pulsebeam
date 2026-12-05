@@ -3398,7 +3398,7 @@ impl ShardExecution {
             .install_network_repair(child, target, lifetime, Instant::now())
     }
 
-    pub(super) fn install_link_route(&mut self, route: crate::shard_update::LinkRouteSpec) {
+    pub(super) fn install_link_route(&mut self, route: crate::route::LinkRouteSpec) {
         if let Some(track) = self.runtime.track_handle(route.publication) {
             self.runtime
                 .routes
@@ -3408,7 +3408,7 @@ impl ShardExecution {
 
     pub(super) fn install_transit_route(
         &mut self,
-        target: crate::shard_update::LinkRouteSpec,
+        target: crate::route::LinkRouteSpec,
         source: crate::shard_update::PublicationSource,
     ) {
         if target.publication != source.publication
@@ -3430,12 +3430,12 @@ impl ShardExecution {
 
     pub(super) fn link_route_installed(
         &self,
-        target: crate::shard_update::LinkRouteSpec,
-    ) -> Option<crate::shard_update::InstalledLinkRoute> {
+        target: crate::route::LinkRouteSpec,
+    ) -> Option<crate::route::InstalledLinkRoute> {
         let address = self.runtime.routes.address(target.attempt)?;
         let track = self.runtime.track_handle(target.publication)?;
         (self.runtime.routes.resolve(address) == Some(track))
-            .then_some(crate::shard_update::InstalledLinkRoute { target, address })
+            .then_some(crate::route::InstalledLinkRoute { target, address })
     }
 
     pub(super) fn retire_link_route(
@@ -8295,14 +8295,14 @@ mod wrong_owner_tests {
             .fixture_publication(crate::entity::TrackKind::Audio, "consistent");
 
         core.fixture_remote_residence(publication_id);
-        let target = crate::shard_update::LinkRouteSpec {
+        let target = crate::route::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 1 },
             publication: publication_id,
         };
         let mut installed = writer.stage_link_route_install(1, target);
         let mut wrong_publication = writer.stage_link_route_install(
             1,
-            crate::shard_update::LinkRouteSpec {
+            crate::route::LinkRouteSpec {
                 publication: crate::entity::ConnectionId::new()
                     .fixture_publication(crate::entity::TrackKind::Audio, "missing"),
                 ..target
@@ -9424,7 +9424,7 @@ mod wrong_owner_tests {
             })
             .collect();
 
-        let target = crate::shard_update::LinkRouteSpec {
+        let target = crate::route::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 1 },
             publication: track_ids[0],
         };
@@ -9473,7 +9473,7 @@ mod wrong_owner_tests {
         assert_eq!(cutoff.await, Ok(()));
 
         let mut obsolete = writer.stage_link_route_install(3, target);
-        let next = crate::shard_update::LinkRouteSpec {
+        let next = crate::route::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 2 },
             publication: track_ids[1],
             ..target

@@ -462,7 +462,7 @@ mod tests {
                     .connection
                     .fixture_publication(crate::entity::TrackKind::Video, "cutoff");
                 execution.runtime.install_track(publication, None);
-                execution.install_link_route(crate::shard_update::LinkRouteSpec {
+                execution.install_link_route(crate::route::LinkRouteSpec {
                     attempt: route,
                     publication,
                 });
