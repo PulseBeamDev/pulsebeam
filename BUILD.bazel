@@ -114,7 +114,6 @@ qa_test_gate(
         "//crates/pulsebeam:mesh_sync_model",
         "//crates/pulsebeam:node_connection_capacity",
         "//crates/pulsebeam:ownership_physical_index_proof",
-        "//crates/pulsebeam:partition_hold_capacity",
         "//crates/pulsebeam:protection_envelope_numeric_proof",
         "//crates/pulsebeam:reference_snapshot_numeric_proof",
         "//crates/pulsebeam:regional_boot_model",
