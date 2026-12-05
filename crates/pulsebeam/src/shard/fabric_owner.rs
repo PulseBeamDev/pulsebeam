@@ -14,16 +14,17 @@ use crate::{
     shard_update::{PublisherAnchor, PublisherPosition},
 };
 
-use super::core::ShardCore;
+use super::{core::ShardCore, rtc_install};
 
 const CAPACITY: NonZeroUsize = const { NonZeroUsize::new(256).unwrap() };
 const BUDGET: usize = 32;
 
-pub(crate) struct FabricOwnerSender(mailbox::Sender<Request>);
+pub(crate) struct FabricOwnerSender(mailbox::Sender<Request>, rtc_install::Port);
 
 pub(crate) struct FabricOwnerReceiver {
     mailbox: mailbox::Receiver<Request>,
     waiting: Option<Request>,
+    rtc: rtc_install::Resident,
 }
 
 struct Request {
@@ -75,16 +76,27 @@ enum Operation {
 
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
     let (sender, mailbox) = mailbox::bounded(CAPACITY);
+    let (install, rtc) = rtc_install::rendezvous();
     (
-        FabricOwnerSender(sender),
+        FabricOwnerSender(sender, install),
         FabricOwnerReceiver {
             mailbox,
             waiting: None,
+            rtc,
         },
     )
 }
 
 impl FabricOwnerSender {
+    pub(crate) fn install_rtc(
+        &self,
+        request: rtc_install::Request,
+        installed: oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
+        deferred: bool,
+    ) -> Option<rtc_install::Activation> {
+        self.1.offer(request, installed, deferred)
+    }
+
     // The input child already has a Fabric install receipt. The owner checks
     // its exact live binding, so no product update frontier is needed here.
     pub(crate) fn change_live_relay(
@@ -285,11 +297,20 @@ impl FabricOwnerSender {
 }
 
 impl FabricOwnerReceiver {
+    pub(crate) fn drain_rtc(&mut self, core: &mut ShardCore) -> usize {
+        self.rtc.drain(core)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_rtc(&mut self) -> Option<rtc_install::Offer> {
+        self.rtc.take()
+    }
+
     pub(super) async fn readable(&mut self) -> bool {
-        if self.waiting.is_some() {
-            std::future::pending().await
-        } else {
-            self.mailbox.readable().await
+        pulsebeam_runtime::select! {
+            true = self.rtc.readable() => true,
+            true = self.mailbox.readable(), if self.waiting.is_none() => true,
+            else => false,
         }
     }
 

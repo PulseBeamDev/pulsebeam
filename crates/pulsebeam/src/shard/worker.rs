@@ -19,7 +19,6 @@ use pulsebeam_runtime::time::Instant;
 use crate::{
     entity::ParticipantId,
     id::ShardId,
-    participant::ConnectionConfig,
     shard::recorder::{ShardRecorder, ShardStatsReport},
     track::Track,
 };
@@ -40,7 +39,6 @@ pub(crate) const SHARD_EVENT_CAPACITY: usize = 65_536;
 ///
 /// Both directions read these capacities from here so the queue bounds do not
 /// drift apart at their call sites.
-pub(crate) const SHARD_COMMAND_CAPACITY: usize = 1024;
 
 /// Depth of the shard -> shard media queue, one per receiving shard.
 ///
@@ -52,7 +50,6 @@ pub(crate) const SHARD_COMMAND_CAPACITY: usize = 1024;
 /// holding a second of stale video.
 pub(crate) const SHARD_UPDATE_CAPACITY: usize = 1024;
 
-pub(crate) const SHARD_COMMAND_BUDGET: usize = 64;
 pub(crate) const SHARD_FRAME_BUDGET: usize = 256;
 pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
 pub(crate) const SHARD_RECEIVER_UPDATE_BUDGET: usize = 256;
@@ -137,25 +134,6 @@ pub(crate) enum ShardError {
 pub(crate) struct RtcPredecessor {
     pub(crate) connection: crate::entity::ConnectionId,
     pub(crate) transport: crate::route::NodeTransportAddress,
-}
-
-/// The only imperative operations the controller may request from a shard.
-/// Topology and lifecycle changes are published through `ShardUpdate`.
-#[derive(Debug)]
-pub(crate) enum ShardCommand {
-    MaterializeParticipant {
-        transport: crate::route::NodeTransportAddress,
-        ingress: Option<crate::socket_ingress::SocketAddress>,
-        config: Box<ConnectionConfig>,
-        defer_install: bool,
-        ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
-        installed: Option<
-            pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
-        >,
-    },
-    ActivatePreparedRtc {
-        target: RtcPredecessor,
-    },
 }
 
 pub(crate) struct RenewalToken(pub(crate) String);
@@ -244,7 +222,6 @@ pub(crate) struct ShardWorker {
     media_ready: pulsebeam_fabric::media::worker::ReadyPort,
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
     quic: Option<super::quic::QuicShard>,
-    command_rx: mailbox::Receiver<ShardCommand>,
     fabric_owner: super::fabric_owner::FabricOwnerReceiver,
     clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     event_tx: mailbox::Sender<ShardEventMessage>,
@@ -345,7 +322,6 @@ impl ShardWorker {
     pub(crate) fn new(
         shard_id: ShardId,
         max_gso_segments: usize,
-        command_rx: mailbox::Receiver<ShardCommand>,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         fabric_owner: super::fabric_owner::FabricOwnerReceiver,
         event_tx: mailbox::Sender<ShardEventMessage>,
@@ -375,7 +351,6 @@ impl ShardWorker {
             media_feedback: core.media_feedback_port().clone(),
             core,
             quic: None,
-            command_rx,
             fabric_owner,
             clock_rx,
             event_tx,
@@ -479,7 +454,6 @@ impl ShardWorker {
             }, if quic_enabled => {}
             () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => {}
             true = self.frame_rx.readable() => {}
-            true = self.command_rx.readable() => {}
             else => return Err(ShardError::ManagerDisconnected),
         }
 
@@ -496,17 +470,7 @@ impl ShardWorker {
             quic.collect_starts();
         }
         // phase 1: input
-        let mut commands: usize = 0;
-        for _ in 0..SHARD_COMMAND_BUDGET {
-            let Ok(cmd) = self.command_rx.try_recv() else {
-                break;
-            };
-            commands = commands.saturating_add(1);
-            let _ = self.core.on_command(cmd);
-        }
-        if commands == SHARD_COMMAND_BUDGET {
-            self.tick_budget_hit("commands");
-        }
+        self.fabric_owner.drain_rtc(&mut self.core);
         let quic = &mut self.quic;
         if self
             .core

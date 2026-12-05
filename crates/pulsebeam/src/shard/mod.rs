@@ -10,6 +10,7 @@ pub(crate) mod participants;
 pub(crate) mod quic;
 pub(crate) mod recorder;
 pub(crate) mod router;
+pub(crate) mod rtc_install;
 #[cfg(test)]
 mod timer;
 mod updates;

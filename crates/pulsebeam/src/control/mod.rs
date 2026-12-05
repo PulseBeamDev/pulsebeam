@@ -1,7 +1,6 @@
 pub mod api;
 pub mod controller;
 pub(crate) mod core;
-mod egress;
 mod fabric_bindings;
 mod fabric_interests;
 mod fabric_workers;
@@ -13,7 +12,6 @@ pub(crate) mod peer_io;
 mod permissions;
 pub(crate) mod placement;
 mod registry;
-mod router;
 pub(crate) mod rtp;
 pub(crate) mod sdp;
 pub(crate) mod stats_aggregator;

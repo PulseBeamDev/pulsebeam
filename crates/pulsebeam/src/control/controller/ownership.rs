@@ -891,7 +891,7 @@ impl Authority {
         self.cancel_bound(&ticket, incarnation, now);
     }
 
-    // Call only after the last command is consumed and final cleanup is published.
+    // Call only after the install has settled and final cleanup is published.
     pub(crate) fn queue_retirement(&mut self, incarnation: Incarnation) {
         self.edit_incarnation(incarnation, Edit::Queue);
     }

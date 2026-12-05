@@ -105,15 +105,17 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("bind_received_frame(", worker)
         self.assertNotIn("InboxSender", tcp)
 
-    def test_native_control_does_not_use_shard_commands(self):
+    def test_shard_command_lane_is_retired(self):
         app = CRATES / "pulsebeam" / "src"
         worker = (app / "shard/worker.rs").read_text()
         controller = (app / "control/controller.rs").read_text()
-        native_service = (app / "control/controller/native_service.rs").read_text()
+        core = (app / "shard/core.rs").read_text()
+        node = (app / "node.rs").read_text()
+        for retired in ("ShardCommand", "command_backlog", "shard_command_rx", "shard_command_tx"):
+            self.assertNotIn(retired, worker + controller + core + node)
         for retired in ("MaterializeQuic", "AuthorizationResult", "PublicationCutoffResult"):
             self.assertNotIn(retired, worker + controller)
         self.assertNotIn("NativeReady", worker)
-        self.assertNotIn("ShardCommand::NativeReady", native_service)
 
     def test_wan_route_targets_are_publications_without_role_discriminators(self):
         app = CRATES / "pulsebeam" / "src"

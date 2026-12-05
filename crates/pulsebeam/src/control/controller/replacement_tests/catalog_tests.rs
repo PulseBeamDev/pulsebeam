@@ -447,7 +447,7 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
         |dir| fs::read_to_string(dir.join("schedule.txt")).unwrap(),
     );
     let mut actor_fabric = fixture_fabric(1);
-    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
+    let mut actor = actor_with_shards(&mut actor_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = RoomId::new("catalog-source").unwrap();
     let room_key = ProjectRoomKey { project, room };
@@ -541,7 +541,7 @@ async fn catalog_output_overflow_fences_only_its_watch() {
     use wire::catalog_server_record::Response;
 
     let mut actor_fabric = fixture_fabric(1);
-    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
+    let mut actor = actor_with_shards(&mut actor_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let (_, connection, _, endpoint) = register_viewer(&mut actor, project);
     for id in 1..=2 {
@@ -605,7 +605,7 @@ async fn neighbor_get_requires_a_live_interest_and_reads_a_filtered_owner_cut() 
     };
 
     let mut actor_fabric = fixture_fabric(1);
-    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
+    let mut actor = actor_with_shards(&mut actor_fabric, 1);
     let room = ProjectRoomKey {
         project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
         room: RoomId::new("catalog-source").unwrap(),
@@ -739,9 +739,9 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
     use std::num::{NonZeroU64, NonZeroUsize};
 
     let mut viewer_fabric = fixture_fabric(1);
-    let (mut viewer, _viewer_receivers) = actor_with_receivers(&mut viewer_fabric, 1);
+    let mut viewer = actor_with_shards(&mut viewer_fabric, 1);
     let mut owner_fabric = fixture_fabric(1);
-    let (mut owner, _owner_receivers) = actor_with_receivers(&mut owner_fabric, 1);
+    let mut owner = actor_with_shards(&mut owner_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = ProjectRoomKey {
         project,
@@ -897,11 +897,11 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
     }
 
     let mut viewer_fabric = fixture_fabric(1);
-    let (mut viewer, _viewer_receivers) = actor_with_receivers(&mut viewer_fabric, 1);
+    let mut viewer = actor_with_shards(&mut viewer_fabric, 1);
     let mut earlier_fabric = fixture_fabric(1);
-    let (mut earlier, _earlier_receivers) = actor_with_receivers(&mut earlier_fabric, 1);
+    let mut earlier = actor_with_shards(&mut earlier_fabric, 1);
     let mut later_fabric = fixture_fabric(1);
-    let (mut later, _later_receivers) = actor_with_receivers(&mut later_fabric, 1);
+    let mut later = actor_with_shards(&mut later_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = ProjectRoomKey {
         project,
@@ -988,7 +988,7 @@ async fn unavailable_configured_catalog_owner_is_not_covered_by_a_gateway() {
     use std::num::NonZeroU64;
 
     let mut actor_fabric = fixture_fabric(1);
-    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
+    let mut actor = actor_with_shards(&mut actor_fabric, 1);
     let member = |node| Member {
         node,
         generation: NonZeroU64::MIN,
@@ -1079,12 +1079,12 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
         local: Member,
         tree: &RegionTree,
         epoch: Instant,
-    ) -> (ControllerActor<'a>, Vec<mailbox::Receiver<ShardCommand>>) {
-        let (actor, receivers) = actor_with_receivers(fabric, 1);
+    ) -> ControllerActor<'a> {
+        let actor = actor_with_shards(fabric, 1);
         actor
             .network
             .set_region_tree(true, local, tree.clone(), epoch, None);
-        (actor, receivers)
+        actor
     }
     let [
         mut viewer_fabric,
@@ -1092,10 +1092,10 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
         mut parent_fabric,
         mut standby_fabric,
     ] = std::array::from_fn(|_| fixture_fabric(1));
-    let (mut viewer, _viewer_rx) = make(&mut viewer_fabric, member(west), &tree, epoch);
-    let (mut owner, _owner_rx) = make(&mut owner_fabric, member(east), &tree, epoch);
-    let (mut parent, _parent_rx) = make(&mut parent_fabric, member(first), &tree, epoch);
-    let (mut standby, _standby_rx) = make(&mut standby_fabric, member(second), &tree, epoch);
+    let mut viewer = make(&mut viewer_fabric, member(west), &tree, epoch);
+    let mut owner = make(&mut owner_fabric, member(east), &tree, epoch);
+    let mut parent = make(&mut parent_fabric, member(first), &tree, epoch);
+    let mut standby = make(&mut standby_fabric, member(second), &tree, epoch);
     let link = |a: (&mut ControllerActor<'_>, NodeId), b: (&mut ControllerActor<'_>, NodeId)| {
         let attach = |(actor, _): (&mut ControllerActor<'_>, NodeId), peer| {
             let (lane, stream) =
@@ -1237,9 +1237,9 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
     use std::num::NonZeroU64;
 
     let mut actor_fabric = fixture_fabric(1);
-    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
+    let mut actor = actor_with_shards(&mut actor_fabric, 1);
     let mut owner_actor_fabric = fixture_fabric(1);
-    let (mut owner_actor, _owner_receivers) = actor_with_receivers(&mut owner_actor_fabric, 1);
+    let mut owner_actor = actor_with_shards(&mut owner_actor_fabric, 1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let (_, connection, lease, mut endpoint) = register_viewer(&mut actor, project);
     let read_scope = responders::ReadScope {
@@ -1358,7 +1358,7 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watches() {
     let mut actor_fabric = fixture_fabric(1);
-    let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 1);
+    let mut actor = actor_with_shards(&mut actor_fabric, 1);
     // Match the legacy project used by the Native unit-test source-room resolver.
     let project = crate::entity::ProjectId::from_bytes([
         0x01, 0x8f, 0x4f, 0x7c, 0x20, 0x00, 0x70, 0x00, 0x80, 0x00, 0, 0, 0, 0, 0, 1,

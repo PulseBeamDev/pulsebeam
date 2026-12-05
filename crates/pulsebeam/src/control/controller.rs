@@ -27,7 +27,7 @@ pub use standby_egress::sim::SimStandbyControl;
 
 use super::api::creation;
 use super::native::{handler::StateProtocolHandler, handoff::TransportResult};
-use super::{MAX_NATIVE_SDP_BYTES, egress::CommandBacklog, placement};
+use super::{MAX_NATIVE_SDP_BYTES, placement};
 use crate::control::steering::Steering;
 #[cfg(test)]
 use crate::track::{SelectionPolicy, TrackSelector};
@@ -43,7 +43,8 @@ use crate::{
     log::{self, ConnectionEnd},
     shard::{
         metrics::LoadMetrics,
-        worker::{RtcPredecessor, ShardCommand, ShardEvent, ShardEventMessage},
+        rtc_install,
+        worker::{RtcPredecessor, ShardEvent, ShardEventMessage},
     },
 };
 use pulsebeam_core::auth::{
@@ -501,8 +502,6 @@ pub enum ControllerError {
 const SHARD_LOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SHARD_EVENT_BUDGET: usize = 1_024;
 const API_COMMAND_BUDGET: usize = 16;
-const MAX_PENDING_MATERIALIZATIONS: usize = API_COMMAND_BUDGET;
-const SHARD_COMMAND_EGRESS_BUDGET: usize = 64;
 const SHARD_UPDATE_EGRESS_BUDGET: usize = 64;
 const PENDING_NATIVE_DELETE_BYTES: usize = 64 * 1024;
 const NATIVE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -541,7 +540,7 @@ struct NativeDeletionCompletion {
 }
 
 enum MaterializationRequest {
-    Rtc(ShardCommand),
+    Rtc(rtc_install::Request),
     Quic(
         crate::native_quic::owner::InstallPort,
         Box<crate::native_quic::owner::Install>,
@@ -714,6 +713,7 @@ enum RequiredAction {
 }
 
 struct RtcInstall {
+    activation: Option<rtc_install::Activation>,
     receipt: oneshot::Receiver<crate::shard_update::RtcInstallReceipt>,
     applied: Option<Option<crate::shard_update::RtcInstallReceipt>>,
 }
@@ -861,7 +861,6 @@ pub struct ControllerActor<'fabric> {
     network: &'fabric mut PeerNetwork,
     pub(super) peer: &'fabric mut super::peer_io::PeerIo,
     fabric_workers: Option<super::fabric_workers::FabricWorkers>,
-    router: crate::control::router::ShardRouter,
     load_metrics: Option<LoadMetrics>,
     core: ControllerCore,
     rtc_admissions: Option<placement::Admissions>,
@@ -873,7 +872,6 @@ pub struct ControllerActor<'fabric> {
     node_id: u16,
     egress_ready: bool,
     lifecycle: TrackLifecycle,
-    command_backlog: CommandBacklog,
     authorization_expiries: BTreeSet<AuthorizationExpiryWork>,
     key_registry: Option<KeyRegistry>,
     renewal_tx: pulsebeam_runtime::sync::mpsc::Sender<RenewalResult>,
@@ -910,24 +908,12 @@ pub struct ControllerActor<'fabric> {
 impl<'fabric> ControllerActor<'fabric> {
     pub(crate) fn for_edge(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
-        shard_commands: Vec<mailbox::Sender<ShardCommand>>,
         candidates: Vec<LocalCandidate>,
-        fabric: &'fabric mut FabricRuntime,
-    ) -> Self {
-        let core = ControllerCore::with_shards(shard_commands.len());
-        Self::new(ownership_entropy, shard_commands, candidates, core, fabric)
-    }
-
-    fn new(
-        ownership_entropy: pulsebeam_runtime::rand::Rng,
-        shard_commands: Vec<mailbox::Sender<ShardCommand>>,
-        candidates: Vec<LocalCandidate>,
-        core: ControllerCore,
         fabric: &'fabric mut FabricRuntime,
     ) -> Self {
         let (network, peer) = fabric.parts();
-        let shard_count = shard_commands.len();
-        debug_assert_eq!(peer.updates.len(), shard_count);
+        let shard_count = peer.updates.len();
+        let core = ControllerCore::with_shards(shard_count);
         let lifecycle = TrackLifecycle::new(peer.sequence.clone());
         let native_ready = Some(NativeReadyLane::new());
         let (renewal_tx, renewal_rx) = pulsebeam_runtime::sync::mpsc::channel(MAX_PENDING_RENEWALS);
@@ -935,7 +921,6 @@ impl<'fabric> ControllerActor<'fabric> {
         Self {
             peer,
             fabric_workers: None,
-            router: crate::control::router::ShardRouter::new(shard_commands),
             load_metrics: None,
             core,
             rtc_admissions: None,
@@ -947,7 +932,6 @@ impl<'fabric> ControllerActor<'fabric> {
             node_id: 0,
             egress_ready: false,
             lifecycle,
-            command_backlog: CommandBacklog::new(shard_count),
             authorization_expiries: BTreeSet::new(),
             key_registry: None,
             renewal_tx,
@@ -1150,9 +1134,7 @@ impl<'fabric> ControllerActor<'fabric> {
         catalog.service(self);
         self.catalog = catalog;
         self.advance_incarnation_cutoffs();
-        let commands_ready = self.flush_command_backlog();
-        let updates_ready = self.flush_update_backlogs();
-        self.egress_ready = commands_ready || updates_ready;
+        self.egress_ready = self.flush_update_backlogs();
         metrics::histogram!("control_tick_us").record(started.elapsed().as_micros() as f64);
     }
 
@@ -1990,10 +1972,8 @@ impl<'fabric> ControllerActor<'fabric> {
         newly_queued: bool,
     ) -> Result<Option<transport_retirement::Submission>, ControllerError> {
         let matches_identity = match pending.request.as_ref() {
-            Some(MaterializationRequest::Rtc(ShardCommand::MaterializeParticipant {
-                transport,
-                config,
-                ..
+            Some(MaterializationRequest::Rtc(rtc_install::Request {
+                transport, config, ..
             })) => {
                 *transport == pending.transport
                     && config.connection_id == pending.connection_id()
@@ -2129,20 +2109,15 @@ impl<'fabric> ControllerActor<'fabric> {
                 port.offer(install);
                 None
             }
-            MaterializationRequest::Rtc(mut command) => {
-                let ShardCommand::MaterializeParticipant {
-                    defer_install,
-                    installed,
-                    ..
-                } = &mut command
-                else {
-                    pulsebeam_runtime::fatal!("invalid RTC install command");
-                };
-                *defer_install = defer_rtc;
+            MaterializationRequest::Rtc(request) => {
                 let (applied, receipt) = oneshot::channel();
-                *installed = Some(applied);
-                self.command_backlog.push_back((pending.shard, command));
+                let activation = self
+                    .peer
+                    .fabric_owners
+                    .get(pending.shard.index())
+                    .and_then(|owner| owner.install_rtc(request, applied, defer_rtc));
                 Some(RtcInstall {
+                    activation,
                     receipt,
                     applied: None,
                 })
@@ -2237,7 +2212,7 @@ impl<'fabric> ControllerActor<'fabric> {
         self.materializations
             .len()
             .saturating_add(self.rtc_settlements.len())
-            >= MAX_PENDING_MATERIALIZATIONS
+            >= rtc_install::PENDING_LIMIT
     }
 
     fn advance_materializations(&mut self) {
@@ -2427,14 +2402,15 @@ impl<'fabric> ControllerActor<'fabric> {
                         .as_ref()
                         .is_none_or(|owned| self.ownership.predecessors_retired(&owned.ticket))
                     {
-                        let target = RtcPredecessor {
-                            connection: work.pending.connection_id(),
-                            transport: work.pending.transport,
+                        let Some(activation) = work
+                            .rtc_install
+                            .as_mut()
+                            .and_then(|install| install.activation.take())
+                        else {
+                            self.finish_materialization(work, true);
+                            return;
                         };
-                        self.command_backlog.push_back((
-                            work.pending.shard,
-                            ShardCommand::ActivatePreparedRtc { target },
-                        ));
+                        activation.release();
                         barrier.phase = RtcReplacementPhase::Activating;
                     }
                 }
@@ -2509,7 +2485,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 }),
             }
         } else {
-            InstallObservation::Command(prepared)
+            InstallObservation::Quic(prepared)
         };
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         let admission_shard =
@@ -4181,14 +4157,6 @@ impl ControllerActor<'_> {
         self.peer.mark_update_touched(shard);
     }
 
-    fn flush_command_backlog(&mut self) -> bool {
-        let (attempts, progressed) = self
-            .command_backlog
-            .flush(&mut self.router, SHARD_COMMAND_EGRESS_BUDGET);
-        self.record_budget_hit("shard_commands", attempts, SHARD_COMMAND_EGRESS_BUDGET);
-        progressed
-    }
-
     fn flush_update_backlogs(&mut self) -> bool {
         let (attempts, progressed) = self.peer.flush_update_backlogs(SHARD_UPDATE_EGRESS_BUDGET);
         self.record_budget_hit("shard_updates", attempts, SHARD_UPDATE_EGRESS_BUDGET);
@@ -4196,9 +4164,7 @@ impl ControllerActor<'_> {
     }
 
     fn has_ready_egress(&self) -> bool {
-        self.catalog.has_work()
-            || self.egress_ready
-                && (!self.command_backlog.is_empty() || self.peer.has_update_backlog())
+        self.catalog.has_work() || self.egress_ready && self.peer.has_update_backlog()
     }
 
     fn record_budget_hit(&self, phase: &'static str, used: usize, budget: usize) {
@@ -4334,8 +4300,8 @@ impl ControllerActor<'_> {
                 .map_err(|_| ControllerError::ServiceUnavailable);
         }
         #[cfg(test)]
-        if self.router.shard_count() > 0 {
-            let mut live = vec![0usize; self.router.shard_count()];
+        if !self.peer.updates.is_empty() {
+            let mut live = vec![0usize; self.peer.updates.len()];
             for connection in self.core.registry.connections() {
                 if let Some(count) = live.get_mut(connection.shard_id.index()) {
                     *count += 1;
@@ -4546,16 +4512,12 @@ impl ControllerActor<'_> {
         Ok(PendingMaterialization {
             native,
             shard,
-            request: Some(MaterializationRequest::Rtc(
-                ShardCommand::MaterializeParticipant {
-                    transport: address,
-                    ingress,
-                    config: Box::new(config),
-                    defer_install: false,
-                    ack: ack_tx,
-                    installed: None,
-                },
-            )),
+            request: Some(MaterializationRequest::Rtc(rtc_install::Request {
+                transport: address,
+                ingress,
+                config: Box::new(config),
+                ack: ack_tx,
+            })),
             ack: Some(ack_rx),
             participant: participant_id,
             claim: ownership::ClaimRank::root(connection_id),
@@ -5321,7 +5283,7 @@ mod replacement_tests {
             route::fabric::{RtpSourceEncoding, local::Emission},
         };
 
-        let (mut actor, _receivers) = actor_with_receivers(fabric, 1);
+        let mut actor = actor_with_shards(fabric, 1);
         let room = RoomId::new("stage").unwrap();
         let scope = ProjectRoomKey::fixture(room);
         let participant = ParticipantId::new("publisher").unwrap();
@@ -5637,10 +5599,9 @@ mod replacement_tests {
             }),
             wall,
         );
-        actor.flush_command_backlog();
         assert!(
-            shard_rx.try_recv().is_err(),
-            "native install bypasses ShardCommand"
+            shard_rx.take_rtc().is_none(),
+            "QUIC uses its association rendezvous"
         );
         let Ok(AdmissionStep::Install(request)) = resident.try_recv() else {
             panic!("install was not offered to the new association");
@@ -5707,24 +5668,34 @@ mod replacement_tests {
     }
 
     fn actor_with_shards(fabric: &mut FabricRuntime, shard_count: usize) -> ControllerActor<'_> {
-        actor_with_receivers(fabric, shard_count).0
+        assert_eq!(fabric.parts().1.updates.len(), shard_count);
+        ControllerActor::for_edge(pulsebeam_runtime::rand::seeded_rng(19), Vec::new(), fabric)
     }
 
     fn actor_with_receivers(
         fabric: &mut FabricRuntime,
         shard_count: usize,
-    ) -> (ControllerActor<'_>, Vec<mailbox::Receiver<ShardCommand>>) {
-        let mut commands = Vec::new();
-        let mut receivers = Vec::new();
-        for _ in 0..shard_count {
-            let (command_tx, command_rx) =
-                mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
-            receivers.push(command_rx);
-            commands.push(command_tx);
-        }
+    ) -> (
+        ControllerActor<'_>,
+        Vec<crate::shard::fabric_owner::FabricOwnerReceiver>,
+    ) {
+        let (owners, receivers) = (0..shard_count)
+            .map(|_| crate::shard::fabric_owner::channel())
+            .unzip();
+        fabric.parts().1.set_fabric_owners(owners);
         let rng = pulsebeam_runtime::rand::seeded_rng(19);
-        let actor = ControllerActor::for_edge(rng, commands, Vec::new(), fabric);
+        let actor = ControllerActor::for_edge(rng, Vec::new(), fabric);
         (actor, receivers)
+    }
+
+    fn take_rtc_offer(
+        residents: &mut [crate::shard::fabric_owner::FabricOwnerReceiver],
+    ) -> (usize, rtc_install::Offer) {
+        residents
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, resident)| resident.take_rtc().map(|offer| (index, offer)))
+            .expect("missing RTC install offer")
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -5742,7 +5713,7 @@ mod replacement_tests {
             [(true, true), (true, false), (false, true), (false, false)]
         {
             let mut actor_fabric = fixture_fabric(2);
-            let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 2);
+            let mut actor = actor_with_shards(&mut actor_fabric, 2);
             let room = RoomId::new(if same_room {
                 "source-authority"
             } else {
@@ -6618,13 +6589,13 @@ mod replacement_tests {
         }
         assert!(blocked_endpoint.result().is_none());
         assert!(actor.reserve_transport_result(blocked));
-        assert!(actor.command_backlog.is_empty());
+        assert!(actor.materializations.is_empty());
     }
 
     #[test]
     fn pending_materialization_does_not_block_other_completion_or_teardown() {
         let mut actor_fabric = fixture_fabric(2);
-        let (mut actor, _receivers) = actor_with_receivers(&mut actor_fabric, 2);
+        let (mut actor, mut residents) = actor_with_receivers(&mut actor_fabric, 2);
         let shard = ShardId::new(1);
         let (writer, updates) = new_shard_update(shard);
         actor.peer.updates[shard.index()] = writer;
@@ -6638,49 +6609,21 @@ mod replacement_tests {
         actor.set_max_connections(std::num::NonZeroUsize::new(2));
         assert!(actor.check_connection_capacity().is_ok());
         let room_id = RoomId::new("materializations").unwrap();
+        let room = ProjectRoomKey::fixture(room_id);
         let participants = [
             crate::entity::fixture_participant_id(),
             crate::entity::fixture_participant_id(),
         ];
-        let mut acknowledgements = VecDeque::new();
-        let mut replies = Vec::new();
-        for (index, participant) in participants.into_iter().enumerate() {
-            let shard = ShardId::new(index);
-            let transport = actor
-                .core
-                .reserve_transport(shard, pulsebeam_runtime::time::Instant::now());
-            let (ack, receiver) = oneshot::channel();
-            let (reply, response) = oneshot::channel();
-            acknowledgements.push_back(ack);
-            replies.push(response);
-            actor.materializations.push_back(MaterializationWork {
-                pending: PendingMaterialization {
-                    native: None,
-                    shard,
-                    request: None,
-                    ack: None,
-                    participant,
-
-                    claim: ownership::ClaimRank::root(connection_id(1)),
-                    authorization: None,
-                    profile: SignalingProtocol::Whip,
-                    transport,
-                    scope: ProjectRoomKey::fixture(room_id).into(),
-                    answer: "answer".to_owned(),
-                    whep_bindings: Default::default(),
-                    owned: None,
-                },
-                reply: MaterializationReply::Create(reply),
-                ack: receiver,
-                rtc_install: None,
-                ready: None,
-                awaiting_predecessor_cutoff: false,
-                rtc_barrier: None,
-                superseded: false,
-                cutoffs: MaterializationCutoffs::new(),
-                started: pulsebeam_runtime::time::Instant::now(),
-            });
-        }
+        let [mut stalled, mut ready] = std::array::from_fn(|index| {
+            cross_residence::start(
+                &mut actor,
+                room,
+                participants[index],
+                ShardId::new(index),
+                connection_id(1),
+            )
+            .2
+        });
         assert!(matches!(
             actor.check_connection_capacity(),
             Err(ControllerError::ConnectionCapacity)
@@ -6690,7 +6633,7 @@ mod replacement_tests {
             ControllerActor::poll_materializations(&mut actor.materializations, &mut cx)
                 .is_pending()
         );
-        acknowledgements.pop_back().unwrap().send(true).unwrap();
+        assert_eq!(residents[1].drain_rtc(&mut execution), 1);
         assert!(
             ControllerActor::poll_materializations(&mut actor.materializations, &mut cx).is_ready()
         );
@@ -6699,13 +6642,13 @@ mod replacement_tests {
         let (_event_tx, mut events) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
         actor.tick(Some(&mut commands), &mut events, false);
-        assert_eq!(replies[1].try_recv().unwrap().unwrap().answer, "answer");
+        assert_eq!(ready.try_recv().unwrap().unwrap().answer, "answer");
         assert!(matches!(
             actor.check_connection_capacity(),
             Err(ControllerError::ConnectionCapacity)
         ));
         assert!(matches!(
-            replies[0].try_recv(),
+            stalled.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
         assert_eq!(actor.materializations.len(), 1);
@@ -6749,10 +6692,10 @@ mod replacement_tests {
                 .get_participant(&participants[1])
                 .is_none()
         );
-        drop(acknowledgements);
+        drop(residents[0].take_rtc().unwrap());
         actor.tick(Some(&mut commands), &mut events, false);
         assert!(matches!(
-            replies[0].try_recv().unwrap(),
+            stalled.try_recv().unwrap(),
             Err(ControllerError::ServiceUnavailable)
         ));
         assert!(actor.materializations.is_empty());
@@ -6782,7 +6725,8 @@ mod replacement_tests {
     async fn exercise_unowned_replacements(mode: UnownedReplacement) {
         let shard = ShardId::new(0);
         let mut actor_fabric = fixture_fabric(2);
-        let mut actor = actor_with_shards(&mut actor_fabric, 2);
+        let (mut actor, mut residents) = actor_with_receivers(&mut actor_fabric, 2);
+        let resident = &mut residents[shard.index()];
         let (writer, updates) = new_shard_update(shard);
         actor.peer.updates[0] = writer;
         let now = Instant::now();
@@ -6802,21 +6746,13 @@ mod replacement_tests {
         let start = |actor: &mut ControllerActor<'_>, connection| {
             cross_residence::start(actor, room, participant, shard, connection)
         };
-        let take_command = |actor: &mut ControllerActor| {
-            let (destination, command) = actor.command_backlog.pop_front().unwrap();
-            assert_eq!(destination, shard);
-            command
-        };
 
         let first = connection_id(1);
         let (first_address, first_alias, mut response) = start(&mut actor, first);
-        let mut command = take_command(&mut actor);
-        let ShardCommand::MaterializeParticipant { installed, .. } = &mut command else {
-            panic!("expected RTC materialization");
-        };
+        let mut offer = resident.take_rtc().unwrap();
         let (capture, mut applied) = oneshot::channel();
-        let controller = installed.replace(capture).unwrap();
-        execution.on_command(command);
+        let controller = std::mem::replace(&mut offer.installed, capture);
+        execution.prepare_rtc(offer);
         actor.advance_materializations();
         assert!(!actor.current_incarnation(participant, first));
         assert!(matches!(
@@ -6835,17 +6771,14 @@ mod replacement_tests {
         if matches!(mode, UnownedReplacement::MismatchedReceipt) {
             let second = connection_id(3);
             let (_, alias, mut response) = start(&mut actor, second);
-            let mut command = take_command(&mut actor);
-            let ShardCommand::MaterializeParticipant { installed, .. } = &mut command else {
-                panic!("expected replacement preparation");
-            };
+            let mut offer = resident.take_rtc().unwrap();
             let (actual, _unused) = oneshot::channel();
-            let original = installed.replace(actual).unwrap();
-            execution.on_command(command);
+            let original = std::mem::replace(&mut offer.installed, actual);
+            execution.prepare_rtc(offer);
             actor.advance_materializations();
             assert!(execution.apply_updates(usize::MAX) > 0);
             actor.advance_materializations();
-            execution.on_command(take_command(&mut actor));
+            assert_eq!(resident.drain_rtc(&mut execution), 1);
             original.send((first, first_address, None)).unwrap();
             actor.advance_materializations();
             assert!(matches!(
@@ -6897,20 +6830,14 @@ mod replacement_tests {
             assert!(!actor.current_incarnation(participant, first));
             let second = connection_id(3);
             let (_, alias, mut response) = start(&mut actor, second);
-            // Command delivery wins the mailbox race against the old removal.
-            let command = take_command(&mut actor);
+            // The offer reaches the resident before it applies the old removal.
+            let offer = resident.take_rtc().unwrap();
             let retired = RtcPredecessor {
                 connection: first,
                 transport: first_address,
             };
-            assert!(matches!(
-                &command,
-                ShardCommand::MaterializeParticipant {
-                    defer_install: true,
-                    ..
-                }
-            ));
-            execution.on_command(command);
+            assert!(offer.activation.is_some());
+            execution.prepare_rtc(offer);
             actor.advance_materializations();
             assert!(matches!(
                 response.try_recv(),
@@ -6932,7 +6859,7 @@ mod replacement_tests {
                 "a local receipt alone cannot recycle the predecessor transport"
             );
             assert_eq!(lookup(alias), None);
-            assert!(actor.command_backlog.is_empty());
+            assert_eq!(resident.drain_rtc(&mut execution), 0);
             assert!(matches!(
                 response.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -6943,7 +6870,7 @@ mod replacement_tests {
             actor.handle_shard_event((remote, event));
             assert!(!actor.retiring_transports.contains(endpoint, retired));
             actor.advance_materializations();
-            execution.on_command(take_command(&mut actor));
+            assert_eq!(resident.drain_rtc(&mut execution), 1);
             actor.advance_materializations();
             assert_eq!(lookup(alias).map(|target| target.connection), Some(second));
             assert!(response.await.unwrap().is_ok());
@@ -6956,15 +6883,9 @@ mod replacement_tests {
         let (_, _, stale) = start(&mut actor, connection_id(2));
         let third = connection_id(4);
         let (_, third_alias, mut third_response) = start(&mut actor, third);
-        let replacing = take_command(&mut actor);
-        assert!(matches!(
-            &replacing,
-            ShardCommand::MaterializeParticipant {
-                defer_install: true,
-                ..
-            }
-        ));
-        execution.on_command(replacing);
+        let replacing = resident.take_rtc().unwrap();
+        assert!(replacing.activation.is_some());
+        execution.prepare_rtc(replacing);
         actor.advance_materializations();
         assert!(matches!(
             response.try_recv(),
@@ -6977,13 +6898,13 @@ mod replacement_tests {
             third_response.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert!(actor.command_backlog.is_empty());
+        assert_eq!(resident.drain_rtc(&mut execution), 0);
         assert_eq!(execution.participant_count(), 1);
 
-        // The third command cannot be prepared against an uninstalled incumbent.
+        // The third offer cannot be prepared against an uninstalled incumbent.
         assert!(execution.apply_updates(usize::MAX) > 0);
         actor.advance_materializations();
-        execution.on_command(take_command(&mut actor));
+        assert_eq!(resident.drain_rtc(&mut execution), 1);
         actor.advance_materializations();
         assert_eq!(
             lookup(second_alias).map(|target| target.connection),
@@ -6994,15 +6915,9 @@ mod replacement_tests {
             stale.await.unwrap(),
             Err(ControllerError::Superseded)
         ));
-        let replacing = take_command(&mut actor);
-        assert!(matches!(
-            &replacing,
-            ShardCommand::MaterializeParticipant {
-                defer_install: true,
-                ..
-            }
-        ));
-        execution.on_command(replacing);
+        let replacing = resident.take_rtc().unwrap();
+        assert!(replacing.activation.is_some());
+        execution.prepare_rtc(replacing);
         actor.advance_materializations();
         assert!(matches!(
             third_response.try_recv(),
@@ -7012,7 +6927,7 @@ mod replacement_tests {
         assert!(!actor.current_incarnation(participant, third));
         assert!(execution.apply_updates(usize::MAX) > 0);
         actor.advance_materializations();
-        execution.on_command(take_command(&mut actor));
+        assert_eq!(resident.drain_rtc(&mut execution), 1);
         actor.advance_materializations();
         assert_eq!(
             lookup(third_alias).map(|target| target.connection),
@@ -7092,7 +7007,7 @@ mod replacement_tests {
         );
         assert_eq!(received.try_recv().unwrap(), (source, destination, 1));
         assert!(received.try_recv().is_err());
-        assert!(actor.command_backlog.is_empty());
+        assert!(actor.materializations.is_empty());
     }
 
     fn fixture_native_endpoint(
@@ -7495,7 +7410,7 @@ mod replacement_tests {
     async fn native_delete_waits_for_late_materialization_and_applied_cleanup() {
         let now = pulsebeam_runtime::time::Instant::now();
         let mut actor_fabric = fixture_fabric(3);
-        let (mut actor, _commands) = actor_with_receivers(&mut actor_fabric, 3);
+        let (mut actor, mut residents) = actor_with_receivers(&mut actor_fabric, 3);
         actor.core = ControllerCore::with_shards(3);
         actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
@@ -7592,7 +7507,11 @@ mod replacement_tests {
         ));
         assert!(actor.core.registry.get_participant(&participant).is_none());
         assert!(actor.materializations.is_empty());
-        assert!(actor.command_backlog.is_empty());
+        assert!(
+            residents
+                .iter_mut()
+                .all(|resident| resident.take_rtc().is_none())
+        );
         let principal = ownership::PrincipalKey::from_principal(&authenticated, Some(room));
         assert_eq!(
             principal,
@@ -7653,16 +7572,12 @@ mod replacement_tests {
             pending: PendingMaterialization {
                 native: None,
                 shard: ShardId::new(0),
-                request: Some(MaterializationRequest::Rtc(
-                    ShardCommand::MaterializeParticipant {
-                        transport,
-                        ingress: None,
-                        config: old_config,
-                        defer_install: false,
-                        ack,
-                        installed: None,
-                    },
-                )),
+                request: Some(MaterializationRequest::Rtc(rtc_install::Request {
+                    transport,
+                    ingress: None,
+                    config: old_config,
+                    ack,
+                })),
                 ack: Some(received),
                 participant,
 
@@ -7685,21 +7600,23 @@ mod replacement_tests {
             },
             reply: MaterializationReply::Create(reply),
         });
-        let (owner, old_command) = actor.command_backlog.pop_front().unwrap();
-        assert_eq!(owner, ShardId::new(0));
+        let (owner, old_offer) = take_rtc_offer(&mut residents);
+        assert_eq!(owner, 0);
 
         let other = crate::entity::fixture_participant_id();
         let other_room = RoomId::new("unblocked").unwrap();
         let other_transport = actor.core.reserve_transport(ShardId::new(1), now);
         let (other_config, _other_handoff, _) = config(other, connection_id(10), other_room);
         let (ack, other_ready) = oneshot::channel();
-        shards[1].on_command(ShardCommand::MaterializeParticipant {
-            transport: other_transport,
-            ingress: None,
-            config: other_config,
-            defer_install: false,
-            ack,
-            installed: None,
+        shards[1].prepare_rtc(rtc_install::Offer {
+            request: rtc_install::Request {
+                transport: other_transport,
+                ingress: None,
+                config: other_config,
+                ack,
+            },
+            activation: None,
+            installed: oneshot::channel().0,
         });
         assert!(other_ready.await.unwrap());
         actor.core.registry.add_participant(
@@ -7874,8 +7791,10 @@ mod replacement_tests {
             ShardId::new(0)
         );
         assert!(
-            actor.command_backlog.is_empty(),
-            "old physical work blocks new shard commands"
+            residents
+                .iter_mut()
+                .all(|resident| resident.take_rtc().is_none()),
+            "old physical work blocks new RTC offers"
         );
         assert!(
             actor.materializations.front().unwrap().superseded,
@@ -7958,7 +7877,11 @@ mod replacement_tests {
             .unwrap();
         assert_eq!(ticket, next_ticket);
         duplicates.push(response);
-        assert!(actor.command_backlog.is_empty());
+        assert!(
+            residents
+                .iter_mut()
+                .all(|resident| resident.take_rtc().is_none())
+        );
         assert_eq!(actor.materializations.len(), 2);
         actor.ownership.retire(&old_ticket, now);
         assert!(actor.ownership.has_incarnation(incarnation));
@@ -8014,9 +7937,13 @@ mod replacement_tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         actor.advance_materializations();
-        assert!(actor.command_backlog.is_empty());
+        assert!(
+            residents
+                .iter_mut()
+                .all(|resident| resident.take_rtc().is_none())
+        );
 
-        shards[0].on_command(old_command);
+        shards[0].prepare_rtc(old_offer);
         assert_eq!(
             shards[0].participant_count(),
             1,
@@ -8027,7 +7954,11 @@ mod replacement_tests {
             old_response.try_recv().unwrap(),
             Err(ControllerError::Superseded)
         ));
-        assert!(actor.command_backlog.is_empty());
+        assert!(
+            residents
+                .iter_mut()
+                .all(|resident| resident.take_rtc().is_none())
+        );
         assert_eq!(shards[1].apply_updates(1), 0);
         assert_eq!(shards[0].apply_updates(1), 1);
         assert_eq!(shards[0].participant_count(), 0);
@@ -8049,7 +7980,9 @@ mod replacement_tests {
         assert!(actor.ownership.has_incarnation(incarnation));
         actor.advance_materializations();
         assert!(
-            actor.command_backlog.is_empty(),
+            residents
+                .iter_mut()
+                .all(|resident| resident.take_rtc().is_none()),
             "native close alone does not release authority"
         );
 
@@ -8096,7 +8029,9 @@ mod replacement_tests {
         ));
         actor.advance_materializations();
         assert!(
-            actor.command_backlog.is_empty(),
+            residents
+                .iter_mut()
+                .all(|resident| resident.take_rtc().is_none()),
             "transport retirement cannot replace an earlier remote withdrawal's drain"
         );
         assert_eq!(shards[1].participant_count(), 1);
@@ -8122,8 +8057,8 @@ mod replacement_tests {
             .ownership
             .finish_retirement(&old_ticket, incarnation, true, now);
         actor.advance_materializations();
-        let (destination, next_command) = actor.command_backlog.pop_front().unwrap();
-        assert_eq!(destination, ShardId::new(0));
+        let (destination, next_offer) = take_rtc_offer(&mut residents);
+        assert_eq!(destination, 0);
         assert_eq!(shards[0].participant_count(), 0);
         assert!(matches!(
             next_response.try_recv(),
@@ -8134,7 +8069,7 @@ mod replacement_tests {
             Err(ownership::Error::ReplayUnavailable)
         ));
         assert!(!actor.current_incarnation(next_participant, connection_id(2)));
-        shards[0].on_command(next_command);
+        shards[0].prepare_rtc(next_offer);
         assert_eq!(shards[0].participant_count(), 1);
         assert_eq!(shards[1].participant_count(), 1);
         actor.advance_materializations();
@@ -8183,7 +8118,11 @@ mod replacement_tests {
             ))
         ));
         assert!(actor.materializations.is_empty());
-        assert!(actor.command_backlog.is_empty());
+        assert!(
+            residents
+                .iter_mut()
+                .all(|resident| resident.take_rtc().is_none())
+        );
         assert_eq!(
             actor.ownership.result(&next_ticket, now).unwrap().as_ref(),
             delivered.as_ref()
@@ -8277,7 +8216,11 @@ mod replacement_tests {
             assert_eq!(issued.headers()["cache-control"], "no-store");
             assert_eq!(issued.headers()["content-encoding"], "identity");
             assert!(actor.materializations.is_empty());
-            assert!(actor.command_backlog.is_empty());
+            assert!(
+                residents
+                    .iter_mut()
+                    .all(|resident| resident.take_rtc().is_none())
+            );
             let issued = to_bytes(issued.into_body(), 1_024).await.unwrap();
             let issued: serde_json::Value = serde_json::from_slice(&issued).unwrap();
             let owner = issued["owner"].as_str().unwrap();
@@ -8322,7 +8265,11 @@ mod replacement_tests {
             let rejected = malformed.await.unwrap();
             assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
             assert!(actor.materializations.is_empty());
-            assert!(actor.command_backlog.is_empty());
+            assert!(
+                residents
+                    .iter_mut()
+                    .all(|resident| resident.take_rtc().is_none())
+            );
 
             let mut creating = Box::pin(app.clone().oneshot(create(&claim_token)));
             let command = pulsebeam_runtime::select! {
@@ -8366,8 +8313,8 @@ mod replacement_tests {
                     .is_none()
             );
             assert!(!actor.current_incarnation(http_participant, http_connection));
-            let (destination, command) = actor.command_backlog.pop_front().unwrap();
-            shards[destination.index()].on_command(command);
+            let (destination, offer) = take_rtc_offer(&mut residents);
+            shards[destination].prepare_rtc(offer);
             actor.advance_materializations();
             let lost_response = creating.await.unwrap();
             assert_eq!(lost_response.status(), StatusCode::CREATED);
@@ -8425,11 +8372,9 @@ mod replacement_tests {
                 panic!("expected owned creation");
             };
             actor.process_admission(command, SystemTime::now());
-            let (_, ShardCommand::MaterializeParticipant { ack, .. }) =
-                actor.command_backlog.pop_front().unwrap()
-            else {
-                panic!("expected replacement preparation");
-            };
+            let (_, refused) = take_rtc_offer(&mut residents);
+            assert!(refused.activation.is_some());
+            let ack = refused.request.ack;
             assert!(actor.current_incarnation(http_participant, http_connection));
             ack.send(false).unwrap();
             actor.advance_materializations();
@@ -8472,7 +8417,11 @@ mod replacement_tests {
                 };
                 actor.process_admission(command, SystemTime::now());
                 assert!(actor.materializations.is_empty());
-                assert!(actor.command_backlog.is_empty());
+                assert!(
+                    residents
+                        .iter_mut()
+                        .all(|resident| resident.take_rtc().is_none())
+                );
                 let replayed = retrying.await.unwrap();
                 assert_eq!(replayed.status(), status);
                 assert!(actor.current_incarnation(http_participant, http_connection));
@@ -8551,7 +8500,11 @@ mod replacement_tests {
                     "rejected {method} {tag:?} for {connection} removed the accepted incarnation"
                 );
                 assert_eq!(actor.deletion_bytes, credit);
-                assert!(actor.command_backlog.is_empty());
+                assert!(
+                    residents
+                        .iter_mut()
+                        .all(|resident| resident.take_rtc().is_none())
+                );
             }
             let accepted = mutate(
                 app.clone(),
@@ -8569,8 +8522,8 @@ mod replacement_tests {
                     .revision(),
                 2
             );
-            while let Some((destination, command)) = actor.command_backlog.pop_front() {
-                shards[destination.index()].on_command(command);
+            for (resident, shard) in residents.iter_mut().zip(&mut shards) {
+                resident.drain_rtc(shard);
             }
             let stale = mutate(
                 app.clone(),
@@ -8640,8 +8593,8 @@ mod replacement_tests {
                 assert_eq!(actor.materializations.len(), 1);
                 assert_eq!(actor.check_connection_capacity().is_ok(), index == 0);
                 actor.advance_materializations();
-                let (destination, command) = actor.command_backlog.pop_front().unwrap();
-                shards[destination.index()].on_command(command);
+                let (destination, offer) = take_rtc_offer(&mut residents);
+                shards[destination].prepare_rtc(offer);
                 actor.advance_materializations();
                 assert_eq!(actor.check_connection_capacity().is_ok(), index == 0);
                 let created = creating.await.unwrap();
@@ -9028,7 +8981,7 @@ mod replacement_tests {
                 .iter_mut()
                 .all(|endpoint| endpoint.result().is_none())
         );
-        assert!(actor.command_backlog.is_empty());
+        assert!(actor.materializations.is_empty());
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
             ShardId::new(0),
@@ -9038,7 +8991,7 @@ mod replacement_tests {
             },
         ));
         assert_eq!(actor.deletion_bytes, 0);
-        assert!(actor.command_backlog.is_empty());
+        assert!(actor.materializations.is_empty());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -9877,22 +9830,24 @@ mod replacement_tests {
             subscriber_connection,
         );
         let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-        subscriber_core.on_command(ShardCommand::MaterializeParticipant {
-            transport: address,
-            ingress: None,
-            config: Box::new(crate::participant::ConnectionConfig {
-                residence: None,
-                scope: ProjectRoomKey::fixture(room).into(),
-                participant_id: subscriber,
-                connection_id: subscriber_connection,
-                profile: SignalingProtocol::State,
-                authorization_expiry: None,
-                rtc: crate::control::application_only_test_connection(),
-                resources,
-            }),
-            defer_install: false,
-            ack,
-            installed: None,
+        subscriber_core.prepare_rtc(rtc_install::Offer {
+            request: rtc_install::Request {
+                transport: address,
+                ingress: None,
+                config: Box::new(crate::participant::ConnectionConfig {
+                    residence: None,
+                    scope: ProjectRoomKey::fixture(room).into(),
+                    participant_id: subscriber,
+                    connection_id: subscriber_connection,
+                    profile: SignalingProtocol::State,
+                    authorization_expiry: None,
+                    rtc: crate::control::application_only_test_connection(),
+                    resources,
+                }),
+                ack,
+            },
+            activation: None,
+            installed: oneshot::channel().0,
         });
         assert!(received.await.unwrap());
         let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
@@ -10356,7 +10311,7 @@ mod replacement_tests {
         });
         let complete = |actor: &mut ControllerActor<'_>, pending: PendingMaterialization| {
             use ownership::install::{self, Finish, InstallObservation};
-            let applied = InstallObservation::Command(true).applied(pending.incarnation());
+            let applied = InstallObservation::Quic(true).applied(pending.incarnation());
             let Finish::Publish(publication) = install::finish(Ok(applied), Ok::<(), ()>(()))
             else {
                 panic!("command applied the prepared incarnation");

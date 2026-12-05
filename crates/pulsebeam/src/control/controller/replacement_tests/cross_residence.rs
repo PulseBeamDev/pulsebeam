@@ -39,28 +39,24 @@ pub(super) fn start(
         pending: PendingMaterialization {
             native: None,
             shard,
-            request: Some(MaterializationRequest::Rtc(
-                ShardCommand::MaterializeParticipant {
-                    transport,
-                    ingress: actor.core.ice_ingress(crate::ice_aliases::Target {
-                        address: transport,
-                        connection,
-                    }),
-                    config: Box::new(crate::participant::ConnectionConfig {
-                        residence: None,
-                        scope: room.into(),
-                        participant_id: participant,
-                        connection_id: connection,
-                        profile,
-                        authorization_expiry: None,
-                        rtc: crate::control::application_only_test_connection(),
-                        resources: crate::control::NegotiatedResources::empty_for_test(),
-                    }),
-                    defer_install: false,
-                    ack,
-                    installed: None,
-                },
-            )),
+            request: Some(MaterializationRequest::Rtc(rtc_install::Request {
+                transport,
+                ingress: actor.core.ice_ingress(crate::ice_aliases::Target {
+                    address: transport,
+                    connection,
+                }),
+                config: Box::new(crate::participant::ConnectionConfig {
+                    residence: None,
+                    scope: room.into(),
+                    participant_id: participant,
+                    connection_id: connection,
+                    profile,
+                    authorization_expiry: None,
+                    rtc: crate::control::application_only_test_connection(),
+                    resources: crate::control::NegotiatedResources::empty_for_test(),
+                }),
+                ack,
+            })),
             ack: Some(received),
             participant,
             claim: ownership::ClaimRank::root(connection),
@@ -166,30 +162,23 @@ async fn settle_writer(held: HeldWriter, original: &mut ShardCore, inbox: &mut I
 }
 
 // Service both residences to idle without withholding controller or shard work.
-fn drive(actor: &mut ControllerActor<'_>, cores: &mut [ShardCore; 2]) -> usize {
-    let mut commands = 0;
+fn drive(
+    actor: &mut ControllerActor<'_>,
+    residents: &mut [crate::shard::fabric_owner::FabricOwnerReceiver],
+    cores: &mut [ShardCore; 2],
+) -> usize {
+    let mut rtc_steps = 0;
     for _ in 0..8 {
         actor.advance_materializations();
-        let mut progress = false;
-        while let Some((shard, command)) = actor.command_backlog.pop_front() {
-            cores[shard.index()].on_command(command);
-            progress = true;
-            commands += 1;
-        }
-        for (index, core) in cores.iter_mut().enumerate() {
-            progress |= core.apply_updates(usize::MAX) != 0;
+        for (index, (resident, core)) in residents.iter_mut().zip(cores.iter_mut()).enumerate() {
+            rtc_steps += resident.drain_rtc(core);
+            core.apply_updates(usize::MAX);
             while let Some(event) = core.pop_shard_event() {
                 actor.handle_shard_event((ShardId::new(index), event));
-                progress = true;
             }
         }
-        // Completing a parked writer fence can release a receipt without applying a new generation.
-        actor.advance_materializations();
-        if !progress && actor.command_backlog.is_empty() {
-            return commands;
-        }
     }
-    panic!("RTC replacement did not reach an idle turn");
+    rtc_steps
 }
 
 #[test]
@@ -198,7 +187,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
         pulsebeam_runtime::testing::test_host_ip("192.168.250.101"),
         async {
             let mut actor_fabric = fixture_fabric(2);
-            let mut actor = actor_with_shards(&mut actor_fabric, 2);
+            let (mut actor, mut residents) = actor_with_receivers(&mut actor_fabric, 2);
             actor.set_max_connections(NonZeroUsize::new(2));
             let aliases = crate::ice_aliases::IceAliases::new();
             actor.set_ice_aliases(aliases.clone());
@@ -220,7 +209,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             let successor = connection_id(2);
             let (address, old_alias, mut installed) =
                 start(&mut actor, room, participant, ShardId::new(0), original);
-            drive(&mut actor, &mut cores);
+            drive(&mut actor, &mut residents, &mut cores);
             assert!(installed.try_recv().unwrap().is_ok());
             assert_eq!(cores[0].participant_count(), 1);
             assert_eq!(
@@ -267,7 +256,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             actor.remove_incarnation(participant, original);
             let (next_address, alias, mut response) =
                 start(&mut actor, room, participant, ShardId::new(1), successor);
-            drive(&mut actor, &mut cores);
+            drive(&mut actor, &mut residents, &mut cores);
             assert_eq!(aliases.lookup(old_alias.token(), old_alias.epoch()), None);
 
             // Deliver a genuine controller-facing cutoff for a different transport of
@@ -283,7 +272,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             let mut cutoffs = MaterializationCutoffs::new();
             cutoffs.push(applied);
             actor.cleanup_materialization(unrelated, ShardId::new(1), cutoffs, None);
-            drive(&mut actor, &mut cores);
+            drive(&mut actor, &mut residents, &mut cores);
             confirmed.await.unwrap();
 
             let closed = settle_writer(first, &mut cores[0], &mut inbox).await;
@@ -291,7 +280,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
                 route: closed,
                 completions: vec![],
             });
-            drive(&mut actor, &mut cores);
+            drive(&mut actor, &mut residents, &mut cores);
             assert!(!last.retirement.is_retired());
             let before_last_close = (
                 cores[1].participant_count(),
@@ -307,7 +296,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
 
             let closed = settle_writer(last, &mut cores[0], &mut inbox).await;
             assert_eq!(
-                drive(&mut actor, &mut cores),
+                drive(&mut actor, &mut residents, &mut cores),
                 1,
                 "exactly one successor activation"
             );
@@ -329,7 +318,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
                 completions: vec![],
             });
             assert_eq!(
-                drive(&mut actor, &mut cores),
+                drive(&mut actor, &mut residents, &mut cores),
                 0,
                 "duplicate close reissued activation"
             );

@@ -965,7 +965,6 @@ impl NodeBuilder {
         let wall_anchor = WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now());
         let discovery_clock = self.enrolled_boot.as_ref().map(|_| global_clock.subscribe());
 
-        let mut shard_commands = Vec::with_capacity(shard_count);
         let mut fabric_workers = Vec::with_capacity(shard_count);
         let mut quic_bootstraps = Vec::new();
 
@@ -1002,12 +1001,6 @@ impl NodeBuilder {
             view_writers.push(update_writer);
             let (fabric_owner, fabric_owner_rx) = crate::shard::fabric_owner::channel();
             fabric_owners.push(fabric_owner);
-            let (shard_command_tx, shard_command_rx) = mailbox::bounded(
-                const {
-                    core::num::NonZeroUsize::new(crate::shard::worker::SHARD_COMMAND_CAPACITY)
-                        .unwrap()
-                },
-            );
             let shard_event_tx = shard_event_tx.clone();
             let shard_stats_tx = stats_tx.clone();
             let clock_rx = global_clock.subscribe();
@@ -1101,7 +1094,6 @@ impl NodeBuilder {
                     let mut shard = ShardWorker::new(
                         shard_id,
                         max_gso_segments,
-                        shard_command_rx,
                         update_reader,
                         fabric_owner_rx,
                         shard_event_tx,
@@ -1134,8 +1126,6 @@ impl NodeBuilder {
             if let (Some(placement), Some(residence)) = (admission_placement.as_mut(), residence) {
                 placement.services.push(residence.await.context("pinned service residence")?);
             }
-
-            shard_commands.push(shard_command_tx);
         }
 
         control_tasks.spawn(global_clock.run(service_shutdown.child_token()));
@@ -1362,7 +1352,7 @@ impl NodeBuilder {
             bound_controller_drain(&control_shutdown, async {
                 if role.has_edge() {
                     let mut controller = ControllerActor::for_edge(
-                        controller_rng, shard_commands, candidates, &mut fabric,
+                        controller_rng, candidates, &mut fabric,
                     );
                     controller.set_load_metrics(LoadMetrics::new(occupancies));
                     controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
