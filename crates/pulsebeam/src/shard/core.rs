@@ -2353,6 +2353,12 @@ impl ShardExecution {
                         .is_none_or(|handle| self.runtime.fabric_plan(handle).is_none()),
                     "track plan removal must precede runtime retirement"
                 );
+                if let Some(track) = self.runtime.track_handle(*publication_id) {
+                    let destinations: Vec<_> = self.runtime.fabric_subscribers(track).collect();
+                    for destination in destinations {
+                        self.retire_rtp_subscription(track, destination);
+                    }
+                }
                 self.runtime.retire_track(*publication_id);
             }
         }
@@ -2486,14 +2492,7 @@ impl ShardExecution {
                     plan.compiled_network_reverse.is_some() || plan.compiled_reverse.is_some(),
                 ))
             }
-            None => {
-                debug_assert!(self.runtime.fabric_plan(track_handle).is_some());
-                let destinations: Vec<_> = self.runtime.fabric_subscribers(track_handle).collect();
-                for destination in destinations {
-                    self.retire_rtp_subscription(track_handle, destination);
-                }
-                usize::from(self.runtime.apply_fabric_plan(track_handle, None))
-            }
+            None => usize::from(self.runtime.apply_fabric_plan(track_handle, None)),
         };
         self.update_fabric_demand(track_handle, operation.publication_id, previous);
         cost

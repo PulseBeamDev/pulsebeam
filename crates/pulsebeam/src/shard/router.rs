@@ -1812,17 +1812,6 @@ impl ShardRuntime {
             return false;
         };
         let previous = std::mem::replace(&mut bound.plan, plan);
-        if bound.plan.is_none() {
-            bound.subscriptions.clear();
-            for &key in bound.media.sources() {
-                if let Some(source) = self.fabric_sources.get_mut(key) {
-                    self.subscriber_bindings
-                        .unbind_source(key, &source.fanout, |_| true);
-                    source.ingress.retain_members(|_| false);
-                    source.fanout.retain_destinations(|_| false);
-                }
-            }
-        }
         self.reconcile_fabric_tracks(track);
         previous.is_some()
     }

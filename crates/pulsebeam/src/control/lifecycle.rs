@@ -1332,7 +1332,7 @@ impl TrackLifecycle {
         self.reserve_candidate_destinations(identity, &desired, now);
 
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
-        self.stage_fabric_interests(identity, &desired, &mut stager);
+        self.stage_fabric_interests(identity, Some(&desired), &mut stager);
         self.reconcile_remote_residency(identity, &desired, &mut stager);
         self.stage_active_views(identity, &desired, &mut stager);
         self.release_unused_destinations(identity, &desired, now);
@@ -1651,13 +1651,17 @@ impl TrackLifecycle {
     fn stage_fabric_interests(
         &self,
         identity: TrackAncestry,
-        desired: &DesiredTrackState,
+        desired: Option<&DesiredTrackState>,
         stager: &mut TrackLifecycleStager,
     ) {
         let current = desired
-            .bindings
-            .iter()
-            .filter_map(|id| desired.locations.get(id))
+            .into_iter()
+            .flat_map(|desired| {
+                desired
+                    .bindings
+                    .iter()
+                    .filter_map(|id| desired.locations.get(id))
+            })
             .map(|location| (location.shard, location.connection))
             .collect::<BTreeSet<_>>();
         let previous = self
@@ -1980,6 +1984,7 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         stager: &mut TrackLifecycleStager,
     ) {
+        self.stage_fabric_interests(identity, None, stager);
         let locations = self.locations.remove(&identity).unwrap_or_default();
         let bindings = self.bindings.remove(&identity).unwrap_or_default();
         let candidates = self.candidates.remove(&identity).unwrap_or_default();
@@ -4218,6 +4223,15 @@ mod tests {
                 OpKind::RemoveRuntime,
             ]
         );
+        let connection = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
+        let changes = fabric_interest_changes(&outcome);
+        let [(shard, change)] = changes.as_slice() else {
+            panic!("publication removal must revoke its exact interest");
+        };
+        assert_eq!(*shard, ShardId::new(1));
+        assert_eq!(change.publication, identity.publication_id);
+        assert_eq!(change.revoke, [connection]);
+        assert!(change.subscribe.is_empty());
         assert!(lifecycle.placements.is_empty());
         assert!(!lifecycle.topology.contains(identity));
     }

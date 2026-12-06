@@ -3041,12 +3041,33 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
         publication_id,
         plan: None,
     });
-    assert!(!execution.runtime.request_fabric_refresh(
-        left_branch,
-        left,
-        start + Duration::from_secs(1),
-        never
-    ));
+    let later = start + Duration::from_secs(1);
+    assert!(
+        execution
+            .runtime
+            .request_fabric_refresh(left_branch, left, later, |_, _| true)
+    );
+    execution.apply_fabric_interests(&FabricInterests {
+        publication: publication_id,
+        revoke: vec![left_id],
+        subscribe: Vec::new(),
+    });
+    let later = later + Duration::from_millis(500);
+    assert!(
+        !execution
+            .runtime
+            .request_fabric_refresh(left_branch, left, later, never)
+    );
+    assert!(
+        execution
+            .runtime
+            .request_fabric_refresh(right_branch, right, later, |_, _| true)
+    );
+    execution.apply_lifecycle_op(&ShardUpdateOp::RemoveTrackRuntime { publication_id });
+    assert_eq!(
+        execution.runtime.fabric_handoff_owner(right_branch, right),
+        None
+    );
 }
 
 #[cfg(all(target_os = "linux", not(feature = "sim")))]
