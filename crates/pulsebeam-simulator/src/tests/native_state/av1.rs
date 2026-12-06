@@ -56,7 +56,7 @@ async fn connect_in_room(
         address,
         subject,
         room,
-        true,
+        (true, None),
         Some(bootstrap),
         |factory, peer| {
             let (source, track) = if let Some(input) = &input {

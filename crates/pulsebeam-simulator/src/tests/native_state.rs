@@ -32,6 +32,8 @@ pub(in crate::tests) struct WirePeer {
     payload: [DataChannel; 3],
     gathered: bool,
     initial_complete: bool,
+    connection: String,
+    successor_receipt: Option<Vec<u8>>,
     _factory: PeerConnectionFactory,
     _lease: Rc<RuntimeLease>,
     _host: NativeHost,
@@ -101,6 +103,37 @@ impl WirePeer {
         Self::connect_on_room(host, server, subject, audio, DATA_ROOM).await
     }
 
+    pub(super) async fn connect_owned(
+        host: NativeHost,
+        server: IpAddr,
+        subject: &str,
+        room: &str,
+        predecessor: Option<&Self>,
+    ) -> anyhow::Result<Self> {
+        let receipt = predecessor
+            .map(|peer| {
+                peer.successor_receipt
+                    .as_deref()
+                    .context("live successor receipt")
+            })
+            .transpose()?;
+        let (peer, _) = Self::connect_with_peer(
+            host,
+            (server, 7070).into(),
+            subject,
+            room,
+            (false, receipt),
+            None,
+            |_, _| Ok(()),
+        )
+        .await?;
+        Ok(peer)
+    }
+
+    pub(super) fn connection(&self) -> &str {
+        &self.connection
+    }
+
     async fn connect_on_room(
         host: NativeHost,
         server: IpAddr,
@@ -113,7 +146,7 @@ impl WirePeer {
             (server, 7070).into(),
             subject,
             room,
-            audio,
+            (audio, None),
             None,
             |_, _| Ok(()),
         )
@@ -125,7 +158,7 @@ impl WirePeer {
         server: std::net::SocketAddr,
         subject: &str,
         room: &str,
-        media: bool,
+        (media, successor): (bool, Option<&[u8]>),
         bootstrap: Option<VideoBootstrap<'_>>,
         prepare: impl FnOnce(&PeerConnectionFactory, &PeerConnection) -> anyhow::Result<()>,
     ) -> anyhow::Result<(Self, String)> {
@@ -191,6 +224,8 @@ impl WirePeer {
             payload,
             gathered: false,
             initial_complete: false,
+            connection: String::new(),
+            successor_receipt: None,
             _factory: factory,
             _lease: lease,
             _host: host,
@@ -245,19 +280,38 @@ impl WirePeer {
             expiry,
         )?
         .token;
+        let body = serde_json::json!({
+            "profile": wire::PROFILE, "offer": offer, "room": room, "successor_receipt": successor,
+        });
         let request = http::Request::builder()
             .method("POST")
             .uri(format!("http://{server}/api/v1/native/webrtc"))
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
-            .header("Idempotency-Key", "00000000-0000-4000-8000-000000000001")
-            .body(serde_json::to_vec(
-                &serde_json::json!({"profile":wire::PROFILE,"offer":offer,"room":room}),
-            )?)?;
-        let response = create_http_client()
-            .execute(request)
-            .await
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            .header(
+                "Idempotency-Key",
+                format!(
+                    "00000000-0000-4000-8000-{:012}",
+                    1 + usize::from(successor.is_some())
+                ),
+            )
+            .body(serde_json::to_vec(&body)?)?;
+        let http = create_http_client();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let response = loop {
+            let response = http
+                .execute(request.clone())
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            if !matches!(
+                response.status(),
+                http::StatusCode::ACCEPTED | http::StatusCode::SERVICE_UNAVAILABLE
+            ) || tokio::time::Instant::now() >= deadline
+            {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
         anyhow::ensure!(
             response.status() == http::StatusCode::CREATED,
             "native bootstrap: {} {}; offered RTP: {:?}",
@@ -272,6 +326,12 @@ impl WirePeer {
                 )
                 .collect::<Vec<_>>(),
         );
+        result.connection = response.headers()[http::header::LOCATION]
+            .to_str()?
+            .rsplit('/')
+            .next()
+            .context("session resource")?
+            .to_owned();
         let body: serde_json::Value = serde_json::from_slice(response.body())?;
         let participant = body["participant_id"]
             .as_str()
@@ -308,6 +368,8 @@ impl WirePeer {
                     {
                         anyhow::ensure!(session.closed.is_none(), "terminal initial Session");
                         grant = session.authorization;
+                        result.successor_receipt =
+                            session.successor_receipt.map(|receipt| receipt.proof);
                     }
                 }
             }

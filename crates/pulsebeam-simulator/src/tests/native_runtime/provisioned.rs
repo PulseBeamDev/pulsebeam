@@ -65,26 +65,18 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
     let capture = witness.clone();
     sim.client(client, async move {
         let room = "admission-refinement";
-        let token = pulsebeam_server::sign_participant_token(
-            &pulsebeam_server::insecure_dev_api_key()?,
-            &serde_json::from_value(
-                json!([{"rooms":[room],"allow":["join","publish","discover","subscribe"]}]),
-            )?,
-            "refinement-owner",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs()
-                + 120,
-        )?
-        .token;
-        let config = Config::new(pulsebeam_agent_core::AgentConfig {
-            endpoint: format!("http://{issuer}:7070"),
-            token,
-            retry: Default::default(),
-            log_level: Default::default(),
-        });
-        let takeover = prove_takeover(config, NativeHost::bind(client)?, room).await?;
-        *capture.borrow_mut() = Some(takeover);
+        use crate::tests::native_state::WirePeer;
+
+        let host = NativeHost::bind(client)?;
+        let incumbent =
+            WirePeer::connect_owned(host.clone(), issuer, "refinement-owner", room, None).await?;
+        let candidate =
+            WirePeer::connect_owned(host, issuer, "refinement-owner", room, Some(&incumbent))
+                .await?;
+        *capture.borrow_mut() = Some((
+            incumbent.connection().to_owned(),
+            candidate.connection().to_owned(),
+        ));
         Ok(())
     });
 
@@ -100,7 +92,9 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
             })),
     );
     let result = tracing::subscriber::with_default(subscriber, || {
-        run_sim_or_timeout(&mut sim, Duration::from_secs(28))
+        let result = run_sim_or_timeout(&mut sim, Duration::from_secs(28));
+        drop(sim);
+        result
     });
     logs.rewind()?;
     let mut records = String::new();
