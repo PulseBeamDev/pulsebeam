@@ -428,95 +428,43 @@ fn ensure_sdp_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
-fn validate_directions(
-    offer: &str,
-    allowed: &[&str],
-    required_description: &str,
-    require_active_rtp: bool,
-) -> Result<(), ApiError> {
-    let mut active_rtp = false;
-    let mut session_direction = None;
-    let mut current_active_rtp = false;
-    let mut current_direction = None;
-    let mut in_media = false;
-    let finish = |active: bool, direction: Option<&str>| -> Result<(), ApiError> {
-        if active && !direction.is_some_and(|direction| allowed.contains(&direction)) {
+fn preflight_offer(
+    offer: String,
+    profile: SignalingProtocol,
+) -> Result<pulsebeam_rtc::ValidatedOffer, ApiError> {
+    use pulsebeam_rtc::{MediaDirection, MediaSectionKind};
+
+    let offer = super::negotiator::Negotiator::parse_offer(offer)
+        .map_err(controller::ControllerError::from)?;
+    let (required, name) = match profile {
+        SignalingProtocol::State => return Ok(offer),
+        SignalingProtocol::Whip => (MediaDirection::ReceiveOnly, "sendonly"),
+        SignalingProtocol::Whep => (MediaDirection::SendOnly, "recvonly"),
+    };
+    let (mut audio, mut video) = (false, false);
+    for section in offer.media().iter().filter(|section| !section.disabled) {
+        let seen = match section.kind {
+            MediaSectionKind::Audio => &mut audio,
+            MediaSectionKind::Video => &mut video,
+            MediaSectionKind::Application => continue,
+        };
+        if section.direction != required {
             return Err(ApiError::BadRequest(format!(
-                "active RTP media sections must be {required_description}"
+                "active RTP media sections must be {name}"
             )));
         }
-        Ok(())
-    };
-    for line in offer.lines().map(str::trim_end) {
-        if let Some(media) = line.strip_prefix("m=") {
-            finish(current_active_rtp, current_direction)?;
-            let mut fields = media.split_ascii_whitespace();
-            let _kind = fields.next();
-            let port = fields.next();
-            let protocol = fields.next();
-            current_active_rtp = port.is_some_and(|value| value.split('/').next() != Some("0"))
-                && protocol.is_some_and(|value| value.to_ascii_uppercase().contains("RTP"));
-            active_rtp |= current_active_rtp;
-            current_direction = session_direction;
-            in_media = true;
-        } else if let Some(direction) = line.strip_prefix("a=")
-            && matches!(direction, "sendonly" | "recvonly" | "sendrecv" | "inactive")
-        {
-            current_direction = Some(direction);
-            if !in_media {
-                session_direction = Some(direction);
-            }
-        }
-    }
-    finish(current_active_rtp, current_direction)?;
-    if require_active_rtp && !active_rtp {
-        return Err(ApiError::BadRequest(
-            "offer must contain an active RTP media section".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_native_directions(offer: &str) -> Result<(), ApiError> {
-    validate_directions(
-        offer,
-        &["sendonly", "recvonly"],
-        "sendonly or recvonly",
-        false,
-    )
-}
-
-fn validate_strict_directions(offer: &str, required: &str) -> Result<(), ApiError> {
-    validate_directions(offer, &[required], required, true)
-}
-
-fn validate_single_media_per_kind(offer: &str) -> Result<(), ApiError> {
-    let (mut audio, mut video) = (0_u8, 0_u8);
-    for line in offer.lines().map(str::trim_end) {
-        let Some(media) = line.strip_prefix("m=") else {
-            continue;
-        };
-        let mut fields = media.split_ascii_whitespace();
-        let kind = fields.next();
-        let port = fields.next();
-        let protocol = fields.next();
-        if port.is_none_or(|value| value.split('/').next() == Some("0"))
-            || !protocol.is_some_and(|value| value.to_ascii_uppercase().contains("RTP"))
-        {
-            continue;
-        }
-        match kind {
-            Some("audio") => audio = audio.saturating_add(1),
-            Some("video") => video = video.saturating_add(1),
-            _ => {}
-        }
-        if audio > 1 || video > 1 {
+        if std::mem::replace(seen, true) {
             return Err(ApiError::BadRequest(
                 "WHIP/WHEP support at most one active track per media kind".to_owned(),
             ));
         }
     }
-    Ok(())
+    if !audio && !video {
+        return Err(ApiError::BadRequest(
+            "offer must contain an active RTP media section".to_owned(),
+        ));
+    }
+    Ok(offer)
 }
 
 #[utoipa::path(
@@ -593,7 +541,7 @@ fn native_message(
     if offer.len() > MAX_NATIVE_SDP_BYTES {
         return Err(ApiError::PayloadTooLarge);
     }
-    validate_native_directions(&offer)?;
+    let offer = preflight_offer(offer, SignalingProtocol::State)?;
     let lease = controller::AuthorizationLease::from_verified(
         authorization.clone(),
         wall_now,
@@ -767,7 +715,6 @@ async fn create_sdp_profile(
     state: AppState,
     request: Request,
     profile: SignalingProtocol,
-    required_direction: &'static str,
     resource: &'static str,
 ) -> Result<Response, ApiError> {
     let headers = request.headers().clone();
@@ -804,11 +751,7 @@ async fn create_sdp_profile(
         .map_err(|_| ApiError::PayloadTooLarge)?;
     let raw_offer = std::str::from_utf8(&body)
         .map_err(|_| ApiError::BadRequest("SDP body must be UTF-8".to_owned()))?;
-    validate_strict_directions(raw_offer, required_direction)?;
-    validate_single_media_per_kind(raw_offer)?;
-    super::sdp::validate_mids(raw_offer)
-        .map_err(|_| ApiError::BadRequest("invalid SDP media IDs".to_owned()))?;
-    let offer = raw_offer.to_owned();
+    let offer = preflight_offer(raw_offer.to_owned(), profile)?;
     let lease = controller::AuthorizationLease::from_verified(
         authorization.clone(),
         wall_now,
@@ -884,7 +827,7 @@ async fn create_whip(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    create_sdp_profile(state, request, SignalingProtocol::Whip, "sendonly", "whip").await
+    create_sdp_profile(state, request, SignalingProtocol::Whip, "whip").await
 }
 
 #[utoipa::path(
@@ -910,7 +853,7 @@ async fn create_whep(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    create_sdp_profile(state, request, SignalingProtocol::Whep, "recvonly", "whep").await
+    create_sdp_profile(state, request, SignalingProtocol::Whep, "whep").await
 }
 
 fn verify_discovery(state: &AppState, headers: &HeaderMap) -> Result<StatusCode, ApiError> {
@@ -1503,7 +1446,7 @@ mod tests {
             native_message(&authorization, offer.clone(), SystemTime::now()).unwrap();
         assert!(message.state.authorization.is_some());
         assert_eq!(message.state.rtp_capabilities, Some(capabilities.clone()));
-        assert_eq!(message.offer, offer);
+        assert_eq!(message.offer.as_str(), offer);
         let response_body = serde_json::to_value(NativeResponse::new(
             &authorization,
             message.state.connection_id,
@@ -1546,36 +1489,13 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn malformed_offer_is_a_negotiation_error_response() {
+    async fn malformed_offer_is_rejected_before_controller_allocation() {
         let (controller, mut commands) =
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
         let app = router(controller, cfg(), auth_registry());
         let offer = "not SDP\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:a0\r\na=sendonly\r\n";
-        let body = offer.as_bytes().to_vec();
-        let responder = pulsebeam_runtime::task::spawn(async move {
-            let controller::ControllerCommand::CreateParticipant(message, reply) =
-                commands.recv().await.unwrap()
-            else {
-                panic!("expected create command")
-            };
-            assert_eq!(message.offer, offer);
-            let mut negotiator = crate::control::negotiator::Negotiator::new(vec![
-                pulsebeam_rtc::LocalCandidate::Udp("127.0.0.1:6000".parse().unwrap()),
-            ]);
-            let result = negotiator.create_answer(
-                message.offer,
-                crate::control::ufrag::test_credentials(),
-                pulsebeam_runtime::net::ReceiveTime::now(),
-                None,
-            );
-            let Err(error @ crate::control::negotiator::NegotiatorError::InvalidOffer(_)) = result
-            else {
-                panic!("malformed SDP must fail at admission");
-            };
-            reply.send(Err(error.into())).unwrap();
-        });
         let response = app
-            .oneshot(sdp_post(&live_token(), "whip", body))
+            .oneshot(sdp_post(&live_token(), "whip", offer.as_bytes().to_vec()))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1590,7 +1510,7 @@ mod tests {
                 .unwrap()
                 .contains("invalid SDP offer")
         );
-        responder.await.unwrap();
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
@@ -2005,7 +1925,7 @@ mod tests {
                         creation::CreationResponse::sdp(&location, &answer),
                         &authorization,
                         profile,
-                        &message.offer,
+                        message.offer.as_str(),
                         &captured_token,
                     )
                 });
@@ -2188,59 +2108,35 @@ mod tests {
     }
 
     #[test]
-    fn native_direction_profile_accepts_mixed_unidirectional_media() {
-        let valid = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n\
-                     m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n\
-                     m=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n";
-        assert!(validate_native_directions(valid).is_ok());
-        assert!(
-            validate_native_directions("a=sendonly\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n").is_ok()
-        );
-        for direction in ["sendrecv", "inactive"] {
-            let invalid = format!("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na={direction}\r\n");
-            assert!(validate_native_directions(&invalid).is_err());
-        }
-        assert!(
-            validate_native_directions(
-                "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=sendrecv\r\n"
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn strict_direction_profiles_cover_active_and_rejected_sections() {
-        for (required, opposite) in [("sendonly", "recvonly"), ("recvonly", "sendonly")] {
-            let valid = format!(
-                "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na={required}\r\n\
-                 m=video 0 UDP/TLS/RTP/SAVPF 96\r\na={opposite}\r\n"
+    fn preflight_uses_the_same_section_facts_for_all_profiles() {
+        let mixed = valid_offer();
+        assert!(preflight_offer(mixed.clone(), SignalingProtocol::State).is_ok());
+        for (profile, required, line) in [
+            (SignalingProtocol::Whip, Direction::SendOnly, "a=sendonly"),
+            (SignalingProtocol::Whep, Direction::RecvOnly, "a=recvonly"),
+        ] {
+            assert!(preflight_offer(mixed.clone(), profile).is_err());
+            let offer = directional_offer(required);
+            let (session, media) = offer.split_once("m=").unwrap();
+            let inherited = format!(
+                "{session}{line}\r\nm={}",
+                media.replace(&format!("{line}\r\n"), "")
             );
-            assert!(validate_strict_directions(&valid, required).is_ok());
-            let inherited = format!("a={required}\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n");
-            assert!(validate_strict_directions(&inherited, required).is_ok());
-            for rejected in [opposite, "sendrecv", "inactive"] {
-                let invalid = format!("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na={rejected}\r\n");
-                assert!(validate_strict_directions(&invalid, required).is_err());
+            assert!(preflight_offer(inherited, profile).is_ok());
+            for other in ["a=sendrecv", "a=inactive"] {
+                assert!(preflight_offer(offer.replace(line, other), profile).is_err());
             }
-            for port in ["0", "0/2"] {
-                let only_port_zero =
-                    format!("m=audio {port} UDP/TLS/RTP/SAVPF 111\r\na={required}\r\n");
-                assert!(validate_strict_directions(&only_port_zero, required).is_err());
+            let mut rtc = RtcConfig::new().build(std::time::Instant::now());
+            let mut change = rtc.sdp_api();
+            for _ in 0..2 {
+                change.add_media(MediaKind::Audio, required, None, None, None);
             }
+            let two_audio = change.apply().unwrap().0.to_sdp_string();
+            assert!(preflight_offer(two_audio.clone(), profile).is_err());
+            let (first, second) = two_audio.rsplit_once("m=audio 9 ").unwrap();
+            let rejected_second = format!("{first}m=audio 0 {second}");
+            assert!(preflight_offer(rejected_second, profile).is_ok());
         }
-    }
-
-    #[test]
-    fn whip_and_whep_reject_multiple_active_tracks_of_one_kind() {
-        let one_of_each = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
-                           m=video 9 UDP/TLS/RTP/SAVPF 96\r\n";
-        assert!(validate_single_media_per_kind(one_of_each).is_ok());
-        let duplicate_audio = format!("{one_of_each}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n");
-        assert!(validate_single_media_per_kind(&duplicate_audio).is_err());
-        let duplicate_video = format!("{one_of_each}m=video 9 UDP/TLS/RTP/SAVPF 96\r\n");
-        assert!(validate_single_media_per_kind(&duplicate_video).is_err());
-        let rejected_duplicate = format!("{one_of_each}m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n");
-        assert!(validate_single_media_per_kind(&rejected_duplicate).is_ok());
     }
 
     #[test]

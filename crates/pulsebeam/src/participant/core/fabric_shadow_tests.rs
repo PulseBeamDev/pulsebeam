@@ -2463,15 +2463,17 @@ fn native_loopback_admission(
         |config, offer, now| {
             let capabilities = av1.then(|| {
                 use crate::control::rtp::{bootstrap_capabilities, transport_capabilities};
-                use pulsebeam_rtc::PacketFeedbackKind;
+                use pulsebeam_rtc::{PacketFeedbackKind, SdpOffer, ValidatedOffer};
                 let without_ccfb = offer.as_str().replace("ack ccfb", "invalid-feedback");
+                let without_ccfb = ValidatedOffer::parse(SdpOffer::new(without_ccfb)).unwrap();
                 assert_eq!(
                     transport_capabilities(&bootstrap_capabilities(&without_ccfb))
                         .unwrap()
                         .feedback,
                     PacketFeedbackKind::TransportWide,
                 );
-                let caps = transport_capabilities(&bootstrap_capabilities(offer.as_str())).unwrap();
+                let validated = ValidatedOffer::parse(offer.clone()).unwrap();
+                let caps = transport_capabilities(&bootstrap_capabilities(&validated)).unwrap();
                 assert_eq!(caps.feedback, PacketFeedbackKind::Rfc8888);
                 caps
             });

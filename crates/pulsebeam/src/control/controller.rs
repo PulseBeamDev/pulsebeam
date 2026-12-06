@@ -389,7 +389,7 @@ impl AdmissionCommand {
 #[derive(Debug)]
 pub struct CreateParticipant {
     pub state: ParticipantState,
-    pub offer: String,
+    pub offer: pulsebeam_rtc::ValidatedOffer,
 }
 
 #[derive(Debug)]
@@ -4232,7 +4232,7 @@ impl ControllerActor {
     fn begin_create_participant(
         &mut self,
         mut state: ParticipantState,
-        offer: String,
+        offer: pulsebeam_rtc::ValidatedOffer,
     ) -> Result<PendingMaterialization, ControllerError> {
         if state.authorization.as_ref().is_some_and(|lease| {
             !lease.matches_participant(state.room_id, state.participant_id)
@@ -4241,7 +4241,7 @@ impl ControllerActor {
             return Err(ControllerError::AuthorizationRejected);
         }
         let control_capabilities = if state.profile == SignalingProtocol::State {
-            if offer.len() > MAX_NATIVE_SDP_BYTES {
+            if offer.as_str().len() > MAX_NATIVE_SDP_BYTES {
                 return Err(NegotiatorError::InvalidResources.into());
             }
             if let Some(lease) = state.authorization.as_ref() {
@@ -4305,7 +4305,7 @@ impl ControllerActor {
         let (mut rtc, answer, mut resources) =
             match self
                 .negotiator
-                .create_answer(offer, creds, at, rtp_capabilities)
+                .answer_validated(offer, creds, at, rtp_capabilities)
             {
                 Ok(value) => value,
                 Err(error) => {
@@ -4784,7 +4784,7 @@ impl ControllerActor {
         if current != state.old_connection_id {
             return Err(ControllerError::Superseded);
         }
-        self.begin_create_participant(state, offer)
+        self.begin_create_participant(state, Negotiator::parse_offer(offer)?)
     }
 
     fn remove_incarnation(&mut self, participant: ParticipantId, connection_id: ConnectionId) {
@@ -6925,7 +6925,7 @@ mod replacement_tests {
                 profile: SignalingProtocol::Whip,
                 rtp_capabilities: None,
             },
-            offer: offer.to_owned(),
+            offer: Negotiator::parse_offer(offer.to_owned()).unwrap(),
         };
         let proof = issue(&mut actor, wall_now).unwrap();
         assert_eq!(
@@ -6948,7 +6948,7 @@ mod replacement_tests {
             .unwrap(),
         };
         let create = |message: CreateParticipant, sequence, reply| {
-            let attempt = attempt(proof, sequence, &message.offer);
+            let attempt = attempt(proof, sequence, message.offer.as_str());
             AdmissionCommand::create(
                 message,
                 attempt.proof,
@@ -6979,14 +6979,6 @@ mod replacement_tests {
                 UNIX_EPOCH
             ),
             Err(OwnedAdmissionError::Authority(_))
-        ));
-        assert!(matches!(
-            actor.begin_owned_create(
-                message(connection_id(3), "invalid SDP"),
-                attempt(proof, one, "invalid SDP"),
-                UNIX_EPOCH
-            ),
-            Err(OwnedAdmissionError::Request(_))
         ));
         assert!(matches!(
             actor.begin_owned_create(
@@ -7474,17 +7466,9 @@ mod replacement_tests {
                 }))
                 .unwrap(),
             );
-            let mut malformed = Box::pin(app.clone().oneshot(malformed));
-            let command = pulsebeam_runtime::select! {
-                command = commands.recv() => command.unwrap(),
-                _ = &mut malformed => panic!("malformed offer response preceded owned admission"),
-            };
-            let ControllerCommand::Admission(command) = command else {
-                panic!("expected owned admission for malformed offer")
-            };
-            actor.process_admission(command, SystemTime::now());
-            let rejected = malformed.await.unwrap();
+            let rejected = app.clone().oneshot(malformed).await.unwrap();
             assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            assert!(commands.try_recv().is_err());
             assert!(actor.materializations.is_empty());
             assert!(actor.command_backlog.is_empty());
 
@@ -8855,7 +8839,7 @@ mod replacement_tests {
                 profile: SignalingProtocol::State,
                 rtp_capabilities: Some(crate::control::rtp::capabilities()),
             },
-            offer: offer.clone(),
+            offer: Negotiator::parse_offer(offer.clone()).unwrap(),
         };
         let attempt = |proof, body: &[u8]| OwnershipAttempt {
             proof,
@@ -9321,7 +9305,10 @@ mod replacement_tests {
                         profile: SignalingProtocol::State,
                         rtp_capabilities: Some(crate::control::rtp::capabilities()),
                     },
-                    String::new(),
+                    Negotiator::parse_offer(
+                        crate::control::negotiator::application_only_test_connection_and_offer().1
+                    )
+                    .unwrap(),
                 ),
                 Err(ControllerError::AuthorizationRejected)
             ));
@@ -9353,7 +9340,10 @@ mod replacement_tests {
                     profile: SignalingProtocol::State,
                     rtp_capabilities: Some(crate::control::rtp::capabilities()),
                 },
-                String::new(),
+                Negotiator::parse_offer(
+                    crate::control::negotiator::application_only_test_connection_and_offer().1
+                )
+                .unwrap(),
             ),
             Err(ControllerError::AuthorizationRejected)
         ));
@@ -10227,7 +10217,7 @@ mod replacement_tests {
                 profile: SignalingProtocol::State,
                 rtp_capabilities: Some(crate::control::rtp::capabilities()),
             },
-            offer: offer.clone(),
+            offer: Negotiator::parse_offer(offer.clone()).unwrap(),
         };
         let principal = principal_for(participant.as_str(), "*");
         let admit = |successor: &mut ControllerActor| {

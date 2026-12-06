@@ -150,11 +150,12 @@ pub(crate) fn capabilities() -> wire::RtpCapabilities {
     }
 }
 
-pub(crate) fn bootstrap_capabilities(offer: &str) -> wire::RtpCapabilities {
+pub(crate) fn bootstrap_capabilities(
+    offer: &pulsebeam_rtc::ValidatedOffer,
+) -> wire::RtpCapabilities {
     let av1 = av1_rfc8888_capabilities();
-    if transport_capabilities(&av1).is_ok_and(|caps| {
-        caps.matches_single_video_rfc8888_offer(&pulsebeam_rtc::SdpOffer::new(offer))
-    }) {
+    if transport_capabilities(&av1).is_ok_and(|caps| caps.matches_single_video_rfc8888_offer(offer))
+    {
         av1
     } else {
         capabilities()

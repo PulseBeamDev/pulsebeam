@@ -197,32 +197,6 @@ pub(super) fn whip_query(
     Ok((room.ok_or(InvalidQuery)?, tracks))
 }
 
-pub(super) fn validate_mids(offer: &str) -> Result<(), InvalidQuery> {
-    let mut media = false;
-    let mut has_mid = false;
-    let mut seen = std::collections::HashSet::new();
-    for line in offer.lines() {
-        if line.starts_with("m=") {
-            if media && !has_mid {
-                return Err(InvalidQuery);
-            }
-            media = true;
-            has_mid = false;
-        } else if let Some(mid) = line.strip_prefix("a=mid:") {
-            if !media || has_mid || mid.is_empty() || !mid.bytes().all(|byte| matches!(byte,
-                0x21 | 0x23..=0x27 | 0x2a..=0x2b | 0x2d..=0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x5e..=0x7e
-            )) || !seen.insert(mid) {
-                return Err(InvalidQuery);
-            }
-            has_mid = true;
-        }
-    }
-    if !media || !has_mid {
-        return Err(InvalidQuery);
-    }
-    Ok(())
-}
-
 pub(super) fn whep_query(query: Option<&str>) -> Result<MediaTracks<SourceAddress>, InvalidQuery> {
     let mut tracks = MediaTracks::default();
     for parameter in parameters(query)? {
@@ -287,19 +261,5 @@ mod tests {
             assert!(whip_query(Some(query)).is_err(), "{query}");
         }
         assert!(whip_query(Some(&"a".repeat(MAX_QUERY_BYTES + 1))).is_err());
-    }
-
-    #[test]
-    fn each_media_section_requires_one_distinct_mid() {
-        assert!(validate_mids("m=audio\r\na=mid:Mic\r\nm=video\r\na=mid:Camera\r\n").is_ok());
-        for offer in [
-            "m=audio\na=mid:Mic\nm=video\na=mid:Mic\n",
-            "m=audio\na=mid:Mic\na=mid:Second\n",
-            "m=audio\na=mid:two words\n",
-            "m=audio\na=mid:\n",
-            "m=audio\n",
-        ] {
-            assert!(validate_mids(offer).is_err(), "{offer}");
-        }
     }
 }

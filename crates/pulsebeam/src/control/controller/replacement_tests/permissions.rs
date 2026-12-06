@@ -101,7 +101,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
                     profile: SignalingProtocol::State,
                     rtp_capabilities: None,
                 },
-                "not an offer".into()
+                Negotiator::parse_offer(publishing_offer()).unwrap()
             ),
             Err(ControllerError::AuthorizationRejected)
         ));
@@ -183,7 +183,10 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         rtp_capabilities: None,
     };
     let rejected = actor
-        .begin_create_participant(state(refreshed), publishing_offer())
+        .begin_create_participant(
+            state(refreshed),
+            Negotiator::parse_offer(publishing_offer()).unwrap(),
+        )
         .err()
         .expect("disallowed offer must not materialize");
     assert!(
@@ -236,7 +239,10 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         .unwrap(),
     };
     let pending = actor
-        .begin_create_participant(state(lease), publishing_offer())
+        .begin_create_participant(
+            state(lease),
+            Negotiator::parse_offer(publishing_offer()).unwrap(),
+        )
         .unwrap();
     assert!(actor.core.registry.partition_reserved(
         pending.scope.joined_room().unwrap(),
@@ -401,7 +407,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
     assert!(matches!(
         actor.begin_create_participant(
             state("track=studio.audio-owner.audio.mic&track=stage.video-owner.video.secret"),
-            offer.clone(),
+            Negotiator::parse_offer(offer.clone()).unwrap(),
         ),
         Err(ControllerError::AuthorizationRejected)
     ));
@@ -413,7 +419,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             .is_none()
     );
     let pending = actor
-        .begin_create_participant(state(selection), offer)
+        .begin_create_participant(state(selection), Negotiator::parse_offer(offer).unwrap())
         .unwrap();
     assert!(pending.scope.room.is_none());
     let Some(ShardCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref() else {

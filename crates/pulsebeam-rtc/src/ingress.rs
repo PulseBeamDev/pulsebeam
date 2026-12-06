@@ -1838,7 +1838,7 @@ mod tests {
             };
             let negotiated = crate::negotiation::negotiate(
                 &config,
-                &SdpOffer::new(offer),
+                &crate::ValidatedOffer::parse(SdpOffer::new(offer)).unwrap(),
                 start,
                 &mut crate::connection::EntropyConsumer::new(ConnectionEntropy::new([8; 32])),
             )

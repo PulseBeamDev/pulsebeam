@@ -464,7 +464,7 @@ pub(crate) struct RtpActivityUpdate {
 impl RtpCapabilities {
     /// Check whether a single-encoding stock video offer opts into this RFC 8888
     /// profile. This is a capability selection check, not full SDP admission.
-    pub fn matches_single_video_rfc8888_offer(&self, offer: &crate::SdpOffer) -> bool {
+    pub fn matches_single_video_rfc8888_offer(&self, offer: &crate::ValidatedOffer) -> bool {
         self.feedback == PacketFeedbackKind::Rfc8888
             && crate::negotiation::matches_single_video_rfc8888_offer(offer, self)
     }

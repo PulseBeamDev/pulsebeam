@@ -3,7 +3,8 @@ use crate::media::{Direction, MediaKind, Mid};
 use crate::participant::signaling::SignalingChannel;
 use pulsebeam_rtc::{
     AcceptError, AcceptedConnection, ConnectionConfig, ConnectionEntropy, LocalCandidate,
-    LocalIceCredentials, MediaSectionKind, RtcConnection, SessionInfo,
+    LocalIceCredentials, MediaSectionKind, OfferedMediaSection, RtcConnection, SdpOffer,
+    SessionInfo, ValidatedOffer,
 };
 use pulsebeam_runtime::net::ReceiveTime;
 use pulsebeam_runtime::rand::RngCore;
@@ -48,7 +49,7 @@ pub enum NegotiatorError {
 }
 
 impl NegotiatorError {
-    fn from_accept(error: AcceptError) -> Self {
+    pub(super) fn from_accept(error: AcceptError) -> Self {
         match error {
             AcceptError::InvalidOffer => Self::InvalidOffer(error.to_string()),
             AcceptError::UnsupportedSessionProfile
@@ -212,9 +213,27 @@ impl Negotiator {
         Self { candidates }
     }
 
-    pub fn create_answer(
+    pub(super) fn parse_offer(offer: String) -> Result<ValidatedOffer, NegotiatorError> {
+        let offer =
+            ValidatedOffer::parse(SdpOffer::new(offer)).map_err(NegotiatorError::from_accept)?;
+        Self::enforce_media_lines(offer.media())?;
+        Ok(offer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_answer(
         &mut self,
         offer: String,
+        creds: IceCredentials,
+        at: ReceiveTime,
+        rtp_capabilities: Option<pulsebeam_rtc::RtpCapabilities>,
+    ) -> Result<(AcceptedConnection, String, NegotiatedResources), NegotiatorError> {
+        self.answer_validated(Self::parse_offer(offer)?, creds, at, rtp_capabilities)
+    }
+
+    pub(super) fn answer_validated(
+        &mut self,
+        offer: ValidatedOffer,
         creds: IceCredentials,
         at: ReceiveTime,
         rtp_capabilities: Option<pulsebeam_rtc::RtpCapabilities>,
@@ -224,20 +243,18 @@ impl Negotiator {
             .map_err(NegotiatorError::Initialization)?;
         let mut seed = [0; 32];
         pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
-        let accepted = RtcConnection::accept(
+        let accepted = RtcConnection::accept_validated(
             ConnectionConfig {
                 local_candidates: self.candidates.clone(),
                 local_ice_credentials: Some(credentials),
                 rtp_capabilities,
                 ..Default::default()
             },
-            pulsebeam_rtc::SdpOffer::new(offer),
+            offer,
             at.monotonic.into(),
-            at.wall,
             ConnectionEntropy::new(seed),
         )
         .map_err(NegotiatorError::from_accept)?;
-        Self::enforce_media_lines(&accepted.session)?;
         let resources = Self::negotiated_resources(&accepted.session, local_ufrag)?;
         let answer = accepted.answer.as_str().to_owned();
         Ok((accepted, answer, resources))
@@ -316,14 +333,10 @@ impl Negotiator {
         })
     }
 
-    fn enforce_media_lines(session: &SessionInfo) -> Result<(), NegotiatorError> {
+    fn enforce_media_lines(media: &[OfferedMediaSection]) -> Result<(), NegotiatorError> {
         let (mut video_recv, mut video_send, mut audio_recv, mut audio_send, mut application) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
-        for section in session
-            .offered_media
-            .iter()
-            .filter(|section| !section.disabled)
-        {
+        for section in media.iter().filter(|section| !section.disabled) {
             let dir = Direction::from(section.direction);
             if matches!(dir, Direction::SendRecv | Direction::Inactive)
                 && section.kind != MediaSectionKind::Application
@@ -569,7 +582,8 @@ mod tests {
                 "profile=0;level-idx=5;tier=0"
             )
         );
-        let capabilities = crate::control::rtp::bootstrap_capabilities(&offer);
+        let validated = Negotiator::parse_offer(offer.clone()).unwrap();
+        let capabilities = crate::control::rtp::bootstrap_capabilities(&validated);
         let transport = crate::control::rtp::transport_capabilities(&capabilities).unwrap();
         assert_eq!(
             transport.feedback,

@@ -1596,12 +1596,30 @@ impl RtcConnection {
         _wallclock: SystemTime,
         entropy: ConnectionEntropy,
     ) -> Result<AcceptedConnection, AcceptError> {
+        Self::accept_with(config, || crate::ValidatedOffer::parse(offer), at, entropy)
+    }
+
+    pub fn accept_validated(
+        config: ConnectionConfig,
+        offer: crate::ValidatedOffer,
+        at: Instant,
+        entropy: ConnectionEntropy,
+    ) -> Result<AcceptedConnection, AcceptError> {
+        Self::accept_with(config, || Ok(offer), at, entropy)
+    }
+
+    fn accept_with(
+        config: ConnectionConfig,
+        offer: impl FnOnce() -> Result<crate::ValidatedOffer, AcceptError>,
+        at: Instant,
+        entropy: ConnectionEntropy,
+    ) -> Result<AcceptedConnection, AcceptError> {
         let config = config.validate()?;
         if config.local_candidates.is_empty() {
             return Err(AcceptError::InvalidConfiguration);
         }
         let mut entropy = EntropyConsumer::new(entropy);
-        let negotiated = negotiation::negotiate(&config, &offer, at, &mut entropy)?;
+        let negotiated = negotiation::negotiate(&config, &offer()?, at, &mut entropy)?;
         let session = negotiated.session;
         let transport = crate::transport::from_session(&negotiated.facts, config.limits, at)
             .map_err(|_| AcceptError::CryptographicFailure)?;

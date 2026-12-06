@@ -422,27 +422,157 @@ impl From<NegotiationError> for AcceptError {
     }
 }
 
+/// A bounded SDP parse shared by preflight, capability selection and negotiation.
+pub struct ValidatedOffer {
+    offer: SdpOffer,
+    parsed: Sdp,
+    raw: RawSdp,
+    media: Box<[OfferedMediaSection]>,
+}
+
+impl ValidatedOffer {
+    pub fn parse(offer: SdpOffer) -> Result<Self, AcceptError> {
+        Self::parse_inner(offer).map_err(Into::into)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.offer.as_str()
+    }
+
+    pub fn media(&self) -> &[OfferedMediaSection] {
+        &self.media
+    }
+
+    fn parse_inner(offer: SdpOffer) -> Result<Self, NegotiationError> {
+        let (parsed, raw) = parse_offer(&offer)?;
+        let mids = validate_bundle(&parsed, &raw)?;
+        let media = parsed
+            .media_lines
+            .iter()
+            .zip(&raw.sections)
+            .zip(mids)
+            .enumerate()
+            .map(|(index, ((line, section), mid))| {
+                let disabled = is_rejected_port(section)
+                    && !section.iter().any(|value| value == "a=bundle-only");
+                let kind = match line.typ {
+                    MediaType::Audio => SectionKind::Audio,
+                    MediaType::Video => SectionKind::Video,
+                    MediaType::Application => SectionKind::Application,
+                    MediaType::Unknown(_) => return Err(NegotiationError::unsupported()),
+                };
+                let direction = if disabled {
+                    Direction::Inactive
+                } else if kind == SectionKind::Application {
+                    Direction::Bidirectional
+                } else {
+                    match line.direction() {
+                        str0m::media::Direction::SendOnly => Direction::ReceiveOnly,
+                        str0m::media::Direction::RecvOnly => Direction::SendOnly,
+                        str0m::media::Direction::SendRecv => Direction::Bidirectional,
+                        str0m::media::Direction::Inactive => Direction::Inactive,
+                    }
+                };
+                Ok(OfferedMediaSection {
+                    media_index: u32::try_from(index).map_err(|_| NegotiationError::limit())?,
+                    mid: Arc::from(mid),
+                    kind,
+                    direction,
+                    disabled,
+                })
+            })
+            .collect::<Result<_, NegotiationError>>()?;
+        Ok(Self {
+            offer,
+            parsed,
+            raw,
+            media,
+        })
+    }
+}
+
+impl std::fmt::Debug for ValidatedOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedOffer")
+            .field("offer", &self.offer)
+            .finish_non_exhaustive()
+    }
+}
+
+fn raw_direction(lines: &[String]) -> Result<Option<&str>, NegotiationError> {
+    let mut directions = lines.iter().map(String::as_str).filter(|value| {
+        matches!(
+            *value,
+            "a=sendonly" | "a=recvonly" | "a=sendrecv" | "a=inactive"
+        )
+    });
+    let direction = directions.next();
+    if directions.next().is_some() {
+        return Err(NegotiationError::invalid());
+    }
+    Ok(direction)
+}
+
 pub(crate) fn negotiate(
     config: &ConnectionConfig,
-    offer: &SdpOffer,
+    offer: &ValidatedOffer,
     at: Instant,
     entropy: &mut EntropyConsumer,
 ) -> Result<NegotiationResult, AcceptError> {
-    negotiate_inner(config, offer, at, entropy).map_err(Into::into)
+    negotiate_validated(config, offer, at, entropy).map_err(Into::into)
 }
 
 fn parse_offer(offer: &SdpOffer) -> Result<(Sdp, RawSdp), NegotiationError> {
     if offer.as_str().len() > MAX_SDP_BYTES {
         return Err(NegotiationError::limit());
     }
-    let parsed = Sdp::parse(offer.as_str()).map_err(|_| NegotiationError::invalid())?;
     let raw = RawSdp::parse(offer.as_str())?;
+    if raw.sections.len() > MAX_MEDIA_SECTIONS {
+        return Err(NegotiationError::limit());
+    }
+    // str0m requires one direction attribute on every RTP m-line. Expand
+    // session-level inheritance for that parser without changing the wire offer.
+    let inherited = raw_direction(&raw.session)?;
+    let mut supplements = Vec::new();
+    for (index, section) in raw.sections.iter().enumerate() {
+        let rtp = mline_field(section, 2) == Some("UDP/TLS/RTP/SAVPF");
+        if rtp && raw_direction(section)?.is_none() {
+            let direction = if is_rejected_port(section)
+                && !section.iter().any(|line| line == "a=bundle-only")
+            {
+                "a=inactive"
+            } else {
+                inherited.ok_or_else(NegotiationError::invalid)?
+            };
+            supplements.push((index, direction));
+        }
+    }
+    let parsed = if supplements.is_empty() {
+        Sdp::parse(offer.as_str())
+    } else {
+        let mut expanded = String::with_capacity(offer.as_str().len());
+        let mut additions = supplements.into_iter().peekable();
+        for line in &raw.session {
+            expanded.push_str(line);
+            expanded.push_str("\r\n");
+        }
+        for (index, section) in raw.sections.iter().enumerate() {
+            for line in section {
+                expanded.push_str(line);
+                expanded.push_str("\r\n");
+            }
+            if let Some((_, direction)) = additions.next_if(|(section, _)| *section == index) {
+                expanded.push_str(direction);
+                expanded.push_str("\r\n");
+            }
+        }
+        Sdp::parse(&expanded)
+    }
+    .map_err(|_| NegotiationError::invalid())?;
     if raw.sections.is_empty() || raw.sections.len() != parsed.media_lines.len() {
         return Err(NegotiationError::invalid());
     }
-    if raw.sections.len() > MAX_MEDIA_SECTIONS
-        || parsed.session.attrs.len() > MAX_SESSION_ATTRIBUTES
-    {
+    if parsed.session.attrs.len() > MAX_SESSION_ATTRIBUTES {
         return Err(NegotiationError::limit());
     }
     if parsed
@@ -457,27 +587,23 @@ fn parse_offer(offer: &SdpOffer) -> Result<(Sdp, RawSdp), NegotiationError> {
 }
 
 pub(crate) fn matches_single_video_rfc8888_offer(
-    offer: &SdpOffer,
+    offer: &ValidatedOffer,
     capabilities: &crate::RtpCapabilities,
 ) -> bool {
-    let Ok((parsed, raw)) = parse_offer(offer) else {
-        return false;
-    };
-    let mut media = parsed
+    let mut media = offer
+        .parsed
         .media_lines
         .iter()
-        .zip(&raw.sections)
-        .filter(|(line, raw)| {
-            line.typ != MediaType::Application
-                && (!line.disabled || raw.iter().any(|line| line == "a=bundle-only"))
-        });
-    let Some((line, raw)) = media.next() else {
+        .zip(&offer.raw.sections)
+        .zip(offer.media())
+        .filter(|(_, section)| !section.disabled && section.kind != SectionKind::Application);
+    let Some(((line, raw), offered)) = media.next() else {
         return false;
     };
-    if media.next().is_some() || line.typ != MediaType::Video {
+    if media.next().is_some() || offered.kind != SectionKind::Video {
         return false;
     }
-    let Ok(section) = parse_section(line, raw, "", 0, true, Some(capabilities)) else {
+    let Ok(section) = parse_section(line, raw, offered, true, Some(capabilities)) else {
         return false;
     };
     let facts = &section.facts;
@@ -504,20 +630,32 @@ pub(crate) fn matches_single_video_rfc8888_offer(
             }))
 }
 
+#[cfg(test)]
 fn negotiate_inner(
     config: &ConnectionConfig,
     offer: &SdpOffer,
     at: Instant,
     entropy: &mut EntropyConsumer,
 ) -> Result<NegotiationResult, NegotiationError> {
-    let (parsed, raw) = parse_offer(offer)?;
-    let mids = validate_bundle(&parsed)?;
+    let offer = ValidatedOffer::parse_inner(offer.clone())?;
+    negotiate_validated(config, &offer, at, entropy)
+}
+
+fn negotiate_validated(
+    config: &ConnectionConfig,
+    offer: &ValidatedOffer,
+    at: Instant,
+    entropy: &mut EntropyConsumer,
+) -> Result<NegotiationResult, NegotiationError> {
+    let ValidatedOffer {
+        parsed, raw, media, ..
+    } = offer;
     if parsed.session.ice_lite() || raw.session.iter().any(|line| line == "a=ice-lite") {
         return Err(NegotiationError::unsupported());
     }
-    validate_transport(&parsed)?;
-    let remote_ice = remote_ice(&parsed)?;
-    let remote_fingerprint = remote_fingerprint(&parsed)?;
+    validate_transport(parsed)?;
+    let remote_ice = remote_ice(parsed)?;
+    let remote_fingerprint = remote_fingerprint(parsed)?;
     let setup = parsed.setup().ok_or_else(NegotiationError::invalid)?;
     let (answer_setup, local_dtls_role) = match setup {
         Setup::Passive => (Setup::Active, DtlsRole::Active),
@@ -529,19 +667,16 @@ fn negotiate_inner(
     });
 
     let mut builds = Vec::with_capacity(raw.sections.len());
-    for (index, ((line, section), mid)) in parsed
+    for ((line, section), offered) in parsed
         .media_lines
         .iter()
         .zip(&raw.sections)
-        .zip(&mids)
-        .enumerate()
+        .zip(media.iter())
     {
-        let media_index = u32::try_from(index).map_err(|_| NegotiationError::limit())?;
         builds.push(parse_section(
             line,
             section,
-            mid,
-            media_index,
+            offered,
             allow_mixed,
             config.rtp_capabilities.as_ref(),
         )?);
@@ -611,7 +746,7 @@ fn negotiate_inner(
             answer
         })
         .collect::<Vec<_>>();
-    let answer_text = format_answer(&mids, &answer_sections, allow_mixed);
+    let answer_text = format_answer(media, &answer_sections, allow_mixed);
     let answer = Sdp::parse(&answer_text)
         .map_err(|_| NegotiationError(AcceptError::CryptographicFailure))?;
     answer
@@ -900,7 +1035,15 @@ impl RawSdp {
     }
 }
 
-fn validate_bundle(sdp: &Sdp) -> Result<Vec<String>, NegotiationError> {
+fn mline_field(section: &[String], index: usize) -> Option<&str> {
+    section.first()?.split_ascii_whitespace().nth(index)
+}
+
+fn is_rejected_port(section: &[String]) -> bool {
+    mline_field(section, 1).and_then(|port| port.split('/').next()) == Some("0")
+}
+
+fn validate_bundle(sdp: &Sdp, raw: &RawSdp) -> Result<Vec<String>, NegotiationError> {
     let groups = sdp
         .session
         .attrs
@@ -915,16 +1058,22 @@ fn validate_bundle(sdp: &Sdp) -> Result<Vec<String>, NegotiationError> {
     let [mids] = groups.as_slice() else {
         return Err(NegotiationError::invalid());
     };
-    let offered = sdp
-        .media_lines
-        .iter()
-        .map(|line| line.mid().to_string())
-        .collect::<Vec<_>>();
     let unique = mids.iter().collect::<HashSet<_>>();
     if mids.is_empty()
         || unique.len() != mids.len()
-        || mids != &offered
-        || sdp.media_lines.first().is_some_and(|line| line.disabled)
+        || mids.len() != raw.sections.len()
+        || raw.session.iter().any(|line| line.starts_with("a=mid:"))
+        || !raw.sections.iter().zip(mids).zip(&sdp.media_lines).all(|((section, expected), parsed)| {
+            // The structured parser can normalize MID tokens. Require the exact
+            // raw identity, once per section, before using it in the answer.
+            let mut values = section.iter().filter_map(|line| line.strip_prefix("a=mid:"));
+            values.next().is_some_and(|mid| {
+                mid == expected && *parsed.mid() == *mid && !mid.is_empty() && mid.bytes().all(|byte| matches!(byte,
+                    0x21 | 0x23..=0x27 | 0x2a..=0x2b | 0x2d..=0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x5e..=0x7e
+                ))
+            }) && values.next().is_none()
+        })
+        || raw.sections.first().is_some_and(|section| is_rejected_port(section))
     {
         return Err(NegotiationError::invalid());
     }
@@ -995,38 +1144,17 @@ fn remote_fingerprint(sdp: &Sdp) -> Result<Fingerprint, NegotiationError> {
 fn parse_section(
     line: &str0m::sdp::MediaLine,
     raw: &[String],
-    mid: &str,
-    media_index: u32,
+    offered: &OfferedMediaSection,
     allow_mixed: bool,
     capabilities: Option<&crate::RtpCapabilities>,
 ) -> Result<SectionBuild, NegotiationError> {
-    let disabled = line.disabled && !raw.iter().any(|value| value == "a=bundle-only");
-    let kind = match line.typ {
-        MediaType::Audio => SectionKind::Audio,
-        MediaType::Video => SectionKind::Video,
-        MediaType::Application => SectionKind::Application,
-        MediaType::Unknown(_) => return Err(NegotiationError::unsupported()),
-    };
-    let direction = if disabled {
-        Direction::Inactive
-    } else if kind == SectionKind::Application {
-        Direction::Bidirectional
-    } else {
-        let values = raw
-            .iter()
-            .filter_map(|value| match value.as_str() {
-                "a=sendonly" => Some(Direction::ReceiveOnly),
-                "a=recvonly" => Some(Direction::SendOnly),
-                "a=sendrecv" => Some(Direction::Bidirectional),
-                "a=inactive" => Some(Direction::Inactive),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let [direction] = values.as_slice() else {
-            return Err(NegotiationError::invalid());
-        };
-        *direction
-    };
+    let OfferedMediaSection {
+        media_index,
+        ref mid,
+        kind,
+        direction,
+        disabled,
+    } = *offered;
     if kind != SectionKind::Application && !disabled && line.proto != Proto::Srtp {
         return Err(NegotiationError::unsupported());
     }
@@ -1071,7 +1199,7 @@ fn parse_section(
     Ok(SectionBuild {
         facts: NegotiatedMediaSection {
             media_index,
-            mid: mid.to_owned(),
+            mid: mid.to_string(),
             kind,
             direction,
             disabled,
@@ -2073,11 +2201,13 @@ fn format_extension(extension: &HeaderExtensionFacts, media_direction: Direction
     )
 }
 
-fn format_answer(mids: &[String], sections: &[String], allow_mixed: bool) -> String {
-    let mut output = format!(
-        "v=0\r\no=- 0 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE {}\r\na=ice-lite\r\n",
-        mids.join(" ")
-    );
+fn format_answer(media: &[OfferedMediaSection], sections: &[String], allow_mixed: bool) -> String {
+    let mut output = "v=0\r\no=- 0 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE".to_owned();
+    for section in media {
+        output.push(' ');
+        output.push_str(&section.mid);
+    }
+    output.push_str("\r\na=ice-lite\r\n");
     if allow_mixed {
         output.push_str("a=extmap-allow-mixed\r\n");
     }
@@ -2507,6 +2637,29 @@ mod tests {
         assert!(!accepted.answer.as_str().contains("m=audio"));
         assert!(!accepted.answer.as_str().contains("m=video"));
         assert!(!accepted.answer.as_str().contains("transport-cc"));
+    }
+
+    #[test]
+    fn validated_offer_rejects_missing_duplicate_and_invalid_raw_mids() {
+        let offer = fixture("chrome");
+        let original = offer
+            .as_str()
+            .lines()
+            .find(|line| line.starts_with("a=mid:"))
+            .unwrap();
+        for modified in [
+            String::new(),
+            format!("{original}\r\na=mid:second"),
+            "a=mid:two words".to_owned(),
+            "a=mid:".to_owned(),
+        ] {
+            assert!(matches!(
+                ValidatedOffer::parse(SdpOffer::new(
+                    offer.as_str().replacen(original, &modified, 1)
+                )),
+                Err(AcceptError::InvalidOffer)
+            ));
+        }
     }
 
     #[test]
