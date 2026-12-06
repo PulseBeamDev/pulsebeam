@@ -117,7 +117,7 @@ struct NativeQuicOptions {
 }
 
 impl NativeQuicOptions {
-    fn load(self) -> Result<Option<(String, pulsebeam_agent_quic::transport::ServerConfig)>> {
+    fn load(self) -> Result<Option<(String, pulsebeam_agent_quic::transport::ServerTls)>> {
         match (self.quic_host, self.quic_cert, self.quic_key) {
             (None, None, None) => Ok(None),
             (Some(host), Some(cert), Some(key)) => {
@@ -125,7 +125,7 @@ impl NativeQuicOptions {
                     pulsebeam_proto::valid_native_quic_host(&host),
                     "invalid QUIC advertised DNS authority"
                 );
-                let tls = pulsebeam_agent_quic::transport::server_config_from_pem(&cert, &key)?;
+                let tls = pulsebeam_agent_quic::transport::ServerTls::from_pem(&cert, &key)?;
                 Ok(Some((host, tls)))
             }
             _ => {

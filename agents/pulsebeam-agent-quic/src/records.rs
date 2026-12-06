@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn maximum_fabric_data_record_exceeds_the_noq_floor_with_binding() {
+    fn maximum_fabric_data_record_preserves_the_wire_image() {
         use pulsebeam_core::fabric::{
             Extension, ExtensionKind, FabricPacket, Header, Profile,
             packet::{Agreement, MAX_PACKET_BYTES, Offer},

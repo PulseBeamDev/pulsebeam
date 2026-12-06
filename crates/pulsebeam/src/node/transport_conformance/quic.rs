@@ -1,223 +1,252 @@
-//! Kernel loopback witness for the same Noq packet engines used by the Agent and shard.
+//! Kernel loopback witness for the Native QUIC engine and UDP host.
 
 use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    num::{NonZeroU16, NonZeroUsize},
-    sync::Arc,
-    time::{Duration, Instant},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::{NonZeroU16, NonZeroU64},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use noq_proto::{FourTuple, PathId, Transmit, rustls};
 use pulsebeam_agent_quic::{
-    records::PacketFraming,
+    data_bindings::FabricOffer,
+    frame::Kind,
+    quiche_driver::Submission,
+    records::{Admit, PacketFraming, encode_admit_result},
     transport::{
-        self, NativeDatagram, Readiness,
-        client::ClientTransport,
+        NativeDatagram, ServerTls,
+        client::{ClientTls, ClientTransport, admission::ClientAdmission},
+        control::Write,
         framing::{Receiver, Sender, WHOLE_CAPACITY},
-        listener::Listener,
+        ingress::Ingress,
+        routing,
+        socket::bind,
     },
 };
-use pulsebeam_udp::ReceivedDatagram;
-use rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider};
+use pulsebeam_runtime::time::Instant;
 
 const AUTHORITY: &str = "edge.example";
-const PAYLOAD_BYTES: usize = WHOLE_CAPACITY + 1;
 const BINDING: NonZeroU16 = NonZeroU16::MIN;
+const PAYLOAD_BYTES: usize = WHOLE_CAPACITY + 1;
 
-fn received_packet(
-    connection: &mut noq_proto::Connection,
+fn received(
+    data: NativeDatagram<'_>,
     receiver: &mut Receiver,
     now: Instant,
     expected: &[u8],
 ) -> bool {
-    transport::read_native_datagram(connection, |datagram| {
-        let NativeDatagram::Packet {
-            binding: BINDING,
-            wire,
-        } = datagram
-        else {
-            return false;
-        };
-        receiver
-            .receive(now, wire)
-            .is_ok_and(|complete| complete.is_some_and(|bytes| bytes.as_ref() == expected))
-    })
-    .is_some_and(|result| result == Ok(true))
+    let NativeDatagram::Packet {
+        binding: BINDING,
+        wire,
+    } = data
+    else {
+        return false;
+    };
+    receiver
+        .receive(now.into_std(), wire)
+        .is_ok_and(|value| value.is_some_and(|bytes| bytes.as_ref() == expected))
 }
 
-fn bind(ip: IpAddr) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(SocketAddr::new(ip, 0))?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
-}
-
-fn send(socket: &UdpSocket, packet: Transmit, bytes: &[u8]) -> Result<()> {
-    ensure!(packet.segment_size.is_none());
-    let bytes = bytes.get(..packet.size).context("QUIC transmit length")?;
-    ensure!(bytes.len() <= usize::from(transport::UDP_PAYLOAD_BYTES));
-    ensure!(socket.send_to(bytes, packet.destination)? == bytes.len());
-    Ok(())
-}
-
-fn receive(
-    socket: &UdpSocket,
-    mut consume: impl FnMut(SocketAddr, &[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut bytes = [0; 2048];
-    for _ in 0..16 {
-        match socket.recv_from(&mut bytes) {
-            Ok((len, source)) => consume(source, bytes.get(..len).context("UDP receive length")?)?,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-#[allow(
-    clippy::disallowed_types,
-    reason = "Noq and rustls require shared immutable TLS configuration"
-)]
-fn witness(ip: IpAddr) -> Result<()> {
+async fn witness(ip: IpAddr) -> Result<()> {
     let identity = rcgen::generate_simple_self_signed(vec![AUTHORITY.into()])?;
-    let mut roots = RootCertStore::empty();
-    roots.add(identity.cert.der().clone())?;
-    let tls = transport::server_config(
-        vec![identity.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
-        Arc::new(DefaultTimeProvider),
-        Arc::new(noq_proto::StdSystemTime),
-        NonZeroUsize::MIN,
-    )
-    .map_err(|error| anyhow!("server TLS: {error:?}"))?;
-    let mut config = transport::client_config(roots, Arc::new(DefaultTimeProvider))
-        .map_err(|error| anyhow!("client TLS: {error:?}"))?;
-    transport::routing::set_initial_destination(&mut config, transport::routing::mint(0));
-    let server_socket = bind(ip)?;
-    let mut socket = bind(ip)?;
-    let server_addr = server_socket.local_addr()?;
-    let mut local = socket.local_addr()?;
-    let mut listener = Listener::on_shard(tls, 0)?;
+    let cert = identity.cert.der();
+    let tls = ServerTls::from_der([cert], &identity.signing_key.serialize_der())?;
+    let roots = ClientTls::from_der([cert])?;
+    let mut server = bind(SocketAddr::new(ip, 0)).await?.activate()?;
+    let mut socket = bind(SocketAddr::new(ip, 0)).await?.activate()?;
     let mut now = Instant::now();
-    let mut client = ClientTransport::connect(now, config, server_addr, AUTHORITY)
-        .map_err(|error| anyhow!("client start: {error:?}"))?;
-    let mut out = Vec::new();
-    let mut association = None;
-    let framing =
-        PacketFraming::negotiate(1).map_err(|error| anyhow!("packet framing: {error:?}"))?;
+    let wall = SystemTime::now();
+    let mut ingress = Ingress::on_shard(tls.listener_config()?, 0, now.into_std())?;
+    let mut client = ClientTransport::connect(
+        now.into_std(),
+        &roots,
+        socket.local_addr(),
+        server.local_addr(),
+        AUTHORITY,
+        routing::mint(0)?,
+    )
+    .map_err(|error| anyhow!("starting QUIC: {error:?}"))?;
+    let mut admission = Some(
+        ClientAdmission::new(
+            &Admit {
+                fabric: FabricOffer::CURRENT,
+                attempt: NonZeroU64::MIN,
+                room: Some("stage"),
+                owner: "owner",
+                token: "token",
+                successor: None,
+            },
+            (now + Duration::from_secs(5)).into_std(),
+        )
+        .map_err(|error| anyhow!("admit: {error:?}"))?,
+    );
+    let framing = PacketFraming::negotiate(1).map_err(|error| anyhow!("framing: {error:?}"))?;
     let mut upload = Sender::new(framing, BINDING);
     let mut echo = Sender::new(framing, BINDING);
     let mut server_receive = Receiver::new(framing, BINDING);
     let mut client_receive = Receiver::new(framing, BINDING);
-
-    // Drive Noq's clock deterministically. The UDP traffic itself goes through
-    // the kernel, with distinct source ports for both rebinding modes.
+    let mut association = None;
+    let mut redemptions = 0;
     for (phase, value) in [0x61, 0x62, 0x63].into_iter().enumerate() {
-        if phase > 0 {
-            let replacement = bind(ip)?;
-            let next = replacement.local_addr()?;
-            ensure!(local.port() != next.port());
+        if phase != 0 {
+            let replacement = bind(SocketAddr::new(ip, 0)).await?.activate()?;
+            ensure!(socket.local_addr() != replacement.local_addr());
+            client.rebind(now.into_std(), replacement.local_addr())?;
             socket = replacement;
-            local = next;
-            if phase == 2 {
-                client.connection().handle_network_change(None, now);
-            }
         }
+        socket.writable().await?;
+        let local = socket.local_addr();
         let payload = [value; PAYLOAD_BYTES];
-        upload
-            .start(now, Box::from(payload.as_slice()))
-            .map_err(|error| anyhow!("starting client packet: {error:?}"))?;
-        let (mut server_received, mut downloaded) = (false, false);
-        for _ in 0..1200 {
+        let (mut upload_started, mut uploaded, mut downloaded) = (false, false, false);
+        for _ in 0..1500 {
+            pulsebeam_runtime::rt::yield_now().await;
             now += Duration::from_millis(1);
-            if upload.is_pending()
-                && transport::data_readiness(client.connection()) == Readiness::Ready
+            if let Some(attempt) = admission.as_mut() {
+                if attempt
+                    .poll(client.connection(), now.into_std())
+                    .map_err(|error| anyhow!("poll admission: {error:?}"))?
+                    .is_some()
+                {
+                    admission = None;
+                }
+            } else if association
+                .and_then(|handle| ingress.get(handle))
+                .is_some_and(|peer| peer.published_route().peer == local)
             {
-                client
-                    .offer_packet(&mut upload, now)
-                    .map_err(|error| anyhow!("client packet admission: {error:?}"))?;
-            }
-            if let (Some(packet), _) = client.poll(now, &mut out) {
-                send(&socket, packet, &out)?;
-            }
-            receive(&server_socket, |source, bytes| {
-                if let Some(packet) =
-                    listener.receive(now, FourTuple::new(source, Some(ip)), None, bytes, &mut out)
-                {
-                    send(&server_socket, packet, &out)?;
+                if !upload_started {
+                    upload
+                        .start(now.into_std(), Box::from(payload))
+                        .map_err(|error| anyhow!("upload: {error:?}"))?;
+                    upload_started = true;
                 }
-                Ok(())
-            })?;
-            listener.begin_turn();
-            let mut offered = Ok(());
-            if let Some((handle, packet)) = listener.poll_one(now, &mut out, |_, peer| {
-                if transport::data_readiness(&mut peer.connection) != Readiness::Ready {
-                    return;
+                if upload.is_pending() {
+                    client
+                        .offer_packet(&mut upload, now.into_std())
+                        .map_err(|error| anyhow!("upload: {error:?}"))?;
                 }
-                if !server_received
-                    && received_packet(&mut peer.connection, &mut server_receive, now, &payload)
-                {
-                    server_received = true;
-                    if let Err(error) = echo.start(now, Box::from(payload.as_slice())) {
-                        offered = Err(anyhow!("starting server packet: {error:?}"));
-                        return;
+            }
+            client.service_timer(now.into_std());
+            client.prepare_output(now.into_std(), local, |_| true)?;
+            if let Some(result) = client.connection().submit_output(
+                now.into_std(),
+                |_| true,
+                |packet| {
+                    let report =
+                        socket.try_send_one(packet.to, packet.payload, Some(local.ip()), false);
+                    let submitted = report.accepted == 1;
+                    (
+                        if submitted {
+                            Submission::Submitted
+                        } else {
+                            Submission::Failed
+                        },
+                        submitted,
+                    )
+                },
+            ) {
+                ensure!(result, "client loopback submission failed");
+            }
+            if let Ok(batch) = server.try_recv_batch() {
+                for datagram in batch.iter() {
+                    ingress.receive(datagram, now.into_std(), |_, _| {});
+                }
+            }
+            let mut service = Ok(());
+            ingress.poll(&mut server, now.into_std(), |handle, peer| {
+                if service.is_err() {
+                    return false;
+                }
+                service = (|| -> Result<()> {
+                    if !peer.is_admitted() {
+                        if peer
+                            .take_admit(now.into_std())
+                            .map_err(|error| anyhow!("server admit: {error:?}"))?
+                            .is_some()
+                        {
+                            redemptions += 1;
+                            let reply =
+                                encode_admit_result(Ok(pulsebeam_agent_quic::records::Accepted {
+                                    connection: [
+                                        0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
+                                    ],
+                                    participant: "client",
+                                    room: Some("stage"),
+                                    capabilities: &[],
+                                    fabric: FabricOffer::CURRENT,
+                                }))
+                                .map_err(|error| anyhow!("result: {error:?}"))?;
+                            peer.offer_control(Kind::AdmitResult, &reply)
+                                .map_err(|error| anyhow!("offer: {error:?}"))?;
+                        }
+                        if matches!(
+                            peer.write_control(now.into_std())
+                                .map_err(|error| anyhow!("write: {error:?}"))?,
+                            Write::Admitted {
+                                kind: Kind::AdmitResult,
+                                ..
+                            }
+                        ) {
+                            ensure!(peer.finish_admission());
+                            ensure!(*association.get_or_insert(handle) == handle);
+                        }
+                        return Ok(());
                     }
-                }
-                if echo.is_pending()
-                    && let Err(error) = echo.offer(&mut peer.scheduler, &mut peer.connection, now)
-                {
-                    offered = Err(anyhow!("server packet admission: {error:?}"));
-                }
-            }) {
-                offered?;
-                ensure!(*association.get_or_insert(handle) == handle);
-                if let Some(packet) = packet {
-                    send(&server_socket, packet, &out)?;
+                    ensure!(*association.get_or_insert(handle) == handle);
+                    if !uploaded
+                        && peer.read_native_datagram(|value| {
+                            received(value, &mut server_receive, now, &payload)
+                        }) == Some(Ok(true))
+                    {
+                        uploaded = true;
+                        echo.start(now.into_std(), Box::from(payload))
+                            .map_err(|error| anyhow!("echo: {error:?}"))?;
+                    }
+                    if echo.is_pending() {
+                        peer.offer_packet(&mut echo, now.into_std())
+                            .map_err(|error| anyhow!("echo: {error:?}"))?;
+                    }
+                    Ok(())
+                })();
+                false
+            })?;
+            service?;
+            if let Ok(batch) = socket.try_recv_batch() {
+                for datagram in batch.iter() {
+                    client.receive(
+                        now.into_std(),
+                        wall,
+                        datagram.payload,
+                        datagram.source,
+                        datagram.destination,
+                    );
                 }
             }
-            receive(&socket, |source, bytes| {
-                client.receive(
-                    now,
-                    ReceivedDatagram {
-                        source,
-                        destination: local,
-                        payload: bytes,
-                        received_at: pulsebeam_runtime::net::ReceiveTime::now(),
-                        ecn: None,
-                    },
-                );
-                Ok(())
-            })?;
-            downloaded |= received_packet(client.connection(), &mut client_receive, now, &payload);
-            let selected = association
-                .and_then(|handle| listener.get(handle))
-                .and_then(|peer| peer.connection.network_path(PathId::ZERO).ok())
-                .is_some_and(|path| path.remote() == local);
-            if downloaded && selected {
+            downloaded |= client
+                .read_native_datagram(|value| received(value, &mut client_receive, now, &payload))
+                == Some(Ok(true));
+            if downloaded
+                && association
+                    .and_then(|handle| ingress.get(handle))
+                    .is_some_and(|peer| peer.published_route().peer == local)
+            {
                 break;
             }
         }
         ensure!(
-            downloaded && server_received,
-            "missing bounded bidirectional QUIC payload for {ip}, phase {phase}"
+            uploaded && downloaded,
+            "missing bounded bidirectional payload for {ip}, phase {phase}: redemptions={redemptions}, accepted={}, started={upload_started}, uploaded={uploaded}, downloaded={downloaded}, client_error={:?}",
+            admission.is_none(),
+            client.connection().peer_error(),
         );
-        let handle = association.context("live server association")?;
-        ensure!(listener.association_count() == 1);
-        ensure!(
-            listener
-                .get(handle)
-                .and_then(|peer| peer.connection.network_path(PathId::ZERO).ok())
-                .is_some_and(|path| path.remote() == local),
-            "server did not select rebound address {local}"
-        );
+        let peer = ingress
+            .get(association.context("live QUIC association")?)
+            .context("retired QUIC association")?;
+        ensure!(peer.published_route().peer == local && redemptions == 1);
     }
     Ok(())
 }
 
-#[test]
-fn native_quic_kernel_v4_v6_preserve_association_on_rebind() -> Result<()> {
-    witness(Ipv4Addr::LOCALHOST.into())?;
-    witness(Ipv6Addr::LOCALHOST.into())
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn native_quic_kernel_v4_v6_preserve_association_on_rebind() -> Result<()> {
+    witness(Ipv4Addr::LOCALHOST.into()).await?;
+    witness(Ipv6Addr::LOCALHOST.into()).await
 }

@@ -22,7 +22,7 @@ use pulsebeam_runtime::time::{Instant, sleep_until, timeout};
 use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 
 use super::{
-    DatagramAdmission, RootCertStore, pinned_video, sim_placement, sim_quic_agent_with_placement,
+    ClientTls, DatagramAdmission, pinned_video, sim_placement, sim_quic_agent_with_placement,
     stage_rtp_source,
 };
 
@@ -83,7 +83,7 @@ pub(in crate::tests) async fn prove_whole_video(
     case: Capture,
     local: IpAddr,
     [source_edge, viewer_edge]: [Endpoint; 2],
-    roots: RootCertStore,
+    roots: ClientTls,
     publisher_token: &str,
     viewer_token: &str,
 ) -> Result<()> {

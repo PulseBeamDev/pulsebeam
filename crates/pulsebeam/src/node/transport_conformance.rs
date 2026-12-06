@@ -623,7 +623,7 @@ async fn witness(
     port: u16,
     candidate: DataWitness,
     migration: Option<&pulsebeam_runtime::rt::MigrationHandle>,
-    native_worker: Option<(&str, noq_proto::rustls::pki_types::CertificateDer<'static>)>,
+    native_worker: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
 ) -> Result<()> {
     let protocol = candidate.protocol();
     let mode = candidate.topic_mode();

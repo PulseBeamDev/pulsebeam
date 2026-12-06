@@ -29,7 +29,6 @@ http-body-util = "0.1"  # Crucial for .collect().await
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1"] }
 libc = "0.2"
-noq-proto = { version = "=1.4.0", default-features = false, features = ["rustls", "aws-lc-rs"] }
 rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs"] }
 openh264.workspace = true
 opus.workspace = true

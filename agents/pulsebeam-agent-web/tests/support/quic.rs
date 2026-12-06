@@ -13,7 +13,7 @@ use agent_core::{
     PublicationIntent, ResourceCommand, ResourceResult, RtpSource, TopicMode, TrackSelector,
     TrackSpec, VideoSubscription,
 };
-use noq_proto::rustls::RootCertStore;
+use pulsebeam_agent_quic::transport::client::ClientTls;
 use pulsebeam_agent_quic::{executor::host::Agent, transport::DatagramAdmission};
 use pulsebeam_core::identity::{ParticipantId, RoomId};
 use pulsebeam_testdata::{QualityAudioSource, QualityVideoLayer, QualityVideoSource};
@@ -83,18 +83,16 @@ pub async fn wait_for_fabric_rtp_admissions(address: SocketAddr) -> TestResult<(
 
 #[allow(
     clippy::disallowed_types,
-    reason = "rustls and Noq own shared immutable TLS state"
+    reason = "rustls owns shared immutable HTTPS configuration"
 )]
 fn quic_endpoint() -> TestResult<(
     QuicEndpoint,
     std::net::TcpListener,
     tokio_rustls::TlsAcceptor,
-    pulsebeam_agent_quic::transport::ServerConfig,
+    pulsebeam::node::NativeQuicTls,
 )> {
-    use noq_proto::rustls::{
-        self, pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider,
-    };
-    use std::{num::NonZeroUsize, sync::Arc};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use std::sync::Arc;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -106,14 +104,10 @@ fn quic_endpoint() -> TestResult<(
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_single_cert(vec![certificate.clone()], key())?;
-    let quic = pulsebeam_agent_quic::transport::server_config(
-        vec![certificate.clone()],
-        key(),
-        Arc::new(DefaultTimeProvider),
-        Arc::new(noq_proto::StdSystemTime),
-        NonZeroUsize::MIN,
-    )
-    .map_err(|error| format!("browser fixture QUIC TLS: {error:?}"))?;
+    let quic = pulsebeam::node::NativeQuicTls::from_der(
+        [&certificate],
+        &identity.signing_key.serialize_der(),
+    )?;
     Ok((
         QuicEndpoint {
             https: format!("https://localhost:{}", listener.local_addr()?.port()),
@@ -154,8 +148,7 @@ pub async fn witness(
     let room = RoomId::new(ROOM)?;
     let browser_token = mint_development_token(&room, &ParticipantId::new(BROWSER)?, expiry)?;
     let native_token = mint_development_token(&room, &ParticipantId::new(NATIVE)?, expiry)?;
-    let mut roots = RootCertStore::empty();
-    roots.add(endpoint.certificate.clone().into())?;
+    let roots = ClientTls::from_der([&endpoint.certificate])?;
     let mut agent = Agent::new(
         AgentConfig {
             endpoint: endpoint.https.clone(),

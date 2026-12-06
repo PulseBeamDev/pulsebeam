@@ -3,17 +3,11 @@
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
-    num::NonZeroUsize,
     path::PathBuf,
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use noq_proto::rustls::{
-    self, RootCertStore,
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer},
-    time_provider::DefaultTimeProvider,
-};
 use pulsebeam_agent_native::agent_core::{
     AgentCommand, AudioSubscription, ConnectionState, DesiredState, MediaKind, PublicationIntent,
     RtpSource, VideoSubscription,
@@ -29,8 +23,9 @@ use pulsebeam_agent_quic::{
         Opus, Packet, PacketBudget,
         units::{Access, Codec, Event},
     },
-    transport::{self, DatagramAdmission},
+    transport::{self, DatagramAdmission, client::ClientTls},
 };
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use pulsebeam_core::fabric::Profile;
 use pulsebeam_runtime::{
@@ -130,14 +125,14 @@ impl VideoFixture {
 }
 
 pub(super) struct Tls {
-    pub(super) quic: transport::ServerConfig,
+    pub(super) quic: transport::ServerTls,
     pub(super) https: TlsAcceptor,
     pub(super) certificate: CertificateDer<'static>,
 }
 
 #[allow(
     clippy::disallowed_types,
-    reason = "TLS and Noq require shared immutable clock providers"
+    reason = "rustls requires shared immutable HTTPS configuration"
 )]
 pub(super) fn tls() -> Result<Tls> {
     use std::sync::Arc;
@@ -145,14 +140,8 @@ pub(super) fn tls() -> Result<Tls> {
     let identity = rcgen::generate_simple_self_signed(vec![AUTHORITY.into(), "127.0.0.1".into()])?;
     let certificate = identity.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
-    let quic = transport::server_config(
-        vec![certificate.clone()],
-        key.clone_key().into(),
-        Arc::new(DefaultTimeProvider),
-        Arc::new(noq_proto::StdSystemTime),
-        NonZeroUsize::MIN,
-    )
-    .map_err(|error| anyhow!("native TLS identity: {error:?}"))?;
+    let quic =
+        transport::ServerTls::from_der([&certificate], &identity.signing_key.serialize_der())?;
     let https = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -380,8 +369,7 @@ pub(super) async fn witness(
     rtc_probe: impl AsyncFn(&'static [u8]) -> Result<()>,
 ) -> Result<()> {
     let local = Ipv4Addr::LOCALHOST.into();
-    let mut roots = RootCertStore::empty();
-    roots.add(certificate.clone())?;
+    let roots = ClientTls::from_der([&certificate])?;
     let make = |name| -> Result<Agent> {
         Agent::new(config(endpoint, name)?.session, local, roots.clone())
             .and_then(|agent| agent.with_placement_root(certificate.as_ref()))

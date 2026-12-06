@@ -107,6 +107,43 @@ fn disabling_a_binding_abandons_its_incomplete_transfers_without_reopening_ids()
 fn sender_keeps_fixed_offsets_on_backpressure_and_fails_without_replanning() {
     let mut sender = Sender::new(framing(), BINDING);
     let now = Instant::now();
+
+    for (len, expected) in [
+        (1147, SendProgress::Admitted),
+        (1148, SendProgress::Partial),
+    ] {
+        let bytes: Box<[u8]> = vec![7; len].into();
+        let mut receiver = Receiver::new(framing(), BINDING);
+        sender.start(now, bytes.clone()).unwrap();
+        assert_eq!(
+            sender.offer_with(now, |wire| {
+                assert_eq!(wire.len(), 1150);
+                let whole = receiver.receive(now, wire).unwrap();
+                assert_eq!(
+                    whole.as_ref().map(AsRef::as_ref),
+                    (expected == SendProgress::Admitted).then_some(bytes.as_ref())
+                );
+                Ok(())
+            }),
+            Ok(expected)
+        );
+        if sender.is_pending() {
+            assert_eq!(
+                sender.offer_with(now, |wire| {
+                    assert_eq!(wire.len(), 20);
+                    assert_eq!(
+                        receiver.receive(now, wire).unwrap().unwrap().as_ref(),
+                        bytes.as_ref()
+                    );
+                    Ok(())
+                }),
+                Ok(SendProgress::Admitted)
+            );
+        }
+    }
+
+    // Use a fresh binding to assert the initial transfer id below.
+    let mut sender = Sender::new(framing(), BINDING);
     use crate::data_bindings::FabricOffer;
     use pulsebeam_core::fabric::{ExtensionKind, Profile};
     use pulsebeam_proto::state::QuicVideoDd;
@@ -174,11 +211,70 @@ fn sender_keeps_fixed_offsets_on_backpressure_and_fails_without_replanning() {
     );
 }
 
+fn sliced_data_fixture() -> Box<[u8]> {
+    const LEN: usize = 1186;
+    use pulsebeam_core::fabric::{
+        Extension, ExtensionKind, FabricPacket, Header, Profile,
+        packet::{Agreement, Offer},
+    };
+    use pulsebeam_proto::data_record::{Capture, Clock, Record};
+    let desc = [0xdb; 96];
+    let act = [0x24; 16];
+    let extensions = [
+        Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: &desc,
+        },
+        Extension {
+            kind: ExtensionKind::AbsoluteCaptureTime,
+            value: &act,
+        },
+    ];
+    let mut payload = vec![7; LEN - 12 - 116];
+    let fragment = vec![7; payload.len() - 34];
+    let clock = Clock {
+        id: "source",
+        epoch: 1,
+    };
+    let capture = Capture {
+        clock,
+        nanos: -3,
+        uncertainty_ns: Some(17),
+    };
+    let record = Record::new(
+        pulsebeam_proto::data_record::Header {
+            unit_seq: u64::MAX,
+            index: 0,
+            count: 1,
+            unit_len: fragment.len().try_into().unwrap(),
+            capture: Some(capture),
+        },
+        &fragment,
+        Some(clock),
+    )
+    .unwrap();
+    assert_eq!(record.write(&mut payload).unwrap(), payload.len());
+    let header = Header {
+        profile: Profile::Data,
+        marker: true,
+        sequence: u32::MAX,
+        timestamp: 0xcafe_affe,
+    };
+    let packet = FabricPacket::new(header, &extensions, &payload).unwrap();
+    let offer = Offer::current(Profile::Data, 0x000c);
+    let mut bytes = vec![0; LEN];
+    assert_eq!(
+        Agreement::negotiate(Profile::Data, offer, offer)
+            .unwrap()
+            .write(&packet, &mut bytes)
+            .unwrap(),
+        LEN
+    );
+    bytes.into_boxed_slice()
+}
+
 #[test]
 fn a_lost_tail_expires_at_the_original_deadline_and_the_next_transfer_completes() {
-    use super::super::tests::{SLICED_DATA_FIXTURE_BYTES, canonical_fixture};
-    use pulsebeam_core::fabric::Profile;
-
     let now = Instant::now();
     let mut sender = Sender::new(framing(), BINDING);
     let mut receiver = Receiver::new(framing(), BINDING);
@@ -196,7 +292,7 @@ fn a_lost_tail_expires_at_the_original_deadline_and_the_next_transfer_completes(
         }
         std::mem::take(&mut frames).try_into().unwrap()
     };
-    let packet = canonical_fixture(Profile::Data, SLICED_DATA_FIXTURE_BYTES);
+    let packet = sliced_data_fixture();
     let [head, tail]: [Vec<u8>; 2] = send(now, packet.clone());
     assert_eq!(receiver.receive(now, &head), Ok(None));
     let deadline = now.checked_add(LIFETIME).unwrap();

@@ -1,20 +1,13 @@
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU64},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "Noq and rustls require immutable shared configuration"
-)]
-use std::sync::Arc;
-
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use noq_proto::rustls;
-use pulsebeam::node::{IceTcpConfig, NodeBuilder};
+use pulsebeam::node::{IceTcpConfig, NativeQuicTls, NodeBuilder};
 use pulsebeam_agent_quic::{
     data_bindings::{FabricBinding, FabricOffer},
     fabric::{
@@ -22,16 +15,16 @@ use pulsebeam_agent_quic::{
         packet::{BASE_BYTES, MAX_PACKET_BYTES},
     },
     frame::{Frame, Kind, Phase},
+    quiche_driver::Submission,
     records::{Admit, Renew, RenewResult},
     transport::{
         self, DatagramAdmission, NativeDatagram,
         client::{
-            ClientTransport,
+            ClientTls, ClientTransport,
             admission::{Admission, ClientAdmission},
         },
-        control::{ControlStream, Read, Write},
+        control::{ControlFrames, Read, Write},
         framing::{Receiver, SendProgress, Sender},
-        socket::{Egress, Flush},
     },
 };
 use pulsebeam_core::auth::{
@@ -45,7 +38,6 @@ use pulsebeam_runtime::{
     sync::CancellationToken,
     time::Instant,
 };
-use rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LEGACY_FABRIC_OFFER: FabricOffer = FabricOffer::decode([1, 1, 0, 1, 0x03, 0xfc]);
@@ -53,20 +45,15 @@ const LEGACY_FABRIC_OFFER: FabricOffer = FabricOffer::decode([1, 1, 0, 1, 0x03, 
 struct Client {
     transport: ClientTransport,
     socket: pulsebeam_udp::UdpSocket,
-    out: Egress,
     data_wire: Option<FabricBinding>,
     data_senders: BTreeMap<NonZeroU16, Sender>,
     data_receivers: BTreeMap<NonZeroU16, Receiver>,
 }
 
 impl Client {
-    #[allow(
-        clippy::disallowed_types,
-        reason = "rustls requires a shared immutable time provider"
-    )]
     async fn new(
         edge: SocketAddr,
-        roots: RootCertStore,
+        roots: ClientTls,
         placement: &pulsebeam_agent_core::placement::Placement,
     ) -> Result<Self> {
         ensure!(
@@ -76,16 +63,18 @@ impl Client {
         let socket = transport::socket::bind(SocketAddr::new(edge.ip(), 0))
             .await?
             .activate()?;
-        let mut config = transport::client_config(roots, Arc::new(DefaultTimeProvider))
-            .map_err(|e| anyhow::anyhow!("client configuration: {e:?}"))?;
-        transport::routing::set_initial_destination(&mut config, placement.initial_dcid);
-        let transport =
-            ClientTransport::connect(Instant::now().into_std(), config, edge, "edge.example")
-                .map_err(|e| anyhow::anyhow!("client start: {e:?}"))?;
+        let transport = ClientTransport::connect(
+            Instant::now().into_std(),
+            &roots,
+            socket.local_addr(),
+            edge,
+            "edge.example",
+            placement.initial_dcid,
+        )
+        .map_err(|e| anyhow::anyhow!("client start: {e:?}"))?;
         Ok(Self {
             transport,
             socket,
-            out: Egress::default(),
             data_wire: None,
             data_senders: BTreeMap::new(),
             data_receivers: BTreeMap::new(),
@@ -95,25 +84,38 @@ impl Client {
     async fn progress(&mut self) -> Result<()> {
         let now = Instant::now().into_std();
         let local = self.socket.local_addr();
-        let mut more = false;
-        self.out.stage(local, |out| {
-            let (packet, pending) = self.transport.poll(now, out);
-            more = pending;
-            packet
-        })?;
-        match self.out.flush(&mut self.socket)? {
-            Flush::PathMtu => anyhow::bail!("fixture path MTU"),
-            Flush::Blocked => {
+        self.transport.service_timer(now);
+        self.transport.prepare_output(now, local, |_| true)?;
+        let submitted = self.transport.connection().submit_output(
+            now,
+            |_| true,
+            |packet| {
+                let report = self.socket.try_send_one(
+                    packet.to,
+                    packet.payload,
+                    Some(packet.from.ip()),
+                    false,
+                );
+                let receipt = match (report.accepted, report.stop) {
+                    (1, _) => Submission::Submitted,
+                    (0, Some(pulsebeam_udp::SendStop::Blocked)) => Submission::Blocked,
+                    _ => Submission::Failed,
+                };
+                (receipt, receipt)
+            },
+        );
+        match submitted {
+            Some(Submission::Blocked) => {
                 self.socket.writable().await?;
                 return Ok(());
             }
-            Flush::Sent => return Ok(()),
-            Flush::Empty if more => return Ok(()),
-            Flush::Empty => {}
+            Some(Submission::Submitted) => return Ok(()),
+            Some(receipt) => anyhow::bail!("fixture QUIC submission: {receipt:?}"),
+            None => {}
         }
         let deadline = self
             .transport
-            .deadline()
+            .deadline(now)
             .map(Instant::from_std)
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         pulsebeam_runtime::select! {
@@ -123,7 +125,13 @@ impl Client {
         match self.socket.try_recv_batch() {
             Ok(batch) => {
                 for item in batch.iter() {
-                    self.transport.receive(Instant::now().into_std(), item);
+                    self.transport.receive(
+                        Instant::now().into_std(),
+                        item.received_at.wall,
+                        item.payload,
+                        item.source,
+                        item.destination,
+                    );
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -132,7 +140,7 @@ impl Client {
         Ok(())
     }
 
-    async fn admit(&mut self, admit: Admit<'_>) -> Result<(Admission, ControlStream)> {
+    async fn admit(&mut self, admit: Admit<'_>) -> Result<(Admission, ControlFrames)> {
         let mut admission =
             ClientAdmission::new(&admit, (Instant::now() + Duration::from_secs(5)).into_std())
                 .map_err(|error| anyhow::anyhow!("invalid admission: {error:?}"))?;
@@ -150,7 +158,7 @@ impl Client {
 
     async fn send(
         &mut self,
-        control: &mut ControlStream,
+        control: &mut ControlFrames,
         kind: Kind,
         body: &[u8],
         phase: Phase,
@@ -238,9 +246,9 @@ impl Client {
                 .data_receivers
                 .entry(binding)
                 .or_insert_with(|| Receiver::new(selected.framing, binding));
-            let result = transport::read_native_datagram(
-                self.transport.connection(),
-                |datagram| -> Result<Option<bool>> {
+            let result = self
+                .transport
+                .read_native_datagram(|datagram| -> Result<Option<bool>> {
                     let NativeDatagram::Packet {
                         binding: actual,
                         wire,
@@ -266,8 +274,7 @@ impl Client {
                         "DATA marker mismatch"
                     );
                     Ok(Some(matches_payload(packet.payload())))
-                },
-            );
+                });
             match result {
                 Some(Ok(Ok(Some(matched)))) => {
                     ensure!(matched, "unexpected DATA payload");
@@ -282,7 +289,7 @@ impl Client {
 
     async fn receive(
         &mut self,
-        control: &mut ControlStream,
+        control: &mut ControlFrames,
         wanted: Kind,
         phase: Phase,
     ) -> Result<Frame> {
@@ -820,7 +827,7 @@ fn quic_data_proposal(delivery: DataV1Delivery) -> Result<Vec<u8>> {
 
 async fn prepare_subscription(
     client: &mut Client,
-    control: &mut ControlStream,
+    control: &mut ControlFrames,
     delivery: DataV1Delivery,
     source: (&str, &str),
 ) -> Result<(u64, pulsebeam_proto::state::DataV1ReceiverOffer)> {
@@ -982,7 +989,7 @@ async fn drive_until<T>(
 
 async fn receive_control_record<R: pulsebeam_proto::data_control::Record>(
     client: &mut Client,
-    control: &mut ControlStream,
+    control: &mut ControlFrames,
     owned: u64,
     binding: R::Binding,
 ) -> Result<R> {
@@ -1025,9 +1032,9 @@ fn subscriber_control_frame(
 
 async fn confirm_reliable_delivery(
     subscriber: &mut Client,
-    subscriber_control: &mut ControlStream,
+    subscriber_control: &mut ControlFrames,
     publisher: &mut Client,
-    publisher_control: &mut ControlStream,
+    publisher_control: &mut ControlFrames,
     installed: (u64, pulsebeam_proto::state::DataV1ReceiverOffer),
     missing_fragment: &[u8],
 ) -> Result<()> {
@@ -1135,12 +1142,12 @@ async fn confirm_reliable_delivery(
 async fn open_subscriber(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     credential: &str,
     delivery: DataV1Delivery,
 ) -> Result<(
     Client,
-    ControlStream,
+    ControlFrames,
     (u64, pulsebeam_proto::state::DataV1ReceiverOffer),
 )> {
     let placement = issue(address, credential, None).await?;
@@ -1163,9 +1170,9 @@ async fn open_subscriber(
 
 async fn reject_reliable_expectation(
     subscriber: &mut Client,
-    subscriber_control: &mut ControlStream,
+    subscriber_control: &mut ControlFrames,
     publisher: &mut Client,
-    publisher_control: &mut ControlStream,
+    publisher_control: &mut ControlFrames,
     installed: (u64, pulsebeam_proto::state::DataV1ReceiverOffer),
 ) -> Result<()> {
     use pulsebeam_proto::data_control::{
@@ -1247,7 +1254,7 @@ async fn sim_placement(
 fn sim_quic_agent(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     token: &str,
 ) -> Result<pulsebeam_agent_quic::executor::host::Agent> {
     sim_quic_agent_with_placement(address, edge.ip(), edge, roots, token, sim_placement)
@@ -1257,7 +1264,7 @@ fn sim_quic_agent_with_placement<F, Fut>(
     address: SocketAddr,
     local: std::net::IpAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     token: &str,
     placement: F,
 ) -> Result<pulsebeam_agent_quic::executor::host::Agent>
@@ -1284,7 +1291,7 @@ where
 async fn data_record_dd_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     publisher_token: &str,
     subscriber_token: &str,
 ) -> Result<()> {
@@ -1385,7 +1392,7 @@ async fn data_record_dd_exchange(
 async fn mixed_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     sctp_host: std::net::IpAddr,
     sctp_token: &str,
     quic_token: &str,
@@ -1649,7 +1656,7 @@ async fn mixed_exchange(
 async fn failed_path_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     token: &str,
 ) -> Result<()> {
     use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
@@ -1821,7 +1828,7 @@ async fn failed_path_exchange(
 async fn prepare_agent_opus_publisher(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     publisher_token: &str,
 ) -> Result<(pulsebeam_agent_quic::executor::host::Agent, String)> {
     use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
@@ -1863,7 +1870,7 @@ async fn prepare_agent_opus_publisher(
 async fn opus_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     publisher_token: &str,
     receiver_token: &str,
     rebind: bool,
@@ -2340,7 +2347,7 @@ async fn paced_timed_rtp(
 async fn mixed_opus_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     rtc_host: std::net::IpAddr,
     quic_token: &str,
     rtc_token: &str,
@@ -2681,7 +2688,7 @@ fn pinned_video(publication_id: String) -> pulsebeam_agent_core::VideoSubscripti
 async fn mixed_h264_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     rtc_host: std::net::IpAddr,
     quic_token: &str,
     rtc_token: &str,
@@ -3158,7 +3165,7 @@ const SCREEN_TRACK: &str = "screen";
 async fn connect_screen(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     token: &str,
 ) -> Result<(pulsebeam_agent_quic::executor::host::Agent, String)> {
     use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
@@ -3632,22 +3639,11 @@ enum Scenario {
     },
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "Noq and rustls require shared immutable configuration and clocks"
-)]
-pub(super) fn sim_quic_tls() -> Result<(transport::ServerConfig, RootCertStore)> {
+pub(super) fn sim_quic_tls() -> Result<(NativeQuicTls, ClientTls)> {
     let identity = rcgen::generate_simple_self_signed(vec!["edge.example".to_owned()])?;
-    let mut roots = RootCertStore::empty();
-    roots.add(identity.cert.der().clone())?;
-    let tls = transport::server_config(
-        vec![identity.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
-        Arc::new(DefaultTimeProvider),
-        Arc::new(noq_proto::StdSystemTime),
-        NonZeroUsize::new(64).context("incoming limit")?,
-    )
-    .map_err(|e| anyhow::anyhow!("server TLS configuration: {e:?}"))?;
+    let roots = ClientTls::from_der([identity.cert.der()])?;
+    let tls =
+        NativeQuicTls::from_der([identity.cert.der()], &identity.signing_key.serialize_der())?;
     Ok((tls, roots))
 }
 

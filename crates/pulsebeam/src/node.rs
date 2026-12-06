@@ -53,6 +53,7 @@ type SteeringFactory =
     Box<dyn FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send>;
 
 pub use crate::ice_tcp::Limits as IceTcpLimits;
+pub use pulsebeam_agent_quic::transport::ServerTls as NativeQuicTls;
 
 /// Media TCP is independent of HTTP signaling and metrics listeners.
 #[derive(Clone, Debug)]
@@ -66,7 +67,7 @@ pub enum IceTcpConfig {
 
 struct NativeQuic {
     host: String,
-    tls: pulsebeam_agent_quic::transport::ServerConfig,
+    tls: NativeQuicTls,
 }
 
 /// The generation and media pin of an enrolled node on a simulated authenticated lane.
@@ -377,11 +378,7 @@ impl NodeBuilder {
     }
 
     /// Serve authenticated native QUIC on the RTC UDP port using this DNS authority and TLS identity.
-    pub fn with_native_quic(
-        mut self,
-        host: String,
-        tls: pulsebeam_agent_quic::transport::ServerConfig,
-    ) -> Self {
+    pub fn with_native_quic(mut self, host: String, tls: NativeQuicTls) -> Self {
         self.native_quic = Some(NativeQuic { host, tls });
         self
     }
@@ -975,7 +972,7 @@ impl NodeBuilder {
             let initial_global_clock = initial_global_clock.clone();
             let quic = quic_tls.as_ref().map(|tls| -> Result<_> {
                 let shard = u16::try_from(shard_id.index()).context("QUIC shard index exceeds CID prefix")?;
-                pulsebeam_agent_quic::transport::ingress::Ingress::on_shard(tls.clone(), shard)
+                pulsebeam_agent_quic::transport::ingress::Ingress::on_shard(tls.listener_config()?, shard, clock_origin.into_std())
                     .context("configuring shard QUIC endpoint")
             }).transpose()?;
             let controller = controller_command_tx.clone();

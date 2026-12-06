@@ -1,7 +1,6 @@
-use std::{num::NonZeroUsize, sync::Arc, time::SystemTime};
+use std::{num::NonZeroUsize, time::SystemTime};
 
 use pulsebeam_core::{auth::AuthorizationExpiry, identity::RoomId};
-use rustls::{pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider};
 
 use super::*;
 use crate::{
@@ -13,21 +12,16 @@ use crate::{
     shard_update::new_shard_update,
 };
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "the Noq and rustls configuration APIs take shared clock providers"
-)]
-fn ingress(shard: u16) -> Ingress {
+fn ingress(shard: u16, now: Instant) -> Ingress {
     let cert = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
-    let config = pulsebeam_agent_quic::transport::server_config(
-        vec![cert.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        Arc::new(DefaultTimeProvider),
-        Arc::new(noq_proto::StdSystemTime),
-        NonZeroUsize::MIN,
+    let config = pulsebeam_agent_quic::transport::ServerTls::from_der(
+        [cert.cert.der()],
+        &cert.signing_key.serialize_der(),
     )
+    .unwrap()
+    .listener_config()
     .unwrap();
-    Ingress::on_shard(config, shard).unwrap()
+    Ingress::on_shard(config, shard, now.into_std()).unwrap()
 }
 
 #[test]
@@ -43,7 +37,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         updates,
     );
     let (commands, _rx) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(ingress(0), commands);
+    let mut quic = QuicShard::new(ingress(0, now), commands);
     let (ready, _ready_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let participant = ParticipantId::new("owner").unwrap();
     let scope = ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into();
@@ -54,8 +48,8 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     let live_serial = NonZeroU64::new(2).unwrap();
     let old_connection = ConnectionId::from_bytes([1; 16]);
     let live_connection = ConnectionId::from_bytes([2; 16]);
-    let old_handle = ConnectionHandle(0);
-    let live_handle = ConnectionHandle(1);
+    let old_handle: ConnectionHandle = 1;
+    let live_handle: ConnectionHandle = 2;
     let grant = QuicGrant {
         expiry: AuthorizationExpiry::from_unix_seconds(100),
         revision: 1,
@@ -107,7 +101,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     );
     assert!(live_control.wake_endpoint());
 
-    // A delayed close for the old Noq handle runs after its route slot has
+    // A delayed close for the old association runs after its route slot has
     // been used again. It emits the old identity and must leave the new owner.
     let mut events = VecDeque::new();
     QuicShard::closed(&mut quic.sessions, old_handle, &mut events, &mut core);
@@ -136,7 +130,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     assert!(!quic.native_ready(old_connection));
     assert!(!quic.authorization_result(old_connection, 2, Some(200)));
     assert!(!quic.publication_cutoff_result(old_connection, 1, true));
-    quic.retire(old_connection, old_transport, now);
+    quic.retire(old_connection, old_transport);
     assert!(
         !live_control.wake_endpoint(),
         "old readiness must not consume the live wake"

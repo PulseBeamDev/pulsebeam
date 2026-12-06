@@ -582,15 +582,6 @@ impl Service for ShardWorker {
         let result = metrics::with_local_recorder(&*recorder, || {
             self.observe_health(previous_busy);
             self.tick(at, io.socket())?;
-            if let Some(quic) = &mut self.quic {
-                quic.poll(
-                    self.router.shard_id,
-                    io.socket(),
-                    Instant::now(),
-                    &mut self.shard_event_backlog,
-                    &mut self.core,
-                )?;
-            }
             self.flush_shard_events()
         });
         if let Err(error) = result {
@@ -770,7 +761,6 @@ impl ShardWorker {
         udp_socket: &mut pulsebeam_udp::UdpSocket,
     ) -> std::io::Result<()> {
         let now = self.core.observe_execution_time(at).monotonic;
-        let local = udp_socket.local_addr();
         if let Ok(snapshot) = self.clock_rx.try_recv() {
             self.core.set_global_clock(snapshot);
         }
@@ -859,7 +849,7 @@ impl ShardWorker {
             SHARD_UPDATE_OP_BUDGET,
             |connection, transport| {
                 if let Some(quic) = quic {
-                    quic.retire(connection, transport, now);
+                    quic.retire(connection, transport);
                 }
             },
         ) >= SHARD_UPDATE_OP_BUDGET
@@ -897,7 +887,7 @@ impl ShardWorker {
                     if let Some(quic) = &mut self.quic {
                         #[cfg(feature = "sim")]
                         crate::sim_metrics::record_routing_counter("quic_wrong_ingress_received");
-                        quic.receive(local, datagram.as_received(), now, &mut self.core)?;
+                        quic.receive(datagram.as_received(), now, &mut self.core);
                     }
                 }
                 frame => self
@@ -938,7 +928,7 @@ impl ShardWorker {
                                     },
                                 );
                             } else if let Some(quic) = &mut self.quic {
-                                quic.receive(local, datagram, now, &mut self.core)?;
+                                quic.receive(datagram, now, &mut self.core);
                             }
                         }
                         _ => {}
@@ -960,23 +950,21 @@ impl ShardWorker {
             self.tick_budget_hit("udp");
         }
 
+        // Input can install a transport newer than the turn's input timestamp.
+        let now = Instant::now();
         if self
             .core
-            .poll_and_flush_dirty(udp_socket, SHARD_PARTICIPANT_BUDGET, &self.router)
+            .poll_and_flush_dirty(now, udp_socket, SHARD_PARTICIPANT_BUDGET, &self.router)
             == SHARD_PARTICIPANT_BUDGET
         {
             self.tick_budget_hit("participants");
         }
-        if self
-            .core
-            .flush_stream_buffers(Instant::now(), SHARD_PIPELINE_BUDGET)
-            == SHARD_PIPELINE_BUDGET
-        {
+        if self.core.flush_stream_buffers(now, SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
             self.tick_budget_hit("pipeline");
         }
         if self
             .core
-            .poll_and_flush_dirty(udp_socket, SHARD_PARTICIPANT_BUDGET, &self.router)
+            .poll_and_flush_dirty(now, udp_socket, SHARD_PARTICIPANT_BUDGET, &self.router)
             == SHARD_PARTICIPANT_BUDGET
         {
             self.tick_budget_hit("participants");
@@ -1004,6 +992,15 @@ impl ShardWorker {
                 };
                 self.core.on_tcp_ingress(event);
             }
+        }
+        if let Some(quic) = &mut self.quic {
+            quic.poll(
+                self.router.shard_id,
+                udp_socket,
+                now,
+                &mut self.shard_event_backlog,
+                &mut self.core,
+            )?;
         }
         Ok(())
     }
@@ -1181,7 +1178,7 @@ mod tests {
         }
         let mut short_header = Vec::with_capacity(1 + ROUTED_CID_BYTES + 20);
         short_header.push(0x40);
-        short_header.extend(mint(1));
+        short_header.extend(mint(1).unwrap());
         short_header.extend([0; 20]);
         let rebound = pulsebeam_udp::ReceivedDatagram {
             source: "192.0.2.10:1001".parse().unwrap(),

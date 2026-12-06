@@ -984,12 +984,13 @@ impl ShardCore {
 
     pub(crate) fn poll_and_flush_dirty(
         &mut self,
+        now: Instant,
         udp_socket: &mut pulsebeam_udp::UdpSocket,
         budget: usize,
         router: &impl IngressTransport,
     ) -> usize {
         self.execution
-            .poll_and_flush_dirty(udp_socket, budget, router)
+            .poll_and_flush_dirty(now, udp_socket, budget, router)
     }
 
     pub(crate) fn drain_pending_close(
@@ -4916,14 +4917,11 @@ impl ShardExecution {
 
     pub(crate) fn poll_and_flush_dirty(
         &mut self,
+        now: Instant,
         udp_socket: &mut pulsebeam_udp::UdpSocket,
         budget: usize,
         router: &impl IngressTransport,
     ) -> usize {
-        // Commands and update retirements can create transports after the
-        // worker sampled its turn start. Advance the wheel and RTC from one
-        // fresh wall-time sample at the poll boundary.
-        let now = Instant::now();
         self.fire_timers(now, |destination, frame| {
             router.send_frame(destination, frame);
         });
@@ -5466,7 +5464,10 @@ mod wrong_owner_tests {
             .unwrap();
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
-            assert_eq!(core.poll_and_flush_dirty(&mut udp, 256, &router), 2);
+            assert_eq!(
+                core.poll_and_flush_dirty(wall_now, &mut udp, 256, &router),
+                2
+            );
             let deadline = core.next_timer_deadline().unwrap();
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));

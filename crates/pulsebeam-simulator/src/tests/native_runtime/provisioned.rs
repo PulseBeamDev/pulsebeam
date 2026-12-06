@@ -31,14 +31,14 @@ mod regional;
 
 enum RoutingFixture<'a> {
     Direct,
-    DirectQuic(pulsebeam_agent_quic::transport::ServerConfig),
-    DirectQuicPair(pulsebeam_agent_quic::transport::ServerConfig),
+    DirectQuic(pulsebeam::node::NativeQuicTls),
+    DirectQuicPair(pulsebeam::node::NativeQuicTls),
     StaticTransit {
         shards: usize,
     },
     Regional(
         &'a mut regional::Fixture,
-        Option<pulsebeam_agent_quic::transport::ServerConfig>,
+        Option<pulsebeam::node::NativeQuicTls>,
     ),
 }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     future::Future,
     num::NonZeroU64,
     pin::Pin,
@@ -8,13 +8,11 @@ use std::{
 
 use pulsebeam_agent_quic::{
     data_bindings::FabricOffer,
-    frame::{Kind, Phase},
+    frame::Kind,
     records::{Denial, Lease, Renew, RenewResult, encode_admit_result},
     transport::{
-        close,
         control::{Read, Write},
-        ingress::Ingress,
-        listener::{Association, ConnectionHandle},
+        ingress::{Association, ConnectionHandle, Ingress},
     },
 };
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
@@ -49,7 +47,7 @@ const MAX_PENDING_ADMISSIONS: usize = 64;
 pub(super) struct QuicShard {
     ingress: Ingress,
     controller: mailbox::Sender<ControllerCommand>,
-    sessions: HashMap<ConnectionHandle, Session>,
+    sessions: BTreeMap<ConnectionHandle, Session>,
     next: u64,
 }
 
@@ -147,7 +145,7 @@ impl QuicShard {
         Self {
             ingress,
             controller,
-            sessions: HashMap::new(),
+            sessions: BTreeMap::new(),
             next: 0,
         }
     }
@@ -162,10 +160,7 @@ impl QuicShard {
         };
         if session.installed.is_some()
             || session.reply.is_none()
-            || self
-                .ingress
-                .get(handle)
-                .is_none_or(|peer| peer.connection.is_closed())
+            || self.ingress.get(handle).is_none_or(|peer| peer.is_closed())
         {
             return false;
         }
@@ -173,12 +168,7 @@ impl QuicShard {
         true
     }
 
-    pub fn retire(
-        &mut self,
-        connection: ConnectionId,
-        transport: NodeTransportAddress,
-        now: Instant,
-    ) {
+    pub fn retire(&mut self, connection: ConnectionId, transport: NodeTransportAddress) {
         let handle = self.sessions.iter().find_map(|(&handle, session)| {
             session
                 .installed
@@ -191,9 +181,9 @@ impl QuicShard {
         if let Some(handle) = handle {
             self.sessions.remove(&handle);
             if let Some(peer) = self.ingress.get(handle) {
-                close(&mut peer.connection, now.into_std());
+                peer.close();
             }
-            self.ingress.schedule();
+            self.ingress.schedule(handle);
         }
     }
 
@@ -203,11 +193,11 @@ impl QuicShard {
         revision: u64,
         expiry: Option<i64>,
     ) -> bool {
-        let Some(installed) = self
+        let Some((handle, installed)) = self
             .sessions
-            .values_mut()
-            .filter_map(|s| s.installed.as_mut())
-            .find(|i| i.connection == connection)
+            .iter_mut()
+            .filter_map(|(&handle, session)| Some((handle, session.installed.as_mut()?)))
+            .find(|(_, installed)| installed.connection == connection)
         else {
             return false;
         };
@@ -228,7 +218,7 @@ impl QuicShard {
                 request: renewal.request,
                 accepted,
             });
-            self.ingress.schedule();
+            self.ingress.schedule(handle);
         }
         true
     }
@@ -239,30 +229,30 @@ impl QuicShard {
         reference: u64,
         success: bool,
     ) -> bool {
-        let Some(installed) = self
+        let Some((handle, installed)) = self
             .sessions
-            .values_mut()
-            .filter_map(|session| session.installed.as_mut())
-            .find(|installed| installed.connection == connection)
+            .iter_mut()
+            .filter_map(|(&handle, session)| Some((handle, session.installed.as_mut()?)))
+            .find(|(_, installed)| installed.connection == connection)
         else {
             return false;
         };
         installed.publication_cutoff_result(reference, success);
-        self.ingress.schedule();
+        self.ingress.schedule(handle);
         true
     }
 
     pub fn native_ready(&mut self, connection: ConnectionId) -> bool {
-        let Some(installed) = self
+        let Some((handle, installed)) = self
             .sessions
-            .values()
-            .filter_map(|session| session.installed.as_ref())
-            .find(|installed| installed.connection == connection)
+            .iter()
+            .filter_map(|(&handle, session)| Some((handle, session.installed.as_ref()?)))
+            .find(|(_, installed)| installed.connection == connection)
         else {
             return false;
         };
         installed.handoff.acknowledge_wakeup();
-        self.ingress.schedule();
+        self.ingress.schedule(handle);
         true
     }
 
@@ -278,9 +268,7 @@ impl QuicShard {
 
     pub async fn ready(&mut self) {
         std::future::poll_fn(|cx| {
-            if Self::poll_replies(&mut self.sessions, cx).is_ready() {
-                self.ingress.schedule();
-            }
+            Self::poll_replies(&mut self.sessions, &mut self.ingress, cx);
             if self.ingress.runnable() {
                 Poll::Ready(())
             } else {
@@ -291,45 +279,39 @@ impl QuicShard {
     }
 
     fn poll_replies(
-        sessions: &mut HashMap<ConnectionHandle, Session>,
+        sessions: &mut BTreeMap<ConnectionHandle, Session>,
+        ingress: &mut Ingress,
         cx: &mut Context<'_>,
-    ) -> Poll<()> {
-        let mut ready = false;
-        for session in sessions.values_mut() {
+    ) {
+        for (&handle, session) in sessions {
             if let Some(reply) = session.reply.as_mut()
                 && let Poll::Ready(result) = Pin::new(reply).poll(cx)
             {
                 session.reply = None;
                 session.response = Some(result.unwrap_or(Err(Denial::AttemptUnavailable)));
-                ready = true;
+                ingress.schedule(handle);
             }
-        }
-        if ready {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
         }
     }
 
     pub fn receive(
         &mut self,
-        local: std::net::SocketAddr,
         datagram: pulsebeam_udp::ReceivedDatagram<'_>,
         now: Instant,
         core: &mut super::core::ShardCore,
-    ) -> std::io::Result<()> {
+    ) {
         let sessions = &mut self.sessions;
         self.ingress
-            .receive(local, datagram, now.into_std(), |handle, peer| {
+            .receive(datagram, now.into_std(), |handle, peer| {
                 if let Some(session) = sessions.get_mut(&handle)
                     && session.admitted
                     && let Some(installed) = &mut session.installed
                     && !installed.failed
                     && !installed.handoff.failed()
                 {
-                    installed.receive_datagram(session.serial, &mut peer.connection, now, core);
+                    installed.receive_datagram(session.serial, peer, now, core);
                 }
-            })
+            });
     }
 
     pub fn poll(
@@ -341,36 +323,36 @@ impl QuicShard {
         core: &mut super::core::ShardCore,
     ) -> std::io::Result<()> {
         if core.take_quic_data_ready() {
-            self.ingress.schedule();
+            self.ingress.schedule_all();
         }
         let now_std = now.into_std();
-        let mut commands_pending = false;
         self.ingress.poll(socket, now_std, |handle, peer| {
-            if peer.connection.is_closed() {
+            if peer.is_closed() {
                 Self::closed(&mut self.sessions, handle, events, core);
-                return;
+                return false;
             }
             if let Some(session) = self.sessions.get_mut(&handle) {
                 if !session.poll(peer, now, events, core) {
-                    close(&mut peer.connection, now_std);
+                    peer.close();
                     Self::closed(&mut self.sessions, handle, events, core);
-                } else if let Some(installed) = session.installed.as_mut() {
-                    commands_pending |= session.admitted
-                        && (session.data_runnable || installed.handoff.commands_pending());
+                    return false;
                 }
-                return;
+                return session.admitted
+                    && session.installed.as_mut().is_some_and(|installed| {
+                        session.data_runnable || installed.handoff.commands_pending()
+                    });
             }
             let body = match peer.take_admit(now_std) {
                 Ok(Some(body)) => body,
-                Ok(None) => return,
+                Ok(None) => return false,
                 Err(_) => {
-                    close(&mut peer.connection, now_std);
-                    return;
+                    peer.close();
+                    return false;
                 }
             };
             let Some(serial) = self.next.checked_add(1).and_then(NonZeroU64::new) else {
-                close(&mut peer.connection, now_std);
-                return;
+                peer.close();
+                return false;
             };
             self.next = serial.get();
             let (reply, receive) = oneshot::channel();
@@ -381,8 +363,8 @@ impl QuicShard {
                 reply,
             });
             if self.controller.try_send(command.into()).is_err() {
-                close(&mut peer.connection, now_std);
-                return;
+                peer.close();
+                return false;
             }
             self.sessions.insert(
                 handle,
@@ -396,15 +378,16 @@ impl QuicShard {
                     data_runnable: false,
                 },
             );
+            false
         })?;
-        if core.take_quic_data_ready() || commands_pending {
-            self.ingress.schedule();
+        if core.take_quic_data_ready() {
+            self.ingress.schedule_all();
         }
         Ok(())
     }
 
     fn closed(
-        sessions: &mut HashMap<ConnectionHandle, Session>,
+        sessions: &mut BTreeMap<ConnectionHandle, Session>,
         handle: ConnectionHandle,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
@@ -428,18 +411,16 @@ impl Installed {
     fn receive_datagram(
         &mut self,
         serial: NonZeroU64,
-        connection: &mut pulsebeam_agent_quic::transport::Connection,
+        peer: &mut Association,
         now: Instant,
         core: &mut super::core::ShardCore,
     ) -> bool {
         if self.admissions.len() >= MAX_PENDING_ADMISSIONS {
             return false;
         }
-        let Some(received) =
-            pulsebeam_agent_quic::transport::read_native_datagram(connection, |datagram| {
-                self.ingest_native_datagram(serial, datagram, core, now)
-            })
-        else {
+        let Some(received) = peer.read_native_datagram(|datagram| {
+            self.ingest_native_datagram(serial, datagram, core, now)
+        }) else {
             return false;
         };
         if let Ok(Some(admission)) = received
@@ -459,14 +440,11 @@ impl Session {
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
     ) -> bool {
-        let Some(control) = peer.control.as_mut() else {
-            return false;
-        };
         if let Some(result) = self.response.take() {
             match result {
                 Ok(reply) if self.installed.is_some() => {
-                    if control
-                        .offer(Kind::AdmitResult, reply.as_ref(), Phase::Bootstrap)
+                    if peer
+                        .offer_control(Kind::AdmitResult, reply.as_ref())
                         .is_err()
                     {
                         return false;
@@ -477,10 +455,7 @@ impl Session {
                     let Ok(bytes) = encode_admit_result(Err(denial)) else {
                         return false;
                     };
-                    if control
-                        .offer(Kind::AdmitResult, &bytes, Phase::Bootstrap)
-                        .is_err()
-                    {
+                    if peer.offer_control(Kind::AdmitResult, &bytes).is_err() {
                         return false;
                     }
                     self.denying = true;
@@ -499,9 +474,8 @@ impl Session {
             {
                 return false;
             }
-            self.data_runnable =
-                installed.receive_datagram(self.serial, &mut peer.connection, now, core);
-            let input = control.read(&mut peer.connection, Phase::Admitted, now.into_std());
+            self.data_runnable = installed.receive_datagram(self.serial, peer, now, core);
+            let input = peer.read_control(now.into_std());
             // A single QUIC read can leave another complete frame buffered without a UDP wake.
             self.data_runnable |= matches!(input, Ok(Read::Frame(_)));
             match input {
@@ -564,8 +538,8 @@ impl Session {
                 && let Some(renewal) = installed.renewal.as_mut()
                 && let Some(result) = renewal.result.take()
             {
-                if control
-                    .offer(Kind::RenewResult, &result.encode(), Phase::Admitted)
+                if peer
+                    .offer_control(Kind::RenewResult, &result.encode())
                     .is_err()
                 {
                     return false;
@@ -578,8 +552,8 @@ impl Session {
                 && installed.output.is_none()
                 && let Some(output) = installed.handoff.output()
             {
-                if control
-                    .offer(Kind::ServerState, &output.bytes, Phase::Admitted)
+                if peer
+                    .offer_control(Kind::ServerState, &output.bytes)
                     .is_err()
                 {
                     return false;
@@ -591,10 +565,7 @@ impl Session {
                 && installed.output.is_none()
                 && let Some(frame) = installed.next_data_control(self.serial, core)
             {
-                if control
-                    .offer(Kind::DataControl, &frame, Phase::Admitted)
-                    .is_err()
-                {
+                if peer.offer_control(Kind::DataControl, &frame).is_err() {
                     return false;
                 }
                 installed.data_control_staged = true;
@@ -607,7 +578,7 @@ impl Session {
                 return false;
             }
         }
-        let live = match control.write(&mut peer.connection, now.into_std()) {
+        let live = match peer.write_control(now.into_std()) {
             Ok(Write::Admitted {
                 kind: Kind::AdmitResult,
                 ..
@@ -660,7 +631,7 @@ impl Session {
                 self.data_runnable = true;
                 std::mem::take(&mut installed.data_control_staged)
             }
-            // Let Noq serialize a denial before the admission timeout.
+            // Let QUIC serialize a denial before the admission timeout.
             Ok(
                 Write::Pending
                 | Write::Empty

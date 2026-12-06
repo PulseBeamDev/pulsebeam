@@ -1,8 +1,6 @@
 //! Stateless shard hints in native QUIC destination connection IDs.
 
-use std::time::Duration;
-
-use noq_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid, RandomConnectionIdGenerator};
+use boring::rand::rand_bytes;
 
 use super::{MAX_V1_CID_BYTES, UDP_PAYLOAD_BYTES};
 
@@ -12,27 +10,16 @@ const ROUTED_LENGTH_BYTE: u8 = 20;
 const _: () = assert!(ROUTED_CID_BYTES == ROUTED_LENGTH_BYTE as usize);
 
 /// Mint an Initial destination CID for a placement or an established CID
-/// for the shard's Noq endpoint. The shard prefix is never an admission proof.
-pub fn mint(shard: u16) -> [u8; ROUTED_CID_BYTES] {
-    let random = RandomConnectionIdGenerator::new(ROUTED_CID_BYTES).generate_cid();
+/// for the shard's QUIC endpoint. The shard prefix is never an admission proof.
+pub fn mint(shard: u16) -> Result<[u8; ROUTED_CID_BYTES], boring::error::ErrorStack> {
     let mut bytes = [0; ROUTED_CID_BYTES];
-    bytes.copy_from_slice(&random);
+    rand_bytes(&mut bytes)?;
     let [high, low, ..] = &mut bytes;
     [*high, *low] = shard.to_be_bytes();
-    bytes
+    Ok(bytes)
 }
 
-/// Install the exact destination CID returned by the HTTPS placement.
-#[allow(
-    clippy::disallowed_types,
-    reason = "Noq requires a shared immutable Initial CID provider"
-)]
-pub fn set_initial_destination(config: &mut noq_proto::ClientConfig, cid: [u8; ROUTED_CID_BYTES]) {
-    let cid = ConnectionId::new(&cid);
-    config.initial_dst_cid_provider(std::sync::Arc::new(move || cid));
-}
-
-/// Read only enough of a native QUIC v1 header to select a shard. Noq still
+/// Read only enough of a native QUIC v1 header to select a shard. The QUIC listener still
 /// validates the packet and the application still redeems its placement.
 pub fn destination(payload: &[u8], shard_count: usize) -> Option<u16> {
     if payload.len() > usize::from(UDP_PAYLOAD_BYTES) {
@@ -41,7 +28,7 @@ pub fn destination(payload: &[u8], shard_count: usize) -> Option<u16> {
     let cid = match payload {
         [0x40..=0x7f, body @ ..] => {
             let (cid, protected) = body.split_at_checked(ROUTED_CID_BYTES)?;
-            // Noq requires a four-byte packet-number sample offset plus the AEAD sample.
+            // QUIC requires a four-byte packet-number sample offset plus the AEAD sample.
             if protected.len() < 20 {
                 return None;
             }
@@ -78,29 +65,6 @@ pub fn destination(payload: &[u8], shard_count: usize) -> Option<u16> {
     (usize::from(shard) < shard_count).then_some(shard)
 }
 
-pub(super) struct Generator(pub(super) u16);
-
-impl ConnectionIdGenerator for Generator {
-    fn generate_cid(&mut self) -> ConnectionId {
-        ConnectionId::new(&mint(self.0))
-    }
-
-    fn validate(&self, cid: ConnectionId) -> Result<(), InvalidCid> {
-        if cid.len() != ROUTED_CID_BYTES || cid.first_chunk::<2>() != Some(&self.0.to_be_bytes()) {
-            return Err(InvalidCid);
-        }
-        Ok(())
-    }
-
-    fn cid_len(&self) -> usize {
-        ROUTED_CID_BYTES
-    }
-
-    fn cid_lifetime(&self) -> Option<Duration> {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,7 +72,7 @@ mod tests {
     #[test]
     fn initial_and_rotated_cids_route_without_address_or_association_state() {
         let shard = 257;
-        let placed = mint(shard);
+        let placed = mint(shard).unwrap();
         let mut initial = vec![0xc0, 0, 0, 0, 1, ROUTED_LENGTH_BYTE];
         initial.extend(placed);
         initial.extend([0; 20]);
@@ -124,12 +88,9 @@ mod tests {
             assert_eq!(destination(&malformed, 258), None);
         }
 
-        let mut generator = Generator(shard);
-        let first = generator.generate_cid();
-        let rotated = generator.generate_cid();
+        let first = mint(shard).unwrap();
+        let rotated = mint(shard).unwrap();
         for cid in [first, rotated] {
-            assert!(generator.validate(cid).is_ok());
-            assert!(Generator(shard.saturating_sub(1)).validate(cid).is_err());
             let mut short = vec![0x40];
             short.extend_from_slice(&cid);
             assert_eq!(destination(&short, 258), None);

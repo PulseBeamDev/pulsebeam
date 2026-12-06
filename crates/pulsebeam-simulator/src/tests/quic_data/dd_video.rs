@@ -22,7 +22,7 @@ use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 use crate::tests::common::provenance::{SourceEvent, stamp_event};
 
 use super::{
-    DatagramAdmission, RootCertStore, pinned_video, sim_placement, sim_quic_agent,
+    ClientTls, DatagramAdmission, pinned_video, sim_placement, sim_quic_agent,
     sim_quic_agent_with_placement, stage_rtp_source,
 };
 
@@ -111,7 +111,7 @@ impl Graph {
 pub(super) async fn exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     publisher_token: &str,
     receiver_token: &str,
     target: u32,
@@ -149,7 +149,7 @@ pub(in crate::tests) async fn prove_projected_video(
     graph: Graph,
     local: std::net::IpAddr,
     [source_edge, viewer_edge]: [super::whole_video::Endpoint; 2],
-    roots: RootCertStore,
+    roots: ClientTls,
     publisher_token: &str,
     viewer_token: &str,
 ) -> Result<()> {
@@ -446,7 +446,7 @@ pub(in crate::tests) async fn connect_publisher(
     address: SocketAddr,
     local: std::net::IpAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     publisher_token: &str,
 ) -> Result<(Agent, Publication)> {
     connect_dd_publisher(address, local, edge, roots, publisher_token, Codec::Vp9).await
@@ -456,7 +456,7 @@ pub(in crate::tests) async fn connect_dd_publisher(
     address: SocketAddr,
     local: std::net::IpAddr,
     edge: SocketAddr,
-    roots: RootCertStore,
+    roots: ClientTls,
     publisher_token: &str,
     codec: Codec,
 ) -> Result<(Agent, Publication)> {

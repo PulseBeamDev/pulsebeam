@@ -1554,6 +1554,8 @@ impl ControllerActor {
         let (partition, shard) = self.select_placement(scope, verified.participant_id)?;
         let route =
             u16::try_from(shard.index()).map_err(|_| ControllerError::ServiceUnavailable)?;
+        let initial_dcid = pulsebeam_agent_quic::transport::routing::mint(route)
+            .map_err(|_| ControllerError::ServiceUnavailable)?;
         let now = pulsebeam_runtime::time::Instant::now();
         let connection = scope
             .endpoint(verified.participant_id)
@@ -1611,7 +1613,7 @@ impl ControllerActor {
             host,
             port,
             valid_for_ms: quic_placement::VALID_FOR_MS,
-            initial_dcid: pulsebeam_agent_quic::transport::routing::mint(route),
+            initial_dcid,
         })
     }
 

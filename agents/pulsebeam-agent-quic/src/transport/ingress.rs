@@ -1,156 +1,319 @@
-use std::time::Instant;
-use std::{io, net::SocketAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
+    net::SocketAddr,
+    time::Instant,
+};
 
-use noq_proto::{ConnectionHandle, EcnCodepoint, FourTuple, ServerConfig};
-use pulsebeam_udp::{Ecn, ReceivedDatagram, UdpSocket};
+use pulsebeam_udp::{ReceivedDatagram, SendStop, UdpSocket};
 
-use super::close;
-use super::listener::{Association, Listener};
-use super::socket::{Egress, Flush};
+use crate::{
+    quiche_driver::{Output, ServerConfig, Submission},
+    quiche_edge::{Decision, Route, ServerCid, ServerEdge},
+};
 
-/// Packet execution owned by the caller's logical shard.
-/// Socket registration is managed separately; all protocol and egress state
-/// stays in this value when the shard moves.
+use super::{UDP_PAYLOAD_BYTES, server::ServerAssociation};
+
+const MAX_PRE_ADMISSION: usize = 64;
+const MAX_ASSOCIATIONS: usize = 256;
+const POLL_BUDGET: usize = 32;
+
+pub type ConnectionHandle = u64;
+pub type Association = ServerAssociation;
+
+struct Resident {
+    anchor: ServerCid,
+    peer: Association,
+    queued: bool,
+    deadline: Option<Instant>,
+}
+
+/// Owns socket-side QUIC dispatch and exact association lifetimes. Socket I/O
+/// is supplied by the caller; no UDP loan or output attempt spans a turn.
 pub struct Ingress {
-    listener: Listener,
-    egress: Egress,
-    pending: Option<ConnectionHandle>,
-    scan: usize,
-    stateless_scratch: Vec<u8>,
+    edge: ServerEdge<ConnectionHandle>,
+    config: ServerConfig,
+    peers: BTreeMap<ConnectionHandle, Resident>,
+    ready: VecDeque<ConnectionHandle>,
+    deadlines: BTreeSet<(Instant, ConnectionHandle)>,
+    next: ConnectionHandle,
+    blocked: bool,
+    ingress: u64,
+    replies: VecDeque<StatelessReply>,
+}
+
+struct StatelessReply {
+    route: Route,
+    payload: Box<[u8]>,
 }
 
 impl Ingress {
-    pub fn on_shard(config: ServerConfig, shard: u16) -> Result<Self, noq_proto::ConfigError> {
+    pub fn on_shard(config: ServerConfig, shard: u16, now: Instant) -> io::Result<Self> {
+        let edge = ServerEdge::with_prefix(now, 8 * MAX_ASSOCIATIONS, Some(shard))
+            .map_err(io::Error::other)?;
         Ok(Self {
-            listener: Listener::on_shard(config, shard)?,
-            egress: Egress::default(),
-            pending: None,
-            scan: 0,
-            stateless_scratch: Vec::new(),
+            edge,
+            config,
+            peers: BTreeMap::new(),
+            ready: VecDeque::new(),
+            deadlines: BTreeSet::new(),
+            next: 0,
+            blocked: false,
+            ingress: u64::from(shard),
+            replies: VecDeque::new(),
         })
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.listener.deadline()
+        self.deadlines.first().map(|&(at, _)| at)
     }
 
     pub fn wants_write(&self) -> bool {
-        self.egress.is_pending()
+        self.blocked
     }
 
     pub fn runnable(&self) -> bool {
-        self.scan != 0 && !self.wants_write()
+        !self.blocked && (!self.ready.is_empty() || !self.replies.is_empty())
     }
 
-    /// The owner calls this when a controller command can produce output.
-    pub fn schedule(&mut self) {
-        self.scan = self.listener.association_count();
+    fn enqueue(
+        ready: &mut VecDeque<ConnectionHandle>,
+        handle: ConnectionHandle,
+        peer: &mut Resident,
+    ) {
+        if !peer.queued {
+            peer.queued = true;
+            ready.push_back(handle);
+        }
     }
 
-    pub fn admitted(&mut self, handle: ConnectionHandle) -> bool {
-        self.listener.admitted(handle)
+    pub fn schedule(&mut self, handle: ConnectionHandle) {
+        if let Some(peer) = self.peers.get_mut(&handle) {
+            Self::enqueue(&mut self.ready, handle, peer);
+        }
+    }
+
+    pub fn schedule_all(&mut self) {
+        for (&handle, peer) in &mut self.peers {
+            Self::enqueue(&mut self.ready, handle, peer);
+        }
+    }
+
+    fn arm(
+        deadlines: &mut BTreeSet<(Instant, ConnectionHandle)>,
+        handle: ConnectionHandle,
+        resident: &mut Resident,
+        deadline: Option<Instant>,
+    ) {
+        if resident.deadline == deadline {
+            return;
+        }
+        if let Some(previous) = resident.deadline {
+            deadlines.remove(&(previous, handle));
+        }
+        if let Some(at) = deadline {
+            deadlines.insert((at, handle));
+        }
+        resident.deadline = deadline;
     }
 
     pub fn get(&mut self, handle: ConnectionHandle) -> Option<&mut Association> {
-        self.listener.get(handle)
-    }
-
-    fn flush(&mut self, socket: &mut UdpSocket, now: Instant) -> io::Result<bool> {
-        match self.egress.flush(socket)? {
-            Flush::Blocked => return Ok(false),
-            Flush::PathMtu => {
-                if let Some(handle) = self.pending.take()
-                    && let Some(peer) = self.listener.get(handle)
-                {
-                    close(&mut peer.connection, now);
-                }
-                self.egress.discard();
-                self.schedule();
-            }
-            Flush::Empty | Flush::Sent => {}
-        }
-        self.pending = None;
-        Ok(true)
+        self.peers.get_mut(&handle).map(|r| &mut r.peer)
     }
 
     pub fn receive(
         &mut self,
-        local: SocketAddr,
         item: ReceivedDatagram<'_>,
         now: Instant,
         service: impl FnOnce(ConnectionHandle, &mut Association),
-    ) -> io::Result<()> {
-        let path = FourTuple::new(item.source, Some(item.destination.ip()));
-        // Interleave application DATAGRAM reads with batched socket input. Noq
-        // evicts old DATAGRAMs when its byte window fills, even on a lossless path.
-        let receive = |out: &mut Vec<u8>| {
-            self.listener
-                .receive_then(now, path, ecn(item.ecn), item.payload, out, service)
+    ) {
+        let mut scratch = [0; UDP_PAYLOAD_BYTES as usize];
+        let Some(packet) = scratch.get_mut(..item.payload.len()) else {
+            return;
         };
-        // Stateless replies are best-effort when the single send slot is full.
-        if self.egress.is_pending() {
-            receive(&mut self.stateless_scratch);
-        } else {
-            self.egress.stage(local, receive)?;
+        packet.copy_from_slice(item.payload);
+        let route = Route {
+            ingress: self.ingress,
+            local: item.destination,
+            peer: item.source,
+        };
+        self.edge.reap(now, POLL_BUDGET);
+        let mut reply = [0; UDP_PAYLOAD_BYTES as usize];
+        match self.edge.decide(now, route, packet, &mut reply) {
+            Decision::Drop => {}
+            Decision::Reply { len } => {
+                if self.replies.len() < POLL_BUDGET
+                    && let Some(payload) = reply.get(..len)
+                {
+                    self.replies.push_back(StatelessReply {
+                        route,
+                        payload: Box::from(payload),
+                    });
+                }
+            }
+            Decision::Forward(handle) => {
+                let Some(peer) = self.get(handle) else { return };
+                peer.receive(now, item.received_at.wall, route, packet);
+                if peer.is_admitted() {
+                    service(handle, peer);
+                }
+                self.schedule(handle);
+            }
+            Decision::Admit(proof) => {
+                if self.peers.len() >= MAX_ASSOCIATIONS
+                    || self
+                        .peers
+                        .values()
+                        .filter(|r| !r.peer.is_admitted())
+                        .take(MAX_PRE_ADMISSION)
+                        .count()
+                        >= MAX_PRE_ADMISSION
+                {
+                    return;
+                }
+                let Some(handle) = self.next.checked_add(1) else {
+                    return;
+                };
+                let Ok((anchor, peer)) = Association::admit(
+                    &mut self.edge,
+                    proof,
+                    handle,
+                    &mut self.config,
+                    now,
+                    item.received_at.wall,
+                ) else {
+                    return;
+                };
+                self.next = handle;
+                self.peers.insert(
+                    handle,
+                    Resident {
+                        anchor,
+                        peer,
+                        queued: false,
+                        deadline: None,
+                    },
+                );
+                self.schedule(handle);
+            }
         }
-        self.schedule();
-        Ok(())
     }
 
-    /// A WouldBlock send retains the exact committed packet; further output
-    /// is not pulled into a second queue.
     pub fn poll(
         &mut self,
         socket: &mut UdpSocket,
         now: Instant,
-        service: impl FnMut(ConnectionHandle, &mut Association),
+        mut service: impl FnMut(ConnectionHandle, &mut Association) -> bool,
     ) -> io::Result<()> {
-        if self
-            .listener
-            .deadline()
-            .is_some_and(|deadline| deadline <= now)
-        {
-            self.schedule();
-        }
-        let local = socket.local_addr();
-        if !self.flush(socket, now)? {
-            return Ok(());
-        }
-        self.listener.begin_turn();
-        let mut service = service;
-        let mut generated = false;
-        while self.scan != 0 {
-            let mut visit = None;
-            self.egress.stage(local, |out| {
-                let (handle, tx) = self.listener.poll_one(now, out, &mut service)?;
-                visit = Some(handle);
-                tx
-            })?;
-            let Some(handle) = visit else { break };
-            self.scan = self.scan.saturating_sub(1);
-            if self.egress.is_pending() {
-                generated = true;
-                self.pending = Some(handle);
-                if !self.flush(socket, now)? {
-                    break;
-                }
+        for _ in 0..POLL_BUDGET {
+            let Some((at, handle)) = self.deadlines.first().copied() else {
+                break;
+            };
+            if at > now {
+                break;
+            }
+            self.deadlines.pop_first();
+            if let Some(resident) = self.peers.get_mut(&handle) {
+                resident.deadline = None;
+                Self::enqueue(&mut self.ready, handle, resident);
             }
         }
-        // Drained associations may reduce the number of visits available.
-        if generated {
-            self.schedule();
-        } else {
-            self.scan = self.scan.min(self.listener.association_count());
+        self.blocked = false;
+        for _ in 0..POLL_BUDGET {
+            let Some(reply) = self.replies.pop_front() else {
+                break;
+            };
+            if submit(socket, reply.route.local, reply.route.peer, &reply.payload)?
+                == Submission::Blocked
+            {
+                self.blocked = true;
+                // Stateless retries are regenerated by a fresh Initial if needed.
+                break;
+            }
+        }
+        let budget = POLL_BUDGET.min(self.ready.len());
+        for _ in 0..budget {
+            let Some(handle) = self.ready.pop_front() else {
+                break;
+            };
+            let Some(resident) = self.peers.get_mut(&handle) else {
+                continue;
+            };
+            resident.queued = false;
+            let peer = &mut resident.peer;
+            peer.tick(now);
+            let mut again = service(handle, peer);
+            while let Some(cid) = peer.take_retired_source_id() {
+                self.edge.retire(now, &cid, handle);
+                if resident.anchor.as_quiche() == cid
+                    && let Some(anchor) = peer.source_ids().find_map(|cid| ServerCid::parse(cid))
+                {
+                    resident.anchor = anchor;
+                }
+            }
+            if peer.is_closed() {
+                for cid in peer.source_ids() {
+                    self.edge.retire(now, cid, handle);
+                }
+                Self::arm(&mut self.deadlines, handle, resident, None);
+                self.peers.remove(&handle);
+                continue;
+            }
+            if peer.is_admitted() {
+                for _ in 0..peer.source_id_capacity() {
+                    if peer
+                        .issue_alias(&mut self.edge, resident.anchor, handle)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            if self.blocked {
+                again = true;
+            } else if peer.prepare_output(now).is_err() {
+                peer.retire_output();
+                again = true;
+            } else {
+                again |= matches!(peer.output(now), Output::Invalidated(_));
+                if let Some(result) = peer.submit_output(
+                    now,
+                    |_| true,
+                    |packet| match submit(socket, packet.from, packet.to, packet.payload) {
+                        Ok(receipt) => (receipt, Ok(receipt)),
+                        Err(error) => (Submission::Failed, Err(error)),
+                    },
+                ) {
+                    again = true;
+                    match result? {
+                        Submission::Blocked => self.blocked = true,
+                        Submission::Failed => peer.close(),
+                        _ => (),
+                    }
+                }
+            }
+            let deadline = peer.next_deadline(now);
+            Self::arm(&mut self.deadlines, handle, resident, deadline);
+            if again {
+                Self::enqueue(&mut self.ready, handle, resident);
+            }
         }
         Ok(())
     }
 }
 
-fn ecn(mark: Option<Ecn>) -> Option<EcnCodepoint> {
-    match mark? {
-        Ecn::Ect0 => Some(EcnCodepoint::Ect0),
-        Ecn::Ect1 => Some(EcnCodepoint::Ect1),
-        Ecn::Ce => Some(EcnCodepoint::Ce),
-        Ecn::NotEct => None,
+fn submit(
+    socket: &mut UdpSocket,
+    from: SocketAddr,
+    to: SocketAddr,
+    payload: &[u8],
+) -> io::Result<Submission> {
+    let report = socket.try_send_one(to, payload, Some(from.ip()), false);
+    match (report.accepted, report.stop) {
+        (1, _) => Ok(Submission::Submitted),
+        (0, Some(SendStop::Blocked)) => Ok(Submission::Blocked),
+        (0, Some(ref stop)) if stop.is_path_mtu_error() => Ok(Submission::Failed),
+        (0, Some(SendStop::Error(error))) => Err(error),
+        _ => Err(io::Error::other("UDP did not account for QUIC output")),
     }
 }
