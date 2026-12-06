@@ -9,7 +9,7 @@ use pulsebeam_udp::{Ecn, ReceiveTime, ReceivedDatagram, SendStop, UdpSocket};
 
 use crate::{
     quiche_driver::{Output, ServerConfig, Submission},
-    quiche_edge::{Decision, Route, ServerCid, ServerEdge},
+    quiche_edge::{Decision, Route, ServerCid, ServerEdge, ValidatedInitial},
 };
 
 use super::{UDP_PAYLOAD_BYTES, server::ServerAssociation};
@@ -29,6 +29,11 @@ struct Resident {
     input: VecDeque<Input>,
 }
 
+struct Initial {
+    proof: ValidatedInitial,
+    received_at: ReceiveTime,
+}
+
 struct Input {
     route: Route,
     received_at: ReceiveTime,
@@ -43,6 +48,7 @@ pub struct Ingress {
     edge: ServerEdge<ConnectionHandle>,
     config: ServerConfig,
     peers: BTreeMap<ConnectionHandle, Resident>,
+    initials: BTreeMap<ConnectionHandle, Initial>,
     write_waiters: BTreeSet<ConnectionHandle>,
     next: ConnectionHandle,
     blocked: bool,
@@ -69,6 +75,7 @@ impl Ingress {
             edge,
             config,
             peers: BTreeMap::new(),
+            initials: BTreeMap::new(),
             write_waiters: BTreeSet::new(),
             next: 0,
             blocked: false,
@@ -136,34 +143,30 @@ impl Ingress {
                 Some(handle)
             }
             Decision::Admit(proof) => {
-                if self.peers.len() >= MAX_ASSOCIATIONS
+                let pending = self.initials.len();
+                let remaining = MAX_PRE_ADMISSION.saturating_sub(pending);
+                if self.peers.len().saturating_add(pending) >= MAX_ASSOCIATIONS
                     || self
                         .peers
                         .values()
                         .filter(|r| !r.peer.is_admitted())
-                        .take(MAX_PRE_ADMISSION)
+                        .take(remaining)
                         .count()
-                        >= MAX_PRE_ADMISSION
+                        == remaining
+                    || self
+                        .initials
+                        .values()
+                        .any(|initial| initial.proof.cid() == proof.cid())
                 {
                     return None;
                 }
                 let handle = self.next.checked_add(1)?;
-                let (anchor, peer) = Association::admit(
-                    &mut self.edge,
-                    proof,
-                    handle,
-                    &mut self.config,
-                    now,
-                    item.received_at.wall,
-                )
-                .ok()?;
                 self.next = handle;
-                self.peers.insert(
+                self.initials.insert(
                     handle,
-                    Resident {
-                        anchor,
-                        peer,
-                        input: VecDeque::new(),
+                    Initial {
+                        proof,
+                        received_at: item.received_at,
                     },
                 );
                 Some(handle)
@@ -223,6 +226,26 @@ impl Ingress {
         now: Instant,
         service: impl FnOnce(&mut Association) -> bool,
     ) -> io::Result<Turn> {
+        if let Some(initial) = self.initials.remove(&handle) {
+            let Ok((anchor, peer)) = Association::admit(
+                &mut self.edge,
+                initial.proof,
+                handle,
+                &mut self.config,
+                now,
+                initial.received_at.wall,
+            ) else {
+                return Ok(Turn::default());
+            };
+            self.peers.insert(
+                handle,
+                Resident {
+                    anchor,
+                    peer,
+                    input: VecDeque::new(),
+                },
+            );
+        }
         let Some(resident) = self.peers.get_mut(&handle) else {
             return Ok(Turn::default());
         };

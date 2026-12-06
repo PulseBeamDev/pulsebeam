@@ -87,6 +87,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
     let mut client_receive = Receiver::new(framing, BINDING);
     let mut association = None;
     let mut redemptions = 0;
+    let mut drove_initial = false;
     for (phase, value) in [0x61, 0x62, 0x63].into_iter().enumerate() {
         if phase != 0 {
             let replacement = bind(SocketAddr::new(ip, 0)).await?.activate()?;
@@ -162,8 +163,16 @@ async fn witness(ip: IpAddr) -> Result<()> {
                 let Some((handle, _)) = schedule.pop() else {
                     break;
                 };
+                let first_turn = !drove_initial;
+                if first_turn {
+                    ensure!(
+                        ingress.get(handle).is_none(),
+                        "socket receive drove QUIC Initial"
+                    );
+                }
                 let pending = ingress.receive_pending(handle, now.into_std(), |_| {});
                 let turn = ingress.step(handle, &mut server, now.into_std(), |peer| {
+                    drove_initial = true;
                     if service.is_err() {
                         return false;
                     }
@@ -262,6 +271,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
             .context("retired QUIC association")?;
         ensure!(peer.published_route().peer == local && redemptions == 1);
     }
+    ensure!(drove_initial);
     Ok(())
 }
 

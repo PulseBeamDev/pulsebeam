@@ -61,7 +61,7 @@ impl ServerCid {
 }
 
 #[must_use]
-pub enum Decision<'packet, T> {
+pub enum Decision<T> {
     Drop,
     Forward(T),
     /// Exactly these bytes of the caller's reply buffer may be sent on the
@@ -69,22 +69,26 @@ pub enum Decision<'packet, T> {
     Reply {
         len: usize,
     },
-    Admit(ValidatedInitial<'packet>),
+    Admit(ValidatedInitial),
 }
 
-/// An address proof for this exact datagram and route. Only `ServerEdge::admit`
-/// can consume it to create a driver and register its first CID.
-pub struct ValidatedInitial<'packet> {
-    packet: &'packet mut [u8],
+/// An owned address proof for this exact datagram and route. The edge
+/// revalidates it before creating a driver and registering its first CID.
+pub struct ValidatedInitial {
+    packet: Box<[u8]>,
     route: Route,
     version: u32,
     cid: ServerCid,
     // Revalidate on commit so this decision cannot cross an edge instance or
-    // outlive its proof while queued. Does not retain a second packet copy.
+    // outlive its proof while queued.
     token: Vec<u8>,
 }
 
-impl ValidatedInitial<'_> {
+impl ValidatedInitial {
+    pub(crate) const fn cid(&self) -> ServerCid {
+        self.cid
+    }
+
     pub(crate) const fn route(&self) -> Route {
         self.route
     }
@@ -152,24 +156,24 @@ impl<T: Copy + Eq> ServerEdge<T> {
 
     /// Classify one whole UDP datagram. `reply` is the per-call byte budget;
     /// use an empty buffer to disable replies. No stateless reset is generated.
-    pub fn decide<'packet>(
+    pub fn decide(
         &mut self,
         now: Instant,
         route: Route,
-        packet: &'packet mut [u8],
+        packet: &mut [u8],
         reply: &mut [u8],
-    ) -> Decision<'packet, T> {
+    ) -> Decision<T> {
         self.observe(now);
         self.classify(route, packet, reply)
             .unwrap_or(Decision::Drop)
     }
 
-    fn classify<'packet>(
+    fn classify(
         &mut self,
         route: Route,
-        packet: &'packet mut [u8],
+        packet: &mut [u8],
         reply: &mut [u8],
-    ) -> Option<Decision<'packet, T>> {
+    ) -> Option<Decision<T>> {
         let len = packet.len();
         if len > MTU {
             return None;
@@ -237,7 +241,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
         let token = header.token?;
         self.open_proof(route, header.version, cid, &token)?;
         Some(Decision::Admit(ValidatedInitial {
-            packet,
+            packet: Box::from(packet),
             route,
             version: header.version,
             cid,
@@ -251,7 +255,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
         &mut self,
         now: Instant,
         observed_utc: SystemTime,
-        initial: ValidatedInitial<'_>,
+        initial: ValidatedInitial,
         target: T,
         config: &mut ServerConfig,
     ) -> Result<(ServerCid, ConnectionDriver), EdgeError> {
@@ -262,13 +266,13 @@ impl<T: Copy + Eq> ServerEdge<T> {
         &mut self,
         now: Instant,
         observed_utc: SystemTime,
-        initial: ValidatedInitial<'_>,
+        initial: ValidatedInitial,
         target: T,
         config: &mut ServerConfig,
     ) -> Result<(ServerCid, ConnectionDriver<A>), EdgeError> {
         self.observe(now);
         let ValidatedInitial {
-            packet,
+            mut packet,
             route,
             version,
             cid,
@@ -294,7 +298,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
         )
         .map_err(EdgeError::Quiche)?;
         driver
-            .receive(now, observed_utc, packet, route.peer, route.local)
+            .receive(now, observed_utc, &mut packet, route.peer, route.local)
             .map_err(EdgeError::Quiche)?;
         slot.insert(Alias::Live(Binding {
             target,

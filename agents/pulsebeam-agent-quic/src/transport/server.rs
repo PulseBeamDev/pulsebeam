@@ -78,7 +78,7 @@ impl<A: Copy + Eq> ServerAssociation<A> {
     /// caller; the association owns neither them nor a socket.
     pub fn admit<T: Copy + Eq>(
         edge: &mut ServerEdge<T>,
-        proof: ValidatedInitial<'_>,
+        proof: ValidatedInitial,
         target: T,
         config: &mut ServerConfig,
         now: Instant,
