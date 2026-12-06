@@ -288,7 +288,10 @@ pub enum ControllerCommand {
 pub struct AdmissionCommand(AdmissionAction);
 
 enum AdmissionAction {
-    CheckQuicInitial(ownership::InitialCid, oneshot::Sender<Option<std::time::Instant>>),
+    CheckQuicInitial(
+        ownership::InitialCid,
+        oneshot::Sender<Option<std::time::Instant>>,
+    ),
     RedeemQuic(Box<quic_redeem::Command>),
     BootstrapQuic(Box<quic_redeem::Create>),
     Create(Box<OwnedCreateCommand>),
@@ -5015,14 +5018,19 @@ mod replacement_tests {
         (actor, scope, publisher)
     }
 
-    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn quic_http_replay_attaches_once_and_delete_cancels_unattached_ticket() {
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn quic_bootstrap_replays_attaches_once_and_waits_for_predecessor_cutoff() {
         use pulsebeam_agent_quic::{
             data_bindings::FabricOffer, records::Denial, transport::server::Bootstrap,
         };
         use pulsebeam_proto::native_quic;
 
-        let (mut actor, mut shards) = actor_with_receivers(1);
+        let (mut actor, mut shards) = actor_with_receivers(2);
+        let mut updates = [ShardId::new(0), ShardId::new(1)].map(|shard| {
+            let (writer, updates) = new_shard_update(shard);
+            actor.updates[shard.index()] = writer;
+            updates
+        });
         actor.set_ownership_mode(OwnershipMode::Standalone);
         actor.set_quic_advertisement(QuicAdvertisement {
             endpoints: vec!["127.0.0.1:9443".parse().unwrap()],
@@ -5150,8 +5158,11 @@ mod replacement_tests {
             .unwrap();
         assert!(actor.native_resource_lease(cancelled).is_none());
         assert!(check_initial(&mut actor, unused.initial_dcid).is_none());
-        let shard = ShardId::new(0);
-        let redeem = |actor: &mut ControllerActor, serial, initial, ticket| {
+        let shard = actor
+            .select_placement(scope.into(), auth(&alice).participant_id)
+            .unwrap()
+            .1;
+        let redeem = |actor: &mut ControllerActor, shard, serial, initial, ticket| {
             let (reply, received) = oneshot::channel();
             actor.submit_quic_redeem(
                 quic_redeem::Command {
@@ -5171,7 +5182,9 @@ mod replacement_tests {
             (unused.initial_dcid, unused.attach_ticket),
         ] {
             assert!(matches!(
-                redeem(&mut actor, 1, initial, secret).try_recv().unwrap(),
+                redeem(&mut actor, shard, 1, initial, secret)
+                    .try_recv()
+                    .unwrap(),
                 Err(Denial::AttemptUnavailable)
             ));
         }
@@ -5188,6 +5201,7 @@ mod replacement_tests {
         assert_eq!(actor.core.registry.connections().count(), 0);
         let mut accepted = redeem(
             &mut actor,
+            shard,
             2,
             bootstrap.initial_dcid,
             bootstrap.attach_ticket,
@@ -5195,6 +5209,7 @@ mod replacement_tests {
         assert!(matches!(
             redeem(
                 &mut actor,
+                shard,
                 3,
                 bootstrap.initial_dcid,
                 bootstrap.attach_ticket
@@ -5208,7 +5223,7 @@ mod replacement_tests {
             connection: installed,
             ack,
             ..
-        } = shards[0].try_recv().unwrap()
+        } = shards[shard.index()].try_recv().unwrap()
         else {
             panic!("expected a QUIC install");
         };
@@ -5232,6 +5247,103 @@ mod replacement_tests {
             create(&mut actor, &alice, uuid::Uuid::from_u128(2), request()).unwrap_err(),
             axum::http::StatusCode::CONFLICT
         );
+
+        let participant = auth(&alice).participant_id;
+        let endpoint = EndpointKey {
+            room: scope,
+            participant,
+        };
+        let incumbent = actor
+            .core
+            .registry
+            .get_endpoint(endpoint)
+            .unwrap()
+            .claim
+            .unwrap();
+        let receipt = ownership::receipt::issue_accepted(
+            actor.receipt_trust.as_deref_mut().unwrap(),
+            endpoint,
+            incumbent,
+            unix,
+        )
+        .unwrap();
+        let mut replacement = request();
+        replacement.successor_receipt = Some(receipt.proof);
+        let (next, replacement) =
+            decode(create(&mut actor, &alice, uuid::Uuid::from_u128(3), replacement).unwrap())
+                .await;
+        let destination = actor.select_placement(scope.into(), participant).unwrap().1;
+        let mut attaching = redeem(
+            &mut actor,
+            destination,
+            4,
+            replacement.initial_dcid,
+            replacement.attach_ticket,
+        );
+        actor.flush_command_backlog();
+        let ShardCommand::MaterializeQuic {
+            connection: installed,
+            ack,
+            ..
+        } = shards[destination.index()].try_recv().unwrap()
+        else {
+            panic!("expected QUIC successor install");
+        };
+        assert_eq!(installed, next);
+        assert!(actor.current_incarnation(participant, connection));
+        ack.send(true).unwrap();
+        actor.advance_materializations();
+        if let Some(&(deadline, _)) = actor.native_deadlines.first() {
+            pulsebeam_runtime::time::sleep_until(deadline).await;
+        }
+        actor.service_native_connections();
+        actor.advance_incarnation_cutoffs();
+        assert!(!actor.current_incarnation(participant, next));
+        assert!(matches!(
+            attaching.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Advance the remote writer while leaving the predecessor's physical cutoff outstanding.
+        let other = 1 - shard.index();
+        let mut applied = false;
+        while let Ok(delta) = updates[other].try_recv() {
+            for ack in delta.cutoff_acks {
+                ack.send(()).unwrap();
+                applied = true;
+            }
+        }
+        assert!(applied);
+        pulsebeam_runtime::task::yield_now().await;
+        actor.advance_materializations();
+        assert!(!actor.current_incarnation(participant, next));
+        assert!(matches!(
+            attaching.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let mut applied = false;
+        while let Ok(delta) = updates[shard.index()].try_recv() {
+            for (target, ack) in delta.endpoint_cutoffs {
+                assert_eq!(target, connection);
+                ack.send(()).unwrap();
+                applied = true;
+            }
+        }
+        assert!(applied);
+        let completed = actor.deletion_rx.recv().await.unwrap();
+        actor.release_deletion(completed);
+        actor.advance_materializations();
+        let accepted = attaching.try_recv().unwrap().unwrap();
+        assert_eq!(
+            pulsebeam_agent_quic::records::decode_admit_result(accepted.as_ref())
+                .unwrap()
+                .unwrap()
+                .connection,
+            *next.as_bytes()
+        );
+        assert!(actor.current_incarnation(participant, next));
+        assert!(!actor.current_incarnation(participant, connection));
     }
 
     fn actor_with_shards(shard_count: usize) -> ControllerActor {
