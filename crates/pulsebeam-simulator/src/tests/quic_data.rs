@@ -1439,6 +1439,7 @@ async fn mixed_exchange(
         }))?;
     sctp.join("stage".into())?;
 
+    let sctp_events = (delivery == DataV1Delivery::Reliable).then(|| sctp.events());
     let mut quic = sim_quic_agent(address, edge, quic_token)?;
     let outgoing = TrackSpec::Data {
         track_id: "events".into(),
@@ -1638,6 +1639,76 @@ async fn mixed_exchange(
                 .map_err(|error| anyhow::anyhow!("QUIC Agent receipt: {error:?}"))?;
         }
     }
+    if let Some(events) = sctp_events {
+        use pulsebeam::sim_metrics::{ShardDataFault, arm_shard_data_trace};
+        use pulsebeam_proto::data_record::FRAGMENT_BYTES;
+
+        // Keep a short, distinct tail and do not send any later unit on either source.
+        let tail_payload = |prefix: u8, tail: u8| {
+            let mut payload = vec![prefix; FRAGMENT_BYTES];
+            payload.push(tail);
+            payload
+        };
+        let (_, _, _, initial_outcome) = mixed_sctp_delivery(&events, &mut quic).await?;
+        ensure!(initial_outcome == wire::ReliableDelivery::Confirmed);
+        let payload = tail_payload(0x59, 0xe1);
+        arm_shard_data_trace(ShardDataFault::FinalLiveOffer);
+        quic.send_data(outgoing, payload.clone())?;
+        let received = pulsebeam_runtime::select! {
+            received = receiver.next() => received?,
+            error = async { loop { if let Err(error) = quic.turn().await { break error; } } } => {
+                anyhow::bail!("QUIC tail-loss publisher: {error:?}");
+            },
+        };
+        ensure!(
+            matches!(received, Some(DataEvent::Message { data, participant_id, .. })
+            if data == payload && participant_id == "alice")
+        );
+        'quic_receipt: loop {
+            while let Some(notification) = quic.next_notification() {
+                if let Notification::ReliableData {
+                    track_id,
+                    source,
+                    event:
+                        wire::ReliablePublishEvent::Delivery {
+                            unit_seq,
+                            branch,
+                            outcome,
+                        },
+                    ..
+                } = notification
+                {
+                    ensure!(track_id == "events");
+                    verify_final_fragment_receipt(source, unit_seq, branch, outcome)?;
+                    break 'quic_receipt;
+                }
+            }
+            quic.turn()
+                .await
+                .map_err(|error| anyhow::anyhow!("QUIC tail-loss receipt: {error:?}"))?;
+        }
+
+        let payload = tail_payload(0xf5, 0x9c);
+        arm_shard_data_trace(ShardDataFault::FinalLiveOffer);
+        sender.send(payload.clone(), None).await?;
+        loop {
+            if let ResourceResult::Event { event: Some(event) } =
+                quic.resource(ResourceCommand::ReadData { owner })?
+            {
+                ensure!(
+                    matches!(event, DataEvent::Message { data, participant_id, .. }
+                    if data == payload && participant_id == "sctp-peer")
+                );
+                break;
+            }
+            quic.turn()
+                .await
+                .map_err(|error| anyhow::anyhow!("QUIC tail-loss receiver: {error:?}"))?;
+        }
+        let (source, unit_seq, branch, outcome) = mixed_sctp_delivery(&events, &mut quic).await?;
+        verify_final_fragment_receipt(source, unit_seq, branch, outcome)?;
+        events.close().await;
+    }
     sctp.close().await?;
     if std::env::var_os("PULSEBEAM_AUTHOR_DATA_V1").is_some() {
         let sample = serde_json::json!({
@@ -1653,6 +1724,49 @@ async fn mixed_exchange(
         });
         eprintln!("[simulation-generated] data-v1 {sample}");
     }
+    Ok(())
+}
+
+async fn mixed_sctp_delivery(
+    events: &pulsebeam_agent_native::ffi::EventStream,
+    quic: &mut pulsebeam_agent_quic::executor::host::Agent,
+) -> Result<(u64, u64, u64, pulsebeam_agent_core::ffi::ReliableDelivery)> {
+    use pulsebeam_agent_core::ffi::ReliablePublishEvent;
+    pulsebeam_runtime::select! {
+        result = async {
+            loop {
+                let (source, event) = super::native_runtime::next_reliable_sdk_event(events, "return").await?;
+                if let ReliablePublishEvent::Delivery { unit_seq, branch, outcome } = event {
+                    break Ok((source, unit_seq, branch, outcome));
+                }
+            }
+        } => result,
+        error = async { loop { if let Err(error) = quic.turn().await { break error; } } } => {
+            anyhow::bail!("QUIC receipt sender: {error:?}");
+        },
+    }
+}
+
+fn verify_final_fragment_receipt(
+    source: u64,
+    unit_seq: u64,
+    branch: u64,
+    outcome: pulsebeam_agent_core::ffi::ReliableDelivery,
+) -> Result<()> {
+    let mut trace = pulsebeam::sim_metrics::take_shard_data_trace().context("tail-loss trace")?;
+    trace.live.sort_unstable_by_key(|fragment| fragment.index);
+    ensure!(
+        matches!(trace.live.as_slice(), [first, tail]
+        if first.unit_seq == unit_seq && tail.unit_seq == unit_seq
+            && (first.index, first.count) == (0, 2) && (tail.index, tail.count) == (1, 2)
+            && trace.dropped == Some(*tail) && trace.repaired.as_slice() == [*tail]),
+        "only the final fragment should be lost and repaired: {trace:?}"
+    );
+    ensure!(
+        outcome == pulsebeam_agent_core::ffi::ReliableDelivery::Confirmed
+            && trace.accepted_receipt == Some((source, unit_seq, branch)),
+        "expected exact SDK assembly receipt, got {outcome:?} for ({source}, {unit_seq}, {branch}): {trace:?}"
+    );
     Ok(())
 }
 

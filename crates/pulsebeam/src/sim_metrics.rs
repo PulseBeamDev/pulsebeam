@@ -315,6 +315,7 @@ pub enum ShardDataFault {
     #[default]
     None,
     FirstLiveOffer,
+    FinalLiveOffer,
     FirstReceipt,
     BindingCutoff,
     ReceiptExpiry,
@@ -369,13 +370,16 @@ pub(crate) fn drop_shard_data_offer(record: &[u8]) -> bool {
             return false;
         };
         trace.live.push(fragment);
-        if matches!(
-            trace.fault,
+        let drop = match trace.fault {
             ShardDataFault::FirstLiveOffer
-                | ShardDataFault::BindingCutoff
-                | ShardDataFault::LateJoin
-        ) && trace.dropped.is_none()
-        {
+            | ShardDataFault::BindingCutoff
+            | ShardDataFault::LateJoin => true,
+            ShardDataFault::FinalLiveOffer => {
+                fragment.count > 1 && fragment.index + 1 == fragment.count
+            }
+            _ => false,
+        };
+        if drop && trace.dropped.is_none() {
             trace.dropped = Some(fragment);
             true
         } else {
