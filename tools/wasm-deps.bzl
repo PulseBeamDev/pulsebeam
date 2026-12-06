@@ -21,6 +21,7 @@ WASM_DEPS = {
         "@wasm_crates//:serde",
         "@wasm_crates//:serde_json",
         "@wasm_crates//:thiserror",
+        "@wasm_crates//:url",
         "@wasm_crates//:uniffi"
     ],
     "crates/pulsebeam-proto": [

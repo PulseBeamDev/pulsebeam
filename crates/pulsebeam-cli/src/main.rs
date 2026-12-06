@@ -503,7 +503,10 @@ async fn spawn_agent(ctx: AgentContext, room_name: String, duration: Duration) -
         slot: "v0".into(),
         source: source.clone(),
     }];
-    let agent = Agent::spawn(config, Host::new(Box::new(reqwest::Client::new()))).await?;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let agent = Agent::spawn(config, Host::new(Box::new(http))).await?;
     let camera = agent.create_video_input(source).await?;
     let microphone = agent.create_audio_input().await?;
     let camera_owner = agent.video("camera".into())?.publish(Default::default())?;

@@ -1540,6 +1540,7 @@ mod tests {
             actor.event(HostEvent::Http(HttpEvent::Response {
                 operation,
                 response: HttpResponse {
+                    effective_uri: None,
                     status: 200,
                     headers: vec![],
                     body: br#"{"owner":"opaque-test-proof"}"#.to_vec(),
@@ -1559,6 +1560,7 @@ mod tests {
             actor.event(HostEvent::Http(HttpEvent::Response {
                 operation,
                 response: HttpResponse {
+                    effective_uri: None,
                     status: 201,
                     headers: vec![HttpHeader {
                         name: "location".into(),

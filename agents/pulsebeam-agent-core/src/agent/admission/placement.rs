@@ -272,6 +272,7 @@ mod tests {
             matches!(effect, HttpEffect::Request { operation: actual, generation: Some(current), .. } if current == generation && actual == operation)
         );
         let response = HttpResponse {
+            effective_uri: None,
             status: 200,
             headers: Vec::new(),
             body: br#"{"profile":"pulsebeam-rt-v1","owner":"owner","initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","authority":{"host":"edge.example","port":443},"valid_for_ms":2000}"#.to_vec(),
@@ -293,6 +294,7 @@ mod tests {
     fn placement_response_requires_bounded_proof_tls_authority_and_lease() {
         let response = |profile, owner, host, port: u32, valid_for_ms: u64| {
             HttpResponse {
+            effective_uri: None,
             status: 200,
             headers: Vec::new(),
             body: serde_json::to_vec(&serde_json::json!({"profile": profile, "owner": owner, "initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA", "authority": {"host": host, "port": port}, "valid_for_ms": valid_for_ms})).unwrap(),

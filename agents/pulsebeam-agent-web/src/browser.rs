@@ -16,10 +16,10 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     AbortController, Event, Headers, MediaStreamTrack, MessageEvent, Request, RequestInit,
-    Response, RtcBundlePolicy, RtcConfiguration, RtcDataChannel, RtcDataChannelInit,
-    RtcDataChannelState, RtcDataChannelType, RtcPeerConnection, RtcPeerConnectionState,
-    RtcRtpSender, RtcRtpTransceiver, RtcRtpTransceiverDirection, RtcRtpTransceiverInit, RtcSdpType,
-    RtcSessionDescriptionInit, RtcTrackEvent,
+    RequestRedirect, Response, RtcBundlePolicy, RtcConfiguration, RtcDataChannel,
+    RtcDataChannelInit, RtcDataChannelState, RtcDataChannelType, RtcPeerConnection,
+    RtcPeerConnectionState, RtcRtpSender, RtcRtpTransceiver, RtcRtpTransceiverDirection,
+    RtcRtpTransceiverInit, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
 };
 
 use crate::engine::{
@@ -2808,6 +2808,7 @@ fn browser_request(
         HttpMethod::Delete => "DELETE",
     };
     init.set_method(method);
+    init.set_redirect(RequestRedirect::Error);
     init.set_signal(Some(&controller.signal()));
     if !request.body.is_empty() {
         let body = Uint8Array::from(request.body.as_slice());
@@ -2832,7 +2833,7 @@ async fn fetch(request: Request) -> Result<HttpResponse, String> {
         .dyn_into()
         .map_err(|value| format!("fetch returned a non-Response value: {}", js_message(value)))?;
     let mut headers = Vec::new();
-    for name in ["location", "content-type", "etag"] {
+    for name in ["location", "content-type", "etag", "retry-after"] {
         if let Some(value) = response.headers().get(name).map_err(js_message)? {
             headers.push(HttpHeader {
                 name: name.to_owned(),
@@ -2844,6 +2845,7 @@ async fn fetch(request: Request) -> Result<HttpResponse, String> {
         .await
         .map_err(js_message)?;
     Ok(HttpResponse {
+        effective_uri: Some(response.url()),
         status: response.status(),
         headers,
         body: Uint8Array::new(&body).to_vec(),

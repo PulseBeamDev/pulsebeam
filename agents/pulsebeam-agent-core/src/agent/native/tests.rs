@@ -1394,6 +1394,7 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: retry_operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 412,
                 headers: vec![HttpHeader {
                     name: "ETag".into(),
@@ -1418,6 +1419,7 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![HttpHeader {
                     name: "ETag".into(),
@@ -1449,6 +1451,7 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: fresh_operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![HttpHeader {
                     name: "ETag".into(),
@@ -1494,6 +1497,7 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: denied,
             response: HttpResponse {
+                effective_uri: None,
                 status: 403,
                 headers: vec![],
                 body: vec![],
@@ -1533,6 +1537,7 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: uncertain,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![],
                 body: vec![],
@@ -1626,6 +1631,7 @@ fn renewal_retries_original_precondition_and_commits_credentials_only_after_orde
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: recovery,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![HttpHeader {
                     name: "ETag".into(),
@@ -1680,6 +1686,7 @@ fn renewal_response_fences_preserve_issued_and_coalesce_unsent_credentials() {
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation,
                 response: HttpResponse {
+                    effective_uri: None,
                     status,
                     headers: etags
                         .into_iter()
@@ -1734,6 +1741,7 @@ fn renewal_response_fences_preserve_issued_and_coalesce_unsent_credentials() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 412,
                 headers: vec![HttpHeader {
                     name: "ETag".into(),

@@ -436,16 +436,7 @@ impl AgentConfig {
         while self.endpoint.ends_with('/') {
             let _ = self.endpoint.pop();
         }
-        let authority = self
-            .endpoint
-            .strip_prefix("http://")
-            .or_else(|| self.endpoint.strip_prefix("https://"))
-            .and_then(|rest| rest.split('/').next());
-        if authority.is_none_or(str::is_empty)
-            || self.endpoint.chars().any(char::is_whitespace)
-            || self.endpoint.contains('?')
-            || self.endpoint.contains('#')
-        {
+        if crate::http::signaling_url(&self.endpoint).is_none_or(|url| url.query().is_some()) {
             return Err(ValidationError::Endpoint);
         }
         validate_authorization_token(&self.token)?;

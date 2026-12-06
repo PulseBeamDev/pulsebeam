@@ -146,7 +146,10 @@ fn start_host() -> Result<(Arc<tokio::runtime::Runtime>, Host), ()> {
     let runtime = native_host_runtime()?;
     let client = {
         let _entered = runtime.handle().enter();
-        reqwest::Client::builder().build().map_err(|_| ())?
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| ())?
     };
     Ok((runtime, Host::new(Box::new(client))))
 }

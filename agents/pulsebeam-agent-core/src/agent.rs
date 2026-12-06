@@ -2425,7 +2425,8 @@ impl Agent {
         }
         if let Some(credential) = self.orphaned_creates.remove(&operation) {
             if response.status / 100 == 2
-                && let Ok((candidate, _)) = parse_create_response(&response, credential)
+                && let Ok((candidate, _)) =
+                    parse_create_response(&self.config.endpoint, &response, credential)
             {
                 self.emit_untracked_delete(candidate.resource_uri, candidate.credential.token);
             }
@@ -2482,13 +2483,14 @@ impl Agent {
             }
             return Ok(());
         }
-        let (candidate, answer) = match parse_create_response(&response, credential) {
-            Ok(parsed) => parsed,
-            Err(message) => {
-                self.fail_uncertain_admission(credential_revision, Failure::protocol(message));
-                return Ok(());
-            }
-        };
+        let (candidate, answer) =
+            match parse_create_response(&self.config.endpoint, &response, credential) {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    self.fail_uncertain_admission(credential_revision, Failure::protocol(message));
+                    return Ok(());
+                }
+            };
         if self
             .attempt
             .as_ref()
@@ -4096,12 +4098,14 @@ fn classify_http_failure(status: u16) -> Option<Failure> {
 }
 
 fn parse_create_response(
+    endpoint: &str,
     response: &HttpResponse,
     credential: Credential,
 ) -> Result<(Candidate, String), String> {
     let resource_uri = unique_header(response, "Location")?
         .ok_or_else(|| "create response is missing Location".to_string())?;
-    validate_resource_uri(resource_uri)?;
+    let resource_uri =
+        crate::http::resolve_location(endpoint, response.effective_uri.as_deref(), resource_uri)?;
     const MAX_RESPONSE_BYTES: usize = 1_064_960;
     if response.body.is_empty() || response.body.len() > MAX_RESPONSE_BYTES {
         return Err("create response contains invalid JSON".to_string());
@@ -4131,7 +4135,7 @@ fn parse_create_response(
                 rtp: body.rtp_capabilities,
                 data_delivery,
             },
-            resource_uri: resource_uri.to_string(),
+            resource_uri,
             room_id: body.room_id,
             participant_id: body.participant_id,
         },
@@ -4198,20 +4202,6 @@ fn unique_header<'a>(response: &'a HttpResponse, name: &str) -> Result<Option<&'
         return Err(format!("response {name} header is invalid"));
     }
     Ok(first.map(|header| header.value.as_str()))
-}
-
-fn validate_resource_uri(uri: &str) -> Result<(), String> {
-    let authority = uri
-        .strip_prefix("http://")
-        .or_else(|| uri.strip_prefix("https://"))
-        .and_then(|rest| rest.split(['/', '?', '#']).next());
-    if authority.is_none_or(str::is_empty)
-        || uri.len() > 2048
-        || uri.chars().any(char::is_whitespace)
-    {
-        return Err("response Location is invalid".to_string());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -4349,6 +4339,7 @@ mod response_tests {
 
     fn response(body: serde_json::Value) -> HttpResponse {
         HttpResponse {
+            effective_uri: None,
             status: 201,
             headers: vec![HttpHeader {
                 name: "Location".to_string(),
@@ -4408,6 +4399,7 @@ mod response_tests {
         let answer =
             prefix.to_string() + &line.repeat((NATIVE_SDP_LIMIT - prefix.len()) / line.len());
         let (candidate, parsed_answer) = parse_create_response(
+            "https://elsewhere.test",
             &response(serde_json::json!({
                 "participant_id": "Stage_Participant",
                 "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
@@ -4451,6 +4443,7 @@ mod response_tests {
         });
         let parse = |response: &HttpResponse| {
             parse_create_response(
+                "https://elsewhere.test",
                 response,
                 Credential {
                     token: "request-token".into(),
@@ -4540,6 +4533,15 @@ mod response_tests {
 
         let mut relative_location = response(complete);
         relative_location.headers[0].value = "/api/v1/native/relative".to_string();
+        let (candidate, _) = parse(&relative_location).unwrap();
+        assert_eq!(
+            candidate.resource_uri,
+            "https://elsewhere.test/api/v1/native/relative"
+        );
+        relative_location.headers[0].value = "https://different.test/api/v1/native/relative".into();
+        assert!(parse(&relative_location).is_err());
+        relative_location.headers[0].value = "/api/v1/native/relative".into();
+        relative_location.effective_uri = Some("https://different.test/create".into());
         assert!(parse(&relative_location).is_err());
     }
 }

@@ -36,6 +36,7 @@ web-sys = { version = "0.3.104", features = [
   "MediaStreamTrack",
   "Request",
   "RequestInit",
+  "RequestRedirect",
   "Response",
   "RtcBundlePolicy",
   "RtcConfiguration",

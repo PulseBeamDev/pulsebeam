@@ -277,7 +277,13 @@ async fn production_native_i420(receiver_room: &str) -> Result<()> {
     let endpoint = server.endpoint();
     // This constructor selects ThreadedRuntime, production reqwest and native
     // Linux sockets. No ControlledWorld or simulator clock is present.
-    let http = || reqwest::Client::builder().no_proxy().build().map(Box::new);
+    let http = || {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map(Box::new)
+    };
     let publisher = Agent::spawn(config(&endpoint, "publisher", true)?, Host::new(http()?)).await?;
     let subscriber = Agent::spawn(
         config_in_room(&endpoint, "subscriber", false, receiver_room)?,

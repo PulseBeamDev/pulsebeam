@@ -442,6 +442,7 @@ fn terminal_connection_failure_rejects_a_send_waiting_for_its_first_binding() {
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation,
                 response: HttpResponse {
+                    effective_uri: None,
                     status,
                     headers: vec![],
                     body: vec![],

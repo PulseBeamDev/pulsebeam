@@ -54,9 +54,65 @@ pub enum HttpMethod {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HttpResponse {
+    /// Effective URL if the host did not guarantee a direct response to the request.
+    pub effective_uri: Option<String>,
     pub status: u16,
     pub headers: Vec<HttpHeader>,
     pub body: Vec<u8>,
+}
+
+pub(crate) fn signaling_url(value: &str) -> Option<url::Url> {
+    let authority = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))?
+        .split(['/', '?', '#'])
+        .next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let parsed = url::Url::parse(value).ok()?;
+    (matches!(parsed.scheme(), "https" | "http")
+        && parsed.host().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.fragment().is_none()
+        && !value.contains('\\')
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace()))
+    .then_some(parsed)
+}
+
+pub(crate) fn resolve_location(
+    endpoint: &str,
+    effective_uri: Option<&str>,
+    location: &str,
+) -> Result<String, String> {
+    let invalid = || String::from("response Location is invalid or crosses the signaling origin");
+    let requested = signaling_url(endpoint).ok_or_else(invalid)?;
+    let effective = match effective_uri {
+        Some(uri) => signaling_url(uri).ok_or_else(invalid)?,
+        None => requested.clone(),
+    };
+    if effective.origin() != requested.origin()
+        || location.len() > 2048
+        || location.contains(['\\', '#'])
+        || location
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(invalid());
+    }
+    let target = if location.starts_with('/') && !location.starts_with("//") {
+        effective.join(location).ok()
+    } else {
+        signaling_url(location)
+    }
+    .ok_or_else(invalid)?;
+    if target.origin() != effective.origin() {
+        return Err(invalid());
+    }
+    Ok(target.into())
 }
 
 impl core::fmt::Debug for HttpResponse {

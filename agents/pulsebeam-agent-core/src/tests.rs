@@ -16,7 +16,7 @@ mod native_media;
 mod reconciliation;
 mod room_intent;
 
-const PARTICIPANT_URI: &str = "https://other-origin.test/an%20opaque/path?value=%2Fexact";
+const PARTICIPANT_URI: &str = "https://sfu.test/an%20opaque/path?value=%2Fexact";
 const VIDEO_INTENT_LOG_PREFIX: &str = "desired video subscriptions changed";
 
 #[allow(clippy::disallowed_types)] // The process-global test logger serializes capture across tests.
@@ -107,7 +107,7 @@ fn quic_placement_fences_late_http_and_transport_outcomes() {
         })
     );
     let (generation, operation) = start(&mut agent);
-    let response = HttpResponse { status: 200, headers: vec![], body: br#"{"profile":"pulsebeam-rt-v1","owner":"owner","initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","authority":{"host":"edge.example","port":443},"valid_for_ms":5000}"#.to_vec() };
+    let response = HttpResponse { effective_uri: None, status: 200, headers: vec![], body: br#"{"profile":"pulsebeam-rt-v1","owner":"owner","initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","authority":{"host":"edge.example","port":443},"valid_for_ms":5000}"#.to_vec() };
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: old_operation,
@@ -224,6 +224,7 @@ fn quic_transport_loss_recovers_joined_session_only_with_current_continuation() 
     };
     let response = |owner: &str, port: u16| {
         HttpResponse {
+        effective_uri: None,
         status: 200, headers: vec![], body: serde_json::to_vec(&serde_json::json!({"profile":"pulsebeam-rt-v1","owner":owner,"initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","authority":{"host":"edge.example","port":port},"valid_for_ms":5000})).unwrap(),
     }
     };
@@ -363,6 +364,7 @@ fn configuration_and_http_debug_keep_credentials_and_proofs_private() {
         body: body.clone(),
     };
     let response = HttpResponse {
+        effective_uri: None,
         status: 200,
         headers,
         body: body.clone(),
@@ -741,6 +743,7 @@ fn next_data_record(agent: &mut Agent) -> (OperationId, ChannelId, Vec<u8>) {
 
 pub(crate) fn create_response(participant: &str, _etag: &str, uri: &str) -> HttpResponse {
     HttpResponse {
+        effective_uri: None,
         status: 201,
         headers: vec![HttpHeader {
             name: "location".to_string(),
@@ -823,6 +826,7 @@ fn native_request(agent: &mut Agent, generation: Generation) -> (OperationId, Ht
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation: *operation,
                 response: HttpResponse {
+                    effective_uri: None,
                     status: 200,
                     headers: vec![],
                     body: br#"{"owner":"opaque-test-proof"}"#.to_vec(),
@@ -1035,6 +1039,7 @@ fn disconnected_credential_update_is_used_for_next_http_admission() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 200,
                 headers: vec![],
                 body: br#"{"owner":"opaque-test-proof"}"#.to_vec(),
@@ -1194,6 +1199,7 @@ fn rejected_renewal_preserves_the_committed_credential_and_expiry() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 401,
                 headers: vec![],
                 body: vec![],
@@ -1258,6 +1264,7 @@ fn rejected_renewal_preserves_the_committed_credential_and_expiry() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: delete_operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![],
                 body: vec![],
@@ -1290,6 +1297,7 @@ fn accepted_renewal_commits_the_new_credential_only_on_authorization() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![HttpHeader {
                     name: "ETag".into(),
@@ -1966,6 +1974,7 @@ fn connection_waits_for_every_host_boundary_and_closes_both_resources() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: delete,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![],
                 body: vec![],
@@ -2104,6 +2113,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: retried,
             response: HttpResponse {
+                effective_uri: None,
                 status: 409,
                 headers: vec![],
                 body: vec![],
@@ -2166,6 +2176,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: original,
             response: HttpResponse {
+                effective_uri: None,
                 status: 409,
                 headers: vec![],
                 body: vec![],
@@ -2191,6 +2202,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: replacement,
             response: HttpResponse {
+                effective_uri: None,
                 status: 409,
                 headers: vec![],
                 body: vec![],
@@ -2269,6 +2281,7 @@ fn transport_loss_fences_incumbent_signaling_during_replacement() {
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation,
                 response: HttpResponse {
+                    effective_uri: None,
                     status: 204,
                     headers: vec![HttpHeader {
                         name: "ETag".into(),
@@ -2589,6 +2602,7 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_owner_and_the_same_receip
     let (retry, replay_request) = native_request(&mut agent, first);
     assert_eq!(replay_request, original_request);
     agent.handle(HostEvent::Http(HttpEvent::Response { operation: retry, response: HttpResponse {
+        effective_uri: None,
         status: 410,
         headers: vec![],
         body: serde_json::to_vec(&serde_json::json!({"type": pulsebeam_proto::state::ATTEMPT_UNAVAILABLE_PROBLEM})).unwrap(),
@@ -2618,6 +2632,7 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_owner_and_the_same_receip
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: acquire,
             response: HttpResponse {
+                effective_uri: None,
                 status: 200,
                 headers: vec![],
                 body: br#"{"owner":"replacement-owner"}"#.to_vec(),
@@ -2693,6 +2708,7 @@ fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: update,
             response: HttpResponse {
+                effective_uri: None,
                 status: 410,
                 headers: vec![],
                 body: vec![],
@@ -2839,6 +2855,7 @@ fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![],
                 body: vec![],
@@ -2900,6 +2917,7 @@ fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
                     .handle(HostEvent::Http(HttpEvent::Response {
                         operation,
                         response: HttpResponse {
+                            effective_uri: None,
                             status: 204,
                             headers: vec![],
                             body: vec![],
@@ -2950,6 +2968,7 @@ fn superseded_admission_cancels_recovery_and_ignores_late_completions() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 409,
                 headers: vec![],
                 body: vec![],
@@ -3021,6 +3040,7 @@ fn explicit_connect_retries_terminal_intent_but_not_an_in_flight_attempt() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 401,
                 headers: vec![],
                 body: vec![],
@@ -3190,6 +3210,7 @@ fn admission_denial_is_latched_across_incidental_updates() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 401,
                 headers: vec![],
                 body: vec![],
@@ -4186,6 +4207,7 @@ fn malformed_native_state_is_transactional_and_cancels_a_pending_renewal() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![HttpHeader {
                     name: "ETag".into(),
@@ -4363,6 +4385,7 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: delete,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![],
                 body: vec![],
@@ -5200,6 +5223,7 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
                 .handle(HostEvent::Http(HttpEvent::Response {
                     operation: delete.expect("retire old admission"),
                     response: HttpResponse {
+                        effective_uri: None,
                         status: 204,
                         headers: vec![],
                         body: vec![],
@@ -6305,6 +6329,7 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: renewal,
             response: HttpResponse {
+                effective_uri: None,
                 status: 204,
                 headers: vec![HttpHeader {
                     name: "ETag".into(),

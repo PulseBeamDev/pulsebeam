@@ -2441,6 +2441,10 @@ async fn execute_signaling_http(
         .map_err(|_| "signaling HTTP request timed out".to_string())?
         .map_err(|error| error.to_string())?;
     Ok(agent_core::HttpResponse {
+        effective_uri: response
+            .extensions()
+            .get::<pulsebeam_core::net::EffectiveUri>()
+            .map(|uri| uri.0.clone()),
         status: response.status().as_u16(),
         headers: response
             .headers()

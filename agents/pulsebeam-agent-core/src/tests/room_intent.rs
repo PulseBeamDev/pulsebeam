@@ -74,6 +74,7 @@ fn join_validates_before_mutation_and_retries_a_settled_denial_once() {
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 403,
                 headers: vec![],
                 body: vec![],
@@ -154,6 +155,7 @@ fn credential_admission_denial_retries_only_new_intent_and_preserves_its_scope()
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation: denied,
                 response: HttpResponse {
+                    effective_uri: None,
                     status,
                     headers: vec![],
                     body: vec![],
@@ -254,6 +256,7 @@ fn credential_admission_denial_retries_only_new_intent_and_preserves_its_scope()
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation: denied,
                 response: HttpResponse {
+                    effective_uri: None,
                     status,
                     headers: vec![],
                     body: vec![],
@@ -274,6 +277,7 @@ fn credential_admission_denial_retries_only_new_intent_and_preserves_its_scope()
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
             response: HttpResponse {
+                effective_uri: None,
                 status: 403,
                 headers: vec![],
                 body: vec![],
@@ -630,6 +634,7 @@ fn unsuccessful_admission_evaluates_only_its_captured_credential_and_cannot_enab
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation,
                 response: HttpResponse {
+                    effective_uri: None,
                     status,
                     headers: vec![HttpHeader {
                         name: "Location".into(),

@@ -433,6 +433,7 @@ fn renewal_failure_tracks_credential_and_room_without_releasing_the_session() {
             .handle(HostEvent::Http(HttpEvent::Response {
                 operation,
                 response: HttpResponse {
+                    effective_uri: None,
                     status: 403,
                     headers: Vec::new(),
                     body: b"untrusted server denial".to_vec(),

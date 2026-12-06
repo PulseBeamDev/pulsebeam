@@ -341,6 +341,7 @@ async fn issue(
     );
     let result =
         pulsebeam_agent_core::placement::Placement::decode(&pulsebeam_agent_core::HttpResponse {
+            effective_uri: None,
             status: 200,
             headers: vec![],
             body: body.as_bytes().to_vec(),
@@ -1245,6 +1246,7 @@ async fn sim_placement(
         .ok()?;
     let (parts, body) = response.into_parts();
     Some(HttpResponse {
+        effective_uri: None,
         status: parts.status.as_u16(),
         headers: Vec::new(),
         body,
