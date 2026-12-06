@@ -533,7 +533,21 @@ impl ControllerActor {
                             .is_some_and(|entry| fact.claim <= entry.owner.rank)
                     })
                 {
-                    install.push((track, network));
+                    // A newly observed exact WAN replica does not end the
+                    // published source or its installed receiver bindings.
+                    let ingress = self
+                        .lifecycle
+                        .ingress_peer(endpoint.room, track.id())
+                        .filter(|&current| {
+                            current != network
+                                && self.links.as_ref().is_some_and(|links| {
+                                    links.is_wan_peer(current) && links.is_wan_peer(network)
+                                })
+                                && self.peer_ownership.network_fact(current, endpoint, now)
+                                    == Some(fact)
+                        })
+                        .unwrap_or(network);
+                    install.push((track, ingress));
                 }
             }
         }
