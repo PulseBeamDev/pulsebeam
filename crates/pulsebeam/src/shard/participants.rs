@@ -141,6 +141,7 @@ struct QuicOwner {
     ingress: NodeTransportAddress,
     association: NonZeroU64,
     grant: QuicGrant,
+    queued_dirty: bool,
     data_receivers: BTreeMap<FabricLocalBranch, SubscriberLease>,
     data_control: VecDeque<(SubscriberLease, SubscriberRecord)>,
     publisher_control: VecDeque<(FabricSourceHandle, PublisherRecord)>,
@@ -163,6 +164,7 @@ pub(crate) struct ParticipantRegistry {
     /// shard's real-time media thread.
     participants: SlotMap<ParticipantHandle, Box<ShardOwner>>,
     index: ParticipantIndex,
+    quic_ready: VecDeque<ParticipantHandle>,
     demuxer: Demuxer,
     pending_close: VecDeque<(NodeTransportAddress, Vec<SocketAddr>)>,
 }
@@ -179,6 +181,7 @@ impl ParticipantRegistry {
             max_gso_segments,
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
+            quic_ready: VecDeque::new(),
             demuxer: Demuxer::for_node(0, 0, shard_count),
             pending_close: VecDeque::new(),
         }
@@ -233,6 +236,7 @@ impl ParticipantRegistry {
                 ingress,
                 association,
                 grant,
+                queued_dirty: false,
                 data_receivers: BTreeMap::new(),
                 data_control: VecDeque::new(),
                 publisher_control: VecDeque::new(),
@@ -254,6 +258,30 @@ impl ParticipantRegistry {
             self.participants.get(handle).map(Box::as_ref),
             Some(ShardOwner::Quic(_))
         )
+    }
+
+    pub(super) fn wake_quic(&mut self, handle: ParticipantHandle) -> bool {
+        let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
+        else {
+            return false;
+        };
+        if !owner.queued_dirty {
+            owner.queued_dirty = true;
+            self.quic_ready.push_back(handle);
+        }
+        true
+    }
+
+    pub(super) fn next_ready_quic(&mut self) -> Option<NonZeroU64> {
+        while let Some(handle) = self.quic_ready.pop_front() {
+            if let Some(ShardOwner::Quic(owner)) =
+                self.participants.get_mut(handle).map(Box::as_mut)
+            {
+                owner.queued_dirty = false;
+                return Some(owner.association);
+            }
+        }
+        None
     }
 
     pub(super) fn bind_quic_data_receiver(
@@ -304,7 +332,7 @@ impl ParticipantRegistry {
             return false;
         }
         owner.data_control.push_back((lease, record));
-        true
+        self.wake_quic(handle)
     }
 
     pub(super) fn pop_quic_subscriber_control(
@@ -332,7 +360,7 @@ impl ParticipantRegistry {
             return false;
         }
         owner.publisher_control.push_back((source, record));
-        true
+        self.wake_quic(handle)
     }
 
     pub(super) fn pop_quic_publisher_control(
@@ -364,7 +392,7 @@ impl ParticipantRegistry {
             return false;
         }
         pending.push_back((source, ssrc, now));
-        true
+        self.wake_quic(handle)
     }
 
     pub(super) fn pop_quic_publisher_refresh(

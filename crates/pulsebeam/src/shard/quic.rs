@@ -48,7 +48,6 @@ pub(super) struct QuicShard {
     ingress: Ingress,
     controller: mailbox::Sender<ControllerCommand>,
     sessions: BTreeMap<ConnectionHandle, Session>,
-    next: u64,
 }
 
 struct Session {
@@ -146,7 +145,6 @@ impl QuicShard {
             ingress,
             controller,
             sessions: BTreeMap::new(),
-            next: 0,
         }
     }
 
@@ -322,8 +320,8 @@ impl QuicShard {
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
     ) -> std::io::Result<()> {
-        if core.take_quic_data_ready() {
-            self.ingress.schedule_all();
+        while let Some(handle) = core.next_ready_quic() {
+            self.ingress.schedule(handle.get());
         }
         let now_std = now.into_std();
         self.ingress.poll(socket, now_std, |handle, peer| {
@@ -350,11 +348,10 @@ impl QuicShard {
                     return false;
                 }
             };
-            let Some(serial) = self.next.checked_add(1).and_then(NonZeroU64::new) else {
+            let Some(serial) = NonZeroU64::new(handle) else {
                 peer.close();
                 return false;
             };
-            self.next = serial.get();
             let (reply, receive) = oneshot::channel();
             let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
                 shard,
@@ -380,8 +377,8 @@ impl QuicShard {
             );
             false
         })?;
-        if core.take_quic_data_ready() {
-            self.ingress.schedule_all();
+        while let Some(handle) = core.next_ready_quic() {
+            self.ingress.schedule(handle.get());
         }
         Ok(())
     }

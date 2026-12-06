@@ -93,12 +93,6 @@ impl Ingress {
         }
     }
 
-    pub fn schedule_all(&mut self) {
-        for (&handle, peer) in &mut self.peers {
-            Self::enqueue(&mut self.ready, handle, peer);
-        }
-    }
-
     fn arm(
         deadlines: &mut BTreeSet<(Instant, ConnectionHandle)>,
         handle: ConnectionHandle,

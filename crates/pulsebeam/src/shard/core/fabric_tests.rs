@@ -1677,7 +1677,8 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
     };
     let status = pulsebeam_proto::data_control::RepairStatus::HandedOff;
     execution.report_fabric_repair(other, lease, request, status);
-    assert!(execution.quic_data_ready);
+    assert_eq!(execution.registry.next_ready_quic(), NonZeroU64::new(2));
+    assert_eq!(execution.registry.next_ready_quic(), None);
     assert_eq!(
         execution.registry.pop_quic_subscriber_control(other),
         Some((lease, lease.repair_outcome(request, status)))
@@ -1701,6 +1702,8 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
         execution.registry.pop_quic_subscriber_control(other),
         Some((lease, record))
     );
+    assert_eq!(execution.registry.next_ready_quic(), NonZeroU64::new(2));
+    assert_eq!(execution.registry.next_ready_quic(), None);
     execution.registry.unbind_quic_data_receiver(other, branch);
     assert!(
         execution
