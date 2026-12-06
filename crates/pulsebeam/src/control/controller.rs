@@ -291,6 +291,7 @@ enum AdmissionAction {
     Issue(Box<IssueOwnershipCommand>),
     IssueQuic(Box<IssueQuicCommand>),
     RedeemQuic(Box<quic_redeem::Command>),
+    BootstrapQuic(Box<quic_redeem::Create>),
     Create(Box<OwnedCreateCommand>),
 }
 
@@ -335,6 +336,10 @@ impl std::fmt::Debug for AdmissionCommand {
 impl AdmissionCommand {
     pub(crate) fn redeem_quic(command: quic_redeem::Command) -> Self {
         Self(AdmissionAction::RedeemQuic(Box::new(command)))
+    }
+
+    pub(crate) fn bootstrap_quic(command: quic_redeem::Create) -> Self {
+        Self(AdmissionAction::BootstrapQuic(Box::new(command)))
     }
 
     pub(crate) fn issue(
@@ -554,6 +559,7 @@ struct PendingMaterialization {
     answer: String,
     whep_bindings: super::sdp::MediaTracks<(ProjectRoomKey, crate::entity::PublicationKey)>,
     owned: Option<OwnedMaterialization>,
+    bootstrap_deadline: Option<Instant>,
 }
 
 struct OwnedMaterialization {
@@ -632,7 +638,7 @@ impl RtcAdmissionProjection<'_> {
 
 enum AdmissionProjection<'a> {
     Rtc(RtcAdmissionProjection<'a>),
-    Quic,
+    Quic(pulsebeam_agent_quic::data_bindings::FabricOffer),
 }
 
 enum PreparedAdmission<'a> {
@@ -647,7 +653,7 @@ impl AdmissionProjection<'_> {
     ) -> Result<PreparedAdmission<'a>, OwnedAdmissionError> {
         match self {
             Self::Rtc(projection) => projection.validate(pending).map(PreparedAdmission::Rtc),
-            Self::Quic => {
+            Self::Quic(fabric) => {
                 use pulsebeam_agent_quic::records::{Accepted, encode_admit_result};
                 use pulsebeam_proto::prelude::Message;
                 let capabilities = pending
@@ -657,8 +663,7 @@ impl AdmissionProjection<'_> {
                     .map(Message::encode_to_vec)
                     .unwrap_or_default();
                 let result = Accepted {
-                    fabric: pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT
-                        .with_data_record_dd(),
+                    fabric: *fabric,
                     connection: *pending.connection_id().as_bytes(),
                     participant: pending.participant.as_str(),
                     room: pending.scope.room.as_ref().map(RoomId::as_str),
@@ -827,6 +832,7 @@ pub struct ControllerActor {
     ownership: ownership::Authority,
     quic_placements: quic_placement::Placements,
     quic_authority: Option<(String, u16)>,
+    quic_leaf_pin: Option<[u8; 32]>,
     peer_ownership: ownership::observations::Observations,
     peer_selections: peer_ownership::Selections,
     provisioned_peers: Vec<peer_ownership::provisioned::Peer>,
@@ -920,6 +926,7 @@ impl ControllerActor {
             ownership: ownership::Authority::default(),
             quic_placements: quic_placement::Placements::default(),
             quic_authority: None,
+            quic_leaf_pin: None,
             peer_ownership: peer_ownership::new_observations(),
             peer_selections: peer_ownership::Selections::default(),
             provisioned_peers: Vec::new(),
@@ -948,8 +955,13 @@ impl ControllerActor {
         self.receipt_trust = Some(ownership::receipt::Authority::Local(peer.trust()));
     }
 
-    pub(crate) fn set_quic_authority(&mut self, authority: Option<(String, u16)>) {
+    pub(crate) fn set_quic_authority(
+        &mut self,
+        authority: Option<(String, u16)>,
+        pin: Option<[u8; 32]>,
+    ) {
         self.quic_authority = authority;
+        self.quic_leaf_pin = pin;
     }
 
     pub(crate) fn set_publisher_handoff_store(
@@ -1490,6 +1502,9 @@ impl ControllerActor {
                 }
             }
             AdmissionAction::RedeemQuic(command) => self.submit_quic_redeem(*command, wall_now),
+            AdmissionAction::BootstrapQuic(command) => {
+                self.submit_quic_bootstrap(*command, wall_now);
+            }
             AdmissionAction::Create(command) => {
                 let OwnedCreateCommand {
                     message,
@@ -2069,6 +2084,12 @@ impl ControllerActor {
         {
             return Err(ControllerError::ServiceUnavailable);
         }
+        if pending
+            .bootstrap_deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            return Err(ControllerError::RecoveryUnavailable);
+        }
         let Some(proof) = owned.and_then(|owned| owned.successor_receipt.as_deref()) else {
             return Ok(());
         };
@@ -2165,6 +2186,12 @@ impl ControllerActor {
         };
         if !matches_identity || pending.shard != pending.transport.shard() {
             return Err(ControllerError::ServiceUnavailable);
+        }
+        if pending
+            .bootstrap_deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            return Err(ControllerError::RecoveryUnavailable);
         }
         if pending.owned.is_some()
             && pending
@@ -3203,6 +3230,12 @@ impl ControllerActor {
                 .as_secs(),
         ) {
             return Err(ControllerError::AuthorizationExpired);
+        }
+        if self
+            .ownership
+            .cancel_bootstrap(request.connection_id, Instant::now())
+        {
+            return Ok((0, Vec::new()));
         }
         let pending = self
             .materializations
@@ -4517,6 +4550,7 @@ impl ControllerActor {
             answer,
             whep_bindings,
             owned: None,
+            bootstrap_deadline: None,
         })
     }
 
@@ -5265,6 +5299,207 @@ mod replacement_tests {
         (actor, scope, publisher)
     }
 
+    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+    async fn quic_http_replay_attaches_once_and_delete_cancels_unattached_ticket() {
+        use pulsebeam_agent_quic::{
+            data_bindings::FabricOffer, records::Denial, transport::server::Bootstrap,
+        };
+        use pulsebeam_proto::native_quic;
+
+        let (mut actor, mut shards) = actor_with_receivers(1);
+        actor.set_ownership_mode(OwnershipMode::Standalone);
+        actor.set_quic_authority(Some(("edge.example".into(), 9443)), Some([17; 32]));
+        let wall = SystemTime::now();
+        let unix = wall.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let room = RoomId::new("stage").unwrap();
+        let key = uuid::Uuid::from_u128(1);
+        let scope = ProjectRoomKey::fixture(room);
+        let registry = KeyRegistry::new(
+            scope.project,
+            vec![pulsebeam_core::auth::KeyRegistryEntry {
+                key_id: *pulsebeam_core::auth::DEVELOPMENT_API_KEY_ID,
+                public_key: *pulsebeam_core::auth::DEVELOPMENT_API_PUBLIC_KEY,
+            }],
+        )
+        .unwrap();
+        let issue = |name| {
+            pulsebeam_server::sign_participant_token(
+                &pulsebeam_server::insecure_dev_api_key().unwrap(),
+                &full_grants("stage"),
+                name,
+                unix + 60,
+            )
+            .unwrap()
+            .token
+        };
+        let alice = issue("alice");
+        let bob = issue("bob");
+        let auth = |token: &str| {
+            authenticate_participant_token(&registry, token, unix)
+                .unwrap()
+                .authorize_presence(Some(room))
+                .unwrap()
+        };
+        let create =
+            |actor: &mut ControllerActor, token: &str, key, request: native_quic::Create| {
+                let bytes = serde_json::to_vec(&request).unwrap();
+                let binding = ownership::RequestBinding::for_quic_http(&bytes, token).unwrap();
+                let (reply, mut received) = oneshot::channel();
+                actor.submit_quic_bootstrap(
+                    quic_redeem::Create {
+                        authorization: auth(token),
+                        key,
+                        binding,
+                        base_path: "/api/v1".into(),
+                        request,
+                        reply,
+                    },
+                    wall,
+                );
+                received
+                    .try_recv()
+                    .unwrap()
+                    .map_err(|problem| problem.status())
+            };
+        let request = || native_quic::Create {
+            profile: native_quic::PROFILE.into(),
+            room: Some("stage".into()),
+            fabric: FabricOffer::CURRENT.encode(),
+            successor_receipt: None,
+        };
+        let first = create(&mut actor, &alice, key, request()).unwrap();
+        let lost = first.as_ref().to_vec();
+        drop(first);
+        let replay = create(&mut actor, &alice, key, request()).unwrap();
+        assert_eq!(replay.as_ref(), lost);
+        let mut changed = request();
+        changed.fabric = FabricOffer::CURRENT.with_data_record_dd().encode();
+        assert_eq!(
+            create(&mut actor, &alice, key, changed).unwrap_err(),
+            axum::http::StatusCode::CONFLICT
+        );
+        let decode = |delivery| async {
+            let response = creation::into_response(delivery).unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+            let location = response.headers()["location"].to_str().unwrap();
+            let connection = location
+                .strip_prefix("/api/v1/native/")
+                .unwrap()
+                .parse::<ConnectionId>()
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            (
+                connection,
+                serde_json::from_slice::<native_quic::Bootstrap>(&body).unwrap(),
+            )
+        };
+        let (connection, bootstrap) = decode(replay).await;
+        let (cancelled, unused) = decode(create(&mut actor, &bob, key, request()).unwrap()).await;
+        assert_eq!(bootstrap.leaf_sha256, [17; 32]);
+        assert_eq!(
+            bootstrap.fabric,
+            FabricOffer::CURRENT
+                .select(FabricOffer::CURRENT)
+                .unwrap()
+                .encode()
+        );
+        assert!(actor.core.registry.get_room_shard(&scope).is_none());
+        assert!(actor.native_resource_lease(cancelled).is_some());
+        actor
+            .begin_native_delete(
+                DeleteNative {
+                    authorization: auth(&bob),
+                    connection_id: cancelled,
+                },
+                wall,
+            )
+            .unwrap();
+        assert!(actor.native_resource_lease(cancelled).is_none());
+        let shard = ShardId::new(0);
+        let redeem = |actor: &mut ControllerActor, serial, initial, ticket| {
+            let (reply, received) = oneshot::channel();
+            actor.submit_quic_redeem(
+                quic_redeem::Command {
+                    shard,
+                    association: std::num::NonZeroU64::new(serial).unwrap(),
+                    bootstrap: Bootstrap::Attach { initial, ticket },
+                    reply,
+                },
+                wall,
+            );
+            received
+        };
+        let mut wrong = bootstrap.attach_ticket;
+        wrong[0] ^= 1;
+        for (initial, secret) in [
+            (bootstrap.initial_dcid, wrong),
+            (unused.initial_dcid, unused.attach_ticket),
+        ] {
+            assert!(matches!(
+                redeem(&mut actor, 1, initial, secret).try_recv().unwrap(),
+                Err(Denial::AttemptUnavailable)
+            ));
+        }
+        assert!(
+            actor
+                .preflight_quic_bootstrap(
+                    shard,
+                    bootstrap.initial_dcid,
+                    &bootstrap.attach_ticket,
+                    Instant::now() + Duration::from_secs(11)
+                )
+                .is_err()
+        );
+        assert_eq!(actor.core.registry.connections().count(), 0);
+        let mut accepted = redeem(
+            &mut actor,
+            2,
+            bootstrap.initial_dcid,
+            bootstrap.attach_ticket,
+        );
+        assert!(matches!(
+            redeem(
+                &mut actor,
+                3,
+                bootstrap.initial_dcid,
+                bootstrap.attach_ticket
+            )
+            .try_recv()
+            .unwrap(),
+            Err(Denial::AttemptUnavailable)
+        ));
+        actor.flush_command_backlog();
+        let ShardCommand::MaterializeQuic {
+            connection: installed,
+            ack,
+            ..
+        } = shards[0].try_recv().unwrap()
+        else {
+            panic!("expected a QUIC install");
+        };
+        assert_eq!(installed, connection);
+        assert_eq!(actor.core.registry.connections().count(), 0);
+        ack.send(true).unwrap();
+        actor.advance_materializations();
+        let accepted = accepted.try_recv().unwrap().unwrap();
+        let accepted = pulsebeam_agent_quic::records::decode_admit_result(accepted.as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.connection, *connection.as_bytes());
+        assert_eq!(accepted.fabric.encode(), bootstrap.fabric);
+        assert_eq!(actor.core.registry.connections().count(), 1);
+        assert_eq!(
+            create(&mut actor, &alice, key, request()).unwrap().as_ref(),
+            lost
+        );
+        assert_eq!(
+            create(&mut actor, &alice, uuid::Uuid::from_u128(2), request()).unwrap_err(),
+            axum::http::StatusCode::CONFLICT
+        );
+    }
+
     #[test]
     fn quic_issuance_pins_placement_without_committing_presence() {
         let (mut actor, mut shards) = actor_with_receivers(1);
@@ -5303,7 +5538,7 @@ mod replacement_tests {
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
         let shard = ShardId::new(0);
-        actor.set_quic_authority(Some(("edge.example".to_owned(), 9443)));
+        actor.set_quic_authority(Some(("edge.example".to_owned(), 9443)), None);
         let participant = *principal.participant_id();
         let result = actor
             .issue_quic_placement(principal.clone(), Some(room), None, wall)
@@ -5432,7 +5667,7 @@ mod replacement_tests {
         let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
             shard,
             association: std::num::NonZeroU64::MIN,
-            body: body.clone(),
+            bootstrap: pulsebeam_agent_quic::transport::server::Bootstrap::Legacy(body.clone()),
             reply,
         });
         actor.process_admission(command, wall);
@@ -5447,7 +5682,7 @@ mod replacement_tests {
             AdmissionCommand::redeem_quic(quic_redeem::Command {
                 shard,
                 association: std::num::NonZeroU64::new(2).unwrap(),
-                body,
+                bootstrap: pulsebeam_agent_quic::transport::server::Bootstrap::Legacy(body),
                 reply,
             }),
             wall,
@@ -5491,7 +5726,9 @@ mod replacement_tests {
             AdmissionCommand::redeem_quic(quic_redeem::Command {
                 shard,
                 association,
-                body: attempt.clone(),
+                bootstrap: pulsebeam_agent_quic::transport::server::Bootstrap::Legacy(
+                    attempt.clone(),
+                ),
                 reply,
             }),
             wall,
@@ -5536,7 +5773,7 @@ mod replacement_tests {
             AdmissionCommand::redeem_quic(quic_redeem::Command {
                 shard,
                 association: std::num::NonZeroU64::new(4).unwrap(),
-                body: attempt,
+                bootstrap: pulsebeam_agent_quic::transport::server::Bootstrap::Legacy(attempt),
                 reply,
             }),
             wall,
@@ -5617,6 +5854,7 @@ mod replacement_tests {
                 ownership: ownership::Authority::default(),
                 quic_placements: quic_placement::Placements::default(),
                 quic_authority: None,
+                quic_leaf_pin: None,
                 peer_ownership: peer_ownership::new_observations(),
                 peer_selections: peer_ownership::Selections::default(),
                 provisioned_peers: Vec::new(),
@@ -6460,6 +6698,7 @@ mod replacement_tests {
                     answer: "answer".to_owned(),
                     whep_bindings: Default::default(),
                     owned: None,
+                    bootstrap_deadline: None,
                 },
                 reply: MaterializationReply::Create(reply),
                 ack: receiver,
@@ -6951,6 +7190,7 @@ mod replacement_tests {
                 .into(),
                 answer: "late answer".to_owned(),
                 whep_bindings: Default::default(),
+                bootstrap_deadline: None,
                 owned: Some(OwnedMaterialization {
                     ticket: old_ticket.clone(),
                     image: Vec::new(),
@@ -9488,6 +9728,7 @@ mod replacement_tests {
             answer: "native-answer".to_owned(),
             whep_bindings: Default::default(),
             owned: None,
+            bootstrap_deadline: None,
         };
         let pending_transport = actor
             .core

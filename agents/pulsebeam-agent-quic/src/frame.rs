@@ -29,6 +29,7 @@ pub enum Kind {
     RenewResult = 6,
     Close = 7,
     DataControl = 8,
+    Attach = 9,
 }
 
 impl Kind {
@@ -42,6 +43,7 @@ impl Kind {
             6 => Self::RenewResult,
             7 => Self::Close,
             8 => Self::DataControl,
+            9 => Self::Attach,
             _ => return Err(Error::Kind),
         })
     }
@@ -52,6 +54,7 @@ impl Kind {
         use Phase::{Admitted, Bootstrap};
         let limits = match (self, direction, phase) {
             (Admit, Client, Bootstrap) => 24..=MAX_ADMIT_BODY,
+            (Attach, Client, Bootstrap) => 32..=32,
             (AdmitResult, Server, Bootstrap) => 1..=MAX_ADMIT_RESULT_BODY,
             (ClientState, Client, Admitted) | (ServerState, Server, Admitted) => 1..=MAX_STATE,
             (Renew, Client, Admitted) => 11..=MAX_TOKEN.saturating_add(10),

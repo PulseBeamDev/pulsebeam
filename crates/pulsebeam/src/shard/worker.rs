@@ -169,6 +169,7 @@ pub(crate) enum ShardCommand {
         transport: crate::route::NodeTransportAddress,
         handoff: Box<crate::control::native::handoff::EndpointHandoff>,
         grant: super::participants::QuicGrant,
+        fabric: pulsebeam_agent_quic::data_bindings::FabricOffer,
         scope: crate::entity::ConnectionScope,
         ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
     },
@@ -793,6 +794,7 @@ impl ShardWorker {
                     transport,
                     handoff,
                     grant,
+                    fabric,
                     scope,
                     ack,
                 } => {
@@ -802,6 +804,7 @@ impl ShardWorker {
                         transport,
                         scope,
                         handoff,
+                        fabric,
                     );
                     let accepted = self.quic.as_mut().is_some_and(|quic| {
                         if transport.shard() != self.router.shard_id

@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use hyper::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, LOCATION};
+use hyper::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, LOCATION};
 use pulsebeam_core::auth::VerifiedAuthorization;
 use pulsebeam_proto::state::RtpCapabilities;
 
@@ -141,6 +141,7 @@ pub(crate) enum Error {
 
 enum CreationBody<'a> {
     Native(NativeResponse<'a>),
+    Quic(&'a pulsebeam_proto::native_quic::Bootstrap),
     Sdp(&'a str),
 }
 
@@ -173,6 +174,16 @@ impl<'a> CreationResponse<'a> {
         }
     }
 
+    pub(crate) fn quic(
+        location: &'a HeaderValue,
+        bootstrap: &'a pulsebeam_proto::native_quic::Bootstrap,
+    ) -> Self {
+        Self {
+            location,
+            body: CreationBody::Quic(bootstrap),
+        }
+    }
+
     pub(crate) fn sdp(location: &'a HeaderValue, answer: &'a str) -> Self {
         Self {
             location,
@@ -202,13 +213,16 @@ impl<'a> CreationResponse<'a> {
 
     fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
         writer.write_all(match &self.body {
-            CreationBody::Native(_) => NATIVE_PREFIX,
+            CreationBody::Native(_) | CreationBody::Quic(_) => NATIVE_PREFIX,
             CreationBody::Sdp(_) => SDP_PREFIX,
         })?;
         writer.write_all(self.location.as_bytes())?;
         writer.write_all(SEPARATOR)?;
         match &self.body {
             CreationBody::Native(response) => {
+                serde_json::to_writer(writer, response).map_err(io::Error::other)
+            }
+            CreationBody::Quic(response) => {
                 serde_json::to_writer(writer, response).map_err(io::Error::other)
             }
             CreationBody::Sdp(answer) => writer.write_all(answer.as_bytes()),
@@ -309,6 +323,8 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     if prefix == NATIVE_PREFIX {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // All initial Native grants start at revision 1, including pending QUIC attaches.
+        headers.insert(ETAG, super::grant_etag(1).map_err(|_| Error::InvalidImage)?);
     }
     // The cached byte owner must survive delivery, rather than a compressor copying it into uncharged storage.
     headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));

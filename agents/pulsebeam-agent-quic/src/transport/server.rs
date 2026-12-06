@@ -30,6 +30,15 @@ use super::{
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 const PATH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The first application message after TLS. Neither variant may be logged.
+pub enum Bootstrap {
+    Legacy(Vec<u8>),
+    Attach {
+        initial: [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
+        ticket: [u8; 32],
+    },
+}
+
 #[derive(Debug)]
 pub enum StartError {
     Edge(EdgeError),
@@ -224,9 +233,16 @@ impl<A: Copy + Eq> ServerAssociation<A> {
             })
     }
 
-    /// Return the exact Admit body once, including its credentials; do not log
-    /// it. The controller still authenticates the ticket and authorizes it.
+    // The legacy conformance adapters use this until they bootstrap over HTTPS.
     pub fn take_admit(&mut self, now: Instant) -> Result<Option<Vec<u8>>, AdmitError> {
+        match self.take_bootstrap(now)? {
+            Some(Bootstrap::Legacy(body)) => Ok(Some(body)),
+            None => Ok(None),
+            Some(Bootstrap::Attach { .. }) => Err(AdmitError::Malformed),
+        }
+    }
+
+    pub fn take_bootstrap(&mut self, now: Instant) -> Result<Option<Bootstrap>, AdmitError> {
         if self.admission != Admission::Awaiting {
             return Ok(None);
         }
@@ -253,7 +269,20 @@ impl<A: Copy + Eq> ServerAssociation<A> {
                     .map_err(|_| AdmitError::Malformed)?;
                 self.peer_fabric = Some(admit.fabric);
                 self.admission = Admission::Redeeming;
-                Ok(Some(frame.body))
+                Ok(Some(Bootstrap::Legacy(frame.body)))
+            }
+            Read::Frame(frame) if frame.kind == Kind::Attach => {
+                let initial = self.initial_destination.ok_or(AdmitError::Malformed)?;
+                let ticket = frame
+                    .body
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| AdmitError::Malformed)?;
+                self.admission = Admission::Redeeming;
+                Ok(Some(Bootstrap::Attach {
+                    initial: *initial.as_bytes(),
+                    ticket,
+                }))
             }
             Read::Frame(_) => Err(AdmitError::Malformed),
         }

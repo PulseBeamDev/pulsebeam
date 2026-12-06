@@ -79,3 +79,7 @@ pub mod socket;
 pub use server_tls::ServerTls;
 
 pub mod routing;
+
+pub fn equal_ticket_digest(expected: &[u8; 32], received: &[u8; 32]) -> bool {
+    boring::memcmp::eq(expected, received)
+}

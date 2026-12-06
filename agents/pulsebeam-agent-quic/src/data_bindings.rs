@@ -64,6 +64,20 @@ impl FabricOffer {
         ]
     }
 
+    /// Freeze the association-level intersection. Individual media bindings
+    /// still negotiate the extensions required by their authorized source.
+    pub fn select(self, peer: Self) -> Result<Self, WireError> {
+        let agreement = self.bind(peer, Profile::Data, 0)?.agreement;
+        let revision = agreement.revision();
+        Ok(Self {
+            framing: self.framing,
+            major: self.major,
+            min_revision: revision,
+            max_revision: revision,
+            supported: self.supported & peer.supported,
+        })
+    }
+
     pub const fn supports_directional_video_dd(self, peer: Self) -> bool {
         self.framing == peer.framing
             && self.major == peer.major

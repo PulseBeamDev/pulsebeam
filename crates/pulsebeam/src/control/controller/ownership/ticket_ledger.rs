@@ -27,6 +27,7 @@ pub(crate) struct Record<K, F, R, W> {
 
 pub enum Change<K, F, R, W> {
     Issue(F, R),
+    ReplaceFresh(usize, F),
     Start { key: K, data: W, keep_fresh: [bool; FRESH_PER_PRINCIPAL] },
     Attach(K, usize),
     Detach(K),
@@ -318,6 +319,16 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
                     self.fresh[3] = Some(fresh);
                 } else {
                     return Outcome::Refused;
+                }
+                Outcome::Applied
+            },
+            Change::ReplaceFresh(index, fresh) => {
+                match index {
+                    0 if self.fresh[0].is_some() => self.fresh[0] = Some(fresh),
+                    1 if self.fresh[1].is_some() => self.fresh[1] = Some(fresh),
+                    2 if self.fresh[2].is_some() => self.fresh[2] = Some(fresh),
+                    3 if self.fresh[3].is_some() => self.fresh[3] = Some(fresh),
+                    _ => return Outcome::Refused,
                 }
                 Outcome::Applied
             },

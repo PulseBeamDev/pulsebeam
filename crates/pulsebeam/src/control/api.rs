@@ -1157,6 +1157,7 @@ pub fn router(controller: ControllerSender, cfg: ApiConfig, key_registry: KeyReg
     let api = Router::new()
         .route("/native", post(create_native))
         .route("/native/webrtc", post(create_native_webrtc))
+        .route("/native/quic", post(admission::create_quic))
         .route("/native/admissions", post(issue_native_admission))
         .route(
             "/native/{connection_id}",

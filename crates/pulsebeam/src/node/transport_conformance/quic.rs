@@ -2,7 +2,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::{NonZeroU16, NonZeroU64},
+    num::NonZeroU16,
     time::{Duration, SystemTime},
 };
 
@@ -11,13 +11,14 @@ use pulsebeam_agent_quic::{
     data_bindings::FabricOffer,
     frame::Kind,
     quiche_driver::Submission,
-    records::{Admit, PacketFraming, encode_admit_result},
+    records::{PacketFraming, encode_admit_result},
     transport::{
         NativeDatagram, ServerTls,
         client::{ClientTls, ClientTransport, admission::ClientAdmission},
         control::Write,
         framing::{Receiver, Sender, WHOLE_CAPACITY},
         routing,
+        server::Bootstrap,
         socket::bind,
     },
 };
@@ -69,20 +70,13 @@ async fn witness(ip: IpAddr) -> Result<()> {
         initial_destination,
     )
     .map_err(|error| anyhow!("starting QUIC: {error:?}"))?;
-    let mut admission = Some(
-        ClientAdmission::new(
-            &Admit {
-                fabric: FabricOffer::CURRENT,
-                attempt: NonZeroU64::MIN,
-                room: Some("stage"),
-                owner: "owner",
-                token: "token",
-                successor: None,
-            },
-            (now + Duration::from_secs(5)).into_std(),
-        )
-        .map_err(|error| anyhow!("admit: {error:?}"))?,
-    );
+    let ticket = [0x5a; 32];
+    let mut admission = Some(ClientAdmission::attach(
+        ticket,
+        Some("stage".into()),
+        FabricOffer::CURRENT,
+        (now + Duration::from_secs(5)).into_std(),
+    ));
     let framing = PacketFraming::negotiate(1).map_err(|error| anyhow!("framing: {error:?}"))?;
     let mut upload = Sender::new(framing, BINDING);
     let mut echo = Sender::new(framing, BINDING);
@@ -183,15 +177,12 @@ async fn witness(ip: IpAddr) -> Result<()> {
                     }
                     service = (|| -> Result<()> {
                         if !peer.is_admitted() {
-                            if peer
-                                .take_admit(now.into_std())
-                                .map_err(|error| anyhow!("server admit: {error:?}"))?
-                                .is_some()
+                            if let Some(attach) = peer.take_bootstrap(now.into_std())
+                                .map_err(|error| anyhow!("server attach: {error:?}"))?
                             {
-                                ensure!(
-                                    peer.initial_destination()
-                                        .is_some_and(|cid| *cid.as_bytes() == initial_destination),
-                                    "Retry lost the original HTTPS placement routing hint",
+                                ensure!(matches!(attach, Bootstrap::Attach { initial, ticket: received }
+                                    if initial == initial_destination && received == ticket),
+                                    "attach did not carry the expected ticket on the Retry-validated routing hint",
                                 );
                                 redemptions += 1;
                                 let reply = encode_admit_result(Ok(

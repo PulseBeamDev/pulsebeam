@@ -108,6 +108,7 @@ impl Installed {
         transport: NodeTransportAddress,
         scope: crate::entity::ConnectionScope,
         handoff: Box<EndpointHandoff>,
+        fabric: FabricOffer,
     ) -> Self {
         Self {
             connection,
@@ -117,7 +118,7 @@ impl Installed {
             scope,
             publishers: data::Publishers::default(),
             subscribers: receivers::Subscribers::default(),
-            peer_fabric: None,
+            peer_fabric: Some(fabric),
             output: None,
             admissions: VecDeque::new(),
             data_control_staged: false,
@@ -369,7 +370,7 @@ impl QuicShard {
                         session.data_runnable || installed.handoff.commands_pending()
                     });
             }
-            let body = match peer.take_admit(now_std) {
+            let bootstrap = match peer.take_bootstrap(now_std) {
                 Ok(Some(body)) => body,
                 Ok(None) => return false,
                 Err(_) => {
@@ -385,7 +386,7 @@ impl QuicShard {
             let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
                 shard,
                 association: serial,
-                body,
+                bootstrap,
                 reply,
             });
             if controller.try_send(command.into()).is_err() {
@@ -661,7 +662,6 @@ impl Session {
                 }
                 self.admitted = true;
                 self.installed.as_mut().is_some_and(|installed| {
-                    installed.peer_fabric = peer.peer_fabric();
                     installed.peer_fabric.is_some()
                         && installed.handoff.opened(Opened {
                             channel: CONTROL_CHANNEL,

@@ -63,6 +63,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
             transport,
             scope,
             Box::new(endpoint),
+            pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT,
         );
         installed.renewal = Some(Renewal {
             request: NonZeroU64::MIN,

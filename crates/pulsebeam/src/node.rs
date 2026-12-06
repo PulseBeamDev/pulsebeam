@@ -1037,7 +1037,8 @@ impl NodeBuilder {
             view_writers,
         );
         controller.set_ownership_mode(ownership_mode);
-        controller.set_quic_authority(quic_authority);
+        let quic_pin = quic_tls.as_ref().map(NativeQuicTls::leaf_pin).transpose()?;
+        controller.set_quic_authority(quic_authority, quic_pin);
         if let Some(store) = self.publisher_handoff_store {
             controller.set_publisher_handoff_store(store)?;
         }
