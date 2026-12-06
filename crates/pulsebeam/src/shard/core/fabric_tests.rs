@@ -3184,7 +3184,12 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
             .install_fabric_branch(track, source, receiver, emission)
             .is_none()
     );
-    let subscribe = FabricInterests::fixture(publication_id, Vec::new(), vec![receiver_id]);
+    let mut interests = crate::route::fabric::subscriber::Interests::default();
+    let subscribe = FabricInterests {
+        publication: publication_id,
+        revoke: Vec::new(),
+        subscribe: interests.replace(publication_id, &[receiver_id].into()).opened,
+    };
     execution.apply_fabric_interests(&subscribe);
     assert!(
         execution
@@ -3213,7 +3218,8 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
         execution.runtime.fabric_handoff_owner(original, publisher),
         None
     );
-    subscribe.subscribe[0].close();
+    let revoked = interests.replace(publication_id, &Default::default());
+    assert_eq!(revoked.closed, [receiver_id]);
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, receiver),
         None,

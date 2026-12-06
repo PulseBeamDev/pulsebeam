@@ -689,9 +689,6 @@ impl ShardRuntime {
             return;
         };
         if let Some(track) = self.tracks.remove(handle) {
-            for interest in track.subscriptions {
-                interest.subscriber.close();
-            }
             for &source in track.media.sources() {
                 self.retire_fabric_source(source);
             }
@@ -1814,14 +1811,9 @@ impl ShardRuntime {
     pub(crate) fn retire_fabric_participant(&mut self, participant: ParticipantHandle) {
         self.rtp_subscriptions.remove(&participant);
         for (_, track) in &mut self.tracks {
-            track.subscriptions.retain(|entry| {
-                if entry.destination == participant {
-                    entry.subscriber.close();
-                    false
-                } else {
-                    true
-                }
-            });
+            track
+                .subscriptions
+                .retain(|entry| entry.destination != participant);
         }
         self.fabric_sources.retain(|&key, source| {
             let owned = source.ingress.owner() == FabricOwner::Local(participant);
@@ -1868,14 +1860,9 @@ impl ShardRuntime {
         let Some(bound) = self.tracks.get_mut(track) else {
             return;
         };
-        bound.subscriptions.retain(|entry| {
-            if revoke.contains(&entry.destination) {
-                entry.subscriber.close();
-                false
-            } else {
-                true
-            }
-        });
+        bound
+            .subscriptions
+            .retain(|entry| !revoke.contains(&entry.destination));
         // Fence revoked branches even when the same connection subscribes again in this turn.
         for &key in bound.media.sources().iter().filter(|_| !revoke.is_empty()) {
             if let Some(source) = self.fabric_sources.get_mut(&key) {
@@ -4814,7 +4801,7 @@ mod tests {
             .install_action(route, RouteAction::Forward { target: track });
         let plan = InstalledTrackPlan::default();
         let interest = Subscriber::new(crate::entity::ConnectionId::new(), publication);
-        runtime.change_fabric_interests(track, &[], &[(receiver, interest)], 1);
+        runtime.change_fabric_interests(track, &[], &[(receiver, interest.clone())], 1);
         let emission =
             Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let install = |runtime: &mut ShardRuntime, number: u32| {
@@ -4845,6 +4832,8 @@ mod tests {
             assert!(runtime.fabric_incarnation(source).is_none());
         }
         assert!(runtime.tracks[track].media.sources().is_empty());
+        runtime.retire_track(publication);
+        assert!(interest.is_live(), "residence does not own the interest");
     }
 
     #[test]

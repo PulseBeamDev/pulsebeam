@@ -54,7 +54,7 @@ impl Subscriber {
         self.0.publication
     }
 
-    pub(crate) fn close(&self) {
+    fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
     }
 
