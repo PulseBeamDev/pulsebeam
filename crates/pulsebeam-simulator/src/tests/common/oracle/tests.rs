@@ -515,6 +515,7 @@ fn publishers_must_install_each_declared_data_track() {
                 error: None,
                 execution: PublicationExecution::Installed,
                 execution_error: None,
+                send_error: None,
             },
         );
     }
