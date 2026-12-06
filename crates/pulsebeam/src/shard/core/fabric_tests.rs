@@ -961,10 +961,13 @@ impl FabricRtpFixture {
         use crate::shard_update::CompiledRoute;
         let track = self.binding().track;
         let publication = self.execution.runtime.publication_id(track).unwrap();
-        let local = self.execution.plans[track]
-            .local
-            .iter()
-            .map(|&receiver| self.execution.registry.connection_id(receiver).unwrap());
+        let local = self
+            .execution
+            .runtime
+            .fabric_plan(track)
+            .unwrap()
+            .destinations()
+            .map(|receiver| self.execution.registry.connection_id(receiver).unwrap());
         let address = NodeRouteAddress::new(RouteId::new(ShardId::new(1), 2), 1);
         let mut links =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
@@ -1622,19 +1625,17 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
             .bind_quic_data_publisher(source, publisher, installation, None)
     );
     assert!(execution.fabric_publisher_authorized(publisher, source));
+    execution.apply_plan(&TrackPlanUpdate {
+        publication_id: publication,
+        plan: Some(TrackPlan::new(
+            [execution.registry.connection_id(other).unwrap()],
+            [],
+            None,
+        )),
+    });
     let branch = execution
         .runtime
-        .install_fabric_branch(
-            track,
-            source,
-            other,
-            Emission::data(false),
-            &crate::shard::router::InstalledTrackPlan {
-                local: vec![other],
-                ..Default::default()
-            },
-            None,
-        )
+        .install_fabric_branch(track, source, other, Emission::data(false), None)
         .unwrap();
     let lease = crate::participant::data_fabric::SubscriberLease {
         owned: 1,
@@ -2479,6 +2480,26 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
             .unwrap()
     });
 
+    // A second interest does not disturb the existing branch, but cannot bind
+    // against an earlier cross-worker source installation.
+    let (new_viewer_id, _, new_viewer) = participant(&mut execution, 3, "new-viewer");
+    let old_source = execution.runtime.shard_fabric_source(binding).unwrap();
+    execution.apply_plan(&TrackPlanUpdate {
+        publication_id: publication,
+        plan: Some(TrackPlan::new([new_viewer_id, receiver_id], [], None)),
+    });
+    assert!(
+        execution
+            .runtime
+            .fabric_handoff_owner(original, receiver)
+            .is_some()
+    );
+    assert!(
+        execution
+            .install_fabric_branch(track, old_source, new_viewer, emission)
+            .is_none()
+    );
+
     // Removing and re-adding the same live connection cannot grant it the
     // entitlement of mailbox work sent before the removal.
     assert_eq!(
@@ -2496,7 +2517,6 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         publication_id: publication,
         plan: Some(TrackPlan::new([receiver_id], [], None)),
     });
-    let old_source = execution.runtime.shard_fabric_source(binding).unwrap();
     assert!(
         execution
             .install_fabric_branch(track, old_source, receiver, emission)

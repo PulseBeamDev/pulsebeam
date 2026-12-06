@@ -128,25 +128,28 @@ own `TrackHandle` when the runtime becomes resident. A candidate-only placement
 remains dormant: it has no handle, forward route, runtime, plan or origin remote
 entry. Those are installed only while the shard has at least one active binding.
 
-Controller-to-shard updates name local recipients by `ParticipantId`. Every
-resident copy resolves those identities into the same installed plan shape:
+Controller-to-shard updates name local recipients by `ConnectionId`. Each
+resident publication resolves those identities into its own Fabric state:
 
 ```text
 TrackPlan {
-    local:         [ParticipantHandle]
+    local:         [LocalSubscription]
     remote:        [NodeRouteAddress]
     reverse_route: optional NodeRouteAddress
 }
 ```
 
-- `local` is the exact participant fanout on this shard.
+- `local` contains the current subscription lifetimes on this shard. Each
+  lifetime names one `ParticipantHandle`. Cross-shard ingress only authorizes
+  lifetimes present at its exact source installation; revoking and re-adding
+  the same recipient creates a new lifetime.
 - `remote` contains one route per destination shard, not one route per remote
   participant. The destination plan performs the second-stage local fanout.
 - `reverse_route` addresses feedback or reliable control toward the publisher.
 
 There is no generic destination type and no audio, video, realtime-data or
-reliable-data plan image. A shard has one `SecondaryMap<TrackHandle, TrackPlan>`.
-It also has only two endpoint actions:
+reliable-data plan image. Fabric stores the installed plan on the publication
+runtime. The shard route table has only two endpoint actions:
 
 ```text
 RouteAction::Forward { target: TrackHandle }
