@@ -3774,7 +3774,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         capture: CaptureClock::Unmapped,
         same_topology: true,
     };
-    let opaque = [0xf8, 0xff, 0xfe];
+    let payload = |sequence: u32| [0xf8, 0xff, sequence.to_le_bytes()[0]];
     let packet = |sequence, timestamp, marker| {
         FabricPacket::new(
             Header {
@@ -3784,7 +3784,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
                 timestamp,
             },
             &[],
-            Box::from(opaque.as_slice()),
+            Box::from(payload(sequence).as_slice()),
         )
         .unwrap()
     };
@@ -3800,7 +3800,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
                     u64::from(sequence).into(),
                     timestamp,
                     publisher.clock.monotonic.into(),
-                    opaque.as_slice(),
+                    payload(sequence).as_slice(),
                 )
                 .marker(marker),
             );
@@ -3918,7 +3918,8 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
                 "trace must cross canonical wrap"
             );
         }
-        assert_eq!(offer.packet.payload(), opaque);
+        let expected_payload = payload(sequence);
+        assert_eq!(offer.packet.payload(), expected_payload);
         assert_eq!(offer.packet.remaining_hops(), 7);
         let now = publisher.clock.monotonic;
         let mut wire = [0; MAX_PACKET_BYTES];
@@ -3929,14 +3930,14 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         assert_eq!(native.header().profile, profile);
         assert_eq!(native.header().marker, marker);
         assert_eq!(native.header().timestamp, expected_canonical);
-        assert_eq!(native.payload(), opaque);
+        assert_eq!(native.payload(), expected_payload);
         remote.deliver(frame, now);
         let len = remote
             .read_quic_receiver(remote_receiver, now, agreement, &mut wire)
             .unwrap();
         let imported = agreement.decode(&wire[..len]).unwrap();
         assert_eq!(imported.header().timestamp, expected_canonical);
-        assert_eq!(imported.payload(), opaque);
+        assert_eq!(imported.payload(), expected_payload);
         assert_eq!(
             shard.read_quic_receiver(native_receiver, now, agreement, &mut wire),
             None
@@ -3960,7 +3961,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         assert_eq!(received.header.timestamp, output_timestamp);
         assert_eq!(received.header.marker, marker);
         assert_eq!(*received.header.payload_type, payload_type);
-        assert_eq!(received.payload.as_ref(), opaque);
+        assert_eq!(received.payload.as_ref(), expected_payload);
     }
     assert_eq!(pair.received.len(), 3);
     for _ in 0..1100 {
@@ -3975,8 +3976,9 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         3
     );
     pair.stage_receiver_handoff(&mut shard);
-    // Hold the protected RTC datagram in the socket batch while a new local
-    // subscriber joins. Both QUIC installations and the other worker must make progress.
+    // Adding another interest in the same publication must preserve packet 103
+    // for the existing subscriber without delivering it to the new subscriber.
+    shard.repeat_quic_interest(native_receiver);
     let newcomer = shard.add_quic_receiver(emission, 9);
     let next = packet(104, origin.wrapping_add(199_000), false);
     assert_eq!(shard.offer_report(now, now, 104, next).enqueued, 4);
@@ -3988,7 +3990,8 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
             .unwrap();
         let received = agreement.decode(&wire[..len]).unwrap();
         assert_eq!(received.header().sequence, sequence);
-        assert_eq!(received.payload(), opaque);
+        let expected_payload = payload(sequence);
+        assert_eq!(received.payload(), expected_payload);
         let frame = remote.take_frame().unwrap();
         remote.deliver(frame, now);
         let len = remote
@@ -3996,14 +3999,14 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
             .unwrap();
         let received = agreement.decode(&wire[..len]).unwrap();
         assert_eq!(received.header().sequence, sequence);
-        assert_eq!(received.payload(), opaque);
+        assert_eq!(received.payload(), expected_payload);
     }
     let len = shard
         .read_quic_receiver(newcomer, now, agreement, &mut wire)
         .unwrap();
     let received = agreement.decode(&wire[..len]).unwrap();
     assert_eq!(received.header().sequence, 104);
-    assert_eq!(received.payload(), opaque);
+    assert_eq!(received.payload(), payload(104));
     for receiver in [native_receiver, newcomer] {
         assert_eq!(
             shard.read_quic_receiver(receiver, now, agreement, &mut wire),
@@ -4015,10 +4018,16 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         None
     );
     assert!(remote.take_frame().is_none());
+    let mut writer_blocked = false;
     shard.submit_receiver(|offered| {
         assert_eq!(offered.len(), 1);
+        writer_blocked = true;
         0
     });
+    assert!(
+        writer_blocked,
+        "the RTC datagram must reach the held writer"
+    );
     let mut leg = shard.receiver().media_egress.remove(&mid).unwrap().leg;
     shard.keep_only_rtc_receiver(native_receiver);
     shard.keep_only_rtc_receiver(newcomer);
@@ -4049,6 +4058,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     assert_eq!(pair.received.len(), 4);
     let cut_packet = &pair.received[3];
     assert_eq!(cut_packet.header.sequence_number, 506);
+    assert_eq!(cut_packet.payload.as_ref(), payload(4));
     assert!(cut_packet.header.marker);
     let cut_timestamp = u64::from(cut_packet.header.timestamp);
     assert_eq!(cut_timestamp, 200_500 + u64::from(clock_rate));
@@ -4065,6 +4075,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         }
     }
     let probe = &pair.received[4];
+    assert_eq!(probe.payload.as_ref(), payload(5));
     assert_eq!(u64::from(probe.header.timestamp), cut_timestamp + 480);
     let new_report = probe.last_sender_info.expect("report after cut");
     assert_eq!(new_report.sender_packet_count, 4);

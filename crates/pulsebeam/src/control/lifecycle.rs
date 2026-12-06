@@ -3492,6 +3492,15 @@ mod tests {
             effect_kinds(&first),
             vec![EffectKind::CandidateAdded, EffectKind::Subscribed]
         );
+        let connection = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
+        let changes = fabric_interest_changes(&first);
+        let [(shard, change)] = changes.as_slice() else {
+            panic!("expected one Fabric interest");
+        };
+        assert_eq!(*shard, ShardId::new(0));
+        assert_eq!(change.publication, identity.publication_id);
+        assert_eq!(change.subscribe, [connection]);
+        assert!(change.revoke.is_empty());
 
         let second = lifecycle
             .subscribe(
@@ -3531,10 +3540,7 @@ mod tests {
             panic!("expected one Fabric revocation");
         };
         assert_eq!(change.publication, identity.publication_id);
-        assert_eq!(
-            change.revoke,
-            [registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id]
-        );
+        assert_eq!(change.revoke, [connection]);
         assert!(change.subscribe.is_empty());
         assert_eq!(
             effect_kinds(&remove_last),

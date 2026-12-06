@@ -607,6 +607,23 @@ impl FabricRtpFixture {
         receiver
     }
 
+    pub(crate) fn repeat_quic_interest(&mut self, receiver: ParticipantHandle) {
+        let publication = self
+            .execution
+            .runtime
+            .publication_id(self.binding().track)
+            .unwrap();
+        let connection = self.execution.registry.connection_id(receiver).unwrap();
+        self.execution.apply_fabric_interests_at(
+            &FabricInterests {
+                publication,
+                revoke: Vec::new(),
+                subscribe: vec![connection],
+            },
+            2,
+        );
+    }
+
     pub(crate) fn keep_only_rtc_receiver(&mut self, receiver: ParticipantHandle) {
         let publication = self
             .execution
