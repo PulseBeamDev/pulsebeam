@@ -148,7 +148,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
             }
             if let Ok(batch) = server.try_recv_batch() {
                 for datagram in batch.iter() {
-                    if let Some(handle) = ingress.receive(datagram, now.into_std(), |_, _| {}) {
+                    if let Some(handle) = ingress.receive(datagram, now.into_std()) {
                         schedule.wake(handle);
                     }
                 }
@@ -162,6 +162,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
                 let Some((handle, _)) = schedule.pop() else {
                     break;
                 };
+                let pending = ingress.receive_pending(handle, now.into_std(), |_| {});
                 let turn = ingress.step(handle, &mut server, now.into_std(), |peer| {
                     if service.is_err() {
                         return false;
@@ -220,7 +221,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
                     })();
                     false
                 })?;
-                if turn.again {
+                if pending || turn.again {
                     schedule.wake(handle);
                 }
                 if let Some(deadline) = turn.deadline {

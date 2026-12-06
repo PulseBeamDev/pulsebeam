@@ -282,20 +282,7 @@ impl QuicShard {
         now: Instant,
         core: &mut ShardCore,
     ) {
-        let sessions = &mut self.sessions;
-        let wake = self
-            .ingress
-            .receive(datagram, now.into_std(), |handle, peer| {
-                if let Some(session) = sessions.get_mut(&handle)
-                    && session.admitted
-                    && let Some(installed) = &mut session.installed
-                    && !installed.failed
-                    && !installed.handoff.failed()
-                {
-                    installed.receive_datagram(session.serial, peer, now, core);
-                }
-            });
-        if let Some(handle) = wake {
+        if let Some(handle) = self.ingress.receive(datagram, now.into_std()) {
             core.wake_quic(handle);
         }
     }
@@ -332,6 +319,16 @@ impl QuicShard {
         let now_std = now.into_std();
         let sessions = &mut self.sessions;
         let controller = &self.controller;
+        let input_remaining = self.ingress.receive_pending(handle, now_std, |peer| {
+            if let Some(session) = sessions.get_mut(&handle)
+                && session.admitted
+                && let Some(installed) = &mut session.installed
+                && !installed.failed
+                && !installed.handoff.failed()
+            {
+                installed.receive_datagram(session.serial, peer, now, core);
+            }
+        });
         let turn = self.ingress.step(handle, socket, now_std, |peer| {
             if peer.is_closed() {
                 Self::closed(sessions, handle, events, core);
@@ -388,7 +385,7 @@ impl QuicShard {
         if let Some(deadline) = turn.deadline {
             core.arm_quic(handle, Instant::from_std(deadline));
         }
-        if turn.again {
+        if turn.again || input_remaining && self.ingress.get(handle).is_some() {
             core.wake_quic(handle);
         }
         Ok(())
