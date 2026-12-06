@@ -47,10 +47,10 @@ If you are producing the image yourself, see [Runtime image](/releasing#runtime-
    ```
 
    Replace `media.example.com` with your DNS name. Proxy signaling only. ICE
-   uses UDP 3478 directly, with passive ICE-TCP on TCP 3478. The address in each
-   advertised candidate must be reachable at the advertised port. Use `--iface`
+   and Native QUIC use UDP 3478 directly, with passive ICE-TCP on TCP 3478.
+   Clients must be able to reach the advertised addresses and port. Use `--iface`
    to select an interface on a multihomed host. Do not assume a proxy, NAT, or
-   port mapping rewrites candidates.
+   port mapping rewrites the advertisement.
 
 4. Check liveness on the host with `curl -fsS http://127.0.0.1:6060/healthz`.
    Then use the [React quickstart](/react/quickstart) with the matching SDK archives
@@ -64,13 +64,29 @@ If you are producing the image yourself, see [Runtime image](/releasing#runtime-
 | Listener in this example | Access |
 | --- | --- |
 | TCP 443, HTTPS proxy | Clients |
-| UDP and TCP 3478, ICE | Clients |
+| UDP 3478, ICE and Native QUIC; TCP 3478, passive ICE-TCP | Clients |
 | TCP 7070, cleartext signaling | Loopback only |
 | TCP 6060, health, metrics and profiling | Loopback only |
 
 Do not proxy the internal listener. A private collector on another host needs an
 explicit `--internal-listen` address and firewall rules that restrict it to the
 collector. The internal routes do not authenticate callers.
+
+## Upgrade across the Native session API change
+
+Use matching SDKs and server images. Route old and new SDK builds to separate
+edge pools during the transition, then drain the old pool before removing it.
+Do not mix server images behind the same Native signaling endpoint. Roll back
+by routing clients and their matching server image together, not by switching a
+server compatibility flag.
+
+Native SDKs create sessions at `/api/v1/native/webrtc` or `/api/v1/native/quic`
+and renew or close them at the returned `Location`. Keep those requests on the
+same public HTTPS origin and route them to the session's edge. QUIC bootstrap
+also requires UDP reachability to the edge it advertises. Remove the former QUIC
+host, certificate and key arguments. The server generates its QUIC identity at
+startup, and the SDK pins it using the HTTPS bootstrap response. The HTTPS proxy
+still needs a normally trusted certificate. WHIP and WHEP endpoints are unchanged.
 
 ## Qualify a regional topology before using it
 
