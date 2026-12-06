@@ -83,6 +83,7 @@ pub struct ValidatedInitial {
     route: Route,
     version: u32,
     cid: ServerCid,
+    original_cid: Option<ServerCid>,
     // Revalidate on commit so this decision cannot cross an edge instance or
     // outlive its proof while queued.
     token: Vec<u8>,
@@ -91,6 +92,10 @@ pub struct ValidatedInitial {
 impl ValidatedInitial {
     pub const fn cid(&self) -> ServerCid {
         self.cid
+    }
+
+    pub const fn original_cid(&self) -> Option<ServerCid> {
+        self.original_cid
     }
 
     pub(crate) const fn route(&self) -> Route {
@@ -243,12 +248,13 @@ impl<T: Copy + Eq> ServerEdge<T> {
         }
         let cid = ServerCid::parse(&header.dcid)?;
         let token = header.token?;
-        self.open_proof(route, header.version, cid, &token)?;
+        let (_, original) = self.open_proof(route, header.version, cid, &token)?;
         Some(Decision::Admit(ValidatedInitial {
             packet: Box::from(packet),
             route,
             version: header.version,
             cid,
+            original_cid: ServerCid::parse(&original),
             token,
         }))
     }
@@ -282,6 +288,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
             version,
             cid,
             token,
+            ..
         } = initial;
         let (expires, original) = self
             .open_proof(route, version, cid, &token)

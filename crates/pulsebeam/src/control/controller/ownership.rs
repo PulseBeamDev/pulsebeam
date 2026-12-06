@@ -343,13 +343,19 @@ struct Fresh {
     bootstrap: Option<Box<QuicBootstrap>>,
 }
 
-pub(super) type InitialCid = [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES];
+pub(crate) type InitialCid = [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES];
 
 #[derive(Clone)]
 struct QuicBootstrap {
     facts: QuicBootstrapFacts,
     phase: BootstrapPhase,
     response: ResultBytes,
+}
+
+impl QuicBootstrap {
+    fn pending_at(&self, now: Instant) -> bool {
+        self.phase == BootstrapPhase::Pending && self.facts.deadline > now
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -716,8 +722,7 @@ impl Authority {
     ) -> Option<&AuthorizationLease> {
         let ticket = self.quic_by_resource.get(&connection)?;
         let bootstrap = self.fresh_entry(ticket)?.1.bootstrap.as_ref()?;
-        (bootstrap.phase == BootstrapPhase::Pending && bootstrap.facts.deadline > now)
-            .then_some(&bootstrap.facts.lease)
+        bootstrap.pending_at(now).then_some(&bootstrap.facts.lease)
     }
 
     pub(super) fn cancel_bootstrap(&mut self, connection: ConnectionId, now: Instant) -> bool {
@@ -728,6 +733,12 @@ impl Authority {
             return false;
         };
         self.set_bootstrap_phase(&ticket, BootstrapPhase::Cancelled)
+    }
+
+    pub(super) fn bootstrap_deadline(&self, initial: InitialCid, now: Instant) -> Option<Instant> {
+        let ticket = self.quic_by_initial.get(&initial)?;
+        let bootstrap = self.fresh_entry(ticket)?.1.bootstrap.as_ref()?;
+        bootstrap.pending_at(now).then_some(bootstrap.facts.deadline)
     }
 
     pub(super) fn authenticate_bootstrap(
@@ -742,8 +753,7 @@ impl Authority {
             .ok_or(Error::UnknownProof)?;
         let (_, fresh) = self.fresh_entry(ticket).ok_or(Error::UnknownProof)?;
         let bootstrap = fresh.bootstrap.as_ref().ok_or(Error::UnknownProof)?;
-        if bootstrap.phase != BootstrapPhase::Pending
-            || bootstrap.facts.deadline <= now
+        if !bootstrap.pending_at(now)
             || !pulsebeam_agent_quic::transport::equal_ticket_digest(
                 &secret_hash,
                 &bootstrap.facts.secret_hash,

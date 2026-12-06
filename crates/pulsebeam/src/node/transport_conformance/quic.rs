@@ -144,11 +144,20 @@ async fn witness(ip: IpAddr) -> Result<()> {
             }
             if let Ok(batch) = server.try_recv_batch() {
                 for datagram in batch.iter() {
-                    if let Some(handle) = ingress.receive(datagram, now.into_std()) {
+                    if let Some(handle) = ingress.receive(datagram, now.into_std(), |cid| {
+                        let (reply, received) = pulsebeam_runtime::sync::oneshot::channel();
+                        let deadline = (cid.as_bytes() == &initial_destination)
+                            .then(|| (now + Duration::from_secs(5)).into_std());
+                        let _ = reply.send(deadline);
+                        Some(received)
+                    }) {
                         schedule.wake(handle);
                     }
                 }
             }
+            ingress.poll_initials(&mut std::task::Context::from_waker(std::task::Waker::noop()), |handle| {
+                schedule.wake(handle);
+            });
             for handle in ingress.resume_writes() {
                 schedule.wake(handle);
             }

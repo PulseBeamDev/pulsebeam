@@ -2,6 +2,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
     time::Instant,
 };
 
@@ -12,7 +14,7 @@ use pulsebeam_agent_quic::{
     quiche_edge::{Decision, Route, ServerCid, ServerEdge, ValidatedInitial},
     transport::UDP_PAYLOAD_BYTES,
 };
-use pulsebeam_runtime::rt::EndpointInbox;
+use pulsebeam_runtime::{rt::EndpointInbox, sync::oneshot};
 
 use super::{Association, SendScope};
 
@@ -33,6 +35,12 @@ struct Resident {
 struct Initial {
     proof: ValidatedInitial,
     received_at: ReceiveTime,
+    check: InitialCheck,
+}
+
+enum InitialCheck {
+    Pending(oneshot::Receiver<Option<Instant>>),
+    Allowed(Instant),
 }
 
 struct Input {
@@ -133,6 +141,7 @@ impl Ingress {
         &mut self,
         item: ReceivedDatagram<'_>,
         now: Instant,
+        check: impl FnOnce(ServerCid) -> Option<oneshot::Receiver<Option<Instant>>>,
     ) -> Option<ConnectionHandle> {
         let mut scratch = [0; UDP_PAYLOAD_BYTES as usize];
         let packet = scratch.get_mut(..item.payload.len())?;
@@ -188,17 +197,36 @@ impl Ingress {
                     return None;
                 }
                 let handle = self.next.checked_add(1)?;
+                let check = check(proof.original_cid()?)?;
                 self.next = handle;
                 self.initials.insert(
                     handle,
                     Initial {
                         proof,
                         received_at: item.received_at,
+                        check: InitialCheck::Pending(check),
                     },
                 );
-                Some(handle)
+                None
             }
         }
+    }
+
+    pub fn poll_initials(&mut self, cx: &mut Context<'_>, mut wake: impl FnMut(ConnectionHandle)) {
+        self.initials.retain(|&handle, initial| {
+            let InitialCheck::Pending(reply) = &mut initial.check else {
+                return true;
+            };
+            match Pin::new(reply).poll(cx) {
+                Poll::Pending => true,
+                Poll::Ready(Ok(Some(deadline))) => {
+                    initial.check = InitialCheck::Allowed(deadline);
+                    wake(handle);
+                    true
+                }
+                Poll::Ready(_) => false,
+            }
+        });
     }
 
     pub fn flush_replies(&mut self, socket: &mut UdpSocket) -> io::Result<()> {
@@ -227,6 +255,9 @@ impl Ingress {
         mut service: impl FnMut(&mut Association, Phase) -> bool,
     ) -> bool {
         if let Some(initial) = self.initials.remove(&handle) {
+            if !matches!(initial.check, InitialCheck::Allowed(deadline) if now < deadline) {
+                return false;
+            }
             let Ok((anchor, peer)) = Association::admit(
                 &mut self.edge,
                 initial.proof,

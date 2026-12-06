@@ -233,6 +233,7 @@ impl QuicShard {
     }
 
     pub fn poll_replies(&mut self, cx: &mut Context<'_>, mut wake: impl FnMut(ConnectionHandle)) {
+        self.ingress.poll_initials(cx, &mut wake);
         for (&handle, session) in &mut self.sessions {
             if let Some(reply) = session.reply.as_mut()
                 && let Poll::Ready(result) = Pin::new(reply).poll(cx)
@@ -250,7 +251,13 @@ impl QuicShard {
         now: Instant,
         core: &mut ShardCore,
     ) {
-        if let Some(handle) = self.ingress.receive(datagram, now.into_std()) {
+        let check = |cid: pulsebeam_agent_quic::quiche_edge::ServerCid| {
+            let (reply, received) = oneshot::channel();
+            let command = AdmissionCommand::check_quic_initial(*cid.as_bytes(), reply);
+            self.controller.try_send(command.into()).ok()?;
+            Some(received)
+        };
+        if let Some(handle) = self.ingress.receive(datagram, now.into_std(), check) {
             core.wake_quic(handle);
         }
     }

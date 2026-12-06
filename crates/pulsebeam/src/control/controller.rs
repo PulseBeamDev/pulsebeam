@@ -288,6 +288,7 @@ pub enum ControllerCommand {
 pub struct AdmissionCommand(AdmissionAction);
 
 enum AdmissionAction {
+    CheckQuicInitial(ownership::InitialCid, oneshot::Sender<Option<std::time::Instant>>),
     RedeemQuic(Box<quic_redeem::Command>),
     BootstrapQuic(Box<quic_redeem::Create>),
     Create(Box<OwnedCreateCommand>),
@@ -306,6 +307,13 @@ impl std::fmt::Debug for AdmissionCommand {
 }
 
 impl AdmissionCommand {
+    pub(crate) fn check_quic_initial(
+        cid: ownership::InitialCid,
+        reply: oneshot::Sender<Option<std::time::Instant>>,
+    ) -> Self {
+        Self(AdmissionAction::CheckQuicInitial(cid, reply))
+    }
+
     pub(crate) fn redeem_quic(command: quic_redeem::Command) -> Self {
         Self(AdmissionAction::RedeemQuic(Box::new(command)))
     }
@@ -1388,6 +1396,13 @@ impl ControllerActor {
 
     fn process_admission(&mut self, command: AdmissionCommand, wall_now: SystemTime) {
         match command.0 {
+            AdmissionAction::CheckQuicInitial(cid, reply) => {
+                let deadline = self
+                    .ownership
+                    .bootstrap_deadline(cid, Instant::now())
+                    .map(Instant::into_std);
+                let _ = reply.send(deadline);
+            }
             AdmissionAction::RedeemQuic(command) => self.submit_quic_redeem(*command, wall_now),
             AdmissionAction::BootstrapQuic(command) => {
                 self.submit_quic_bootstrap(*command, wall_now);
@@ -5102,6 +5117,19 @@ mod replacement_tests {
         let (connection, bootstrap) = decode(replay).await;
         let (cancelled, unused) = decode(create(&mut actor, &bob, key, request()).unwrap()).await;
         assert_eq!(bootstrap.leaf_sha256, [17; 32]);
+        let check_initial = |actor: &mut ControllerActor, cid| {
+            let (reply, mut received) = oneshot::channel();
+            actor.process_admission(AdmissionCommand::check_quic_initial(cid, reply), wall);
+            received.try_recv().unwrap()
+        };
+        let deadline = check_initial(&mut actor, bootstrap.initial_dcid).unwrap();
+        assert!(check_initial(&mut actor, [0; 20]).is_none());
+        assert!(
+            actor
+                .ownership
+                .bootstrap_deadline(bootstrap.initial_dcid, Instant::from_std(deadline))
+                .is_none()
+        );
         assert_eq!(
             bootstrap.fabric,
             FabricOffer::CURRENT
@@ -5121,6 +5149,7 @@ mod replacement_tests {
             )
             .unwrap();
         assert!(actor.native_resource_lease(cancelled).is_none());
+        assert!(check_initial(&mut actor, unused.initial_dcid).is_none());
         let shard = ShardId::new(0);
         let redeem = |actor: &mut ControllerActor, serial, initial, ticket| {
             let (reply, received) = oneshot::channel();
@@ -5194,6 +5223,7 @@ mod replacement_tests {
         assert_eq!(accepted.connection, *connection.as_bytes());
         assert_eq!(accepted.fabric.encode(), bootstrap.fabric);
         assert_eq!(actor.core.registry.connections().count(), 1);
+        assert!(check_initial(&mut actor, bootstrap.initial_dcid).is_none());
         assert_eq!(
             create(&mut actor, &alice, key, request()).unwrap().as_ref(),
             lost
