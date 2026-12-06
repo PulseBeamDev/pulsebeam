@@ -2147,7 +2147,7 @@ impl Agent {
         {
             self.notify_failure(failure.clone());
             self.set_connection_recovery(Some(failure));
-            self.schedule_retry_target(RetryTarget::Capability);
+            self.schedule_retry_target(RetryTarget::Capability, Duration::ZERO);
         } else {
             let mode = self
                 .attempt
@@ -2281,7 +2281,7 @@ impl Agent {
             .and_then(|attempt| attempt.request.as_ref())
             .is_some_and(CreateRequest::can_retry)
         {
-            self.schedule_retry_target(RetryTarget::Creation);
+            self.schedule_retry_target(RetryTarget::Creation, Duration::ZERO);
         } else {
             self.fail_attempt(Failure {
                 class: FailureClass::RetryExhausted,
@@ -2432,7 +2432,10 @@ impl Agent {
             }
             return Ok(());
         }
-        let failure = classify_http_failure(response.status);
+        let pending = response.status == 202;
+        let failure = (!pending)
+            .then(|| classify_http_failure(response.status))
+            .flatten();
         let (mode, generation, credential, uncertain, current) = match self.attempt.as_mut() {
             Some(attempt) if attempt.stage == AttemptStage::Requesting => {
                 let Some(request) = attempt.request.as_mut() else {
@@ -2440,9 +2443,10 @@ impl Agent {
                 };
                 let Some(uncertain) = request.responded(
                     operation,
-                    failure
-                        .as_ref()
-                        .is_some_and(|failure| failure.class != FailureClass::Authorization),
+                    pending
+                        || failure
+                            .as_ref()
+                            .is_some_and(|failure| failure.class != FailureClass::Authorization),
                 ) else {
                     return Ok(());
                 };
@@ -2465,6 +2469,14 @@ impl Agent {
             response.status,
         );
         let credential_revision = credential.revision;
+        if pending {
+            if current {
+                // The edge has not completed this request. Keep the exact POST
+                // and use the server's minimum retry interval, not a new claim.
+                self.schedule_retry_target(RetryTarget::Creation, Duration::from_secs(1));
+            }
+            return Ok(());
+        }
         if let Some(failure) = failure {
             if !current
                 && !matches!(
@@ -3259,10 +3271,10 @@ impl Agent {
     }
 
     fn schedule_retry(&mut self, mode: AttemptMode) {
-        self.schedule_retry_target(RetryTarget::Connection(mode));
+        self.schedule_retry_target(RetryTarget::Connection(mode), Duration::ZERO);
     }
 
-    fn schedule_retry_target(&mut self, target: RetryTarget) {
+    fn schedule_retry_target(&mut self, target: RetryTarget, minimum_delay: Duration) {
         if self.retry.is_some() {
             return;
         }
@@ -3304,7 +3316,8 @@ impl Agent {
         let delay = base
             .checked_div(2)
             .unwrap_or_default()
-            .saturating_add(Duration::from_millis(jitter));
+            .saturating_add(Duration::from_millis(jitter))
+            .max(minimum_delay);
         agent_log!(
             self,
             Info,

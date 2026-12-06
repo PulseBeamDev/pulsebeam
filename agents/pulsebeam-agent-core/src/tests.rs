@@ -2948,6 +2948,36 @@ fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
 }
 
 #[test]
+fn pending_native_http_create_retries_the_exact_request_after_one_second() {
+    let mut agent = Agent::new(config()).unwrap();
+    let (generation, operation, original) = begin_admission(&mut agent, desired(1), channel(12));
+    agent
+        .handle(HostEvent::Http(HttpEvent::Response {
+            operation,
+            response: HttpResponse {
+                effective_uri: None,
+                status: 202,
+                headers: vec![HttpHeader {
+                    name: "Retry-After".into(),
+                    value: "1".into(),
+                }],
+                body: vec![],
+            },
+        }))
+        .unwrap();
+    let Effect::Timer(TimerEffect::Schedule { timer, after }) = next_effect(&mut agent) else {
+        panic!("retry timer");
+    };
+    assert!(after >= Duration::from_secs(1));
+    agent
+        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+        .unwrap();
+    let (retried, request) = native_request(&mut agent, generation);
+    assert_ne!(retried, operation);
+    assert_eq!(request, original);
+}
+
+#[test]
 fn superseded_admission_cancels_recovery_and_ignores_late_completions() {
     let mut agent = Agent::new(config()).unwrap();
     let (generation, operation) = begin_connect(&mut agent, desired(1), channel(12));
