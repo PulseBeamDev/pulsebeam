@@ -365,8 +365,10 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     }
 
     #[inline]
-    fn request_fabric_refresh(&mut self, branch: crate::shard::router::FabricLocalBranch) {
-        self.pipeline.request_fabric_refresh(self.key, branch);
+    fn request_fabric_refresh(&mut self, scope: pulsebeam_rtc::MediaScope) {
+        if let Some(branch) = crate::shard::router::FabricLocalBranch::from_scope(scope) {
+            self.pipeline.request_fabric_refresh(self.key, branch);
+        }
     }
 
     fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket) {

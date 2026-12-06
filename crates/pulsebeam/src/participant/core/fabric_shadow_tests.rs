@@ -3986,6 +3986,8 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     );
     shard.write(now, &mut leg, source);
     pair.stage_receiver_handoff(&mut shard);
+    shard.queue_receiver_datagrams();
+    shard.renew_rtc_interest(mid);
     let replacement = shard.replace_source();
     shard.submit_receiver(|_| panic!("revoked datagram reached the socket"));
     assert_eq!(

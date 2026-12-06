@@ -204,8 +204,7 @@ pub(super) type AuthenticatedIngressObserver<'a> =
 
 struct ScopedMedia {
     id: u64,
-    branch: crate::shard::router::FabricLocalBranch,
-    ingress: Option<std::num::NonZeroU64>,
+    scope: pulsebeam_rtc::MediaScope,
     transmit: pulsebeam_rtc::Transmit,
     tcp_flow: Option<TcpFlowId>,
 }
@@ -470,8 +469,7 @@ impl RtcDriver {
         let scoped = self.scoped_media.as_ref()?;
         Some(Handoff {
             participant,
-            branch: scoped.branch,
-            ingress: scoped.ingress,
+            scope: scoped.scope,
             id: scoped.id,
         })
     }
@@ -482,11 +480,9 @@ impl RtcDriver {
         authorized: bool,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
-        let scoped = self.scoped_media.take_if(|media| {
-            media.id == handoff.id
-                && media.branch == handoff.branch
-                && media.ingress == handoff.ingress
-        })?;
+        let scoped = self
+            .scoped_media
+            .take_if(|media| media.id == handoff.id && media.scope == handoff.scope)?;
         if !authorized || !self.rtc.handoff_pending(handoff.id) {
             self.resolve_handoff(handoff.id, false);
             return None;
@@ -641,10 +637,7 @@ impl RtcDriver {
                 scope,
                 transmit,
             } => {
-                let Some((scope, branch)) = scope.and_then(|scope| {
-                    crate::shard::router::FabricLocalBranch::from_scope(scope)
-                        .map(|branch| (scope, branch))
-                }) else {
+                let Some(scope) = scope else {
                     self.resolve_handoff(id, false);
                     return TransportPollOutput::Pending;
                 };
@@ -654,8 +647,7 @@ impl RtcDriver {
                 };
                 self.scoped_media = Some(ScopedMedia {
                     id,
-                    branch,
-                    ingress: scope.provenance(),
+                    scope,
                     transmit,
                     tcp_flow,
                 });

@@ -1187,10 +1187,7 @@ impl FabricRtpFixture {
                 Some(crate::shard::router::FabricOwner::Shard(binding)) if binding == expected)
                 && self
                     .execution
-                    .registry
-                    .resolve_mut(self.receiver)
-                    .unwrap()
-                    .attach_fabric_rtp_output(branch, leg, metadata);
+                    .attach_rtp_mapping(branch, self.receiver, leg, metadata);
         }
         self.execution
             .attach_fabric_rtp_egress(branch, self.receiver, leg, metadata)
@@ -1265,6 +1262,40 @@ impl FabricRtpFixture {
     pub(crate) fn reset_output(&mut self) {
         self.execution
             .reset_fabric_output(self.receiver, self.binding().branch);
+    }
+
+    pub(crate) fn renew_rtc_interest(&mut self, mid: crate::media::Mid) {
+        let FixtureRtpBinding { track, branch, .. } = self.binding();
+        let publication = self.execution.runtime.publication_id(track).unwrap();
+        let connection = self
+            .execution
+            .registry
+            .connection_id(self.receiver)
+            .unwrap();
+        self.execution.apply_fabric_interests_at(
+            &FabricInterests {
+                publication,
+                revoke: vec![connection],
+                subscribe: vec![connection],
+            },
+            2,
+        );
+        assert!(
+            self.execution
+                .runtime
+                .fabric_handoff_owner(branch, self.receiver)
+                .is_none()
+        );
+        assert!(
+            self.execution
+                .runtime
+                .rtp_subscription_for(self.receiver, branch)
+                .is_none()
+        );
+        assert!(!self.receiver_handoff_staged());
+        let slot = self.execution.runtime.rtp_subscription(self.receiver, mid);
+        assert_ne!(slot.active, Some(branch));
+        assert_ne!(slot.selected, Some(branch));
     }
 
     pub(crate) fn replace_source(&mut self) -> FabricLocalBranch {

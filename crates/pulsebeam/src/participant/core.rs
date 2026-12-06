@@ -148,16 +148,9 @@ struct PendingSdpSender {
     codec: Option<pulsebeam_rtc::CodecInfo>,
 }
 
-struct BoundFabricOutput {
-    branch: FabricLocalBranch,
+struct FabricRtpOutput {
     leg: SenderLeg<FabricLocalBranch>,
     source: SourceMetadata,
-}
-
-impl BoundFabricOutput {
-    fn contains_branch(&self, branch: FabricLocalBranch) -> bool {
-        self.branch == branch || self.leg.committed_branch() == Some(branch)
-    }
 }
 
 struct BoundFabricIngress {
@@ -266,7 +259,7 @@ pub struct Connection {
     negotiated: NegotiatedResources,
     signaling_profile: SignalingProtocol,
     media_ingress: HashMap<u32, Box<BoundFabricIngress>>,
-    media_egress: std::collections::BTreeMap<Mid, BoundFabricOutput>,
+    media_egress: std::collections::BTreeMap<Mid, FabricRtpOutput>,
     fenced_fabric_sources: HashSet<FabricSourceHandle>,
     pub(crate) participant_id: entity::ParticipantId,
     pub(crate) connection_id: entity::ConnectionId,
@@ -1023,11 +1016,15 @@ impl Connection {
         self.transport.advance_clock(candidate, wall_now);
     }
 
-    pub(crate) fn retire_fabric_rtp_scope(&mut self, branch: FabricLocalBranch) {
-        self.downstream.video.retire_fabric_selection(branch);
-        if let Some(scope) = branch.scope() {
-            self.transport.retire_fabric_rtp_scope(scope);
+    pub(crate) fn retire_fabric_rtp_scope(
+        &mut self,
+        scope: pulsebeam_rtc::MediaScope,
+        active_mid: Option<Mid>,
+    ) {
+        if let Some(mid) = active_mid {
+            self.downstream.video.retire_fabric_selection(mid);
         }
+        self.transport.retire_fabric_rtp_scope(scope);
     }
 
     pub(crate) fn discard_pending_fabric_rtp(&mut self, scope: pulsebeam_rtc::MediaScope) -> bool {
@@ -1036,7 +1033,6 @@ impl Connection {
 
     pub(crate) fn attach_fabric_rtp_output(
         &mut self,
-        branch: FabricLocalBranch,
         leg: SenderLeg<FabricLocalBranch>,
         source: SourceMetadata,
     ) -> bool {
@@ -1044,19 +1040,12 @@ impl Connection {
         if !self.fabric_io_authorized()
             || self.media_egress.len() >= crate::route::fabric::local::MAX_BRANCHES
             || self.media_egress.contains_key(&output.mid)
-            || self.has_fabric_rtp_output(branch)
             || !self.transport.fabric_rtp_sender_is_fresh(output)
         {
             return false;
         }
-        self.media_egress.insert(
-            output.mid,
-            BoundFabricOutput {
-                branch,
-                leg,
-                source,
-            },
-        );
+        self.media_egress
+            .insert(output.mid, FabricRtpOutput { leg, source });
         true
     }
 
@@ -1070,42 +1059,22 @@ impl Connection {
 
     pub(crate) fn fabric_video_output_selects(
         &self,
-        branch: FabricLocalBranch,
-        track: TrackHandle,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-        target: u8,
+        mid: Mid,
+        source: (
+            TrackHandle,
+            Option<crate::route::fabric::RtpSourceEncoding>,
+            u8,
+        ),
+        selected: bool,
+        active: bool,
     ) -> bool {
-        self.media_egress.iter().any(|(&mid, output)| {
-            output.contains_branch(branch)
-                && self.downstream.video.allows_fabric_encoding(
-                    mid,
-                    branch,
-                    (track, encoding, target),
-                    output.branch == branch,
-                )
-        })
-    }
-
-    pub(crate) fn staged_fabric_replacement(
-        &self,
-        committed: FabricLocalBranch,
-    ) -> Option<FabricLocalBranch> {
-        self.media_egress.values().find_map(|output| {
-            (output.branch != committed && output.leg.committed_branch() == Some(committed))
-                .then_some(output.branch)
-        })
+        self.downstream
+            .video
+            .allows_fabric_encoding(mid, source, selected, active)
     }
 
     pub(crate) fn wan_allowed_targets(&self, track: TrackHandle, now: Instant) -> Option<u32> {
         self.downstream.video.wan_allowed_targets(track, now)
-    }
-
-    pub(crate) fn fabric_rtp_output_branches(
-        &self,
-        mid: Mid,
-    ) -> Option<(FabricLocalBranch, Option<FabricLocalBranch>)> {
-        let output = self.media_egress.get(&mid)?;
-        Some((output.branch, output.leg.committed_branch()))
     }
 
     pub(crate) fn whep_rtp_output(
@@ -1142,7 +1111,6 @@ impl Connection {
 
     pub(crate) fn bind_local_rtp_output(
         &mut self,
-        branch: FabricLocalBranch,
         mid: Mid,
         primary: u32,
         emission: crate::route::fabric::local::Emission,
@@ -1154,12 +1122,8 @@ impl Connection {
         use crate::rtp::fabric_ingress::AUDIO_LEVEL_URI;
         use pulsebeam_core::fabric::ExtensionKind;
         let profile = emission.profile();
-        if let Some(output) = self.media_egress.get_mut(&mid) {
-            if output.leg.output().primary != Some(primary) {
-                return false;
-            }
-            output.branch = branch;
-            return true;
+        if let Some(output) = self.media_egress.get(&mid) {
+            return output.leg.output().primary == Some(primary);
         }
         let Some(form) = self.transport.local_rtp_output_form(mid, primary) else {
             return false;
@@ -1230,7 +1194,6 @@ impl Connection {
                 .with_dependency_descriptors(u16::from_be_bytes([a, b]));
         }
         self.attach_fabric_rtp_output(
-            branch,
             leg,
             SourceMetadata {
                 vad: Vad::On,
@@ -1240,29 +1203,20 @@ impl Connection {
         )
     }
 
-    pub(crate) fn has_fabric_rtp_output(&self, branch: FabricLocalBranch) -> bool {
-        self.media_egress
-            .values()
-            .any(|output| output.contains_branch(branch))
-    }
-
     pub(crate) fn queue_bound_fabric_rtp(
         &mut self,
+        mid: Mid,
         branch: FabricLocalBranch,
         packet: CandidatePacket<'_, '_>,
         video_source: Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)>,
         now: Instant,
-    ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
+    ) -> Result<(), AdmissionError> {
         use pulsebeam_core::dd::output::Mode;
 
         self.advance_rtc_clock(now, now);
-        let (&mid, output) = self
-            .media_egress
-            .iter_mut()
-            .find(|(_, output)| output.contains_branch(branch))
-            .ok_or(AdmissionError::Rtc(
-                pulsebeam_rtc::WriteError::UnknownStream,
-            ))?;
+        let output = self.media_egress.get_mut(&mid).ok_or(AdmissionError::Rtc(
+            pulsebeam_rtc::WriteError::UnknownStream,
+        ))?;
         let target = match packet.2.mode {
             Mode::Filtered(index) => Some(index),
             Mode::Whole => None,
@@ -1290,9 +1244,9 @@ impl Connection {
         if let Some((source, target)) = video_source.zip(target) {
             self.downstream
                 .video
-                .note_fabric_admission(mid, branch, source, target);
+                .note_fabric_admission(mid, source, target);
         }
-        Ok(previous.filter(|active| *active != branch))
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2043,10 +1997,8 @@ impl Connection {
                 self.upstream.clear_routes();
             }
             Event::ScopedKeyframeRequested { scope } => {
-                if self.fabric_io_authorized()
-                    && let Some(branch) = crate::shard::router::FabricLocalBranch::from_scope(scope)
-                {
-                    events.request_fabric_refresh(branch);
+                if self.fabric_io_authorized() {
+                    events.request_fabric_refresh(scope);
                 }
             }
             Event::KeyframeRequested { ssrc } => {

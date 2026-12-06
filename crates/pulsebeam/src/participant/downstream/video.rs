@@ -13,7 +13,6 @@ use crate::rtp::RtpPacket;
 use crate::rtp::cache::TrackStreamCache;
 use crate::rtp::frame_selector::DecodeTargetSelection;
 use crate::rtp::switcher::{LayerStates, Switcher};
-use crate::shard::router::FabricLocalBranch;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_runtime::time::Instant;
 use slotmap::{SecondaryMap, SlotMap};
@@ -661,9 +660,9 @@ impl VideoAllocator {
     pub(crate) fn allows_fabric_encoding(
         &self,
         mid: Mid,
-        branch: FabricLocalBranch,
         (track, encoding, target): (TrackHandle, Option<RtpSourceEncoding>, u8),
-        staged: bool,
+        selected: bool,
+        active: bool,
     ) -> bool {
         let Some((_, slot)) = self
             .slots
@@ -679,21 +678,21 @@ impl VideoAllocator {
             self.track_handles.get(&publication) == Some(&track)
                 && encoding.is_none_or(|encoding| source.matches(encoding.primary, encoding.rid))
         };
-        (staged
+        (selected
             && target == slot.fabric_target
             && slot
                 .target()
                 .is_some_and(|layer| matches(layer.stream_id())))
-            || (slot.fabric_gate == FabricGate::Bridge
+            || (active
+                && slot.fabric_gate == FabricGate::Bridge
                 && slot
                     .fabric_active
-                    .is_some_and(|active| active.branch == branch && matches(active.stream)))
+                    .is_some_and(|active| matches(active.stream)))
     }
 
     pub(crate) fn note_fabric_admission(
         &mut self,
         mid: Mid,
-        branch: FabricLocalBranch,
         (track, encoding): (TrackHandle, Option<RtpSourceEncoding>),
         target: u8,
     ) {
@@ -715,7 +714,6 @@ impl VideoAllocator {
             return;
         }
         let active = FabricSelection {
-            branch,
             stream: layer.stream_id(),
             target: DecodeTargetSelection::Target(usize::from(target)),
         };
@@ -726,16 +724,11 @@ impl VideoAllocator {
         }
     }
 
-    pub(crate) fn retire_fabric_selection(&mut self, branch: FabricLocalBranch) {
-        for (_, slot) in &mut self.slots {
-            if slot
-                .fabric_active
-                .is_some_and(|active| active.branch == branch)
-            {
-                slot.fabric_active = None;
-                if slot.fabric_gate == FabricGate::Bridge {
-                    slot.fabric_gate = FabricGate::Selected;
-                }
+    pub(crate) fn retire_fabric_selection(&mut self, mid: Mid) {
+        if let Some(slot) = self.slots.values_mut().find(|slot| slot.mid == mid) {
+            slot.fabric_active = None;
+            if slot.fabric_gate == FabricGate::Bridge {
+                slot.fabric_gate = FabricGate::Selected;
             }
         }
     }
@@ -987,7 +980,6 @@ impl ResumeGate {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FabricSelection {
-    branch: FabricLocalBranch,
     stream: StreamId,
     target: DecodeTargetSelection,
 }

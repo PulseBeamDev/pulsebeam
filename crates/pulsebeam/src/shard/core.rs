@@ -1287,9 +1287,8 @@ impl ShardExecution {
             let unix_now = self.fabric_unix_time();
             let authorized =
                 Self::authorize_media_handoff(&self.runtime, &mut self.registry, handoff, unix_now);
-            let source_expiry = self
-                .runtime
-                .fabric_handoff_owner(handoff.branch, key)
+            let source_expiry = FabricLocalBranch::from_scope(handoff.scope)
+                .and_then(|branch| self.runtime.fabric_handoff_owner(branch, key))
                 .and_then(|owner| match owner {
                     super::router::FabricOwner::Local(source) => {
                         self.registry.egress_expiry(source)
@@ -1360,40 +1359,45 @@ impl ShardExecution {
         unix_now: Option<u64>,
     ) -> bool {
         use crate::shard::router::FabricOwner;
-        let allowed = match runtime.fabric_handoff_owner(handoff.branch, handoff.participant) {
+        let Some(branch) = FabricLocalBranch::from_scope(handoff.scope) else {
+            return false;
+        };
+        let allowed = match runtime.fabric_handoff_owner(branch, handoff.participant) {
             Some(FabricOwner::Local(publisher)) if registry.is_quic_owner(publisher) => runtime
-                .quic_media_association(handoff.branch.source(), publisher)
+                .quic_media_association(branch.source(), publisher)
                 .zip(unix_now)
                 .is_some_and(|(association, now)| {
                     registry.quic_owner_authorized(publisher, association, now)
                 }),
             Some(FabricOwner::Local(publisher)) => registry
                 .resolve_mut(publisher)
-                .is_some_and(|owner| owner.fabric_source_authorized(handoff.branch.source())),
+                .is_some_and(|owner| owner.fabric_source_authorized(branch.source())),
             Some(FabricOwner::Shard(_) | FabricOwner::Network) => true,
             None => false,
         };
         allowed
-            && runtime.fabric_ingress_live(handoff.branch, handoff.ingress)
+            && runtime.fabric_ingress_live(branch, handoff.scope.provenance())
             && registry
                 .resolve_mut(handoff.participant)
                 .is_some_and(|receiver| {
                     receiver.fabric_io_authorized()
                         && receiver.handoff_pending(handoff.id)
-                        && runtime
-                            .fabric_branch_video_source(handoff.branch)
-                            .is_none_or(|(track, encoding)| {
-                                runtime
-                                    .fabric_branch_target(handoff.branch)
-                                    .is_some_and(|target| {
-                                        receiver.fabric_video_output_selects(
-                                            handoff.branch,
-                                            track,
-                                            encoding,
-                                            target,
-                                        )
-                                    })
-                            })
+                        && runtime.fabric_branch_video_source(branch).is_none_or(
+                            |(track, encoding)| {
+                                runtime.fabric_branch_target(branch).is_some_and(|target| {
+                                    runtime
+                                        .rtp_subscription_for(handoff.participant, branch)
+                                        .is_some_and(|(mid, slot)| {
+                                            receiver.fabric_video_output_selects(
+                                                mid,
+                                                (track, encoding, target),
+                                                slot.selected == Some(branch),
+                                                slot.active == Some(branch),
+                                            )
+                                        })
+                                })
+                            },
+                        )
                 })
     }
 
@@ -1412,7 +1416,20 @@ impl ShardExecution {
             else {
                 return ViewerDemand::Unauthorized;
             };
-            let Some(replacement) = receiver.staged_fabric_replacement(branch) else {
+            let Some(replacement) = runtime
+                .rtp_subscription_for(destination, branch)
+                .and_then(|(_, slot)| {
+                    (slot.active == Some(branch))
+                        .then_some(slot.selected)
+                        .flatten()
+                })
+                .filter(|&replacement| {
+                    replacement != branch
+                        && runtime
+                            .fabric_handoff_owner(replacement, destination)
+                            .is_some()
+                })
+            else {
                 return ViewerDemand::Include;
             };
             let allowed_targets = runtime
@@ -2380,6 +2397,10 @@ impl ShardExecution {
             }
             None => {
                 debug_assert!(self.runtime.fabric_plan(track_handle).is_some());
+                let destinations: Vec<_> = self.runtime.fabric_subscribers(track_handle).collect();
+                for destination in destinations {
+                    self.retire_rtp_subscription(track_handle, destination);
+                }
                 usize::from(self.runtime.apply_fabric_plan(track_handle, None))
             }
         };
@@ -2407,6 +2428,9 @@ impl ShardExecution {
         let revoke: Vec<_> = change.revoke.iter().filter_map(resolve).collect();
         let subscribe: Vec<_> = change.subscribe.iter().filter_map(resolve).collect();
         let previous = self.has_planned_subscribers(track);
+        for &destination in &revoke {
+            self.retire_rtp_subscription(track, destination);
+        }
         self.runtime
             .change_fabric_interests(track, &revoke, &subscribe, generation);
         self.update_fabric_demand(track, change.publication, previous);
@@ -3304,10 +3328,28 @@ impl ShardExecution {
             return false;
         };
         self.fabric_publisher_authorized(publisher, branch.source())
-            && self
-                .registry
-                .resolve_mut(destination)
-                .is_some_and(|receiver| receiver.attach_fabric_rtp_output(branch, leg, source))
+            && self.attach_rtp_mapping(branch, destination, leg, source)
+    }
+
+    #[cfg(test)]
+    fn attach_rtp_mapping(
+        &mut self,
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+        leg: crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
+        source: crate::rtp::fabric_egress::SourceMetadata,
+    ) -> bool {
+        let mid = leg.output().mid;
+        if !self
+            .registry
+            .resolve_mut(destination)
+            .is_some_and(|receiver| receiver.attach_fabric_rtp_output(leg, source))
+        {
+            return false;
+        }
+        self.runtime
+            .stage_rtp_subscription(destination, mid, branch);
+        true
     }
 
     fn local_rtp_profile_enabled(profile: pulsebeam_core::fabric::Profile) -> bool {
@@ -3350,8 +3392,10 @@ impl ShardExecution {
             .is_none()
             .then(|| receiver.selected_fabric_video_encoding(mid, track))
             .flatten();
+        let slot = self.runtime.rtp_subscription(destination, mid);
         let mut committed = None;
-        if let Some((bound, active)) = receiver.fabric_rtp_output_branches(mid) {
+        if let Some(bound) = slot.selected.or(slot.active) {
+            let active = slot.active;
             let live = |branch| {
                 self.runtime
                     .fabric_handoff_owner(branch, destination)
@@ -3361,6 +3405,9 @@ impl ShardExecution {
             let bound_live = live(bound);
             if let Some(branch) = active.filter(|branch| Some(*branch) != committed) {
                 self.retire_bound_fabric_rtp(destination, branch);
+            }
+            if !bound_live && Some(bound) != active {
+                self.retire_bound_fabric_rtp(destination, bound);
             }
             if bound_live {
                 if Some(bound.source()) == whole {
@@ -3452,13 +3499,19 @@ impl ShardExecution {
             }
             return;
         };
-        if !self.registry.resolve_mut(destination).is_some_and(|owner| {
-            owner.bind_local_rtp_output(branch, mid, primary, emission, requires_dd)
-        }) {
+        if !self
+            .registry
+            .resolve_mut(destination)
+            .is_some_and(|owner| owner.bind_local_rtp_output(mid, primary, emission, requires_dd))
+        {
             if install_branch && reuse.is_none() {
                 self.runtime.retire_fabric_branch(branch, destination);
             }
-        } else if project_wan {
+            return;
+        }
+        self.runtime
+            .stage_rtp_subscription(destination, mid, branch);
+        if project_wan {
             tracing::debug!(
                 ?destination,
                 ?branch,
@@ -3479,14 +3532,33 @@ impl ShardExecution {
         }
     }
 
+    fn retire_rtp_subscription(
+        &mut self,
+        track: crate::keys::TrackHandle,
+        destination: ParticipantHandle,
+    ) {
+        let branches: arrayvec::ArrayVec<_, { crate::route::fabric::local::MAX_BRANCHES * 2 }> =
+            self.runtime
+                .rtp_subscription_branches(track, destination)
+                .collect();
+        for branch in branches {
+            self.retire_bound_fabric_rtp(destination, branch);
+        }
+    }
+
     fn retire_bound_fabric_rtp(
         &mut self,
         destination: ParticipantHandle,
         branch: FabricLocalBranch,
     ) {
+        let active_mid = self
+            .runtime
+            .remove_rtp_subscription_branch(destination, branch);
         self.runtime.retire_fabric_branch(branch, destination);
-        if let Some(receiver) = self.registry.resolve_mut(destination) {
-            receiver.retire_fabric_rtp_scope(branch);
+        if let Some(scope) = branch.scope()
+            && let Some(receiver) = self.registry.resolve_mut(destination)
+        {
+            receiver.retire_fabric_rtp_scope(scope, active_mid);
             self.registry.wake_rtc(destination);
         }
     }
@@ -3501,21 +3573,25 @@ impl ShardExecution {
             if self.registry.wake_quic(destination) {
                 continue;
             }
-            if !self
-                .registry
-                .resolve_mut(destination)
-                .is_some_and(|receiver| {
-                    receiver.has_fabric_rtp_output(branch)
-                        && video_source.is_none_or(|(track, encoding)| {
-                            self.runtime
-                                .fabric_branch_target(branch)
-                                .is_some_and(|target| {
-                                    receiver.fabric_video_output_selects(
-                                        branch, track, encoding, target,
-                                    )
-                                })
-                        })
-                })
+            let Some((mid, slot)) = self.runtime.rtp_subscription_for(destination, branch) else {
+                continue;
+            };
+            if let Some((track, encoding)) = video_source
+                && !self
+                    .runtime
+                    .fabric_branch_target(branch)
+                    .is_some_and(|target| {
+                        self.registry
+                            .resolve_mut(destination)
+                            .is_some_and(|receiver| {
+                                receiver.fabric_video_output_selects(
+                                    mid,
+                                    (track, encoding, target),
+                                    slot.selected == Some(branch),
+                                    slot.active == Some(branch),
+                                )
+                            })
+                    })
             {
                 continue;
             }
@@ -3527,7 +3603,8 @@ impl ShardExecution {
                     destination,
                     now,
                     |receiver, sequence, packet, evidence| {
-                        let replaced = receiver.queue_bound_fabric_rtp(
+                        receiver.queue_bound_fabric_rtp(
+                            mid,
                             branch,
                             (sequence, &packet, evidence),
                             video_source,
@@ -3541,14 +3618,14 @@ impl ShardExecution {
                                 header.timestamp,
                             );
                         }
-                        Ok::<_, crate::rtp::fabric_egress::AdmissionError>((
-                            header.profile,
-                            replaced,
-                        ))
+                        Ok::<_, crate::rtp::fabric_egress::AdmissionError>(header.profile)
                     },
                 ) {
-                    Ok(Some((_profile, replaced))) => {
-                        if let Some(branch) = replaced {
+                    Ok(Some(_profile)) => {
+                        if let Some(branch) =
+                            self.runtime
+                                .commit_rtp_subscription(destination, mid, branch)
+                        {
                             self.retire_bound_fabric_rtp(destination, branch);
                         }
                         if let Some(_receiver) = self.registry.resolve_mut(destination) {

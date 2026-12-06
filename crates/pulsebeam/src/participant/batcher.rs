@@ -27,8 +27,7 @@ pub trait NetworkEgress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Handoff {
     pub participant: crate::keys::ParticipantHandle,
-    pub branch: crate::shard::router::FabricLocalBranch,
-    pub ingress: Option<std::num::NonZeroU64>,
+    pub scope: pulsebeam_rtc::MediaScope,
     pub id: u64,
 }
 
@@ -327,11 +326,10 @@ mod tests {
     #[test]
     fn revocation_and_a_short_udp_prefix_resolve_exact_handoffs() {
         let participant = slotmap::SlotMap::with_key().insert(());
-        let branch = crate::shard::router::FabricLocalBranch::for_test();
+        let scope = pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN);
         let ticket = |id| Handoff {
             participant,
-            branch,
-            ingress: None,
+            scope,
             id,
         };
         let addr = create_test_addr();

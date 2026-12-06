@@ -1,5 +1,6 @@
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
+use crate::media::Mid;
 use crate::participant::reverse::ReversePacket;
 use crate::route::fabric::local::{
     Emission, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, PacketView, Rejection,
@@ -12,7 +13,10 @@ use crate::route::fabric::{
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
 use pulsebeam_runtime::time::Instant;
 use slotmap::SlotMap;
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroU64,
+};
 
 use super::worker::ShardFrame;
 
@@ -82,7 +86,7 @@ impl FabricLocalBranch {
         std::num::NonZeroU128::new((source << 64) | branch).map(pulsebeam_rtc::MediaScope::new)
     }
 
-    pub(crate) fn from_scope(scope: pulsebeam_rtc::MediaScope) -> Option<Self> {
+    pub(super) fn from_scope(scope: pulsebeam_rtc::MediaScope) -> Option<Self> {
         let bits = scope.owner().get();
         let source = u64::try_from(bits >> 64).ok()?;
         let branch = u64::try_from(bits & u128::from(u64::MAX)).ok()?;
@@ -90,16 +94,6 @@ impl FabricLocalBranch {
             source: slotmap::KeyData::from_ffi(source).into(),
             branch: slotmap::KeyData::from_ffi(branch).into(),
         })
-    }
-}
-
-#[cfg(test)]
-impl FabricLocalBranch {
-    pub(crate) fn for_test() -> Self {
-        Self {
-            source: slotmap::SlotMap::with_key().insert(()),
-            branch: slotmap::SlotMap::with_key().insert(()),
-        }
     }
 }
 
@@ -522,10 +516,23 @@ fn fabric_profile_fits(kind: crate::entity::TrackKind, emission: Emission) -> bo
     ) || (kind == TrackKind::Video && emission.profile().is_video())
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct RtpSubscription {
+    pub selected: Option<FabricLocalBranch>,
+    pub active: Option<FabricLocalBranch>,
+}
+
+impl RtpSubscription {
+    fn contains(self, branch: FabricLocalBranch) -> bool {
+        self.selected == Some(branch) || self.active == Some(branch)
+    }
+}
+
 pub(crate) struct ShardRuntime {
     tracks: SlotMap<TrackHandle, TrackRuntime>,
     track_handles: HashMap<crate::entity::PublicationKey, TrackHandle>,
     fabric_sources: SlotMap<FabricSourceHandle, FabricSource>,
+    rtp_subscriptions: HashMap<ParticipantHandle, BTreeMap<Mid, RtpSubscription>>,
     last_fabric_incarnation: u64,
     shard_id: ShardId,
     pub(crate) routes: RouteRuntime,
@@ -537,6 +544,7 @@ impl ShardRuntime {
             tracks: SlotMap::with_key(),
             track_handles: HashMap::new(),
             fabric_sources: SlotMap::with_key(),
+            rtp_subscriptions: HashMap::new(),
             last_fabric_incarnation: 0,
             shard_id,
             routes: RouteRuntime::new(shard_id),
@@ -1642,6 +1650,7 @@ impl ShardRuntime {
     }
 
     pub(crate) fn retire_fabric_participant(&mut self, participant: ParticipantHandle) {
+        self.rtp_subscriptions.remove(&participant);
         for (_, track) in &mut self.tracks {
             track
                 .subscriptions
@@ -1956,6 +1965,112 @@ impl ShardRuntime {
                     .map(move |(branch, destination)| {
                         (FabricLocalBranch { source, branch }, destination)
                     })
+            })
+    }
+
+    pub(super) fn rtp_subscription(
+        &self,
+        destination: ParticipantHandle,
+        mid: Mid,
+    ) -> RtpSubscription {
+        self.rtp_subscriptions
+            .get(&destination)
+            .and_then(|slots| slots.get(&mid).copied())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn rtp_subscription_for(
+        &self,
+        destination: ParticipantHandle,
+        branch: FabricLocalBranch,
+    ) -> Option<(Mid, RtpSubscription)> {
+        self.rtp_subscriptions
+            .get(&destination)?
+            .iter()
+            .find_map(|(&mid, &slot)| slot.contains(branch).then_some((mid, slot)))
+    }
+
+    pub(super) fn stage_rtp_subscription(
+        &mut self,
+        destination: ParticipantHandle,
+        mid: Mid,
+        branch: FabricLocalBranch,
+    ) {
+        debug_assert!(self.fabric_handoff_owner(branch, destination).is_some());
+        debug_assert!(
+            self.rtp_subscription_for(destination, branch)
+                .is_none_or(|(bound, _)| bound == mid)
+        );
+        self.rtp_subscriptions
+            .entry(destination)
+            .or_default()
+            .entry(mid)
+            .or_default()
+            .selected = Some(branch);
+    }
+
+    pub(super) fn commit_rtp_subscription(
+        &mut self,
+        destination: ParticipantHandle,
+        mid: Mid,
+        branch: FabricLocalBranch,
+    ) -> Option<FabricLocalBranch> {
+        let slot = self
+            .rtp_subscriptions
+            .get_mut(&destination)?
+            .get_mut(&mid)?;
+        debug_assert!(slot.contains(branch));
+        slot.active.replace(branch).filter(|&old| old != branch)
+    }
+
+    pub(super) fn remove_rtp_subscription_branch(
+        &mut self,
+        destination: ParticipantHandle,
+        branch: FabricLocalBranch,
+    ) -> Option<Mid> {
+        let (mid, mut slot) = self.rtp_subscription_for(destination, branch)?;
+        let active = slot.active == Some(branch);
+        if active {
+            slot.active = None;
+        }
+        if slot.selected == Some(branch) {
+            slot.selected = None;
+        }
+        let slots = self.rtp_subscriptions.get_mut(&destination)?;
+        if slot.selected.is_none() && slot.active.is_none() {
+            slots.remove(&mid);
+            if slots.is_empty() {
+                self.rtp_subscriptions.remove(&destination);
+            }
+        } else {
+            slots.insert(mid, slot);
+        }
+        active.then_some(mid)
+    }
+
+    pub(super) fn rtp_subscription_branches(
+        &self,
+        track: TrackHandle,
+        destination: ParticipantHandle,
+    ) -> impl Iterator<Item = FabricLocalBranch> + '_ {
+        self.rtp_subscriptions
+            .get(&destination)
+            .into_iter()
+            .flat_map(|slots| {
+                slots
+                    .values()
+                    .flat_map(|slot| {
+                        [
+                            slot.selected,
+                            slot.active.filter(|&active| slot.selected != Some(active)),
+                        ]
+                    })
+                    .flatten()
+            })
+            .filter(move |branch| {
+                self.fabric_sources
+                    .get(branch.source)
+                    .is_some_and(|source| source.track == track)
             })
     }
 

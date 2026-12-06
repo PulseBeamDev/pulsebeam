@@ -110,7 +110,7 @@ pub(crate) trait ParticipantSink {
     );
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
     fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket);
-    fn request_fabric_refresh(&mut self, branch: crate::shard::router::FabricLocalBranch);
+    fn request_fabric_refresh(&mut self, scope: pulsebeam_rtc::MediaScope);
     fn exit(&mut self);
 
     #[cfg(test)]
@@ -245,7 +245,7 @@ pub mod test_utils {
             self.owned_unsubscribes.push(reference);
         }
 
-        fn request_fabric_refresh(&mut self, _branch: crate::shard::router::FabricLocalBranch) {}
+        fn request_fabric_refresh(&mut self, _scope: pulsebeam_rtc::MediaScope) {}
 
         fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket) {
             self.reverse_requests.push(stream);
