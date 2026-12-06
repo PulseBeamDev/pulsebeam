@@ -1,6 +1,6 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load(":cli.bzl", "cli_artifacts")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
@@ -14,6 +14,9 @@ config_setting(name = "aarch64", constraint_values = ["@platforms//cpu:aarch64"]
 
 py_binary(name = "packager", srcs = ["package.py"], main = "package.py")
 py_binary(name = "global_packager", srcs = ["global.py"], main = "global.py")
+
+py_library(name = "archive_contract_lib", srcs = ["archive_contract.py"], testonly = True)
+py_library(name = "listener_contract_lib", srcs = ["listener_contract.py"], testonly = True)
 
 RELEASE_SERVER = "//crates/pulsebeam:server"
 SERVER_MANIFEST = "//crates/pulsebeam:Cargo.toml"
@@ -92,7 +95,7 @@ test_suite(name = "fast", tests = [":plan_contract", ":publication_contract", ":
 
 py_test(
     name = "cli_release_contract",
-    srcs = ["archive_contract.py", "cli_contract.py", "cli_contract_test.py", "elf_contract.py", "stage_publication.py"],
+    srcs = ["cli_contract.py", "cli_contract_test.py", "elf_contract.py", "stage_publication.py"],
     main = "cli_contract_test.py",
     imports = ["."],
     size = "small",
@@ -102,15 +105,16 @@ py_test(
         "--npx", "$(rootpath //release/npm:npx)",
     ],
     data = ["distribution.toml", "//release/npm:package.json", "//release/npm:npx"],
-    deps = ["//release/npm:cli_package_lib"],
+    deps = [":archive_contract_lib", "//release/npm:cli_package_lib"],
 )
 
 py_test(
     name = "publication_contract",
-    srcs = ["archive_contract.py", "stage_publication.py", "stage_publication_test.py"],
+    srcs = ["stage_publication.py", "stage_publication_test.py"],
     main = "stage_publication_test.py",
     imports = ["."],
     size = "small",
+    deps = [":archive_contract_lib"],
 )
 
 py_test(
@@ -127,7 +131,14 @@ rust_binary(
     srcs = ["auth_fixture.rs"],
     edition = "2024",
     testonly = True,
-    deps = ["//crates/pulsebeam-auth", "//server/rust:packaged_server", "@crates//:rcgen", "@crates//:serde_json"],
+    deps = [
+        "//agents/pulsebeam-agent-quic",
+        "//crates/pulsebeam-auth",
+        "//crates/pulsebeam-proto:pulsebeam-proto-json",
+        "//server/rust:packaged_server",
+        "@crates//:rcgen",
+        "@crates//:serde_json",
+    ],
 )
 
 rust_binary(
@@ -148,7 +159,8 @@ rust_binary(
 
 py_test(
     name = "install_contract",
-    srcs = ["install_contract.py", "archive_contract.py", "listener_contract.py"],
+    srcs = ["install_contract.py"],
+    deps = [":archive_contract_lib", ":listener_contract_lib"],
     main = "install_contract.py",
     args = [
         "--local", "$(rootpath :local)",
@@ -162,7 +174,8 @@ py_test(
 
 py_test(
     name = "regional_media_contract",
-    srcs = ["regional_contract.py", "archive_contract.py", "listener_contract.py"],
+    srcs = ["regional_contract.py"],
+    deps = [":archive_contract_lib", ":listener_contract_lib"],
     main = "regional_contract.py",
     args = [
         "--local", "$(rootpath :local)",
@@ -206,7 +219,8 @@ py_test(
 
 py_test(
     name = "oci_artifact_contract",
-    srcs = ["oci_artifact_contract.py", "archive_contract.py"],
+    srcs = ["oci_artifact_contract.py"],
+    deps = [":archive_contract_lib"],
     main = "oci_artifact_contract.py",
     args = [
         "--image", "$(rootpath :image)",

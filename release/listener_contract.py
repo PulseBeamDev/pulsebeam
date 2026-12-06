@@ -44,15 +44,15 @@ def reserve_ports(count, *, regional=False):
         return nodes
 
 
-def request(port, path, *, body=None, token=None, owner=None, deadline=None):
+def request(port, path, *, body=None, token=None, idempotency_key=None, deadline=None):
     timeout = 2 if deadline is None else min(2, deadline - time.monotonic())
     if timeout <= 0:
         raise TimeoutError("readiness deadline expired")
     conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         headers = {} if token is None else {"Authorization": "Bearer " + token}
-        if owner is not None:
-            headers.update({"PulseBeam-Owner": owner, "PulseBeam-Attempt": "1"})
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = str(idempotency_key)
         if body is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(body)

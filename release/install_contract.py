@@ -46,7 +46,7 @@ listen = "[::1]:{ports['gossip']}"
         try:
             wait_for(node, lambda deadline: (
                 request(ports["internal"], "/healthz", deadline=deadline)[0] == 200
-                and request(ports["http"], "/api/v1/native/admissions", deadline=deadline)[0] == 405
+                and request(ports["http"], "/api/v1/native/webrtc", deadline=deadline)[0] == 405
             ), "installed server did not open the production listeners", startup=True)
             assert request(ports["internal"], "/metrics")[0] == 200
             assert request(ports["http"], "/metrics")[0] == 404

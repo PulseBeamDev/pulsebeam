@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 
 from release.archive_contract import archive_binary, archive_path, native_target, sha256, verify_checksum
 from release.listener_contract import loopback_env, request, reserve_ports, stop, wait_for
@@ -79,6 +80,15 @@ def run_profile(command, clients, nodes, specs, fanout, seconds, env):
     return sample
 
 
+def bootstrap(ports, fixture, *, room="release-roster", authenticated=True):
+    return request(
+        ports["http"], "/api/v1/native/quic",
+        body={"profile": fixture["native_quic_profile"], "fabric": fixture["native_quic_offer"], "room": room},
+        token=fixture["token"] if authenticated else None,
+        idempotency_key=uuid.uuid4(),
+    )
+
+
 def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                            fanouts, profile_seconds):
     directory.mkdir()
@@ -140,7 +150,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
             try:
                 wait_for(node, lambda deadline: (
                     request(ports["internal"], "/healthz", deadline=deadline)[0] == 200
-                    and request(ports["http"], "/api/v1/native/admissions", deadline=deadline)[0] == 405
+                    and request(ports["http"], "/api/v1/native/webrtc", deadline=deadline)[0] == 405
                 ), "internal and signaling listeners did not become live", startup=True)
                 yield node
             except Exception:
@@ -228,16 +238,12 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
             "--enroll-regional-boots",
         ], cwd=path, env=env, timeout=10, check=True)
 
-    token = fixture["token"]
-    def admission(room="release-roster", bearer=token):
-        return request(specs[0]["http"], "/api/v1/native/admissions", body={"room": room}, token=bearer)
-
     def authorized():
-        status, body = admission()
-        assert status in {200, 503}, status
-        if status == 200:
-            assert isinstance(json.loads(body)["owner"], str)
-        return status == 200
+        status, body = bootstrap(specs[0], fixture)
+        assert status in {201, 503}, status
+        if status == 201:
+            assert len(json.loads(body)["attach_ticket"]) == 32
+        return status == 201
 
     def peer_ready():
         status, metrics = request(specs[0]["internal"], "/metrics")
@@ -252,18 +258,12 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         return active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, env, fixture)
 
     with serve(0) as first:
-        assert admission(bearer=None)[0] == 401
-        assert admission()[0] == 503
+        assert bootstrap(specs[0], fixture, authenticated=False)[0] == 401
+        assert bootstrap(specs[0], fixture)[0] == 503
         with serve(1):
             wait_for(first, authorized, "scoped admission did not become available")
             wait_for(first, peer_ready, "authenticated direct control not reported available")
-            status, issued = admission()
-            assert status == 200
-            owner = json.loads(issued)["owner"]
-            assert request(
-                specs[0]["http"], "/api/v1/native", token=token, owner=owner,
-                body={"profile": "pulsebeam.media.v1", "room": "out-of-scope", "offer": ""},
-            )[0] == 403
+            assert bootstrap(specs[0], fixture, room="out-of-scope")[0] == 403
             prior_generation, prior_pin = peer_floor()
             assert len(prior_pin) == 32
         # Use the exact same files and stable TLS credentials. Only the committed boot changes.
@@ -322,8 +322,6 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
             assert time.monotonic() < deadline, f"media witness did not reach {name}"
             time.sleep(0.025)
 
-    token = fixture["token"]
-    admission = {"room": "release-roster"}
     [wave] = fixture["waves"]
     coordination = directory / "witness"
     coordination.mkdir()
@@ -333,18 +331,15 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
                "recovery": {"direct": url(3), "coordination": str(coordination)}}
     with ExitStack() as stack:
         affected, origin, direct = (stack.enter_context(serve(index)) for index in (0, 1, 3))
-        assert request(specs[0]["http"], "/api/v1/native/admissions", body=admission)[0] == 401
-        assert request(specs[0]["http"], "/api/v1/native/admissions", body=admission, token=token)[0] == 503
+        assert bootstrap(specs[0], fixture, authenticated=False)[0] == 401
+        assert bootstrap(specs[0], fixture)[0] == 503
         relay = stack.enter_context(serve(2))
         wait_for(affected, lambda: metric_at(0, "regional_boot_discovery_clock_qualified 1"),
                  "routed boot discovery requires a synchronized kernel UTC/TAI clock on the local runner")
         wait_for(affected, boot_ready, "the only relay path and the direct control were not boot-admitted")
-        status, issued = request(specs[0]["http"], "/api/v1/native/admissions", body=admission, token=token)
-        assert status == 200, (status, issued)
-        assert request(
-            specs[0]["http"], "/api/v1/native", token=token, owner=json.loads(issued)["owner"],
-            body={"profile": "pulsebeam.media.v1", "room": "out-of-scope", "offer": ""},
-        )[0] == 403
+        status, _ = bootstrap(specs[0], fixture)
+        assert status == 201, status
+        assert bootstrap(specs[0], fixture, room="out-of-scope")[0] == 403
         prior = [peer_floor(index, 2) for index in (0, 1)]
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as witness:
             try:

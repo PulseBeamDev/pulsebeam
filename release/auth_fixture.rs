@@ -76,6 +76,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         json!({
             "registry": registry,
             "token": token("fixture", vec![Action::Join])?,
+            "native_quic_profile": pulsebeam_proto::native_quic::PROFILE,
+            "native_quic_offer": pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT.encode(),
             "waves": waves,
             "receipts": receipts,
         })
