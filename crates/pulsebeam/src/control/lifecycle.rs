@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroUsize,
 };
 
@@ -1662,21 +1662,28 @@ impl TrackLifecycle {
                     .iter()
                     .filter_map(|id| desired.locations.get(id))
             })
-            .map(|location| (location.shard, location.connection))
-            .collect::<BTreeSet<_>>();
+            .map(|location| (location.connection, location.shard))
+            .collect::<BTreeMap<_, _>>();
         let previous = self
             .bindings
             .get(&identity)
             .into_iter()
             .flatten()
             .filter_map(|id| self.locations.get(&identity)?.get(id))
-            .map(|location| (location.shard, location.connection))
-            .collect::<BTreeSet<_>>();
+            .map(|location| (location.connection, location.shard))
+            .collect::<BTreeMap<_, _>>();
+
+        // Residence only addresses the update. It is not part of the interest.
+        let removed = previous
+            .iter()
+            .filter(|(connection, _)| !current.contains_key(connection));
+        let added = current
+            .iter()
+            .filter(|(connection, _)| !previous.contains_key(connection));
         let mut changes = BTreeMap::new();
-        for (&(shard, connection), subscribe) in previous
-            .difference(&current)
+        for ((&connection, &shard), subscribe) in removed
             .map(|entry| (entry, false))
-            .chain(current.difference(&previous).map(|entry| (entry, true)))
+            .chain(added.map(|entry| (entry, true)))
         {
             let change = changes.entry(shard).or_insert_with(|| FabricInterests {
                 publication: identity.publication_id,
@@ -3520,6 +3527,16 @@ mod tests {
             .unwrap();
         assert!(effect_kinds(&second).is_empty());
         assert!(fabric_interest_changes(&second).is_empty());
+
+        let mut moved = lifecycle.desired_state(identity, &registry);
+        moved
+            .locations
+            .get_mut(&endpoint(2, 1).into())
+            .unwrap()
+            .shard = ShardId::new(1);
+        let mut stager = TrackLifecycleStager::new(second.generation);
+        lifecycle.stage_fabric_interests(identity, Some(&moved), &mut stager);
+        assert!(fabric_interest_changes(&stager.finish()).is_empty());
 
         let remove_exact = lifecycle
             .unsubscribe(room(1), participant(2), exact, &registry, Instant::now())

@@ -532,7 +532,7 @@ mod tests {
 
     fn packet(sequence: u32) -> FabricPublication {
         FabricPublication {
-            source: Default::default(),
+            source: crate::shard::router::FabricSourceHandle::allocate().unwrap(),
             arrival: pulsebeam_runtime::time::Instant::now(),
             sequence: u64::from(sequence),
             reliable: None,

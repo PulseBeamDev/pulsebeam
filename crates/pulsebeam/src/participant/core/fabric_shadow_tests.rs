@@ -1524,8 +1524,7 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
         }
     ));
 
-    let fenced =
-        slotmap::SlotMap::<crate::shard::router::FabricSourceHandle, ()>::with_key().insert(());
+    let fenced = crate::shard::router::FabricSourceHandle::allocate().unwrap();
     let shadow = connection.media_ingress.values_mut().next().unwrap();
     shadow.publisher_source = Some(fenced);
     shadow.observation = None;

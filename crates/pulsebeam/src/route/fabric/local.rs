@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 
+use indexmap::IndexMap;
 use pulsebeam_core::{
     dd::evidence::{
         Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, Frames, ProjectionEvidence,
@@ -16,7 +17,6 @@ use pulsebeam_core::{
     },
 };
 use pulsebeam_runtime::time::{Duration, Instant};
-use slotmap::SlotMap;
 
 use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
 use crate::keys::ParticipantHandle;
@@ -29,8 +29,17 @@ pub(crate) use reliable::{
 };
 pub(crate) use repair::{RepairAdmission, RepairFragment, RepairRequest};
 
-slotmap::new_key_type! {
-    pub struct FabricBranchHandle;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FabricBranchHandle(NonZeroU64);
+
+impl FabricBranchHandle {
+    pub(crate) const fn from_incarnation(incarnation: NonZeroU64) -> Self {
+        Self(incarnation)
+    }
+
+    pub(crate) const fn incarnation(self) -> NonZeroU64 {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,7 +376,8 @@ pub struct SourceFanout {
     high: Option<u64>,
     fates: BTreeMap<u64, Frozen>,
     retired_before: u64,
-    branches: SlotMap<FabricBranchHandle, Branch>,
+    branches: IndexMap<FabricBranchHandle, Branch>,
+    last_branch: u64,
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
     media_identity: Option<Box<MediaIdentity>>,
@@ -708,7 +718,8 @@ impl SourceFanout {
             fates: BTreeMap::new(),
             retired_before: 0,
             media_identity: None,
-            branches: SlotMap::with_key(),
+            branches: IndexMap::new(),
+            last_branch: 0,
             fenced: false,
             evidence: emission.selects_dd_encoding().then(Box::default),
         }
@@ -773,24 +784,31 @@ impl SourceFanout {
         if self.emission.mask & bit(ExtensionKind::DependencyDescriptor) != 0 {
             self.evidence.get_or_insert_with(Box::default);
         }
-        Some(self.branches.insert(Branch {
-            destination,
-            interest_start: 0,
-            admissions: LiveAdmissions::default(),
-            repairs: None,
-            queue: VecDeque::with_capacity(QUEUE_PACKETS),
-            qualified_whole,
-            filter,
-            dd_reset: None,
-            dd_structure: None,
-            omitted: 0,
-            last_omitted: None,
-            missing: VecDeque::new(),
-        }))
+        let incarnation = NonZeroU64::new(self.last_branch.checked_add(1)?)?;
+        self.last_branch = incarnation.get();
+        let handle = FabricBranchHandle(incarnation);
+        self.branches.insert(
+            handle,
+            Branch {
+                destination,
+                interest_start: 0,
+                admissions: LiveAdmissions::default(),
+                repairs: None,
+                queue: VecDeque::with_capacity(QUEUE_PACKETS),
+                qualified_whole,
+                filter,
+                dd_reset: None,
+                dd_structure: None,
+                omitted: 0,
+                last_omitted: None,
+                missing: VecDeque::new(),
+            },
+        );
+        Some(handle)
     }
 
     pub(crate) fn set_branch_interest_start(&mut self, branch: FabricBranchHandle, start: u64) {
-        if let Some(branch) = self.branches.get_mut(branch) {
+        if let Some(branch) = self.branches.get_mut(&branch) {
             branch.interest_start = start;
         }
     }
@@ -798,7 +816,7 @@ impl SourceFanout {
     pub(crate) fn branch_target(&self, branch: FabricBranchHandle) -> Option<DecodeTarget> {
         Some(
             self.branches
-                .get(branch)?
+                .get(&branch)?
                 .filter
                 .as_ref()?
                 .selected_target(),
@@ -819,7 +837,7 @@ impl SourceFanout {
             .and_then(|evidence| evidence.context.projection_demand_context());
         self.branches
             .iter()
-            .filter_map(|(handle, branch)| {
+            .filter_map(|(&handle, branch)| {
                 match viewer(branch.destination, handle) {
                     ViewerDemand::Unauthorized => return None,
                     ViewerDemand::Staged {
@@ -829,7 +847,7 @@ impl SourceFanout {
                         let previous = branch.filter.as_deref();
                         let next = self
                             .branches
-                            .get(replacement)
+                            .get(&replacement)
                             .filter(|next| next.destination == branch.destination)
                             .and_then(|next| next.filter.as_deref());
                         if replacement != handle
@@ -866,7 +884,7 @@ impl SourceFanout {
     ) -> impl Iterator<Item = (FabricBranchHandle, ParticipantHandle)> + '_ {
         self.branches
             .iter()
-            .map(|(handle, branch)| (handle, branch.destination))
+            .map(|(&handle, branch)| (handle, branch.destination))
     }
 
     pub(crate) fn repair_until(
@@ -984,7 +1002,7 @@ impl SourceFanout {
         request: RepairRequest,
     ) -> Option<Instant> {
         let expectation = self.repair_until(expectations, now, target, request)?;
-        let repairs = self.branches.get(target.branch)?.repairs.as_ref()?;
+        let repairs = self.branches.get(&target.branch)?.repairs.as_ref()?;
         if repairs.incarnation != target.incarnation {
             return None;
         }
@@ -1012,7 +1030,7 @@ impl SourceFanout {
             return RepairAdmission::Ineligible;
         };
         self.branches
-            .get_mut(target.branch)
+            .get_mut(&target.branch)
             .map_or(RepairAdmission::Ineligible, |branch| {
                 let repairs = branch
                     .repairs
@@ -1025,7 +1043,7 @@ impl SourceFanout {
     }
 
     fn data_repairs(&mut self, target: RepairTarget) -> Option<&mut repair::Repairs> {
-        let branch = self.branches.get_mut(target.branch)?;
+        let branch = self.branches.get_mut(&target.branch)?;
         if branch.destination != target.destination {
             return None;
         }
@@ -1085,7 +1103,7 @@ impl SourceFanout {
     pub(crate) fn next_data_repair_expiry(&self) -> Option<(Instant, RepairTarget, RepairRequest)> {
         self.branches
             .iter()
-            .filter_map(|(branch, bound)| {
+            .filter_map(|(&branch, bound)| {
                 let repairs = bound.repairs.as_ref()?;
                 let (expires, request) = repairs.next_expiry()?;
                 let target = RepairTarget {
@@ -1101,7 +1119,7 @@ impl SourceFanout {
     pub(crate) fn next_data_repair(&self) -> Option<RepairWork> {
         self.branches
             .iter()
-            .filter_map(|(branch, bound)| {
+            .filter_map(|(&branch, bound)| {
                 let repairs = bound.repairs.as_ref()?;
                 let (due, expires, request, queued) = repairs.next()?;
                 Some(RepairWork {
@@ -1132,7 +1150,7 @@ impl SourceFanout {
         fragment: RepairFragment,
         sequence: u64,
     ) {
-        for (handle, branch) in &mut self.branches {
+        for (&handle, branch) in &mut self.branches {
             if let Some(repairs) = &mut branch.repairs
                 && let Some(request) = repairs.for_fragment(fragment)
                 && branch
@@ -1176,7 +1194,7 @@ impl SourceFanout {
         {
             return;
         }
-        if let Some(branch) = self.branches.get_mut(target.branch)
+        if let Some(branch) = self.branches.get_mut(&target.branch)
             && branch
                 .queue
                 .iter()
@@ -1289,7 +1307,7 @@ impl SourceFanout {
         if !valid_fragment
             || !self
                 .branches
-                .get(target.branch)
+                .get(&target.branch)
                 .and_then(|branch| branch.repairs.as_ref())
                 .is_some_and(|repairs| repairs.can_claim(now, request, sequence))
         {
@@ -1340,7 +1358,7 @@ impl SourceFanout {
         let Some(high) = self.high else {
             return RepairQueue::Unavailable;
         };
-        let Some(branch) = self.branches.get_mut(target.branch) else {
+        let Some(branch) = self.branches.get_mut(&target.branch) else {
             return RepairQueue::Unavailable;
         };
         branch.discard_stale(now, &self.fates, |_| true);
@@ -1408,7 +1426,7 @@ impl SourceFanout {
             return None;
         }
         loop {
-            let branch = self.branches.get_mut(handle)?;
+            let branch = self.branches.get_mut(&handle)?;
             branch.discard_stale(now, &self.fates, &permits);
             let front = branch.queue.front()?;
             let (sequence, repair_only, hops, ingress) =
@@ -1428,7 +1446,7 @@ impl SourceFanout {
                 self.repair_until(expectations?, now, target, request)
                     .map(|_| request)
             });
-            let branch = self.branches.get_mut(handle)?;
+            let branch = self.branches.get_mut(&handle)?;
             if repair_only.is_some() && repair_only != request {
                 branch.discard_front();
                 continue;
@@ -1475,7 +1493,7 @@ impl SourceFanout {
     pub(crate) fn branch_for(&self, destination: ParticipantHandle) -> Option<FabricBranchHandle> {
         self.branches
             .iter()
-            .find_map(|(handle, branch)| (branch.destination == destination).then_some(handle))
+            .find_map(|(&handle, branch)| (branch.destination == destination).then_some(handle))
     }
 
     pub(crate) fn branch_for_target(
@@ -1483,7 +1501,7 @@ impl SourceFanout {
         destination: ParticipantHandle,
         target: Option<DecodeTarget>,
     ) -> Option<FabricBranchHandle> {
-        self.branches.iter().find_map(|(handle, branch)| {
+        self.branches.iter().find_map(|(&handle, branch)| {
             (branch.destination == destination
                 && branch
                     .filter
@@ -1507,7 +1525,7 @@ impl SourceFanout {
         !self.fenced
             && self
                 .branches
-                .get(handle)
+                .get(&handle)
                 .is_some_and(|branch| branch.destination == destination)
     }
 
@@ -1519,7 +1537,7 @@ impl SourceFanout {
         if !self.authorizes(handle, destination) || self.evidence.is_none() {
             return false;
         }
-        let Some(branch) = self.branches.get_mut(handle) else {
+        let Some(branch) = self.branches.get_mut(&handle) else {
             return false;
         };
         if branch.dd_reset == self.high {
@@ -1535,7 +1553,7 @@ impl SourceFanout {
         if self.fenced {
             return None;
         }
-        self.branches.iter().find_map(|(handle, branch)| {
+        self.branches.iter().find_map(|(&handle, branch)| {
             (branch
                 .filter
                 .as_ref()
@@ -1546,7 +1564,7 @@ impl SourceFanout {
     }
 
     pub fn retire_branch(&mut self, handle: FabricBranchHandle) -> bool {
-        self.branches.remove(handle).is_some()
+        self.branches.shift_remove(&handle).is_some()
     }
 
     /// Accept an owned canonical attempt from the installed source. The
@@ -2191,7 +2209,7 @@ impl SourceFanout {
         permits: impl Fn(Option<NonZeroU64>) -> bool,
         write: impl FnOnce(u64, PacketView<'a>, OutputEvidence) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
-        let Some(branch) = self.branches.get_mut(branch) else {
+        let Some(branch) = self.branches.get_mut(&branch) else {
             return Ok(None);
         };
         if branch.destination != destination {

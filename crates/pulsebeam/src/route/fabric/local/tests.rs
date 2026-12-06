@@ -1,4 +1,5 @@
 use pulsebeam_core::{dd::DependencyDescriptorWriter, fabric::Header};
+use slotmap::SlotMap;
 
 use super::reliable::ExpectationError;
 use super::*;
@@ -78,7 +79,7 @@ impl SourceFanout {
         expectations.tick(now, |(branch, destination), unit, incarnation| {
             if fenced
                 || branches
-                    .get(branch)
+                    .get(&branch)
                     .is_none_or(|live| live.destination != destination)
             {
                 ExpectationWrite::Revoked
@@ -2903,7 +2904,7 @@ fn viewer_demand_omits_a_suspended_target_only_with_its_staged_replacement() {
     assert_eq!(demand(&fanout, None), 0b11);
     assert_eq!(demand(&fanout, Some(0b01)), 0b01);
     assert_eq!(demand(&fanout, Some(0b00)), 0b11);
-    fanout.branches[high]
+    fanout.branches[&high]
         .filter
         .as_mut()
         .unwrap()
