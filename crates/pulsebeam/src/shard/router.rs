@@ -8,7 +8,7 @@ use crate::route::fabric::local::{
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
-    ShardBinding, ShardOffer, network_repair::Interest, relay::LiveRelays,
+    ShardBinding, ShardOffer, network_repair::Interest, relay::LiveRelays, subscriber::Subscriber,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
 use indexmap::IndexMap;
@@ -524,10 +524,10 @@ pub(crate) struct InstalledTrackPlan {
     pub reverse_route: Option<crate::shard_update::CompiledRoute>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LocalSubscription {
     destination: ParticipantHandle,
     since: u64,
+    subscriber: Subscriber,
 }
 
 fn admits_fabric_encoding<'a>(
@@ -676,7 +676,8 @@ impl ShardRuntime {
         self.tracks
             .get(handle)
             .into_iter()
-            .flat_map(|track| track.subscriptions.iter().map(|entry| entry.destination))
+            .flat_map(|track| track.subscriptions.iter())
+            .map(|entry| entry.destination)
     }
 
     pub(crate) fn source_origin(&self, handle: TrackHandle) -> Option<ParticipantHandle> {
@@ -688,6 +689,9 @@ impl ShardRuntime {
             return;
         };
         if let Some(track) = self.tracks.remove(handle) {
+            for interest in track.subscriptions {
+                interest.subscriber.close();
+            }
             for &source in track.media.sources() {
                 self.retire_fabric_source(source);
             }
@@ -981,12 +985,12 @@ impl ShardRuntime {
             return Err(Rejection::Binding);
         };
         offer.interests_through = offer.interests_through.min(subscriptions_through);
-        if !self
-            .tracks
-            .get(bound.track)
-            .and_then(|track| track.subscriptions.first())
-            .is_some_and(|entry| entry.since <= offer.interests_through)
-        {
+        if !self.tracks.get(bound.track).is_some_and(|track| {
+            track
+                .subscriptions
+                .iter()
+                .any(|entry| entry.since <= offer.interests_through && entry.subscriber.is_live())
+        }) {
             return Err(Rejection::Binding);
         }
         bound.fanout.offer_from_shard(now, offer)
@@ -1027,7 +1031,11 @@ impl ShardRuntime {
         }
         let track = self.tracks.get_mut(target)?;
         let plan = track.plan.as_ref()?;
-        let subscribers = track.subscriptions.iter().map(|entry| entry.destination);
+        let subscribers = track
+            .subscriptions
+            .iter()
+            .filter(|entry| entry.subscriber.is_live());
+        let destinations = || subscribers.clone().map(|entry| entry.destination);
         if track.origin.is_some()
             || track.publisher.is_some()
             || !fabric_profile_fits(track.id.kind(), child.emission)
@@ -1056,12 +1064,10 @@ impl ShardRuntime {
                 || children
                     .iter()
                     .any(|member| member.spec.window.is_some() != child.window.is_some())
-                || members.len() != subscribers.len()
-                || !subscribers.clone().all(|member| members.contains(&member))
+                || members.len() != destinations().count()
+                || !destinations().all(|member| members.contains(&member))
                 || (child.window.is_none() || !child.emission.supports_wan_video_projection())
-                    && !subscribers
-                        .clone()
-                        .all(|member| source.fanout.branch_for(member).is_some())
+                    && !destinations().all(|member| source.fanout.branch_for(member).is_some())
             {
                 return None;
             }
@@ -1085,8 +1091,13 @@ impl ShardRuntime {
                 return None;
             }
             let mut fanout = SourceFanout::new(child.emission);
-            for member in subscribers.clone() {
-                fanout.install_branch(member, child.emission)?;
+            for interest in subscribers.clone() {
+                fanout.install_subscriber(
+                    interest.destination,
+                    child.emission,
+                    None,
+                    interest.subscriber.clone(),
+                )?;
             }
             let source = FabricSourceHandle::allocate()?;
             self.fabric_sources.insert(
@@ -1108,7 +1119,7 @@ impl ShardRuntime {
                         media_repairs: Vec::new(),
                         last_media_refresh: None,
                         last_ingress: NonZeroU64::MIN,
-                        members: subscribers.collect(),
+                        members: destinations().collect(),
                         wan_transit: plan.wan_transit,
                         relays: LiveRelays::default(),
                         expectations: None,
@@ -1803,9 +1814,14 @@ impl ShardRuntime {
     pub(crate) fn retire_fabric_participant(&mut self, participant: ParticipantHandle) {
         self.rtp_subscriptions.remove(&participant);
         for (_, track) in &mut self.tracks {
-            track
-                .subscriptions
-                .retain(|entry| entry.destination != participant);
+            track.subscriptions.retain(|entry| {
+                if entry.destination == participant {
+                    entry.subscriber.close();
+                    false
+                } else {
+                    true
+                }
+            });
         }
         self.fabric_sources.retain(|&key, source| {
             let owned = source.ingress.owner() == FabricOwner::Local(participant);
@@ -1846,15 +1862,20 @@ impl ShardRuntime {
         &mut self,
         track: TrackHandle,
         revoke: &[ParticipantHandle],
-        subscribe: &[ParticipantHandle],
+        subscribe: &[(ParticipantHandle, Subscriber)],
         generation: u64,
     ) {
         let Some(bound) = self.tracks.get_mut(track) else {
             return;
         };
-        bound
-            .subscriptions
-            .retain(|entry| !revoke.contains(&entry.destination));
+        bound.subscriptions.retain(|entry| {
+            if revoke.contains(&entry.destination) {
+                entry.subscriber.close();
+                false
+            } else {
+                true
+            }
+        });
         // Fence revoked branches even when the same connection subscribes again in this turn.
         for &key in bound.media.sources().iter().filter(|_| !revoke.is_empty()) {
             if let Some(source) = self.fabric_sources.get_mut(&key) {
@@ -1870,17 +1891,19 @@ impl ShardRuntime {
                     .retain_destinations(|destination| !revoke.contains(&destination));
             }
         }
-        for &destination in subscribe {
-            if bound
-                .subscriptions
-                .iter()
-                .any(|entry| entry.destination == destination)
+        for (destination, subscriber) in subscribe {
+            if !subscriber.is_live()
+                || bound
+                    .subscriptions
+                    .iter()
+                    .any(|entry| entry.destination == *destination)
             {
                 continue;
             }
             bound.subscriptions.push(LocalSubscription {
-                destination,
+                destination: *destination,
                 since: generation,
+                subscriber: subscriber.clone(),
             });
         }
         self.reconcile_fabric_tracks(track);
@@ -1905,9 +1928,19 @@ impl ShardRuntime {
             } = &mut source.ingress
             {
                 if plan.is_some() {
-                    for member in track.subscriptions.iter().map(|entry| entry.destination) {
-                        if !members.contains(&member)
-                            && source.fanout.install_branch(member, *emission).is_some()
+                    for interest in &track.subscriptions {
+                        let member = interest.destination;
+                        if interest.subscriber.is_live()
+                            && !members.contains(&member)
+                            && source
+                                .fanout
+                                .install_subscriber(
+                                    member,
+                                    *emission,
+                                    None,
+                                    interest.subscriber.clone(),
+                                )
+                                .is_some()
                         {
                             members.push(member);
                         }
@@ -2275,10 +2308,10 @@ impl ShardRuntime {
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
     ) {
-        if let Some(source) = self.fabric_sources.get_mut(&branch.source)
-            && source.fanout.authorizes(branch.branch, destination)
-        {
-            source.fanout.retire_branch(branch.branch);
+        if let Some(source) = self.fabric_sources.get_mut(&branch.source) {
+            source
+                .fanout
+                .retire_destination_branch(branch.branch, destination);
         }
         if self
             .subscriber_bindings
@@ -2297,13 +2330,13 @@ impl ShardRuntime {
         receiver: Emission,
         target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     ) -> Option<FabricLocalBranch> {
-        let since = self
+        let interest = self
             .tracks
             .get(track)?
             .subscriptions
             .iter()
-            .find(|entry| entry.destination == destination)?
-            .since;
+            .find(|entry| entry.destination == destination && entry.subscriber.is_live())?;
+        let since = interest.since;
         let bound = self.fabric_sources.get_mut(&source)?;
         if bound.track != track
             || match &bound.ingress {
@@ -2317,12 +2350,12 @@ impl ShardRuntime {
         {
             return None;
         }
-        let branch = match target {
-            Some(target) => bound
-                .fanout
-                .install_filtered_branch(destination, receiver, target),
-            None => bound.fanout.install_branch(destination, receiver),
-        }?;
+        let branch = bound.fanout.install_subscriber(
+            destination,
+            receiver,
+            target,
+            interest.subscriber.clone(),
+        )?;
         if matches!(bound.ingress, FabricIngress::Shard { .. }) {
             bound.fanout.set_branch_interest_start(branch, since);
         }
@@ -4780,7 +4813,8 @@ mod tests {
             .routes
             .install_action(route, RouteAction::Forward { target: track });
         let plan = InstalledTrackPlan::default();
-        runtime.change_fabric_interests(track, &[], &[receiver], 1);
+        let interest = Subscriber::new(crate::entity::ConnectionId::new(), publication);
+        runtime.change_fabric_interests(track, &[], &[(receiver, interest)], 1);
         let emission =
             Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let install = |runtime: &mut ShardRuntime, number: u32| {
@@ -4825,7 +4859,8 @@ mod tests {
         };
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
         let key = runtime.install_track(publication_id, Some(&descriptor), Some(publisher), None);
-        runtime.change_fabric_interests(key, &[], &[subscriber], 1);
+        let interest = Subscriber::new(crate::entity::ConnectionId::new(), publication_id);
+        runtime.change_fabric_interests(key, &[], &[(subscriber, interest)], 1);
         let emission = Emission::new(pulsebeam_core::fabric::Profile::H264, &[]).unwrap();
         let bind = |runtime: &mut ShardRuntime| {
             let source = runtime
@@ -4865,7 +4900,8 @@ mod tests {
             other.install_track(publication_id, Some(&descriptor), Some(publisher), None),
             key
         );
-        other.change_fabric_interests(key, &[], &[subscriber], 1);
+        let interest = Subscriber::new(crate::entity::ConnectionId::new(), publication_id);
+        other.change_fabric_interests(key, &[], &[(subscriber, interest)], 1);
         let (_, other_scope) = bind(&mut other);
         assert_eq!(authorize(&other, scope), None);
         assert_eq!(authorize(&other, successor_scope), None);

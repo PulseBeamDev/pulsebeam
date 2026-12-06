@@ -8,6 +8,7 @@ pub(crate) mod hop_expectations;
 pub mod local;
 pub(crate) mod network_repair;
 pub(crate) mod relay;
+pub(crate) mod subscriber;
 pub(crate) mod target_demand;
 
 /// The destination installs this exact source incarnation before accepting

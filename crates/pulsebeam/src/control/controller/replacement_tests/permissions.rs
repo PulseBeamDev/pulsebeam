@@ -439,7 +439,8 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         forwarded.extend(update.interests.iter().filter_map(|change| {
             change
                 .subscribe
-                .contains(&listener_connection)
+                .iter()
+                .any(|subscriber| subscriber.connection() == listener_connection)
                 .then_some(change.publication)
         }));
     }

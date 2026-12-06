@@ -98,11 +98,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
 
     writer.stage_interests(
         2,
-        FabricInterests {
-            publication,
-            revoke: Vec::new(),
-            subscribe: vec![receiver],
-        },
+        FabricInterests::fixture(publication, Vec::new(), vec![receiver]),
     );
     writer.stage_plans(
         2,
@@ -340,11 +336,12 @@ impl FixtureRemoteRtp {
     pub(crate) fn subscribe(&mut self, emission: Emission) -> ParticipantHandle {
         let (connection, receiver, _) = register_quic_rtp_owner(&mut self.execution, 1);
         let publication = self.binding.publication;
-        self.execution.apply_fabric_interests(&FabricInterests {
-            publication,
-            revoke: Vec::new(),
-            subscribe: vec![connection],
-        });
+        self.execution
+            .apply_fabric_interests(&FabricInterests::fixture(
+                publication,
+                Vec::new(),
+                vec![connection],
+            ));
         assert!(
             self.execution
                 .install_quic_rtp_receiver(receiver, 1, publication, emission, None)
@@ -456,11 +453,11 @@ impl FabricRtpFixture {
         let track = execution
             .runtime
             .install_track(publication_id, None, Some(publisher), None);
-        execution.apply_fabric_interests(&FabricInterests {
-            publication: publication_id,
-            revoke: Vec::new(),
-            subscribe: vec![receiver_id],
-        });
+        execution.apply_fabric_interests(&FabricInterests::fixture(
+            publication_id,
+            Vec::new(),
+            vec![receiver_id],
+        ));
         execution.apply_plan(&TrackPlanUpdate {
             publication_id,
             plan: Some(TrackPlan::default()),
@@ -539,11 +536,12 @@ impl FabricRtpFixture {
                 emission,
             )
             .unwrap();
-        core.execution.apply_fabric_interests(&FabricInterests {
-            publication,
-            revoke: Vec::new(),
-            subscribe: vec![receiver_id],
-        });
+        core.execution
+            .apply_fabric_interests(&FabricInterests::fixture(
+                publication,
+                Vec::new(),
+                vec![receiver_id],
+            ));
         let track = core.execution.runtime.track_handle(publication).unwrap();
         let branch = core
             .execution
@@ -596,11 +594,11 @@ impl FabricRtpFixture {
         slot: u32,
     ) -> ParticipantHandle {
         let (connection, receiver, _) = register_quic_rtp_owner(execution, slot);
-        execution.apply_fabric_interests(&FabricInterests {
+        execution.apply_fabric_interests(&FabricInterests::fixture(
             publication,
-            revoke: Vec::new(),
-            subscribe: vec![connection],
-        });
+            Vec::new(),
+            vec![connection],
+        ));
         execution
             .install_quic_rtp_receiver(receiver, 1, publication, emission, None)
             .unwrap();
@@ -615,11 +613,7 @@ impl FabricRtpFixture {
             .unwrap();
         let connection = self.execution.registry.connection_id(receiver).unwrap();
         self.execution.apply_fabric_interests_at(
-            &FabricInterests {
-                publication,
-                revoke: Vec::new(),
-                subscribe: vec![connection],
-            },
+            &FabricInterests::fixture(publication, Vec::new(), vec![connection]),
             2,
         );
     }
@@ -631,11 +625,12 @@ impl FabricRtpFixture {
             .publication_id(self.binding().track)
             .unwrap();
         let connection = self.execution.registry.connection_id(receiver).unwrap();
-        self.execution.apply_fabric_interests(&FabricInterests {
-            publication,
-            revoke: vec![connection],
-            subscribe: Vec::new(),
-        });
+        self.execution
+            .apply_fabric_interests(&FabricInterests::fixture(
+                publication,
+                vec![connection],
+                Vec::new(),
+            ));
         assert!(
             self.execution
                 .runtime
@@ -785,11 +780,11 @@ impl FabricRtpFixture {
         let track = execution
             .runtime
             .install_track(publication, None, None, None);
-        execution.apply_fabric_interests(&FabricInterests {
+        execution.apply_fabric_interests(&FabricInterests::fixture(
             publication,
-            revoke: Vec::new(),
-            subscribe: vec![receiver_id],
-        });
+            Vec::new(),
+            vec![receiver_id],
+        ));
         execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
             plan: Some(TrackPlan::default()),
@@ -996,11 +991,12 @@ impl FabricRtpFixture {
                 publication_id: publication
             }
         ));
-        self.execution.apply_fabric_interests(&FabricInterests {
-            publication,
-            revoke: Vec::new(),
-            subscribe: vec![receiver],
-        });
+        self.execution
+            .apply_fabric_interests(&FabricInterests::fixture(
+                publication,
+                Vec::new(),
+                vec![receiver],
+            ));
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
             plan: Some(TrackPlan::default()),
@@ -1229,11 +1225,12 @@ impl FabricRtpFixture {
                 track: Box::new(track.clone()),
             }
         ));
-        self.execution.apply_fabric_interests(&FabricInterests {
-            publication: track.id(),
-            revoke: Vec::new(),
-            subscribe: vec![connection],
-        });
+        self.execution
+            .apply_fabric_interests(&FabricInterests::fixture(
+                track.id(),
+                Vec::new(),
+                vec![connection],
+            ));
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: track.id(),
             plan: Some(TrackPlan::default()),
@@ -1398,11 +1395,7 @@ impl FabricRtpFixture {
             .connection_id(self.receiver)
             .unwrap();
         self.execution.apply_fabric_interests_at(
-            &FabricInterests {
-                publication,
-                revoke: vec![connection],
-                subscribe: vec![connection],
-            },
+            &FabricInterests::fixture(publication, vec![connection], vec![connection]),
             2,
         );
         assert!(
@@ -1668,11 +1661,12 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         );
         core.execution.advance_publisher_interests(expiry);
         assert!(core.execution.publisher_interests.is_empty());
-        core.execution.apply_fabric_interests(&FabricInterests {
-            publication,
-            revoke: Vec::new(),
-            subscribe: vec![receiver_id],
-        });
+        core.execution
+            .apply_fabric_interests(&FabricInterests::fixture(
+                publication,
+                Vec::new(),
+                vec![receiver_id],
+            ));
         let owned = 3;
         let scope = core
             .install_quic_rtp_receiver(receiver, owned, publication, emission(rx), None)
@@ -1703,11 +1697,7 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         assert!(core.quic_send_authorized(receiver_id, receiver_transport, receiver_serial, scope));
         assert!(!core.quic_send_authorized(receiver_id, receiver_transport, association, scope));
         core.execution.apply_fabric_interests_at(
-            &FabricInterests {
-                publication,
-                revoke: vec![receiver_id],
-                subscribe: vec![receiver_id],
-            },
+            &FabricInterests::fixture(publication, vec![receiver_id], vec![receiver_id]),
             2,
         );
         assert!(core.quic_receiver_scope(receiver, owned).is_none());
@@ -1832,11 +1822,11 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
             .bind_quic_data_publisher(source, publisher, installation, None)
     );
     assert!(execution.fabric_publisher_authorized(publisher, source));
-    execution.apply_fabric_interests(&FabricInterests {
+    execution.apply_fabric_interests(&FabricInterests::fixture(
         publication,
-        revoke: Vec::new(),
-        subscribe: vec![subscriber_connection],
-    });
+        Vec::new(),
+        vec![subscriber_connection],
+    ));
     let branch = execution
         .runtime
         .install_fabric_branch(track, source, other, Emission::data(false), None)
@@ -2254,11 +2244,11 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     let track = execution
         .runtime
         .install_track(publication, None, None, None);
-    execution.apply_fabric_interests(&FabricInterests {
+    execution.apply_fabric_interests(&FabricInterests::fixture(
         publication,
-        revoke: Vec::new(),
-        subscribe: vec![receiver_id, replacement_id],
-    });
+        Vec::new(),
+        vec![receiver_id, replacement_id],
+    ));
     execution.apply_plan(&TrackPlanUpdate {
         publication_id: publication,
         plan: Some(TrackPlan::default()),
@@ -2572,11 +2562,11 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     let track = execution
         .runtime
         .install_track(publication, None, None, None);
-    execution.apply_fabric_interests(&FabricInterests {
+    execution.apply_fabric_interests(&FabricInterests::fixture(
         publication,
-        revoke: Vec::new(),
-        subscribe: vec![receiver_id],
-    });
+        Vec::new(),
+        vec![receiver_id],
+    ));
     execution.apply_plan(&TrackPlanUpdate {
         publication_id: publication,
         plan: Some(TrackPlan::default()),
@@ -2743,11 +2733,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     let (new_viewer_id, _, new_viewer) = participant(&mut execution, 3, "new-viewer");
     let old_source = execution.runtime.shard_fabric_source(binding).unwrap();
     execution.apply_fabric_interests_at(
-        &FabricInterests {
-            publication,
-            revoke: Vec::new(),
-            subscribe: vec![new_viewer_id, receiver_id],
-        },
+        &FabricInterests::fixture(publication, Vec::new(), vec![new_viewer_id, receiver_id]),
         2,
     );
     assert!(
@@ -2784,11 +2770,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         1
     );
     execution.apply_fabric_interests_at(
-        &FabricInterests {
-            publication,
-            revoke: vec![receiver_id],
-            subscribe: vec![receiver_id],
-        },
+        &FabricInterests::fixture(publication, vec![receiver_id], vec![receiver_id]),
         3,
     );
     assert!(
@@ -2848,11 +2830,11 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     });
     let (reconnected_id, _, reconnected) = participant(&mut execution, 2, "receiver");
     assert_ne!(reconnected, receiver);
-    execution.apply_fabric_interests(&FabricInterests {
+    execution.apply_fabric_interests(&FabricInterests::fixture(
         publication,
-        revoke: Vec::new(),
-        subscribe: vec![reconnected_id],
-    });
+        Vec::new(),
+        vec![reconnected_id],
+    ));
     assert!(producer.runtime.retire_fabric_source(source));
     let new_source = producer
         .install_fabric_source(source_track, publisher, emission, None)
@@ -2971,11 +2953,11 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
     let track = execution
         .runtime
         .install_track(publication_id, None, Some(publisher), None);
-    execution.apply_fabric_interests(&FabricInterests {
-        publication: publication_id,
-        revoke: Vec::new(),
-        subscribe: vec![left_id, right_id],
-    });
+    execution.apply_fabric_interests(&FabricInterests::fixture(
+        publication_id,
+        Vec::new(),
+        vec![left_id, right_id],
+    ));
     execution.apply_plan(&TrackPlanUpdate {
         publication_id,
         plan: Some(TrackPlan::default()),
@@ -3047,11 +3029,11 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
             .runtime
             .request_fabric_refresh(left_branch, left, later, |_, _| true)
     );
-    execution.apply_fabric_interests(&FabricInterests {
-        publication: publication_id,
-        revoke: vec![left_id],
-        subscribe: Vec::new(),
-    });
+    execution.apply_fabric_interests(&FabricInterests::fixture(
+        publication_id,
+        vec![left_id],
+        Vec::new(),
+    ));
     let later = later + Duration::from_millis(500);
     assert!(
         !execution
@@ -3202,11 +3184,7 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
             .install_fabric_branch(track, source, receiver, emission)
             .is_none()
     );
-    let subscribe = FabricInterests {
-        publication: publication_id,
-        revoke: Vec::new(),
-        subscribe: vec![receiver_id],
-    };
+    let subscribe = FabricInterests::fixture(publication_id, Vec::new(), vec![receiver_id]);
     execution.apply_fabric_interests(&subscribe);
     assert!(
         execution
@@ -3235,14 +3213,11 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
         execution.runtime.fabric_handoff_owner(original, publisher),
         None
     );
-    execution.apply_fabric_interests(&FabricInterests {
-        publication: publication_id,
-        revoke: vec![receiver_id],
-        subscribe: Vec::new(),
-    });
+    subscribe.subscribe[0].close();
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, receiver),
-        None
+        None,
+        "cutoff does not wait for the shard update"
     );
     let must_not_write = |_: &mut crate::participant::Connection,
                           _: u64,
@@ -3255,7 +3230,23 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
         execution.admit_fabric(original, receiver, now, must_not_write),
         Ok(None)
     );
+    execution.apply_fabric_interests(&FabricInterests::fixture(
+        publication_id,
+        vec![receiver_id],
+        Vec::new(),
+    ));
     execution.apply_fabric_interests(&subscribe);
+    assert!(
+        execution
+            .install_fabric_branch(track, source, receiver, emission)
+            .is_none(),
+        "replaying a closed capability cannot reinstall the interest"
+    );
+    execution.apply_fabric_interests(&FabricInterests::fixture(
+        publication_id,
+        Vec::new(),
+        vec![receiver_id],
+    ));
     let successor = execution
         .install_fabric_branch(track, source, receiver, emission)
         .unwrap();
@@ -3343,11 +3334,11 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
         Ok(None)
     );
     let (other_id, _, other) = participant(&mut execution, 3, "other");
-    execution.apply_fabric_interests(&FabricInterests {
-        publication: publication_id,
-        revoke: Vec::new(),
-        subscribe: vec![other_id],
-    });
+    execution.apply_fabric_interests(&FabricInterests::fixture(
+        publication_id,
+        Vec::new(),
+        vec![other_id],
+    ));
     let other_branch = execution
         .install_fabric_branch(track, source, other, emission)
         .unwrap();

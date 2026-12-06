@@ -293,6 +293,7 @@ pub(crate) struct TrackLifecycle {
     ordered_receivers: HashMap<ConnectionId, HashMap<u64, ShardDataReady>>,
     candidates: HashMap<TrackAncestry, HashSet<Subscriber>>,
     bindings: HashMap<TrackAncestry, HashSet<Subscriber>>,
+    fabric_subscribers: crate::route::fabric::subscriber::Interests,
     // Removal effects still need the applied endpoint after its subscription is gone.
     locations: HashMap<TrackAncestry, HashMap<Subscriber, BoundParticipantLocation>>,
     generation: u64,
@@ -311,6 +312,7 @@ impl TrackLifecycle {
             ordered_receivers: HashMap::new(),
             candidates: HashMap::new(),
             bindings: HashMap::new(),
+            fabric_subscribers: Default::default(),
             locations: HashMap::new(),
             generation: 0,
         }
@@ -1332,7 +1334,7 @@ impl TrackLifecycle {
         self.reserve_candidate_destinations(identity, &desired, now);
 
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
-        self.stage_fabric_interests(identity, Some(&desired), &mut stager);
+        self.stage_fabric_interests(identity, registry, Some(&desired), &mut stager);
         self.reconcile_remote_residency(identity, &desired, &mut stager);
         self.stage_active_views(identity, &desired, &mut stager);
         self.release_unused_destinations(identity, &desired, now);
@@ -1649,8 +1651,9 @@ impl TrackLifecycle {
     }
 
     fn stage_fabric_interests(
-        &self,
+        &mut self,
         identity: TrackAncestry,
+        registry: &RoomRegistry,
         desired: Option<&DesiredTrackState>,
         stager: &mut TrackLifecycleStager,
     ) {
@@ -1662,38 +1665,32 @@ impl TrackLifecycle {
                     .iter()
                     .filter_map(|id| desired.locations.get(id))
             })
-            .map(|location| (location.connection, location.shard))
-            .collect::<BTreeMap<_, _>>();
-        let previous = self
-            .bindings
-            .get(&identity)
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.locations.get(&identity)?.get(id))
-            .map(|location| (location.connection, location.shard))
-            .collect::<BTreeMap<_, _>>();
-
-        // Residence only addresses the update. It is not part of the interest.
-        let removed = previous
-            .iter()
-            .filter(|(connection, _)| !current.contains_key(connection));
-        let added = current
-            .iter()
-            .filter(|(connection, _)| !previous.contains_key(connection));
+            .map(|location| location.connection)
+            .collect();
+        let publication = identity.publication_id;
+        let change = self.fabric_subscribers.replace(publication, &current);
         let mut changes = BTreeMap::new();
-        for ((&connection, &shard), subscribe) in removed
-            .map(|entry| (entry, false))
-            .chain(added.map(|entry| (entry, true)))
-        {
-            let change = changes.entry(shard).or_insert_with(|| FabricInterests {
-                publication: identity.publication_id,
-                revoke: Vec::new(),
-                subscribe: Vec::new(),
-            });
-            if subscribe {
-                change.subscribe.push(connection);
-            } else {
-                change.revoke.push(connection);
+        let delta = || FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: Vec::new(),
+        };
+        for connection in change.closed {
+            if let Some((_, meta)) = registry.get_connection(connection) {
+                changes
+                    .entry(meta.shard_id)
+                    .or_insert_with(delta)
+                    .revoke
+                    .push(connection);
+            }
+        }
+        for subscriber in change.opened {
+            if let Some((_, meta)) = registry.get_connection(subscriber.connection()) {
+                changes
+                    .entry(meta.shard_id)
+                    .or_insert_with(delta)
+                    .subscribe
+                    .push(subscriber);
             }
         }
         for (shard, change) in changes {
@@ -1991,7 +1988,7 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         stager: &mut TrackLifecycleStager,
     ) {
-        self.stage_fabric_interests(identity, None, stager);
+        self.stage_fabric_interests(identity, registry, None, stager);
         let locations = self.locations.remove(&identity).unwrap_or_default();
         let bindings = self.bindings.remove(&identity).unwrap_or_default();
         let candidates = self.candidates.remove(&identity).unwrap_or_default();
@@ -2670,7 +2667,11 @@ mod tests {
         assert_eq!(*shard, ShardId::new(0));
         assert_eq!(change.publication, identity.publication_id);
         assert_eq!(
-            change.subscribe,
+            change
+                .subscribe
+                .iter()
+                .map(crate::route::fabric::subscriber::Subscriber::connection)
+                .collect::<Vec<_>>(),
             [registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id]
         );
         assert!(change.revoke.is_empty());
@@ -3511,7 +3512,11 @@ mod tests {
         };
         assert_eq!(*shard, ShardId::new(0));
         assert_eq!(change.publication, identity.publication_id);
-        assert_eq!(change.subscribe, [connection]);
+        let [held] = change.subscribe.as_slice() else {
+            panic!("one subscriber owns the overlapping interests");
+        };
+        assert_eq!(held.connection(), connection);
+        assert!(held.is_live());
         assert!(change.revoke.is_empty());
 
         let second = lifecycle
@@ -3535,7 +3540,7 @@ mod tests {
             .unwrap()
             .shard = ShardId::new(1);
         let mut stager = TrackLifecycleStager::new(second.generation);
-        lifecycle.stage_fabric_interests(identity, Some(&moved), &mut stager);
+        lifecycle.stage_fabric_interests(identity, &registry, Some(&moved), &mut stager);
         assert!(fabric_interest_changes(&stager.finish()).is_empty());
 
         let remove_exact = lifecycle
@@ -3557,6 +3562,7 @@ mod tests {
             )
             .pop()
             .unwrap();
+        assert!(!held.is_live());
         let changes = fabric_interest_changes(&remove_last);
         let [(_, change)] = changes.as_slice() else {
             panic!("expected one Fabric revocation");

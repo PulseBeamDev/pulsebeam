@@ -102,7 +102,27 @@ pub(crate) struct TrackPlanUpdate {
 pub(crate) struct FabricInterests {
     pub publication: PublicationKey,
     pub revoke: Vec<ConnectionId>,
-    pub subscribe: Vec<ConnectionId>,
+    pub subscribe: Vec<crate::route::fabric::subscriber::Subscriber>,
+}
+
+#[cfg(any(test, feature = "transport-conformance"))]
+impl FabricInterests {
+    pub(crate) fn fixture(
+        publication: PublicationKey,
+        revoke: Vec<ConnectionId>,
+        subscribe: Vec<ConnectionId>,
+    ) -> Self {
+        Self {
+            publication,
+            revoke,
+            subscribe: subscribe
+                .into_iter()
+                .map(|connection| {
+                    crate::route::fabric::subscriber::Subscriber::new(connection, publication)
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

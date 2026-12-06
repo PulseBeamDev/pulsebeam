@@ -2516,7 +2516,17 @@ impl ShardExecution {
         };
         let resolve = |connection: &ConnectionId| self.registry.resolve_connection(*connection);
         let revoke: Vec<_> = change.revoke.iter().filter_map(resolve).collect();
-        let subscribe: Vec<_> = change.subscribe.iter().filter_map(resolve).collect();
+        let subscribe: Vec<_> = change
+            .subscribe
+            .iter()
+            .filter(|subscriber| {
+                subscriber.is_live() && subscriber.publication() == change.publication
+            })
+            .filter_map(|subscriber| {
+                let handle = resolve(&subscriber.connection())?;
+                Some((handle, subscriber.clone()))
+            })
+            .collect();
         let previous = self.has_planned_subscribers(track);
         for &destination in &revoke {
             self.retire_rtp_subscription(track, destination);
@@ -2524,7 +2534,7 @@ impl ShardExecution {
         self.runtime
             .change_fabric_interests(track, &revoke, &subscribe, generation);
         self.update_fabric_demand(track, change.publication, previous);
-        for destination in subscribe {
+        for (destination, _) in subscribe {
             if !self.registry.wake_quic(destination) {
                 self.bind_fabric_rtp_receiver(track, change.publication, destination);
                 if change.publication.kind() == crate::entity::TrackKind::Data
@@ -5677,11 +5687,11 @@ mod wrong_owner_tests {
             );
             writer.stage_interests(
                 1,
-                crate::shard_update::FabricInterests {
-                    publication: publication_id,
-                    revoke: Vec::new(),
-                    subscribe: vec![old_id],
-                },
+                crate::shard_update::FabricInterests::fixture(
+                    publication_id,
+                    Vec::new(),
+                    vec![old_id],
+                ),
             );
             writer.publish();
             assert_eq!(core.apply_updates(1), 1);
@@ -5730,11 +5740,11 @@ mod wrong_owner_tests {
 
             writer.stage_interests(
                 2,
-                crate::shard_update::FabricInterests {
-                    publication: publication_id,
-                    revoke: vec![old_id],
-                    subscribe: Vec::new(),
-                },
+                crate::shard_update::FabricInterests::fixture(
+                    publication_id,
+                    vec![old_id],
+                    Vec::new(),
+                ),
             );
             writer.stage(
                 2,
@@ -5874,11 +5884,11 @@ mod wrong_owner_tests {
 
             writer.stage_interests(
                 4,
-                crate::shard_update::FabricInterests {
-                    publication: publication_id,
-                    revoke: Vec::new(),
-                    subscribe: vec![replacement_id],
-                },
+                crate::shard_update::FabricInterests::fixture(
+                    publication_id,
+                    Vec::new(),
+                    vec![replacement_id],
+                ),
             );
             writer.publish();
             assert_eq!(core.apply_updates(1), 1);

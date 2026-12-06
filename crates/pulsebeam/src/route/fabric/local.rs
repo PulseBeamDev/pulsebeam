@@ -671,6 +671,7 @@ pub(crate) struct Transit<'a> {
 
 struct Branch {
     destination: ParticipantHandle,
+    subscriber: Option<super::subscriber::Subscriber>,
     interest_start: u64,
     admissions: LiveAdmissions,
     repairs: Option<Box<repair::Repairs>>,
@@ -725,41 +726,53 @@ impl SourceFanout {
         }
     }
 
+    #[cfg(test)]
     pub fn install_branch(
         &mut self,
         destination: ParticipantHandle,
         receiver: Emission,
     ) -> Option<FabricBranchHandle> {
-        self.install(destination, receiver, None)
+        self.install(destination, receiver, None, None)
     }
 
-    /// Only the receiving edge may install this candidate queue. Its binding
-    /// must already qualify decoder initialization and codec unit boundaries.
+    #[cfg(test)]
     pub fn install_filtered_branch(
         &mut self,
         destination: ParticipantHandle,
         receiver: Emission,
         target: DecodeTarget,
     ) -> Option<FabricBranchHandle> {
-        if !self.emission.carries_video_dd() {
+        self.install(destination, receiver, Some(target), None)
+    }
+
+    pub(crate) fn install_subscriber(
+        &mut self,
+        destination: ParticipantHandle,
+        receiver: Emission,
+        target: Option<DecodeTarget>,
+        subscriber: super::subscriber::Subscriber,
+    ) -> Option<FabricBranchHandle> {
+        if !subscriber.is_live() {
             return None;
         }
-        self.install(
-            destination,
-            receiver,
-            Some(Box::new(FilteredBranch::new(target, true))),
-        )
+        self.install(destination, receiver, target, Some(subscriber))
     }
 
     fn install(
         &mut self,
         destination: ParticipantHandle,
         receiver: Emission,
-        filter: Option<Box<FilteredBranch>>,
+        target: Option<DecodeTarget>,
+        subscriber: Option<super::subscriber::Subscriber>,
     ) -> Option<FabricBranchHandle> {
-        if self.fenced || !self.emission.fits(receiver) || self.branches.len() >= MAX_BRANCHES {
+        if self.fenced
+            || !self.emission.fits(receiver)
+            || self.branches.len() >= MAX_BRANCHES
+            || (target.is_some() && !self.emission.carries_video_dd())
+        {
             return None;
         }
+        let filter = target.map(|target| Box::new(FilteredBranch::new(target, true)));
         let qualified_whole = filter.is_none()
             && self.emission.profile() == Profile::Vp9
             && self.emission.carries_video_dd()
@@ -791,6 +804,7 @@ impl SourceFanout {
             handle,
             Branch {
                 destination,
+                subscriber,
                 interest_start: 0,
                 admissions: LiveAdmissions::default(),
                 repairs: None,
@@ -1526,7 +1540,18 @@ impl SourceFanout {
             && self
                 .branches
                 .get(&handle)
-                .is_some_and(|branch| branch.destination == destination)
+                .is_some_and(|branch| branch.destination == destination && branch.is_live())
+    }
+
+    pub(crate) fn retire_destination_branch(
+        &mut self,
+        handle: FabricBranchHandle,
+        destination: ParticipantHandle,
+    ) -> bool {
+        self.branches
+            .get(&handle)
+            .is_some_and(|branch| branch.destination == destination)
+            && self.retire_branch(handle)
     }
 
     pub(crate) fn lose_output_context(
@@ -2212,7 +2237,7 @@ impl SourceFanout {
         let Some(branch) = self.branches.get_mut(&branch) else {
             return Ok(None);
         };
-        if branch.destination != destination {
+        if branch.destination != destination || !branch.is_live() {
             return Ok(None);
         }
         branch.discard_stale(now, &self.fates, &permits);
@@ -2362,6 +2387,12 @@ impl SourceFanout {
 }
 
 impl Branch {
+    fn is_live(&self) -> bool {
+        self.subscriber
+            .as_ref()
+            .is_none_or(super::subscriber::Subscriber::is_live)
+    }
+
     fn reserve_missing(&mut self, now: Instant, range: std::ops::Range<u64>) {
         if self.requires_dd()
             || range.is_empty()
@@ -2452,6 +2483,9 @@ impl Branch {
         output_position: u64,
         report: &mut Offers,
     ) {
+        if !self.is_live() {
+            return;
+        }
         let LiveWork { sequence, hops, .. } = work;
         let queue = &mut self.queue;
         let mut filtered = None;
