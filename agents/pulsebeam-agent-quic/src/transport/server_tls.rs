@@ -8,7 +8,6 @@ use boring::{
     hash::MessageDigest,
     nid::Nid,
     pkey::{PKey, Private},
-    sha::sha256,
     ssl::{SslContextBuilder, SslMethod, SslVerifyMode},
     x509::{X509, X509Name},
 };
@@ -58,8 +57,12 @@ impl ServerTls {
     }
 
     pub fn leaf_pin(&self) -> io::Result<[u8; 32]> {
-        let der = self.leaf.to_der().map_err(invalid_identity)?;
-        Ok(sha256(&der))
+        self.leaf
+            .digest(MessageDigest::sha256())
+            .map_err(invalid_identity)?
+            .as_ref()
+            .try_into()
+            .map_err(|_| io::Error::other("invalid QUIC leaf digest length"))
     }
 
     pub fn from_pem(cert_path: &Path, key_path: &Path) -> io::Result<Self> {

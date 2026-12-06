@@ -51,10 +51,8 @@ fn received(
 }
 
 async fn witness(ip: IpAddr) -> Result<()> {
-    let identity = rcgen::generate_simple_self_signed(vec![AUTHORITY.into()])?;
-    let cert = identity.cert.der();
-    let tls = ServerTls::from_der([cert], &identity.signing_key.serialize_der())?;
-    let roots = ClientTls::from_der([cert])?;
+    let tls = ServerTls::generate()?;
+    let pin = ClientTls::from_leaf_pin(tls.leaf_pin()?);
     let mut server = bind(SocketAddr::new(ip, 0)).await?.activate()?;
     let mut socket = bind(SocketAddr::new(ip, 0)).await?.activate()?;
     let mut now = Instant::now();
@@ -63,7 +61,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
     let mut schedule = EndpointSchedule::default();
     let mut client = ClientTransport::connect(
         now.into_std(),
-        &roots,
+        &pin,
         socket.local_addr(),
         server.local_addr(),
         AUTHORITY,

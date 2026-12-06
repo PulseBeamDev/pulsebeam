@@ -1,6 +1,6 @@
 use boring::{
     error::ErrorStack,
-    sha::sha256,
+    hash::MessageDigest,
     ssl::{SslContextBuilder, SslMethod},
     x509::{
         X509, X509VerifyError,
@@ -53,8 +53,8 @@ impl ClientTls {
                 tls.set_cert_verify_callback(move |store| {
                     let matched = store
                         .cert()
-                        .and_then(|cert| cert.to_der().ok())
-                        .is_some_and(|der| sha256(&der) == pin);
+                        .and_then(|cert| cert.digest(MessageDigest::sha256()).ok())
+                        .is_some_and(|digest| digest.as_ref() == pin);
                     store.set_error(if matched {
                         Ok(())
                     } else {
