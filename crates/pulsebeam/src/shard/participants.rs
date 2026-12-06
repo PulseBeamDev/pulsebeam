@@ -427,6 +427,16 @@ impl ParticipantRegistry {
         }
     }
 
+    pub(super) fn egress_expiry(
+        &self,
+        handle: ParticipantHandle,
+    ) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
+        match self.participants.get(handle)?.as_ref() {
+            ShardOwner::Rtc(owner) => owner.authorization_expiry(),
+            ShardOwner::Quic(owner) => Some(owner.grant.expiry),
+        }
+    }
+
     pub(super) fn current_quic_owner_authorized(
         &self,
         handle: ParticipantHandle,

@@ -192,6 +192,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
     enum Ending {
         Resume,
         Close,
+        Revoke,
         Fail,
     }
 
@@ -202,8 +203,8 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
         let mut cx = Context::from_waker(Waker::noop());
         let old_frame = b"\0\x03abc";
         for cut in 0..=old_frame.len() {
-            for ending in [Ending::Resume, Ending::Close, Ending::Fail] {
-                if cut == old_frame.len() && matches!(ending, Ending::Fail) {
+            for ending in [Ending::Resume, Ending::Close, Ending::Revoke, Ending::Fail] {
+                if cut == old_frame.len() && matches!(ending, Ending::Revoke | Ending::Fail) {
                     continue;
                 }
                 let (old, outgoing) = fixture(address, local, remote, 2);
@@ -223,10 +224,26 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     Duration::from_secs(2),
                     async |socket: &mut LocalWriter<'_>, packet| socket.send(packet).await,
                 ));
-                assert!(old.try_send(b"abc"));
+                let mut expired = old
+                    .try_send_tracked(
+                        b"expired",
+                        Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0)),
+                    )
+                    .unwrap();
+                let mut old_receipt = old.try_send_tracked(b"abc", None).unwrap();
                 assert!(old_owner.as_mut().poll(&mut cx).is_pending());
+                assert!(matches!(
+                    expired.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ));
+                if cut < old_frame.len() {
+                    assert!(matches!(
+                        old_receipt.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                }
                 assert_eq!(*old_wire.borrow(), &old_frame[..cut]);
-                assert!(old.try_send(b"queued"));
+                let mut queued_receipt = old.try_send_tracked(b"queued", None).unwrap();
 
                 // Reuse every routing component except the flow incarnation.
                 let (replacement, outgoing) = fixture(address, local, remote, 2);
@@ -247,11 +264,13 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     Duration::from_secs(2),
                     async |socket: &mut LocalWriter<'_>, packet| socket.send(packet).await,
                 ));
-                assert!(replacement.try_send(b"new"));
+                let mut fresh_receipt = replacement.try_send_tracked(b"new", None).unwrap();
                 assert!(fresh_owner.as_mut().poll(&mut cx).is_pending());
+                assert!(fresh_receipt.try_recv().is_ok());
                 assert_eq!(*fresh_wire.borrow(), b"\0\x03new");
                 assert_eq!(*old_wire.borrow(), &old_frame[..cut]);
 
+                let mut old_receipt = Some(old_receipt);
                 let expected = match ending {
                     Ending::Resume => {
                         disposition.set(Disposition::Resume);
@@ -272,6 +291,15 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                         ));
                         &old_frame[..cut]
                     }
+                    Ending::Revoke => {
+                        drop(old_receipt.take());
+                        disposition.set(Disposition::Resume);
+                        let Poll::Ready(Err(error)) = old_owner.as_mut().poll(&mut cx) else {
+                            panic!("revoked write resumed at {cut}");
+                        };
+                        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                        &old_frame[..cut]
+                    }
                     Ending::Fail => {
                         disposition.set(Disposition::Fail);
                         let Poll::Ready(Err(error)) = old_owner.as_mut().poll(&mut cx) else {
@@ -282,6 +310,16 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     }
                 };
                 assert_eq!(*old_wire.borrow(), expected, "{ending:?} at {cut}");
+                if let Some(mut receipt) = old_receipt {
+                    assert_eq!(
+                        receipt.try_recv().is_ok(),
+                        cut == old_frame.len() || matches!(ending, Ending::Resume)
+                    );
+                }
+                assert_eq!(
+                    queued_receipt.try_recv().is_ok(),
+                    matches!(ending, Ending::Resume)
+                );
                 assert!(old_closed.get());
                 assert!(!old.is_open());
                 assert!(!old.try_send(b"queued"));

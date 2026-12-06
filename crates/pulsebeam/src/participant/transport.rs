@@ -499,17 +499,20 @@ impl RtcDriver {
         })
     }
 
-    pub(super) fn dispatch_handoff(&mut self, handoff: Handoff, authorized: bool) {
-        let Some(scoped) = self.scoped_media.take_if(|media| {
+    pub(super) fn dispatch_handoff(
+        &mut self,
+        handoff: Handoff,
+        authorized: bool,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
+        let scoped = self.scoped_media.take_if(|media| {
             media.id == handoff.id
                 && media.branch == handoff.branch
                 && media.ingress == handoff.ingress
-        }) else {
-            return;
-        };
+        })?;
         if !authorized || !self.rtc.handoff_pending(handoff.id) {
             self.resolve_handoff(handoff.id, false);
-            return;
+            return None;
         }
         match scoped.transmit.target {
             TransmitTarget::Udp { remote, .. } => {
@@ -522,12 +525,20 @@ impl RtcDriver {
                 }
             }
             TransmitTarget::IceTcp { remote, .. } => {
-                let accepted = tcp_frame_payload(&scoped.transmit.payload).is_some_and(|payload| {
-                    !payload.is_empty() && self.send_tcp(remote, scoped.tcp_flow, payload)
-                });
-                self.resolve_handoff(handoff.id, accepted);
+                if let Some(receipt) = tcp_frame_payload(&scoped.transmit.payload)
+                    .filter(|payload| !payload.is_empty())
+                    .and_then(|payload| {
+                        self.with_tcp_writer(remote, scoped.tcp_flow, payload, |writer| {
+                            writer.try_send_tracked(payload, expiry)
+                        })
+                    })
+                {
+                    return Some(receipt);
+                }
+                self.resolve_handoff(handoff.id, false);
             }
         }
+        None
     }
 
     fn tcp_flow_for(&self, local: SocketAddr, remote: SocketAddr) -> Option<TcpFlowId> {
@@ -544,7 +555,19 @@ impl RtcDriver {
             )
     }
 
-    fn send_tcp(&mut self, remote: SocketAddr, flow: Option<TcpFlowId>, payload: &[u8]) -> bool {
+    fn send_tcp(&mut self, remote: SocketAddr, flow: Option<TcpFlowId>, payload: &[u8]) {
+        self.with_tcp_writer(remote, flow, payload, |writer| {
+            writer.try_send(payload).then_some(())
+        });
+    }
+
+    fn with_tcp_writer<T>(
+        &mut self,
+        remote: SocketAddr,
+        flow: Option<TcpFlowId>,
+        payload: &[u8],
+        send: impl FnOnce(&TcpFlow) -> Option<T>,
+    ) -> Option<T> {
         let Some(handle) = self
             .tcp_flows
             .get(&remote)
@@ -552,15 +575,15 @@ impl RtcDriver {
         else {
             metrics::counter!("participant_tcp_egress_dropped_bytes", "reason" => "missing_flow")
                 .increment(payload.len() as u64);
-            return false;
+            return None;
         };
-        let route = handle.route;
-        if handle.try_send(payload) {
-            return true;
+        let result = send(handle);
+        if result.is_none() {
+            let route = handle.route;
+            tracing::debug!(%remote, id = ?route.id, "ICE-TCP egress full or closed; retiring flow");
+            self.retire_tcp_flow(route);
         }
-        tracing::debug!(%remote, id = ?route.id, "ICE-TCP egress full or closed; retiring flow");
-        self.retire_tcp_flow(route);
-        false
+        result
     }
 
     pub(super) fn network_pending(&self) -> bool {
@@ -1545,7 +1568,7 @@ mod tests {
                 replacement_route
             );
             assert!(transport.tcp_flows.get(&remote).unwrap().try_send(b"new"));
-            assert_eq!(replacement_output.try_recv().unwrap(), b"new");
+            assert_eq!(replacement_output.try_recv().unwrap().payload, b"new");
             for _ in 0..pulsebeam_runtime::net::BATCH_SIZE {
                 assert!(transport.udp_packets.push_back(remote, vec![1]));
             }

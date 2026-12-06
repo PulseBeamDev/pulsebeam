@@ -632,8 +632,23 @@ impl Connection {
         self.transport.staged_handoff(participant)
     }
 
-    pub(crate) fn dispatch_handoff(&mut self, handoff: super::batcher::Handoff, authorized: bool) {
-        self.transport.dispatch_handoff(handoff, authorized);
+    pub(crate) fn dispatch_handoff(
+        &mut self,
+        handoff: super::batcher::Handoff,
+        authorized: bool,
+        source_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
+        let expiry = match (self.authorization_expiry, source_expiry) {
+            (Some(receiver), Some(source)) if source.unix_seconds() < receiver.unix_seconds() => {
+                Some(source)
+            }
+            (receiver, source) => receiver.or(source),
+        };
+        self.transport.dispatch_handoff(handoff, authorized, expiry)
+    }
+
+    pub(crate) fn authorization_expiry(&self) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
+        self.authorization_expiry
     }
 
     pub(crate) fn network_pending(&self) -> bool {

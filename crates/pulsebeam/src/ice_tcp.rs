@@ -153,10 +153,17 @@ pub(crate) struct FlowRoute {
 #[derive(Debug)]
 pub(crate) struct TcpFlow {
     pub route: FlowRoute,
-    outbound: mpsc::Sender<Vec<u8>>,
+    outbound: mpsc::Sender<TcpWrite>,
     drained: Option<oneshot::Receiver<()>>,
     cancel: CancellationToken,
     max_frame_bytes: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct TcpWrite {
+    pub payload: Vec<u8>,
+    done: Option<oneshot::Sender<()>>,
+    expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
 }
 
 impl TcpFlow {
@@ -169,9 +176,34 @@ impl TcpFlow {
     }
 
     pub(crate) fn try_send(&self, packet: &[u8]) -> bool {
+        self.enqueue(packet, None, None)
+    }
+
+    pub(crate) fn try_send_tracked(
+        &self,
+        packet: &[u8],
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> Option<oneshot::Receiver<()>> {
+        let (done, receipt) = oneshot::channel();
+        self.enqueue(packet, Some(done), expiry).then_some(receipt)
+    }
+
+    fn enqueue(
+        &self,
+        packet: &[u8],
+        done: Option<oneshot::Sender<()>>,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> bool {
         if packet.len() > self.max_frame_bytes
             || self.cancel.is_cancelled()
-            || self.outbound.try_send(packet.to_vec()).is_err()
+            || self
+                .outbound
+                .try_send(TcpWrite {
+                    payload: packet.to_vec(),
+                    done,
+                    expiry,
+                })
+                .is_err()
         {
             self.cancel.cancel();
             metrics::counter!("ice_tcp_egress_close", "reason" => "full_or_closed").increment(1);
@@ -193,7 +225,7 @@ pub(crate) fn fixture(
     local: SocketAddr,
     remote: SocketAddr,
     capacity: usize,
-) -> (TcpFlow, mpsc::Receiver<Vec<u8>>) {
+) -> (TcpFlow, mpsc::Receiver<TcpWrite>) {
     let (outbound, receiver) = mpsc::channel(capacity);
     (
         TcpFlow {
@@ -217,7 +249,7 @@ pub(crate) fn fixture_with_drain(
     address: NodeTransportAddress,
     local: SocketAddr,
     remote: SocketAddr,
-) -> (TcpFlow, mpsc::Receiver<Vec<u8>>, oneshot::Sender<()>) {
+) -> (TcpFlow, mpsc::Receiver<TcpWrite>, oneshot::Sender<()>) {
     let (mut flow, outgoing) = fixture(address, local, remote, 1);
     let (done, drained) = oneshot::channel();
     flow.drained = Some(drained);
@@ -618,7 +650,7 @@ async fn flow(
 // Leaving the select retires them together, rather than retrying on a new flow.
 async fn drive_adopted<W>(
     mut writer: W,
-    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    mut outgoing: mpsc::Receiver<TcpWrite>,
     read: impl Future<Output = io::Result<()>>,
     cancel: &CancellationToken,
     stalled_io_timeout: Duration,
@@ -626,12 +658,45 @@ async fn drive_adopted<W>(
 ) -> io::Result<()> {
     let write = async {
         while let Some(packet) = outgoing.recv().await {
-            match time::timeout(stalled_io_timeout, send(&mut writer, &packet)).await {
-                Ok(result) => result?,
-                Err(error) => {
-                    metrics::counter!("ice_tcp_stalled_write_close").increment(1);
-                    return Err(io::Error::other(error));
+            let TcpWrite {
+                payload,
+                mut done,
+                expiry,
+            } = packet;
+            let expired = || {
+                expiry.is_some_and(|expiry| {
+                    let now = ReceiveTime::now()
+                        .wall
+                        .duration_since(std::time::UNIX_EPOCH);
+                    now.map_or(true, |now| expiry.is_expired_at(now.as_secs()))
+                })
+            };
+            if expired() || done.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                continue;
+            }
+            let write = send(&mut writer, &payload);
+            let write = std::pin::pin!(write);
+            let mut write = write;
+            let write = std::future::poll_fn(|cx| {
+                if expired() {
+                    return std::task::Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
                 }
+                write.as_mut().poll(cx)
+            });
+            pulsebeam_runtime::select! {
+                biased;
+                _ = async { if let Some(done) = &mut done { done.closed().await; } },
+                    if done.is_some() => return Err(io::ErrorKind::Interrupted.into()),
+                result = time::timeout(stalled_io_timeout, write) => match result {
+                    Ok(result) => result?,
+                    Err(error) => {
+                        metrics::counter!("ice_tcp_stalled_write_close").increment(1);
+                        return Err(io::Error::other(error));
+                    }
+                },
+            }
+            if let Some(done) = done {
+                let _ = done.send(());
             }
         }
         Ok::<(), io::Error>(())

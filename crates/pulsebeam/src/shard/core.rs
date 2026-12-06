@@ -118,6 +118,7 @@ pub(crate) struct ShardExecution {
     publisher_interests: Vec<ActivePublisherInterest>,
     plans: SecondaryMap<crate::keys::TrackHandle, crate::shard::router::InstalledTrackPlan>,
     udp_send_batch: GsoSendBatch,
+    tcp_writes: Vec<(Handoff, oneshot::Receiver<()>)>,
     pipeline: EventPipeline,
     wall: WallAnchor,
     global_clock: Option<crate::clock::reference::ShardClock>,
@@ -743,30 +744,20 @@ impl ShardCore {
     #[cfg(test)]
     pub(crate) fn apply_updates(&mut self, budget: usize) -> usize {
         let applied = self.updates.apply(&mut self.execution, budget);
-        self.poll_retirements(&mut Context::from_waker(std::task::Waker::noop()));
+        self.poll_writer_completions(&mut Context::from_waker(std::task::Waker::noop()));
         applied
     }
 
-    pub(super) fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
-        Self::poll_execution_retirements(&mut self.execution, cx)
-    }
-
-    fn poll_execution_retirements(execution: &mut ShardExecution, cx: &mut Context<'_>) -> bool {
-        let mut replacements = Vec::new();
-        let progressed = execution.retirements.poll_ready(cx, |_, endpoint| {
-            replacements.extend(endpoint);
-        });
-        for endpoint in replacements {
-            execution.finish_replacement(endpoint);
-        }
-        progressed
+    pub(super) fn poll_writer_completions(&mut self, cx: &mut Context<'_>) -> bool {
+        self.execution.poll_writer_completions(cx)
     }
 
     pub(crate) async fn update_readable(&mut self) -> bool {
         pulsebeam_runtime::select! {
+            biased;
             result = self.updates.readable() => result,
             () = std::future::poll_fn(|cx| {
-                if Self::poll_execution_retirements(&mut self.execution, cx) {
+                if self.execution.poll_writer_completions(cx) {
                     std::task::Poll::Ready(())
                 } else {
                     std::task::Poll::Pending
@@ -1221,6 +1212,7 @@ impl ShardExecution {
             publisher_interests: Vec::new(),
             plans: SecondaryMap::new(),
             udp_send_batch: GsoSendBatch::preallocated(),
+            tcp_writes: Vec::new(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
             global_clock: None,
@@ -1267,10 +1259,61 @@ impl ShardExecution {
             let unix_now = self.fabric_unix_time();
             let authorized =
                 Self::authorize_media_handoff(&self.runtime, &mut self.registry, handoff, unix_now);
-            if let Some(participant) = self.registry.resolve_mut(key) {
-                participant.dispatch_handoff(handoff, authorized);
+            let source_expiry = self
+                .runtime
+                .fabric_handoff_owner(handoff.branch, key)
+                .and_then(|owner| match owner {
+                    super::router::FabricOwner::Local(source) => {
+                        self.registry.egress_expiry(source)
+                    }
+                    _ => None,
+                });
+            if let Some(participant) = self.registry.resolve_mut(key)
+                && let Some(receipt) =
+                    participant.dispatch_handoff(handoff, authorized, source_expiry)
+            {
+                self.tcp_writes.push((handoff, receipt));
             }
         }
+    }
+
+    fn poll_writer_completions(&mut self, cx: &mut Context<'_>) -> bool {
+        let wrote = self.poll_tcp_writes(cx);
+        let mut replacements = Vec::new();
+        let retired = self.retirements.poll_ready(cx, |_, endpoint| {
+            replacements.extend(endpoint);
+        });
+        for endpoint in replacements {
+            self.finish_replacement(endpoint);
+        }
+        wrote || retired
+    }
+
+    fn poll_tcp_writes(&mut self, cx: &mut Context<'_>) -> bool {
+        use std::{future::Future, pin::Pin, task::Poll};
+        let unix_now = self.fabric_unix_time();
+        let mut settled = Vec::new();
+        self.tcp_writes.retain_mut(|(handoff, receipt)| {
+            let accepted = match Pin::new(receipt).poll(cx) {
+                Poll::Ready(result) => result.is_ok(),
+                Poll::Pending
+                    if Self::authorize_media_handoff(
+                        &self.runtime,
+                        &mut self.registry,
+                        *handoff,
+                        unix_now,
+                    ) =>
+                {
+                    return true;
+                }
+                Poll::Pending => false,
+            };
+            settled.push((*handoff, accepted));
+            false
+        });
+        let progressed = !settled.is_empty();
+        self.resolve_media_submissions(settled);
+        progressed
     }
 
     fn flush_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {
@@ -2138,6 +2181,8 @@ impl ShardExecution {
                         .is_some_and(|ingress| ingress == *address)
                 {
                     self.runtime.retire_fabric_participant(handle);
+                    self.tcp_writes
+                        .retain(|(handoff, _)| handoff.participant != handle);
                 }
                 if let Some(mut removed) = self.registry.remove(*connection, *address) {
                     let endpoint = removed.scope.endpoint(removed.participant_id);
@@ -4985,10 +5030,16 @@ impl ShardExecution {
         let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
         sink.data_time = time;
         sink.media_clock = self.global_clock.as_ref();
-        if let Some(deadline) = participant.poll(now, &mut sink) {
+        let deadline = participant.poll(now, &mut sink);
+        self.drain_participant_network(key, udp);
+        if let Some(deadline) = deadline
+            && !self
+                .tcp_writes
+                .iter()
+                .any(|(handoff, _)| handoff.participant == key)
+        {
             self.registry.schedule.arm(Endpoint::Rtc(key), deadline);
         }
-        self.drain_participant_network(key, udp);
     }
 }
 
@@ -5489,11 +5540,11 @@ mod wrong_owner_tests {
 
             let mut cx = Context::from_waker(std::task::Waker::noop());
             old_drained.send(()).unwrap();
-            core.poll_retirements(&mut cx);
+            core.poll_writer_completions(&mut cx);
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
             live_drained.send(()).unwrap();
-            assert!(core.poll_retirements(&mut cx));
+            assert!(core.poll_writer_completions(&mut cx));
             assert!(cutoff.try_recv().is_ok());
             assert_eq!(installed.try_recv().unwrap(), (replacement_id, new_address));
             let new_handle = core.execution.registry.resolve_endpoint(endpoint).unwrap();

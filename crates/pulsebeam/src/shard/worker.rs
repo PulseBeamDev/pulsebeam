@@ -873,6 +873,7 @@ impl ShardWorker {
         {
             self.tick_budget_hit("shard_update");
         }
+        self.core.poll_writer_completions(cx);
         self.frame_batch.clear();
         let frames = self
             .frame_rx
@@ -984,8 +985,6 @@ impl ShardWorker {
         {
             self.tick_budget_hit("participant_events");
         }
-
-        self.core.poll_retirements(cx);
 
         // TCP is deliberately last. Charge every item at its configured maximum
         // so even hostile full-size frames fit the fixed 64 KiB per-tick budget.
