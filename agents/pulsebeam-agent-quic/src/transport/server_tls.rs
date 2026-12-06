@@ -1,10 +1,16 @@
 use std::{io, path::Path};
 
 use boring::{
+    asn1::Asn1Time,
+    bn::{BigNum, MsbOption},
+    ec::{EcGroup, EcKey},
     error::ErrorStack,
+    hash::MessageDigest,
+    nid::Nid,
     pkey::{PKey, Private},
+    sha::sha256,
     ssl::{SslContextBuilder, SslMethod, SslVerifyMode},
-    x509::X509,
+    x509::{X509, X509Name},
 };
 
 use crate::quiche_driver::ServerConfig;
@@ -19,6 +25,43 @@ pub struct ServerTls {
 }
 
 impl ServerTls {
+    /// Create a private identity for this process, shared by its UDP listeners.
+    pub fn generate() -> io::Result<Self> {
+        Self::self_signed().map_err(invalid_identity)
+    }
+
+    fn self_signed() -> Result<Self, ErrorStack> {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+        let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+        let mut name = X509Name::builder()?;
+        name.append_entry_by_text("CN", "PulseBeam Native QUIC")?;
+        let name = name.build();
+        let mut serial = BigNum::new()?;
+        serial.rand(128, MsbOption::ONE, false)?;
+        let serial = serial.to_asn1_integer()?;
+        let not_before = Asn1Time::days_from_now(0)?;
+        let not_after = Asn1Time::days_from_now(365)?;
+        let mut leaf = X509::builder()?;
+        leaf.set_version(2)?;
+        leaf.set_serial_number(&serial)?;
+        leaf.set_subject_name(&name)?;
+        leaf.set_issuer_name(&name)?;
+        leaf.set_pubkey(&key)?;
+        leaf.set_not_before(&not_before)?;
+        leaf.set_not_after(&not_after)?;
+        leaf.sign(&key, MessageDigest::sha256())?;
+        Ok(Self {
+            leaf: leaf.build(),
+            intermediates: Vec::new(),
+            key,
+        })
+    }
+
+    pub fn leaf_pin(&self) -> io::Result<[u8; 32]> {
+        let der = self.leaf.to_der().map_err(invalid_identity)?;
+        Ok(sha256(&der))
+    }
+
     pub fn from_pem(cert_path: &Path, key_path: &Path) -> io::Result<Self> {
         let invalid_chain = |_| io::Error::other("cannot load QUIC certificate chain PEM");
         let certificates =
@@ -83,6 +126,91 @@ fn invalid_identity(_: ErrorStack) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_identity_pins_the_tls_leaf_before_application_admission() {
+        use crate::{
+            quiche_driver::{ConnectionDriver, ConnectionId, Error, Output, Submission},
+            transport::{
+                client::{ClientTls, ClientTransport},
+                routing,
+            },
+        };
+        use std::{
+            net::SocketAddr,
+            time::{Duration, Instant, SystemTime},
+        };
+
+        fn transfer<A, B>(
+            sender: &mut ConnectionDriver<A>,
+            receiver: &mut ConnectionDriver<B>,
+            now: Instant,
+        ) -> Result<(), Error> {
+            sender.prepare_output(now)?;
+            if let Output::Ready(packet) = sender.output(now) {
+                let (id, from, to, mut bytes) =
+                    (packet.id, packet.from, packet.to, packet.payload.to_vec());
+                sender.settle_output(id, Submission::Submitted).unwrap();
+                match receiver.receive(now, SystemTime::UNIX_EPOCH, &mut bytes, from, to) {
+                    Ok(_) | Err(Error::Done) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+
+        let identity = ServerTls::generate().unwrap();
+        let pin = identity.leaf_pin().unwrap();
+        assert_eq!(identity.clone().leaf_pin().unwrap(), pin);
+        let different_pin = ServerTls::generate().unwrap().leaf_pin().unwrap();
+        assert_ne!(pin, different_pin);
+        let local = SocketAddr::from(([127, 0, 0, 1], 8000));
+        let remote = SocketAddr::from(([127, 0, 0, 1], 4433));
+        for (expected, accepted) in [(pin, true), (different_pin, false)] {
+            let initial = routing::mint(0).unwrap();
+            let mut now = Instant::now();
+            let mut server: ConnectionDriver = ConnectionDriver::accept(
+                now,
+                &mut identity.listener_config().unwrap(),
+                &ConnectionId::from_ref(&initial),
+                None,
+                None,
+                remote,
+                local,
+            )
+            .unwrap();
+            let mut client: ClientTransport = ClientTransport::connect(
+                now,
+                &ClientTls::from_leaf_pin(expected),
+                local,
+                remote,
+                "unrelated.example",
+                initial,
+            )
+            .unwrap();
+            let mut result = None;
+            for _ in 0..128 {
+                now += Duration::from_millis(1);
+                let client = client.connection();
+                transfer(client, &mut server, now).unwrap();
+                match transfer(&mut server, client, now) {
+                    Err(Error::TlsFail) => {
+                        assert!(!client.is_established());
+                        result = Some(false);
+                    }
+                    Err(error) => panic!("unexpected TLS exchange error: {error:?}"),
+                    Ok(()) if client.is_established() && server.is_established() => {
+                        result = Some(true)
+                    }
+                    Ok(()) => (),
+                }
+                if result.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(result, Some(accepted));
+        }
+    }
 
     #[test]
     fn der_identity_checks_key_and_requires_a_leaf() {

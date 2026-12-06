@@ -512,11 +512,11 @@ impl<A> ConnectionDriver<A> {
         self.fence_output(live);
         match self.output(now) {
             Output::Ready(packet) => {
-                let id = packet.id;
                 let (receipt, result) = submit(packet);
-                // Same exclusive slot, no await and no loan past the call.
-                self.settle_output(id, receipt)
-                    .expect("synchronous submit retains the exact output slot");
+                // The exclusive borrow keeps this exact output in the slot throughout submission.
+                if receipt != Submission::Blocked {
+                    self.pending = None;
+                }
                 Some(result)
             }
             Output::Invalidated(_) => {

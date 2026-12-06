@@ -1,17 +1,23 @@
 use boring::{
     error::ErrorStack,
+    sha::sha256,
     ssl::{SslContextBuilder, SslMethod},
     x509::{
-        X509,
+        X509, X509VerifyError,
         store::{X509Store, X509StoreBuilder},
         verify::{X509CheckFlags, X509VerifyFlags},
     },
 };
 
-/// Explicit native QUIC trust anchors. The HTTP client has its own independent
-/// trust configuration. No system default roots are loaded here.
+/// Native QUIC authentication is independent of the HTTP client's TLS policy.
 #[derive(Clone)]
-pub struct ClientTls(X509Store);
+pub struct ClientTls(Verification);
+
+#[derive(Clone)]
+enum Verification {
+    Roots(X509Store),
+    Leaf([u8; 32]),
+}
 
 impl ClientTls {
     pub fn from_der(roots: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<Self, ErrorStack> {
@@ -21,20 +27,43 @@ impl ClientTls {
         for root in roots {
             store.add_cert(X509::from_der(root.as_ref())?)?;
         }
-        Ok(Self(store.build()))
+        Ok(Self(Verification::Roots(store.build())))
+    }
+
+    /// The expected SHA-256 hash of the exact server leaf DER, received over
+    /// authenticated HTTPS. It is never inferred from a UDP packet.
+    pub fn from_leaf_pin(pin: [u8; 32]) -> Self {
+        Self(Verification::Leaf(pin))
     }
 
     pub(super) fn builder(&self) -> Result<SslContextBuilder, ErrorStack> {
         let mut tls = SslContextBuilder::new(SslMethod::tls())?;
-        tls.set_cert_store_ref(&self.0);
-        tls.set_cert_verify_callback(|store| {
-            let param = store.verify_param_mut();
-            // The placement authority authenticates a SAN, not a legacy CN.
-            param.set_hostflags(
-                X509CheckFlags::NEVER_CHECK_SUBJECT | X509CheckFlags::NO_PARTIAL_WILDCARDS,
-            );
-            store.verify_cert().unwrap_or(false)
-        });
+        match &self.0 {
+            Verification::Roots(roots) => {
+                tls.set_cert_store_ref(roots);
+                tls.set_cert_verify_callback(|store| {
+                    store.verify_param_mut().set_hostflags(
+                        X509CheckFlags::NEVER_CHECK_SUBJECT | X509CheckFlags::NO_PARTIAL_WILDCARDS,
+                    );
+                    store.verify_cert().unwrap_or(false)
+                });
+            }
+            Verification::Leaf(pin) => {
+                let pin = *pin;
+                tls.set_cert_verify_callback(move |store| {
+                    let matched = store
+                        .cert()
+                        .and_then(|cert| cert.to_der().ok())
+                        .is_some_and(|der| sha256(&der) == pin);
+                    store.set_error(if matched {
+                        Ok(())
+                    } else {
+                        Err(X509VerifyError::APPLICATION_VERIFICATION)
+                    });
+                    matched
+                });
+            }
+        }
         Ok(tls)
     }
 }
