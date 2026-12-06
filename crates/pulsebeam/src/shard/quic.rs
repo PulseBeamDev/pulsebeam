@@ -9,7 +9,7 @@ use std::{
 use pulsebeam_agent_quic::{
     data_bindings::FabricOffer,
     frame::Kind,
-    records::{Denial, Lease, Renew, RenewResult, encode_admit_result},
+    records::{Denial, encode_admit_result},
     transport::{
         control::{Read, Write},
         server::ServerAssociation,
@@ -17,10 +17,7 @@ use pulsebeam_agent_quic::{
 };
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
-use super::{
-    core::ShardCore,
-    worker::{RenewalToken, ShardEvent},
-};
+use super::{core::ShardCore, worker::ShardEvent};
 use crate::{
     control::{
         api::creation::Delivery,
@@ -90,15 +87,7 @@ pub(super) struct Installed {
     output: Option<SignalingOutput>,
     admissions: VecDeque<(u64, u64)>,
     data_control_staged: bool,
-    renewal: Option<Renewal>,
-    last_renewal: u64,
     failed: bool,
-}
-
-struct Renewal {
-    request: NonZeroU64,
-    result: Option<RenewResult>,
-    staged: bool,
 }
 
 impl Installed {
@@ -122,8 +111,6 @@ impl Installed {
             output: None,
             admissions: VecDeque::new(),
             data_control_staged: false,
-            renewal: None,
-            last_renewal: 0,
             failed: false,
         }
     }
@@ -201,43 +188,6 @@ impl QuicShard {
         self.sessions.remove(&handle);
         self.ingress.retire(handle, now.into_std(), socket);
         Some(handle)
-    }
-
-    pub fn authorization_result(
-        &mut self,
-        connection: ConnectionId,
-        revision: u64,
-        expiry: Option<i64>,
-        core: &mut ShardCore,
-    ) -> bool {
-        let Some((handle, installed)) = self
-            .sessions
-            .iter_mut()
-            .filter_map(|(&handle, session)| Some((handle, session.installed.as_mut()?)))
-            .find(|(_, installed)| installed.connection == connection)
-        else {
-            return false;
-        };
-        if let Some(renewal) = &mut installed.renewal
-            && !renewal.staged
-        {
-            let accepted = NonZeroU64::new(revision)
-                .zip(
-                    expiry
-                        .and_then(|expiry| u64::try_from(expiry).ok())
-                        .and_then(NonZeroU64::new),
-                )
-                .map(|(revision, expires_unix_seconds)| Lease {
-                    revision,
-                    expires_unix_seconds,
-                });
-            renewal.result = Some(RenewResult {
-                request: renewal.request,
-                accepted,
-            });
-            core.wake_quic(handle);
-        }
-        true
     }
 
     pub fn publication_cutoff_result(
@@ -569,53 +519,10 @@ impl Session {
                         );
                     }
                 }
-                Ok(Read::Frame(frame)) if frame.kind == Kind::Renew => {
-                    let Ok(renew) = Renew::decode(&frame.body) else {
-                        return false;
-                    };
-                    if installed.renewal.is_some() || installed.last_renewal >= renew.revision.get()
-                    {
-                        return false;
-                    }
-                    installed.last_renewal = renew.revision.get();
-                    installed.renewal = Some(Renewal {
-                        request: renew.revision,
-                        result: None,
-                        staged: false,
-                    });
-                    events.push_back(ShardEvent::RenewAuthorization {
-                        participant: installed.participant,
-                        connection_id: installed.connection,
-                        token: RenewalToken(renew.token.to_owned()),
-                    });
-                }
                 Ok(Read::Frame(frame)) if frame.kind == Kind::Close => return false,
                 _ => return false,
             }
-            let mut renewal_staged = installed
-                .renewal
-                .as_ref()
-                .is_some_and(|renewal| renewal.staged);
-            if installed.output.is_none()
-                && !installed.data_control_staged
-                && let Some(renewal) = installed.renewal.as_mut()
-                && let Some(result) = renewal.result.take()
-            {
-                if peer
-                    .offer_control_authorized(
-                        Kind::RenewResult,
-                        &result.encode(),
-                        Some(SendScope::Session),
-                    )
-                    .is_err()
-                {
-                    return false;
-                }
-                renewal.staged = true;
-                renewal_staged = true;
-            }
-            if !renewal_staged
-                && !installed.data_control_staged
+            if !installed.data_control_staged
                 && installed.output.is_none()
                 && let Some(output) = installed.handoff.output()
             {
@@ -631,8 +538,7 @@ impl Session {
                 }
                 installed.output = Some(output);
             }
-            if !renewal_staged
-                && !installed.data_control_staged
+            if !installed.data_control_staged
                 && installed.output.is_none()
                 && let Some((scope, frame)) = installed.next_data_control(self.serial, core)
             {
@@ -684,15 +590,6 @@ impl Session {
                         at: now,
                     })
                 })
-            }
-            Ok(Write::Admitted {
-                kind: Kind::RenewResult,
-                ..
-            }) => {
-                self.data_runnable = true;
-                self.installed
-                    .as_mut()
-                    .is_some_and(|installed| installed.renewal.take().is_some())
             }
             Ok(Write::Admitted {
                 kind: Kind::DataControl,

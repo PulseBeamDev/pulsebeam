@@ -245,43 +245,12 @@ impl WirePeer {
             expiry,
         )?
         .token;
-        let admission = tokio::time::timeout(Duration::from_secs(5), async {
-            let client = create_http_client();
-            loop {
-                let request = http::Request::builder()
-                    .method("POST")
-                    .uri(format!("http://{server}/api/v1/native/admissions"))
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("Content-Type", "application/json")
-                    .body(serde_json::to_vec(&serde_json::json!({"room":room}))?)?;
-                let admission = client
-                    .execute(request)
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                if admission.status() != http::StatusCode::SERVICE_UNAVAILABLE {
-                    break Ok::<_, anyhow::Error>(admission);
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .context("native ownership admission never became available")??;
-        anyhow::ensure!(
-            admission.status() == http::StatusCode::OK,
-            "native ownership admission: {}",
-            admission.status()
-        );
-        let admission: serde_json::Value = serde_json::from_slice(admission.body())?;
-        let owner = admission["owner"]
-            .as_str()
-            .context("opaque native ownership capability")?;
         let request = http::Request::builder()
             .method("POST")
-            .uri(format!("http://{server}/api/v1/native"))
+            .uri(format!("http://{server}/api/v1/native/webrtc"))
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
-            .header("pulsebeam-owner", owner)
-            .header("pulsebeam-attempt", "1")
+            .header("Idempotency-Key", "00000000-0000-4000-8000-000000000001")
             .body(serde_json::to_vec(
                 &serde_json::json!({"profile":wire::PROFILE,"offer":offer,"room":room}),
             )?)?;

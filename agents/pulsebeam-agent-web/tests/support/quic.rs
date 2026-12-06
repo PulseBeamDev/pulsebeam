@@ -13,7 +13,6 @@ use agent_core::{
     PublicationIntent, ResourceCommand, ResourceResult, RtpSource, TopicMode, TrackSelector,
     TrackSpec, VideoSubscription,
 };
-use pulsebeam_agent_quic::transport::client::ClientTls;
 use pulsebeam_agent_quic::{executor::host::Agent, transport::DatagramAdmission};
 use pulsebeam_core::identity::{ParticipantId, RoomId};
 use pulsebeam_testdata::{QualityAudioSource, QualityVideoLayer, QualityVideoSource};
@@ -32,7 +31,7 @@ pub struct QuicEndpoint {
 }
 
 pub async fn start_destination() -> TestResult<(DestinationServer, QuicEndpoint, SocketAddr)> {
-    let (endpoint, listener, acceptor, quic) = quic_endpoint()?;
+    let (endpoint, listener, acceptor) = quic_endpoint()?;
     // Only the admission witness opens the process-global metrics exporter.
     let metrics = std::net::TcpListener::bind("127.0.0.1:0")?;
     metrics.set_nonblocking(true)?;
@@ -44,7 +43,7 @@ pub async fn start_destination() -> TestResult<(DestinationServer, QuicEndpoint,
             tokio::task::spawn_local(serve_placement_tls(listener, acceptor, address));
             Ok(node
                 .with_internal_metrics_listener(metrics)
-                .with_native_quic("localhost".into(), quic))
+                .with_native_quic("localhost".into()))
         })
         .await?;
     Ok((destination, endpoint, metrics_address))
@@ -89,7 +88,6 @@ fn quic_endpoint() -> TestResult<(
     QuicEndpoint,
     std::net::TcpListener,
     tokio_rustls::TlsAcceptor,
-    pulsebeam::node::NativeQuicTls,
 )> {
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use std::sync::Arc;
@@ -104,10 +102,6 @@ fn quic_endpoint() -> TestResult<(
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_single_cert(vec![certificate.clone()], key())?;
-    let quic = pulsebeam::node::NativeQuicTls::from_der(
-        [&certificate],
-        &identity.signing_key.serialize_der(),
-    )?;
     Ok((
         QuicEndpoint {
             https: format!("https://localhost:{}", listener.local_addr()?.port()),
@@ -115,7 +109,6 @@ fn quic_endpoint() -> TestResult<(
         },
         listener,
         tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
-        quic,
     ))
 }
 
@@ -148,7 +141,6 @@ pub async fn witness(
     let room = RoomId::new(ROOM)?;
     let browser_token = mint_development_token(&room, &ParticipantId::new(BROWSER)?, expiry)?;
     let native_token = mint_development_token(&room, &ParticipantId::new(NATIVE)?, expiry)?;
-    let roots = ClientTls::from_der([&endpoint.certificate])?;
     let mut agent = Agent::new(
         AgentConfig {
             endpoint: endpoint.https.clone(),
@@ -157,9 +149,8 @@ pub async fn witness(
             log_level: Default::default(),
         },
         Ipv4Addr::LOCALHOST.into(),
-        roots,
     )
-    .and_then(|agent| agent.with_placement_root(&endpoint.certificate))
+    .and_then(|agent| agent.with_https_root(&endpoint.certificate))
     .map_err(|error| format!("Linux QUIC browser fixture: {error:?}"))?;
     let script = script
         .replace("__ENDPOINT__", &destination.endpoint())

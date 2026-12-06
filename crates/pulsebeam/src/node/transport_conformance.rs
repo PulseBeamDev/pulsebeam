@@ -181,8 +181,8 @@ impl AsyncHttpClient for FamilyHttp {
         request: pulsebeam_core::net::HttpRequest,
     ) -> pulsebeam_core::net::HttpResult<'_> {
         Box::pin(async move {
-            let native_post =
-                request.method() == hyper::Method::POST && request.uri().path() == "/api/v1/native";
+            let native_post = request.method() == hyper::Method::POST
+                && request.uri().path() == "/api/v1/native/webrtc";
             let response = AsyncHttpClient::execute(&self.client, request).await?;
             if !native_post || !response.status().is_success() {
                 return Ok(response);
@@ -889,7 +889,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         let origin = format!("https://{}", https.local_addr()?);
         let placement = worker::placement_https(https, tls.https, http_addr, shutdown.clone());
         (
-            builder.with_native_quic(worker::AUTHORITY.into(), tls.quic),
+            builder.with_native_quic(worker::AUTHORITY.into()),
             Some((origin, tls.certificate, placement)),
         )
     } else {

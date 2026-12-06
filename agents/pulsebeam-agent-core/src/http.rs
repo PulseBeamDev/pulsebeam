@@ -83,6 +83,17 @@ pub(crate) fn signaling_url(value: &str) -> Option<url::Url> {
     .then_some(parsed)
 }
 
+pub(crate) fn secure_quic_origin(value: &str) -> bool {
+    signaling_url(value).is_some_and(|url| {
+        url.scheme() == "https"
+            || match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            }
+    })
+}
+
 pub(crate) fn resolve_location(
     endpoint: &str,
     effective_uri: Option<&str>,

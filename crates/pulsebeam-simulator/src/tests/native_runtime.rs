@@ -29,7 +29,7 @@ const NATIVE_RUNTIME_SEED: u64 = 1;
 
 #[derive(Default)]
 struct CreationEvidence {
-    requests: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    requests: Vec<(Vec<u8>, Vec<u8>)>,
     posts: Vec<pulsebeam_core::net::HttpRequest>,
     locations: Vec<Vec<u8>>,
     statuses: Vec<http::StatusCode>,
@@ -51,7 +51,7 @@ impl AsyncHttpClient for LostCreationResponse {
             let path = request.uri().path();
             if let Some(receiver) = self.successor_receiver
                 && request.method() == http::Method::POST
-                && matches!(path, "/api/v1/native" | "/api/v1/native/admissions")
+                && path == "/api/v1/native/webrtc"
                 && self.evidence.lock().unwrap().dropped
             {
                 *request.uri_mut() = format!("http://{receiver}:7070{path}").parse().unwrap();
@@ -59,18 +59,10 @@ impl AsyncHttpClient for LostCreationResponse {
             let can_drop = self.successor_receiver.is_none()
                 || serde_json::from_slice::<serde_json::Value>(request.body())
                     .is_ok_and(|body| body.get("successor_receipt").is_some());
-            let creation = request.headers().get("PulseBeam-Owner").map(|owner| {
-                (
-                    request.body().clone(),
-                    owner.as_bytes().to_vec(),
-                    request
-                        .headers()
-                        .get("PulseBeam-Attempt")
-                        .expect("creation sequence")
-                        .as_bytes()
-                        .to_vec(),
-                )
-            });
+            let creation = request
+                .headers()
+                .get("Idempotency-Key")
+                .map(|key| (request.body().clone(), key.as_bytes().to_vec()));
             if let Some(captured) = creation {
                 let mut copy = http::Request::builder()
                     .method(request.method())
@@ -126,7 +118,7 @@ impl AsyncHttpClient for HeldCreationResponse {
         request: pulsebeam_core::net::HttpRequest,
     ) -> pulsebeam_core::net::HttpResult<'_> {
         Box::pin(async move {
-            let creation = request.headers().contains_key("PulseBeam-Owner");
+            let creation = request.headers().contains_key("Idempotency-Key");
             let response = self.inner.execute(request).await?;
             if creation && response.status() == http::StatusCode::CREATED {
                 let release = self.release.lock().unwrap().take();
@@ -2388,9 +2380,8 @@ async fn run_peer(
             "reconnect did not submit exactly one new creation"
         );
         anyhow::ensure!(
-            evidence.requests[2].1 == evidence.requests[0].1
-                && evidence.requests[2].2 != evidence.requests[0].2,
-            "reconnect did not retain its owner proof with a new sequence"
+            evidence.requests[2].1 != evidence.requests[0].1,
+            "reconnect reused its original idempotency key"
         );
     }
     anyhow::ensure!(

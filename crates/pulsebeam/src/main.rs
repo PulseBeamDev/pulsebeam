@@ -105,33 +105,16 @@ struct Args {
 
 #[derive(clap::Args, Debug)]
 struct NativeQuicOptions {
-    /// Advertise this TLS DNS name for native QUIC on the RTC UDP port.
-    #[arg(long, requires_all = ["quic_cert", "quic_key"])]
+    /// Advertise this DNS name for Native QUIC on the RTC UDP port.
+    #[arg(long, value_parser = parse_quic_host)]
     quic_host: Option<String>,
-    /// PEM certificate chain for the native QUIC authority.
-    #[arg(long, requires = "quic_host")]
-    quic_cert: Option<PathBuf>,
-    /// PEM private key for the native QUIC certificate.
-    #[arg(long, requires = "quic_host")]
-    quic_key: Option<PathBuf>,
 }
 
-impl NativeQuicOptions {
-    fn load(self) -> Result<Option<(String, pulsebeam_agent_quic::transport::ServerTls)>> {
-        match (self.quic_host, self.quic_cert, self.quic_key) {
-            (None, None, None) => Ok(None),
-            (Some(host), Some(cert), Some(key)) => {
-                anyhow::ensure!(
-                    pulsebeam_proto::valid_native_quic_host(&host),
-                    "invalid QUIC advertised DNS authority"
-                );
-                let tls = pulsebeam_agent_quic::transport::ServerTls::from_pem(&cert, &key)?;
-                Ok(Some((host, tls)))
-            }
-            _ => {
-                anyhow::bail!("native QUIC requires a DNS name, certificate chain and private key")
-            }
-        }
+fn parse_quic_host(host: &str) -> Result<String, &'static str> {
+    if pulsebeam_proto::valid_native_quic_host(host) {
+        Ok(host.to_owned())
+    } else {
+        Err("invalid QUIC advertised DNS authority")
     }
 }
 
@@ -258,7 +241,7 @@ async fn run(
     let rtc_port = args
         .rtc_port
         .map_or(if args.dev { 3478 } else { 443 }, NonZeroU16::get);
-    let native_quic = args.native_quic.load()?;
+    let native_quic = args.native_quic.quic_host;
     let external_ips = pulsebeam_runtime::system::select_host_addresses(args.iface.as_deref());
     let external_addrs: Vec<SocketAddr> = external_ips
         .iter()
@@ -289,7 +272,7 @@ async fn run(
         None => node_builder,
     };
     let node_builder = match native_quic {
-        Some((host, tls)) => node_builder.with_native_quic(host, tls),
+        Some(host) => node_builder.with_native_quic(host),
         None => node_builder,
     };
     let node = node_builder.run(shutdown.child_token());
@@ -349,65 +332,21 @@ mod tests {
     }
 
     #[test]
-    fn native_quic_requires_an_explicit_dns_authority_and_both_tls_files() {
+    fn native_quic_requires_a_dns_authority_but_no_tls_files() {
         let disabled = Args::try_parse_from(["pulsebeam"]).unwrap();
-        assert!(disabled.native_quic.load().unwrap().is_none());
-        for partial in [
-            vec!["pulsebeam", "--quic-key", "key.pem"],
-            vec!["pulsebeam", "--quic-cert", "cert.pem"],
-            vec![
-                "pulsebeam",
-                "--quic-host",
-                "edge.example",
-                "--quic-key",
-                "key.pem",
-            ],
+        assert!(disabled.native_quic.quic_host.is_none());
+        let enabled = Args::try_parse_from(["pulsebeam", "--quic-host", "edge.example"]).unwrap();
+        assert_eq!(
+            enabled.native_quic.quic_host.as_deref(),
+            Some("edge.example")
+        );
+        for invalid in [
+            ["--quic-host", "127.0.0.1"],
+            ["--quic-key", "key.pem"],
+            ["--quic-cert", "cert.pem"],
         ] {
-            assert!(Args::try_parse_from(partial).is_err());
+            assert!(Args::try_parse_from(["pulsebeam", invalid[0], invalid[1]]).is_err());
         }
-        let invalid = Args::try_parse_from([
-            "pulsebeam",
-            "--quic-host",
-            "127.0.0.1",
-            "--quic-cert",
-            "cert.pem",
-            "--quic-key",
-            "key.pem",
-        ])
-        .unwrap();
-        let Err(error) = invalid.native_quic.load() else {
-            panic!("accepted an IP literal as QUIC DNS authority")
-        };
-        assert_eq!(error.to_string(), "invalid QUIC advertised DNS authority");
-    }
-
-    #[test]
-    fn native_quic_loads_a_matching_pem_identity() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-
-        let identity = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let cert = dir.path().join("certificate.pem");
-        let key = dir.path().join("key.pem");
-        let write_pem = |path: &Path, label, der: &[u8]| {
-            let body = STANDARD.encode(der);
-            std::fs::write(
-                path,
-                format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n"),
-            )
-            .unwrap();
-        };
-        write_pem(&cert, "CERTIFICATE", identity.cert.der().as_ref());
-        write_pem(&key, "PRIVATE KEY", &identity.signing_key.serialize_der());
-        let (host, _) = NativeQuicOptions {
-            quic_host: Some("edge.example".into()),
-            quic_cert: Some(cert),
-            quic_key: Some(key),
-        }
-        .load()
-        .unwrap()
-        .unwrap();
-        assert_eq!(host, "edge.example");
     }
 
     #[test]

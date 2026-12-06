@@ -20,7 +20,6 @@ pub enum Effect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuicEffect {
     Admit(QuicAdmit),
-    Renew(QuicRenew),
     Close {
         generation: Generation,
     },
@@ -62,26 +61,13 @@ impl core::fmt::Debug for QuicDataSend {
 pub struct QuicAdmit {
     pub generation: Generation,
     pub room: Option<String>,
-    pub placement: crate::placement::Placement,
+    pub host: String,
+    pub port: core::num::NonZeroU16,
+    pub initial_dcid: [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
+    pub leaf_sha256: [u8; 32],
+    pub attach_ticket: [u8; 32],
+    pub fabric: [u8; 6],
     pub deadline: Duration,
-    pub token: String,
-    pub successor: Option<Vec<u8>>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct QuicRenew {
-    pub generation: Generation,
-    pub operation: OperationId,
-    pub token: String,
-}
-
-impl core::fmt::Debug for QuicRenew {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("QuicRenew")
-            .field("generation", &self.generation)
-            .field("operation", &self.operation)
-            .finish_non_exhaustive()
-    }
 }
 
 impl core::fmt::Debug for QuicAdmit {
@@ -89,7 +75,8 @@ impl core::fmt::Debug for QuicAdmit {
         formatter
             .debug_struct("QuicAdmit")
             .field("generation", &self.generation)
-            .field("placement", &self.placement)
+            .field("host", &self.host)
+            .field("port", &self.port)
             .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }

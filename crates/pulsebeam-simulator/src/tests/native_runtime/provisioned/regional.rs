@@ -65,26 +65,24 @@ impl Fixture {
     pub(super) fn cold_path(
         seed: u64,
         root: &std::path::Path,
-        tls: pulsebeam::node::NativeQuicTls,
     ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 3], Self)> {
         let (sim, [publisher, _, _, viewer, client], fixture) =
-            Self::cold_path_with_enrollment(seed, root, tls, None)?;
+            Self::cold_path_with_enrollment(seed, root, None)?;
         Ok((sim, [publisher, viewer, client], fixture))
     }
 
     fn cold_path_with_enrollment(
         seed: u64,
         root: &std::path::Path,
-        tls: pulsebeam::node::NativeQuicTls,
         enrollment: Option<recovery::Enrollment>,
     ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
-        Self::cold_path_configured(seed, root, Some(tls), enrollment, Duration::from_secs(24))
+        Self::cold_path_configured(seed, root, true, enrollment, Duration::from_secs(24))
     }
 
     fn cold_path_configured(
         seed: u64,
         root: &std::path::Path,
-        tls: Option<pulsebeam::node::NativeQuicTls>,
+        quic: bool,
         enrollment: Option<recovery::Enrollment>,
         duration: Duration,
     ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
@@ -122,7 +120,7 @@ impl Fixture {
             &[(0, 1), (1, 2), (2, 3)],
             seed,
             None,
-            RoutingFixture::Regional(&mut fixture, tls),
+            RoutingFixture::Regional(&mut fixture, quic),
         )?;
         Ok((
             sim,
@@ -287,7 +285,7 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         &EDGES,
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, None),
+        RoutingFixture::Regional(&mut fixture, false),
     )?;
     sim.client(client, async move {
         fixture.connect();
@@ -360,7 +358,7 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
         &REGION_EDGES,
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, None),
+        RoutingFixture::Regional(&mut fixture, false),
     )?;
     sim.client(client, async move {
         fixture.connect();
@@ -574,12 +572,9 @@ enum ProtectionCase {
 fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     use crate::tests::{
         native_state::spatial_vp9::{expect_height, open_logical_h264},
-        quic_data::{
-            dd_video::{
-                Graph, TRACK, connect_dd_publisher, replay_graph, replay_graph_on_feedback,
-                replay_observed_h264,
-            },
-            sim_quic_tls,
+        quic_data::dd_video::{
+            Graph, TRACK, connect_dd_publisher, replay_graph, replay_graph_on_feedback,
+            replay_observed_h264,
         },
     };
     use SimRegionalRole::{Edge, Router};
@@ -603,7 +598,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         .rng_seed(seed)
         .build();
     let root = tempfile::tempdir()?;
-    let (tls, roots) = sim_quic_tls()?;
+
     let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
     let mut fixture = Fixture {
         roles: vec![Router, Router, Router, Edge],
@@ -633,7 +628,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         &[(0, 1), (0, 2), (1, 3), (2, 3)],
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, Some(tls)),
+        RoutingFixture::Regional(&mut fixture, true),
     )?;
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
@@ -666,7 +661,6 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             (ips[0], 7070).into(),
             client,
             (ips[0], 3478).into(),
-            roots,
             &publish.token,
             Codec::H264,
         )
@@ -1009,7 +1003,7 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
         &SIBLING_EDGES,
         seed,
         None,
-        RoutingFixture::Regional(&mut fixture, None),
+        RoutingFixture::Regional(&mut fixture, false),
     )?;
     sim.client(client, async move {
         fixture.connect();

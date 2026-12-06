@@ -5,14 +5,13 @@ use std::{
     future::pending,
     io::{self, Write},
     net::IpAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
 use pulsebeam_agent_core::{
     AgentCommand, AgentConfig, ConnectionState, MediaKind, SelectorStatus, TrackFilter, TrackOwner,
 };
-use pulsebeam_agent_quic::transport::client::ClientTls;
 use pulsebeam_agent_quic::{
     executor::{
         host::Agent,
@@ -22,12 +21,11 @@ use pulsebeam_agent_quic::{
     },
     media::units::{Codec, Event, Unit},
 };
-use rustls::pki_types::{CertificateDer, pem::PemObject};
 use tokio::sync::{mpsc, oneshot};
 
-const USAGE: &str = "encoded_worker ENDPOINT ROOM PARTICIPANT TRACK opus|h264|vp8|vp9|av1 QUIC_CA_PEM fresh\n\
-encoded_worker ENDPOINT ROOM PARTICIPANT TRACK opus|h264|vp8|vp9|av1 QUIC_CA_PEM record NEW_DIRECTORY\n\
-Set PULSEBEAM_TOKEN and PULSEBEAM_LOCAL_IP. Optional: PULSEBEAM_PLACEMENT_CA_DER.";
+const USAGE: &str = "encoded_worker ENDPOINT ROOM PARTICIPANT TRACK opus|h264|vp8|vp9|av1 fresh\n\
+encoded_worker ENDPOINT ROOM PARTICIPANT TRACK opus|h264|vp8|vp9|av1 record NEW_DIRECTORY\n\
+Set PULSEBEAM_TOKEN and PULSEBEAM_LOCAL_IP. Optional: PULSEBEAM_HTTPS_CA_DER.";
 const DRAIN_GRACE: Duration = Duration::from_secs(3);
 const RECORD_LIMITS: Limits = Limits {
     units: 100_000,
@@ -43,23 +41,12 @@ struct Settings {
     participant: String,
     track: String,
     codec: Codec,
-    ca: PathBuf,
     record: Option<PathBuf>,
 }
 
 impl Settings {
     fn parse(arguments: &[String]) -> Result<Self> {
-        let [
-            endpoint,
-            room,
-            participant,
-            track,
-            codec,
-            ca,
-            mode,
-            output @ ..,
-        ] = arguments
-        else {
+        let [endpoint, room, participant, track, codec, mode, output @ ..] = arguments else {
             return Err(USAGE.into());
         };
         let codec = match codec.as_str() {
@@ -81,21 +68,9 @@ impl Settings {
             participant: participant.clone(),
             track: track.clone(),
             codec,
-            ca: ca.into(),
             record,
         })
     }
-}
-
-fn roots(path: &Path) -> Result<ClientTls> {
-    let certs = CertificateDer::pem_file_iter(path)
-        .map_err(|error| format!("read QUIC CA: {error}"))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| format!("parse QUIC CA: {error}"))?;
-    if certs.is_empty() {
-        return Err("QUIC CA file did not contain a certificate".into());
-    }
-    ClientTls::from_der(certs).map_err(|error| format!("install QUIC CA: {error}"))
 }
 
 struct Storage {
@@ -312,14 +287,13 @@ async fn run(settings: Settings) -> Result<()> {
             log_level: Default::default(),
         },
         local,
-        roots(&settings.ca)?,
     )
     .map_err(|error| format!("configure Agent: {error:?}"))?;
-    if let Some(path) = env::var_os("PULSEBEAM_PLACEMENT_CA_DER") {
-        let der = fs::read(path).map_err(|error| format!("read placement CA: {error}"))?;
+    if let Some(path) = env::var_os("PULSEBEAM_HTTPS_CA_DER") {
+        let der = fs::read(path).map_err(|error| format!("read HTTPS CA: {error}"))?;
         agent = agent
-            .with_placement_root(&der)
-            .map_err(|error| format!("install placement CA: {error:?}"))?;
+            .with_https_root(&der)
+            .map_err(|error| format!("install HTTPS CA: {error:?}"))?;
     }
     let kind = match settings.codec {
         Codec::Opus => MediaKind::Audio,

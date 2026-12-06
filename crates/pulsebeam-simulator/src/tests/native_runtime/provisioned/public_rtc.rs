@@ -1,8 +1,5 @@
 use super::*;
-use crate::tests::{
-    native_state::{DATA_ROOM, sdp},
-    quic_data::sim_quic_tls,
-};
+use crate::tests::native_state::{DATA_ROOM, sdp};
 use pulsebeam_rtc_simulation::{RtpTransceiverDirection::SendOnly, VideoEncoderFactoryHandle};
 
 #[test]
@@ -13,9 +10,9 @@ fn public_rtc_regional() -> anyhow::Result<()> {
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
     // The shared fixture provisions QUIC as well, but these two endpoints use only HTTP/RTC.
-    let (tls, _) = sim_quic_tls()?;
+
     let (mut sim, [ingress, egress, client], mut regional) =
-        regional::Fixture::cold_path(seed, root.path(), tls)?;
+        regional::Fixture::cold_path(seed, root.path())?;
     sim.client(client, async move {
         regional.connect();
         tokio::time::timeout(

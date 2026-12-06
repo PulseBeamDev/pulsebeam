@@ -7,7 +7,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use pulsebeam_core::fabric::Profile;
 use quiche::PathEvent;
 
 use crate::{
@@ -18,7 +17,7 @@ use crate::{
         OutputMismatch, PreparedDatagram, ServerConfig, Submission,
     },
     quiche_edge::{EdgeError, Route, ServerCid, ServerEdge, ValidatedInitial},
-    records::{Admit, Datagram, decode_admit_result},
+    records::{Datagram, decode_admit_result},
 };
 
 use super::{
@@ -30,13 +29,10 @@ use super::{
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 const PATH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The first application message after TLS. Neither variant may be logged.
-pub enum Bootstrap {
-    Legacy(Vec<u8>),
-    Attach {
-        initial: [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
-        ticket: [u8; 32],
-    },
+/// The first application message after TLS. The ticket must not be logged.
+pub struct Bootstrap {
+    pub initial: [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
+    pub ticket: [u8; 32],
 }
 
 #[derive(Debug)]
@@ -234,14 +230,6 @@ impl<A: Copy + Eq> ServerAssociation<A> {
     }
 
     // The legacy conformance adapters use this until they bootstrap over HTTPS.
-    pub fn take_admit(&mut self, now: Instant) -> Result<Option<Vec<u8>>, AdmitError> {
-        match self.take_bootstrap(now)? {
-            Some(Bootstrap::Legacy(body)) => Ok(Some(body)),
-            None => Ok(None),
-            Some(Bootstrap::Attach { .. }) => Err(AdmitError::Malformed),
-        }
-    }
-
     pub fn take_bootstrap(&mut self, now: Instant) -> Result<Option<Bootstrap>, AdmitError> {
         if self.admission != Admission::Awaiting {
             return Ok(None);
@@ -262,15 +250,6 @@ impl<A: Copy + Eq> ServerAssociation<A> {
         {
             Read::Pending => Ok(None),
             Read::Finished => Err(AdmitError::Missing),
-            Read::Frame(frame) if frame.kind == Kind::Admit => {
-                let admit = Admit::decode(&frame.body).map_err(|_| AdmitError::Malformed)?;
-                FabricOffer::CURRENT
-                    .bind(admit.fabric, Profile::Data, 0)
-                    .map_err(|_| AdmitError::Malformed)?;
-                self.peer_fabric = Some(admit.fabric);
-                self.admission = Admission::Redeeming;
-                Ok(Some(Bootstrap::Legacy(frame.body)))
-            }
             Read::Frame(frame) if frame.kind == Kind::Attach => {
                 let initial = self.initial_destination.ok_or(AdmitError::Malformed)?;
                 let ticket = frame
@@ -279,7 +258,7 @@ impl<A: Copy + Eq> ServerAssociation<A> {
                     .try_into()
                     .map_err(|_| AdmitError::Malformed)?;
                 self.admission = Admission::Redeeming;
-                Ok(Some(Bootstrap::Attach {
+                Ok(Some(Bootstrap {
                     initial: *initial.as_bytes(),
                     ticket,
                 }))

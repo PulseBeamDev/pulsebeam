@@ -1,28 +1,37 @@
-use alloc::{
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{string::String, vec, vec::Vec};
 
 use serde::Deserialize;
 
 use super::Credential;
-use crate::{
-    Generation, HttpEffect, HttpHeader, HttpMethod, HttpRequest, HttpResponse, OperationId,
-};
+use crate::{Generation, HttpEffect, HttpHeader, HttpRequest, HttpResponse, OperationId};
 
-const MAX_CAPABILITY_BODY_BYTES: usize = 1_024;
-const MAX_PROOF_BYTES: usize = 256;
 pub(super) const MAX_CREATE_BODY_BYTES: usize = 262_144;
-const OWNER_HEADER: &str = "PulseBeam-Owner";
-const ATTEMPT_HEADER: &str = "PulseBeam-Attempt";
-
-pub mod placement;
-
-fn valid_proof(proof: &str) -> bool {
-    !proof.is_empty()
-        && proof.len() <= MAX_PROOF_BYTES
-        && proof.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+pub(super) fn idempotency_header(namespace: [u8; 16], generation: Generation) -> HttpHeader {
+    // XOR an injective encoding of the generation into a randomly seeded UUIDv4 image.
+    let [a, b, c, d, e, f, g, h] = generation.get().to_be_bytes();
+    let mut bytes = namespace;
+    for (byte, mask) in
+        bytes
+            .iter_mut()
+            .zip([a >> 6, 0, 0, 0, 0, 0, 0, 0, a & 0x3f, b, c, d, e, f, g, h])
+    {
+        *byte ^= mask;
+    }
+    let [_, _, _, _, _, _, version, _, variant, ..] = &mut bytes;
+    *version = (*version & 0x0f) | 0x40;
+    *variant = (*variant & 0x3f) | 0x80;
+    let mut value = String::with_capacity(36);
+    for (index, byte) in bytes.into_iter().enumerate() {
+        use core::fmt::Write;
+        if matches!(index, 4 | 6 | 8 | 10) {
+            value.push('-');
+        }
+        let _ = write!(value, "{byte:02x}");
+    }
+    HttpHeader {
+        name: "Idempotency-Key".into(),
+        value,
+    }
 }
 
 pub(super) fn attempt_unavailable(response: &HttpResponse) -> bool {
@@ -32,7 +41,7 @@ pub(super) fn attempt_unavailable(response: &HttpResponse) -> bool {
         kind: &'a str,
     }
     response.status == 410
-        && response.body.len() <= MAX_CAPABILITY_BODY_BYTES
+        && response.body.len() <= 1_024
         && serde_json::from_slice::<Problem<'_>>(&response.body).is_ok_and(|problem| {
             problem.kind == pulsebeam_proto::state::ATTEMPT_UNAVAILABLE_PROBLEM
         })
@@ -40,91 +49,10 @@ pub(super) fn attempt_unavailable(response: &HttpResponse) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
-    InvalidCapability,
-    CapabilityUnavailable,
-    OwnershipClaimed,
-    SequenceExhausted,
     InvalidRequest,
     RequestPending,
     RetryExhausted,
     RequestAccepted,
-}
-
-#[derive(Default)]
-pub(super) struct Ownership {
-    proof: Option<String>,
-    sequence: u64,
-    latest_generation: Option<Generation>,
-}
-
-impl core::fmt::Debug for Ownership {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter.write_str("Ownership([REDACTED])")
-    }
-}
-
-impl Ownership {
-    pub(super) fn available(&self) -> bool {
-        self.proof.is_some()
-    }
-
-    pub(super) fn install(&mut self, body: &[u8]) -> Result<(), Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Capability {
-            owner: String,
-        }
-
-        if self.sequence != 0 {
-            return Err(Error::OwnershipClaimed);
-        }
-        if body.len() > MAX_CAPABILITY_BODY_BYTES {
-            return Err(Error::InvalidCapability);
-        }
-        let capability: Capability =
-            serde_json::from_slice(body).map_err(|_| Error::InvalidCapability)?;
-        if !valid_proof(&capability.owner) {
-            return Err(Error::InvalidCapability);
-        }
-        self.proof = Some(capability.owner);
-        Ok(())
-    }
-
-    pub(super) fn create(
-        &mut self,
-        operation: OperationId,
-        credential: Credential,
-        generation: Generation,
-        mut request: HttpRequest,
-        maximum_attempts: u8,
-    ) -> Result<(CreateRequest, HttpEffect), Error> {
-        let proof = self.proof.as_ref().ok_or(Error::CapabilityUnavailable)?;
-        if request.method != HttpMethod::Post
-            || request.headers.iter().any(|header| {
-                header.name.eq_ignore_ascii_case(OWNER_HEADER)
-                    || header.name.eq_ignore_ascii_case(ATTEMPT_HEADER)
-            })
-        {
-            return Err(Error::InvalidRequest);
-        }
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or(Error::SequenceExhausted)?;
-        request.headers.push(HttpHeader {
-            name: String::from(OWNER_HEADER),
-            value: proof.clone(),
-        });
-        request.headers.push(HttpHeader {
-            name: String::from(ATTEMPT_HEADER),
-            value: sequence.to_string(),
-        });
-        let (captured, effect) =
-            CreateRequest::capture(operation, credential, generation, request, maximum_attempts)?;
-        self.sequence = sequence;
-        self.latest_generation = Some(generation);
-        Ok((captured, effect))
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,14 +73,19 @@ pub(super) struct AcceptedReceipts {
 }
 
 impl AcceptedReceipts {
-    pub(super) fn is_latest_receipt(&self, operation: OperationId, ownership: &Ownership) -> bool {
-        ownership.latest_generation == Some(self.generation) && self.operations.contains(&operation)
+    pub(super) fn is_latest_receipt(
+        &self,
+        operation: OperationId,
+        latest: Option<Generation>,
+    ) -> bool {
+        latest == Some(self.generation) && self.operations.contains(&operation)
     }
 }
 
 pub(super) struct CreateRequest {
     pub(super) operation: OperationId,
     pub(super) credential: Credential,
+    pub(super) issued_at: core::time::Duration,
     generation: Generation,
     request: HttpRequest,
     maximum_attempts: u8,
@@ -181,6 +114,7 @@ impl CreateRequest {
         let captured = Self {
             operation,
             credential,
+            issued_at: core::time::Duration::ZERO,
             generation,
             request,
             maximum_attempts,
@@ -252,20 +186,24 @@ impl CreateRequest {
         Ok(self.effect())
     }
 
-    pub(super) fn is_latest_receipt(&self, operation: OperationId, ownership: &Ownership) -> bool {
-        ownership.latest_generation == Some(self.generation)
+    pub(super) fn is_latest_receipt(
+        &self,
+        operation: OperationId,
+        latest: Option<Generation>,
+    ) -> bool {
+        latest == Some(self.generation)
             && self
                 .receipts
                 .iter()
                 .any(|receipt| receipt.operation == operation)
     }
 
-    pub(super) fn into_accepted_receipts(self) -> AcceptedReceipts {
+    pub(super) fn accepted_receipts(&self) -> AcceptedReceipts {
         AcceptedReceipts {
             generation: self.generation,
             operations: self
                 .receipts
-                .into_iter()
+                .iter()
                 .map(|receipt| receipt.operation)
                 .collect(),
         }
@@ -312,7 +250,7 @@ mod tests {
 
     fn request() -> HttpRequest {
         HttpRequest {
-            method: HttpMethod::Post,
+            method: crate::HttpMethod::Post,
             uri: String::from("https://example.test/api/v1/native"),
             headers: vec![HttpHeader {
                 name: String::from("Authorization"),
@@ -339,139 +277,31 @@ mod tests {
     }
 
     #[test]
-    fn ownership_and_exact_request_receipts_do_not_escape_into_fresh_admission() {
+    fn exact_request_is_reused_and_new_generations_have_distinct_keys() {
         let mut ids = IdGenerator::new();
         let generation = ids.generation();
-        let first = ids.operation();
-        let second = ids.operation();
-        let third = ids.operation();
-        let mut ownership = Ownership::default();
-        assert!(matches!(
-            ownership.create(first, credential(), generation, request(), 3),
-            Err(Error::CapabilityUnavailable)
-        ));
-        for body in [
-            b"[]".as_slice(),
-            br#"{"owner":""}"#,
-            br#"{"owner":"secret","extra":true}"#,
-            br#"{"owner":"one","owner":"two"}"#,
-            br#"{"owner":"bad\r\nheader"}"#,
-            br#"{"owner":"space forbidden"}"#,
-        ] {
-            assert_eq!(ownership.install(body), Err(Error::InvalidCapability));
-        }
-        assert_eq!(
-            ownership.install(&vec![b' '; MAX_CAPABILITY_BODY_BYTES + 1]),
-            Err(Error::InvalidCapability)
-        );
-        let oversized = serde_json::json!({"owner": "x".repeat(MAX_PROOF_BYTES + 1)});
-        assert_eq!(
-            ownership.install(&serde_json::to_vec(&oversized).unwrap()),
-            Err(Error::InvalidCapability)
-        );
-        ownership
-            .install(br#"{"owner":"unused-opaque-proof"}"#)
-            .unwrap();
-        ownership
-            .install(br#"{"owner":"captured-opaque-proof"}"#)
-            .unwrap();
-        assert_eq!(format!("{ownership:?}"), "Ownership([REDACTED])");
-
-        let mut invalid = request();
-        invalid.headers.push(HttpHeader {
-            name: String::from("pulsebeam-owner"),
-            value: String::from("injected"),
-        });
-        assert!(matches!(
-            ownership.create(first, credential(), generation, invalid, 3),
-            Err(Error::InvalidRequest)
-        ));
-        let mut oversized = request();
-        oversized.body = vec![0; MAX_CREATE_BODY_BYTES + 1];
-        assert!(matches!(
-            ownership.create(first, credential(), generation, oversized, 3),
-            Err(Error::InvalidRequest)
-        ));
-        assert!(matches!(
-            ownership.create(first, credential(), generation, request(), 0),
-            Err(Error::InvalidRequest)
-        ));
-        assert_eq!(ownership.sequence, 0);
-
+        let initial = ids.operation();
+        let retry = ids.operation();
         let mut original = request();
-        let (mut issued, initial) = ownership
-            .create(first, credential(), generation, original.clone(), 3)
-            .unwrap();
-        original.body.fill(b'x');
-        original.headers[0].value = String::from("Bearer latest-secret");
-        let captured = frame(initial, first, generation);
-        assert_eq!(captured.body, request().body);
-        assert_eq!(captured.headers[0].value, "Bearer captured-secret");
-        assert_eq!(captured.headers[1].value, "captured-opaque-proof");
-        assert_eq!(captured.headers[2].value, "1");
-        assert_eq!(issued.credential.token, "captured-secret");
-        assert_eq!(issued.credential.revision, 7);
-        assert_eq!(format!("{issued:?}"), "CreateRequest([REDACTED])");
+        original
+            .headers
+            .push(idempotency_header([1; 16], generation));
+        let (mut captured, effect) =
+            CreateRequest::capture(initial, credential(), generation, original.clone(), 2).unwrap();
+        assert_eq!(frame(effect, initial, generation), original);
+        assert_eq!(captured.retry(retry), Err(Error::RequestPending));
+        assert!(captured.failed(initial));
         assert_eq!(
-            ownership.install(br#"{"owner":"new-proof"}"#),
-            Err(Error::OwnershipClaimed)
+            frame(captured.retry(retry).unwrap(), retry, generation),
+            original
         );
-        assert_eq!(issued.retry(second), Err(Error::RequestPending));
-        assert!(!issued.failed(third));
-        assert!(issued.failed(first));
-        assert!(!issued.failed(first));
-        assert_eq!(issued.retry(first), Err(Error::InvalidRequest));
-        assert_eq!(
-            frame(issued.retry(second).unwrap(), second, generation),
-            captured
+        assert_eq!(captured.responded(initial, false), Some(true));
+        assert_eq!(captured.accept(), vec![retry]);
+        assert_eq!(captured.responded(retry, false), None);
+        assert_eq!(captured.retry(ids.operation()), Err(Error::RequestAccepted));
+        assert_ne!(
+            original.headers[1],
+            idempotency_header([1; 16], ids.generation())
         );
-        assert_eq!(issued.responded(first, false), Some(true));
-        assert_eq!(issued.retry(third), Err(Error::RequestPending));
-        assert_eq!(issued.accept(), vec![second]);
-        assert_eq!(issued.responded(second, false), None);
-        assert!(!issued.failed(second));
-        assert_eq!(issued.retry(third), Err(Error::RequestAccepted));
-
-        let next_generation = ids.generation();
-        let fourth = ids.operation();
-        let mut desired = request();
-        desired.headers[0].value = String::from("Bearer latest-secret");
-        desired.body = br#"{"profile":"pulsebeam.media.v1","room":"next","offer":"next"}"#.to_vec();
-        let (mut next, initial) = ownership
-            .create(
-                third,
-                Credential {
-                    token: String::from("latest-secret"),
-                    revision: 8,
-                },
-                next_generation,
-                desired.clone(),
-                2,
-            )
-            .unwrap();
-        let next_frame = frame(initial, third, next_generation);
-        assert_eq!(next_frame.body, desired.body);
-        assert_eq!(next.credential.revision, 8);
-        assert_eq!(next_frame.headers[0].value, "Bearer latest-secret");
-        assert_eq!(next_frame.headers[1].value, captured.headers[1].value);
-        assert_eq!(next_frame.headers[2].value, "2");
-        assert_eq!(next.responded(third, false), Some(false));
-        assert_eq!(
-            frame(next.retry(fourth).unwrap(), fourth, next_generation),
-            next_frame
-        );
-        assert!(next.failed(fourth));
-        assert_eq!(next.retry(ids.operation()), Err(Error::RetryExhausted));
-        assert_eq!(next.responded(fourth, false), Some(true));
-        assert_eq!(
-            ownership.install(br#"{"owner":"reset-proof"}"#),
-            Err(Error::OwnershipClaimed)
-        );
-        ownership.sequence = u64::MAX;
-        assert!(matches!(
-            ownership.create(ids.operation(), credential(), next_generation, request(), 2),
-            Err(Error::SequenceExhausted)
-        ));
-        assert_eq!(ownership.sequence, u64::MAX);
     }
 }

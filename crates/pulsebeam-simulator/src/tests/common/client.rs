@@ -5769,8 +5769,8 @@ struct AdmissionClient {
 impl AsyncHttpClient for AdmissionClient {
     fn execute(&self, request: HttpRequest) -> HttpResult<'_> {
         Box::pin(async move {
-            let is_create =
-                request.method() == http::Method::POST && request.uri().path() == "/api/v1/native";
+            let is_create = request.method() == http::Method::POST
+                && request.uri().path() == "/api/v1/native/webrtc";
             let offer = if is_create {
                 self.bootstrap_hold.wait().await?;
                 self.admission.lock().unwrap().create_requests += 1;

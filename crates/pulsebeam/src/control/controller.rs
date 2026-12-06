@@ -14,7 +14,6 @@ pub(crate) mod operator;
 pub(crate) mod ownership;
 pub mod peer_ownership;
 mod publisher_handoffs;
-mod quic_placement;
 pub(crate) mod quic_redeem;
 mod regional_routing;
 mod standby_egress;
@@ -43,9 +42,10 @@ use crate::{
     },
 };
 use pulsebeam_core::auth::{
-    AuthorizationExpiry, KeyRegistry, MAX_COMPACT_TOKEN_LEN, TokenError, VerifiedAuthorization,
-    VerifiedPrincipal, authenticate_participant_token,
+    AuthorizationExpiry, TokenError, VerifiedAuthorization, VerifiedPrincipal,
 };
+#[cfg(test)]
+use pulsebeam_core::auth::{KeyRegistry, authenticate_participant_token};
 #[cfg(test)]
 use pulsebeam_proto::state::CloseReason;
 use pulsebeam_queue as mailbox;
@@ -288,37 +288,9 @@ pub enum ControllerCommand {
 pub struct AdmissionCommand(AdmissionAction);
 
 enum AdmissionAction {
-    Issue(Box<IssueOwnershipCommand>),
-    IssueQuic(Box<IssueQuicCommand>),
     RedeemQuic(Box<quic_redeem::Command>),
     BootstrapQuic(Box<quic_redeem::Create>),
     Create(Box<OwnedCreateCommand>),
-}
-
-struct IssueOwnershipCommand {
-    principal: VerifiedPrincipal,
-    room: Option<RoomId>,
-    reply: oneshot::Sender<Result<ownership::Proof, ControllerError>>,
-}
-
-struct IssueQuicCommand {
-    principal: VerifiedPrincipal,
-    room: Option<RoomId>,
-    continuation: Option<QuicContinuation>,
-    reply: oneshot::Sender<Result<QuicAdmission, ControllerError>>,
-}
-
-pub(crate) struct QuicContinuation {
-    pub proof: ownership::Proof,
-    pub successor: Vec<u8>,
-}
-
-pub(crate) struct QuicAdmission {
-    pub proof: ownership::Proof,
-    pub host: String,
-    pub port: u16,
-    pub valid_for_ms: u32,
-    pub initial_dcid: [u8; pulsebeam_agent_quic::transport::routing::ROUTED_CID_BYTES],
 }
 
 struct OwnedCreateCommand {
@@ -340,32 +312,6 @@ impl AdmissionCommand {
 
     pub(crate) fn bootstrap_quic(command: quic_redeem::Create) -> Self {
         Self(AdmissionAction::BootstrapQuic(Box::new(command)))
-    }
-
-    pub(crate) fn issue(
-        principal: VerifiedPrincipal,
-        room: Option<RoomId>,
-        reply: oneshot::Sender<Result<ownership::Proof, ControllerError>>,
-    ) -> Self {
-        Self(AdmissionAction::Issue(Box::new(IssueOwnershipCommand {
-            principal,
-            room,
-            reply,
-        })))
-    }
-
-    pub(crate) fn issue_quic(
-        principal: VerifiedPrincipal,
-        room: Option<RoomId>,
-        continuation: Option<QuicContinuation>,
-        reply: oneshot::Sender<Result<QuicAdmission, ControllerError>>,
-    ) -> Self {
-        Self(AdmissionAction::IssueQuic(Box::new(IssueQuicCommand {
-            principal,
-            room,
-            continuation,
-            reply,
-        })))
     }
 
     pub(crate) fn create_http(
@@ -757,15 +703,6 @@ fn endpoint_for_authorization(authorization: &VerifiedAuthorization) -> Option<E
     })
 }
 
-const MAX_PENDING_RENEWALS: usize = 32;
-
-struct RenewalResult {
-    participant: ParticipantId,
-    connection_id: ConnectionId,
-    expected_revision: u64,
-    verified: Option<VerifiedAuthorization>,
-}
-
 type PublisherAnchorSample<T> = (
     T,
     oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
@@ -822,15 +759,10 @@ pub struct ControllerActor {
     lifecycle: TrackLifecycle,
     command_backlog: CommandBacklog,
     authorization_expiries: BTreeSet<AuthorizationExpiryWork>,
-    key_registry: Option<KeyRegistry>,
-    renewal_tx: pulsebeam_runtime::sync::mpsc::Sender<RenewalResult>,
-    renewal_rx: pulsebeam_runtime::sync::mpsc::Receiver<RenewalResult>,
-    renewals_inflight: usize,
     deletion_tx: pulsebeam_runtime::sync::mpsc::Sender<NativeDeletionCompletion>,
     deletion_rx: pulsebeam_runtime::sync::mpsc::Receiver<NativeDeletionCompletion>,
     deletion_bytes: usize,
     ownership: ownership::Authority,
-    quic_placements: quic_placement::Placements,
     quic_authority: Option<(String, u16)>,
     quic_leaf_pin: Option<[u8; 32]>,
     peer_ownership: ownership::observations::Observations,
@@ -895,7 +827,6 @@ impl ControllerActor {
         debug_assert_eq!(updates.len(), shard_count);
         let (native_ready_tx, native_ready_rx) =
             mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
-        let (renewal_tx, renewal_rx) = pulsebeam_runtime::sync::mpsc::channel(MAX_PENDING_RENEWALS);
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         Self {
             links: None,
@@ -916,15 +847,10 @@ impl ControllerActor {
             lifecycle: TrackLifecycle::new(shard_count),
             command_backlog: CommandBacklog::new(shard_count),
             authorization_expiries: BTreeSet::new(),
-            key_registry: None,
-            renewal_tx,
-            renewal_rx,
-            renewals_inflight: 0,
             deletion_tx,
             deletion_rx,
             deletion_bytes: 0,
             ownership: ownership::Authority::default(),
-            quic_placements: quic_placement::Placements::default(),
             quic_authority: None,
             quic_leaf_pin: None,
             peer_ownership: peer_ownership::new_observations(),
@@ -1021,10 +947,6 @@ impl ControllerActor {
         }
     }
 
-    pub(crate) fn set_key_registry(&mut self, registry: Option<KeyRegistry>) {
-        self.key_registry = registry;
-    }
-
     pub(crate) fn set_steering(&mut self, steering: Option<Box<dyn Steering>>) {
         self.steering = steering;
     }
@@ -1061,7 +983,6 @@ impl ControllerActor {
                 .chain(self.native_deadlines.first().map(|(deadline, _)| *deadline))
                 .chain(self.peer_ownership.deadline())
                 .chain(self.peer_selections.deadline())
-                .chain(self.quic_placements.deadline())
                 .chain(
                     self.provisioned_peers
                         .iter()
@@ -1106,10 +1027,6 @@ impl ControllerActor {
                         self.publisher_handoffs.complete_write(result);
                         false
                     },
-                    Some(result) = self.renewal_rx.recv() => {
-                        self.finish_renewal(result);
-                        false
-                    },
                     _ = poll_interval.tick() => true,
                     true = command_rx.readable() => false,
                 }
@@ -1135,8 +1052,6 @@ impl ControllerActor {
             };
             self.release_deletion(bytes);
         }
-        self.quic_placements
-            .expire(&mut self.core.registry, started, API_COMMAND_BUDGET);
         self.expire_authorizations(started, SystemTime::now());
         self.expire_peer_sources(started);
         self.drive_regional_boots(started);
@@ -1475,32 +1390,6 @@ impl ControllerActor {
 
     fn process_admission(&mut self, command: AdmissionCommand, wall_now: SystemTime) {
         match command.0 {
-            AdmissionAction::Issue(command) => {
-                let IssueOwnershipCommand {
-                    principal,
-                    room,
-                    reply,
-                } = *command;
-                if !reply.is_closed() {
-                    let result = self.issue_ownership(&principal, room, wall_now);
-                    let _ = reply.send(result);
-                }
-            }
-            AdmissionAction::IssueQuic(command) => {
-                let IssueQuicCommand {
-                    principal,
-                    room,
-                    continuation,
-                    reply,
-                } = *command;
-                if !reply.is_closed() {
-                    let result = self.issue_quic_placement(principal, room, continuation, wall_now);
-                    if let Err(Ok(issuance)) = reply.send(result) {
-                        self.quic_placements
-                            .remove(issuance.proof, &mut self.core.registry);
-                    }
-                }
-            }
             AdmissionAction::RedeemQuic(command) => self.submit_quic_redeem(*command, wall_now),
             AdmissionAction::BootstrapQuic(command) => {
                 self.submit_quic_bootstrap(*command, wall_now);
@@ -1521,6 +1410,7 @@ impl ControllerActor {
         }
     }
 
+    #[cfg(test)]
     fn issue_ownership(
         &mut self,
         principal: &VerifiedPrincipal,
@@ -1530,6 +1420,7 @@ impl ControllerActor {
         self.issue_ownership_for(principal, room, wall_now, ownership::Carrier::Rtc)
     }
 
+    #[cfg(test)]
     fn issue_ownership_for(
         &mut self,
         principal: &VerifiedPrincipal,
@@ -1566,91 +1457,6 @@ impl ControllerActor {
             }
         }
         .map_err(|_| ControllerError::ServiceUnavailable)
-    }
-
-    fn issue_quic_placement(
-        &mut self,
-        principal: VerifiedPrincipal,
-        room: Option<RoomId>,
-        continuation: Option<QuicContinuation>,
-        wall_now: SystemTime,
-    ) -> Result<QuicAdmission, ControllerError> {
-        let (host, port) = self
-            .quic_authority
-            .clone()
-            .ok_or(ControllerError::ServiceUnavailable)?;
-        let verified = principal
-            .clone()
-            .authorize_presence(room)
-            .map_err(|_| ControllerError::AuthorizationRejected)?;
-        let scope = crate::entity::ConnectionScope {
-            project: verified.project_id,
-            room,
-        };
-        let (partition, shard) = self.select_placement(scope, verified.participant_id)?;
-        let route =
-            u16::try_from(shard.index()).map_err(|_| ControllerError::ServiceUnavailable)?;
-        let initial_dcid = pulsebeam_agent_quic::transport::routing::mint(route)
-            .map_err(|_| ControllerError::ServiceUnavailable)?;
-        let now = pulsebeam_runtime::time::Instant::now();
-        let connection = scope
-            .endpoint(verified.participant_id)
-            .and_then(|endpoint| self.reserved_handoff_connection(endpoint))
-            .unwrap_or_default();
-        let (proof, successor) = if let Some(QuicContinuation { proof, successor }) = continuation {
-            let key = ownership::PrincipalKey::from_verified(&verified);
-            if !self
-                .ownership
-                .can_continue(&key, proof, ownership::Carrier::Quic, now)
-                || self
-                    .successor_rank(
-                        &successor,
-                        scope.endpoint(verified.participant_id),
-                        connection,
-                        wall_now,
-                    )
-                    .is_err()
-                || verified.expiry.is_expired_at(
-                    wall_now
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                )
-            {
-                return Err(ControllerError::AuthorizationRejected);
-            }
-            (proof, Some(successor))
-        } else {
-            if !self.quic_placements.has_capacity(shard) {
-                return Err(ControllerError::ServiceUnavailable);
-            }
-            (
-                self.issue_ownership_for(&principal, room, wall_now, ownership::Carrier::Quic)?,
-                None,
-            )
-        };
-        self.quic_placements.insert(
-            proof,
-            quic_placement::Lease {
-                target: quic_placement::Target {
-                    scope,
-                    participant: verified.participant_id,
-                    shard,
-                },
-                connection,
-                partition,
-                successor,
-            },
-            &mut self.core.registry,
-            now,
-        )?;
-        Ok(QuicAdmission {
-            proof,
-            host,
-            port,
-            valid_for_ms: quic_placement::VALID_FOR_MS,
-            initial_dcid,
-        })
     }
 
     fn submit_owned_create(
@@ -1803,7 +1609,7 @@ impl ControllerActor {
             binding,
             successor_receipt,
         } = attempt;
-        let http = if let ownership::Proof::Http(key) = proof {
+        let http = if let Some(key) = proof.http_key() {
             self.ownership
                 .http_attempt(
                     ownership::PrincipalKey::from_verified(&lease.authority),
@@ -2973,11 +2779,6 @@ impl ControllerActor {
             } => {
                 self.remove_incarnation(participant, connection_id);
             }
-            ShardEvent::RenewAuthorization {
-                participant,
-                connection_id,
-                token,
-            } => self.begin_renewal(shard, participant, connection_id, token.0),
         }
     }
 
@@ -3362,7 +3163,7 @@ impl ControllerActor {
         let lease = previous.replacing(verified, wall_now, runtime_now)?;
         let revision = lease.revision();
         self.install_authorization(participant, request.connection_id, &previous, lease)?;
-        self.send_renewal_result(shard, request.connection_id, revision, Some(expiry));
+        self.send_authorization_update(shard, request.connection_id, revision, Some(expiry));
         Ok(revision)
     }
 
@@ -3417,105 +3218,7 @@ impl ControllerActor {
         Ok(())
     }
 
-    fn begin_renewal(
-        &mut self,
-        shard: ShardId,
-        participant: ParticipantId,
-        connection_id: ConnectionId,
-        token: String,
-    ) {
-        let Some(meta) = self
-            .core
-            .registry
-            .get_incarnation(participant, connection_id)
-        else {
-            return;
-        };
-        if meta.shard_id != shard {
-            return;
-        }
-        let Some(accepted) = meta.authorization.as_ref() else {
-            return;
-        };
-        let expected_revision = accepted.revision();
-        let accepted = accepted.authority.clone();
-        let Some(registry) = self.key_registry.clone() else {
-            self.send_renewal_result(shard, connection_id, expected_revision, None);
-            return;
-        };
-        if token.len() > MAX_COMPACT_TOKEN_LEN || self.renewals_inflight >= MAX_PENDING_RENEWALS {
-            self.send_renewal_result(shard, connection_id, expected_revision, None);
-            return;
-        }
-        self.renewals_inflight = self.renewals_inflight.saturating_add(1);
-        let tx = self.renewal_tx.clone();
-        pulsebeam_runtime::task::spawn_blocking(move || {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or(Duration::ZERO)
-                .as_secs();
-            let verified = authenticate_participant_token(&registry, &token, now)
-                .ok()
-                .and_then(|principal| principal.authorize_existing(&accepted).ok());
-            let _ = tx.blocking_send(RenewalResult {
-                participant,
-                connection_id,
-                expected_revision,
-                verified,
-            });
-        });
-    }
-
-    fn finish_renewal(&mut self, result: RenewalResult) {
-        self.renewals_inflight = self.renewals_inflight.saturating_sub(1);
-        let Some(meta) = self
-            .core
-            .registry
-            .get_incarnation(result.participant, result.connection_id)
-        else {
-            return;
-        };
-        if meta.profile != SignalingProtocol::State {
-            return;
-        }
-        let shard = meta.shard_id;
-        let previous = meta.authorization.clone();
-        let wall_now = SystemTime::now();
-        let expiry = result.verified.and_then(|verified| {
-            if verified.participant_id != result.participant
-                || verified.room_id != meta.scope.room
-                || previous.as_ref().is_none_or(|lease| {
-                    !lease.matches_identity(&verified)
-                        || lease.revision() != result.expected_revision
-                        || lease.is_expired_at(wall_now)
-                        || verified.expiry.unix_seconds() <= lease.expiry().unix_seconds()
-                })
-            {
-                return None;
-            }
-            i64::try_from(verified.expiry.unix_seconds()).ok()?;
-            previous
-                .as_ref()?
-                .replacing(verified, wall_now, pulsebeam_runtime::time::Instant::now())
-                .ok()
-        });
-        let revision = expiry
-            .as_ref()
-            .map_or(result.expected_revision, AuthorizationLease::revision);
-        let mut unix_expiry = expiry
-            .as_ref()
-            .and_then(|lease| i64::try_from(lease.expiry().unix_seconds()).ok());
-        if let (Some(lease), Some(previous)) = (expiry, previous)
-            && self
-                .install_authorization(result.participant, result.connection_id, &previous, lease)
-                .is_err()
-        {
-            unix_expiry = None;
-        }
-        self.send_renewal_result(shard, result.connection_id, revision, unix_expiry);
-    }
-
-    fn send_renewal_result(
+    fn send_authorization_update(
         &mut self,
         shard: ShardId,
         connection_id: ConnectionId,
@@ -5424,7 +5127,7 @@ mod replacement_tests {
                 quic_redeem::Command {
                     shard,
                     association: std::num::NonZeroU64::new(serial).unwrap(),
-                    bootstrap: Bootstrap::Attach { initial, ticket },
+                    bootstrap: Bootstrap { initial, ticket },
                     reply,
                 },
                 wall,
@@ -5500,301 +5203,6 @@ mod replacement_tests {
         );
     }
 
-    #[test]
-    fn quic_issuance_pins_placement_without_committing_presence() {
-        let (mut actor, mut shards) = actor_with_receivers(1);
-        let shard_rx = shards.first_mut().unwrap();
-        let now = pulsebeam_runtime::time::Instant::now();
-        let wall = SystemTime::now();
-        let issued_at = wall.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let room = RoomId::new("stage").unwrap();
-        let scope = ProjectRoomKey::fixture(room);
-        let registry = KeyRegistry::new(
-            scope.project,
-            vec![pulsebeam_core::auth::KeyRegistryEntry {
-                key_id: *pulsebeam_core::auth::DEVELOPMENT_API_KEY_ID,
-                public_key: *pulsebeam_core::auth::DEVELOPMENT_API_PUBLIC_KEY,
-            }],
-        )
-        .unwrap();
-        let sign = |name| {
-            pulsebeam_server::sign_participant_token(
-                &pulsebeam_server::insecure_dev_api_key().unwrap(),
-                &full_grants("stage"),
-                name,
-                issued_at.saturating_add(3_600),
-            )
-            .unwrap()
-            .token
-        };
-        let token = sign("alice");
-        let spare_token = sign("bob");
-        let principal = authenticate_participant_token(&registry, &token, issued_at).unwrap();
-        let spare_principal =
-            authenticate_participant_token(&registry, &spare_token, issued_at).unwrap();
-        assert!(matches!(
-            actor.issue_quic_placement(principal.clone(), Some(room), None, wall),
-            Err(ControllerError::ServiceUnavailable)
-        ));
-        actor.set_ownership_mode(OwnershipMode::Standalone);
-        let shard = ShardId::new(0);
-        actor.set_quic_authority(Some(("edge.example".to_owned(), 9443)), None);
-        let participant = *principal.participant_id();
-        let result = actor
-            .issue_quic_placement(principal.clone(), Some(room), None, wall)
-            .unwrap();
-        assert_eq!((result.host.as_str(), result.port), ("edge.example", 9443));
-        assert_eq!(
-            actor
-                .core
-                .registry
-                .get_room_shard(&scope)
-                .unwrap()
-                .partition_owner(0),
-            Some(shard)
-        );
-        assert_eq!(actor.core.registry.connections().count(), 0);
-        let expiry = actor.quic_placements.deadline().unwrap();
-        assert!(expiry > now);
-        let check = |shard, at| {
-            actor
-                .quic_placements
-                .get(
-                    result.proof,
-                    quic_placement::Target {
-                        scope: scope.into(),
-                        participant,
-                        shard,
-                    },
-                    &actor.core.registry,
-                    at,
-                )
-                .is_some()
-        };
-        assert!(check(shard, now));
-        assert!(!check(ShardId::new(1), now));
-        assert!(!check(shard, expiry));
-        actor.set_key_registry(Some(registry));
-        let proof_text = result.proof.encode();
-        let request = pulsebeam_agent_quic::records::Admit {
-            fabric: pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT,
-            attempt: std::num::NonZeroU64::MIN,
-            room: Some("stage"),
-            owner: &proof_text,
-            token: &token,
-            successor: None,
-        };
-        use pulsebeam_agent_quic::records::Denial;
-        let body = request.encode().unwrap();
-        let admitted = actor
-            .preflight_quic_redeem(shard, &body, wall, now)
-            .unwrap();
-        assert_eq!(admitted.target.scope, scope.into());
-        assert_eq!(admitted.target.participant, participant);
-        assert_eq!(admitted.proof, result.proof);
-        assert_eq!(admitted.sequence, request.attempt);
-        assert_eq!(admitted.partition, Some(0));
-        let connection = admitted.connection;
-        assert!(actor.core.registry.partition_reserved(
-            scope,
-            participant,
-            admitted.connection,
-            shard,
-            0
-        ));
-        assert!(admitted.lease.matches_participant(Some(room), participant));
-        assert_eq!(
-            admitted.binding,
-            ownership::RequestBinding::for_quic(&body).unwrap()
-        );
-        assert!(admitted.successor_receipt.is_none());
-
-        // A continuation with the same connection identity refreshes rather
-        // than drops its pin, and a different proof cannot take that pin.
-        let pin = || quic_placement::Lease {
-            target: quic_placement::Target {
-                scope: scope.into(),
-                participant,
-                shard,
-            },
-            connection,
-            partition: Some(0),
-            successor: None,
-        };
-        actor
-            .quic_placements
-            .insert(result.proof, pin(), &mut actor.core.registry, now)
-            .unwrap();
-        let spare = actor
-            .issue_quic_placement(spare_principal, Some(room), None, wall)
-            .unwrap();
-        assert!(
-            actor
-                .quic_placements
-                .insert(spare.proof, pin(), &mut actor.core.registry, now)
-                .is_err()
-        );
-        assert!(actor.preflight_quic_redeem(shard, &body, wall, now).is_ok());
-        let spare_expiry = actor.quic_placements.deadline().unwrap().max(expiry);
-
-        assert_eq!(
-            actor
-                .preflight_quic_redeem(ShardId::new(1), &body, wall, now)
-                .err(),
-            Some(Denial::Placement)
-        );
-        assert_eq!(
-            actor
-                .preflight_quic_redeem(shard, &body, wall, expiry)
-                .err(),
-            Some(Denial::Placement)
-        );
-        let wrong_room = pulsebeam_agent_quic::records::Admit {
-            fabric: pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT,
-            room: Some("other"),
-            ..request
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            actor
-                .preflight_quic_redeem(shard, &wrong_room, wall, now)
-                .err(),
-            Some(Denial::Denied)
-        );
-        assert_eq!(actor.core.registry.connections().count(), 0);
-        let (reply, mut result_rx) = oneshot::channel();
-        let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
-            shard,
-            association: std::num::NonZeroU64::MIN,
-            bootstrap: pulsebeam_agent_quic::transport::server::Bootstrap::Legacy(body.clone()),
-            reply,
-        });
-        actor.process_admission(command, wall);
-        assert!(matches!(
-            result_rx.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        assert_eq!(actor.materializations.len(), 1);
-        assert_eq!(actor.core.registry.connections().count(), 0);
-        let (reply, mut retry) = oneshot::channel();
-        actor.process_admission(
-            AdmissionCommand::redeem_quic(quic_redeem::Command {
-                shard,
-                association: std::num::NonZeroU64::new(2).unwrap(),
-                bootstrap: pulsebeam_agent_quic::transport::server::Bootstrap::Legacy(body),
-                reply,
-            }),
-            wall,
-        );
-        assert!(matches!(retry.try_recv().unwrap(), Err(Denial::Placement)));
-        let work = actor.materializations.pop_front().unwrap();
-        actor.finish_materialization(work, false);
-        assert!(matches!(
-            result_rx.try_recv().unwrap(),
-            Err(Denial::Capacity)
-        ));
-        assert!(
-            actor.core.registry.get_room_shard(&scope).is_some(),
-            "the independent placement still holds"
-        );
-        let spare_expiry = actor.quic_placements.deadline().unwrap().max(spare_expiry);
-        actor
-            .quic_placements
-            .expire(&mut actor.core.registry, spare_expiry, 1);
-        assert!(actor.core.registry.get_room_shard(&scope).is_none());
-
-        let (failed_ticket, failed_incarnation) = actor.ownership.next_retirement().unwrap();
-        actor.ownership.start_retirement(&failed_ticket);
-        actor
-            .ownership
-            .finish_retirement(&failed_ticket, failed_incarnation, true, now);
-        let next = actor
-            .issue_quic_placement(principal, Some(room), None, wall)
-            .unwrap();
-        let owner = next.proof.encode();
-        let attempt = pulsebeam_agent_quic::records::Admit {
-            fabric: pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT,
-            owner: &owner,
-            ..request
-        }
-        .encode()
-        .unwrap();
-        let (reply, mut accepted) = oneshot::channel();
-        let association = std::num::NonZeroU64::new(3).unwrap();
-        actor.process_admission(
-            AdmissionCommand::redeem_quic(quic_redeem::Command {
-                shard,
-                association,
-                bootstrap: pulsebeam_agent_quic::transport::server::Bootstrap::Legacy(
-                    attempt.clone(),
-                ),
-                reply,
-            }),
-            wall,
-        );
-        actor.flush_command_backlog();
-        // The failed attempt also queued materialization, before its cleanup.
-        let materialized =
-            std::iter::from_fn(|| shard_rx.try_recv().ok()).find_map(|command| match command {
-                ShardCommand::MaterializeQuic {
-                    association: serial,
-                    connection,
-                    ack,
-                    ..
-                } if serial == association => Some((connection, ack)),
-                _ => None,
-            });
-        let (connection, ack) = materialized.unwrap();
-        assert!(
-            actor
-                .core
-                .registry
-                .get_incarnation(participant, connection)
-                .is_none()
-        );
-        let _ = ack.send(true);
-        actor.advance_materializations();
-        let result = accepted.try_recv().unwrap().unwrap();
-        let result = pulsebeam_agent_quic::records::decode_admit_result(result.as_ref())
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.connection, *connection.as_bytes());
-        assert_eq!(result.room, Some("stage"));
-        assert!(
-            actor
-                .core
-                .registry
-                .get_incarnation(participant, connection)
-                .is_some()
-        );
-        let (reply, mut replay) = oneshot::channel();
-        actor.process_admission(
-            AdmissionCommand::redeem_quic(quic_redeem::Command {
-                shard,
-                association: std::num::NonZeroU64::new(4).unwrap(),
-                bootstrap: pulsebeam_agent_quic::transport::server::Bootstrap::Legacy(attempt),
-                reply,
-            }),
-            wall,
-        );
-        assert!(matches!(replay.try_recv().unwrap(), Err(Denial::Placement)));
-        actor.handle_shard_event((
-            shard,
-            ShardEvent::ParticipantClosed {
-                participant,
-                connection_id: connection,
-            },
-        ));
-        assert!(
-            actor
-                .core
-                .registry
-                .get_incarnation(participant, connection)
-                .is_none()
-        );
-    }
-
     fn actor_with_shards(shard_count: usize) -> ControllerActor {
         actor_with_receivers(shard_count).0
     }
@@ -5808,7 +5216,6 @@ mod replacement_tests {
     ) -> (ControllerActor, Vec<mailbox::Receiver<ShardCommand>>) {
         let (native_ready_tx, native_ready_rx) =
             mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
-        let (renewal_tx, renewal_rx) = pulsebeam_runtime::sync::mpsc::channel(MAX_PENDING_RENEWALS);
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         let mut contexts = Vec::new();
         let mut updates = Vec::new();
@@ -5844,15 +5251,10 @@ mod replacement_tests {
                 lifecycle: TrackLifecycle::new(shard_count),
                 command_backlog: CommandBacklog::new(shard_count),
                 authorization_expiries: BTreeSet::new(),
-                key_registry: None,
-                renewal_tx,
-                renewal_rx,
-                renewals_inflight: 0,
                 deletion_tx,
                 deletion_rx,
                 deletion_bytes: 0,
                 ownership: ownership::Authority::default(),
-                quic_placements: quic_placement::Placements::default(),
                 quic_authority: None,
                 quic_leaf_pin: None,
                 peer_ownership: peer_ownership::new_observations(),
@@ -6483,12 +5885,18 @@ mod replacement_tests {
                     Err(ControllerError::AuthorizationRejected)
                 ));
                 assert!(actor.core.registry.get_participant(&participant).is_none());
-                actor.finish_renewal(RenewalResult {
-                    participant,
-                    connection_id: old,
-                    expected_revision: lease.revision(),
-                    verified: Some((*lease.authority).clone()),
-                });
+                assert!(matches!(
+                    actor.replace_authorization(
+                        ReplaceAuthorization {
+                            authorization: (*lease.authority).clone(),
+                            connection_id: old,
+                            expected_revision: lease.revision(),
+                        },
+                        wall,
+                        now,
+                    ),
+                    Err(ControllerError::GrantGone)
+                ));
                 assert!(actor.core.registry.get_participant(&participant).is_none());
                 assert!(!actor.command_backlog.iter().any(|(_, command)| matches!(
                     command,
@@ -7069,23 +6477,13 @@ mod replacement_tests {
                 .unwrap();
         let wall_now = UNIX_EPOCH + Duration::from_secs(1_000);
         let issue = |actor: &mut ControllerActor, wall_now| {
-            let (reply, mut received) = oneshot::channel();
-            let command = AdmissionCommand::issue(authenticated.clone(), Some(room), reply);
-            assert_eq!(format!("{command:?}"), "AdmissionCommand([redacted])");
-            actor.process_admission(command, wall_now);
-            received.try_recv().unwrap()
+            actor.issue_ownership(&authenticated, Some(room), wall_now)
         };
         assert!(matches!(
             issue(&mut actor, wall_now),
             Err(ControllerError::ServiceUnavailable)
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
-        let (reply, canceled) = oneshot::channel();
-        drop(canceled);
-        actor.process_admission(
-            AdmissionCommand::issue(authenticated.clone(), Some(room), reply),
-            wall_now,
-        );
         assert!(matches!(
             issue(&mut actor, UNIX_EPOCH + Duration::from_secs(2_000)),
             Err(ControllerError::AuthorizationExpired)
@@ -8601,12 +7999,15 @@ mod replacement_tests {
             }
             let mut finish = |token: &str| {
                 let verified = authenticate(token).authorize_room(room).unwrap();
-                actor.finish_renewal(RenewalResult {
-                    participant,
-                    connection_id: connection,
-                    expected_revision: 1,
-                    verified: Some(verified),
-                });
+                let _ = actor.replace_authorization(
+                    ReplaceAuthorization {
+                        authorization: verified,
+                        connection_id: connection,
+                        expected_revision: 1,
+                    },
+                    now,
+                    pulsebeam_runtime::time::Instant::now(),
+                );
             };
             finish(&rejected.token);
             finish(&renewed.token);
@@ -8696,32 +8097,25 @@ mod replacement_tests {
         };
         let mut wrong_identity = verified.clone();
         wrong_identity.participant_id = crate::entity::ParticipantId::new("mallory").unwrap();
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 1,
-            verified: Some(wrong_identity),
-        });
+        let replace = |actor: &mut ControllerActor, authorization, expected_revision| {
+            actor.replace_authorization(
+                ReplaceAuthorization {
+                    authorization,
+                    connection_id: connection,
+                    expected_revision,
+                },
+                now,
+                pulsebeam_runtime::time::Instant::now(),
+            )
+        };
         let mut wrong_project = verified.clone();
         wrong_project.project_id = pulsebeam_core::identity::ProjectId::new();
         let mut wrong_room_name = verified.clone();
         wrong_room_name.room_id = Some(RoomId::new("other-room").unwrap());
-        for invalid in [wrong_project, wrong_room_name] {
-            actor.finish_renewal(RenewalResult {
-                participant: participant_id,
-                connection_id: connection,
-                expected_revision: 1,
-                verified: Some(invalid),
-            });
+        for invalid in [wrong_identity, wrong_project, wrong_room_name] {
+            assert!(replace(&mut actor, invalid, 1).is_err());
         }
-        let mut shorter = verified.clone();
-        shorter.expiry = AuthorizationExpiry::from_unix_seconds(old_expiry);
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 1,
-            verified: Some(shorter),
-        });
+        assert!(actor.command_backlog.is_empty());
         assert_eq!(
             actor
                 .core
@@ -8731,20 +8125,7 @@ mod replacement_tests {
                 .authorization,
             Some(old_lease)
         );
-        assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(
-            actor.command_backlog.iter().all(|(_, cmd)| matches!(
-                cmd,
-                ShardCommand::AuthorizationResult { expiry: None, .. }
-            ))
-        );
-
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 1,
-            verified: Some(verified.clone()),
-        });
+        assert_eq!(replace(&mut actor, verified.clone(), 1).unwrap(), 2);
         let accepted = actor
             .core
             .registry
@@ -8807,30 +8188,11 @@ mod replacement_tests {
             actor.replace_authorization(request(), now, pulsebeam_runtime::time::Instant::now()),
             Err(ControllerError::AuthorizationPrecondition { revision: 3 })
         ));
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 1,
-            verified: Some(verified.clone()),
-        });
-        assert_eq!(
-            actor
-                .core
-                .registry
-                .get_participant(&participant_id)
-                .unwrap()
-                .authorization,
-            Some(current.clone())
-        );
         assert!(matches!(
-            &actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult {
-                revision: 1,
-                expiry: None,
-                ..
-            }
+            replace(&mut actor, verified.clone(), 1),
+            Err(ControllerError::AuthorizationPrecondition { revision: 3 })
         ));
-        assert_eq!(actor.command_backlog.len(), delivered + 1);
+        assert_eq!(actor.command_backlog.len(), delivered);
         let mut unrepresentable = request();
         unrepresentable.expected_revision = 3;
         unrepresentable.authorization.expiry = AuthorizationExpiry::from_unix_seconds(u64::MAX);
@@ -8900,13 +8262,7 @@ mod replacement_tests {
             actor.replace_authorization(stale, now, pulsebeam_runtime::time::Instant::now()),
             Err(ControllerError::GrantGone)
         ));
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection_id(2),
-            expected_revision: 1,
-            verified: None,
-        });
-        assert_eq!(actor.command_backlog.len(), delivered + 1);
+        assert_eq!(actor.command_backlog.len(), delivered);
         assert_eq!(
             actor
                 .core
@@ -8920,12 +8276,10 @@ mod replacement_tests {
         let mut no_join = verified;
         no_join.grants = full_grants("elsewhere");
         no_join.expiry = AuthorizationExpiry::from_unix_seconds(unix_now + 180);
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 3,
-            verified: Some(no_join),
-        });
+        assert!(matches!(
+            replace(&mut actor, no_join, 3),
+            Err(ControllerError::AuthorizationRejected)
+        ));
         assert!(
             actor
                 .core
@@ -8933,114 +8287,7 @@ mod replacement_tests {
                 .get_participant(&participant_id)
                 .is_none()
         );
-        assert!(matches!(
-            &actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult { expiry: None, .. }
-        ));
-    }
-
-    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn renewal_verifies_jwt_off_control_loop_and_commits_only_current_identity() {
-        use pulsebeam_core::auth::{
-            DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID,
-            KeyRegistryEntry,
-        };
-        let mut actor = actor();
-        actor.set_key_registry(Some(
-            KeyRegistry::new(
-                *DEVELOPMENT_PROJECT_ID,
-                vec![KeyRegistryEntry {
-                    key_id: *DEVELOPMENT_API_KEY_ID,
-                    public_key: *DEVELOPMENT_API_PUBLIC_KEY,
-                }],
-            )
-            .unwrap(),
-        ));
-        let room = RoomId::new("renewal-room").unwrap();
-        let external = crate::entity::ParticipantId::new("alice").unwrap();
-        let room_id = room;
-        let participant = external;
-        let connection = connection_id(1);
-        let now = SystemTime::now();
-        let unix_now = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let previous = authorization_lease(
-            unix_now + 60,
-            now,
-            pulsebeam_runtime::time::Instant::now(),
-            "renewal-room",
-            room_id,
-            participant,
-        );
-        let transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
-        actor
-            .commit_reserved_candidate(
-                participant,
-                room_id,
-                ShardId::new(0),
-                0,
-                transport,
-                connection,
-                Some(previous),
-                SignalingProtocol::State,
-                now,
-            )
-            .unwrap();
-        let token = pulsebeam_server::sign_participant_token(
-            &pulsebeam_server::insecure_dev_api_key().unwrap(),
-            &full_grants((room).as_str()),
-            (external).as_str(),
-            unix_now + 120,
-        )
-        .unwrap()
-        .token;
-        assert!(
-            !format!(
-                "{:?}",
-                ShardEvent::RenewAuthorization {
-                    participant,
-                    connection_id: connection,
-                    token: crate::shard::worker::RenewalToken(token.clone()),
-                }
-            )
-            .contains(&token)
-        );
-        actor.handle_shard_event((
-            ShardId::new(0),
-            ShardEvent::RenewAuthorization {
-                participant,
-                connection_id: connection,
-                token: crate::shard::worker::RenewalToken(token),
-            },
-        ));
-        let result =
-            pulsebeam_runtime::time::timeout(Duration::from_secs(2), actor.renewal_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-        actor.finish_renewal(result);
-        assert_eq!(
-            actor
-                .core
-                .registry
-                .get_participant(&participant)
-                .unwrap()
-                .authorization
-                .as_ref()
-                .unwrap()
-                .expiry()
-                .unix_seconds(),
-            unix_now + 120
-        );
-        assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(matches!(
-            &actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult {
-                expiry: Some(_),
-                ..
-            }
-        ));
+        assert_eq!(actor.command_backlog.len(), delivered);
     }
 
     #[test]

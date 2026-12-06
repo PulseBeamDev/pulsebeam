@@ -425,6 +425,10 @@ impl From<&model::AgentError> for ErrorInfo {
                 (ErrorCode::Conflict, "Credential evaluation is in progress")
             }
             model::AgentError::RenewalNotReady => (ErrorCode::NotReady, "Connection is not ready"),
+            model::AgentError::RequestIdentityUnavailable => (
+                ErrorCode::Internal,
+                "Could not initialize request identities",
+            ),
             model::AgentError::StaleDesiredRevision { .. }
             | model::AgentError::ConflictingDesiredRevision(_) => {
                 (ErrorCode::Conflict, "Intent revision conflicts")
@@ -1424,6 +1428,7 @@ impl From<model::AgentError> for AgentError {
             | model::AgentError::OperationFailed(_)
             | model::AgentError::Replaced
             | model::AgentError::CredentialRevisionExhausted
+            | model::AgentError::RequestIdentityUnavailable
             | model::AgentError::InvalidOffer(_)
             | model::AgentError::InvalidSignaling(_) => AgentOperationErrorCode::Runtime,
         };

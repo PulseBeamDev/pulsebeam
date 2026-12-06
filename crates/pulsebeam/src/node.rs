@@ -53,7 +53,7 @@ type SteeringFactory =
     Box<dyn FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send>;
 
 pub use crate::ice_tcp::Limits as IceTcpLimits;
-pub use pulsebeam_agent_quic::transport::ServerTls as NativeQuicTls;
+use pulsebeam_agent_quic::transport::ServerTls as NativeQuicTls;
 
 /// Media TCP is independent of HTTP signaling and metrics listeners.
 #[derive(Clone, Debug)]
@@ -63,11 +63,6 @@ pub enum IceTcpConfig {
         bind: SocketAddr,
         limits: IceTcpLimits,
     },
-}
-
-struct NativeQuic {
-    host: String,
-    tls: NativeQuicTls,
 }
 
 /// The generation and media pin of an enrolled node on a simulated authenticated lane.
@@ -113,7 +108,7 @@ pub struct NodeBuilder {
     local_addr: Option<SocketAddr>,
     external_addrs: Vec<SocketAddr>,
     advertise_bound_udp: bool,
-    native_quic: Option<NativeQuic>,
+    native_quic: Option<String>,
 
     // Dependencies (Transport / Logic)
     rng: Option<rand::Rng>,
@@ -378,8 +373,8 @@ impl NodeBuilder {
     }
 
     /// Serve authenticated native QUIC on the RTC UDP port using this DNS authority and TLS identity.
-    pub fn with_native_quic(mut self, host: String, tls: NativeQuicTls) -> Self {
-        self.native_quic = Some(NativeQuic { host, tls });
+    pub fn with_native_quic(mut self, host: String) -> Self {
+        self.native_quic = Some(host);
         self
     }
 
@@ -772,7 +767,7 @@ impl NodeBuilder {
             );
         }
 
-        let (quic_authority, quic_tls) = if let Some(NativeQuic { host, tls }) = self.native_quic {
+        let (quic_authority, quic_tls) = if let Some(host) = self.native_quic {
             anyhow::ensure!(
                 !self.tcp_only && self.key_registry.is_some() && self.http_api.is_some(),
                 "QUIC requires RTC UDP, native admission and a key registry"
@@ -794,7 +789,7 @@ impl NodeBuilder {
                 port != 0 && advertised_addrs.iter().all(|addr| addr.port() == port),
                 "QUIC requires a common advertised RTC UDP port"
             );
-            (Some((host, port)), Some(tls))
+            (Some((host, port)), Some(NativeQuicTls::generate()?))
         } else {
             (None, None)
         };
@@ -1217,7 +1212,6 @@ impl NodeBuilder {
         }
         controller.set_execution(shard_executor.migration_handle());
         controller.set_steering(steering);
-        controller.set_key_registry(self.key_registry.clone());
         if let Some(ready) = self.link_control {
             let _ = ready.send(crate::link::Control::new(controller_command_tx.clone()));
         }

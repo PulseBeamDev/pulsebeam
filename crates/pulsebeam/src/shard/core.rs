@@ -157,23 +157,6 @@ impl ShardCore {
             .insert_quic(connection, transport, association, grant)
     }
 
-    pub(super) fn update_quic_grant(
-        &mut self,
-        connection: crate::entity::ConnectionId,
-        revision: u64,
-        expiry: Option<i64>,
-    ) {
-        if let Some(expiry) = expiry.and_then(|expiry| u64::try_from(expiry).ok()) {
-            self.execution.registry.update_quic_grant(
-                connection,
-                super::participants::QuicGrant {
-                    revision,
-                    expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry),
-                },
-            );
-        }
-    }
-
     pub(super) fn retire_quic_owner(
         &mut self,
         connection: crate::entity::ConnectionId,
@@ -1090,6 +1073,23 @@ impl ShardCore {
 }
 
 impl ShardExecution {
+    fn update_quic_grant(
+        &mut self,
+        connection: crate::entity::ConnectionId,
+        revision: u64,
+        expiry: Option<i64>,
+    ) {
+        if let Some(expiry) = expiry.and_then(|expiry| u64::try_from(expiry).ok()) {
+            self.registry.update_quic_grant(
+                connection,
+                super::participants::QuicGrant {
+                    revision,
+                    expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry),
+                },
+            );
+        }
+    }
+
     fn install_quic_rtp_branch(
         &mut self,
         receiver: ParticipantHandle,
@@ -4319,6 +4319,7 @@ impl ShardExecution {
                 revision,
                 expiry,
             } => {
+                self.update_quic_grant(connection_id, revision, expiry);
                 if let Some(key) = self.registry.resolve_connection(connection_id)
                     && let Some(current) = self.registry.resolve_mut(key)
                 {

@@ -57,7 +57,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     let (old_control, old_handoff) = handoff::pair(old_connection, ready.clone());
     let (live_control, live_handoff) = handoff::pair(live_connection, ready);
     let session = |serial, connection, transport, endpoint| {
-        let mut installed = Installed::new(
+        let installed = Installed::new(
             connection,
             participant,
             transport,
@@ -65,11 +65,6 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
             Box::new(endpoint),
             pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT,
         );
-        installed.renewal = Some(Renewal {
-            request: NonZeroU64::MIN,
-            result: None,
-            staged: false,
-        });
         Session {
             serial,
             reply: None,
@@ -129,25 +124,12 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     );
 
     assert!(!quic.native_ready(old_connection, &mut core));
-    assert!(!quic.authorization_result(old_connection, 2, Some(200), &mut core));
     assert!(!quic.publication_cutoff_result(old_connection, 1, true, &mut core));
     assert_eq!(quic.retire(old_connection, old_transport, now, None), None);
     assert!(
         !live_control.wake_endpoint(),
         "old readiness must not consume the live wake"
     );
-    fn renewal_result(session: &Session) -> Option<&RenewResult> {
-        session
-            .installed
-            .as_ref()
-            .unwrap()
-            .renewal
-            .as_ref()
-            .unwrap()
-            .result
-            .as_ref()
-    }
-    assert_eq!(renewal_result(&quic.sessions[&live_handle]), None);
     assert!(
         !quic.sessions[&live_handle]
             .installed
@@ -159,15 +141,4 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
 
     assert!(quic.native_ready(live_connection, &mut core));
     assert!(live_control.wake_endpoint());
-    assert!(quic.authorization_result(live_connection, 2, Some(300), &mut core));
-    assert_eq!(
-        renewal_result(&quic.sessions[&live_handle]),
-        Some(&RenewResult {
-            request: NonZeroU64::MIN,
-            accepted: Some(Lease {
-                revision: NonZeroU64::new(2).unwrap(),
-                expires_unix_seconds: NonZeroU64::new(300).unwrap(),
-            }),
-        })
-    );
 }

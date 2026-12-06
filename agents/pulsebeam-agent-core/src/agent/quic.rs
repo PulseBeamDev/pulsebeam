@@ -1,9 +1,6 @@
-use alloc::{
-    string::{String, ToString},
-    vec::Vec,
-};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use alloc::string::{String, ToString};
 use pulsebeam_proto::{
+    native_quic,
     prelude::Message,
     state::{self, validation},
 };
@@ -12,24 +9,19 @@ use super::{
     Agent, AgentConfig, AgentError, AttemptMode, AttemptStage, Credential, Failure, FailureClass,
     NativeState, Session, SessionIdentity, native,
 };
-use crate::placement::{self, PendingPlacement, PlacementError};
-use crate::{Effect, Generation, HttpResponse, OperationId, QuicAdmit, QuicEffect, QuicEvent};
+use crate::{
+    Effect, Generation, HttpMethod, HttpRequest, HttpResponse, QuicAdmit, QuicEffect, QuicEvent,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum PublicationProfile {
     Video { mime: &'static str, emits_dd: bool },
 }
 
-pub(super) enum Attempt {
-    Placing {
-        work: PendingPlacement,
-        credential: Credential,
-        successor: Option<Vec<u8>>,
-    },
-    Dialing {
-        credential: Credential,
-        owner: String,
-    },
+pub(super) struct Attempt {
+    credential: Credential,
+    resource_uri: String,
+    connection_id: crate::ConnectionId,
 }
 
 #[doc(hidden)]
@@ -313,9 +305,10 @@ impl Agent {
     }
 
     #[doc(hidden)]
-    pub fn new_quic(config: AgentConfig) -> Result<Self, AgentError> {
+    pub fn new_quic(config: AgentConfig, fabric: [u8; 6]) -> Result<Self, AgentError> {
         let mut agent = Self::new(config)?;
         agent.quic = true;
+        agent.quic_fabric = fabric;
         Ok(agent)
     }
 
@@ -356,158 +349,135 @@ impl Agent {
         Ok(())
     }
 
-    pub(super) fn start_quic_placement(&mut self, generation: Generation) {
-        let Some(attempt) = self
-            .attempt
-            .as_mut()
-            .filter(|attempt| attempt.generation == generation)
-        else {
+    pub(super) fn start_quic_bootstrap(&mut self, generation: Generation) {
+        let Some(attempt) = self.attempt.as_ref() else {
             return;
         };
-        let credential = Credential {
-            token: self.config.token.clone(),
-            revision: self.config_credential_revision,
-        };
-        let continuation = if attempt.mode == AttemptMode::Replace && attempt.room.is_some() {
-            let Some((owner, receipt)) = self
-                .active
-                .as_ref()
-                .and_then(|active| active.quic_owner.as_ref())
-                .zip(self.joined_successor.as_ref())
-            else {
-                self.fail_attempt(Failure {
-                    class: FailureClass::ResourceExpired,
-                    message: "QUIC continuation unavailable; rejoin explicitly".into(),
-                });
-                return;
-            };
-            Some((
-                owner.clone(),
-                receipt.proof.clone(),
-                URL_SAFE_NO_PAD.encode(&receipt.proof),
-            ))
-        } else {
-            None
-        };
-        let Ok(request) = placement::request(
-            &self.config.endpoint,
-            &credential.token,
-            attempt.room.as_deref(),
-            continuation
-                .as_ref()
-                .map(|(owner, _, encoded)| (owner.as_str(), encoded.as_str())),
-        ) else {
+        if !crate::http::secure_quic_origin(&self.config.endpoint) {
             self.fail_attempt(Failure {
                 class: FailureClass::InvalidConfiguration,
-                message: "invalid QUIC placement request".into(),
+                message: "QUIC bootstrap requires HTTPS or a loopback HTTP origin".into(),
             });
             return;
+        }
+        let request = native_quic::Create {
+            profile: native_quic::PROFILE.into(),
+            fabric: self.quic_fabric,
+            room: attempt.room.clone(),
+            successor_receipt: self
+                .replacing_joined(attempt.mode)
+                .then_some(self.joined_successor.as_ref())
+                .flatten()
+                .map(|receipt| receipt.proof.clone()),
         };
-        let (owner, successor) = continuation.map_or((None, None), |(owner, receipt, _)| {
-            (Some(owner), Some(receipt))
-        });
-        let (work, effect) = PendingPlacement::issue(
-            generation,
-            self.ids.operation(),
-            self.data_now,
-            request,
-            owner.as_deref(),
-        );
-        attempt.quic = Some(Attempt::Placing {
-            work,
-            credential,
-            successor,
-        });
-        attempt.stage = AttemptStage::Acquiring;
-        self.effects.push_back(Effect::Http(effect));
+        let Ok(body) = serde_json::to_vec(&request) else {
+            self.fail_attempt(Failure::protocol("invalid QUIC bootstrap request"));
+            return;
+        };
         if self.active.is_none() {
             self.snapshot.generation = Some(generation);
         }
-        self.update_attempt_state();
+        self.submit_create(HttpRequest {
+            method: HttpMethod::Post,
+            uri: alloc::format!("{}/api/v1/native/quic", self.config.endpoint),
+            headers: super::admission_headers(&self.config.token),
+            body,
+        });
     }
 
-    fn take_placement(&mut self, operation: OperationId) -> Option<Attempt> {
-        let attempt = self.attempt.as_mut()?;
-        if matches!(&attempt.quic, Some(Attempt::Placing { work, .. }) if work.matches(operation)) {
-            return attempt.quic.take();
-        }
-        None
-    }
-
-    pub(super) fn quic_placement_response(
+    pub(super) fn quic_bootstrap_response(
         &mut self,
-        operation: OperationId,
         response: &HttpResponse,
-    ) -> bool {
-        let Some(Attempt::Placing {
-            work,
-            credential,
-            successor,
-        }) = self.take_placement(operation)
-        else {
-            return false;
+        credential: Credential,
+    ) -> Result<(), String> {
+        let invalid = || String::from("invalid QUIC bootstrap response");
+        let resource_uri = super::session_location(&self.config.endpoint, response)?;
+        let location = crate::http::signaling_url(&resource_uri).ok_or_else(invalid)?;
+        let connection_id = location
+            .path_segments()
+            .and_then(|mut p| p.next_back())
+            .and_then(|id| crate::ConnectionId::from_native_response(id.into()))
+            .ok_or_else(invalid)?;
+        let Some(attempt) = self.attempt.as_mut() else {
+            return Ok(());
         };
-        match work.complete(self.data_now, response) {
-            Ok(placed) => {
-                if let Some(attempt) = self.attempt.as_mut() {
-                    attempt.quic = Some(Attempt::Dialing {
-                        credential: credential.clone(),
-                        owner: placed.placement.owner.clone(),
-                    });
-                    attempt.stage = AttemptStage::Requesting;
-                    self.effects
-                        .push_back(Effect::Quic(QuicEffect::Admit(QuicAdmit {
-                            generation: placed.generation,
-                            room: attempt.room.clone(),
-                            placement: placed.placement,
-                            deadline: placed.deadline,
-                            token: credential.token,
-                            successor,
-                        })));
-                }
-                self.update_attempt_state();
+        let port_and_binding = || -> Option<_> {
+            if response.body.len() > 2048 {
+                return None;
             }
-            Err(error) => self.fail_attempt(match error {
-                PlacementError::Status(401 | 403) => Failure {
-                    class: FailureClass::Authorization,
-                    message: "QUIC placement denied".into(),
-                },
-                PlacementError::Status(429 | 503) | PlacementError::Expired => {
-                    Failure::transient("QUIC placement unavailable")
-                }
-                _ => Failure::protocol("invalid QUIC placement response"),
-            }),
-        }
-        true
-    }
-
-    pub(super) fn quic_placement_failed(&mut self, operation: OperationId) -> bool {
-        if self.take_placement(operation).is_none() {
-            return false;
-        }
-        self.fail_attempt(Failure::transient("QUIC placement request failed"));
-        true
+            let bootstrap: native_quic::Bootstrap = serde_json::from_slice(&response.body).ok()?;
+            let port = core::num::NonZeroU16::new(bootstrap.port)?;
+            let [framing, major, min, max, a, b] = self.quic_fabric;
+            let [chosen_framing, chosen_major, revision, end, x, y] = bootstrap.fabric;
+            if bootstrap.profile != native_quic::PROFILE
+                || !pulsebeam_proto::valid_native_quic_host(&bootstrap.host)
+                || !(1..=10_000).contains(&bootstrap.valid_for_ms)
+                || framing != chosen_framing
+                || major != chosen_major
+                || revision != end
+                || !(min..=max).contains(&revision)
+                || (x & !a) != 0
+                || (y & !b) != 0
+            {
+                return None;
+            }
+            Some((bootstrap, port))
+        };
+        let Some((bootstrap, port)) = port_and_binding() else {
+            self.emit_untracked_delete(resource_uri, credential.token);
+            return Err(invalid());
+        };
+        let Some(deadline) = attempt
+            .request
+            .as_ref()
+            .and_then(|request| {
+                request
+                    .issued_at
+                    .checked_add(core::time::Duration::from_millis(u64::from(
+                        bootstrap.valid_for_ms,
+                    )))
+            })
+            .filter(|deadline| *deadline > self.data_now)
+        else {
+            self.emit_untracked_delete(resource_uri, credential.token);
+            return Err("QUIC bootstrap expired".into());
+        };
+        attempt.quic = Some(Attempt {
+            credential,
+            resource_uri,
+            connection_id,
+        });
+        attempt.stage = AttemptStage::Attaching;
+        self.effects
+            .push_back(Effect::Quic(QuicEffect::Admit(QuicAdmit {
+                generation: attempt.generation,
+                room: attempt.room.clone(),
+                host: bootstrap.host,
+                port,
+                initial_dcid: bootstrap.initial_dcid,
+                leaf_sha256: bootstrap.leaf_sha256,
+                attach_ticket: bootstrap.attach_ticket,
+                fabric: bootstrap.fabric,
+                deadline,
+            })));
+        self.update_attempt_state();
+        Ok(())
     }
 
     pub(super) fn retire_attempt_transport(&mut self, attempt: &mut super::Attempt) -> bool {
-        let generation = attempt.generation;
-        if !self.quic {
-            self.effects
-                .push_back(Effect::Rtc(crate::RtcEffect::Close { generation }));
-            return true;
+        if !self.quic || attempt.quic.is_some() {
+            self.close_transport(attempt.generation);
+            true
+        } else {
+            false
         }
-        match attempt.quic.take() {
-            Some(Attempt::Placing { work, .. }) => {
-                self.effects.push_back(Effect::Http(work.cancel()));
-            }
-            Some(Attempt::Dialing { .. }) => {
-                self.effects
-                    .push_back(Effect::Quic(QuicEffect::Close { generation }));
-                return true;
-            }
-            None => {}
-        }
-        false
+    }
+
+    pub(super) fn take_quic_resource(attempt: &mut super::Attempt) -> Option<(String, String)> {
+        attempt
+            .quic
+            .take()
+            .map(|attempt| (attempt.resource_uri, attempt.credential.token))
     }
 
     pub(super) fn close_transport(&mut self, generation: Generation) {
@@ -534,14 +504,17 @@ impl Agent {
         else {
             return Ok(());
         };
-        let Some(Attempt::Dialing { credential, owner }) = attempt.quic.as_ref() else {
+        let Some(bootstrap) = attempt.quic.as_ref() else {
             return Ok(());
         };
         let Some(connection_id) = crate::ConnectionId::from_native_response(connection_id) else {
             self.fail_attempt(Failure::protocol("invalid QUIC connection ID"));
             return Ok(());
         };
-        if attempt.room != room || !validation::is_application_name(&participant_id) {
+        if bootstrap.connection_id != connection_id
+            || attempt.room != room
+            || !validation::is_application_name(&participant_id)
+        {
             self.fail_attempt(Failure::protocol("QUIC admission identity mismatch"));
             return Ok(());
         }
@@ -564,7 +537,7 @@ impl Agent {
         let join_revision = attempt.join_revision;
         let mut session = Session::new(
             generation,
-            credential.clone(),
+            bootstrap.credential.clone(),
             SessionIdentity {
                 connection_id,
                 participant_id,
@@ -577,7 +550,13 @@ impl Agent {
                 data_delivery: alloc::vec::Vec::new(),
             },
         );
-        session.quic_owner = Some(owner.clone());
+        session.admission = Some(super::SessionAdmission {
+            resource_uri: bootstrap.resource_uri.clone(),
+            receipts: attempt
+                .request
+                .as_ref()
+                .map(super::CreateRequest::accepted_receipts),
+        });
         session.quic_directional_video_dd = features.directional_video_dd;
         session.quic_data_record_dd = features.data_record_dd;
         session.reliable_data_enabled = true;
@@ -711,13 +690,6 @@ impl Agent {
                     self.handle_data_channel(event)?;
                 }
             }
-            QuicEvent::Renewed {
-                generation,
-                operation,
-                revision,
-            } => {
-                self.quic_renewal_result(generation, operation, revision);
-            }
             QuicEvent::TransportLost {
                 generation,
                 failure,
@@ -747,8 +719,7 @@ impl Agent {
                 failure,
             } => {
                 if self.attempt.as_ref().is_some_and(|attempt| {
-                    attempt.generation == generation
-                        && matches!(attempt.quic, Some(Attempt::Dialing { .. }))
+                    attempt.generation == generation && attempt.quic.is_some()
                 }) {
                     self.fail_attempt(failure);
                 }

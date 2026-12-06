@@ -18,7 +18,7 @@ uniffi = { version = "=0.31.0", default-features = false, features = ["wasm-unst
 wasm-bindgen = { version = "0.2.127", default-features = true, features = [] }
 wasm-bindgen-futures = { version = "0.4.77", default-features = true, features = [] }
 web-sys = { version = "0.3.104", default-features = true, features = ["AbortController", "AbortSignal", "BinaryType", "Event", "Headers", "MediaStream", "MediaStreamTrack", "MessageEvent", "Request", "RequestInit", "RequestRedirect", "Response", "RtcBundlePolicy", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelInit", "RtcDataChannelState", "RtcDataChannelType", "RtcPeerConnection", "RtcPeerConnectionState", "RtcRtpParameters", "RtcRtpReceiver", "RtcRtpSender", "RtcRtpTransceiver", "RtcRtpTransceiverDirection", "RtcRtpTransceiverInit", "RtcSdpType", "RtcSessionDescription", "RtcSessionDescriptionInit", "RtcTrackEvent", "Window", "console"] }
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4.2", default-features = true, features = ["wasm_js"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 url = { version = "2.5.8", default-features = false, features = [] }
 prost = { version = "0.14.3", default-features = true, features = [] }

@@ -80,11 +80,36 @@ fn config() -> AgentConfig {
     }
 }
 
+const TEST_FABRIC: [u8; 6] = [1, 1, 1, 1, 0, 0];
+
+fn quic_bootstrap(id: &str, port: u16) -> HttpResponse {
+    use pulsebeam_proto::native_quic;
+    HttpResponse {
+        effective_uri: None,
+        status: 201,
+        headers: vec![HttpHeader {
+            name: "Location".into(),
+            value: format!("/api/v1/native/{id}"),
+        }],
+        body: serde_json::to_vec(&native_quic::Bootstrap {
+            profile: native_quic::PROFILE.into(),
+            host: "edge.example".into(),
+            port,
+            valid_for_ms: 5000,
+            initial_dcid: [0; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
+            leaf_sha256: [17; 32],
+            attach_ticket: [23; 32],
+            fabric: TEST_FABRIC,
+        })
+        .unwrap(),
+    }
+}
+
 #[test]
-fn quic_placement_fences_late_http_and_transport_outcomes() {
+fn quic_bootstrap_fences_late_http_and_transport_outcomes() {
     use pulsebeam_proto::state;
 
-    let mut agent = Agent::new_quic(config()).unwrap();
+    let mut agent = Agent::new_quic(config(), TEST_FABRIC).unwrap();
     let start = |agent: &mut Agent| {
         agent.command(AgentCommand::Connect).unwrap();
         let Effect::Http(HttpEffect::Request {
@@ -95,7 +120,7 @@ fn quic_placement_fences_late_http_and_transport_outcomes() {
         else {
             panic!("placement request")
         };
-        assert_eq!(request.uri, "https://sfu.test/api/v1/native/admissions");
+        assert_eq!(request.uri, "https://sfu.test/api/v1/native/quic");
         (generation, operation)
     };
     let (old_generation, old_operation) = start(&mut agent);
@@ -106,32 +131,37 @@ fn quic_placement_fences_late_http_and_transport_outcomes() {
             operation: old_operation
         })
     );
+    let old_id = "conn_00000000001R010000000000001";
+    let id = "conn_00000000001R010000000000004";
     let (generation, operation) = start(&mut agent);
-    let response = HttpResponse { effective_uri: None, status: 200, headers: vec![], body: br#"{"profile":"pulsebeam-rt-v1","owner":"owner","initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","authority":{"host":"edge.example","port":443},"valid_for_ms":5000}"#.to_vec() };
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation: old_operation,
-            response: response.clone(),
+            response: quic_bootstrap(old_id, 443),
         }))
         .unwrap();
+    assert!(
+        matches!(next_effect(&mut agent), Effect::Http(HttpEffect::Request { request, .. })
+        if request.method == HttpMethod::Delete && request.uri.ends_with(old_id))
+    );
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response,
+            response: quic_bootstrap(id, 443),
         }))
         .unwrap();
     let Effect::Quic(crate::QuicEffect::Admit(admit)) = next_effect(&mut agent) else {
         panic!("QUIC admission")
     };
     assert_eq!(admit.generation, generation);
-    assert_eq!(admit.placement.host, "edge.example");
-    assert_eq!(admit.token, config().token);
+    assert_eq!(admit.host, "edge.example");
+    assert_eq!(admit.attach_ticket, [23; 32]);
     let accepted = |generation| {
         HostEvent::Quic(crate::QuicEvent::Accepted {
             generation,
             directional_video_dd: false,
             data_record_dd: false,
-            connection_id: "conn_00000000001R010000000000004".into(),
+            connection_id: id.into(),
             participant_id: "alice".into(),
             room: None,
             capabilities: if generation == old_generation {
@@ -179,27 +209,50 @@ fn quic_placement_fences_late_http_and_transport_outcomes() {
     agent
         .command(AgentCommand::RenewAuthorization("next-token".into()))
         .unwrap();
-    let Effect::Quic(crate::QuicEffect::Renew(renew)) = next_effect(&mut agent) else {
-        panic!("QUIC renewal")
+    let Effect::Http(HttpEffect::Request {
+        operation, request, ..
+    }) = next_effect(&mut agent)
+    else {
+        panic!("session grant replacement");
     };
-    assert_eq!(renew.token, "next-token");
-    let result = |generation| {
-        HostEvent::Quic(crate::QuicEvent::Renewed {
-            generation,
-            operation: renew.operation,
-            revision: Some(2),
-        })
-    };
-    agent.handle(result(old_generation)).unwrap();
+    assert_eq!(request.method, HttpMethod::Patch);
+    assert!(request.uri.ends_with(id));
+    assert!(
+        request
+            .headers
+            .iter()
+            .any(|header| header.value == "Bearer next-token")
+    );
     agent.handle(grant(2)).unwrap();
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));
-    agent.handle(result(generation)).unwrap();
+    agent
+        .handle(HostEvent::Http(HttpEvent::Response {
+            operation,
+            response: HttpResponse {
+                effective_uri: None,
+                status: 204,
+                headers: vec![HttpHeader {
+                    name: "ETag".into(),
+                    value: r#""auth-2""#.into(),
+                }],
+                body: vec![],
+            },
+        }))
+        .unwrap();
     assert_eq!(agent.snapshot().accepted_credential_revision, Some(1));
     agent.command(AgentCommand::Disconnect).unwrap();
     assert_eq!(
         next_effect(&mut agent),
         Effect::Quic(crate::QuicEffect::Close { generation })
     );
+    let Effect::Http(HttpEffect::Request {
+        operation, request, ..
+    }) = next_effect(&mut agent)
+    else {
+        panic!("session delete");
+    };
+    assert_eq!(request.method, HttpMethod::Delete);
+    assert!(request.uri.ends_with(id));
     agent
         .handle(HostEvent::Quic(crate::QuicEvent::Closed {
             generation: old_generation,
@@ -209,6 +262,18 @@ fn quic_placement_fences_late_http_and_transport_outcomes() {
     agent
         .handle(HostEvent::Quic(crate::QuicEvent::Closed { generation }))
         .unwrap();
+    assert_eq!(agent.snapshot().connection, ConnectionState::Closing);
+    agent
+        .handle(HostEvent::Http(HttpEvent::Response {
+            operation,
+            response: HttpResponse {
+                effective_uri: None,
+                status: 204,
+                headers: vec![],
+                body: vec![],
+            },
+        }))
+        .unwrap();
     assert_eq!(agent.snapshot().connection, ConnectionState::Disconnected);
 }
 
@@ -217,27 +282,22 @@ fn quic_transport_loss_recovers_joined_session_only_with_current_continuation() 
     use crate::{QuicEffect, QuicEvent};
     use pulsebeam_proto::state;
 
-    let mut agent = Agent::new_quic(config()).unwrap();
+    let mut agent = Agent::new_quic(config(), TEST_FABRIC).unwrap();
     agent.command(AgentCommand::Join("stage".into())).unwrap();
     let Effect::Http(HttpEffect::Request { operation, .. }) = next_effect(&mut agent) else {
         panic!("initial placement")
     };
-    let response = |owner: &str, port: u16| {
-        HttpResponse {
-        effective_uri: None,
-        status: 200, headers: vec![], body: serde_json::to_vec(&serde_json::json!({"profile":"pulsebeam-rt-v1","owner":owner,"initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","authority":{"host":"edge.example","port":port},"valid_for_ms":5000})).unwrap(),
-    }
-    };
+    let first_id = "conn_00000000001R010000000000004";
+    let second_id = "conn_0065WZSB8G1XN31RDHP9883WVRC";
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response: response("owner", 443),
+            response: quic_bootstrap(first_id, 443),
         }))
         .unwrap();
     let Effect::Quic(QuicEffect::Admit(initial)) = next_effect(&mut agent) else {
         panic!("initial admission")
     };
-    assert!(initial.successor.is_none());
     let accepted = |generation, connection: &str| {
         HostEvent::Quic(QuicEvent::Accepted {
             generation,
@@ -258,7 +318,6 @@ fn quic_transport_loss_recovers_joined_session_only_with_current_continuation() 
             .encode_to_vec(),
         })
     };
-    let first_id = "conn_00000000001R010000000000004";
     agent
         .handle(accepted(initial.generation, first_id))
         .unwrap();
@@ -306,21 +365,18 @@ fn quic_transport_loss_recovers_joined_session_only_with_current_continuation() 
         .expect("authenticated recovery placement");
     let (operation, request) = effect;
     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-    assert_eq!(body["owner"], "owner");
-    assert_eq!(body["successor_receipt"], "AQID");
+    assert_eq!(body["successor_receipt"], serde_json::json!(proof));
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
-            response: response("owner", 4443),
+            response: quic_bootstrap(second_id, 4443),
         }))
         .unwrap();
     let Effect::Quic(QuicEffect::Admit(next)) = next_effect(&mut agent) else {
         panic!("replacement admission")
     };
-    assert_eq!(next.placement.port.get(), 4443);
+    assert_eq!(next.port.get(), 4443);
     assert_ne!(next.generation, initial.generation);
-    assert_eq!(next.successor, Some(proof));
-    let second_id = "conn_0065WZSB8G1XN31RDHP9883WVRC";
     agent.handle(accepted(next.generation, second_id)).unwrap();
     agent.handle(loss).unwrap();
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
@@ -798,43 +854,7 @@ fn next_effect(agent: &mut Agent) -> Effect {
 }
 
 fn native_request(agent: &mut Agent, generation: Generation) -> (OperationId, HttpRequest) {
-    let mut effect = next_effect(agent);
-    if let Effect::Http(HttpEffect::Request {
-        operation,
-        generation: actual,
-        request,
-    }) = &effect
-        && request.uri == "https://sfu.test/api/v1/native/admissions"
-    {
-        assert_eq!(*actual, Some(generation));
-        assert_eq!(request.method, HttpMethod::Post);
-        let expected = match &agent.snapshot().desired_room {
-            Some(room) => serde_json::json!({"room":room}),
-            None => serde_json::json!({}),
-        };
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-            expected
-        );
-        assert!(
-            request
-                .headers
-                .iter()
-                .any(|header| header.name == "Accept-Encoding" && header.value == "identity")
-        );
-        agent
-            .handle(HostEvent::Http(HttpEvent::Response {
-                operation: *operation,
-                response: HttpResponse {
-                    effective_uri: None,
-                    status: 200,
-                    headers: vec![],
-                    body: br#"{"owner":"opaque-test-proof"}"#.to_vec(),
-                },
-            }))
-            .unwrap();
-        effect = next_effect(agent);
-    }
+    let effect = next_effect(agent);
     let Effect::Http(HttpEffect::Request {
         operation,
         generation: actual,
@@ -844,17 +864,13 @@ fn native_request(agent: &mut Agent, generation: Generation) -> (OperationId, Ht
         panic!("expected native request, got {effect:?}");
     };
     assert_eq!(actual, Some(generation));
-    assert!(
-        request
-            .headers
-            .iter()
-            .any(|header| header.name == "PulseBeam-Owner" && header.value == "opaque-test-proof")
-    );
+    assert_eq!(request.uri, "https://sfu.test/api/v1/native/webrtc");
+    assert_eq!(request.method, HttpMethod::Post);
     assert_eq!(
         request
             .headers
             .iter()
-            .filter(|header| header.name == "PulseBeam-Attempt")
+            .filter(|header| header.name == "Idempotency-Key")
             .count(),
         1
     );
@@ -905,7 +921,7 @@ fn begin_admission(
         .unwrap();
     let (operation, request) = native_request(agent, generation);
     assert_eq!(request.method, HttpMethod::Post);
-    assert_eq!(request.uri, "https://sfu.test/api/v1/native");
+    assert_eq!(request.uri, "https://sfu.test/api/v1/native/webrtc");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
         serde_json::json!({"profile": "pulsebeam.media.v1", "offer": offer(), "room": agent.snapshot().desired_room}),
@@ -1020,33 +1036,12 @@ fn disconnected_credential_update_is_used_for_next_http_admission() {
             resources: resources(channel(9)),
         }))
         .unwrap();
-    let Effect::Http(HttpEffect::Request {
-        operation, request, ..
-    }) = next_effect(&mut agent)
-    else {
-        panic!("capability request");
-    };
-    assert_eq!(request.uri, "https://sfu.test/api/v1/native/admissions");
-    assert!(request.headers.iter().any(|header| {
-        header.name == "Authorization" && header.value == format!("Bearer {replacement}")
-    }));
+    let (operation, request) = native_request(&mut agent, generation);
     agent
         .command(AgentCommand::RenewAuthorization(
-            "changed-during-capability".into(),
+            "changed-during-create".into(),
         ))
         .unwrap();
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 200,
-                headers: vec![],
-                body: br#"{"owner":"opaque-test-proof"}"#.to_vec(),
-            },
-        }))
-        .unwrap();
-    let (operation, request) = native_request(&mut agent, generation);
     assert!(request.headers.iter().any(|header| {
         header.name == "Authorization" && header.value == format!("Bearer {replacement}")
     }));
@@ -2169,7 +2164,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         request
             .headers
             .iter()
-            .any(|header| header.name == "PulseBeam-Attempt" && header.value == "2")
+            .any(|header| header.name == "Idempotency-Key")
     );
     let before = agent.snapshot().clone();
     agent
@@ -2489,7 +2484,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
         }) => {
             assert_eq!(actual_generation, replacement_generation);
             assert_eq!(request.method, HttpMethod::Post);
-            assert_eq!(request.uri, "https://sfu.test/api/v1/native");
+            assert_eq!(request.uri, "https://sfu.test/api/v1/native/webrtc");
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             assert_eq!(body["successor_receipt"], serde_json::json!([17, 29]));
             operation
@@ -2569,7 +2564,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
 }
 
 #[test]
-fn unavailable_pinned_attempt_recovers_with_a_distinct_owner_and_the_same_receipt() {
+fn unavailable_pinned_attempt_recovers_with_a_distinct_key_and_the_same_receipt() {
     let (mut agent, _, _) = native_connection::connected(Default::default());
     let offer_replacement = |agent: &mut Agent, cid| {
         let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = next_effect(agent) else {
@@ -2620,26 +2615,6 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_owner_and_the_same_receip
     let next = offer_replacement(&mut agent, channel(11));
     assert_ne!(first, next);
     let Effect::Http(HttpEffect::Request {
-        operation: acquire,
-        request,
-        ..
-    }) = next_effect(&mut agent)
-    else {
-        panic!("acquire a new admission owner")
-    };
-    assert!(request.uri.ends_with("/native/admissions"));
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation: acquire,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 200,
-                headers: vec![],
-                body: br#"{"owner":"replacement-owner"}"#.to_vec(),
-            },
-        }))
-        .unwrap();
-    let Effect::Http(HttpEffect::Request {
         generation: Some(generation),
         request,
         ..
@@ -2652,13 +2627,7 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_owner_and_the_same_receip
         request
             .headers
             .iter()
-            .any(|header| header.name == "PulseBeam-Owner" && header.value == "replacement-owner")
-    );
-    assert!(
-        request
-            .headers
-            .iter()
-            .any(|header| header.name == "PulseBeam-Attempt" && header.value == "1")
+            .any(|header| header.name == "Idempotency-Key")
     );
     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["successor_receipt"], serde_json::json!([17, 29]));

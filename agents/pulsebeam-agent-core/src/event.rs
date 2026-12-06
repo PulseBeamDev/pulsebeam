@@ -46,11 +46,6 @@ pub enum QuicEvent {
         operation: OperationId,
         result: Result<(), String>,
     },
-    Renewed {
-        generation: Generation,
-        operation: OperationId,
-        revision: Option<u64>,
-    },
     TransportLost {
         generation: Generation,
         failure: crate::Failure,

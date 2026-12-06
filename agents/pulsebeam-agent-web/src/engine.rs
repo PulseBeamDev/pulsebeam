@@ -1541,26 +1541,6 @@ mod tests {
                 operation,
                 response: HttpResponse {
                     effective_uri: None,
-                    status: 200,
-                    headers: vec![],
-                    body: br#"{"owner":"opaque-test-proof"}"#.to_vec(),
-                },
-            }));
-            let operation = actor
-                .host
-                .effects
-                .borrow()
-                .iter()
-                .rev()
-                .find_map(|effect| match effect {
-                    Effect::Http(HttpEffect::Request { operation, .. }) => Some(*operation),
-                    _ => None,
-                })
-                .expect("join request");
-            actor.event(HostEvent::Http(HttpEvent::Response {
-                operation,
-                response: HttpResponse {
-                    effective_uri: None,
                     status: 201,
                     headers: vec![HttpHeader {
                         name: "location".into(),

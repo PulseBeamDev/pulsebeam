@@ -6,8 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use pulsebeam::node::{IceTcpConfig, NativeQuicTls, NodeBuilder};
+use pulsebeam::node::{IceTcpConfig, NodeBuilder};
 use pulsebeam_agent_quic::{
     data_bindings::{FabricBinding, FabricOffer},
     fabric::{
@@ -16,7 +15,6 @@ use pulsebeam_agent_quic::{
     },
     frame::{Frame, Kind, Phase},
     quiche_driver::Submission,
-    records::{Admit, Renew, RenewResult},
     transport::{
         self, DatagramAdmission, NativeDatagram,
         client::{
@@ -31,14 +29,14 @@ use pulsebeam_core::auth::{
     DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID, KeyRegistry,
     KeyRegistryEntry,
 };
+use pulsebeam_proto::native_quic;
 use pulsebeam_proto::state::DataV1Delivery;
 use pulsebeam_runtime::{
-    net::tcp::{TcpListener, TcpStream},
+    net::tcp::TcpListener,
     rand::{self, SeedableRng},
     sync::CancellationToken,
     time::Instant,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LEGACY_FABRIC_OFFER: FabricOffer = FabricOffer::decode([1, 1, 0, 1, 0x03, 0xfc]);
 
@@ -51,13 +49,9 @@ struct Client {
 }
 
 impl Client {
-    async fn new(
-        edge: SocketAddr,
-        roots: ClientTls,
-        placement: &pulsebeam_agent_core::placement::Placement,
-    ) -> Result<Self> {
+    async fn new(edge: SocketAddr, placement: &native_quic::Bootstrap) -> Result<Self> {
         ensure!(
-            placement.port.get() == edge.port(),
+            placement.port == edge.port(),
             "placement did not advertise the RTC UDP port"
         );
         let socket = transport::socket::bind(SocketAddr::new(edge.ip(), 0))
@@ -65,10 +59,10 @@ impl Client {
             .activate()?;
         let transport = ClientTransport::connect(
             Instant::now().into_std(),
-            &roots,
+            &ClientTls::from_leaf_pin(placement.leaf_sha256),
             socket.local_addr(),
             edge,
-            "edge.example",
+            &placement.host,
             placement.initial_dcid,
         )
         .map_err(|e| anyhow::anyhow!("client start: {e:?}"))?;
@@ -140,16 +134,23 @@ impl Client {
         Ok(())
     }
 
-    async fn admit(&mut self, admit: Admit<'_>) -> Result<(Admission, ControlFrames)> {
-        let mut admission =
-            ClientAdmission::new(&admit, (Instant::now() + Duration::from_secs(5)).into_std())
-                .map_err(|error| anyhow::anyhow!("invalid admission: {error:?}"))?;
+    async fn admit(
+        &mut self,
+        placement: &native_quic::Bootstrap,
+    ) -> Result<(Admission, ControlFrames)> {
+        let fabric = FabricOffer::decode(placement.fabric);
+        let mut admission = ClientAdmission::attach(
+            placement.attach_ticket,
+            Some("stage".into()),
+            fabric,
+            (Instant::now() + Duration::from_secs(5)).into_std(),
+        );
         loop {
             if let Some(accepted) = admission
                 .poll(self.transport.connection(), Instant::now().into_std())
                 .map_err(|error| anyhow::anyhow!("admission failed: {error:?}"))?
             {
-                self.data_wire = Some(admit.fabric.bind(accepted.0.fabric, Profile::Data, 0)?);
+                self.data_wire = Some(fabric.bind(accepted.0.fabric, Profile::Data, 0)?);
                 return Ok(accepted);
             }
             self.progress().await?;
@@ -314,41 +315,39 @@ impl Client {
 async fn issue(
     address: SocketAddr,
     token: &str,
-    continuation: Option<(&str, &[u8])>,
-) -> Result<pulsebeam_agent_core::placement::Placement> {
-    let mut socket = TcpStream::connect(address).await?;
-    let body = match continuation {
-        Some((owner, successor)) => {
-            serde_json::json!({"profile": "pulsebeam-rt-v1", "room": "stage", "owner": owner, "successor_receipt": URL_SAFE_NO_PAD.encode(successor)})
-        }
-        None => serde_json::json!({"profile": "pulsebeam-rt-v1", "room": "stage"}),
-    };
-    let body = serde_json::to_string(&body)?;
-    let request = format!(
-        "POST /api/v1/native/admissions HTTP/1.1\r\nHost: edge.example\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    socket.write_all(request.as_bytes()).await?;
-    let mut response = String::new();
-    socket.take(8_192).read_to_string(&mut response).await?;
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .context("admission HTTP response")?;
+    key: &str,
+    successor_receipt: Option<Vec<u8>>,
+) -> Result<(native_quic::Bootstrap, String)> {
+    use super::common::client::create_http_client;
+    let response = create_http_client()
+        .execute(
+            http::Request::post(format!("http://{address}/api/v1/native/quic"))
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", key)
+                .header("Authorization", format!("Bearer {token}"))
+                .body(serde_json::to_vec(&native_quic::Create {
+                    profile: native_quic::PROFILE.into(),
+                    room: Some("stage".into()),
+                    fabric: LEGACY_FABRIC_OFFER.encode(),
+                    successor_receipt,
+                })?)?,
+        )
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
     ensure!(
-        head.starts_with("HTTP/1.1 200"),
-        "admission HTTP status: {}",
-        head.lines().next().unwrap_or_default()
+        response.status() == http::StatusCode::CREATED,
+        "bootstrap status: {}",
+        response.status()
     );
-    let result =
-        pulsebeam_agent_core::placement::Placement::decode(&pulsebeam_agent_core::HttpResponse {
-            effective_uri: None,
-            status: 200,
-            headers: vec![],
-            body: body.as_bytes().to_vec(),
-        })
-        .map_err(|error| anyhow::anyhow!("invalid placement: {error:?}"))?;
-    ensure!(result.host == "edge.example");
-    Ok(result)
+    let location = response
+        .headers()
+        .get(http::header::LOCATION)
+        .context("session location")?
+        .to_str()?
+        .to_owned();
+    let bootstrap: native_quic::Bootstrap = serde_json::from_slice(response.body())?;
+    ensure!(bootstrap.host == "edge.example");
+    Ok((bootstrap, location))
 }
 
 #[test]
@@ -1143,7 +1142,6 @@ async fn confirm_reliable_delivery(
 async fn open_subscriber(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     credential: &str,
     delivery: DataV1Delivery,
 ) -> Result<(
@@ -1151,19 +1149,15 @@ async fn open_subscriber(
     ControlFrames,
     (u64, pulsebeam_proto::state::DataV1ReceiverOffer),
 )> {
-    let placement = issue(address, credential, None).await?;
-    let mut client = Client::new(edge, roots, &placement).await?;
-    let owner = placement.owner;
-    let (_, mut control) = client
-        .admit(Admit {
-            fabric: LEGACY_FABRIC_OFFER,
-            attempt: NonZeroU64::MIN,
-            room: Some("stage"),
-            owner: &owner,
-            token: credential,
-            successor: None,
-        })
-        .await?;
+    let (placement, _) = issue(
+        address,
+        credential,
+        "00000000-0000-4000-8000-000000000001",
+        None,
+    )
+    .await?;
+    let mut client = Client::new(edge, &placement).await?;
+    let (_, mut control) = client.admit(&placement).await?;
     let offer =
         prepare_subscription(&mut client, &mut control, delivery, ("alice", "events")).await?;
     Ok((client, control, offer))
@@ -1232,11 +1226,15 @@ async fn sim_placement(
 ) -> Option<pulsebeam_agent_core::HttpResponse> {
     use super::common::client::create_http_client;
     use pulsebeam_agent_core::{HttpMethod, HttpResponse};
-    if request.method != HttpMethod::Post {
-        return None;
-    }
+    let method = match request.method {
+        HttpMethod::Post => http::Method::POST,
+        HttpMethod::Patch => http::Method::PATCH,
+        HttpMethod::Delete => http::Method::DELETE,
+    };
     let origin = request.uri.strip_prefix("https://")?;
-    let mut builder = http::Request::post(format!("http://{origin}"));
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(format!("http://{origin}"));
     for header in request.headers {
         builder = builder.header(header.name, header.value);
     }
@@ -1248,7 +1246,16 @@ async fn sim_placement(
     Some(HttpResponse {
         effective_uri: None,
         status: parts.status.as_u16(),
-        headers: Vec::new(),
+        headers: parts
+            .headers
+            .iter()
+            .filter_map(|(name, value)| {
+                Some(pulsebeam_agent_core::HttpHeader {
+                    name: name.as_str().into(),
+                    value: value.to_str().ok()?.into(),
+                })
+            })
+            .collect(),
         body,
     })
 }
@@ -1256,17 +1263,15 @@ async fn sim_placement(
 fn sim_quic_agent(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     token: &str,
 ) -> Result<pulsebeam_agent_quic::executor::host::Agent> {
-    sim_quic_agent_with_placement(address, edge.ip(), edge, roots, token, sim_placement)
+    sim_quic_agent_with_placement(address, edge.ip(), edge, token, sim_placement)
 }
 
 fn sim_quic_agent_with_placement<F, Fut>(
     address: SocketAddr,
     local: std::net::IpAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     token: &str,
     placement: F,
 ) -> Result<pulsebeam_agent_quic::executor::host::Agent>
@@ -1284,7 +1289,6 @@ where
             log_level: Default::default(),
         },
         local,
-        roots,
     )
     .map_err(|error| anyhow::anyhow!("QUIC Agent startup: {error:?}"))?
     .with_sim_services("edge.example".into(), edge.ip(), placement))
@@ -1293,7 +1297,6 @@ where
 async fn data_record_dd_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     publisher_token: &str,
     subscriber_token: &str,
 ) -> Result<()> {
@@ -1303,8 +1306,8 @@ async fn data_record_dd_exchange(
     };
     use pulsebeam_proto::data_record::{FRAGMENT_BYTES, MAX_DESCRIPTOR_BYTES};
 
-    let mut publisher = sim_quic_agent(address, edge, roots.clone(), publisher_token)?;
-    let mut subscriber = sim_quic_agent(address, edge, roots, subscriber_token)?;
+    let mut publisher = sim_quic_agent(address, edge, publisher_token)?;
+    let mut subscriber = sim_quic_agent(address, edge, subscriber_token)?;
     let spec = TrackSpec::Data {
         track_id: "records".into(),
         delivery: TopicMode::Ordered,
@@ -1394,7 +1397,6 @@ async fn data_record_dd_exchange(
 async fn mixed_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     sctp_host: std::net::IpAddr,
     sctp_token: &str,
     quic_token: &str,
@@ -1438,7 +1440,7 @@ async fn mixed_exchange(
         }))?;
     sctp.join("stage".into())?;
 
-    let mut quic = sim_quic_agent(address, edge, roots, quic_token)?;
+    let mut quic = sim_quic_agent(address, edge, quic_token)?;
     let outgoing = TrackSpec::Data {
         track_id: "events".into(),
         delivery: mode,
@@ -1655,12 +1657,7 @@ async fn mixed_exchange(
     Ok(())
 }
 
-async fn failed_path_exchange(
-    address: SocketAddr,
-    edge: SocketAddr,
-    roots: ClientTls,
-    token: &str,
-) -> Result<()> {
+async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str) -> Result<()> {
     use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
     use std::{
         cell::{Cell, RefCell},
@@ -1703,29 +1700,24 @@ async fn failed_path_exchange(
     let continuations = Rc::new(Cell::new(0_u32));
     let seen = continuations.clone();
     let mut agent =
-        sim_quic_agent_with_placement(address, edge.ip(), edge, roots, token, move |request| {
+        sim_quic_agent_with_placement(address, edge.ip(), edge, token, move |request| {
             let seen = seen.clone();
             async move {
-                let inputs: serde_json::Value = serde_json::from_slice(&request.body).ok()?;
+                if request.method != pulsebeam_agent_core::HttpMethod::Post {
+                    return sim_placement(request).await;
+                }
+                let inputs: native_quic::Create = serde_json::from_slice(&request.body).ok()?;
                 let mut response = sim_placement(request).await?;
-                if response.status != 200 {
+                if response.status != 201 {
                     return Some(response);
                 }
-                let mut placement: serde_json::Value =
-                    serde_json::from_slice(&response.body).ok()?;
-                if let Some(owner) = inputs.get("owner").and_then(serde_json::Value::as_str) {
-                    if inputs
-                        .get("successor_receipt")
-                        .and_then(serde_json::Value::as_str)
-                        .is_none()
-                        || placement.get("owner").and_then(serde_json::Value::as_str) != Some(owner)
-                    {
-                        return None;
-                    }
+                if inputs.successor_receipt.is_some() {
                     seen.set(seen.get().saturating_add(1));
                 } else {
-                    *placement.get_mut("authority")?.get_mut("port")? = proxy_port.into();
-                    response.body = serde_json::to_vec(&placement).ok()?;
+                    let mut bootstrap: native_quic::Bootstrap =
+                        serde_json::from_slice(&response.body).ok()?;
+                    bootstrap.port = proxy_port;
+                    response.body = serde_json::to_vec(&bootstrap).ok()?;
                 }
                 Some(response)
             }
@@ -1830,12 +1822,11 @@ async fn failed_path_exchange(
 async fn prepare_agent_opus_publisher(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     publisher_token: &str,
 ) -> Result<(pulsebeam_agent_quic::executor::host::Agent, String)> {
     use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
     use pulsebeam_agent_quic::executor::host::OpusSendError;
-    let mut publisher = sim_quic_agent(address, edge, roots, publisher_token)?;
+    let mut publisher = sim_quic_agent(address, edge, publisher_token)?;
     publisher.command(AgentCommand::ReplaceDesired(DesiredState {
         revision: 1,
         publications: vec![PublicationIntent {
@@ -1872,7 +1863,6 @@ async fn prepare_agent_opus_publisher(
 async fn opus_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     publisher_token: &str,
     receiver_token: &str,
     rebind: bool,
@@ -1885,8 +1875,8 @@ async fn opus_exchange(
         records::RtcpSenderReport,
     };
     let (mut publisher, publication_id) =
-        prepare_agent_opus_publisher(address, edge, roots.clone(), publisher_token).await?;
-    let mut receiver = sim_quic_agent(address, edge, roots, receiver_token)?.with_raw_rtp();
+        prepare_agent_opus_publisher(address, edge, publisher_token).await?;
+    let mut receiver = sim_quic_agent(address, edge, receiver_token)?.with_raw_rtp();
     receiver.command(AgentCommand::ReplaceDesired(DesiredState {
         revision: 1,
         rtp_sources: vec![stage_rtp_source(&publication_id, "audio/opus")],
@@ -2349,7 +2339,6 @@ async fn paced_timed_rtp(
 async fn mixed_opus_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     rtc_host: std::net::IpAddr,
     quic_token: &str,
     rtc_token: &str,
@@ -2365,8 +2354,7 @@ async fn mixed_opus_exchange(
         OutputFrame, ReceiveMode, ffi::Agent,
     };
     use pulsebeam_agent_quic::executor::host::OpusSendError;
-    let (mut quic, publication) =
-        prepare_agent_opus_publisher(address, edge, roots, quic_token).await?;
+    let (mut quic, publication) = prepare_agent_opus_publisher(address, edge, quic_token).await?;
     let bulk = TrackSpec::Data {
         track_id: "bulk".into(),
         delivery: TopicMode::Ordered,
@@ -2690,7 +2678,6 @@ fn pinned_video(publication_id: String) -> pulsebeam_agent_core::VideoSubscripti
 async fn mixed_h264_exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     rtc_host: std::net::IpAddr,
     quic_token: &str,
     rtc_token: &str,
@@ -2711,7 +2698,7 @@ async fn mixed_h264_exchange(
         executor::timed::{Policy, Receive},
         media::units::Event,
     };
-    let mut quic = sim_quic_agent(address, edge, roots.clone(), quic_token)?;
+    let mut quic = sim_quic_agent(address, edge, quic_token)?;
     let camera = PublicationIntent {
         slot: "camera".into(),
         track_id: "camera".into(),
@@ -2761,7 +2748,7 @@ async fn mixed_h264_exchange(
         );
     }
     let mut native_receiver = if let Some(token) = native_receiver_token {
-        let mut receiver = sim_quic_agent(address, edge, roots, token)?;
+        let mut receiver = sim_quic_agent(address, edge, token)?;
         receiver.command(AgentCommand::ReplaceDesired(DesiredState {
             revision: 1,
             video: vec![pinned_video(publication.clone())],
@@ -3167,11 +3154,10 @@ const SCREEN_TRACK: &str = "screen";
 async fn connect_screen(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     token: &str,
 ) -> Result<(pulsebeam_agent_quic::executor::host::Agent, String)> {
     use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
-    let mut agent = sim_quic_agent(address, edge, roots, token)?;
+    let mut agent = sim_quic_agent(address, edge, token)?;
     agent.command(AgentCommand::ReplaceDesired(DesiredState {
         revision: 1,
         publications: vec![PublicationIntent {
@@ -3641,14 +3627,6 @@ enum Scenario {
     },
 }
 
-pub(super) fn sim_quic_tls() -> Result<(NativeQuicTls, ClientTls)> {
-    let identity = rcgen::generate_simple_self_signed(vec!["edge.example".to_owned()])?;
-    let roots = ClientTls::from_der([identity.cert.der()])?;
-    let tls =
-        NativeQuicTls::from_der([identity.cert.der()], &identity.signing_key.serialize_der())?;
-    Ok((tls, roots))
-}
-
 async fn witness(scenario: Scenario) -> Result<()> {
     let host = std::net::Ipv4Addr::LOCALHOST.into();
     let edge = SocketAddr::new(host, 8443);
@@ -3668,7 +3646,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
     )
     .await?;
     let address = SocketAddr::new(host, http.local_addr()?.port());
-    let (tls, roots) = sim_quic_tls()?;
+
     let keys = KeyRegistry::new(
         *DEVELOPMENT_PROJECT_ID,
         vec![KeyRegistryEntry {
@@ -3746,7 +3724,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .workers(shards)
         .room_partition_size(1)
         .round_robin_rooms()
-        .with_native_quic("edge.example".to_owned(), tls);
+        .with_native_quic("edge.example".to_owned());
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run(shutdown.clone()));
     pulsebeam_runtime::select! {
         notification = ready.recv() => ensure!(notification.is_some(), "node stopped before startup"),
@@ -3756,16 +3734,16 @@ async fn witness(scenario: Scenario) -> Result<()> {
         if let Scenario::SpatialVp9Bandwidth(witness) = scenario {
             let SpatialVp9Bandwidth { server, companion, publish, begun, finished } = *witness;
             let other = if matches!(companion, SpatialCompanion::Layered) {
-                Some(dd_video::connect_publisher(address, edge.ip(), edge, roots.clone(), &subscriber_token).await?)
+                Some(dd_video::connect_publisher(address, edge.ip(), edge, &subscriber_token).await?)
             } else {
                 None
             };
             let screen = if matches!(companion, SpatialCompanion::Screen) {
-                Some(connect_screen(address, edge, roots.clone(), &subscriber_token).await?)
+                Some(connect_screen(address, edge, &subscriber_token).await?)
             } else {
                 None
             };
-            let (mut publisher, source) = dd_video::connect_publisher(address, edge.ip(), edge, roots, &credential).await?;
+            let (mut publisher, source) = dd_video::connect_publisher(address, edge.ip(), edge, &credential).await?;
             let other_id = other.as_ref().map(|(_, source)| source.publication_id().to_owned())
                 .or_else(|| screen.as_ref().map(|(_, id)| id.clone()));
             publish.send((SocketAddr::new(server, address.port()), source.publication_id().to_owned(), other_id))
@@ -3790,12 +3768,12 @@ async fn witness(scenario: Scenario) -> Result<()> {
         if let Scenario::WholeVp9 = scenario {
             let endpoint = whole_video::Endpoint { placement: address, edge };
             return whole_video::prove_whole_video(
-                whole_video::Capture::Vp9, edge.ip(), [endpoint; 2], roots, &credential, &subscriber_token,
+                whole_video::Capture::Vp9, edge.ip(), [endpoint; 2], &credential, &subscriber_token,
             ).await;
         }
         if let Scenario::StockAv1Whole { host } = scenario {
             let host = super::common::native::NativeHost::bind(host)?;
-            let mut receiver = sim_quic_agent(address, edge, roots, &subscriber_token)?;
+            let mut receiver = sim_quic_agent(address, edge, &subscriber_token)?;
             return super::native_state::av1::prove_stock_av1_dd_to_quic(host, address, &mut receiver).await;
         }
         if let Scenario::DdVideoTargets { host, graph, .. } = scenario {
@@ -3803,10 +3781,10 @@ async fn witness(scenario: Scenario) -> Result<()> {
             if !matches!(graph, dd_video::Graph::InterLayer | dd_video::Graph::Independent) {
                 let endpoint = whole_video::Endpoint { placement: address, edge };
                 return dd_video::prove_projected_video(
-                    graph, edge.ip(), [endpoint; 2], roots, &credential, &subscriber_token,
+                    graph, edge.ip(), [endpoint; 2], &credential, &subscriber_token,
                 ).await;
             }
-            let (mut publisher, source) = dd_video::connect_dd_publisher(address, edge.ip(), edge, roots, &credential, graph.codec()).await?;
+            let (mut publisher, source) = dd_video::connect_dd_publisher(address, edge.ip(), edge, &credential, graph.codec()).await?;
             let host = super::common::native::NativeHost::bind(host)?;
             let (begin, begun) = tokio::sync::oneshot::channel();
             let send = async {
@@ -3822,7 +3800,6 @@ async fn witness(scenario: Scenario) -> Result<()> {
             return dd_video::exchange(
                 address,
                 edge,
-                roots,
                 &credential,
                 &subscriber_token,
                 target,
@@ -3838,7 +3815,6 @@ async fn witness(scenario: Scenario) -> Result<()> {
             return mixed_exchange(
                 address,
                 edge,
-                roots,
                 sctp_host,
                 &sctp_token,
                 &credential,
@@ -3847,14 +3823,13 @@ async fn witness(scenario: Scenario) -> Result<()> {
             .await;
         }
         if let Scenario::DataRecordDd = scenario {
-            return data_record_dd_exchange(address, edge, roots, &credential, &subscriber_token)
+            return data_record_dd_exchange(address, edge, &credential, &subscriber_token)
                 .await;
         }
         if let Scenario::MixedOpus { host, contention } = scenario {
             return mixed_opus_exchange(
                 address,
                 edge,
-                roots,
                 host,
                 &credential,
                 &subscriber_token,
@@ -3869,7 +3844,6 @@ async fn witness(scenario: Scenario) -> Result<()> {
             return mixed_h264_exchange(
                 address,
                 edge,
-                roots,
                 host,
                 &credential,
                 &subscriber_token,
@@ -3878,32 +3852,21 @@ async fn witness(scenario: Scenario) -> Result<()> {
             .await;
         }
         if let Scenario::FailedPath = scenario {
-            return failed_path_exchange(address, edge, roots, &credential).await;
+            return failed_path_exchange(address, edge, &credential).await;
         }
         let Scenario::Data { delivery, .. } = scenario else {
             return opus_exchange(
                 address,
                 edge,
-                roots,
                 &credential,
                 &subscriber_token,
                 matches!(scenario, Scenario::Mobility),
             )
             .await;
         };
-        let placement = issue(address, &credential, None).await?;
-        let mut client = Client::new(edge, roots.clone(), &placement).await?;
-        let owner = placement.owner;
-        let (accepted, mut control) = client
-            .admit(Admit {
-                fabric: LEGACY_FABRIC_OFFER,
-                attempt: NonZeroU64::MIN,
-                room: Some("stage"),
-                owner: &owner,
-                token: &credential,
-                successor: None,
-            })
-            .await?;
+        let (placement, location) = issue(address, &credential, "00000000-0000-4000-8000-000000000002", None).await?;
+        let mut client = Client::new(edge, &placement).await?;
+        let (accepted, mut control) = client.admit(&placement).await?;
         ensure!(accepted.room.as_deref() == Some("stage") && accepted.participant == "alice");
         use pulsebeam_proto::{prelude::Message, state::RtpCapabilities};
         let caps = RtpCapabilities::decode(accepted.capabilities.as_slice())?;
@@ -3990,11 +3953,11 @@ async fn witness(scenario: Scenario) -> Result<()> {
             }
         }
         let (mut subscriber, mut subscription_control, offer) =
-            open_subscriber(address, edge, roots.clone(), &subscriber_token, delivery).await?;
+            open_subscriber(address, edge, &subscriber_token, delivery).await?;
         let independent = if delivery == DataV1Delivery::Reliable {
             let independent_token = sign("carol", 60)?.token;
             let second =
-                open_subscriber(address, edge, roots.clone(), &independent_token, delivery).await?;
+                open_subscriber(address, edge, &independent_token, delivery).await?;
             ensure!(second.2.1.source == offer.1.source && second.2.1.branch != offer.1.branch);
             Some(second)
         } else {
@@ -4081,26 +4044,13 @@ async fn witness(scenario: Scenario) -> Result<()> {
         client
             .send_data(std::num::NonZeroU16::MIN, &retired_packet)
             .await?;
-        let body = Renew {
-            revision: NonZeroU64::MIN,
-            token: &renewal,
-        }
-        .encode()
-        .map_err(|e| anyhow::anyhow!("encoding renewal: {e:?}"))?;
-        client
-            .send(&mut control, Kind::Renew, &body, Phase::Admitted)
-            .await?;
-        let result = client
-            .receive(&mut control, Kind::RenewResult, Phase::Admitted)
-            .await?;
-        let result = RenewResult::decode(&result.body)
-            .map_err(|e| anyhow::anyhow!("renewal response: {e:?}"))?;
-        let lease = result.accepted.context("renewal accepted")?;
-        ensure!(
-            result.request == NonZeroU64::MIN
-                && lease.revision.get() == 2
-                && lease.expires_unix_seconds.get() == now.saturating_add(120)
-        );
+        let response = super::common::client::create_http_client()
+            .execute(http::Request::patch(format!("http://{address}{location}"))
+                .header("If-Match", r#""auth-1""#)
+                .header("Authorization", format!("Bearer {renewal}"))
+                .body(Vec::new())?).await.map_err(anyhow::Error::from_boxed)?;
+        ensure!(response.status() == 204);
+        ensure!(response.headers().get("ETag").is_some_and(|etag| etag == r#""auth-2""#));
         if let Ok(received) = pulsebeam_runtime::time::timeout(
             Duration::from_secs(1),
             subscriber.receive_data(2, &retired_packet),
@@ -4110,22 +4060,10 @@ async fn witness(scenario: Scenario) -> Result<()> {
             received?;
             anyhow::bail!("subscriber received the fresh datagram sent after publisher retirement");
         }
-        let issued = issue(address, &renewal, Some((&owner, &successor))).await?;
-        ensure!(
-            issued.owner == owner,
-            "continuation must not mint a fresh owner proof"
-        );
-        let mut next = Client::new(edge, roots, &issued).await?;
-        let (accepted, mut control) = next
-            .admit(Admit {
-                fabric: LEGACY_FABRIC_OFFER,
-                attempt: NonZeroU64::new(2).context("valid attempt")?,
-                room: Some("stage"),
-                owner: &owner,
-                token: &renewal,
-                successor: Some(&successor),
-            })
-            .await?;
+        let (issued, next_location) = issue(address, &renewal, "00000000-0000-4000-8000-000000000003", Some(successor)).await?;
+        ensure!(next_location != location);
+        let mut next = Client::new(edge, &issued).await?;
+        let (accepted, mut control) = next.admit(&issued).await?;
         ensure!(accepted.connection != predecessor && accepted.room.as_deref() == Some("stage"));
         while !client.transport.connection().is_closed() {
             client.progress().await?;

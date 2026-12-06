@@ -180,7 +180,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
                             if let Some(attach) = peer.take_bootstrap(now.into_std())
                                 .map_err(|error| anyhow!("server attach: {error:?}"))?
                             {
-                                ensure!(matches!(attach, Bootstrap::Attach { initial, ticket: received }
+                                ensure!(matches!(attach, Bootstrap { initial, ticket: received }
                                     if initial == initial_destination && received == ticket),
                                     "attach did not carry the expected ticket on the Retry-validated routing hint",
                                 );

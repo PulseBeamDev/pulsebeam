@@ -159,13 +159,12 @@ fn routed_media_recovery() -> anyhow::Result<()> {
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
-    let (tls, _) = crate::tests::quic_data::sim_quic_tls()?;
+
     let (report, reports) = mpsc::channel(4);
     let (restart, restart_request) = oneshot::channel();
     let (mut sim, [origin, _, direct, recipient, client], _) = Fixture::cold_path_with_enrollment(
         seed,
         root.path(),
-        tls,
         Some(Enrollment {
             reports: report,
             restart: Some(restart_request),

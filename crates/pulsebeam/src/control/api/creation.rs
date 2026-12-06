@@ -3,10 +3,7 @@ mod delivery;
 pub(crate) use delivery::MAX_DELIVERIES;
 pub(crate) use delivery::{Delivery, DeliveryBudget};
 
-use std::{
-    io::{self, Write},
-    num::NonZeroU64,
-};
+use std::io::{self, Write};
 
 use axum::{
     body::Body,
@@ -18,44 +15,16 @@ use pulsebeam_core::auth::VerifiedAuthorization;
 use pulsebeam_proto::state::RtpCapabilities;
 
 use super::NativeResponse;
-use crate::{
-    control::controller::ownership::{MAX_RESULT_BYTES, Proof},
-    entity::ConnectionId,
-};
+use crate::{control::controller::ownership::MAX_RESULT_BYTES, entity::ConnectionId};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PreflightError {
-    #[error("exactly one canonical owner proof and attempt are required")]
-    Ownership,
     #[error("exactly one Idempotency-Key UUID is required")]
     IdempotencyKey,
     #[error("malformed Accept-Encoding header")]
     AcceptEncoding,
     #[error("cached creation responses require acceptable identity encoding")]
     IdentityRequired,
-}
-
-pub(crate) fn ownership_headers(
-    headers: &HeaderMap,
-) -> Result<(Proof, NonZeroU64), PreflightError> {
-    let one = |name| {
-        let mut values = headers.get_all(name).iter();
-        let value = values.next().ok_or(PreflightError::Ownership)?;
-        if values.next().is_some() {
-            return Err(PreflightError::Ownership);
-        }
-        value.to_str().map_err(|_| PreflightError::Ownership)
-    };
-    let proof = Proof::parse(one("pulsebeam-owner")?).map_err(|_| PreflightError::Ownership)?;
-    let attempt = one("pulsebeam-attempt")?;
-    if !matches!(attempt.as_bytes().first(), Some(b'1'..=b'9'))
-        || attempt.len() > 20
-        || !attempt.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(PreflightError::Ownership);
-    }
-    let attempt = attempt.parse().map_err(|_| PreflightError::Ownership)?;
-    Ok((proof, attempt))
 }
 
 pub(super) fn idempotency_key(headers: &HeaderMap) -> Result<uuid::Uuid, PreflightError> {
@@ -353,7 +322,7 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn ownership_preflight_requires_canonical_headers_and_identity() {
+    async fn creation_preflight_requires_one_uuid_and_identity() {
         let probe = axum::Router::new()
             .route(
                 "/",
@@ -367,41 +336,18 @@ mod tests {
             )
             .layer(tower_http::compression::CompressionLayer::new());
         let mut headers = HeaderMap::new();
-        let proof = "0".repeat(52);
-        assert_eq!(ownership_headers(&headers), Err(PreflightError::Ownership));
-        headers.insert("pulsebeam-owner", HeaderValue::from_str(&proof).unwrap());
-        assert_eq!(ownership_headers(&headers), Err(PreflightError::Ownership));
-        for value in ["1", "18446744073709551615"] {
-            headers.insert("pulsebeam-attempt", HeaderValue::from_str(value).unwrap());
-            let (parsed, attempt) = ownership_headers(&headers).unwrap();
-            assert_eq!(parsed, Proof::parse(&proof).unwrap());
-            assert_eq!(attempt.to_string(), value);
-        }
-        for value in [
-            "",
-            "0",
-            "01",
-            "+1",
-            " 1",
-            "1 ",
-            "-1",
-            "1e0",
-            "18446744073709551616",
-        ] {
-            headers.insert("pulsebeam-attempt", HeaderValue::from_str(value).unwrap());
-            assert_eq!(ownership_headers(&headers), Err(PreflightError::Ownership));
-        }
-        headers.insert("pulsebeam-attempt", HeaderValue::from_static("1"));
-        for name in ["pulsebeam-owner", "pulsebeam-attempt"] {
-            let mut duplicated = headers.clone();
-            duplicated.append(name, headers.get(name).unwrap().clone());
-            assert_eq!(
-                ownership_headers(&duplicated),
-                Err(PreflightError::Ownership)
-            );
-        }
-        headers.insert("pulsebeam-owner", HeaderValue::from_static("bad"));
-        assert_eq!(ownership_headers(&headers), Err(PreflightError::Ownership));
+        assert_eq!(
+            idempotency_key(&headers),
+            Err(PreflightError::IdempotencyKey)
+        );
+        let key = HeaderValue::from_static("00000000-0000-4000-8000-000000000001");
+        headers.insert("idempotency-key", key.clone());
+        assert!(idempotency_key(&headers).is_ok());
+        headers.append("idempotency-key", key);
+        assert_eq!(
+            idempotency_key(&headers),
+            Err(PreflightError::IdempotencyKey)
+        );
         assert_eq!(require_identity(&HeaderMap::new()), Ok(()));
         assert_negotiated(&probe, HeaderMap::new()).await;
         for value in [

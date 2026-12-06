@@ -9,7 +9,9 @@ use std::{
 use super::AuthorizationLease;
 use pulsebeam_agent_quic::data_bindings::FabricOffer;
 
-use pulsebeam_core::auth::{VerifiedAuthorization, VerifiedPrincipal};
+use pulsebeam_core::auth::VerifiedAuthorization;
+#[cfg(test)]
+use pulsebeam_core::auth::VerifiedPrincipal;
 use pulsebeam_runtime::time::Instant;
 use sha3::{Digest, Sha3_256};
 
@@ -104,6 +106,7 @@ pub(crate) struct PrincipalKey {
 }
 
 impl PrincipalKey {
+    #[cfg(test)]
     pub(crate) fn from_principal(principal: &VerifiedPrincipal, room: Option<RoomId>) -> Self {
         Self {
             project: principal.project_id(),
@@ -152,11 +155,21 @@ impl fmt::Debug for PrincipalKey {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Proof {
+    #[cfg(test)]
     Issued([u8; 32]),
     Http(uuid::Uuid),
 }
 
 impl Proof {
+    pub(super) fn http_key(self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Http(key) => Some(key),
+            #[cfg(test)]
+            Self::Issued(_) => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn encode(self) -> String {
         match self {
             Self::Issued(bytes) => base32::encode(base32::Alphabet::Crockford, &bytes),
@@ -164,6 +177,7 @@ impl Proof {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn parse(encoded: &str) -> Result<Self, Error> {
         if encoded.len() != 52 {
             return Err(Error::InvalidProof);
@@ -211,6 +225,7 @@ impl RequestBinding {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn for_quic(body: &[u8]) -> Result<Self, Error> {
         Self::hash(
             Carrier::Quic,
@@ -427,6 +442,7 @@ impl Authority {
     }
 
     // The caller supplies runtime OS-seeded entropy, never request-derived randomness.
+    #[cfg(test)]
     pub(crate) fn issue(
         &mut self,
         principal: PrincipalKey,
@@ -436,6 +452,7 @@ impl Authority {
         self.issue_for(principal, Carrier::Rtc, now, entropy)
     }
 
+    #[cfg(test)]
     pub(super) fn issue_for(
         &mut self,
         principal: PrincipalKey,
@@ -487,6 +504,7 @@ impl Authority {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn issue_roomless(
         &mut self,
         principal: PrincipalKey,
@@ -766,6 +784,7 @@ impl Authority {
         self.book.work(ticket)
     }
 
+    #[cfg(test)]
     pub(super) fn can_continue(
         &mut self,
         principal: &PrincipalKey,
@@ -830,11 +849,12 @@ impl Authority {
                     if family.binding != binding {
                         return Err(Error::ChangedAttempt);
                     }
-                    if let Some(work) = self.work(&ticket).filter(|work| work.pending()) {
+                    if let Some(_work) = self.work(&ticket).filter(|work| work.pending()) {
                         if family.retryable_materialization {
                             return Err(Error::QuiescencePending);
                         }
-                        if matches!(proof, Proof::Issued(_)) && work.waiters() >= MAX_WAITERS {
+                        #[cfg(test)]
+                        if matches!(proof, Proof::Issued(_)) && _work.waiters() >= MAX_WAITERS {
                             return Err(Error::Capacity);
                         }
                         return Ok(Admission::Pending(ticket));

@@ -54,7 +54,6 @@ macro_rules! agent_log {
 mod admission;
 mod credentials;
 mod quic;
-pub use admission::placement;
 #[doc(hidden)]
 pub use quic::{QuicRtpPublication, QuicRtpReceiver};
 mod native;
@@ -119,6 +118,8 @@ pub enum AgentError {
     RenewalBusy,
     #[error("signaling is not ready for authorization renewal")]
     RenewalNotReady,
+    #[error("could not initialize Native request identities")]
+    RequestIdentityUnavailable,
     #[error("host offer resources are invalid: {0}")]
     InvalidOffer(&'static str),
     #[error(transparent)]
@@ -149,14 +150,14 @@ struct Credential {
     revision: u64,
 }
 
-struct RtcAdmission {
-    receipts: admission::AcceptedReceipts,
+struct SessionAdmission {
+    receipts: Option<admission::AcceptedReceipts>,
     resource_uri: String,
 }
 
 struct Session {
     credential: Credential,
-    rtc: Option<RtcAdmission>,
+    admission: Option<SessionAdmission>,
     generation: Generation,
     connection_id: crate::ConnectionId,
     participant_id: String,
@@ -176,7 +177,6 @@ struct Session {
     media_blocked: BTreeMap<MediaSlot, native::MediaBlocked>,
     media_capacity: native::MediaCapacity,
 
-    quic_owner: Option<String>,
     quic_directional_video_dd: bool,
     quic_data_record_dd: bool,
     authorization_expires_at: Option<i64>,
@@ -215,7 +215,7 @@ impl Session {
             state,
             signaling_channel,
             capabilities,
-            rtc: None,
+            admission: None,
             coordinates: BTreeMap::new(),
             bootstrap_slots: BTreeMap::new(),
             bootstrap_anchor: None,
@@ -229,7 +229,6 @@ impl Session {
             media_wanted: BTreeMap::new(),
             media_blocked: BTreeMap::new(),
             media_capacity: native::MediaCapacity::default(),
-            quic_owner: None,
             quic_directional_video_dd: false,
             quic_data_record_dd: false,
             authorization_expires_at: None,
@@ -252,7 +251,7 @@ enum AttemptMode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AttemptStage {
     Offering,
-    Acquiring,
+    Attaching,
     Requesting,
     ApplyingAnswer,
 }
@@ -287,13 +286,6 @@ struct NativeResponse {
     answer: String,
 }
 
-struct CapabilityRequest {
-    operation: Option<OperationId>,
-    credential: Credential,
-    request: HttpRequest,
-    attempts: u8,
-}
-
 struct Attempt {
     quic: Option<quic::Attempt>,
     generation: Generation,
@@ -303,7 +295,6 @@ struct Attempt {
     stage: AttemptStage,
     bootstrap_anchor: Option<String>,
     resources: Option<OfferResources>,
-    capability: Option<CapabilityRequest>,
     request: Option<CreateRequest>,
     candidate: Option<Candidate>,
     answer_applied: bool,
@@ -320,7 +311,6 @@ struct Attempt {
 #[derive(Clone, Copy, Debug)]
 enum RetryTarget {
     Connection(AttemptMode),
-    Capability,
     Creation,
 }
 
@@ -359,6 +349,7 @@ struct Closing {
 
 pub struct Agent {
     quic: bool,
+    quic_fabric: [u8; 6],
     quic_publication_profiles: BTreeMap<String, quic::PublicationProfile>,
     config: AgentConfig,
     config_credential_revision: u64,
@@ -376,7 +367,8 @@ pub struct Agent {
     notifications: VecDeque<Notification>,
     published_notifications: VecDeque<Notification>,
     active: Option<Session>,
-    ownership: admission::Ownership,
+    request_namespace: [u8; 16],
+    latest_create: Option<Generation>,
     joined_successor: Option<pulsebeam_proto::state::SuccessorReceipt>,
     attempt: Option<Attempt>,
     retry: Option<Retry>,
@@ -394,10 +386,21 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn new(mut config: AgentConfig) -> Result<Self, AgentError> {
+    pub fn new(config: AgentConfig) -> Result<Self, AgentError> {
+        let mut namespace = [0; 16];
+        getrandom::fill(&mut namespace).map_err(|_| AgentError::RequestIdentityUnavailable)?;
+        Self::with_request_namespace(config, namespace)
+    }
+
+    /// Construct the state machine with host-provided request identity entropy.
+    pub fn with_request_namespace(
+        mut config: AgentConfig,
+        namespace: [u8; 16],
+    ) -> Result<Self, AgentError> {
         config.validate()?;
         Ok(Self {
             quic: false,
+            quic_fabric: [0; 6],
             quic_publication_profiles: BTreeMap::new(),
             config,
             config_credential_revision: 0,
@@ -415,7 +418,8 @@ impl Agent {
             notifications: VecDeque::new(),
             published_notifications: VecDeque::new(),
             active: None,
-            ownership: admission::Ownership::default(),
+            request_namespace: namespace,
+            latest_create: None,
             joined_successor: None,
             attempt: None,
             retry: None,
@@ -1685,7 +1689,7 @@ impl Agent {
             return Ok(());
         }
         if !unchanged {
-            self.ownership = admission::Ownership::default();
+            self.latest_create = None;
             self.joined_successor = None;
         }
         let previous_failure = if unchanged && room.is_some() {
@@ -1814,7 +1818,6 @@ impl Agent {
             stage: AttemptStage::Offering,
             bootstrap_anchor: None,
             resources: None,
-            capability: None,
             request: None,
             candidate: None,
             answer_applied: false,
@@ -1827,7 +1830,7 @@ impl Agent {
             data_preparations: BTreeMap::new(),
         });
         if self.quic {
-            self.start_quic_placement(generation);
+            self.start_quic_bootstrap(generation);
             return;
         }
         let data_channels = vec![DataChannelSpec {
@@ -2077,171 +2080,45 @@ impl Agent {
             return Ok(());
         }
         validate_offer(&offer, &resources, &attempt.topic_registrations)?;
-        let prepared = CapabilityRequest {
-            operation: None,
-            credential: Credential {
-                token: self.config.token.clone(),
-                revision: self.config_credential_revision,
-            },
-            request: self.create_request(&offer)?,
-            attempts: 0,
-        };
+        let request = self.create_request(&offer)?;
         if let Some(attempt) = self.attempt.as_mut() {
-            attempt.stage = AttemptStage::Acquiring;
             attempt.bootstrap_anchor = crate::effect::bundle_anchor(&offer).map(str::to_owned);
             attempt.resources = Some(resources);
         }
-        if self.ownership.available() {
-            self.claim_prepared(prepared);
-        } else {
-            if let Some(attempt) = self.attempt.as_mut() {
-                attempt.capability = Some(prepared);
-            }
-            self.acquire_capability();
-        }
-        self.update_attempt_state();
+        self.submit_create(request);
         Ok(())
     }
 
-    fn acquire_capability(&mut self) {
+    fn submit_create(&mut self, mut request: HttpRequest) {
         let Some(attempt) = self.attempt.as_mut() else {
-            return;
-        };
-        let Some(prepared) = attempt.capability.as_mut() else {
-            return;
-        };
-        if prepared.operation.is_some() {
-            return;
-        }
-        let operation = self.ids.operation();
-        prepared.operation = Some(operation);
-        prepared.attempts = prepared.attempts.saturating_add(1);
-        self.effects.push_back(Effect::Http(HttpEffect::Request {
-            operation,
-            generation: Some(attempt.generation),
-            request: HttpRequest {
-                method: HttpMethod::Post,
-                uri: format!("{}/api/v1/native/admissions", self.config.endpoint),
-                headers: admission_headers(&prepared.credential.token),
-                body: match attempt.room.as_deref() {
-                    Some(room) => serde_json::json!({"room":room}).to_string().into_bytes(),
-                    None => b"{}".to_vec(),
-                },
-            },
-        }));
-    }
-
-    fn capability_failed(&mut self, operation: OperationId, failure: Failure) -> bool {
-        let Some(prepared) = self
-            .attempt
-            .as_mut()
-            .and_then(|attempt| attempt.capability.as_mut())
-            .filter(|prepared| prepared.operation == Some(operation))
-        else {
-            return false;
-        };
-        prepared.operation = None;
-        let revision = prepared.credential.revision;
-        let attempts = prepared.attempts;
-        if failure.class == FailureClass::Transient && attempts < self.config.retry.maximum_attempts
-        {
-            self.notify_failure(failure.clone());
-            self.set_connection_recovery(Some(failure));
-            self.schedule_retry_target(RetryTarget::Capability, Duration::ZERO);
-        } else {
-            let mode = self
-                .attempt
-                .as_ref()
-                .map_or(AttemptMode::Fresh, |attempt| attempt.mode);
-            if failure.class == FailureClass::Authorization {
-                self.reject_admission_credential(revision, mode, failure);
-            } else {
-                self.fail_uncertain_admission(
-                    revision,
-                    Failure {
-                        class: if failure.class == FailureClass::Transient {
-                            FailureClass::RetryExhausted
-                        } else {
-                            failure.class
-                        },
-                        message: if failure.class == FailureClass::Transient {
-                            "admission capability request retry budget exhausted".into()
-                        } else {
-                            failure.message
-                        },
-                    },
-                );
-            }
-        }
-        true
-    }
-
-    fn capability_response(&mut self, operation: OperationId, response: &HttpResponse) -> bool {
-        if !self
-            .attempt
-            .as_ref()
-            .and_then(|attempt| attempt.capability.as_ref())
-            .is_some_and(|prepared| prepared.operation == Some(operation))
-        {
-            return false;
-        }
-        if response.status != 200 {
-            return self.capability_failed(
-                operation,
-                classify_http_failure(response.status)
-                    .unwrap_or_else(|| Failure::protocol("invalid admission capability response")),
-            );
-        }
-        let Some(prepared) = self
-            .attempt
-            .as_mut()
-            .and_then(|attempt| attempt.capability.take())
-        else {
-            return true;
-        };
-        if response.status != 200 || self.ownership.install(&response.body).is_err() {
-            self.fail_uncertain_admission(
-                prepared.credential.revision,
-                Failure::protocol("invalid admission capability response"),
-            );
-            return true;
-        }
-        self.claim_prepared(prepared);
-        true
-    }
-
-    fn claim_prepared(&mut self, prepared: CapabilityRequest) {
-        let Some(attempt) = self.attempt.as_ref() else {
             return;
         };
         let generation = attempt.generation;
         let operation = self.ids.operation();
+        let credential = Credential {
+            token: self.config.token.clone(),
+            revision: self.config_credential_revision,
+        };
+        request.headers.push(admission::idempotency_header(
+            self.request_namespace,
+            generation,
+        ));
         let maximum_attempts = self.config.retry.maximum_attempts.min(
             u8::try_from(MAX_ORPHANED_CREATES.saturating_sub(self.orphaned_creates.len()))
                 .unwrap_or(u8::MAX),
         );
-        let result = self.ownership.create(
-            operation,
-            prepared.credential,
-            generation,
-            prepared.request,
-            maximum_attempts,
-        );
-        match result {
-            Ok((request, effect)) => {
-                if let Some(attempt) = self.attempt.as_mut() {
-                    attempt.stage = AttemptStage::Requesting;
-                    attempt.request = Some(request);
-                }
+        match CreateRequest::capture(operation, credential, generation, request, maximum_attempts) {
+            Ok((mut request, effect)) => {
+                request.issued_at = self.data_now;
+                self.latest_create = Some(generation);
+                attempt.stage = AttemptStage::Requesting;
+                attempt.request = Some(request);
                 self.effects.push_back(Effect::Http(effect));
+                self.update_attempt_state();
             }
-            Err(error) => self.fail_attempt(Failure {
+            Err(_) => self.fail_attempt(Failure {
                 class: FailureClass::RetryExhausted,
-                message: match error {
-                    admission::Error::SequenceExhausted => "ownership sequence space exhausted",
-                    _ => "native admission request cannot be claimed",
-                }
-                .into(),
+                message: "native admission request cannot be claimed".into(),
             }),
         }
     }
@@ -2297,19 +2174,10 @@ impl Agent {
                 response,
             } => self.http_response(operation, response),
             HttpEvent::Failed { operation, .. } => {
-                if self.quic_placement_failed(operation) {
-                    return Ok(());
-                }
                 if self.credential_http_failed(operation) {
                     return Ok(());
                 }
                 if self.remove_delete(operation) {
-                    return Ok(());
-                }
-                if self.capability_failed(
-                    operation,
-                    Failure::transient("admission capability request failed"),
-                ) {
                     return Ok(());
                 }
                 if let Some(revision) = self
@@ -2336,7 +2204,7 @@ impl Agent {
     fn handle_unavailable_attempt(&mut self, operation: OperationId) -> bool {
         if let Some(attempt) = self.attempt.as_mut()
             && let Some(request) = attempt.request.as_mut()
-            && request.is_latest_receipt(operation, &self.ownership)
+            && request.is_latest_receipt(operation, self.latest_create)
         {
             if attempt.mode != AttemptMode::Replace
                 || attempt.room.is_none()
@@ -2354,7 +2222,6 @@ impl Agent {
                     self.effects
                         .push_back(Effect::Timer(TimerEffect::Cancel { timer: retry.timer }));
                 }
-                self.ownership = admission::Ownership::default();
                 self.fail_uncertain_admission(
                     revision,
                     Failure::transient("pinned native attempt is unavailable"),
@@ -2363,10 +2230,11 @@ impl Agent {
             return true;
         }
         self.active.as_ref().is_some_and(|active| {
-            active
-                .rtc
-                .as_ref()
-                .is_some_and(|rtc| rtc.receipts.is_latest_receipt(operation, &self.ownership))
+            active.admission.as_ref().is_some_and(|rtc| {
+                rtc.receipts.as_ref().is_some_and(|receipts| {
+                    receipts.is_latest_receipt(operation, self.latest_create)
+                })
+            })
         })
     }
 
@@ -2375,16 +2243,10 @@ impl Agent {
         operation: OperationId,
         response: HttpResponse,
     ) -> Result<(), AgentError> {
-        if self.quic_placement_response(operation, &response) {
-            return Ok(());
-        }
         if self.credential_http_response(operation, &response) {
             return Ok(());
         }
         if self.remove_delete(operation) {
-            return Ok(());
-        }
-        if self.capability_response(operation, &response) {
             return Ok(());
         }
         if admission::attempt_unavailable(&response) && self.handle_unavailable_attempt(operation) {
@@ -2395,10 +2257,12 @@ impl Agent {
                 .attempt
                 .as_ref()
                 .and_then(|attempt| attempt.request.as_ref())
-                .is_some_and(|request| request.is_latest_receipt(operation, &self.ownership))
+                .is_some_and(|request| request.is_latest_receipt(operation, self.latest_create))
                 || self.active.as_ref().is_some_and(|active| {
-                    active.rtc.as_ref().is_some_and(|rtc| {
-                        rtc.receipts.is_latest_receipt(operation, &self.ownership)
+                    active.admission.as_ref().is_some_and(|rtc| {
+                        rtc.receipts.as_ref().is_some_and(|receipts| {
+                            receipts.is_latest_receipt(operation, self.latest_create)
+                        })
                     })
                 }))
         {
@@ -2424,11 +2288,10 @@ impl Agent {
             return Ok(());
         }
         if let Some(credential) = self.orphaned_creates.remove(&operation) {
-            if response.status / 100 == 2
-                && let Ok((candidate, _)) =
-                    parse_create_response(&self.config.endpoint, &response, credential)
+            if response.status == 201
+                && let Ok(resource_uri) = session_location(&self.config.endpoint, &response)
             {
-                self.emit_untracked_delete(candidate.resource_uri, candidate.credential.token);
+                self.emit_untracked_delete(resource_uri, credential.token);
             }
             return Ok(());
         }
@@ -2492,6 +2355,34 @@ impl Agent {
                 self.retry_uncertain_creation(credential_revision, failure);
             } else {
                 self.fail_uncertain_admission(credential_revision, failure);
+            }
+            return Ok(());
+        }
+        if self.quic {
+            let result = self.quic_bootstrap_response(&response, credential);
+            match result {
+                Ok(()) => {
+                    if let Some(retry) = self.retry.take() {
+                        self.effects
+                            .push_front(Effect::Timer(TimerEffect::Cancel { timer: retry.timer }));
+                    }
+                    if let Some(request) = self
+                        .attempt
+                        .as_mut()
+                        .and_then(|attempt| attempt.request.as_mut())
+                    {
+                        for operation in request.accept() {
+                            self.effects
+                                .push_front(Effect::Http(HttpEffect::Cancel { operation }));
+                        }
+                    }
+                }
+                Err(message) if message == "QUIC bootstrap expired" => {
+                    self.fail_attempt(Failure::transient(message));
+                }
+                Err(message) => {
+                    self.fail_uncertain_admission(credential_revision, Failure::protocol(message));
+                }
             }
             return Ok(());
         }
@@ -2624,7 +2515,6 @@ impl Agent {
                     {
                         match retry.target {
                             RetryTarget::Connection(mode) => self.start_attempt(mode),
-                            RetryTarget::Capability => self.acquire_capability(),
                             RetryTarget::Creation => self.retry_creation(),
                         }
                     }
@@ -3078,8 +2968,8 @@ impl Agent {
             resources.signaling_channel,
             candidate.capabilities,
         );
-        session.rtc = Some(RtcAdmission {
-            receipts: admission.into_accepted_receipts(),
+        session.admission = Some(SessionAdmission {
+            receipts: Some(admission.accepted_receipts()),
             resource_uri: candidate.resource_uri,
         });
         session.coordinates = coordinates;
@@ -3161,7 +3051,7 @@ impl Agent {
         };
         let state = match attempt.stage {
             AttemptStage::Offering => ConnectionState::CreatingOffer,
-            AttemptStage::Acquiring | AttemptStage::Requesting => ConnectionState::Joining,
+            AttemptStage::Attaching | AttemptStage::Requesting => ConnectionState::Joining,
             AttemptStage::ApplyingAnswer if !attempt.answer_applied => {
                 ConnectionState::ApplyingAnswer
             }
@@ -3191,11 +3081,8 @@ impl Agent {
             failure.class,
         );
         self.retire_attempt_transport(&mut attempt);
-        if let Some(capability) = attempt.capability.take()
-            && let Some(operation) = capability.operation
-        {
-            self.effects
-                .push_back(Effect::Http(HttpEffect::Cancel { operation }));
+        if let Some((uri, token)) = Self::take_quic_resource(&mut attempt) {
+            self.emit_untracked_delete(uri, token);
         }
         if let Some(request) = attempt.request.take() {
             self.retire_creation(request);
@@ -3282,7 +3169,6 @@ impl Agent {
         if self.retry_attempts >= self.config.retry.maximum_attempts {
             let message = match target {
                 RetryTarget::Connection(_) => "connection retry budget exhausted",
-                RetryTarget::Capability => "admission capability request retry budget exhausted",
                 RetryTarget::Creation => "native admission retry budget exhausted",
             };
             self.fail_terminal(Failure {
@@ -3723,14 +3609,11 @@ impl Agent {
             if self.retire_attempt_transport(&mut attempt) {
                 let _ = closing.generations.insert(attempt.generation);
             }
-            if let Some(capability) = attempt.capability.take()
-                && let Some(operation) = capability.operation
-            {
-                self.effects
-                    .push_back(Effect::Http(HttpEffect::Cancel { operation }));
-            }
             if let Some(request) = attempt.request.take() {
                 self.retire_creation(request);
+            }
+            if let Some((uri, token)) = Self::take_quic_resource(&mut attempt) {
+                self.track_delete(uri, token, &mut closing);
             }
             if let Some(candidate) = attempt.candidate.take() {
                 self.track_delete(
@@ -3755,7 +3638,7 @@ impl Agent {
             if closing.generations.insert(active.generation) {
                 self.close_transport(active.generation);
             }
-            if let Some(rtc) = active.rtc {
+            if let Some(rtc) = active.admission {
                 self.track_delete(rtc.resource_uri, active.credential.token, &mut closing);
             }
         }
@@ -3887,7 +3770,7 @@ impl Agent {
         }
         Ok(HttpRequest {
             method: HttpMethod::Post,
-            uri: format!("{}/api/v1/native", self.config.endpoint),
+            uri: format!("{}/api/v1/native/webrtc", self.config.endpoint),
             headers: admission_headers(&self.config.token),
             body,
         })
@@ -4110,15 +3993,18 @@ fn classify_http_failure(status: u16) -> Option<Failure> {
     })
 }
 
+fn session_location(endpoint: &str, response: &HttpResponse) -> Result<String, String> {
+    let resource_uri = unique_header(response, "Location")?
+        .ok_or_else(|| "create response is missing Location".to_string())?;
+    crate::http::resolve_location(endpoint, response.effective_uri.as_deref(), resource_uri)
+}
+
 fn parse_create_response(
     endpoint: &str,
     response: &HttpResponse,
     credential: Credential,
 ) -> Result<(Candidate, String), String> {
-    let resource_uri = unique_header(response, "Location")?
-        .ok_or_else(|| "create response is missing Location".to_string())?;
-    let resource_uri =
-        crate::http::resolve_location(endpoint, response.effective_uri.as_deref(), resource_uri)?;
+    let resource_uri = session_location(endpoint, response)?;
     const MAX_RESPONSE_BYTES: usize = 1_064_960;
     if response.body.is_empty() || response.body.len() > MAX_RESPONSE_BYTES {
         return Err("create response contains invalid JSON".to_string());

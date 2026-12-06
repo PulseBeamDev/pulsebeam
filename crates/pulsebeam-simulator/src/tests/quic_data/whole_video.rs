@@ -22,8 +22,7 @@ use pulsebeam_runtime::time::{Instant, sleep_until, timeout};
 use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 
 use super::{
-    ClientTls, DatagramAdmission, pinned_video, sim_placement, sim_quic_agent_with_placement,
-    stage_rtp_source,
+    DatagramAdmission, pinned_video, sim_placement, sim_quic_agent_with_placement, stage_rtp_source,
 };
 
 const TRACK: &str = "whole-camera";
@@ -83,22 +82,20 @@ pub(in crate::tests) async fn prove_whole_video(
     case: Capture,
     local: IpAddr,
     [source_edge, viewer_edge]: [Endpoint; 2],
-    roots: ClientTls,
     publisher_token: &str,
     viewer_token: &str,
 ) -> Result<()> {
     let (profile, codec, mime, name) = case.format();
-    let connect = |endpoint: Endpoint, token, roots| {
+    let connect = |endpoint: Endpoint, token| {
         sim_quic_agent_with_placement(
             endpoint.placement,
             local,
             endpoint.edge,
-            roots,
             token,
             sim_placement,
         )
     };
-    let mut publisher = connect(source_edge, publisher_token, roots.clone())?;
+    let mut publisher = connect(source_edge, publisher_token)?;
     publisher.configure_video_codec(TRACK, profile)?;
     publisher.command(AgentCommand::ReplaceDesired(DesiredState {
         revision: 1,
@@ -210,7 +207,7 @@ pub(in crate::tests) async fn prove_whole_video(
     };
     let receive = async {
         let id = source.publication_id();
-        let mut receiver = connect(viewer_edge, viewer_token, roots)?;
+        let mut receiver = connect(viewer_edge, viewer_token)?;
         receiver.command(AgentCommand::ReplaceDesired(DesiredState {
             revision: 1,
             video: vec![pinned_video(id.to_owned())],

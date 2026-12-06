@@ -31,15 +31,10 @@ mod regional;
 
 enum RoutingFixture<'a> {
     Direct,
-    DirectQuic(pulsebeam::node::NativeQuicTls),
-    DirectQuicPair(pulsebeam::node::NativeQuicTls),
-    StaticTransit {
-        shards: usize,
-    },
-    Regional(
-        &'a mut regional::Fixture,
-        Option<pulsebeam::node::NativeQuicTls>,
-    ),
+    DirectQuic,
+    DirectQuicPair,
+    StaticTransit { shards: usize },
+    Regional(&'a mut regional::Fixture, bool),
 }
 
 #[test]
@@ -205,7 +200,6 @@ enum QuicVideoCase {
 fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
     use crate::tests::quic_data::{
         dd_video::prove_projected_video,
-        sim_quic_tls,
         whole_video::{Endpoint, prove_whole_video},
     };
 
@@ -216,13 +210,13 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
-    let (tls, roots) = sim_quic_tls()?;
+
     let (mut sim, [publisher, viewer, client]) = provisioned_video_pair(
         seed,
         Duration::from_millis(5),
         Duration::from_secs(20),
         root.path(),
-        RoutingFixture::DirectQuicPair(tls),
+        RoutingFixture::DirectQuicPair,
     )?;
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
@@ -250,7 +244,6 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
                     capture,
                     client,
                     endpoints,
-                    roots,
                     &publish.token,
                     &receive.token,
                 ))
@@ -261,7 +254,6 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
                     graph,
                     client,
                     endpoints,
-                    roots,
                     &publish.token,
                     &receive.token,
                 ))
@@ -371,10 +363,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
     };
     use crate::tests::{
         native_state::spatial_vp9::{Check, check_viewer_isolation, receive},
-        quic_data::{
-            dd_video::{connect_publisher, replay, replay_on_feedback, replay_with_refresh},
-            sim_quic_tls,
-        },
+        quic_data::dd_video::{connect_publisher, replay, replay_on_feedback, replay_with_refresh},
     };
 
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
@@ -384,9 +373,9 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
-    let (tls, roots) = sim_quic_tls()?;
+
     let (mut sim, [ingress, egress, client], mut regional) = if routed {
-        let (sim, hosts, fixture) = regional::Fixture::cold_path(seed, root.path(), tls)?;
+        let (sim, hosts, fixture) = regional::Fixture::cold_path(seed, root.path())?;
         (sim, hosts, Some(fixture))
     } else {
         let (sim, hosts) = provisioned_video_pair(
@@ -394,11 +383,11 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
             Duration::from_millis(5),
             Duration::from_secs(run_for),
             root.path(),
-            RoutingFixture::DirectQuic(tls),
+            RoutingFixture::DirectQuic,
         )?;
         (sim, hosts, None)
     };
-    let connect = move |client, roots| async move {
+    let connect = move |client| async move {
         let key = pulsebeam_server::insecure_dev_api_key()?;
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -416,7 +405,6 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
             (ingress, 7070).into(),
             client,
             (ingress, 3478).into(),
-            roots,
             &token.token,
         )
         .await
@@ -428,7 +416,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
         let (publish, publication) = tokio::sync::oneshot::channel();
         let (viewer_lifetime, viewer_done) = tokio::sync::oneshot::channel::<()>();
         sim.client(source_client, async move {
-            let (mut publisher, source) = connect(source_client, roots).await?;
+            let (mut publisher, source) = connect(source_client).await?;
             publish
                 .send(source.publication_id().to_owned())
                 .map_err(|_| anyhow::anyhow!("VP9 viewers left before source publication"))?;
@@ -459,7 +447,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
         if let Some(fixture) = &mut regional {
             fixture.connect();
         }
-        let (mut publisher, source) = connect(client, roots).await?;
+        let (mut publisher, source) = connect(client).await?;
         let publication = source.publication_id().to_owned();
         let counter = pulsebeam::sim_metrics::routing_counter;
         let before = counter("fabric_rtp_vp9_wan_enqueued");
@@ -712,10 +700,7 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
     use crate::tests::{
         common::native::NativeHost,
         native_state::spatial_vp9::{Check, receive},
-        quic_data::{
-            dd_video::{connect_publisher, replay},
-            sim_quic_tls,
-        },
+        quic_data::dd_video::{connect_publisher, replay},
     };
 
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
@@ -725,13 +710,13 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
-    let (tls, roots) = sim_quic_tls()?;
+
     let (mut sim, [ingress, egress, client]) = provisioned_video_pair(
         seed,
         Duration::from_millis(5),
         Duration::from_secs(32),
         root.path(),
-        RoutingFixture::DirectQuic(tls),
+        RoutingFixture::DirectQuic,
     )?;
     let counter = pulsebeam::sim_metrics::routing_counter;
     let ladder_before = counter("wan_vp9_ladder_installed");
@@ -752,7 +737,6 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
             (ingress, 7070).into(),
             client,
             (ingress, 3478).into(),
-            roots,
             &token.token,
         ).await?;
         let id = source.publication_id().to_owned();
@@ -1566,13 +1550,9 @@ fn install_nodes(
             _ => None,
         };
         let quic = match &routing {
-            RoutingFixture::DirectQuicPair(tls) => Some(tls.clone()),
-            RoutingFixture::DirectQuic(tls) | RoutingFixture::Regional(_, Some(tls))
-                if index == 0 =>
-            {
-                Some(tls.clone())
-            }
-            _ => None,
+            RoutingFixture::DirectQuicPair => true,
+            RoutingFixture::DirectQuic | RoutingFixture::Regional(_, true) => index == 0,
+            _ => false,
         };
         let link_control = std::cell::RefCell::new(match &mut routing {
             RoutingFixture::Regional(fixture, _) => fixture
@@ -1617,8 +1597,8 @@ fn install_nodes(
                 if let Some(registry) = registry {
                     node = node.with_key_registry(registry);
                 }
-                if let Some(tls) = quic {
-                    node = node.with_native_quic("edge.example".into(), tls);
+                if quic {
+                    node = node.with_native_quic("edge.example".into());
                 }
                 if let Some(control) = link_control {
                     node = node.with_provisioned_link_control(control);

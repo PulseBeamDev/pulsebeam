@@ -1,9 +1,7 @@
 //! Ordered application framing above the QUIC stream.
 
-pub const MAX_ADMIT_BODY: usize = 9_274;
 pub const MAX_ADMIT_RESULT_BODY: usize = 4_197;
-pub const MAX_TOKEN: usize = 8_192;
-const MAX_LEN: usize = MAX_ADMIT_BODY + 1;
+const MAX_LEN: usize = 1 + MAX_ADMIT_RESULT_BODY;
 const MAX_STATE: usize = pulsebeam_proto::state::codec::MAX_FRAME_SIZE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,12 +19,9 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
-    Admit = 1,
     AdmitResult = 2,
     ClientState = 3,
     ServerState = 4,
-    Renew = 5,
-    RenewResult = 6,
     Close = 7,
     DataControl = 8,
     Attach = 9,
@@ -35,12 +30,9 @@ pub enum Kind {
 impl Kind {
     fn from_byte(byte: u8) -> Result<Self, Error> {
         Ok(match byte {
-            1 => Self::Admit,
             2 => Self::AdmitResult,
             3 => Self::ClientState,
             4 => Self::ServerState,
-            5 => Self::Renew,
-            6 => Self::RenewResult,
             7 => Self::Close,
             8 => Self::DataControl,
             9 => Self::Attach,
@@ -53,12 +45,9 @@ impl Kind {
         use Kind::*;
         use Phase::{Admitted, Bootstrap};
         let limits = match (self, direction, phase) {
-            (Admit, Client, Bootstrap) => 24..=MAX_ADMIT_BODY,
             (Attach, Client, Bootstrap) => 32..=32,
             (AdmitResult, Server, Bootstrap) => 1..=MAX_ADMIT_RESULT_BODY,
             (ClientState, Client, Admitted) | (ServerState, Server, Admitted) => 1..=MAX_STATE,
-            (Renew, Client, Admitted) => 11..=MAX_TOKEN.saturating_add(10),
-            (RenewResult, Server, Admitted) => 25..=25,
             (Close, _, Admitted) => 0..=0,
             (DataControl, _, Admitted) => 1..=pulsebeam_proto::state::codec::MAX_DATA_CONTROL_FRAME,
             _ => return Err(Error::PhaseOrDirection),

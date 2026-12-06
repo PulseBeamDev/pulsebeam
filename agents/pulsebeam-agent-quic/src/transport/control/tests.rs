@@ -1,26 +1,14 @@
-use std::num::NonZeroU64;
-
 use super::*;
-use crate::{data_bindings::FabricOffer, records::Admit};
 
 #[test]
 fn control_frame_reports_only_full_write_and_keeps_original_partial_deadline() {
-    let body = Admit {
-        fabric: FabricOffer::CURRENT,
-        attempt: NonZeroU64::MIN,
-        room: Some("stage"),
-        owner: "proof",
-        token: "a.b.c",
-        successor: None,
-    }
-    .encode()
-    .unwrap();
-    let encoded = frame::encode(Kind::Admit, &body, Direction::Client, Phase::Bootstrap).unwrap();
+    let body = [9; 32];
+    let encoded = frame::encode(Kind::Attach, &body, Direction::Client, Phase::Bootstrap).unwrap();
     let now = Instant::now();
     let mut client = ControlFrames::new(Direction::Client);
-    client.offer(Kind::Admit, &body, Phase::Bootstrap).unwrap();
+    client.offer(Kind::Attach, &body, Phase::Bootstrap).unwrap();
     assert_eq!(
-        client.offer(Kind::Admit, &body, Phase::Bootstrap),
+        client.offer(Kind::Attach, &body, Phase::Bootstrap),
         Err(Error::Backpressure)
     );
 
@@ -55,7 +43,7 @@ fn control_frame_reports_only_full_write_and_keeps_original_partial_deadline() {
             Ok(wire.len())
         }),
         Ok(Write::Admitted {
-            kind: Kind::Admit,
+            kind: Kind::Attach,
             at: just_before,
         })
     );
@@ -67,7 +55,7 @@ fn control_frame_reports_only_full_write_and_keeps_original_partial_deadline() {
         .push(body_bytes, Phase::Bootstrap, just_before)
         .unwrap()
         .unwrap();
-    assert_eq!(complete.kind, Kind::Admit);
+    assert_eq!(complete.kind, Kind::Attach);
     assert_eq!(complete.body, body);
     assert_eq!(server.deadline(), None);
 }

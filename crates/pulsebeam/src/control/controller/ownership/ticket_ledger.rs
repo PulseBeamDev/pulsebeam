@@ -240,6 +240,7 @@ impl<W> Work<W> {
         self.pending
     }
 
+    #[cfg(test)]
     pub(crate) fn waiters(&self) -> (waiters: usize)
         ensures waiters == self.waiters,
     {

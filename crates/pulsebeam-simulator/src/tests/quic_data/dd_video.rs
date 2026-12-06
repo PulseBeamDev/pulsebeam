@@ -22,8 +22,8 @@ use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 use crate::tests::common::provenance::{SourceEvent, stamp_event};
 
 use super::{
-    ClientTls, DatagramAdmission, pinned_video, sim_placement, sim_quic_agent,
-    sim_quic_agent_with_placement, stage_rtp_source,
+    DatagramAdmission, pinned_video, sim_placement, sim_quic_agent, sim_quic_agent_with_placement,
+    stage_rtp_source,
 };
 
 pub(in crate::tests) const TRACK: &str = "spatial-camera";
@@ -111,15 +111,14 @@ impl Graph {
 pub(super) async fn exchange(
     address: SocketAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     publisher_token: &str,
     receiver_token: &str,
     target: u32,
 ) -> Result<()> {
     let (mut publisher, source) =
-        connect_publisher(address, edge.ip(), edge, roots.clone(), publisher_token).await?;
+        connect_publisher(address, edge.ip(), edge, publisher_token).await?;
     let id = source.publication_id();
-    let mut receiver = sim_quic_agent(address, edge, roots, receiver_token)?.with_raw_rtp();
+    let mut receiver = sim_quic_agent(address, edge, receiver_token)?.with_raw_rtp();
     let mut video = pinned_video(id.to_owned());
     video.decode_target = Some(target);
     receiver.command(AgentCommand::ReplaceDesired(DesiredState {
@@ -149,7 +148,6 @@ pub(in crate::tests) async fn prove_projected_video(
     graph: Graph,
     local: std::net::IpAddr,
     [source_edge, viewer_edge]: [super::whole_video::Endpoint; 2],
-    roots: ClientTls,
     publisher_token: &str,
     viewer_token: &str,
 ) -> Result<()> {
@@ -157,7 +155,6 @@ pub(in crate::tests) async fn prove_projected_video(
         source_edge.placement,
         local,
         source_edge.edge,
-        roots.clone(),
         publisher_token,
         graph.codec(),
     )
@@ -170,7 +167,6 @@ pub(in crate::tests) async fn prove_projected_video(
         viewer_edge.placement,
         local,
         viewer_edge.edge,
-        roots,
         viewer_token,
         sim_placement,
     )?;
@@ -446,22 +442,20 @@ pub(in crate::tests) async fn connect_publisher(
     address: SocketAddr,
     local: std::net::IpAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     publisher_token: &str,
 ) -> Result<(Agent, Publication)> {
-    connect_dd_publisher(address, local, edge, roots, publisher_token, Codec::Vp9).await
+    connect_dd_publisher(address, local, edge, publisher_token, Codec::Vp9).await
 }
 
 pub(in crate::tests) async fn connect_dd_publisher(
     address: SocketAddr,
     local: std::net::IpAddr,
     edge: SocketAddr,
-    roots: ClientTls,
     publisher_token: &str,
     codec: Codec,
 ) -> Result<(Agent, Publication)> {
     let mut publisher =
-        sim_quic_agent_with_placement(address, local, edge, roots, publisher_token, sim_placement)?;
+        sim_quic_agent_with_placement(address, local, edge, publisher_token, sim_placement)?;
     match codec {
         Codec::H264 => publisher.enable_h264_dependency_descriptors(TRACK)?,
         Codec::Vp8 => publisher.enable_vp8_dependency_descriptors(TRACK)?,

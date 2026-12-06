@@ -6,7 +6,7 @@ use crate::{
     data_bindings::FabricOffer,
     frame::{self, Direction, Kind, Phase},
     quiche_driver::ConnectionDriver,
-    records::{Admit, Denial, decode_admit_result},
+    records::{Denial, decode_admit_result},
     transport::{
         APPLICATION_DATAGRAM_BYTES, Readiness,
         control::{self, ControlFrames, Read, Write},
@@ -47,22 +47,9 @@ pub struct ClientAdmission {
     deadline: Instant,
     room: Option<String>,
     fabric: FabricOffer,
-    expected_fabric: Option<FabricOffer>,
-    request_kind: Kind,
 }
 
 impl ClientAdmission {
-    pub fn new(admit: &Admit<'_>, deadline: Instant) -> Result<Self, AdmissionError> {
-        Ok(Self {
-            stage: Stage::Handshake(admit.encode().map_err(AdmissionError::Record)?),
-            deadline,
-            room: admit.room.map(str::to_owned),
-            fabric: admit.fabric,
-            expected_fabric: None,
-            request_kind: Kind::Admit,
-        })
-    }
-
     pub fn attach(
         ticket: [u8; 32],
         room: Option<String>,
@@ -74,8 +61,6 @@ impl ClientAdmission {
             deadline,
             room,
             fabric,
-            expected_fabric: Some(fabric),
-            request_kind: Kind::Attach,
         }
     }
 
@@ -114,7 +99,7 @@ impl ClientAdmission {
             }
             let mut control = ControlFrames::new(Direction::Client);
             control
-                .offer(self.request_kind, body, Phase::Bootstrap)
+                .offer(Kind::Attach, body, Phase::Bootstrap)
                 .map_err(AdmissionError::Control)?;
             stage = Stage::Writing(control);
         }
@@ -123,9 +108,9 @@ impl ClientAdmission {
                 .write(connection, now)
                 .map_err(AdmissionError::Control)?
             {
-                Write::Admitted { kind, .. } if kind == self.request_kind => {
-                    Stage::Reading(control)
-                }
+                Write::Admitted {
+                    kind: Kind::Attach, ..
+                } => Stage::Reading(control),
                 Write::Pending => Stage::Writing(control),
                 _ => return Err(AdmissionError::UnexpectedResult),
             };
@@ -141,9 +126,7 @@ impl ClientAdmission {
                         .map_err(AdmissionError::Record)?
                         .map_err(AdmissionError::Denied)?;
                     if accepted.room != self.room.as_deref()
-                        || self
-                            .expected_fabric
-                            .is_some_and(|fabric| fabric != accepted.fabric)
+                        || self.fabric != accepted.fabric
                         || self.fabric.bind(accepted.fabric, Profile::Data, 0).is_err()
                     {
                         return Err(AdmissionError::UnexpectedResult);

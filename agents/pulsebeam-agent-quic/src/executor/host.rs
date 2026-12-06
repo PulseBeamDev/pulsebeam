@@ -30,7 +30,6 @@ use crate::{
     records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
     transport::{
         self, DatagramAdmission,
-        client::ClientTls,
         framing::{SendError, SendProgress, Sender, WHOLE_CAPACITY},
     },
 };
@@ -42,7 +41,8 @@ use super::{
     udp::{OpenError, UdpAssociation},
 };
 
-const PLACEMENT_BODY_LIMIT: usize = 1_024;
+const HTTP_BODY_LIMIT: usize = 2048;
+const HTTP_IN_FLIGHT: usize = 64;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const EFFECTS_PER_TURN: usize = 32;
 const RTP_HEADER: usize = 12;
@@ -53,7 +53,7 @@ type DialResult = Result<Box<UdpAssociation>, QuicEvent>;
 
 #[cfg(feature = "sim")]
 struct SimServices {
-    placement: Box<dyn Fn(HttpRequest) -> Work<Option<HttpResponse>>>,
+    http: Box<dyn Fn(HttpRequest) -> Work<Option<HttpResponse>>>,
     authority: String,
     address: IpAddr,
 }
@@ -199,10 +199,9 @@ struct MediaSender {
 pub struct Agent {
     core: CoreAgent,
     http: reqwest::Client,
-    tls: ClientTls,
     local: IpAddr,
     clock_origin: Instant,
-    request: Option<(OperationId, Work<HttpEvent>)>,
+    requests: BTreeMap<OperationId, Work<HttpEvent>>,
     dialing: Option<(Generation, Work<DialResult>)>,
     sockets: [Option<Box<UdpAssociation>>; 2],
     media_senders: BTreeMap<(MediaKind, String), MediaSender>,
@@ -226,16 +225,16 @@ struct RawRtp {
 }
 
 impl Agent {
-    pub fn new(config: AgentConfig, local: IpAddr, tls: ClientTls) -> Result<Self, Error> {
-        let core = CoreAgent::new_quic(config).map_err(Error::Core)?;
-        let http = Self::placement_client().build().map_err(Error::Http)?;
+    pub fn new(config: AgentConfig, local: IpAddr) -> Result<Self, Error> {
+        let core = CoreAgent::new_quic(config, FabricOffer::CURRENT.with_data_record_dd().encode())
+            .map_err(Error::Core)?;
+        let http = Self::http_client().build().map_err(Error::Http)?;
         Ok(Self {
             core,
             http,
-            tls,
             local,
             clock_origin: Instant::now(),
-            request: None,
+            requests: BTreeMap::new(),
             dialing: None,
             sockets: [None, None],
             media_senders: BTreeMap::new(),
@@ -415,18 +414,17 @@ impl Agent {
             .flatten()
     }
 
-    fn placement_client() -> reqwest::ClientBuilder {
+    fn http_client() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
-            .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(HTTP_TIMEOUT)
     }
 
-    /// Add a trust anchor for the configured HTTPS placement origin. Normal
+    /// Add a trust anchor for the configured HTTPS signaling origin. Normal
     /// certificate and hostname verification still applies.
-    pub fn with_placement_root(mut self, root_der: &[u8]) -> Result<Self, Error> {
+    pub fn with_https_root(mut self, root_der: &[u8]) -> Result<Self, Error> {
         let root = reqwest::Certificate::from_der(root_der).map_err(Error::Http)?;
-        self.http = Self::placement_client()
+        self.http = Self::http_client()
             .add_root_certificate(root)
             .build()
             .map_err(Error::Http)?;
@@ -438,18 +436,13 @@ impl Agent {
     }
 
     #[cfg(feature = "sim")]
-    pub fn with_sim_services<F, Fut>(
-        mut self,
-        authority: String,
-        address: IpAddr,
-        placement: F,
-    ) -> Self
+    pub fn with_sim_services<F, Fut>(mut self, authority: String, address: IpAddr, http: F) -> Self
     where
         F: Fn(HttpRequest) -> Fut + 'static,
         Fut: Future<Output = Option<HttpResponse>> + 'static,
     {
         self.sim = Some(SimServices {
-            placement: Box::new(move |request| Box::pin(placement(request))),
+            http: Box::new(move |request| Box::pin(http(request))),
             authority,
             address,
         });
@@ -1357,13 +1350,13 @@ impl Agent {
             .map_err(Error::Core)
     }
 
-    fn request_placement(&self, request: HttpRequest) -> Work<Option<HttpResponse>> {
+    fn request_http(&self, request: HttpRequest) -> Work<Option<HttpResponse>> {
         #[cfg(feature = "sim")]
         if let Some(sim) = &self.sim {
-            return (sim.placement)(request);
+            return (sim.http)(request);
         }
         let client = self.http.clone();
-        Box::pin(async move { execute_placement(&client, request).await })
+        Box::pin(async move { execute_http(&client, request).await })
     }
 
     fn execute(&mut self, effect: Effect) -> Result<(), Error> {
@@ -1371,11 +1364,11 @@ impl Agent {
             Effect::Http(HttpEffect::Request {
                 operation, request, ..
             }) => {
-                if self.request.is_some() {
+                if self.requests.len() >= HTTP_IN_FLIGHT || self.requests.contains_key(&operation) {
                     return Err(Error::Capacity);
                 }
-                let response = self.request_placement(request);
-                self.request = Some((
+                let response = self.request_http(request);
+                self.requests.insert(
                     operation,
                     Box::pin(async move {
                         match response.await {
@@ -1385,20 +1378,14 @@ impl Agent {
                             },
                             None => HttpEvent::Failed {
                                 operation,
-                                message: "HTTPS placement failed".into(),
+                                message: "HTTPS signaling failed".into(),
                             },
                         }
                     }),
-                ));
+                );
             }
             Effect::Http(HttpEffect::Cancel { operation }) => {
-                if self
-                    .request
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == operation)
-                {
-                    self.request = None;
-                }
+                self.requests.remove(&operation);
             }
             Effect::Timer(TimerEffect::Schedule { timer, after }) => {
                 let now = Instant::now();
@@ -1413,14 +1400,12 @@ impl Agent {
                     return Err(Error::Capacity);
                 }
                 let generation = admit.generation;
-                let tls = self.tls.clone();
                 let local = self.local;
                 let origin = self.clock_origin;
                 #[cfg(feature = "sim")]
                 let sim_address = self.sim.as_ref().map(|sim| {
-                    (sim.authority == admit.placement.host
-                        && sim.address.is_ipv4() == local.is_ipv4())
-                    .then_some(sim.address)
+                    (sim.authority == admit.host && sim.address.is_ipv4() == local.is_ipv4())
+                        .then_some(sim.address)
                 });
                 #[cfg(not(feature = "sim"))]
                 let sim_address: Option<Option<IpAddr>> = None;
@@ -1437,17 +1422,14 @@ impl Agent {
                             let remote = if let Some(sim_address) = sim_address {
                                 sim_address.ok_or_else(unavailable)?
                             } else {
-                                tokio::net::lookup_host((
-                                    admit.placement.host.as_str(),
-                                    admit.placement.port.get(),
-                                ))
-                                .await
-                                .map_err(|_| unavailable())?
-                                .find(|address| address.is_ipv4() == local.is_ipv4())
-                                .ok_or_else(unavailable)?
-                                .ip()
+                                tokio::net::lookup_host((admit.host.as_str(), admit.port.get()))
+                                    .await
+                                    .map_err(|_| unavailable())?
+                                    .find(|address| address.is_ipv4() == local.is_ipv4())
+                                    .ok_or_else(unavailable)?
+                                    .ip()
                             };
-                            UdpAssociation::connect(origin.into_std(), local, remote, tls, admit)
+                            UdpAssociation::connect(origin.into_std(), local, remote, admit)
                                 .await
                                 .map(Box::new)
                                 .map_err(|error| match error {
@@ -1509,12 +1491,7 @@ impl Agent {
                     }))?;
                 }
             }
-            Effect::Quic(effect @ (QuicEffect::SendControl { .. } | QuicEffect::Renew(_))) => {
-                let generation = match &effect {
-                    QuicEffect::SendControl { generation, .. } => *generation,
-                    QuicEffect::Renew(renew) => renew.generation,
-                    _ => return Err(Error::UnexpectedEffect),
-                };
+            Effect::Quic(effect @ QuicEffect::SendControl { generation, .. }) => {
                 if let Some(slot) = self.sockets.iter_mut().find(|socket| {
                     socket
                         .as_ref()
@@ -1574,7 +1551,7 @@ impl Agent {
         };
         let [first, second] = &mut self.sockets;
         let input = tokio::select! {
-            http = work(&mut self.request) => Input::Http(http),
+            http = http_work(&mut self.requests) => Input::Http(http),
             dial = work(&mut self.dialing) => Input::Dial(dial),
             timer = timer => Input::Timer(timer),
             () = media => Input::TimedMedia,
@@ -1582,8 +1559,8 @@ impl Agent {
             event = socket_turn(second, &self.core, retry_payload_turn) => Input::Socket(event),
         };
         match input {
-            Input::Http(event) => {
-                self.request = None;
+            Input::Http((operation, event)) => {
+                self.requests.remove(&operation);
                 self.accept(HostEvent::Http(event))?;
             }
             Input::Dial(result) => {
@@ -1621,7 +1598,7 @@ fn media_send_error(error: SendError) -> SendPacketError {
 }
 
 enum Input {
-    Http(HttpEvent),
+    Http((OperationId, HttpEvent)),
     Dial(DialResult),
     Timer(TimerId),
     TimedMedia,
@@ -1710,30 +1687,55 @@ async fn socket_turn(
     event
 }
 
-async fn execute_placement(http: &reqwest::Client, request: HttpRequest) -> Option<HttpResponse> {
-    if request.method != HttpMethod::Post {
-        return None;
-    }
-    let mut outgoing = http.post(request.uri).body(request.body);
+async fn http_work(
+    requests: &mut BTreeMap<OperationId, Work<HttpEvent>>,
+) -> (OperationId, HttpEvent) {
+    std::future::poll_fn(|cx| {
+        for (&operation, request) in requests.iter_mut() {
+            if let std::task::Poll::Ready(event) = request.as_mut().poll(cx) {
+                return std::task::Poll::Ready((operation, event));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+async fn execute_http(http: &reqwest::Client, request: HttpRequest) -> Option<HttpResponse> {
+    let method = match request.method {
+        HttpMethod::Post => reqwest::Method::POST,
+        HttpMethod::Patch => reqwest::Method::PATCH,
+        HttpMethod::Delete => reqwest::Method::DELETE,
+    };
+    let mut outgoing = http.request(method, request.uri).body(request.body);
     for header in request.headers {
         outgoing = outgoing.header(header.name, header.value);
     }
     let mut response = outgoing.send().await.ok()?;
     let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some(pulsebeam_agent_core::HttpHeader {
+                name: name.as_str().into(),
+                value: value.to_str().ok()?.into(),
+            })
+        })
+        .collect();
+    let effective_uri = Some(response.url().to_string());
     let mut body = Vec::new();
-    if status == 200 {
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if body.len().saturating_add(chunk.len()) > PLACEMENT_BODY_LIMIT {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > HTTP_BODY_LIMIT {
+            return None;
         }
+        body.extend_from_slice(&chunk);
     }
     Some(HttpResponse {
-        effective_uri: None,
+        effective_uri,
         status,
         body,
-        headers: Vec::new(),
+        headers,
     })
 }
 

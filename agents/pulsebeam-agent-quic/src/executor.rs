@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     net::SocketAddr,
-    num::{NonZeroU16, NonZeroU64},
+    num::NonZeroU16,
     time::{Duration, Instant},
 };
 
@@ -25,10 +25,7 @@ use crate::{
     data_bindings::FabricOffer,
     frame::{Kind, Phase},
     quiche_driver::ConnectionDriver,
-    records::{
-        Admit, Datagram, DatagramKind, Denial, PictureLossIndication, Renew, RenewResult,
-        RtcpSenderReport,
-    },
+    records::{Datagram, DatagramKind, Denial, PictureLossIndication, RtcpSenderReport},
     transport::{
         DatagramAdmission, NativeDatagram,
         client::{
@@ -70,7 +67,6 @@ impl From<QuicEvent> for Event {
     }
 }
 
-const RENEW_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -166,7 +162,6 @@ enum Stage {
     Active {
         control: ControlFrames,
         pending: Option<PendingControl>,
-        renewal: Option<PendingRenewal>,
         peer_fabric: crate::data_bindings::FabricOffer,
     },
     Closing(Instant),
@@ -179,23 +174,10 @@ struct PendingControl {
     payload: Option<Vec<u8>>,
 }
 
-struct PendingRenewal {
-    operation: OperationId,
-    deadline: Instant,
-    frame: RenewalFrame,
-}
-
-enum RenewalFrame {
-    Queued(Vec<u8>),
-    Writing,
-    AwaitingResult,
-}
-
 impl Association {
     pub fn connect(
         clock_origin: Instant,
         now: Instant,
-        tls: &ClientTls,
         local: SocketAddr,
         resolved: SocketAddr,
         admit: QuicAdmit,
@@ -205,37 +187,24 @@ impl Association {
             generation,
             failure,
         };
-        let expired = || failed(transient("QUIC placement expired"));
+        let expired = || failed(transient("QUIC bootstrap expired"));
         let deadline = clock_origin
             .checked_add(admit.deadline)
             .ok_or_else(expired)?;
         if now >= deadline {
             return Err(expired());
         }
-        let attempt = NonZeroU64::new(generation.get())
-            .ok_or_else(|| failed(protocol("invalid QUIC generation")))?;
-        let admission = ClientAdmission::new(
-            &Admit {
-                fabric: FabricOffer::CURRENT.with_data_record_dd(),
-                attempt,
-                room: admit.room.as_deref(),
-                owner: &admit.placement.owner,
-                token: &admit.token,
-                successor: admit.successor.as_deref(),
-            },
+        let admission = ClientAdmission::attach(
+            admit.attach_ticket,
+            admit.room,
+            FabricOffer::decode(admit.fabric),
             deadline,
-        )
-        .map_err(|_| failed(protocol("invalid QUIC admission")))?;
-        let address = SocketAddr::new(resolved.ip(), admit.placement.port.get());
-        let transport = ClientTransport::connect(
-            now,
-            tls,
-            local,
-            address,
-            &admit.placement.host,
-            admit.placement.initial_dcid,
-        )
-        .map_err(|_| failed(transient("could not start QUIC transport")))?;
+        );
+        let address = SocketAddr::new(resolved.ip(), admit.port.get());
+        let tls = ClientTls::from_leaf_pin(admit.leaf_sha256);
+        let transport =
+            ClientTransport::connect(now, &tls, local, address, &admit.host, admit.initial_dcid)
+                .map_err(|_| failed(transient("could not start QUIC transport")))?;
         Ok(Self {
             generation,
             transport,
@@ -371,28 +340,6 @@ impl Association {
                 }
                 Ok(())
             }
-            QuicEffect::Renew(effect) if effect.generation == self.generation => {
-                let Stage::Active { renewal, .. } = &mut self.stage else {
-                    return Err(SubmitError::NotAdmitted);
-                };
-                if renewal.is_some() {
-                    return Err(SubmitError::Control(control::Error::Backpressure));
-                }
-                let revision =
-                    NonZeroU64::new(effect.operation.get()).ok_or(SubmitError::NotAdmitted)?;
-                let body = Renew {
-                    revision,
-                    token: &effect.token,
-                }
-                .encode()
-                .map_err(|error| SubmitError::Control(control::Error::Frame(error)))?;
-                *renewal = Some(PendingRenewal {
-                    operation: effect.operation,
-                    deadline: now.checked_add(RENEW_TIMEOUT).unwrap_or(now),
-                    frame: RenewalFrame::Queued(body),
-                });
-                Ok(())
-            }
             _ => Err(SubmitError::Stale),
         }
     }
@@ -421,13 +368,7 @@ impl Association {
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
         let application = match &self.stage {
             Stage::Admitting(admission) => Some(admission.deadline()),
-            Stage::Active {
-                control, renewal, ..
-            } => control
-                .deadline()
-                .into_iter()
-                .chain(renewal.as_ref().map(|renewal| renewal.deadline))
-                .min(),
+            Stage::Active { control, .. } => control.deadline(),
             Stage::Closing(deadline) => Some(*deadline),
             Stage::Finished => None,
         };
@@ -457,7 +398,6 @@ impl Association {
                     self.stage = Stage::Active {
                         control,
                         pending: None,
-                        renewal: None,
                         peer_fabric: accepted.fabric,
                     };
                     return Some(Event::Core(QuicEvent::Accepted {
@@ -497,11 +437,8 @@ impl Association {
                 }
             },
             Stage::Active {
-                control,
-                pending,
-                renewal,
-                ..
-            } => match poll_active(generation, connection, control, pending, renewal, now) {
+                control, pending, ..
+            } => match poll_active(generation, connection, control, pending, now) {
                 Ok(Some(event)) => return Some(event.into()),
                 Ok(None) => {
                     if let Some(event) = self.poll_data_send(now) {
@@ -795,20 +732,13 @@ fn poll_active(
     connection: &mut ConnectionDriver<OutputAuthority>,
     control: &mut ControlFrames,
     pending: &mut Option<PendingControl>,
-    renewal: &mut Option<PendingRenewal>,
     now: Instant,
 ) -> Result<Option<QuicEvent>, Failure> {
     if connection.is_closing() {
         return Err(transient("QUIC association closed"));
     }
-    if renewal.as_ref().is_some_and(|value| now >= value.deadline) {
-        return Err(transient("QUIC renewal outcome timed out"));
-    }
     let write_error = |_| transient("QUIC control send failed");
-    let writing_renewal = renewal
-        .as_ref()
-        .is_some_and(|value| matches!(value.frame, RenewalFrame::Writing));
-    if !writing_renewal && let Some(value) = pending.as_mut() {
+    if let Some(value) = pending.as_mut() {
         if let Some(payload) = value.payload.take() {
             control
                 .offer(value.kind, &payload, Phase::Admitted)
@@ -830,23 +760,6 @@ fn poll_active(
                 operation: value.operation,
             }));
         }
-    } else if let Some(value) = renewal.as_mut() {
-        if let RenewalFrame::Queued(payload) = &value.frame {
-            control
-                .offer(Kind::Renew, payload, Phase::Admitted)
-                .map_err(write_error)?;
-            value.frame = RenewalFrame::Writing;
-        }
-        if matches!(value.frame, RenewalFrame::Writing)
-            && matches!(
-                control
-                    .write_authorized(connection, now, Some(OutputAuthority::Control))
-                    .map_err(write_error)?,
-                Write::Admitted { .. }
-            )
-        {
-            value.frame = RenewalFrame::AwaitingResult;
-        }
     }
     let read = control
         .read(connection, Phase::Admitted, now)
@@ -857,21 +770,6 @@ fn poll_active(
             Ok(Some(QuicEvent::Control {
                 generation,
                 payload: frame.body,
-            }))
-        }
-        Read::Frame(frame) if frame.kind == Kind::RenewResult => {
-            let result = RenewResult::decode(&frame.body)
-                .map_err(|_| protocol("invalid QUIC renewal result"))?;
-            let Some(value) = renewal.take().filter(|value| {
-                matches!(value.frame, RenewalFrame::AwaitingResult)
-                    && value.operation.get() == result.request.get()
-            }) else {
-                return Err(protocol("uncorrelated QUIC renewal result"));
-            };
-            Ok(Some(QuicEvent::Renewed {
-                generation,
-                operation: value.operation,
-                revision: result.accepted.map(|lease| lease.revision.get()),
             }))
         }
         Read::Frame(frame) if frame.kind == Kind::Close => {
@@ -899,29 +797,58 @@ fn protocol(message: &'static str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pulsebeam_agent_core::{
-        Agent, AgentCommand, AgentConfig, Effect, HostEvent, HttpEffect, HttpEvent, HttpResponse,
-    };
+    use pulsebeam_agent_core::{Agent, AgentConfig};
 
     pub(super) fn dial_effect() -> QuicAdmit {
-        dial().1
+        dial([0; 32]).1
     }
 
-    fn dial() -> (Agent, QuicAdmit) {
-        let mut agent = Agent::new_quic(AgentConfig {
-            endpoint: "https://api.example".into(),
-            token: "token".into(),
-            retry: Default::default(),
-            log_level: Default::default(),
-        })
+    pub(super) fn dial(pin: [u8; 32]) -> (Agent, QuicAdmit) {
+        use pulsebeam_agent_core::{
+            AgentCommand, Effect, HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpResponse,
+        };
+        let fabric = FabricOffer::CURRENT
+            .select(FabricOffer::CURRENT)
+            .unwrap()
+            .encode();
+        let mut agent = Agent::new_quic(
+            AgentConfig {
+                endpoint: "https://api.example".into(),
+                token: "token".into(),
+                retry: Default::default(),
+                log_level: Default::default(),
+            },
+            fabric,
+        )
         .unwrap();
         agent.command(AgentCommand::Connect).unwrap();
         let Some(Effect::Http(HttpEffect::Request { operation, .. })) = agent.next_effect() else {
-            panic!("placement request")
+            panic!("bootstrap request")
         };
-        agent.handle(HostEvent::Http(HttpEvent::Response { operation, response: HttpResponse {
-            effective_uri: None, status: 200, headers: vec![], body: br#"{"profile":"pulsebeam-rt-v1","authority":{"host":"edge.example","port":4443},"owner":"owner","initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","valid_for_ms":1000}"#.to_vec(),
-        } })).unwrap();
+        agent
+            .handle(HostEvent::Http(HttpEvent::Response {
+                operation,
+                response: HttpResponse {
+                    effective_uri: None,
+                    status: 201,
+                    headers: vec![HttpHeader {
+                        name: "Location".into(),
+                        value: "/api/v1/native/conn_00000000001R010000000000004".into(),
+                    }],
+                    body: serde_json::to_vec(&pulsebeam_proto::native_quic::Bootstrap {
+                        profile: pulsebeam_proto::native_quic::PROFILE.into(),
+                        host: "edge.example".into(),
+                        port: 4443,
+                        valid_for_ms: 1000,
+                        initial_dcid: [0; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
+                        leaf_sha256: pin,
+                        attach_ticket: [19; 32],
+                        fabric,
+                    })
+                    .unwrap(),
+                },
+            }))
+            .unwrap();
         let Some(Effect::Quic(QuicEffect::Admit(admit))) = agent.next_effect() else {
             panic!("dial effect")
         };
@@ -932,16 +859,14 @@ mod tests {
     mod portable;
 
     #[test]
-    fn expired_placement_does_not_start_transport() {
+    fn expired_bootstrap_does_not_start_transport() {
         let admit = dial_effect();
         let now = Instant::now();
         let elapsed = now.checked_add(admit.deadline).unwrap();
-        let config = ClientTls::from_der(std::iter::empty::<&[u8]>()).unwrap();
         let generation = admit.generation;
         let result = Association::connect(
             now,
             elapsed,
-            &config,
             "127.0.0.1:4444".parse().unwrap(),
             "127.0.0.1:4443".parse().unwrap(),
             admit,

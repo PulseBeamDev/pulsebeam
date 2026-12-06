@@ -23,7 +23,7 @@ use pulsebeam_agent_quic::{
         Opus, Packet, PacketBudget,
         units::{Access, Codec, Event},
     },
-    transport::{self, DatagramAdmission, client::ClientTls},
+    transport::DatagramAdmission,
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
@@ -125,7 +125,6 @@ impl VideoFixture {
 }
 
 pub(super) struct Tls {
-    pub(super) quic: transport::ServerTls,
     pub(super) https: TlsAcceptor,
     pub(super) certificate: CertificateDer<'static>,
 }
@@ -140,8 +139,6 @@ pub(super) fn tls() -> Result<Tls> {
     let identity = rcgen::generate_simple_self_signed(vec![AUTHORITY.into(), "127.0.0.1".into()])?;
     let certificate = identity.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
-    let quic =
-        transport::ServerTls::from_der([&certificate], &identity.signing_key.serialize_der())?;
     let https = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -149,7 +146,6 @@ pub(super) fn tls() -> Result<Tls> {
     .with_no_client_auth()
     .with_single_cert(vec![certificate.clone()], key.into())?;
     Ok(Tls {
-        quic,
         https: TlsAcceptor::from(Arc::new(https)),
         certificate,
     })
@@ -369,10 +365,9 @@ pub(super) async fn witness(
     rtc_probe: impl AsyncFn(&'static [u8]) -> Result<()>,
 ) -> Result<()> {
     let local = Ipv4Addr::LOCALHOST.into();
-    let roots = ClientTls::from_der([&certificate])?;
     let make = |name| -> Result<Agent> {
-        Agent::new(config(endpoint, name)?.session, local, roots.clone())
-            .and_then(|agent| agent.with_placement_root(certificate.as_ref()))
+        Agent::new(config(endpoint, name)?.session, local)
+            .and_then(|agent| agent.with_https_root(certificate.as_ref()))
             .map_err(|error| anyhow!("production Agent setup: {error:?}"))
     };
     let mut publisher = make("quic-source")?;

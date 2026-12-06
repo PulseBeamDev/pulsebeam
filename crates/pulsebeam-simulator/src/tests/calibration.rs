@@ -40,8 +40,8 @@ struct HttpWitness {
 }
 impl AsyncHttpClient for HttpWitness {
     fn execute(&self, request: HttpRequest) -> HttpResult<'_> {
-        let admission =
-            request.method() == http::Method::POST && request.uri().path() == "/api/v1/native";
+        let admission = request.method() == http::Method::POST
+            && request.uri().path() == "/api/v1/native/webrtc";
         let uri = request.uri().to_string();
         Box::pin(async move {
             let response = self.inner.execute(request).await?;

@@ -1,12 +1,8 @@
 use std::num::NonZeroU64;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
-use pulsebeam_agent_quic::{
-    data_bindings::FabricOffer,
-    records::{Admit, Denial},
-};
-use pulsebeam_core::auth::authenticate_participant_token;
-use pulsebeam_core::identity::{ConnectionId, RoomId};
+use pulsebeam_agent_quic::{data_bindings::FabricOffer, records::Denial};
+use pulsebeam_core::identity::{ConnectionId, ParticipantId};
 use pulsebeam_proto::native_quic;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use rand::Rng;
@@ -15,7 +11,7 @@ use sha3::{Digest, Sha3_256};
 use super::{
     AdmissionProjection, AttemptKey, AuthorizationLease, ControllerActor, ControllerError,
     MaterializationReply, OwnedAdmissionError, OwnedPreparation, OwnedReply, ParticipantState,
-    PendingMaterialization, RequiredAction, SignalingProtocol, ownership, quic_placement,
+    PendingMaterialization, RequiredAction, SignalingProtocol, ownership,
 };
 use crate::{
     control::{
@@ -52,18 +48,25 @@ pub(super) fn denial(error: &OwnedAdmissionError) -> Denial {
 /// An authenticated admission candidate, not authorization to attach to any
 /// transport. Only the controller's ownership transaction may commit it.
 /// Never derive Debug: the successor proof is a credential.
-pub(super) struct Redeem<'a> {
-    pub(super) target: quic_placement::Target,
+const VALID_FOR_MS: u32 = 10_000;
+
+struct Target {
+    scope: ConnectionScope,
+    participant: ParticipantId,
+    shard: ShardId,
+}
+
+pub(super) struct Redeem {
+    target: Target,
     pub(super) connection: ConnectionId,
     pub(super) partition: Option<usize>,
     pub(super) lease: AuthorizationLease,
     pub(super) proof: ownership::Proof,
     pub(super) sequence: NonZeroU64,
     pub(super) binding: ownership::RequestBinding,
-    pub(super) successor_receipt: Option<std::borrow::Cow<'a, [u8]>>,
+    pub(super) successor_receipt: Option<Vec<u8>>,
     fabric: FabricOffer,
-    server_fabric: FabricOffer,
-    bootstrap_deadline: Option<Instant>,
+    bootstrap_deadline: Instant,
 }
 
 pub(crate) struct Create {
@@ -169,9 +172,7 @@ impl ControllerActor {
         let remaining = lease
             .deadline()
             .saturating_duration_since(now)
-            .min(Duration::from_millis(u64::from(
-                quic_placement::VALID_FOR_MS,
-            )));
+            .min(Duration::from_millis(u64::from(VALID_FOR_MS)));
         let valid_for_ms = u32::try_from(remaining.as_millis())
             .map_err(|_| ControllerError::ServiceUnavailable)?;
         if valid_for_ms == 0 {
@@ -227,14 +228,9 @@ impl ControllerActor {
             return;
         };
         let now = Instant::now();
-        use pulsebeam_agent_quic::transport::server::Bootstrap;
-        let result = match &bootstrap {
-            Bootstrap::Attach { initial, ticket } => {
-                self.preflight_quic_bootstrap(shard, *initial, ticket, now)
-            }
-            Bootstrap::Legacy(body) => self.preflight_quic_redeem(shard, body, wall_now, now),
-        }
-        .and_then(|redeem| self.begin_quic_redeem(association, redeem, wall_now, now));
+        let result = self
+            .preflight_quic_bootstrap(shard, bootstrap.initial, &bootstrap.ticket, now)
+            .and_then(|redeem| self.begin_quic_redeem(association, redeem, wall_now, now));
         match result {
             Ok(OwnedPreparation::Start(_, pending)) => {
                 self.start_materialization(RequiredAction::Materialize {
@@ -255,7 +251,7 @@ impl ControllerActor {
     fn begin_quic_redeem(
         &mut self,
         association: NonZeroU64,
-        redeem: Redeem<'_>,
+        redeem: Redeem,
         wall_now: SystemTime,
         now: Instant,
     ) -> Result<OwnedPreparation, Denial> {
@@ -269,7 +265,6 @@ impl ControllerActor {
             binding,
             successor_receipt,
             fabric,
-            server_fabric,
             bootstrap_deadline,
         } = redeem;
         let shard = target.shard;
@@ -291,7 +286,7 @@ impl ControllerActor {
                     proof,
                     sequence,
                     binding,
-                    successor_receipt: successor_receipt.map(std::borrow::Cow::into_owned),
+                    successor_receipt,
                 },
                 wall_now,
                 |actor, mut state| {
@@ -320,30 +315,23 @@ impl ControllerActor {
                             authorization.permissions().clone(),
                         )
                         .map_err(|_| ControllerError::AuthorizationRejected)?;
-                    if bootstrap_deadline.is_some() {
-                        if let (Some(room), Some(slot)) = (target.scope.joined_room(), partition) {
-                            if actor.core.registry.partition_reserved(
-                                room,
-                                target.participant,
-                                connection,
-                                shard,
-                                slot,
-                            ) {
-                                return Err(ControllerError::Superseded);
-                            }
-                            actor.core.registry.reserve_partition(
-                                room,
-                                target.participant,
-                                connection,
-                                shard,
-                                slot,
-                            );
+                    if let (Some(room), Some(slot)) = (target.scope.joined_room(), partition) {
+                        if actor.core.registry.partition_reserved(
+                            room,
+                            target.participant,
+                            connection,
+                            shard,
+                            slot,
+                        ) {
+                            return Err(ControllerError::Superseded);
                         }
-                    } else {
-                        let _ = actor
-                            .quic_placements
-                            .take(proof)
-                            .ok_or(ControllerError::ServiceUnavailable)?;
+                        actor.core.registry.reserve_partition(
+                            room,
+                            target.participant,
+                            connection,
+                            shard,
+                            slot,
+                        );
                     }
                     let transport = actor.core.reserve_transport(shard, now);
                     let (ack_tx, ack_rx) = oneshot::channel();
@@ -375,15 +363,13 @@ impl ControllerActor {
                         answer: String::new(),
                         whep_bindings: Default::default(),
                         owned: None,
-                        bootstrap_deadline,
+                        bootstrap_deadline: Some(bootstrap_deadline),
                     })
                 },
-                &AdmissionProjection::Quic(server_fabric),
+                &AdmissionProjection::Quic(fabric),
             )
             .map_err(|error| denial(&error))?;
-        if bootstrap_deadline.is_some()
-            && let OwnedPreparation::Start(ticket, _) = &prepared
-        {
+        if let OwnedPreparation::Start(ticket, _) = &prepared {
             self.ownership.claim_bootstrap(ticket);
         }
         Ok(prepared)
@@ -395,7 +381,7 @@ impl ControllerActor {
         initial: ownership::InitialCid,
         secret: &[u8; native_quic::ATTACH_BYTES],
         now: Instant,
-    ) -> Result<Redeem<'static>, Denial> {
+    ) -> Result<Redeem, Denial> {
         let (ticket, binding, facts) = self
             .ownership
             .authenticate_bootstrap(initial, Sha3_256::digest(secret).into(), now)
@@ -414,7 +400,7 @@ impl ControllerActor {
             return Err(Denial::Placement);
         }
         Ok(Redeem {
-            target: quic_placement::Target {
+            target: Target {
                 scope,
                 participant,
                 shard,
@@ -425,67 +411,9 @@ impl ControllerActor {
             proof: ticket.proof,
             sequence: ticket.sequence,
             binding,
-            successor_receipt: facts.successor.map(std::borrow::Cow::Owned),
+            successor_receipt: facts.successor,
             fabric: facts.fabric,
-            server_fabric: facts.fabric,
-            bootstrap_deadline: Some(facts.deadline),
-        })
-    }
-
-    pub(super) fn preflight_quic_redeem<'a>(
-        &self,
-        shard: ShardId,
-        body: &'a [u8],
-        wall_now: SystemTime,
-        now: Instant,
-    ) -> Result<Redeem<'a>, Denial> {
-        let admit = Admit::decode(body).map_err(|_| Denial::Denied)?;
-        let time = wall_now
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Denial::Denied)?;
-        let registry = self.key_registry.as_ref().ok_or(Denial::Denied)?;
-        let principal = authenticate_participant_token(registry, admit.token, time.as_secs())
-            .map_err(|_| Denial::Denied)?;
-        let room = admit
-            .room
-            .map(RoomId::new)
-            .transpose()
-            .map_err(|_| Denial::Denied)?;
-        let authorization = principal
-            .authorize_presence(room)
-            .map_err(|_| Denial::Denied)?;
-        let proof = ownership::Proof::parse(admit.owner).map_err(|_| Denial::Denied)?;
-        let target = quic_placement::Target {
-            scope: ConnectionScope {
-                project: authorization.project_id,
-                room,
-            },
-            participant: authorization.participant_id,
-            shard,
-        };
-        let placement = self
-            .quic_placements
-            .get(proof, target, &self.core.registry, now)
-            .ok_or(Denial::Placement)?;
-        if placement.successor.as_deref() != admit.successor {
-            return Err(Denial::Placement);
-        }
-        let lease = AuthorizationLease::from_verified(authorization, wall_now, now)
-            .map_err(|_| Denial::Denied)?;
-        lease.native_expiry().map_err(|_| Denial::Denied)?;
-        let binding = ownership::RequestBinding::for_quic(body).map_err(|_| Denial::Denied)?;
-        Ok(Redeem {
-            target,
-            connection: placement.connection,
-            partition: placement.partition,
-            lease,
-            proof,
-            sequence: admit.attempt,
-            binding,
-            successor_receipt: admit.successor.map(std::borrow::Cow::Borrowed),
-            fabric: admit.fabric,
-            server_fabric: FabricOffer::CURRENT.with_data_record_dd(),
-            bootstrap_deadline: None,
+            bootstrap_deadline: facts.deadline,
         })
     }
 }

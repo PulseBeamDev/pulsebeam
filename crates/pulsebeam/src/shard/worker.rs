@@ -267,18 +267,9 @@ impl NativeDatagram {
     }
 }
 
-pub(crate) struct RenewalToken(pub(crate) String);
-
-impl std::fmt::Debug for RenewalToken {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("[REDACTED]")
-    }
-}
-
 pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
 
-/// Runtime facts observed by a shard. The controller converts these facts into
-/// canonical state and publishes the resulting execution image.
+/// Runtime facts observed by a shard and consumed by the controller.
 #[derive(Debug)]
 pub(crate) enum ShardEvent {
     LocalFabricRtpSourceReady {
@@ -302,11 +293,6 @@ pub(crate) enum ShardEvent {
     ParticipantClosed {
         participant: ParticipantId,
         connection_id: crate::entity::ConnectionId,
-    },
-    RenewAuthorization {
-        participant: ParticipantId,
-        connection_id: crate::entity::ConnectionId,
-        token: RenewalToken,
     },
     TrackSubscribed {
         subscriber: ParticipantId,
@@ -843,16 +829,6 @@ impl ShardWorker {
                         &mut self.core,
                     )
                 }) => {}
-                ShardCommand::AuthorizationResult {
-                    connection_id,
-                    revision,
-                    expiry,
-                } if self.quic.as_mut().is_some_and(|quic| {
-                    quic.authorization_result(connection_id, revision, expiry, &mut self.core)
-                }) =>
-                {
-                    self.core.update_quic_grant(connection_id, revision, expiry);
-                }
                 ShardCommand::NativeReady { connection_id }
                     if self
                         .quic

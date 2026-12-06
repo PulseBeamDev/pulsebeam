@@ -4068,7 +4068,7 @@ dependencies = [
 name = "pulsebeam-agent-core"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "getrandom 0.4.2",
  "log",
  "pulsebeam-proto",
  "serde",
@@ -4106,6 +4106,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "serde_json",
  "tokio",
 ]
 

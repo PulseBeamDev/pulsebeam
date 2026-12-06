@@ -49,7 +49,7 @@ MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + va
         "//crates/pulsebeam:pulsebeam-sim" if variant == "control" else "//crates/pulsebeam:pulsebeam-sim-" + variant,
         "//crates/pulsebeam-core:pulsebeam-core-sim",
         "//crates/pulsebeam-link",
-        "//crates/pulsebeam-proto",
+        "//crates/pulsebeam-proto:pulsebeam-proto-json",
         "//crates/pulsebeam-runtime:pulsebeam-runtime-sim",
         "//crates/pulsebeam-testdata",
         "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",

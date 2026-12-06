@@ -483,11 +483,11 @@ fn preflight_offer(
 
 #[utoipa::path(
     post,
-    path = "/native",
+    path = "/native/webrtc",
     request_body(content = NativeRequest, content_type = "application/json"),
     responses(
         (status = 201, description = "Native connection created", body = NativeResponse,
-            headers(("Location" = String, description = "Absolute native resource URL"))),
+            headers(("Location" = String, description = "Root-relative Native session URL"))),
         (status = 410, description = "Pinned attempt or joined recovery authority is unavailable", body = Problem, content_type = "application/problem+json"),
         (status = 400, description = "Invalid request or SDP", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Invalid bearer authorization", body = Problem, content_type = "application/problem+json"),
@@ -500,52 +500,34 @@ fn preflight_offer(
     security(("bearer_auth" = [])),
     tag = "native"
 )]
-async fn create_native(state: State<AppState>, request: Request) -> Result<Response, ApiError> {
-    admission::create(state, request, false).await
-}
-
 async fn create_native_webrtc(
     state: State<AppState>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    admission::create(state, request, true).await
-}
-
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-struct NativeAdmissionRequest {
-    room: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_requested_room")]
-    profile: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_requested_room")]
-    owner: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_requested_room")]
-    successor_receipt: Option<String>,
-}
-
-#[derive(Serialize, ToSchema)]
-struct NativeAdmissionResponse {
-    owner: String,
+    admission::create(state, request).await
 }
 
 #[utoipa::path(
     post,
-    path = "/native/admissions",
-    request_body(content = NativeAdmissionRequest, content_type = "application/json"),
+    path = "/native/quic",
+    request_body(content = serde_json::Value, content_type = "application/json"),
     responses(
-        (status = 200, description = "Fresh principal ownership capability", body = NativeAdmissionResponse),
-        (status = 400, description = "Invalid request", body = Problem),
+        (status = 201, description = "QUIC bootstrap created", body = serde_json::Value,
+            headers(("Location" = String, description = "Root-relative Native session URL"))),
+        (status = 202, description = "Creation pending", headers(("Retry-After" = u32))),
+        (status = 400, description = "Invalid bootstrap", body = Problem),
         (status = 401, description = "Invalid bearer authorization", body = Problem),
-        (status = 503, description = "Ownership authority unavailable", body = Problem)
+        (status = 409, description = "Conflicting attempt or incumbent", body = Problem),
+        (status = 503, description = "Service unavailable", body = Problem)
     ),
     security(("bearer_auth" = [])),
     tag = "native"
 )]
-async fn issue_native_admission(
+async fn create_native_quic(
     state: State<AppState>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    admission::issue(state, request).await
+    admission::create_quic(state, request).await
 }
 
 fn native_message(
@@ -1099,8 +1081,8 @@ fn build_openapi(base_path: &str) -> utoipa::openapi::OpenApi {
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        issue_native_admission,
-        create_native,
+        create_native_quic,
+        create_native_webrtc,
         patch_native,
         delete_native,
         create_whip,
@@ -1118,7 +1100,7 @@ fn build_openapi(base_path: &str) -> utoipa::openapi::OpenApi {
         options_whep_session,
         delete_whep
     ),
-    components(schemas(NativeRequest, NativeResponse, NativeAdmissionRequest, NativeAdmissionResponse, Problem)),
+    components(schemas(NativeRequest, NativeResponse, Problem)),
     tags(
         (name = "native", description = "Native signaling resource"),
         (name = "whip", description = "Strict WHIP signaling resource"),
@@ -1144,8 +1126,6 @@ pub(crate) fn cors() -> tower_http::cors::CorsLayer {
             CONTENT_TYPE,
             hyper::header::CONTENT_ENCODING,
             hyper::header::ACCEPT,
-            hyper::header::HeaderName::from_static("pulsebeam-owner"),
-            hyper::header::HeaderName::from_static("pulsebeam-attempt"),
             hyper::header::HeaderName::from_static("idempotency-key"),
         ])
         .expose_headers([LOCATION, ETAG, RETRY_AFTER, ALLOW, ACCEPT_POST])
@@ -1155,10 +1135,8 @@ pub(crate) fn cors() -> tower_http::cors::CorsLayer {
 pub fn router(controller: ControllerSender, cfg: ApiConfig, key_registry: KeyRegistry) -> Router {
     let openapi = build_openapi(&cfg.base_path);
     let api = Router::new()
-        .route("/native", post(create_native))
         .route("/native/webrtc", post(create_native_webrtc))
-        .route("/native/quic", post(admission::create_quic))
-        .route("/native/admissions", post(issue_native_admission))
+        .route("/native/quic", post(create_native_quic))
         .route(
             "/native/{connection_id}",
             axum::routing::delete(delete_native).patch(patch_native),
@@ -1407,13 +1385,12 @@ mod tests {
     fn native_post(token: &str, body: Vec<u8>) -> Request {
         Request::builder()
             .method("POST")
-            .uri("/api/v1/native")
+            .uri("/api/v1/native/webrtc")
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .header(CONTENT_TYPE, "application/json")
             .header("x-forwarded-proto", "https")
             .header("x-forwarded-host", "media.example")
-            .header("pulsebeam-owner", "0".repeat(52))
-            .header("pulsebeam-attempt", "1")
+            .header("Idempotency-Key", "00000000-0000-4000-8000-000000000001")
             .body(Body::from(body))
             .unwrap()
     }
@@ -1447,13 +1424,13 @@ mod tests {
         }))
         .unwrap();
 
-        let mut missing_proof = native_post(&token, body.clone());
-        missing_proof.headers_mut().remove("pulsebeam-owner");
-        let response = app.clone().oneshot(missing_proof).await.unwrap();
+        let mut missing_key = native_post(&token, body.clone());
+        missing_key.headers_mut().remove("Idempotency-Key");
+        let response = app.clone().oneshot(missing_key).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(
             commands.try_recv().is_err(),
-            "missing ownership proof reached controller"
+            "missing idempotency key reached controller"
         );
 
         let authorization = verify_bearer(
@@ -1598,7 +1575,7 @@ mod tests {
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
         let request = Request::builder()
             .method("POST")
-            .uri("/api/v1/native")
+            .uri("/api/v1/native/webrtc")
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::from("{}"))
             .unwrap();
@@ -1625,33 +1602,20 @@ mod tests {
         let token = live_token();
         let offer = valid_offer();
         let create = |room: Option<&str>| {
-            let mut request = native_post(
+            native_post(
                 &token,
                 serde_json::to_vec(&serde_json::json!({
                     "profile": pulsebeam_proto::state::PROFILE, "offer": offer, "room": room,
                 }))
                 .unwrap(),
-            );
-            request.headers_mut().insert(
-                "pulsebeam-owner",
-                HeaderValue::from_str(&"0".repeat(52)).unwrap(),
-            );
-            request
-                .headers_mut()
-                .insert("pulsebeam-attempt", HeaderValue::from_static("1"));
-            request
+            )
         };
-        let mut missing_proof = create(Some("general"));
-        missing_proof.headers_mut().remove("pulsebeam-owner");
+        let mut missing_key = create(Some("general"));
+        missing_key.headers_mut().remove("Idempotency-Key");
         let mut no_identity = create(Some("general"));
         no_identity.headers_mut().insert(
             hyper::header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity;q=0, zstd"),
-        );
-        let mut bad_location = create(Some("general"));
-        bad_location.headers_mut().insert(
-            "x-forwarded-proto",
-            HeaderValue::from_static("not a scheme"),
         );
         let unrepresentable_token = pulsebeam_server::sign_participant_token(
             &pulsebeam_server::insecure_dev_api_key().unwrap(),
@@ -1670,16 +1634,15 @@ mod tests {
             (unrepresentable, StatusCode::UNAUTHORIZED),
             (create(None), StatusCode::BAD_REQUEST),
             (create(Some("other")), StatusCode::FORBIDDEN),
-            (missing_proof, StatusCode::BAD_REQUEST),
+            (missing_key, StatusCode::BAD_REQUEST),
             (no_identity, StatusCode::NOT_ACCEPTABLE),
-            (bad_location, StatusCode::INTERNAL_SERVER_ERROR),
         ];
         for body in [
             b"[]".to_vec(),
             br#"{"room":"not.a.room"}"#.to_vec(),
-            vec![b' '; 1_025],
+            vec![b' '; 4_097],
         ] {
-            let status = if body.len() > 1_024 {
+            let status = if body.len() > 4_096 {
                 StatusCode::PAYLOAD_TOO_LARGE
             } else {
                 StatusCode::BAD_REQUEST
@@ -1687,7 +1650,8 @@ mod tests {
             rejected.push((
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/native/admissions")
+                    .uri("/api/v1/native/quic")
+                    .header("Idempotency-Key", "00000000-0000-4000-8000-000000000001")
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(body))
@@ -2310,8 +2274,8 @@ mod tests {
         assert_eq!(
             paths,
             [
-                "/native",
-                "/native/admissions",
+                "/native/quic",
+                "/native/webrtc",
                 "/native/{connection_id}",
                 "/whep",
                 "/whep/{connection_id}",
@@ -2397,7 +2361,7 @@ mod tests {
             assert!(!body.is_empty(), "{uri}");
             if uri == "/api-docs/openapi.json" {
                 let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert!(document["paths"]["/native"].is_object());
+                assert!(document["paths"]["/native/webrtc"].is_object());
             }
         }
     }
@@ -2407,18 +2371,21 @@ mod tests {
         let (controller, _) =
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
         let app = router(controller, cfg(), auth_registry());
-        let native = Request::builder()
-            .method("POST")
-            .uri("/api/v1/native")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            app.clone().oneshot(native).await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
-        for uri in [
-            "/api/v1/rooms/general/participants",
-            "/api/v1/rooms/general/participants/participant",
+        for uri in ["/api/v1/native/webrtc", "/api/v1/native/quic"] {
+            let request = Request::post(uri).body(Body::empty()).unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        for (uri, expected) in [
+            ("/api/v1/native", StatusCode::NOT_FOUND),
+            ("/api/v1/native/admissions", StatusCode::METHOD_NOT_ALLOWED),
+            ("/api/v1/rooms/general/participants", StatusCode::NOT_FOUND),
+            (
+                "/api/v1/rooms/general/participants/participant",
+                StatusCode::NOT_FOUND,
+            ),
         ] {
             let request = Request::builder()
                 .method("POST")
@@ -2427,7 +2394,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 app.clone().oneshot(request).await.unwrap().status(),
-                StatusCode::NOT_FOUND
+                expected
             );
         }
     }
@@ -2438,7 +2405,8 @@ mod tests {
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
         let app = router(controller, cfg(), auth_registry()).layer(cors());
         for (method, path) in [
-            ("POST", "/api/v1/native"),
+            ("POST", "/api/v1/native/webrtc"),
+            ("POST", "/api/v1/native/quic"),
             ("PATCH", "/api/v1/native/opaque"),
         ] {
             let request = Request::builder()

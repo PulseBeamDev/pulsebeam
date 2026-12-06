@@ -10,10 +10,7 @@ use pulsebeam_udp::{SendStop, UdpSocket};
 use crate::quiche_driver::Submission;
 use tokio::time;
 
-use crate::transport::{
-    client::ClientTls,
-    socket::{self, Flush},
-};
+use crate::transport::socket::{self, Flush};
 
 use super::{Association, Event, OutputAuthority, SubmitError};
 
@@ -37,7 +34,6 @@ impl UdpAssociation {
         clock_origin: Instant,
         local: IpAddr,
         remote: IpAddr,
-        tls: ClientTls,
         admit: QuicAdmit,
     ) -> Result<Self, OpenError> {
         if local.is_ipv4() != remote.is_ipv4() {
@@ -51,11 +47,10 @@ impl UdpAssociation {
             .map_err(OpenError::Socket)?
             .activate()
             .map_err(OpenError::Socket)?;
-        let resolved = SocketAddr::new(remote, admit.placement.port.get());
+        let resolved = SocketAddr::new(remote, admit.port.get());
         let association = Association::connect(
             clock_origin,
             time::Instant::now().into_std(),
-            &tls,
             socket.local_addr(),
             resolved,
             admit,

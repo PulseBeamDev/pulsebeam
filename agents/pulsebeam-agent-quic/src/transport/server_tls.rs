@@ -1,4 +1,4 @@
-use std::{io, path::Path};
+use std::io;
 
 use boring::{
     asn1::Asn1Time,
@@ -63,15 +63,6 @@ impl ServerTls {
             .as_ref()
             .try_into()
             .map_err(|_| io::Error::other("invalid QUIC leaf digest length"))
-    }
-
-    pub fn from_pem(cert_path: &Path, key_path: &Path) -> io::Result<Self> {
-        let invalid_chain = |_| io::Error::other("cannot load QUIC certificate chain PEM");
-        let certificates =
-            X509::stack_from_pem(&std::fs::read(cert_path)?).map_err(invalid_chain)?;
-        let key = PKey::private_key_from_pem(&std::fs::read(key_path)?)
-            .map_err(|_| io::Error::other("cannot load QUIC private key PEM"))?;
-        Self::from_parts(certificates, key)
     }
 
     pub fn from_der(

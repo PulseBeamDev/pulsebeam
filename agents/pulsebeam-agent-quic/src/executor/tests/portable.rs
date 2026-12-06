@@ -1,12 +1,19 @@
-use pulsebeam_agent_core::{ConnectionState, TimerEffect, TimerEvent};
+use pulsebeam_agent_core::{
+    AgentCommand, ConnectionState, Effect, HostEvent, HttpEffect, HttpEvent, HttpHeader,
+    HttpMethod, HttpResponse, TimerEffect, TimerEvent,
+};
 use pulsebeam_proto::state;
 use tokio::{net::UdpSocket, time};
 
 use crate::{
     quiche_driver::{Output, Submission},
     quiche_edge::{Decision, Route, ServerEdge},
-    records::{Accepted, Lease, Renew, RenewResult, encode_admit_result},
-    transport::{UDP_PAYLOAD_BYTES, server::ServerAssociation, server_tls::ServerTls},
+    records::{Accepted, encode_admit_result},
+    transport::{
+        UDP_PAYLOAD_BYTES,
+        server::{Bootstrap, ServerAssociation},
+        server_tls::ServerTls,
+    },
 };
 
 use super::*;
@@ -41,22 +48,21 @@ fn authorization(revision: u64, expires_at_unix_seconds: i64) -> Vec<u8> {
 #[tokio::test]
 async fn portable_scalar_association_admits_and_renews() {
     let identity = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
-    let tls = ClientTls::from_der([identity.cert.der()]).unwrap();
-    let mut server_config =
-        ServerTls::from_der([identity.cert.der()], &identity.signing_key.serialize_der())
-            .unwrap()
-            .listener_config()
-            .unwrap();
+    let tls =
+        ServerTls::from_der([identity.cert.der()], &identity.signing_key.serialize_der()).unwrap();
+    let mut server_config = tls.listener_config().unwrap();
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = server.local_addr().unwrap();
-    let (mut core, mut admit) = dial();
-    admit.placement.port = NonZeroU16::new(address.port()).unwrap();
-    let dcid = admit.placement.initial_dcid;
+    let (mut core, mut admit) = dial(tls.leaf_pin().unwrap());
+    admit.port = NonZeroU16::new(address.port()).unwrap();
+    let dcid = admit.initial_dcid;
+    let fabric = FabricOffer::decode(admit.fabric);
     let generation = admit.generation;
     let start = Instant::now();
-    let mut client = udp::UdpAssociation::connect(start, address.ip(), address.ip(), tls, admit)
+    let mut client = udp::UdpAssociation::connect(start, address.ip(), address.ip(), admit)
         .await
         .unwrap();
+    let (grant, mut updated) = tokio::sync::mpsc::channel(1);
     let client_work = async {
         let mut renewal_started = false;
         loop {
@@ -90,6 +96,35 @@ async fn portable_scalar_association_admits_and_renews() {
             }
             while let Some(effect) = core.next_effect() {
                 match effect {
+                    Effect::Http(HttpEffect::Request {
+                        operation, request, ..
+                    }) => {
+                        assert_eq!(request.method, HttpMethod::Patch);
+                        assert!(request.uri.ends_with("conn_00000000001R010000000000004"));
+                        assert!(
+                            request
+                                .headers
+                                .iter()
+                                .any(|header| header.value == "Bearer next-token")
+                        );
+                        core.handle_at(
+                            HostEvent::Http(HttpEvent::Response {
+                                operation,
+                                response: HttpResponse {
+                                    effective_uri: None,
+                                    status: 204,
+                                    body: vec![],
+                                    headers: vec![HttpHeader {
+                                        name: "ETag".into(),
+                                        value: r#""auth-2""#.into(),
+                                    }],
+                                },
+                            }),
+                            elapsed,
+                        )
+                        .unwrap();
+                        grant.send(()).await.unwrap();
+                    }
                     Effect::Quic(effect) => client.submit(effect).unwrap(),
                     Effect::Timer(TimerEffect::Schedule { timer, after }) if after.is_zero() => {
                         core.handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), elapsed)
@@ -131,9 +166,11 @@ async fn portable_scalar_association_admits_and_renews() {
                     std::future::pending::<()>().await;
                 }
             };
+            let mut renewed = false;
             let packet = tokio::select! {
                 received = server.recv_from(&mut bytes) => Some(received.unwrap()),
                 () = timer => None,
+                Some(()) = updated.recv() => { renewed = true; None },
             };
             let now = Instant::now();
             if let Some((size, source)) = packet {
@@ -175,13 +212,13 @@ async fn portable_scalar_association_admits_and_renews() {
             }
             if let Some(peer) = association.as_mut() {
                 peer.tick(now);
-                if let Some(body) = peer.take_admit(now).unwrap() {
+                if let Some(attach) = peer.take_bootstrap(now).unwrap() {
                     redemptions += 1;
-                    let admit = Admit::decode(&body).unwrap();
-                    assert_eq!(admit.attempt.get(), generation.get());
-                    assert_eq!((admit.owner, admit.token), ("owner", "token"));
+                    assert!(
+                        matches!(attach, Bootstrap { initial, ticket } if initial == dcid && ticket == [19; 32])
+                    );
                     let accepted = encode_admit_result(Ok(Accepted {
-                        fabric: FabricOffer::CURRENT,
+                        fabric,
                         connection: [0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1],
                         participant: "portable",
                         room: None,
@@ -197,23 +234,8 @@ async fn portable_scalar_association_admits_and_renews() {
                         &authorization(1, INITIAL_EXPIRY),
                     );
                 }
-                if let Read::Frame(frame) = peer.read_control(now).unwrap() {
-                    assert_eq!(frame.kind, Kind::Renew);
-                    let request = Renew::decode(&frame.body).unwrap();
-                    assert_eq!(request.token, "next-token");
+                if renewed {
                     renewals += 1;
-                    let reply = RenewResult {
-                        request: request.revision,
-                        accepted: Some(Lease {
-                            revision: NonZeroU64::new(2).unwrap(),
-                            expires_unix_seconds: NonZeroU64::new(
-                                RENEWED_EXPIRY.try_into().unwrap(),
-                            )
-                            .unwrap(),
-                        }),
-                    }
-                    .encode();
-                    write_frame(peer, now, Kind::RenewResult, &reply);
                     write_frame(
                         peer,
                         now,
