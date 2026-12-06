@@ -273,10 +273,14 @@ impl Transition {
                         publication.id
                     );
                 }
-                if !self
+                // A later incarnation can keep this participant visible even
+                // if it too has crashed, until its own retirement deadline.
+                if self
                     .bindings
                     .iter()
-                    .any(|b| b.expected.id == bound.expected.id && b.retired.is_none())
+                    .rev()
+                    .find(|b| b.expected.id == bound.expected.id)
+                    .is_some_and(|latest| latest.expected.connection == bound.expected.connection)
                 {
                     ensure!(
                         !observed
@@ -313,6 +317,60 @@ impl Transition {
             .await;
         }
         self.clients_safe(handles)
+    }
+
+    async fn admit_participant(
+        &mut self,
+        handles: &mut PlanHandles,
+        who: &'static str,
+    ) -> Result<()> {
+        let previous = self.bindings.iter().rev().find(|bound| bound.name == who);
+        let previous_admission = previous.and_then(|bound| bound.expected.connection);
+        if let Some(bound) = previous.filter(|bound| bound.crashed) {
+            // A rebuilt SDK has no successor receipt after a crash. Start a new
+            // root only once an independent client sees the old owner retire.
+            let id = bound.expected.id.as_str().to_owned();
+            let deadline =
+                bound.retired.context("crashed owner not retired")? + CRASH_RETIREMENT_BUDGET;
+            tokio::time::timeout_at(deadline.into(), async {
+                while observation(&handles["continuing"])
+                    .is_none_or(|o| o.snapshot.participants.contains_key(&id))
+                {
+                    self.wait(handles, Duration::from_millis(10)).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .with_context(|| {
+                format!("crashed owner still visible before readmission of {who}")
+            })??;
+        }
+        self.recovery_at = self.recovery_at.max(Instant::now());
+        let handle = handles.get_mut(who).unwrap();
+        handle.shared.pending_ops.lock().unwrap().restart();
+        handle.present = true;
+        handle.send_command(ParticipantCmd::Reconnect);
+        self.admitted(handles, who, previous_admission).await?;
+        let bound = self
+            .bindings
+            .iter()
+            .find(|b| b.name == who && b.retired.is_none())
+            .context("admitted publisher binding")?;
+        let fresh_id = bound
+            .expected
+            .publication_id(pulsebeam::entity::TrackKind::Video, "video")
+            .as_str();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !observation(&handles["viewer"])
+                .is_some_and(|o| o.snapshot.publications.contains_key(&fresh_id))
+            {
+                self.wait(handles, Duration::from_millis(10)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("new publication not observed before next operation")??;
+        Ok(())
     }
 
     async fn admitted(
@@ -519,36 +577,11 @@ async fn execute_inner(
             Op::Join(i) | Op::Readmit(i) => {
                 let who = CAST[usize::from(*i)];
                 state.admitting.insert(who);
-                let handle = handles.get_mut(who).unwrap();
-                let previous = observation(handle).and_then(|o| o.admission);
-                handle.shared.pending_ops.lock().unwrap().restart();
-                handle.present = true;
-                state.recovery_at = state.recovery_at.max(Instant::now());
-                handle.send_command(ParticipantCmd::Reconnect);
                 if !state.holds.contains_key(&(*i + 1)) {
-                    state.admitted(handles, who, previous).await?;
-                    let bound = state
-                        .bindings
-                        .iter()
-                        .find(|binding| binding.name == who && binding.retired.is_none())
-                        .context("admitted publisher binding")?;
-                    let fresh_id = bound
-                        .expected
-                        .publication_id(pulsebeam::entity::TrackKind::Video, "video")
-                        .as_str();
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        while !observation(&handles["viewer"])
-                            .is_some_and(|o| o.snapshot.publications.contains_key(&fresh_id))
-                        {
-                            state.wait(handles, Duration::from_millis(10)).await?;
-                        }
-                        Ok::<_, anyhow::Error>(())
-                    })
-                    .await
-                    .context("new publication not observed before next operation")??;
+                    state.admit_participant(handles, who).await?;
                 } else {
                     witness.record(format!(
-                        "readmission-command previous={previous:?} link-held=true"
+                        "readmission-deferred participant={who} link-held=true"
                     ));
                 }
             }
@@ -721,13 +754,7 @@ async fn execute_inner(
                 held_media.remove(i);
                 state.recovery_at = state.recovery_at.max(Instant::now());
                 if *i > 0 && state.admitting.contains(who) {
-                    let previous = state
-                        .bindings
-                        .iter()
-                        .rev()
-                        .find(|b| b.name == who)
-                        .and_then(|b| b.expected.connection);
-                    state.admitted(handles, who, previous).await?;
+                    state.admit_participant(handles, who).await?;
                     witness.reach("explicit-readmission");
                 }
             }
