@@ -3708,7 +3708,12 @@ impl ShardRuntime {
         destination: ParticipantHandle,
         now: pulsebeam_runtime::time::Instant,
         current_branch: Option<NonZeroU64>,
-        write: impl FnOnce(u64, PacketView<'_>, Option<crate::route::fabric::local::RepairRequest>) -> W,
+        write: impl FnOnce(
+            u64,
+            PacketView<'_>,
+            Option<crate::route::fabric::local::RepairRequest>,
+            Option<NonZeroU64>,
+        ) -> W,
     ) -> Option<crate::route::fabric::local::DataHandoff> {
         let source = self.fabric_sources.get_mut(handle.source)?;
         if let FabricIngress::Network {

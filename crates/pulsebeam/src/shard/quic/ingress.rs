@@ -14,7 +14,7 @@ use pulsebeam_agent_quic::{
 };
 use pulsebeam_runtime::rt::EndpointInbox;
 
-use super::Association;
+use super::{Association, SendScope};
 
 const MAX_PRE_ADMISSION: usize = 64;
 const MAX_ASSOCIATIONS: usize = 256;
@@ -107,7 +107,12 @@ impl Ingress {
         self.peers.get_mut(&handle).map(|r| &mut r.peer)
     }
 
-    pub(super) fn retire(&mut self, handle: ConnectionHandle, now: Instant) {
+    pub(super) fn retire(
+        &mut self,
+        handle: ConnectionHandle,
+        now: Instant,
+        socket: Option<&mut UdpSocket>,
+    ) {
         self.write_waiters.remove(&handle);
         if let Some(mut resident) = self.peers.remove(&handle) {
             while let Some(cid) = resident.peer.take_retired_source_id() {
@@ -116,7 +121,11 @@ impl Ingress {
             for cid in resident.peer.source_ids() {
                 self.edge.retire(now, cid, handle);
             }
-            resident.peer.retire_output();
+            if let Some(socket) = socket {
+                resident.peer.send_close_once(now, |packet| {
+                    let _ = submit(socket, packet.from, packet.to, packet.payload);
+                });
+            }
         }
     }
 
@@ -214,10 +223,9 @@ impl Ingress {
     pub fn step(
         &mut self,
         handle: ConnectionHandle,
-        socket: &mut UdpSocket,
         now: Instant,
         mut service: impl FnMut(&mut Association, Phase) -> bool,
-    ) -> io::Result<Turn> {
+    ) -> bool {
         if let Some(initial) = self.initials.remove(&handle) {
             let Ok((anchor, peer)) = Association::admit(
                 &mut self.edge,
@@ -227,7 +235,7 @@ impl Ingress {
                 now,
                 initial.received_at.wall,
             ) else {
-                return Ok(Turn::default());
+                return false;
             };
             self.peers.insert(
                 handle,
@@ -239,7 +247,7 @@ impl Ingress {
             );
         }
         let Some(resident) = self.peers.get_mut(&handle) else {
-            return Ok(Turn::default());
+            return false;
         };
         let peer = &mut resident.peer;
         for _ in 0..INPUT_BUDGET {
@@ -253,7 +261,7 @@ impl Ingress {
             }
         }
         peer.tick(now);
-        let mut again = service(peer, Phase::Progress) || !resident.input.is_empty();
+        let again = service(peer, Phase::Progress) || !resident.input.is_empty();
         while let Some(cid) = peer.take_retired_source_id() {
             self.edge.retire(now, &cid, handle);
             if resident.anchor.as_quiche() == cid
@@ -263,8 +271,8 @@ impl Ingress {
             }
         }
         if peer.is_closed() {
-            self.retire(handle, now);
-            return Ok(Turn::default());
+            self.retire(handle, now, None);
+            return false;
         }
         if peer.is_admitted() {
             for _ in 0..peer.source_id_capacity() {
@@ -276,21 +284,38 @@ impl Ingress {
                 }
             }
         }
-        if self.blocked {
+        again
+    }
+
+    pub fn write(
+        &mut self,
+        handle: ConnectionHandle,
+        socket: &mut UdpSocket,
+        now: Instant,
+        mut again: bool,
+        mut live: impl FnMut(SendScope) -> bool,
+    ) -> io::Result<Turn> {
+        let Some(resident) = self.peers.get_mut(&handle) else {
+            return Ok(Turn::default());
+        };
+        let peer = &mut resident.peer;
+        peer.fence_output(&mut live);
+        if peer.is_closed() {
+            // The next turn disposes the session and withdraws its aliases.
+            again = true;
+        } else if self.blocked {
             self.write_waiters.insert(handle);
         } else if peer.prepare_output(now).is_err() {
             peer.retire_output();
             again = true;
         } else {
             again |= matches!(peer.output(now), Output::Invalidated(_));
-            if let Some(result) = peer.submit_output(
-                now,
-                |_| true,
-                |packet| match submit(socket, packet.from, packet.to, packet.payload) {
+            if let Some(result) = peer.submit_output(now, live, |packet| {
+                match submit(socket, packet.from, packet.to, packet.payload) {
                     Ok(receipt) => (receipt, Ok(receipt)),
                     Err(error) => (Submission::Failed, Err(error)),
-                },
-            ) {
+                }
+            }) {
                 match result? {
                     Submission::Blocked => {
                         self.blocked = true;

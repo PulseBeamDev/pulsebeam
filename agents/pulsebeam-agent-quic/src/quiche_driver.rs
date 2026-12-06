@@ -562,6 +562,32 @@ impl<A> ConnectionDriver<A> {
         }
     }
 
+    /// Best-effort terminal notification. In closing mode quiche does not
+    /// emit STREAM or DATAGRAM frames. The previously sealed image must not
+    /// be reused, and no output from this call may be retained for retry.
+    pub(crate) fn send_close_once(
+        &mut self,
+        now: Instant,
+        submit: impl FnOnce(PreparedDatagram<'_>),
+    ) {
+        self.pending = None;
+        if !self.retired
+            && self.conn.close(true, 0, &[]).is_ok()
+            && self.prepare_output(now).is_ok()
+            && let Some(packet) = self.pending.as_ref().filter(|packet| packet.close)
+            && let Some(payload) = self.bytes.get(..packet.len)
+        {
+            submit(PreparedDatagram {
+                id: packet.id,
+                payload,
+                from: packet.info.from,
+                to: packet.info.to,
+                at: packet.info.at,
+            });
+        }
+        self.retire();
+    }
+
     pub fn retire(&mut self) {
         self.retired = true;
         self.pending = None;

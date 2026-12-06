@@ -864,12 +864,13 @@ impl ShardWorker {
             self.tick_budget_hit("commands");
         }
         let quic = &mut self.quic;
-        if self
-            .core
-            .apply_updates_with_retirement(SHARD_UPDATE_OP_BUDGET, |connection, transport| {
-                quic.as_mut()?.retire(connection, transport, now)
-            })
-            >= SHARD_UPDATE_OP_BUDGET
+        if self.core.apply_updates_with_retirement(
+            SHARD_UPDATE_OP_BUDGET,
+            |connection, transport| {
+                quic.as_mut()?
+                    .retire(connection, transport, now, Some(udp_socket))
+            },
+        ) >= SHARD_UPDATE_OP_BUDGET
         {
             self.tick_budget_hit("shard_update");
         }

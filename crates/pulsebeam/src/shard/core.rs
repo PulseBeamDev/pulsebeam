@@ -456,7 +456,7 @@ impl ShardCore {
     pub(super) fn take_quic_subscriber_control(
         &mut self,
         receiver: ParticipantHandle,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(crate::participant::data_fabric::SubscriberLease, Vec<u8>)> {
         use crate::shard::router::FabricOwner;
         use pulsebeam_proto::state::codec;
         let execution = &mut self.execution;
@@ -483,7 +483,7 @@ impl ShardCore {
                 && let Ok(frame) = lease.observation(record)
                 && let Ok(bytes) = codec::encode_data_control(&frame)
             {
-                return Some(bytes);
+                return Some((lease, bytes));
             }
         }
         None
@@ -515,7 +515,7 @@ impl ShardCore {
         branch: FabricLocalBranch,
         receiver: ParticipantHandle,
     ) -> bool {
-        self.execution.quic_rtp_branch_live(branch, receiver)
+        self.execution.quic_receiver_branch_live(branch, receiver)
     }
 
     pub(super) fn admit_quic_rtp(
@@ -608,6 +608,7 @@ impl ShardCore {
             u64,
             crate::route::fabric::local::PacketView<'_>,
             Option<crate::route::fabric::local::RepairRequest>,
+            Option<std::num::NonZeroU64>,
         ) -> crate::route::fabric::local::DataWrite,
     ) -> bool {
         use crate::{route::fabric::local::DataWrite, shard::router::FabricOwner};
@@ -649,12 +650,12 @@ impl ShardCore {
             receiver,
             now,
             current,
-            |sequence, packet, repair| {
+            |sequence, packet, repair, ingress| {
                 had_repair = repair.is_some();
                 if had_repair && !reliable {
                     DataWrite::Rejected
                 } else {
-                    write(sequence, packet, repair)
+                    write(sequence, packet, repair, ingress)
                 }
             },
         ) else {
@@ -669,6 +670,39 @@ impl ShardCore {
             );
         }
         handoff.written || !had_repair
+    }
+
+    pub(super) fn quic_send_authorized(
+        &mut self,
+        connection: ConnectionId,
+        transport: crate::route::NodeTransportAddress,
+        serial: std::num::NonZeroU64,
+        scope: super::quic::SendScope,
+    ) -> bool {
+        use super::quic::SendScope;
+
+        let Some((_, unix_now)) = self.current_quic_grant(connection, transport, serial) else {
+            return false;
+        };
+        let Some(owner) = self.quic_owner_handle(transport) else {
+            return false;
+        };
+        let execution = &mut self.execution;
+        match scope {
+            SendScope::Session => true,
+            SendScope::Publisher(source) => execution.fabric_publisher_authorized(owner, source),
+            SendScope::Subscriber { branch, ingress } => {
+                execution.runtime.fabric_ingress_live(branch, ingress)
+                    && execution.quic_receiver_branch_live(branch, owner)
+            }
+            SendScope::SubscriberControl(lease) => {
+                execution
+                    .registry
+                    .reliable_receiver(owner, lease.branch, Some(unix_now))
+                    == Some(lease)
+                    && execution.quic_receiver_branch_live(lease.branch, owner)
+            }
+        }
     }
 
     pub(super) fn current_quic_grant(
@@ -1105,7 +1139,7 @@ impl ShardExecution {
         )
     }
 
-    fn quic_rtp_branch_live(
+    fn quic_receiver_branch_live(
         &mut self,
         branch: FabricLocalBranch,
         receiver: ParticipantHandle,
@@ -1142,7 +1176,7 @@ impl ShardExecution {
             crate::route::fabric::local::OutputEvidence,
         ) -> Result<(), ()>,
     ) -> Result<Option<()>, ()> {
-        if !self.quic_rtp_branch_live(branch, receiver) {
+        if !self.quic_receiver_branch_live(branch, receiver) {
             return Ok(None);
         }
         let admitted = self.runtime.admit_fabric(branch, receiver, now, write);
@@ -3728,7 +3762,7 @@ impl ShardExecution {
             destination,
             now,
             current_branch,
-            |_, packet, repair| {
+            |_, packet, repair, _| {
                 #[cfg(feature = "sim")]
                 let stale = matches!(owner, FabricOwner::Shard(_))
                     && crate::sim_metrics::is_stale_shard_data(

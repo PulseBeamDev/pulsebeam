@@ -23,7 +23,10 @@ use pulsebeam_agent_quic::{
 };
 use pulsebeam_runtime::{rt::EndpointSchedule, time::Instant};
 
-use crate::shard::quic::ingress::{Ingress, Phase};
+use crate::shard::quic::{
+    SendScope,
+    ingress::{Ingress, Phase},
+};
 
 const AUTHORITY: &str = "edge.example";
 const BINDING: NonZeroU16 = NonZeroU16::MIN;
@@ -171,7 +174,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
                         "socket receive drove QUIC Initial"
                     );
                 }
-                let turn = ingress.step(handle, &mut server, now.into_std(), |peer, phase| {
+                let again = ingress.step(handle, now.into_std(), |peer, phase| {
                     if let Phase::Datagram = phase {
                         return false;
                     }
@@ -199,8 +202,12 @@ async fn witness(ip: IpAddr) -> Result<()> {
                                     },
                                 ))
                                 .map_err(|error| anyhow!("result: {error:?}"))?;
-                                peer.offer_control(Kind::AdmitResult, &reply)
-                                    .map_err(|error| anyhow!("offer: {error:?}"))?;
+                                peer.offer_control_authorized(
+                                    Kind::AdmitResult,
+                                    &reply,
+                                    Some(SendScope::Session),
+                                )
+                                .map_err(|error| anyhow!("offer: {error:?}"))?;
                             }
                             if matches!(
                                 peer.write_control(now.into_std())
@@ -226,13 +233,18 @@ async fn witness(ip: IpAddr) -> Result<()> {
                                 .map_err(|error| anyhow!("echo: {error:?}"))?;
                         }
                         if echo.is_pending() {
-                            peer.offer_packet(&mut echo, now.into_std())
-                                .map_err(|error| anyhow!("echo: {error:?}"))?;
+                            peer.offer_packet_authorized(
+                                &mut echo,
+                                now.into_std(),
+                                SendScope::Session,
+                            )
+                            .map_err(|error| anyhow!("echo: {error:?}"))?;
                         }
                         Ok(())
                     })();
                     false
-                })?;
+                });
+                let turn = ingress.write(handle, &mut server, now.into_std(), again, |_| true)?;
                 if turn.again {
                     schedule.wake(handle);
                 }

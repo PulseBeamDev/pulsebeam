@@ -604,7 +604,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
                     destination,
                     None,
                     |_| true,
-                    |seq, _, repair| {
+                    |seq, _, repair, _| {
                         assert!(seq > 0);
                         assert_eq!(repair, None);
                         true
@@ -713,7 +713,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
                 destination,
                 Some(target.incarnation),
                 |_| true,
-                |seq, packet, claim| {
+                |seq, packet, claim, _| {
                     write(seq, packet, claim);
                     false
                 }
@@ -730,7 +730,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
                 destination,
                 Some(target.incarnation),
                 |_| true,
-                |seq, packet, claim| {
+                |seq, packet, claim, _| {
                     write(seq, packet, claim);
                     true
                 }
@@ -747,7 +747,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
                 destination,
                 Some(target.incarnation),
                 |_| true,
-                |_, _, _| -> bool { panic!("duplicate") }
+                |_, _, _, _| -> bool { panic!("duplicate") }
             ),
             None
         );
@@ -772,7 +772,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
                 destination,
                 Some(target.incarnation),
                 |_| true,
-                |_, _, _| -> bool { panic!("cancelled repeat") }
+                |_, _, _, _| -> bool { panic!("cancelled repeat") }
             ),
             None
         );
@@ -858,7 +858,7 @@ fn ordered_handoff_requires_membership_in_the_original_cohort() {
             receiver,
             Some(incarnation),
             |_| true,
-            |_, _, _| DataWrite::Deferred
+            |_, _, _, _| DataWrite::Deferred
         ),
         None
     );
@@ -869,7 +869,7 @@ fn ordered_handoff_requires_membership_in_the_original_cohort() {
             receiver,
             Some(incarnation),
             |_| true,
-            |_, _, _| true
+            |_, _, _, _| true
         ),
         Some(DataHandoff {
             written: true,
@@ -887,7 +887,7 @@ fn ordered_handoff_requires_membership_in_the_original_cohort() {
                 receiver,
                 Some(incarnation),
                 |_| true,
-                |_, _, _| -> bool { panic!("wrong ordered cohort") }
+                |_, _, _, _| -> bool { panic!("wrong ordered cohort") }
             ),
             None
         );

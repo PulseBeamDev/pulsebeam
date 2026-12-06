@@ -12,7 +12,7 @@ use pulsebeam_agent_quic::{
     records::{Denial, Lease, Renew, RenewResult, encode_admit_result},
     transport::{
         control::{Read, Write},
-        server::ServerAssociation as Association,
+        server::ServerAssociation,
     },
 };
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
@@ -45,6 +45,19 @@ mod receivers;
 
 #[cfg(test)]
 mod tests;
+
+type Association = ServerAssociation<SendScope>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendScope {
+    Session,
+    Subscriber {
+        branch: super::router::FabricLocalBranch,
+        ingress: Option<NonZeroU64>,
+    },
+    SubscriberControl(crate::participant::data_fabric::SubscriberLease),
+    Publisher(super::router::FabricSourceHandle),
+}
 
 const CONTROL_CHANNEL: ChannelId = ChannelId::from_value(0);
 const MAX_PENDING_ADMISSIONS: usize = 64;
@@ -117,7 +130,7 @@ impl Installed {
         &mut self,
         association: NonZeroU64,
         core: &mut super::core::ShardCore,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(SendScope, Vec<u8>)> {
         if self.handoff.execution_stopped()
             || core
                 .current_quic_grant(self.connection, self.transport, association)
@@ -127,17 +140,17 @@ impl Installed {
             return None;
         }
         while let Some((reference, unit_seq)) = self.admissions.pop_front() {
-            if let Some(frame) = self.publisher_admission(reference, unit_seq) {
-                return Some(frame);
+            if let Some((source, frame)) = self.publisher_admission(reference, unit_seq) {
+                return Some((SendScope::Publisher(source), frame));
             }
         }
         let owner = core.quic_owner_handle(self.transport)?;
-        if let Some(frame) = core.take_quic_subscriber_control(owner) {
-            return Some(frame);
+        if let Some((lease, frame)) = core.take_quic_subscriber_control(owner) {
+            return Some((SendScope::SubscriberControl(lease), frame));
         }
         while let Some((source, record)) = core.pop_quic_publisher_control(owner) {
             if let Some(frame) = self.publisher_control(source, record) {
-                return Some(frame);
+                return Some((SendScope::Publisher(source), frame));
             }
         }
         None
@@ -173,6 +186,7 @@ impl QuicShard {
         connection: ConnectionId,
         transport: NodeTransportAddress,
         now: Instant,
+        socket: Option<&mut pulsebeam_udp::UdpSocket>,
     ) -> Option<ConnectionHandle> {
         let handle = self.sessions.iter().find_map(|(&handle, session)| {
             session
@@ -184,7 +198,7 @@ impl QuicShard {
                 .map(|_| handle)
         })?;
         self.sessions.remove(&handle);
-        self.ingress.retire(handle, now.into_std());
+        self.ingress.retire(handle, now.into_std(), socket);
         Some(handle)
     }
 
@@ -322,7 +336,8 @@ impl QuicShard {
         let now_std = now.into_std();
         let sessions = &mut self.sessions;
         let controller = &self.controller;
-        let turn = self.ingress.step(handle, socket, now_std, |peer, phase| {
+        let mut closing = false;
+        let again = self.ingress.step(handle, now_std, |peer, phase| {
             if let Phase::Datagram = phase {
                 if let Some(session) = sessions.get_mut(&handle)
                     && session.admitted
@@ -339,8 +354,13 @@ impl QuicShard {
                 return false;
             }
             if let Some(session) = sessions.get_mut(&handle) {
-                if !session.poll(peer, now, events, core) {
-                    peer.close();
+                if session
+                    .installed
+                    .as_ref()
+                    .is_some_and(|installed| installed.handoff.execution_stopped())
+                    || !session.poll(peer, now, events, core)
+                {
+                    closing = true;
                     Self::closed(sessions, handle, events, core);
                     return false;
                 }
@@ -385,7 +405,33 @@ impl QuicShard {
                 },
             );
             false
-        })?;
+        });
+        if closing {
+            self.ingress.retire(handle, now_std, Some(socket));
+            return Ok(());
+        }
+        core.observe_execution_time(pulsebeam_runtime::net::ReceiveTime::now());
+        let turn = self
+            .ingress
+            .write(handle, socket, now_std, again, |scope| {
+                sessions.get(&handle).is_some_and(|session| {
+                    session.installed.as_ref().is_some_and(|installed| {
+                        !installed.handoff.execution_stopped()
+                            && match scope {
+                                SendScope::Publisher(source) => {
+                                    installed.publishers.can_send(source)
+                                }
+                                _ => true,
+                            }
+                            && core.quic_send_authorized(
+                                installed.connection,
+                                installed.transport,
+                                session.serial,
+                                scope,
+                            )
+                    })
+                })
+            })?;
         if let Some(deadline) = turn.deadline {
             core.arm_quic(handle, Instant::from_std(deadline));
         }
@@ -453,7 +499,11 @@ impl Session {
             match result {
                 Ok(reply) if self.installed.is_some() => {
                     if peer
-                        .offer_control(Kind::AdmitResult, reply.as_ref())
+                        .offer_control_authorized(
+                            Kind::AdmitResult,
+                            reply.as_ref(),
+                            Some(SendScope::Session),
+                        )
                         .is_err()
                     {
                         return false;
@@ -464,7 +514,10 @@ impl Session {
                     let Ok(bytes) = encode_admit_result(Err(denial)) else {
                         return false;
                     };
-                    if peer.offer_control(Kind::AdmitResult, &bytes).is_err() {
+                    if peer
+                        .offer_control_authorized(Kind::AdmitResult, &bytes, None)
+                        .is_err()
+                    {
                         return false;
                     }
                     self.denying = true;
@@ -548,7 +601,11 @@ impl Session {
                 && let Some(result) = renewal.result.take()
             {
                 if peer
-                    .offer_control(Kind::RenewResult, &result.encode())
+                    .offer_control_authorized(
+                        Kind::RenewResult,
+                        &result.encode(),
+                        Some(SendScope::Session),
+                    )
                     .is_err()
                 {
                     return false;
@@ -562,7 +619,11 @@ impl Session {
                 && let Some(output) = installed.handoff.output()
             {
                 if peer
-                    .offer_control(Kind::ServerState, &output.bytes)
+                    .offer_control_authorized(
+                        Kind::ServerState,
+                        &output.bytes,
+                        Some(SendScope::Session),
+                    )
                     .is_err()
                 {
                     return false;
@@ -572,9 +633,12 @@ impl Session {
             if !renewal_staged
                 && !installed.data_control_staged
                 && installed.output.is_none()
-                && let Some(frame) = installed.next_data_control(self.serial, core)
+                && let Some((scope, frame)) = installed.next_data_control(self.serial, core)
             {
-                if peer.offer_control(Kind::DataControl, &frame).is_err() {
+                if peer
+                    .offer_control_authorized(Kind::DataControl, &frame, Some(scope))
+                    .is_err()
+                {
                     return false;
                 }
                 installed.data_control_staged = true;

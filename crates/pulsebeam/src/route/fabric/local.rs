@@ -1512,7 +1512,7 @@ impl SourceFanout {
         destination: ParticipantHandle,
         current_incarnation: Option<NonZeroU64>,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
-        write: impl FnOnce(u64, PacketView<'_>, Option<RepairRequest>) -> W,
+        write: impl FnOnce(u64, PacketView<'_>, Option<RepairRequest>, Option<NonZeroU64>) -> W,
     ) -> Option<DataHandoff> {
         if self.emission.profile() != Profile::Data || !self.authorizes(handle, destination) {
             return None;
@@ -1521,7 +1521,8 @@ impl SourceFanout {
             let branch = self.branches.get_mut(handle)?;
             branch.discard_stale(now, &self.fates, &permits);
             let front = branch.queue.front()?;
-            let (sequence, repair_only, hops) = (front.sequence, front.repair_only, front.hops);
+            let (sequence, repair_only, hops, ingress) =
+                (front.sequence, front.repair_only, front.hops, front.ingress);
             let claim = branch.repairs.as_ref().and_then(|repairs| {
                 let request = repairs.queued(now, sequence)?;
                 Some((
@@ -1559,7 +1560,7 @@ impl SourceFanout {
                 branch.discard_front();
                 continue;
             }
-            let written = match write(sequence, packet, request).into() {
+            let written = match write(sequence, packet, request, ingress).into() {
                 DataWrite::Written => true,
                 DataWrite::Rejected => false,
                 DataWrite::Deferred => return None,

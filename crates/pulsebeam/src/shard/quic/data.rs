@@ -17,7 +17,7 @@ use pulsebeam_runtime::time::Instant;
 
 use super::{
     Association, ExecutionAction, ExecutionCompletion, ExecutionDeferral, Fact, Installed,
-    ShardEvent,
+    SendScope, ShardEvent,
 };
 use crate::{
     control::native::{
@@ -63,6 +63,14 @@ impl Publisher {
         !self.retiring
             && self.execution.enabled
             && matches!(self.binding, PayloadBinding::Data(data) if data.format.delivery() == Delivery::Reliable)
+    }
+}
+
+impl Publishers {
+    pub(super) fn can_send(&self, source: FabricSourceHandle) -> bool {
+        self.owned.values().any(|publisher| {
+            publisher.source == source && !publisher.retiring && publisher.execution.enabled
+        })
     }
 }
 
@@ -454,12 +462,15 @@ impl Installed {
             media_ssrc,
         }
         .encode();
-        if let Err(DatagramAdmission::ControlTurn | DatagramAdmission::Full) =
-            peer.offer_datagram(Datagram {
-                kind: DatagramKind::Rtcp,
-                binding,
-                payload: &pli,
-            })
+        if let Err(DatagramAdmission::ControlTurn | DatagramAdmission::Full) = peer
+            .offer_datagram_authorized(
+                Datagram {
+                    kind: DatagramKind::Rtcp,
+                    binding,
+                    payload: &pli,
+                },
+                SendScope::Publisher(source),
+            )
         {
             self.publishers.pending_refresh = Some((source, ssrc, at));
         }
@@ -582,7 +593,11 @@ impl Installed {
         }
     }
 
-    pub(super) fn publisher_admission(&self, reference: u64, unit_seq: u64) -> Option<Vec<u8>> {
+    pub(super) fn publisher_admission(
+        &self,
+        reference: u64,
+        unit_seq: u64,
+    ) -> Option<(FabricSourceHandle, Vec<u8>)> {
         use pulsebeam_proto::{data_control::PublisherBinding, state::codec};
         let publisher = self.publishers.owned.get(&reference)?;
         if publisher.retiring || !publisher.execution.enabled {
@@ -595,7 +610,7 @@ impl Installed {
             unit_seq,
         )
         .ok()?;
-        codec::encode_data_control(&frame).ok()
+        Some((publisher.source, codec::encode_data_control(&frame).ok()?))
     }
 
     pub(super) fn publisher_control(

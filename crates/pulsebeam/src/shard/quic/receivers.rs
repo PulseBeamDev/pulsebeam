@@ -27,7 +27,7 @@ use pulsebeam_proto::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use super::{Association, Fact, Installed, ShardEvent};
+use super::{Association, Fact, Installed, SendScope, ShardEvent};
 use crate::{
     control::native::{Preparation, ReceiveTransport, ReceiverPreparation, ResourceExecution},
     entity::ProjectRoomKey,
@@ -85,7 +85,7 @@ struct RtpOutput {
     last_branch: Option<FabricLocalBranch>,
     packets: u32,
     octets: u32,
-    pending_report: Option<(Instant, RtcpSenderReport)>,
+    pending_report: Option<(Instant, SendScope, RtcpSenderReport)>,
     last_report: Option<Instant>,
 }
 
@@ -108,6 +108,7 @@ struct RtpEvidenceKey {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OutputKey {
     branch: FabricLocalBranch,
+    ingress: Option<NonZeroU64>,
     position: u64,
     repair: Option<RepairRequest>,
     rtp: Option<RtpEvidenceKey>,
@@ -194,7 +195,14 @@ impl<T> FramedOutput<T> {
                 .map_err(|_| OutputError::Rejected)?;
             self.pending = Some((key, commit));
         }
-        let result = peer.offer_packet(&mut self.sender, now.into_std());
+        let result = peer.offer_packet_authorized(
+            &mut self.sender,
+            now.into_std(),
+            SendScope::Subscriber {
+                branch: key.branch,
+                ingress: key.ingress,
+            },
+        );
         match result {
             Ok(SendProgress::Admitted) => self
                 .pending
@@ -244,6 +252,7 @@ impl RtpOutput {
         let position = evidence.output_position;
         let key = OutputKey {
             branch,
+            ingress: evidence.ingress,
             position,
             repair: None,
             rtp: Some(RtpEvidenceKey {
@@ -355,6 +364,10 @@ impl RtpOutput {
         {
             self.pending_report = Some((
                 now,
+                SendScope::Subscriber {
+                    branch,
+                    ingress: key.ingress,
+                },
                 RtcpSenderReport {
                     ssrc: self.ssrc,
                     ntp,
@@ -372,18 +385,21 @@ impl RtpOutput {
     }
 
     fn poll_report(&mut self, binding: NonZeroU16, now: Instant, peer: &mut Association) -> bool {
-        let Some((sampled, report)) = self.pending_report else {
+        let Some((sampled, scope, report)) = self.pending_report else {
             return false;
         };
         if now.saturating_duration_since(sampled) > Duration::from_secs(1) {
             self.pending_report = None;
             return false;
         }
-        match peer.offer_datagram(Datagram {
-            kind: DatagramKind::Rtcp,
-            binding,
-            payload: &report.encode(),
-        }) {
+        match peer.offer_datagram_authorized(
+            Datagram {
+                kind: DatagramKind::Rtcp,
+                binding,
+                payload: &report.encode(),
+            },
+            scope,
+        ) {
             Err(DatagramAdmission::ControlTurn) => return true,
             Err(DatagramAdmission::Full) => return false,
             Ok(()) => self.last_report = Some(now),
@@ -827,9 +843,10 @@ impl Installed {
                 receiver,
                 now,
                 binding.format.delivery() == Delivery::Reliable,
-                |position, packet, repair| {
+                |position, packet, repair, ingress| {
                     let key = OutputKey {
                         branch,
+                        ingress,
                         position,
                         repair,
                         rtp: None,

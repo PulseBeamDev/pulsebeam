@@ -468,6 +468,12 @@ impl<A: Copy + Eq> ServerAssociation<A> {
         self.driver.fence_output(|tag| live(*tag))
     }
 
+    pub fn send_close_once(&mut self, now: Instant, submit: impl FnOnce(PreparedDatagram<'_>)) {
+        self.closing = true;
+        self.control_authority = None;
+        self.driver.send_close_once(now, submit);
+    }
+
     pub fn retire_output(&mut self) {
         self.closing = true;
         self.driver.retire();

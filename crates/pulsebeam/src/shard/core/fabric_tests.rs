@@ -533,7 +533,7 @@ impl FabricRtpFixture {
             publication_id: publication,
             plan: Some(TrackPlan::new([rtc], [], None)),
         });
-        assert!(!self.execution.quic_rtp_branch_live(branch, receiver));
+        assert!(!self.execution.quic_receiver_branch_live(branch, receiver));
     }
 
     pub(crate) fn read_quic_receiver(
@@ -1365,7 +1365,8 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         pulsebeam_clock::time::GlobalInstant::from_nanos(1_800_000_000_000_000_000),
     ));
     let (publisher_id, publisher, association) = register_quic_rtp_owner(&mut core.execution, 7);
-    let (receiver_id, receiver, _) = register_quic_rtp_owner(&mut core.execution, 8);
+    let (receiver_id, receiver, receiver_serial) = register_quic_rtp_owner(&mut core.execution, 8);
+    let receiver_transport = core.execution.registry.ingress_for(receiver).unwrap();
     let offer = FabricOffer::CURRENT;
     for (candidate, (profile, label)) in crate::control::rtp::quic_capabilities(true)
         .codecs
@@ -1513,8 +1514,26 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         assert!(packet.header().marker);
         assert_eq!(packet.payload(), &[0x42, 0x24]);
         assert_eq!(packet.extensions().next().unwrap().value, &capture);
+        use crate::shard::quic::SendScope;
+        let scope = SendScope::Subscriber {
+            branch,
+            ingress: None,
+        };
+        assert!(core.quic_send_authorized(receiver_id, receiver_transport, receiver_serial, scope));
+        assert!(!core.quic_send_authorized(receiver_id, receiver_transport, association, scope));
         core.retire_quic_publication(publication);
-        assert!(!core.quic_rtp_branch_live(branch, receiver));
+        assert!(!core.quic_send_authorized(
+            receiver_id,
+            receiver_transport,
+            receiver_serial,
+            scope
+        ));
+        assert!(core.quic_send_authorized(
+            receiver_id,
+            receiver_transport,
+            receiver_serial,
+            SendScope::Session
+        ));
     }
 }
 
@@ -2161,7 +2180,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
                 receiver_handle,
                 now,
                 Some(receiver.branch),
-                |position, image, repair| {
+                |position, image, repair, _| {
                     assert_eq!((position, repair), (0, Some(request)));
                     assert_eq!(image.payload(), crate::participant::data_fabric::R4);
                     true
