@@ -16,7 +16,10 @@ use pulsebeam_core::{
         wan::OmissionRun,
     },
 };
-use pulsebeam_runtime::time::{Duration, Instant};
+use pulsebeam_runtime::{
+    rt::EndpointInbox,
+    time::{Duration, Instant},
+};
 
 use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
 use crate::keys::ParticipantHandle;
@@ -675,7 +678,7 @@ struct Branch {
     interest_start: u64,
     admissions: LiveAdmissions,
     repairs: Option<Box<repair::Repairs>>,
-    queue: VecDeque<Queued>,
+    inbox: EndpointInbox<Queued>,
     filter: Option<Box<FilteredBranch>>,
     qualified_whole: bool,
     dd_reset: Option<u64>,
@@ -808,7 +811,7 @@ impl SourceFanout {
                 interest_start: 0,
                 admissions: LiveAdmissions::default(),
                 repairs: None,
-                queue: VecDeque::with_capacity(QUEUE_PACKETS),
+                inbox: EndpointInbox::preallocated(QUEUE_PACKETS),
                 qualified_whole,
                 filter,
                 dd_reset: None,
@@ -1168,7 +1171,7 @@ impl SourceFanout {
             if let Some(repairs) = &mut branch.repairs
                 && let Some(request) = repairs.for_fragment(fragment)
                 && branch
-                    .queue
+                    .inbox
                     .iter()
                     .any(|queued| queued.sequence == sequence && queued.repair_only.is_none())
                 && expectations
@@ -1210,7 +1213,7 @@ impl SourceFanout {
         }
         if let Some(branch) = self.branches.get_mut(&target.branch)
             && branch
-                .queue
+                .inbox
                 .iter()
                 .any(|queued| queued.sequence == sequence && queued.repair_only.is_none())
             && let Some(repairs) = &mut branch.repairs
@@ -1383,7 +1386,7 @@ impl SourceFanout {
             return RepairQueue::Unavailable;
         }
         if let Some(queued) = branch
-            .queue
+            .inbox
             .iter_mut()
             .find(|queued| queued.sequence == sequence)
         {
@@ -1393,10 +1396,7 @@ impl SourceFanout {
             }
         } else {
             let mut enqueue = || {
-                if branch.queue.len() >= QUEUE_PACKETS {
-                    return false;
-                }
-                branch.queue.push_back(Queued {
+                branch.inbox.offer_with(|| Queued {
                     sequence,
                     output_position: sequence,
                     queued_at: now,
@@ -1406,8 +1406,7 @@ impl SourceFanout {
                     selection: pulsebeam_core::dd::output::Mode::Whole,
                     entry: false,
                     frame: None,
-                });
-                true
+                })
             };
             match branch.admissions.offer(high, sequence, &mut enqueue) {
                 LiveOffer::Enqueued => {}
@@ -1442,7 +1441,7 @@ impl SourceFanout {
         loop {
             let branch = self.branches.get_mut(&handle)?;
             branch.discard_stale(now, &self.fates, &permits);
-            let front = branch.queue.front()?;
+            let front = branch.inbox.front()?;
             let (sequence, repair_only, hops, ingress) =
                 (front.sequence, front.repair_only, front.hops, front.ingress);
             let claim = branch.repairs.as_ref().and_then(|repairs| {
@@ -2242,7 +2241,7 @@ impl SourceFanout {
         }
         branch.discard_stale(now, &self.fates, &permits);
         let Some(queued) = branch
-            .queue
+            .inbox
             .front()
             .filter(|queued| queued.repair_only.is_none())
         else {
@@ -2294,7 +2293,7 @@ impl SourceFanout {
             // committed branch until this picture reaches the selected layer.
             if !marker && queued.entry && queued.ingress.is_some() {
                 let mut complete = false;
-                for next in branch.queue.iter().skip(1) {
+                for next in branch.inbox.iter().skip(1) {
                     let bound_marker = (|| {
                         let frozen = self.fates.get(&next.sequence)?;
                         let packet = frozen.packet.arrival_view(next.hops)?;
@@ -2316,7 +2315,11 @@ impl SourceFanout {
                         }
                         Some(false) => continue,
                         None => {
-                            let fence = branch.queue.back().map(|packet| packet.sequence);
+                            let fence = branch
+                                .inbox
+                                .iter()
+                                .next_back()
+                                .map(|packet| packet.sequence);
                             branch.reset_dd_output(fence);
                             return Ok(None);
                         }
@@ -2368,7 +2371,7 @@ impl SourceFanout {
                     * 1e6,
             );
         }
-        branch.queue.pop_front();
+        branch.inbox.pop();
         Ok(Some(result))
     }
 
@@ -2487,7 +2490,7 @@ impl Branch {
             return;
         }
         let LiveWork { sequence, hops, .. } = work;
-        let queue = &mut self.queue;
+        let inbox = &mut self.inbox;
         let mut filtered = None;
         let frame = evidence.and_then(|(q, status)| match status {
             FrameStatus::Resolved(number) => Some(FrameReservation {
@@ -2498,13 +2501,10 @@ impl Branch {
         });
         let outcome = work.enqueue(now, &mut self.admissions, || {
             let mut enqueue = |kind| {
-                if queue.len() >= QUEUE_PACKETS {
-                    return false;
+                if kind == Enqueue::Enter && !inbox.is_full() {
+                    inbox.clear();
                 }
-                if kind == Enqueue::Enter {
-                    queue.clear();
-                }
-                queue.push_back(Queued {
+                let offered = inbox.offer_with(|| Queued {
                     sequence,
                     output_position,
                     queued_at: Instant::now(),
@@ -2515,9 +2515,11 @@ impl Branch {
                     entry: kind == Enqueue::Enter,
                     frame,
                 });
-                metrics::histogram!("fabric_branch_depth_packets")
-                    .record(f64::from(u32::try_from(queue.len()).unwrap_or(u32::MAX)));
-                true
+                if offered {
+                    metrics::histogram!("fabric_branch_depth_packets")
+                        .record(f64::from(u32::try_from(inbox.len()).unwrap_or(u32::MAX)));
+                }
+                offered
             };
             if let Some(filter) = &mut self.filter {
                 let (qualified, frame) =
@@ -2550,9 +2552,9 @@ impl Branch {
                 }
                 if decision == Decision::Suspended {
                     self.dd_reset = self.dd_reset.max(Some(sequence));
-                    queue.clear();
+                    inbox.clear();
                 } else if matches!(decision, Decision::Admitted | Decision::Entered)
-                    && let Some(packet) = queue.back_mut()
+                    && let Some(packet) = inbox.iter_mut().next_back()
                 {
                     packet.selection = pulsebeam_core::dd::output::Mode::Filtered(
                         filter.selected_target().index(),
@@ -2633,7 +2635,7 @@ impl Branch {
         } else {
             self.dd_structure = None;
         }
-        self.queue.clear();
+        self.inbox.clear();
         true
     }
 
@@ -2643,7 +2645,7 @@ impl Branch {
         fates: &BTreeMap<u64, Frozen>,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
     ) {
-        while self.queue.front().is_some_and(|queued| {
+        while self.inbox.front().is_some_and(|queued| {
             !permits(queued.ingress)
                 || fates.get(&queued.sequence).is_none_or(|frozen| {
                     if let Some(request) = queued.repair_only {
@@ -2659,7 +2661,7 @@ impl Branch {
             metrics::counter!("fabric_branch_dropped_packets", "reason" => "stale_or_revoked")
                 .increment(1);
             if self.requires_dd() {
-                let fence = self.queue.iter().map(|queued| queued.sequence).max();
+                let fence = self.inbox.iter().map(|queued| queued.sequence).max();
                 self.reset_dd_output(fence);
                 return;
             }
@@ -2668,7 +2670,7 @@ impl Branch {
     }
 
     fn discard_front(&mut self) {
-        if let Some(queued) = self.queue.pop_front()
+        if let Some(queued) = self.inbox.pop()
             && let Some(repairs) = &mut self.repairs
         {
             repairs.release(queued.sequence);
