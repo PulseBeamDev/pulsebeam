@@ -161,9 +161,13 @@ impl ShardCore {
         transport: crate::route::NodeTransportAddress,
         association: std::num::NonZeroU64,
     ) {
-        self.execution
-            .registry
-            .retire_quic(connection, transport, association);
+        if let Some(handle) =
+            self.execution
+                .registry
+                .retire_quic(connection, transport, association)
+        {
+            self.execution.runtime.retire_fabric_participant(handle);
+        }
     }
 
     pub(super) fn quic_owner_handle(
@@ -596,11 +600,7 @@ impl ShardCore {
             Some(FabricOwner::Shard(binding)) => Some(binding.publication),
             _ => None,
         };
-        let member = publication
-            .and_then(|publication| execution.runtime.track_handle(publication))
-            .and_then(|track| execution.runtime.fabric_plan(track))
-            .is_some_and(|plan| plan.includes(receiver));
-        if !member {
+        if publication.is_none() {
             return false;
         }
         let lease = if reliable {
@@ -1095,9 +1095,6 @@ impl ShardExecution {
         }
         let track = self.runtime.track_handle(publication)?;
         let source = self.runtime.fabric_source_for_track(track)?;
-        if !self.runtime.fabric_plan(track)?.includes(receiver) {
-            return None;
-        }
         if let Some(publisher) = self.runtime.source_origin(track) {
             if !self.fabric_publisher_authorized(publisher, source) {
                 return None;
@@ -1138,11 +1135,6 @@ impl ShardExecution {
         if !self
             .fabric_unix_time()
             .is_some_and(|now| self.registry.current_quic_owner_authorized(receiver, now))
-            || !self
-                .runtime
-                .fabric_branch_track(branch)
-                .and_then(|track| self.runtime.fabric_plan(track))
-                .is_some_and(|plan| plan.includes(receiver))
         {
             return false;
         }
@@ -1457,9 +1449,8 @@ impl ShardExecution {
         lifetime: pulsebeam_link::BindingCutoff,
     ) -> Option<crate::route::fabric::LiveNetworkChild> {
         let track = self.runtime.track_handle(child.publication)?;
-        let plan = self.runtime.fabric_plan(track)?;
         let unix_now = self.fabric_unix_time();
-        if !plan.destinations().all(|member| {
+        if !self.runtime.fabric_subscribers(track).all(|member| {
             if self.registry.is_quic_owner(member) {
                 unix_now.is_some_and(|now| self.registry.current_quic_owner_authorized(member, now))
             } else {
@@ -1481,14 +1472,12 @@ impl ShardExecution {
         publication: crate::entity::PublicationKey,
     ) {
         if publication.kind() != crate::entity::TrackKind::Data {
-            if let Some(plan) = self.runtime.fabric_plan(track) {
-                for member in plan.destinations() {
-                    self.registry.wake_quic(member);
-                }
+            for member in self.runtime.fabric_subscribers(track) {
+                self.registry.wake_quic(member);
             }
             self.bind_installed_fabric_rtp_receivers(track, publication);
-        } else if let Some(plan) = self.runtime.fabric_plan(track) {
-            for member in plan.destinations() {
+        } else {
+            for member in self.runtime.fabric_subscribers(track) {
                 if !self.registry.wake_quic(member)
                     && let Some(receiver) = self.registry.resolve_mut(member)
                 {
@@ -1553,9 +1542,11 @@ impl ShardExecution {
     }
 
     fn has_planned_subscribers(&self, track: crate::keys::TrackHandle) -> bool {
-        self.runtime
-            .fabric_plan(track)
-            .is_some_and(|plan| !plan.local.is_empty() || !plan.remote.is_empty())
+        self.runtime.fabric_subscribers(track).next().is_some()
+            || self
+                .runtime
+                .fabric_plan(track)
+                .is_some_and(|plan| !plan.remote.is_empty())
     }
 
     fn has_publisher_interest(&self, track: crate::keys::TrackHandle, now: Instant) -> bool {
@@ -2360,25 +2351,9 @@ impl ShardExecution {
                     tracing::warn!("ignored a plan whose compiled destinations do not match");
                     return 0;
                 }
-                let local: Vec<_> = plan
-                    .local
-                    .iter()
-                    .filter_map(|connection| {
-                        let handle = self.registry.resolve_connection(*connection);
-                        debug_assert!(handle.is_some(), "a track plan must name a live connection");
-                        handle
-                    })
-                    .collect();
-                for &handle in &local {
-                    self.registry.wake_quic(handle);
-                }
                 self.runtime.apply_fabric_plan(
                     track_handle,
                     Some(crate::shard::router::InstalledTrackPlan {
-                        local: local
-                            .into_iter()
-                            .map(crate::shard::router::LocalSubscription::new)
-                            .collect(),
                         remote: plan.compiled_remote.clone(),
                         wan_transit: plan.wan_transit,
                         reverse_route: plan
@@ -2388,33 +2363,66 @@ impl ShardExecution {
                             .cloned(),
                     }),
                 );
-                plan.local
-                    .len()
-                    .saturating_add(plan.compiled_remote.len())
-                    .saturating_add(usize::from(
-                        plan.compiled_network_reverse.is_some() || plan.compiled_reverse.is_some(),
-                    ))
+                plan.compiled_remote.len().saturating_add(usize::from(
+                    plan.compiled_network_reverse.is_some() || plan.compiled_reverse.is_some(),
+                ))
             }
             None => {
                 debug_assert!(self.runtime.fabric_plan(track_handle).is_some());
                 usize::from(self.runtime.apply_fabric_plan(track_handle, None))
             }
         };
-        let active = self.has_planned_subscribers(track_handle);
+        self.update_fabric_demand(track_handle, operation.publication_id, previous);
+        cost
+    }
+
+    pub(super) fn apply_fabric_interests(
+        &mut self,
+        change: &crate::shard_update::FabricInterests,
+    ) -> usize {
+        let Some(track) = self.runtime.track_handle(change.publication) else {
+            return 0;
+        };
+        let resolve = |connection: &ConnectionId| self.registry.resolve_connection(*connection);
+        let revoke: Vec<_> = change.revoke.iter().filter_map(resolve).collect();
+        let subscribe: Vec<_> = change.subscribe.iter().filter_map(resolve).collect();
+        let previous = self.has_planned_subscribers(track);
+        self.runtime
+            .change_fabric_interests(track, &revoke, &subscribe);
+        self.update_fabric_demand(track, change.publication, previous);
+        for destination in subscribe {
+            if !self.registry.wake_quic(destination) {
+                self.bind_fabric_rtp_receiver(track, change.publication, destination);
+                if change.publication.kind() == crate::entity::TrackKind::Data
+                    && let Some(receiver) = self.registry.resolve_mut(destination)
+                {
+                    receiver.wake_fabric_receiver(change.publication);
+                    self.registry.wake_rtc(destination);
+                }
+            }
+        }
+        change.revoke.len().saturating_add(change.subscribe.len())
+    }
+
+    fn update_fabric_demand(
+        &mut self,
+        track: crate::keys::TrackHandle,
+        publication: crate::entity::PublicationKey,
+        previous: bool,
+    ) {
+        let active = self.has_planned_subscribers(track);
         if previous != active
-            && let Some(publisher) = self.runtime.source_origin(track_handle)
+            && let Some(publisher) = self.runtime.source_origin(track)
             && let Some(meta) = self.registry.resolve_mut(publisher)
         {
             let now = Instant::now();
             let remotely_demanded = self
                 .publisher_interests
                 .iter()
-                .any(|entry| entry.track == track_handle && now < entry.lease.expires);
-            meta.native_rtp_demand(operation.publication_id, active || remotely_demanded);
+                .any(|entry| entry.track == track && now < entry.lease.expires);
+            meta.native_rtp_demand(publication, active || remotely_demanded);
             self.registry.wake_rtc(publisher);
         }
-        self.bind_installed_fabric_rtp_receivers(track_handle, operation.publication_id);
-        cost
     }
 
     fn bind_installed_fabric_rtp_receivers(
@@ -2422,30 +2430,37 @@ impl ShardExecution {
         track: crate::keys::TrackHandle,
         publication: crate::entity::PublicationKey,
     ) {
+        let mut destinations = Vec::new();
+        destinations.extend(self.runtime.fabric_subscribers(track));
+        for destination in destinations {
+            self.bind_fabric_rtp_receiver(track, publication, destination);
+        }
+    }
+
+    fn bind_fabric_rtp_receiver(
+        &mut self,
+        track: crate::keys::TrackHandle,
+        publication: crate::entity::PublicationKey,
+        destination: ParticipantHandle,
+    ) {
         let whole_profile = self
             .runtime
             .fabric_source_for_track(track)
             .filter(|&source| self.runtime.fabric_dd_source(source).is_none())
             .and_then(|source| self.runtime.fabric_emission(source))
             .map(Emission::profile);
-        let Some(plan) = self.runtime.fabric_plan(track) else {
+        let Some(receiver) = self.registry.resolve_mut(destination) else {
             return;
         };
-        for entry in plan.local.clone() {
-            let destination = entry.destination;
-            let Some(receiver) = self.registry.resolve_mut(destination) else {
-                continue;
-            };
-            if let Some(profile) = whole_profile
-                && let Some((mid, primary)) = receiver.whep_rtp_output(publication, profile)
-            {
-                self.bind_ready_fabric_rtp(destination, track, mid, primary, profile, false);
-                continue;
-            }
-            let bindings = receiver.ready_rtp_bindings_for(track).collect::<Vec<_>>();
-            for (mid, primary, negotiated) in bindings {
-                self.bind_ready_fabric_rtp(destination, track, mid, primary, negotiated, true);
-            }
+        if let Some(profile) = whole_profile
+            && let Some((mid, primary)) = receiver.whep_rtp_output(publication, profile)
+        {
+            self.bind_ready_fabric_rtp(destination, track, mid, primary, profile, false);
+            return;
+        }
+        let bindings = receiver.ready_rtp_bindings_for(track).collect::<Vec<_>>();
+        for (mid, primary, negotiated) in bindings {
+            self.bind_ready_fabric_rtp(destination, track, mid, primary, negotiated, true);
         }
     }
 
@@ -3031,7 +3046,6 @@ impl ShardExecution {
                 });
         }
         if !self.fabric_io_authorized(publisher) {
-            self.runtime.retire_fabric_participant(publisher);
             return false;
         }
         let data = self
@@ -3403,12 +3417,7 @@ impl ShardExecution {
                 .install_fabric_branch(track, source, destination, emission, Some(target))
         } else if install_branch {
             self.install_fabric_branch(track, source, destination, emission)
-        } else if self.fabric_io_authorized(destination)
-            && self
-                .runtime
-                .fabric_plan(track)
-                .is_some_and(|plan| plan.includes(destination))
-        {
+        } else if self.fabric_io_authorized(destination) {
             self.runtime.remote_fabric_branch(source, destination)
         } else {
             None
@@ -3710,7 +3719,6 @@ impl ShardExecution {
             return;
         }
         if !self.fabric_io_authorized(destination) {
-            self.runtime.retire_fabric_participant(destination);
             return;
         }
         let Some(receiver) = self.registry.resolve_mut(destination) else {
@@ -3784,7 +3792,6 @@ impl ShardExecution {
             return Ok(None);
         }
         if !self.fabric_io_authorized(destination) {
-            self.runtime.retire_fabric_participant(destination);
             return Ok(None);
         }
         let Some(receiver) = self.registry.resolve_mut(destination) else {
@@ -5324,9 +5331,9 @@ mod wrong_owner_tests {
     }
 
     #[test]
-    fn replacement_waits_for_old_plans_to_release_the_participant_handle() {
+    fn replacement_waits_for_retirement_of_the_old_participant_handle() {
         use crate::route::NodeTransportAddress;
-        use crate::shard_update::{ShardUpdateOp, TrackPlan, TrackPlanUpdate, TrackRuntime};
+        use crate::shard_update::{ShardUpdateOp, TrackRuntime};
         use std::io::{Read, Seek};
         use std::time::Duration;
         use tracing_subscriber::fmt::format::FmtSpan;
@@ -5439,12 +5446,13 @@ mod wrong_owner_tests {
                     runtime: TrackRuntime::default(),
                 },
             );
-            writer.stage_plans(
+            writer.stage_interests(
                 1,
-                vec![TrackPlanUpdate {
-                    publication_id,
-                    plan: Some(TrackPlan::new([old_id], [], None)),
-                }],
+                crate::shard_update::FabricInterests {
+                    publication: publication_id,
+                    revoke: Vec::new(),
+                    subscribe: vec![old_id],
+                },
             );
             writer.publish();
             assert_eq!(core.apply_updates(1), 1);
@@ -5452,9 +5460,7 @@ mod wrong_owner_tests {
             assert_eq!(
                 core.execution
                     .runtime
-                    .fabric_plan(track_handle)
-                    .unwrap()
-                    .destinations()
+                    .fabric_subscribers(track_handle)
                     .collect::<Vec<_>>(),
                 vec![old_handle]
             );
@@ -5488,19 +5494,18 @@ mod wrong_owner_tests {
             assert_eq!(
                 core.execution
                     .runtime
-                    .fabric_plan(track_handle)
-                    .unwrap()
-                    .destinations()
+                    .fabric_subscribers(track_handle)
                     .collect::<Vec<_>>(),
                 vec![old_handle]
             );
 
-            writer.stage_plans(
+            writer.stage_interests(
                 2,
-                vec![TrackPlanUpdate {
-                    publication_id,
-                    plan: Some(TrackPlan::default()),
-                }],
+                crate::shard_update::FabricInterests {
+                    publication: publication_id,
+                    revoke: vec![old_id],
+                    subscribe: Vec::new(),
+                },
             );
             writer.stage(
                 2,
@@ -5572,10 +5577,9 @@ mod wrong_owner_tests {
             assert!(
                 core.execution
                     .runtime
-                    .fabric_plan(track_handle)
-                    .unwrap()
-                    .local
-                    .is_empty()
+                    .fabric_subscribers(track_handle)
+                    .next()
+                    .is_none()
             );
 
             let mut udp = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
@@ -5639,21 +5643,20 @@ mod wrong_owner_tests {
             );
             assert!(core.execution.pending_replacements.is_empty());
 
-            writer.stage_plans(
+            writer.stage_interests(
                 4,
-                vec![TrackPlanUpdate {
-                    publication_id,
-                    plan: Some(TrackPlan::new([replacement_id], [], None)),
-                }],
+                crate::shard_update::FabricInterests {
+                    publication: publication_id,
+                    revoke: Vec::new(),
+                    subscribe: vec![replacement_id],
+                },
             );
             writer.publish();
             assert_eq!(core.apply_updates(1), 1);
             assert_eq!(
                 core.execution
                     .runtime
-                    .fabric_plan(track_handle)
-                    .unwrap()
-                    .destinations()
+                    .fabric_subscribers(track_handle)
                     .collect::<Vec<_>>(),
                 [new_handle]
             );

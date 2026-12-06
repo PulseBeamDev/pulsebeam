@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
 };
 
@@ -23,7 +23,8 @@ use crate::{
         fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
     },
     shard_update::{
-        ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate, TrackRouteAction, TrackRuntime,
+        FabricInterests, ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate,
+        TrackRouteAction, TrackRuntime,
     },
     track::{Track, TrackSelector},
 };
@@ -121,6 +122,10 @@ pub(super) enum TrackLifecycleOperation {
     Plans {
         shard: ShardId,
         plans: Vec<TrackPlanUpdate>,
+    },
+    Interests {
+        shard: ShardId,
+        change: FabricInterests,
     },
     ParticipantEffect {
         shard: ShardId,
@@ -241,25 +246,12 @@ impl DesiredTrackState {
         shards.sort_by_key(|shard| shard.index());
         shards
     }
-
-    fn local_bindings(&self, shard: ShardId) -> Vec<ConnectionId> {
-        let mut connections = self
-            .bindings
-            .iter()
-            .filter_map(|participant| self.locations.get(participant))
-            .filter(|location| location.shard == shard)
-            .map(|location| location.connection)
-            .collect::<Vec<_>>();
-        connections.sort();
-        connections
-    }
 }
 
 struct RuntimePlan {
     shard: ShardId,
     origin: ConnectionId,
     publication_id: PublicationKey,
-    local: Vec<ConnectionId>,
     remote: Vec<NodeRouteAddress>,
     wan_transit: bool,
     reverse: Option<NodeRouteAddress>,
@@ -1340,6 +1332,7 @@ impl TrackLifecycle {
         self.reserve_candidate_destinations(identity, &desired, now);
 
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
+        self.stage_fabric_interests(identity, &desired, &mut stager);
         self.reconcile_remote_residency(identity, &desired, &mut stager);
         self.stage_active_views(identity, &desired, &mut stager);
         self.release_unused_destinations(identity, &desired, now);
@@ -1655,6 +1648,50 @@ impl TrackLifecycle {
         }
     }
 
+    fn stage_fabric_interests(
+        &self,
+        identity: TrackAncestry,
+        desired: &DesiredTrackState,
+        stager: &mut TrackLifecycleStager,
+    ) {
+        let current = desired
+            .bindings
+            .iter()
+            .filter_map(|id| desired.locations.get(id))
+            .map(|location| (location.shard, location.connection))
+            .collect::<BTreeSet<_>>();
+        let previous = self
+            .bindings
+            .get(&identity)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.locations.get(&identity)?.get(id))
+            .map(|location| (location.shard, location.connection))
+            .collect::<BTreeSet<_>>();
+        let mut changes = BTreeMap::new();
+        for (&(shard, connection), subscribe) in previous
+            .difference(&current)
+            .map(|entry| (entry, false))
+            .chain(current.difference(&previous).map(|entry| (entry, true)))
+        {
+            let change = changes.entry(shard).or_insert_with(|| FabricInterests {
+                publication: identity.publication_id,
+                revoke: Vec::new(),
+                subscribe: Vec::new(),
+            });
+            if subscribe {
+                change.subscribe.push(connection);
+            } else {
+                change.revoke.push(connection);
+            }
+        }
+        for (shard, change) in changes {
+            stager
+                .operations
+                .push(TrackLifecycleOperation::Interests { shard, change });
+        }
+    }
+
     fn reconcile_remote_residency(
         &mut self,
         identity: TrackAncestry,
@@ -1761,7 +1798,6 @@ impl TrackLifecycle {
                 shard: origin.shard,
                 origin: origin.connection,
                 publication_id: placement.placement.publication_id,
-                local: desired.local_bindings(origin.shard),
                 remote,
                 wan_transit: false,
                 reverse: desired.track.reverse(),
@@ -1821,7 +1857,6 @@ impl TrackLifecycle {
                     shard,
                     origin: desired.track.meta().connection_id,
                     publication_id: destination.placement.publication_id,
-                    local: desired.local_bindings(shard),
                     remote: Vec::new(),
                     wan_transit: desired.transit == Some(shard),
                     reverse: desired.track.reverse(),
@@ -1871,7 +1906,7 @@ impl TrackLifecycle {
         // Keep the generation/update-stream marker between preparing the runtime
         // and publishing the forwarding plan for that shard.
         stager.update(runtime.shard, ShardUpdateOp::Placeholder);
-        let mut plan = TrackPlan::new(runtime.local, runtime.remote, runtime.reverse);
+        let mut plan = TrackPlan::new(runtime.remote, runtime.reverse);
         plan.wan_transit = runtime.wan_transit;
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }
@@ -2251,6 +2286,19 @@ mod tests {
             .collect()
     }
 
+    fn fabric_interest_changes(
+        outcome: &TrackLifecycleOutcome,
+    ) -> Vec<(ShardId, &FabricInterests)> {
+        outcome
+            .operations
+            .iter()
+            .filter_map(|op| match op {
+                TrackLifecycleOperation::Interests { shard, change } => Some((*shard, change)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn op_kinds(outcome: &TrackLifecycleOutcome) -> Vec<OpKind> {
         let mut kinds = Vec::new();
         for operation in &outcome.operations {
@@ -2274,6 +2322,7 @@ mod tests {
                         });
                     }
                 }
+                TrackLifecycleOperation::Interests { .. } => {}
                 TrackLifecycleOperation::Update { op, .. } => match op {
                     ShardUpdateOp::InstallRoute { action, .. } => match action {
                         TrackRouteAction::Forward { .. } => kinds.push(OpKind::InstallForward),
@@ -2602,6 +2651,17 @@ mod tests {
         assert!(outcomes.is_empty());
 
         let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
+        let changes = fabric_interest_changes(&outcome);
+        let [(shard, change)] = changes.as_slice() else {
+            panic!("expected one Fabric interest change");
+        };
+        assert_eq!(*shard, ShardId::new(0));
+        assert_eq!(change.publication, identity.publication_id);
+        assert_eq!(
+            change.subscribe,
+            [registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id]
+        );
+        assert!(change.revoke.is_empty());
         assert_eq!(
             effect_kinds(&outcome),
             vec![
@@ -2718,7 +2778,7 @@ mod tests {
             route_scope: Some(super::super::link::RouteScope { ingress: Some(peer), .. }), ..
         } if *publication_id == publication && *peer == upstream)));
         assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Plans { plans, .. }
-            if plans.iter().any(|update| update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.local.is_empty() && plan.wan_transit)))));
+            if plans.iter().any(|update| update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.wan_transit)))));
         assert!(!installed.operations.iter().any(|operation| matches!(
             operation,
             TrackLifecycleOperation::ParticipantEffect { .. }
@@ -3445,12 +3505,14 @@ mod tests {
             .pop()
             .unwrap();
         assert!(effect_kinds(&second).is_empty());
+        assert!(fabric_interest_changes(&second).is_empty());
 
         let remove_exact = lifecycle
             .unsubscribe(room(1), participant(2), exact, &registry, Instant::now())
             .pop()
             .unwrap();
         assert!(effect_kinds(&remove_exact).is_empty());
+        assert!(fabric_interest_changes(&remove_exact).is_empty());
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
 
@@ -3464,6 +3526,16 @@ mod tests {
             )
             .pop()
             .unwrap();
+        let changes = fabric_interest_changes(&remove_last);
+        let [(_, change)] = changes.as_slice() else {
+            panic!("expected one Fabric revocation");
+        };
+        assert_eq!(change.publication, identity.publication_id);
+        assert_eq!(
+            change.revoke,
+            [registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id]
+        );
+        assert!(change.subscribe.is_empty());
         assert_eq!(
             effect_kinds(&remove_last),
             vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]

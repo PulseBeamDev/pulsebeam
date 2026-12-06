@@ -464,39 +464,20 @@ struct TrackRuntime {
     publisher: Option<ParticipantHandle>,
     plan: Option<InstalledTrackPlan>,
     last_subscription: u64,
+    subscriptions: Vec<LocalSubscription>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InstalledTrackPlan {
-    pub local: Vec<LocalSubscription>,
     pub remote: Vec<crate::shard_update::CompiledRoute>,
     pub wan_transit: bool,
     pub reverse_route: Option<crate::shard_update::CompiledRoute>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LocalSubscription {
-    pub destination: ParticipantHandle,
+struct LocalSubscription {
+    destination: ParticipantHandle,
     serial: u64,
-}
-
-impl LocalSubscription {
-    pub fn new(destination: ParticipantHandle) -> Self {
-        Self {
-            destination,
-            serial: 0,
-        }
-    }
-}
-
-impl InstalledTrackPlan {
-    pub(crate) fn destinations(&self) -> impl Iterator<Item = ParticipantHandle> + '_ {
-        self.local.iter().map(|subscriber| subscriber.destination)
-    }
-
-    pub(crate) fn includes(&self, destination: ParticipantHandle) -> bool {
-        self.destinations().any(|member| member == destination)
-    }
 }
 
 fn admits_fabric_encoding<'a>(
@@ -578,6 +559,16 @@ impl ShardRuntime {
 
     pub(crate) fn fabric_plan(&self, handle: TrackHandle) -> Option<&InstalledTrackPlan> {
         self.tracks.get(handle)?.plan.as_ref()
+    }
+
+    pub(crate) fn fabric_subscribers(
+        &self,
+        handle: TrackHandle,
+    ) -> impl Iterator<Item = ParticipantHandle> + '_ {
+        self.tracks
+            .get(handle)
+            .into_iter()
+            .flat_map(|track| track.subscriptions.iter().map(|entry| entry.destination))
     }
 
     pub(crate) fn source_origin(&self, handle: TrackHandle) -> Option<ParticipantHandle> {
@@ -753,8 +744,10 @@ impl ShardRuntime {
         let track = self.shard_fabric_track(binding)?;
         let existing_source = self.shard_fabric_source(binding);
         let bound = self.tracks.get_mut(track)?;
-        let plan = bound.plan.as_ref()?;
-        if plan.local.is_empty() || plan.local.len() > MAX_BRANCHES {
+        if bound.plan.is_none()
+            || bound.subscriptions.is_empty()
+            || bound.subscriptions.len() > MAX_BRANCHES
+        {
             return None;
         }
         if bound.origin.is_some()
@@ -860,12 +853,10 @@ impl ShardRuntime {
         else {
             return Err(Rejection::Binding);
         };
-        let plan = self
+        if !self
             .tracks
             .get(bound.track)
-            .and_then(|track| track.plan.as_ref());
-        if !plan
-            .and_then(|plan| plan.local.first())
+            .and_then(|track| track.subscriptions.first())
             .is_some_and(|entry| entry.serial <= subscriptions_through)
         {
             return Err(Rejection::Binding);
@@ -881,7 +872,9 @@ impl ShardRuntime {
         let RouteAction::Forward { target } = self.routes.resolve(child.destination)? else {
             return None;
         };
-        let plan = self.tracks.get(target)?.plan.as_ref()?;
+        let track = self.tracks.get(target)?;
+        let plan = track.plan.as_ref()?;
+        let subscribers = &track.subscriptions;
         if !lifetime.is_live()
             || child.ingress.purpose != pulsebeam_link::FabricPurpose::Live
             || self.publication_id(target) != Some(child.publication)
@@ -893,8 +886,8 @@ impl ShardRuntime {
                         && window.ssrc().get().to_be_bytes() == child.ingress.key.to_bytes()
                 },
             )
-            || (plan.local.is_empty() && !(plan.wan_transit && child.window.is_some()))
-            || plan.local.len() > MAX_BRANCHES
+            || (subscribers.is_empty() && !(plan.wan_transit && child.window.is_some()))
+            || subscribers.len() > MAX_BRANCHES
         {
             return None;
         }
@@ -906,6 +899,7 @@ impl ShardRuntime {
         }
         let track = self.tracks.get_mut(target)?;
         let plan = track.plan.as_ref()?;
+        let subscribers = track.subscriptions.iter().map(|entry| entry.destination);
         if track.origin.is_some()
             || track.publisher.is_some()
             || !fabric_profile_fits(track.id.kind(), child.emission)
@@ -934,11 +928,11 @@ impl ShardRuntime {
                 || children
                     .iter()
                     .any(|member| member.spec.window.is_some() != child.window.is_some())
-                || members.len() != plan.local.len()
-                || !plan.destinations().all(|member| members.contains(&member))
+                || members.len() != subscribers.len()
+                || !subscribers.clone().all(|member| members.contains(&member))
                 || (child.window.is_none() || !child.emission.supports_wan_video_projection())
-                    && !plan
-                        .destinations()
+                    && !subscribers
+                        .clone()
                         .all(|member| source.fanout.branch_for(member).is_some())
             {
                 return None;
@@ -963,7 +957,7 @@ impl ShardRuntime {
                 return None;
             }
             let mut fanout = SourceFanout::new(child.emission);
-            for member in plan.destinations() {
+            for member in subscribers.clone() {
                 fanout.install_branch(member, child.emission)?;
             }
             let source = self.fabric_sources.insert(FabricSource {
@@ -983,7 +977,7 @@ impl ShardRuntime {
                     media_repairs: Vec::new(),
                     last_media_refresh: None,
                     last_ingress: NonZeroU64::MIN,
-                    members: plan.destinations().collect(),
+                    members: subscribers.collect(),
                     wan_transit: plan.wan_transit,
                     relays: LiveRelays::default(),
                     expected_parents: None,
@@ -1038,10 +1032,6 @@ impl ShardRuntime {
         let handle = FabricLocalBranch { source, branch };
         self.fabric_handoff_owner(handle, member)?;
         Some(handle)
-    }
-
-    pub(super) fn fabric_branch_track(&self, branch: FabricLocalBranch) -> Option<TrackHandle> {
-        Some(self.fabric_sources.get(branch.source)?.track)
     }
 
     pub(super) fn network_fabric_branch(
@@ -1642,9 +1632,9 @@ impl ShardRuntime {
 
     pub(crate) fn retire_fabric_participant(&mut self, participant: ParticipantHandle) {
         for (_, track) in &mut self.tracks {
-            if let Some(plan) = &mut track.plan {
-                plan.local.retain(|entry| entry.destination != participant);
-            }
+            track
+                .subscriptions
+                .retain(|entry| entry.destination != participant);
         }
         self.fabric_sources.retain(|key, source| {
             if source.ingress.owner() == FabricOwner::Local(participant) {
@@ -1666,41 +1656,76 @@ impl ShardRuntime {
     pub(crate) fn apply_fabric_plan(
         &mut self,
         track: TrackHandle,
-        mut plan: Option<InstalledTrackPlan>,
+        plan: Option<InstalledTrackPlan>,
     ) -> bool {
-        let Some(track) = self.tracks.get_mut(track) else {
+        let Some(bound) = self.tracks.get_mut(track) else {
             return false;
         };
-        if let Some(next) = &mut plan {
-            for entry in &mut next.local {
-                if let Some(previous) = track.plan.as_ref().and_then(|previous| {
-                    previous
-                        .local
-                        .iter()
-                        .find(|old| old.destination == entry.destination)
-                }) {
-                    entry.serial = previous.serial;
-                } else {
-                    track.last_subscription =
-                        track.last_subscription.checked_add(1).unwrap_or_else(|| {
-                            pulsebeam_runtime::fatal!("Fabric subscription lifetime exhausted")
-                        });
-                    entry.serial = track.last_subscription;
+        let previous = std::mem::replace(&mut bound.plan, plan);
+        if bound.plan.is_none() {
+            bound.subscriptions.clear();
+            for &key in bound.media.sources() {
+                if let Some(source) = self.fabric_sources.get_mut(key) {
+                    source.ingress.retain_members(|_| false);
+                    source.fanout.retain_destinations(|_| false);
                 }
             }
-            // Preserve the oldest live subscription for constant-time shard ingress qualification.
-            next.local.sort_unstable_by_key(|entry| entry.serial);
         }
-        let previous = std::mem::replace(&mut track.plan, plan);
+        self.reconcile_fabric_tracks(track);
+        previous.is_some()
+    }
+
+    pub(super) fn change_fabric_interests(
+        &mut self,
+        track: TrackHandle,
+        revoke: &[ParticipantHandle],
+        subscribe: &[ParticipantHandle],
+    ) {
+        let Some(bound) = self.tracks.get_mut(track) else {
+            return;
+        };
+        bound
+            .subscriptions
+            .retain(|entry| !revoke.contains(&entry.destination));
+        // Fence revoked branches even when the same connection subscribes again in this turn.
+        for &key in bound.media.sources().iter().filter(|_| !revoke.is_empty()) {
+            if let Some(source) = self.fabric_sources.get_mut(key) {
+                source
+                    .ingress
+                    .retain_members(|destination| !revoke.contains(&destination));
+                source
+                    .fanout
+                    .retain_destinations(|destination| !revoke.contains(&destination));
+            }
+        }
+        for &destination in subscribe {
+            if bound
+                .subscriptions
+                .iter()
+                .any(|entry| entry.destination == destination)
+            {
+                continue;
+            }
+            bound.last_subscription = bound.last_subscription.checked_add(1).unwrap_or_else(|| {
+                pulsebeam_runtime::fatal!("Fabric subscription lifetime exhausted")
+            });
+            bound.subscriptions.push(LocalSubscription {
+                destination,
+                serial: bound.last_subscription,
+            });
+        }
+        self.reconcile_fabric_tracks(track);
+    }
+
+    fn reconcile_fabric_tracks(&mut self, key: TrackHandle) {
+        let Some(track) = self.tracks.get(key) else {
+            return;
+        };
         let plan = track.plan.as_ref();
         for &key in track.media.sources() {
             let Some(source) = self.fabric_sources.get_mut(key) else {
                 continue;
             };
-            let still_authorized =
-                |destination| plan.is_some_and(|plan| plan.includes(destination));
-            source.ingress.retain_members(still_authorized);
-            source.fanout.retain_destinations(still_authorized);
             if let FabricIngress::Network {
                 wan_transit,
                 members,
@@ -1710,8 +1735,8 @@ impl ShardRuntime {
                 ..
             } = &mut source.ingress
             {
-                if let Some(plan) = plan {
-                    for member in plan.destinations() {
+                if plan.is_some() {
+                    for member in track.subscriptions.iter().map(|entry| entry.destination) {
                         if !members.contains(&member)
                             && source.fanout.install_branch(member, *emission).is_some()
                         {
@@ -1734,7 +1759,6 @@ impl ShardRuntime {
                 });
             }
         }
-        previous.is_some()
     }
 
     pub(super) fn fabric_sequence_anchor(
@@ -1946,9 +1970,10 @@ impl ShardRuntime {
         receiver: Emission,
         target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     ) -> Option<FabricLocalBranch> {
-        let plan = self.tracks.get(track)?.plan.as_ref()?;
-        let serial = plan
-            .local
+        let serial = self
+            .tracks
+            .get(track)?
+            .subscriptions
             .iter()
             .find(|entry| entry.destination == destination)?
             .serial;
@@ -3894,6 +3919,7 @@ impl ShardRuntime {
             publisher,
             plan: None,
             last_subscription: 0,
+            subscriptions: Vec::new(),
         });
         self.track_handles.insert(publication_id, handle);
         handle
@@ -4300,10 +4326,8 @@ mod tests {
         runtime
             .routes
             .install_action(route, RouteAction::Forward { target: track });
-        let plan = InstalledTrackPlan {
-            local: vec![LocalSubscription::new(receiver)],
-            ..Default::default()
-        };
+        let plan = InstalledTrackPlan::default();
+        runtime.change_fabric_interests(track, &[], &[receiver]);
         let emission =
             Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let install = |runtime: &mut ShardRuntime, number: u32| {

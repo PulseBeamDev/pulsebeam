@@ -493,15 +493,15 @@ impl ParticipantRegistry {
         connection: ConnectionId,
         ingress: NodeTransportAddress,
         association: NonZeroU64,
-    ) {
-        let Some(handle) = self.resolve_connection(connection) else {
-            return;
-        };
+    ) -> Option<ParticipantHandle> {
+        let handle = self.resolve_connection(connection)?;
         if matches!(self.participants.get(handle).map(Box::as_ref),
             Some(ShardOwner::Quic(owner)) if owner.ingress == ingress && owner.association == association)
         {
             self.remove_quic_owner(handle, connection, ingress);
+            return Some(handle);
         }
+        None
     }
 
     fn remove_quic_owner(
@@ -737,9 +737,15 @@ mod tests {
                 .revision,
             2
         );
-        registry.retire_quic(connection, address, NonZeroU64::new(2).unwrap());
+        assert_eq!(
+            registry.retire_quic(connection, address, NonZeroU64::new(2).unwrap()),
+            None
+        );
         assert_eq!(registry.resolve_connection(connection), Some(handle));
-        registry.retire_quic(connection, address, serial);
+        assert_eq!(
+            registry.retire_quic(connection, address, serial),
+            Some(handle)
+        );
         assert_eq!(registry.resolve_connection(connection), None);
         assert_eq!(registry.resolve_transport(address), None);
         assert_eq!(registry.len(), 0);

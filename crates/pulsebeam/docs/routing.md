@@ -24,7 +24,7 @@ or media kind.
   subscribe ─────┘                              │
                                                ▼
                            per-shard ordered generation
-                      lifecycle + participant effects + plans
+                  lifecycle + participant effects + interests + routes
                                                │
                  ┌─────────────────────────────┼─────────────────────────┐
                  ▼                             ▼                         ▼
@@ -36,7 +36,7 @@ or media kind.
   packet + TrackHandle
           │
           ▼
-  TrackPlan { local participants, remote routes, reverse route }
+  Fabric publication { local subscriptions, remote routes, reverse route }
           │
           ├─► local ParticipantHandle ─► participant
           │
@@ -49,7 +49,7 @@ or media kind.
                               destination TrackHandle
                                       │
                                       ▼
-                         destination-local TrackPlan
+                        destination-local Fabric publication
 ```
 
 The invariant is:
@@ -128,24 +128,15 @@ own `TrackHandle` when the runtime becomes resident. A candidate-only placement
 remains dormant: it has no handle, forward route, runtime, plan or origin remote
 entry. Those are installed only while the shard has at least one active binding.
 
-Controller-to-shard updates name local recipients by `ConnectionId`. Each
-resident publication resolves those identities into its own Fabric state:
+The controller sends authorized subscription additions and revocations by
+`ConnectionId`, independently of the route plan. Fabric resolves those IDs
+into local subscription lifetimes on the publication. Cross-shard ingress
+only authorizes lifetimes present at its exact source installation. Revoking
+and re-adding the same recipient creates a new lifetime.
 
-```text
-TrackPlan {
-    local:         [LocalSubscription]
-    remote:        [NodeRouteAddress]
-    reverse_route: optional NodeRouteAddress
-}
-```
-
-- `local` contains the current subscription lifetimes on this shard. Each
-  lifetime names one `ParticipantHandle`. Cross-shard ingress only authorizes
-  lifetimes present at its exact source installation; revoking and re-adding
-  the same recipient creates a new lifetime.
-- `remote` contains one route per destination shard, not one route per remote
-  participant. The destination plan performs the second-stage local fanout.
-- `reverse_route` addresses feedback or reliable control toward the publisher.
+The route plan supplies one forward route per destination shard, not one per
+remote participant. Fabric on the destination shard performs the local fanout.
+The reverse route carries feedback or reliable control toward the publisher.
 
 There is no generic destination type and no audio, video, realtime-data or
 reliable-data plan image. Fabric stores the installed plan on the publication

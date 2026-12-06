@@ -436,13 +436,11 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
     actor.commit_materialization(pending, wall).unwrap();
     let mut forwarded = Vec::new();
     while let Ok(update) = updates.try_recv() {
-        forwarded.extend(update.plans.iter().filter_map(|entry| {
-            entry
-                .plan
-                .as_ref()?
-                .local
+        forwarded.extend(update.interests.iter().filter_map(|change| {
+            change
+                .subscribe
                 .contains(&listener_connection)
-                .then_some(entry.publication_id)
+                .then_some(change.publication)
         }));
     }
     assert_eq!(forwarded, [publications[1], publications[3]]);
@@ -582,6 +580,7 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             assert!(outcome.operations.iter().all(|operation| match operation {
                 TrackLifecycleOperation::Update { shard, .. }
                 | TrackLifecycleOperation::Plans { shard, .. }
+                | TrackLifecycleOperation::Interests { shard, .. }
                 | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
                     *shard != ShardId::new(1),
             }));

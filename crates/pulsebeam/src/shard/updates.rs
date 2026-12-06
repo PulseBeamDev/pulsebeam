@@ -91,23 +91,36 @@ impl ShardUpdateApplication {
                 }
                 self.pending_update_lifecycle = true;
             }
+            let mut touched = 0usize;
+            let interests = delta.interests.len();
+            let operations = interests.saturating_add(delta.plans.len());
             let end = self
                 .pending_plan_index
                 .saturating_add(SHARD_PLAN_OPERATION_BUDGET)
-                .min(delta.plans.len());
-            let operations = delta
+                .min(operations);
+            for interest in delta
+                .interests
+                .get(self.pending_plan_index.min(interests)..end.min(interests))
+                .unwrap_or_default()
+            {
+                touched = touched.saturating_add(execution.apply_fabric_interests(interest));
+            }
+            for plan in delta
                 .plans
-                .get(self.pending_plan_index..end)
-                .unwrap_or_default();
-            let touched = operations.iter().fold(0usize, |touched, operation| {
-                touched.saturating_add(execution.apply_plan(operation))
-            });
+                .get(
+                    self.pending_plan_index.saturating_sub(interests)
+                        ..end.saturating_sub(interests),
+                )
+                .unwrap_or_default()
+            {
+                touched = touched.saturating_add(execution.apply_plan(plan));
+            }
             self.pending_plan_index = end;
             #[cfg(not(feature = "sim"))]
             let _ = touched;
             #[cfg(feature = "sim")]
             crate::sim_metrics::record_routing_work("plan_entries_touched", touched);
-            if self.pending_plan_index < delta.plans.len() {
+            if end < operations {
                 self.pending_update = Some(delta);
                 break;
             }

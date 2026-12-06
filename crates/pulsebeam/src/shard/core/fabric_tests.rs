@@ -6,7 +6,7 @@ use crate::{
     entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind},
     id::ShardId,
     route::TransportRoute,
-    shard_update::{ShardUpdateOp, TrackPlan, TrackPlanUpdate},
+    shard_update::{FabricInterests, ShardUpdateOp, TrackPlan, TrackPlanUpdate},
 };
 
 #[test]
@@ -96,11 +96,19 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(without_plan.try_recv(), Ok(None));
 
+    writer.stage_interests(
+        2,
+        FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: vec![receiver],
+        },
+    );
     writer.stage_plans(
         2,
         vec![TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver], [], None)),
+            plan: Some(TrackPlan::default()),
         }],
     );
     let mut installed = writer.stage_live_network_child(2, child, lifetime());
@@ -379,9 +387,14 @@ impl FabricRtpFixture {
         let track = execution
             .runtime
             .install_track(publication_id, None, Some(publisher), None);
+        execution.apply_fabric_interests(&FabricInterests {
+            publication: publication_id,
+            revoke: Vec::new(),
+            subscribe: vec![receiver_id],
+        });
         execution.apply_plan(&TrackPlanUpdate {
             publication_id,
-            plan: Some(TrackPlan::new([receiver_id], [], None)),
+            plan: Some(TrackPlan::default()),
         });
         let extensions = target.map(|_| ExtensionKind::DependencyDescriptor);
         let emission = Emission::new(profile, extensions.as_slice()).unwrap();
@@ -457,9 +470,10 @@ impl FabricRtpFixture {
                 emission,
             )
             .unwrap();
-        core.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::new([receiver_id], [], None)),
+        core.execution.apply_fabric_interests(&FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: vec![receiver_id],
         });
         let track = core.execution.runtime.track_handle(publication).unwrap();
         let branch = core
@@ -507,10 +521,10 @@ impl FabricRtpFixture {
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
-        let rtc = self.receiver().connection_id;
-        self.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::new([rtc, connection], [], None)),
+        self.execution.apply_fabric_interests(&FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: vec![connection],
         });
         let branch = self
             .execution
@@ -528,10 +542,11 @@ impl FabricRtpFixture {
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
-        let rtc = self.receiver().connection_id;
-        self.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::new([rtc], [], None)),
+        let connection = self.execution.registry.connection_id(receiver).unwrap();
+        self.execution.apply_fabric_interests(&FabricInterests {
+            publication,
+            revoke: vec![connection],
+            subscribe: Vec::new(),
         });
         assert!(!self.execution.quic_receiver_branch_live(branch, receiver));
     }
@@ -654,7 +669,7 @@ impl FabricRtpFixture {
                 tag: crate::link::delivery_tag(address),
             })
             .unwrap();
-        let mut plan = TrackPlan::new([], [address], None);
+        let mut plan = TrackPlan::new(vec![address], None);
         plan.compiled_remote.push(CompiledRoute {
             address,
             tx,
@@ -669,9 +684,14 @@ impl FabricRtpFixture {
         let track = execution
             .runtime
             .install_track(publication, None, None, None);
+        execution.apply_fabric_interests(&FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: vec![receiver_id],
+        });
         execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver_id], [], None)),
+            plan: Some(TrackPlan::default()),
         });
         execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
             address,
@@ -875,9 +895,14 @@ impl FabricRtpFixture {
                 publication_id: publication
             }
         ));
+        self.execution.apply_fabric_interests(&FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: vec![receiver],
+        });
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver], [], None)),
+            plan: Some(TrackPlan::default()),
         });
         let source = self
             .execution
@@ -961,13 +986,6 @@ impl FabricRtpFixture {
         use crate::shard_update::CompiledRoute;
         let track = self.binding().track;
         let publication = self.execution.runtime.publication_id(track).unwrap();
-        let local = self
-            .execution
-            .runtime
-            .fabric_plan(track)
-            .unwrap()
-            .destinations()
-            .map(|receiver| self.execution.registry.connection_id(receiver).unwrap());
         let address = NodeRouteAddress::new(RouteId::new(ShardId::new(1), 2), 1);
         let mut links =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
@@ -978,7 +996,7 @@ impl FabricRtpFixture {
                 tag: crate::link::delivery_tag(address),
             })
             .unwrap();
-        let mut plan = TrackPlan::new(local, [address], None);
+        let mut plan = TrackPlan::new(vec![address], None);
         plan.compiled_remote.push(CompiledRoute {
             address,
             tx,
@@ -1090,9 +1108,14 @@ impl FabricRtpFixture {
                 track: Box::new(track.clone()),
             }
         ));
+        self.execution.apply_fabric_interests(&FabricInterests {
+            publication: track.id(),
+            revoke: Vec::new(),
+            subscribe: vec![connection],
+        });
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: track.id(),
-            plan: Some(TrackPlan::new([connection], [], None)),
+            plan: Some(TrackPlan::default()),
         });
         assert!(self.execution.apply_participant_effect(
             connection,
@@ -1489,9 +1512,10 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         );
         core.execution.advance_publisher_interests(expiry);
         assert!(core.execution.publisher_interests.is_empty());
-        core.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::new([receiver_id], [], None)),
+        core.execution.apply_fabric_interests(&FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: vec![receiver_id],
         });
         let branch = core
             .install_quic_rtp_branch(receiver, publication, emission(rx), None)
@@ -1625,13 +1649,10 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
             .bind_quic_data_publisher(source, publisher, installation, None)
     );
     assert!(execution.fabric_publisher_authorized(publisher, source));
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(TrackPlan::new(
-            [execution.registry.connection_id(other).unwrap()],
-            [],
-            None,
-        )),
+    execution.apply_fabric_interests(&FabricInterests {
+        publication,
+        revoke: Vec::new(),
+        subscribe: vec![subscriber_connection],
     });
     let branch = execution
         .runtime
@@ -2005,9 +2026,14 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     let track = execution
         .runtime
         .install_track(publication, None, None, None);
+    execution.apply_fabric_interests(&FabricInterests {
+        publication,
+        revoke: Vec::new(),
+        subscribe: vec![receiver_id, replacement_id],
+    });
     execution.apply_plan(&TrackPlanUpdate {
         publication_id: publication,
-        plan: Some(TrackPlan::new([receiver_id, replacement_id], [], None)),
+        plan: Some(TrackPlan::default()),
     });
     let address = NodeRouteAddress::new(RouteId::new(shard, 3), 1);
     let binding = ShardBinding {
@@ -2320,9 +2346,14 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     let track = execution
         .runtime
         .install_track(publication, None, None, None);
+    execution.apply_fabric_interests(&FabricInterests {
+        publication,
+        revoke: Vec::new(),
+        subscribe: vec![receiver_id],
+    });
     execution.apply_plan(&TrackPlanUpdate {
         publication_id: publication,
-        plan: Some(TrackPlan::new([receiver_id], [], None)),
+        plan: Some(TrackPlan::default()),
     });
     assert_eq!(source_track, track);
     let address = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
@@ -2364,7 +2395,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         tx,
         clock_origin: now,
     };
-    let mut plan = TrackPlan::new([], [address], None);
+    let mut plan = TrackPlan::new(vec![address], None);
     plan.compiled_remote.push(route.clone());
     producer.apply_plan(&TrackPlanUpdate {
         publication_id: publication,
@@ -2484,9 +2515,10 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     // against an earlier cross-worker source installation.
     let (new_viewer_id, _, new_viewer) = participant(&mut execution, 3, "new-viewer");
     let old_source = execution.runtime.shard_fabric_source(binding).unwrap();
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(TrackPlan::new([new_viewer_id, receiver_id], [], None)),
+    execution.apply_fabric_interests(&FabricInterests {
+        publication,
+        revoke: Vec::new(),
+        subscribe: vec![new_viewer_id, receiver_id],
     });
     assert!(
         execution
@@ -2509,13 +2541,10 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
             .enqueued,
         1
     );
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: None,
-    });
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(TrackPlan::new([receiver_id], [], None)),
+    execution.apply_fabric_interests(&FabricInterests {
+        publication,
+        revoke: vec![receiver_id],
+        subscribe: vec![receiver_id],
     });
     assert!(
         execution
@@ -2546,9 +2575,10 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     });
     let (reconnected_id, _, reconnected) = participant(&mut execution, 2, "receiver");
     assert_ne!(reconnected, receiver);
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(TrackPlan::new([reconnected_id], [], None)),
+    execution.apply_fabric_interests(&FabricInterests {
+        publication,
+        revoke: Vec::new(),
+        subscribe: vec![reconnected_id],
     });
     assert!(producer.runtime.retire_fabric_source(source));
     let new_source = producer
@@ -2596,7 +2626,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
             tag: crate::link::delivery_tag(address),
         })
         .unwrap();
-    let mut plan = TrackPlan::new([], [address], None);
+    let mut plan = TrackPlan::new(vec![address], None);
     plan.compiled_remote.push(CompiledRoute {
         address,
         tx,
@@ -2648,9 +2678,14 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
     let track = execution
         .runtime
         .install_track(publication_id, None, Some(publisher), None);
+    execution.apply_fabric_interests(&FabricInterests {
+        publication: publication_id,
+        revoke: Vec::new(),
+        subscribe: vec![left_id, right_id],
+    });
     execution.apply_plan(&TrackPlanUpdate {
         publication_id,
-        plan: Some(TrackPlan::new([left_id, right_id], [], None)),
+        plan: Some(TrackPlan::default()),
     });
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let source = execution
@@ -2822,7 +2857,7 @@ async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budge
 }
 
 #[test]
-fn exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff() {
+fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
     let mut execution = ShardExecution::new(
@@ -2853,11 +2888,12 @@ fn exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff(
             .install_fabric_branch(track, source, receiver, emission)
             .is_none()
     );
-    let install_plan = TrackPlanUpdate {
-        publication_id,
-        plan: Some(TrackPlan::new([receiver_id], [], None)),
+    let subscribe = FabricInterests {
+        publication: publication_id,
+        revoke: Vec::new(),
+        subscribe: vec![receiver_id],
     };
-    execution.apply_plan(&install_plan);
+    execution.apply_fabric_interests(&subscribe);
     assert!(
         execution
             .install_fabric_branch(track, source, receiver, core_only)
@@ -2885,9 +2921,10 @@ fn exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff(
         execution.runtime.fabric_handoff_owner(original, publisher),
         None
     );
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id,
-        plan: None,
+    execution.apply_fabric_interests(&FabricInterests {
+        publication: publication_id,
+        revoke: vec![receiver_id],
+        subscribe: Vec::new(),
     });
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, receiver),
@@ -2904,7 +2941,7 @@ fn exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff(
         execution.admit_fabric(original, receiver, now, must_not_write),
         Ok(None)
     );
-    execution.apply_plan(&install_plan);
+    execution.apply_fabric_interests(&subscribe);
     let successor = execution
         .install_fabric_branch(track, source, receiver, emission)
         .unwrap();
@@ -2992,9 +3029,37 @@ fn exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff(
         execution.admit_fabric(successor, receiver, now, must_not_write),
         Ok(None)
     );
-    execution
-        .offer_fabric(source, publisher, now, now, 3, packet(3))
+    let (other_id, _, other) = participant(&mut execution, 3, "other");
+    execution.apply_fabric_interests(&FabricInterests {
+        publication: publication_id,
+        revoke: Vec::new(),
+        subscribe: vec![other_id],
+    });
+    let other_branch = execution
+        .install_fabric_branch(track, source, other, emission)
         .unwrap();
+    assert_eq!(
+        execution
+            .offer_fabric(source, publisher, now, now, 3, packet(3))
+            .unwrap()
+            .enqueued,
+        2
+    );
+    assert_eq!(
+        execution.admit_fabric(successor, receiver, now, |_, _, _, _| Err::<(), _>(())),
+        Err(())
+    );
+    assert_eq!(
+        execution.admit_fabric(other_branch, other, now, |_, sequence, packet, _| {
+            assert_eq!((sequence, packet.payload()), (3, &b"opaque"[..]));
+            Ok::<_, ()>(())
+        }),
+        Ok(Some(()))
+    );
+    assert_eq!(
+        execution.admit_fabric(other_branch, other, now, must_not_write),
+        Ok(None)
+    );
     execution.apply_lifecycle_op(&ShardUpdateOp::RemoveParticipant {
         connection: publisher_id,
         address: publisher_address,

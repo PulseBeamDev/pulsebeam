@@ -39,7 +39,6 @@ impl CompiledRoute {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TrackPlan {
-    pub local: Vec<ConnectionId>,
     pub remote: Vec<NodeRouteAddress>,
     pub wan_transit: bool,
     pub reverse_route: Option<NodeRouteAddress>,
@@ -50,13 +49,11 @@ pub(crate) struct TrackPlan {
 
 impl TrackPlan {
     pub(crate) fn new(
-        local: impl IntoIterator<Item = ConnectionId>,
-        remote: impl IntoIterator<Item = NodeRouteAddress>,
+        remote: Vec<NodeRouteAddress>,
         reverse_route: Option<NodeRouteAddress>,
     ) -> Self {
         Self {
-            local: unique(local, "local"),
-            remote: unique(remote, "remote"),
+            remote,
             wan_transit: false,
             reverse_route,
             compiled_remote: Vec::new(),
@@ -88,40 +85,24 @@ impl TrackPlan {
     }
 
     pub(crate) fn is_valid(&self) -> bool {
-        fn distinct<K: Copy + Eq + std::hash::Hash>(values: &[K]) -> bool {
-            let mut seen = HashSet::with_capacity(values.len());
-            values.iter().copied().all(|value| seen.insert(value))
-        }
-
-        let mut remote_shards = HashSet::with_capacity(self.remote.len());
-        distinct(&self.local)
-            && self
-                .remote
-                .iter()
-                .all(|address| remote_shards.insert(address.shard()))
+        let mut shards = HashSet::with_capacity(self.remote.len());
+        self.remote
+            .iter()
+            .all(|address| shards.insert(address.shard()))
     }
-}
-
-fn unique<K>(values: impl IntoIterator<Item = K>, name: &str) -> Vec<K>
-where
-    K: Copy + Eq + std::hash::Hash + std::fmt::Debug,
-{
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
-    for value in values {
-        if !seen.insert(value) {
-            debug_assert!(false, "a track plan cannot contain duplicate {name} values");
-            continue;
-        }
-        result.push(value);
-    }
-    result
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TrackPlanUpdate {
     pub publication_id: PublicationKey,
     pub plan: Option<TrackPlan>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FabricInterests {
+    pub publication: PublicationKey,
+    pub revoke: Vec<ConnectionId>,
+    pub subscribe: Vec<ConnectionId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +267,7 @@ pub(crate) struct ShardUpdate {
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub lifecycle: Vec<ShardUpdateOp>,
     pub plans: Vec<TrackPlanUpdate>,
+    pub interests: Vec<FabricInterests>,
     pub fabric_children: Vec<InstallNetworkChild<LiveNetworkChild>>,
     pub repair_children: Vec<InstallNetworkChild<RepairChild>>,
     pub media_repair_children:
@@ -313,6 +295,7 @@ impl ShardUpdate {
             participant_effects: Vec::new(),
             lifecycle: Vec::new(),
             plans: Vec::new(),
+            interests: Vec::new(),
             fabric_children: Vec::new(),
             repair_children: Vec::new(),
             media_repair_children: Vec::new(),
@@ -336,6 +319,7 @@ impl ShardUpdate {
         self.participant_effects.is_empty()
             && self.lifecycle.is_empty()
             && self.plans.is_empty()
+            && self.interests.is_empty()
             && self.fabric_children.is_empty()
             && self.repair_children.is_empty()
             && self.media_repair_children.is_empty()
@@ -725,6 +709,16 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a shard generation cannot mix plan generations");
         }
         commit.plans.extend(plans);
+    }
+
+    pub fn stage_interests(&mut self, generation: u64, interests: FabricInterests) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("Fabric interests must target their shard generation");
+        }
+        commit.interests.push(interests);
     }
 
     pub fn publish(&mut self) -> Option<u64> {

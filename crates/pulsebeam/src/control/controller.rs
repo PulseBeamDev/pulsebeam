@@ -2929,6 +2929,7 @@ impl ControllerActor {
                     let target = match op {
                         TrackLifecycleOperation::Update { shard, .. }
                         | TrackLifecycleOperation::Plans { shard, .. }
+                        | TrackLifecycleOperation::Interests { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
                     };
                     if let Some(touched) = affected.get_mut(target.index()) {
@@ -3268,6 +3269,14 @@ impl ControllerActor {
                 }
                 TrackLifecycleOperation::Plans { shard, plans } => {
                     self.stage_plans_at(shard, outcome.generation, plans);
+                }
+                TrackLifecycleOperation::Interests { shard, change } => {
+                    let Some(writer) = self.updates.get_mut(shard.index()) else {
+                        debug_assert!(false, "Fabric interests must target a live shard");
+                        continue;
+                    };
+                    writer.stage_interests(outcome.generation, change);
+                    self.mark_update_touched(shard);
                 }
                 TrackLifecycleOperation::ParticipantEffect {
                     shard,

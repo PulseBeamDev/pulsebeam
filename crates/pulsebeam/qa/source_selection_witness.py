@@ -17,7 +17,7 @@ CASES = {
         "fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source",
     ),
     "shard::core::fabric_tests": (
-        "exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff",
+        "exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff",
         "shard_mailbox_preserves_fabric_image_and_fences_rebound_sources",
     ),
     "participant::downstream::video::assignment_tests": (
