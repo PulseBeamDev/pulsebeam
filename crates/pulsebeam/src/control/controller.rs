@@ -1955,19 +1955,31 @@ impl ControllerActor {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        ownership::receipt::validate_successor(trust, proof, endpoint, connection, now).map_err(
-            |error| {
+        let predecessor = ownership::receipt::validate_predecessor(trust, proof, endpoint, now)
+            .map_err(|error| -> OwnedAdmissionError {
                 match error {
-                    Error::Invalid | Error::Scope => ownership::Error::InvalidProof,
-                    Error::Unfresh => return ControllerError::ServiceUnavailable.into(),
+                    Error::Invalid | Error::Scope => ownership::Error::InvalidProof.into(),
+                    Error::Unfresh => ControllerError::ServiceUnavailable.into(),
                     Error::Expired | Error::NoAuthority => {
-                        return ControllerError::RecoveryUnavailable.into();
+                        ControllerError::RecoveryUnavailable.into()
                     }
-                    Error::Retired => ownership::Error::Replaced,
+                    Error::Retired => ownership::Error::Replaced.into(),
                 }
-                .into()
-            },
-        )
+            })?;
+        if self
+            .core
+            .registry
+            .get_endpoint(endpoint)
+            .is_some_and(|current| {
+                current.connection_id != predecessor.connection()
+                    || current.claim != Some(predecessor)
+            })
+        {
+            return Err(ControllerError::Superseded.into());
+        }
+        predecessor
+            .successor(connection)
+            .ok_or_else(|| ownership::Error::InvalidProof.into())
     }
 
     fn validate_pending_successor(
@@ -8789,6 +8801,67 @@ mod replacement_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_receipt_for_an_earlier_incarnation_cannot_replace_its_live_successor() {
+        use ownership::{ClaimRank, receipt};
+
+        let mut actor = actor();
+        actor.set_ownership_mode(OwnershipMode::Standalone);
+        let wall = UNIX_EPOCH + Duration::from_secs(1000);
+        let now = pulsebeam_runtime::time::Instant::now();
+        let room = RoomId::new("successor").unwrap();
+        let participant = ParticipantId::new("alice").unwrap();
+        let lease = authorization_lease(2000, wall, now, room.as_str(), room, participant);
+        let endpoint = EndpointKey {
+            room: ProjectRoomKey {
+                project: lease.authority.project_id,
+                room,
+            },
+            participant,
+        };
+        let predecessor = ClaimRank::root(connection_id(1));
+        let trust = actor.receipt_trust.as_deref_mut().unwrap();
+        let first = receipt::issue_accepted(trust, endpoint, predecessor, 1000).unwrap();
+        let successor = actor
+            .successor_rank(&first.proof, Some(endpoint), connection_id(2), wall)
+            .unwrap();
+        let shard = ShardId::new(0);
+        let transport = actor.core.reserve_transport(shard, now);
+        actor.core.registry.reserve_partition(
+            endpoint.room,
+            participant,
+            successor.connection(),
+            shard,
+            0,
+        );
+        actor
+            .commit_candidate(
+                participant,
+                endpoint.room,
+                shard,
+                0,
+                transport,
+                successor,
+                Some(lease),
+                SignalingProtocol::State,
+                wall,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            actor.successor_rank(&first.proof, Some(endpoint), connection_id(3), wall),
+            Err(OwnedAdmissionError::Request(ControllerError::Superseded))
+        ));
+        let trust = actor.receipt_trust.as_deref_mut().unwrap();
+        let second = receipt::issue_accepted(trust, endpoint, successor, 1000).unwrap();
+        assert_eq!(
+            actor
+                .successor_rank(&second.proof, Some(endpoint), connection_id(3), wall)
+                .unwrap(),
+            successor.successor(connection_id(3)).unwrap()
+        );
     }
 
     #[test]

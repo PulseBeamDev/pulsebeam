@@ -107,23 +107,34 @@ pub(in crate::control) fn issue_accepted(
     Ok(receipt)
 }
 
-pub(in crate::control) fn validate_successor(
+pub(in crate::control) fn validate_predecessor(
+    trust: &dyn LineageTrust,
+    proof: &[u8],
+    endpoint: EndpointKey,
+    now: u64,
+) -> Result<ClaimRank, Error> {
+    predecessor(
+        trust,
+        proof,
+        endpoint,
+        now,
+        |issuer, endpoint, rank, expires_at| {
+            trust.check_recovery(issuer, endpoint, rank, expires_at, now)
+        },
+    )
+}
+
+#[cfg(test)]
+fn validate_successor(
     trust: &dyn LineageTrust,
     proof: &[u8],
     endpoint: EndpointKey,
     connection: ConnectionId,
     now: u64,
 ) -> Result<ClaimRank, Error> {
-    successor(
-        trust,
-        proof,
-        endpoint,
-        connection,
-        now,
-        |issuer, endpoint, rank, expires_at| {
-            trust.check_recovery(issuer, endpoint, rank, expires_at, now)
-        },
-    )
+    validate_predecessor(trust, proof, endpoint, now)?
+        .successor(connection)
+        .ok_or(Error::Invalid)
 }
 
 /// A standalone process has only its own epoch in the trust directory. A
@@ -321,11 +332,10 @@ fn issue(
     })
 }
 
-fn successor(
+fn predecessor(
     trust: &(impl PeerTrust + ?Sized),
     receipt: &[u8],
     endpoint: EndpointKey,
-    connection: ConnectionId,
     now: u64,
     check_retirement: impl FnOnce(Issuer, EndpointKey, ClaimRank, u64) -> Result<(), Error>,
 ) -> Result<ClaimRank, Error> {
@@ -358,7 +368,21 @@ fn successor(
     }
     let rank = claims.rank();
     check_retirement(claims.issuer, endpoint, rank, claims.expires_at)?;
-    rank.successor(connection).ok_or(Error::Invalid)
+    Ok(rank)
+}
+
+#[cfg(test)]
+fn successor(
+    trust: &(impl PeerTrust + ?Sized),
+    receipt: &[u8],
+    endpoint: EndpointKey,
+    connection: ConnectionId,
+    now: u64,
+    check_retirement: impl FnOnce(Issuer, EndpointKey, ClaimRank, u64) -> Result<(), Error>,
+) -> Result<ClaimRank, Error> {
+    predecessor(trust, receipt, endpoint, now, check_retirement)?
+        .successor(connection)
+        .ok_or(Error::Invalid)
 }
 
 #[cfg(test)]
