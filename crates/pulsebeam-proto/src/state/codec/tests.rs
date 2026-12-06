@@ -272,7 +272,7 @@ fn data_bindings_are_scoped_to_their_carrier_and_reject_retired_sctp() {
     let quic_bytes = binding.encode_to_vec();
     assert_eq!(
         quic_bytes,
-        [0x22, 15, 8, 7, 16, 1, 25, 9, 0, 0, 0, 0, 0, 0, 0, 32, 1]
+        [0x22, 15, 8, 7, 25, 9, 0, 0, 0, 0, 0, 0, 0, 32, 1, 56, 1]
     );
     let retired = TrackBinding::decode(&[0x12, 2, 8, 1][..]).unwrap();
     assert!(retired.transport.is_none());
@@ -309,7 +309,7 @@ fn data_bindings_are_scoped_to_their_carrier_and_reject_retired_sctp() {
     assert_eq!(
         capable.encode_to_vec(),
         [
-            0x22, 17, 8, 7, 16, 1, 25, 9, 0, 0, 0, 0, 0, 0, 0, 32, 1, 40, 1
+            0x22, 17, 8, 7, 25, 9, 0, 0, 0, 0, 0, 0, 0, 32, 1, 40, 1, 56, 1
         ]
     );
     data.binding = Some(capable);
