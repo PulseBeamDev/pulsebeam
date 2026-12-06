@@ -2854,11 +2854,12 @@ impl ShardExecution {
                         Err(admission) => admission,
                     }
                 } else {
-                    self.runtime
-                        .repair_fanout(branch.source())
-                        .map_or(RepairAdmission::Ineligible, |fanout| {
-                            fanout.request_data_repair(now, target, request)
-                        })
+                    self.runtime.repair_fanout(branch.source()).map_or(
+                        RepairAdmission::Ineligible,
+                        |(fanout, expectations)| {
+                            fanout.request_data_repair(expectations, now, target, request)
+                        },
+                    )
                 };
                 let status = match admission {
                     RepairAdmission::Ineligible => RepairStatus::Unavailable,
@@ -2882,7 +2883,7 @@ impl ShardExecution {
                             crate::route::fabric::network_repair::InterestEvent::Cancel(interest),
                         );
                     }
-                } else if let Some(fanout) = self.runtime.repair_fanout(branch.source()) {
+                } else if let Some((fanout, _)) = self.runtime.repair_fanout(branch.source()) {
                     fanout.cancel_data_repair(target, request);
                 }
             }
@@ -3339,9 +3340,10 @@ impl ShardExecution {
     ) {
         if report.enqueued != 0 || (reliable.is_some() && report.duplicates != 0) {
             if let Some(admission) = reliable
-                && let Some(fanout) = self.runtime.repair_fanout(source)
+                && let Some((fanout, expectations)) = self.runtime.repair_fanout(source)
             {
                 fanout.claim_live_data(
+                    expectations,
                     now,
                     crate::route::fabric::local::RepairFragment {
                         unit_seq: admission.unit.unit_seq,
@@ -4721,12 +4723,12 @@ impl ShardExecution {
             return;
         }
         let target = branch.repair_target(receiver, lease.endpoint.branch);
-        let Some(fanout) = self.runtime.repair_fanout(source) else {
+        let Some((fanout, expectations)) = self.runtime.repair_fanout(source) else {
             return;
         };
         #[cfg(feature = "sim")]
         let identity = pulsebeam_proto::data_record::wire_identity(image.packet.payload());
-        let outcome = fanout.enqueue_shard_repair(now, target, image);
+        let outcome = fanout.enqueue_shard_repair(expectations, now, target, image);
         #[cfg(feature = "sim")]
         if outcome == RepairQueue::Queued
             && let Ok(identity) = identity
@@ -4922,17 +4924,20 @@ impl ShardExecution {
                 .filter(|lease| lease.endpoint.branch == target.incarnation)
                 .and_then(|lease| Some((self.registry.connection_id(target.destination)?, lease)));
             let Some((connection, lease)) = lease else {
-                if let Some(fanout) = self.runtime.repair_fanout(source) {
+                if let Some((fanout, _)) = self.runtime.repair_fanout(source) {
                     fanout.cancel_data_repair(target, request);
                 }
                 continue;
             };
-            let Some(fanout) = self.runtime.repair_fanout(source) else {
+            let Some((fanout, expectations)) = self.runtime.repair_fanout(source) else {
                 break;
             };
             let status = if now >= work.expires {
                 Some(RepairStatus::Expired)
-            } else if fanout.repair_until(now, target, request).is_none() {
+            } else if fanout
+                .repair_until(expectations, now, target, request)
+                .is_none()
+            {
                 Some(RepairStatus::Revoked)
             } else {
                 fanout.defer_data_repair(now, work);
@@ -4992,10 +4997,17 @@ impl ShardExecution {
                 };
                 match resolution {
                     OriginalResolution::Cached { sequence, expires } if now < expires => {
-                        let Some(fanout) = self.runtime.repair_fanout(source) else {
+                        let Some((fanout, expectations)) = self.runtime.repair_fanout(source)
+                        else {
                             continue;
                         };
-                        match fanout.enqueue_data_repair(now, target, request, sequence) {
+                        match fanout.enqueue_data_repair(
+                            expectations,
+                            now,
+                            target,
+                            request,
+                            sequence,
+                        ) {
                             RepairQueue::Queued | RepairQueue::Backpressured => {
                                 self.drain_fabric_data_branch(branch, target.destination, now);
                                 None
@@ -5011,7 +5023,7 @@ impl ShardExecution {
                 }
             };
             if let Some(status) = status
-                && let Some(fanout) = self.runtime.repair_fanout(source)
+                && let Some((fanout, _)) = self.runtime.repair_fanout(source)
                 && fanout.cancel_data_repair(target, request)
             {
                 self.report_fabric_repair(target.destination, branch, lease, request, status);

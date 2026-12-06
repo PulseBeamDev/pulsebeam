@@ -2394,12 +2394,9 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         },
         id: NonZeroU64::MIN,
     };
+    let (fanout, expectations) = execution.runtime.repair_fanout(source).unwrap();
     assert_eq!(
-        execution
-            .runtime
-            .repair_fanout(source)
-            .unwrap()
-            .request_data_repair(now, target, request),
+        fanout.request_data_repair(expectations, now, target, request),
         RepairAdmission::First
     );
     let packet = FabricPacket::new(
@@ -2422,12 +2419,9 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         sequence: 0,
         packet,
     };
+    let (fanout, expectations) = execution.runtime.repair_fanout(source).unwrap();
     assert_eq!(
-        execution
-            .runtime
-            .repair_fanout(source)
-            .unwrap()
-            .enqueue_shard_repair(now, target, image),
+        fanout.enqueue_shard_repair(expectations, now, target, image),
         RepairQueue::Queued
     );
     assert!(

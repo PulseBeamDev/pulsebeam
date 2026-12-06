@@ -34,7 +34,6 @@ pub(crate) enum ExpectationAdmission {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExpectationError {
-    Binding,
     InvalidCount,
     Retired,
     Capacity,
@@ -150,7 +149,7 @@ impl Open {
 }
 
 #[derive(Default)]
-pub(super) struct Expectations {
+pub(crate) struct Expectations {
     high: Option<u64>,
     entries: BTreeMap<u64, Option<Open>>,
     scheduled: BTreeSet<(Instant, u64, usize)>,
@@ -159,7 +158,7 @@ pub(super) struct Expectations {
 }
 
 impl Expectations {
-    pub(super) fn accept<I: IntoIterator<Item = (Child, NonZeroU64)>>(
+    pub(crate) fn accept<I: IntoIterator<Item = (Child, NonZeroU64)>>(
         &mut self,
         now: Instant,
         source_deadline: Option<Instant>,
@@ -279,7 +278,7 @@ impl Expectations {
         Ok(ExpectationAdmission::First)
     }
 
-    pub(super) fn has_shard(
+    pub(crate) fn has_shard(
         &self,
         now: Instant,
         unit: DataExpectation,
@@ -298,7 +297,7 @@ impl Expectations {
             })
     }
 
-    pub(super) fn shard_repair_window(
+    pub(crate) fn shard_repair_window(
         &self,
         now: Instant,
         route: &CompiledRoute,
@@ -324,11 +323,11 @@ impl Expectations {
             .then_some(open.fragment_count)
     }
 
-    pub(super) fn notice_deadline(&self) -> Option<Instant> {
+    pub(crate) fn notice_deadline(&self) -> Option<Instant> {
         self.notices.first().map(|&(at, _, _)| at)
     }
 
-    pub(super) fn tick_notice(
+    pub(crate) fn tick_notice(
         &mut self,
         now: Instant,
         send: impl FnOnce(CompiledRoute, ShardDataExpectation),
@@ -340,7 +339,7 @@ impl Expectations {
         self.send_notice(now, (at, seq, index), send)
     }
 
-    pub(super) fn send_initial_notices(
+    pub(crate) fn send_initial_notices(
         &mut self,
         now: Instant,
         unit: DataExpectation,
@@ -389,7 +388,7 @@ impl Expectations {
         Some(())
     }
 
-    pub(super) fn for_child(
+    pub(crate) fn for_child(
         &self,
         now: Instant,
         unit_seq: u64,
@@ -410,7 +409,7 @@ impl Expectations {
         ))
     }
 
-    pub(super) fn repair_until(
+    pub(crate) fn repair_until(
         &self,
         now: Instant,
         fragment: super::RepairFragment,
@@ -437,11 +436,11 @@ impl Expectations {
             .then_some(open.expires)
     }
 
-    pub(super) fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         self.scheduled.first().map(|&(deadline, _, _)| deadline)
     }
 
-    pub(super) fn tick(
+    pub(crate) fn tick(
         &mut self,
         now: Instant,
         write: impl FnOnce(Child, DataExpectation, NonZeroU64) -> ExpectationWrite,
@@ -492,7 +491,7 @@ impl Expectations {
         })
     }
 
-    pub(super) fn settle(
+    pub(crate) fn settle(
         &mut self,
         now: Instant,
         unit: DataExpectation,
@@ -528,7 +527,7 @@ impl Expectations {
         true
     }
 
-    pub(super) fn record_receipt(
+    pub(crate) fn record_receipt(
         &mut self,
         now: Instant,
         unit: DataExpectation,
@@ -552,7 +551,7 @@ impl Expectations {
         )
     }
 
-    pub(super) fn record_shard_receipt(
+    pub(crate) fn record_shard_receipt(
         &mut self,
         now: Instant,
         binding: ShardBinding,
@@ -604,11 +603,11 @@ impl Expectations {
         }
     }
 
-    pub(super) fn delivery_deadline(&self) -> Option<Instant> {
+    pub(crate) fn delivery_deadline(&self) -> Option<Instant> {
         self.deliveries.first().map(|&(deadline, _, _)| deadline)
     }
 
-    pub(super) fn tick_delivery(
+    pub(crate) fn tick_delivery(
         &mut self,
         now: Instant,
         write: impl FnOnce(DeliveryReport) -> ExpectationWrite,

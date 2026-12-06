@@ -24,8 +24,8 @@ use crate::keys::ParticipantHandle;
 mod reliable;
 mod repair;
 pub(crate) use reliable::{
-    DataExpectation, DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationError,
-    ExpectationWrite, PropagationOutcome, PropagationStep, ReceiptAcceptance, ShardDataCohort,
+    DataExpectation, DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationWrite,
+    Expectations, PropagationOutcome, PropagationStep, ReceiptAcceptance, ShardDataCohort,
 };
 pub(crate) use repair::{RepairAdmission, RepairFragment, RepairRequest};
 
@@ -371,7 +371,6 @@ pub struct SourceFanout {
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
     media_identity: Option<Box<MediaIdentity>>,
-    expectations: Option<Box<reliable::Expectations>>,
 }
 
 pub(crate) enum ViewerDemand<Branch> {
@@ -698,6 +697,10 @@ impl SourceFanout {
         self.emission
     }
 
+    pub(crate) fn accepts_data(&self) -> bool {
+        !self.fenced && self.emission.profile() == Profile::Data
+    }
+
     pub fn new(emission: Emission) -> Self {
         Self {
             emission,
@@ -708,7 +711,6 @@ impl SourceFanout {
             branches: SlotMap::with_key(),
             fenced: false,
             evidence: emission.selects_dd_encoding().then(Box::default),
-            expectations: None,
         }
     }
 
@@ -867,145 +869,9 @@ impl SourceFanout {
             .map(|(handle, branch)| (handle, branch.destination))
     }
 
-    #[cfg(test)]
-    fn accept_data_expectation(
-        &mut self,
-        now: Instant,
-        expectation: DataExpectation,
-        mut eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> bool,
-    ) -> Result<ExpectationAdmission, ExpectationError> {
-        self.accept_data_expectation_until(now, None, expectation, |key, destination| {
-            eligible(key, destination).then_some(NonZeroU64::MIN)
-        })
-    }
-
-    pub(crate) fn accept_data_expectation_until(
-        &mut self,
-        now: Instant,
-        source_deadline: Option<Instant>,
-        expectation: DataExpectation,
-        eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> Option<NonZeroU64>,
-    ) -> Result<ExpectationAdmission, ExpectationError> {
-        self.accept_data_cohort(now, source_deadline, expectation, eligible, Vec::new)
-    }
-
-    pub(crate) fn accept_data_cohort(
-        &mut self,
-        now: Instant,
-        source_deadline: Option<Instant>,
-        expectation: DataExpectation,
-        mut eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> Option<NonZeroU64>,
-        shards: impl FnOnce() -> Vec<ShardDataCohort>,
-    ) -> Result<ExpectationAdmission, ExpectationError> {
-        if self.fenced || self.emission.profile() != Profile::Data {
-            return Err(ExpectationError::Binding);
-        }
-        let branches = &self.branches;
-        self.expectations.get_or_insert_with(Box::default).accept(
-            now,
-            source_deadline,
-            expectation,
-            || {
-                branches.iter().filter_map(move |(key, branch)| {
-                    eligible(key, branch.destination)
-                        .map(|incarnation| ((key, branch.destination), incarnation))
-                })
-            },
-            shards,
-        )
-    }
-
-    pub(crate) fn permits_shard_data(
-        &self,
-        now: Instant,
-        unit: DataExpectation,
-        binding: super::ShardBinding,
-        route: &crate::shard_update::CompiledRoute,
-    ) -> bool {
-        self.expectations
-            .as_ref()
-            .is_some_and(|expectations| expectations.has_shard(now, unit, binding, route))
-    }
-
-    pub(crate) fn record_shard_receipt(
-        &mut self,
-        now: Instant,
-        route: &crate::shard_update::CompiledRoute,
-        receipt: super::ShardDataReceipt,
-    ) -> Option<ReceiptAcceptance> {
-        if self.fenced {
-            return None;
-        }
-        self.expectations.as_mut()?.record_shard_receipt(
-            now,
-            receipt.binding,
-            route,
-            receipt.unit,
-            receipt.branch,
-        )
-    }
-
-    pub(crate) fn shard_repair_window(
-        &self,
-        now: Instant,
-        route: &crate::shard_update::CompiledRoute,
-        repair: super::ShardDataRepair,
-    ) -> Option<u16> {
-        if self.fenced {
-            return None;
-        }
-        self.expectations
-            .as_ref()?
-            .shard_repair_window(now, route, repair)
-    }
-
-    pub(crate) fn send_initial_shard_notices(
-        &mut self,
-        now: Instant,
-        unit: DataExpectation,
-        send: impl FnMut(crate::shard_update::CompiledRoute, super::ShardDataExpectation),
-    ) {
-        if let Some(expectations) = &mut self.expectations {
-            expectations.send_initial_notices(now, unit, send);
-        }
-    }
-
-    pub(crate) fn shard_notice_deadline(&self) -> Option<Instant> {
-        self.expectations.as_ref()?.notice_deadline()
-    }
-
-    pub(crate) fn tick_shard_notice(
-        &mut self,
-        now: Instant,
-        send: impl FnOnce(crate::shard_update::CompiledRoute, super::ShardDataExpectation),
-    ) {
-        if let Some(expectations) = &mut self.expectations {
-            expectations.tick_notice(now, send);
-        }
-    }
-
-    /// The callback performs the current authorization check and write together.
-    #[cfg(test)]
-    fn handoff_data_expectation<T>(
-        &self,
-        now: Instant,
-        unit_seq: u64,
-        branch: FabricBranchHandle,
-        destination: ParticipantHandle,
-        write_authorized: impl FnOnce(DataExpectation) -> Option<T>,
-    ) -> Option<T> {
-        if !self.authorizes(branch, destination) {
-            return None;
-        }
-        let (expected, _) =
-            self.expectations
-                .as_ref()?
-                .for_child(now, unit_seq, (branch, destination))?;
-        write_authorized(expected)
-    }
-
     pub(crate) fn repair_until(
         &self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         request: RepairRequest,
@@ -1013,7 +879,7 @@ impl SourceFanout {
         if !self.authorizes(target.branch, target.destination) {
             return None;
         }
-        self.expectations.as_ref()?.repair_until(
+        expectations.repair_until(
             now,
             request.fragment,
             (target.branch, target.destination),
@@ -1112,11 +978,12 @@ impl SourceFanout {
 
     pub(crate) fn pending_repair_until(
         &self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         request: RepairRequest,
     ) -> Option<Instant> {
-        let expectation = self.repair_until(now, target, request)?;
+        let expectation = self.repair_until(expectations, now, target, request)?;
         let repairs = self.branches.get(target.branch)?.repairs.as_ref()?;
         if repairs.incarnation != target.incarnation {
             return None;
@@ -1136,11 +1003,12 @@ impl SourceFanout {
 
     pub(crate) fn request_data_repair(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         request: RepairRequest,
     ) -> RepairAdmission {
-        let Some(until) = self.repair_until(now, target, request) else {
+        let Some(until) = self.repair_until(expectations, now, target, request) else {
             return RepairAdmission::Ineligible;
         };
         self.branches
@@ -1184,12 +1052,14 @@ impl SourceFanout {
     #[cfg(test)]
     fn claim_data_repair(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         request: RepairRequest,
         sequence: u64,
     ) -> bool {
-        self.repair_until(now, target, request).is_some()
+        self.repair_until(expectations, now, target, request)
+            .is_some()
             && self
                 .data_repairs(target)
                 .is_some_and(|repairs| repairs.claim(now, request, sequence))
@@ -1198,13 +1068,15 @@ impl SourceFanout {
     #[cfg(test)]
     fn handoff_data_repair(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         request: RepairRequest,
         sequence: u64,
         write_authorized: impl FnOnce() -> bool,
     ) -> bool {
-        self.repair_until(now, target, request).is_some()
+        self.repair_until(expectations, now, target, request)
+            .is_some()
             && self
                 .data_repairs(target)
                 .is_some_and(|repairs| repairs.handoff(now, request, sequence, write_authorized))
@@ -1255,13 +1127,11 @@ impl SourceFanout {
 
     pub(crate) fn claim_live_data(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         fragment: RepairFragment,
         sequence: u64,
     ) {
-        let Some(expectations) = &self.expectations else {
-            return;
-        };
         for (handle, branch) in &mut self.branches {
             if let Some(repairs) = &mut branch.repairs
                 && let Some(request) = repairs.for_fragment(fragment)
@@ -1294,12 +1164,16 @@ impl SourceFanout {
 
     pub(crate) fn claim_live_repair(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         request: RepairRequest,
         sequence: u64,
     ) {
-        if self.repair_until(now, target, request).is_none() {
+        if self
+            .repair_until(expectations, now, target, request)
+            .is_none()
+        {
             return;
         }
         if let Some(branch) = self.branches.get_mut(target.branch)
@@ -1315,6 +1189,7 @@ impl SourceFanout {
 
     pub(crate) fn enqueue_data_repair(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         request: RepairRequest,
@@ -1336,11 +1211,18 @@ impl SourceFanout {
             return RepairQueue::Unavailable;
         }
         let hops = frozen.packet.remaining_hops();
+        if self
+            .repair_until(expectations, now, target, request)
+            .is_none()
+        {
+            return RepairQueue::Unavailable;
+        }
         self.enqueue_known_repair(now, target, request, sequence, hops, None)
     }
 
     pub(crate) fn enqueue_network_repair(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         demand: super::network_repair::Demand,
@@ -1348,10 +1230,10 @@ impl SourceFanout {
         parent: NonZeroU64,
     ) -> RepairQueue {
         self.enqueue_repair_image(
+            expectations,
             now,
             target,
-            demand.request,
-            demand.sequence,
+            (demand.request, demand.sequence),
             packet,
             Some(parent),
         )
@@ -1359,6 +1241,7 @@ impl SourceFanout {
 
     pub(crate) fn enqueue_shard_repair(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
         image: super::ShardDataRepairImage,
@@ -1367,10 +1250,10 @@ impl SourceFanout {
             return RepairQueue::Unavailable;
         }
         self.enqueue_repair_image(
+            expectations,
             now,
             target,
-            image.repair.request,
-            image.sequence,
+            (image.repair.request, image.sequence),
             image.packet,
             None,
         )
@@ -1378,15 +1261,17 @@ impl SourceFanout {
 
     fn enqueue_repair_image(
         &mut self,
+        expectations: &Expectations,
         now: Instant,
         target: RepairTarget,
-        request: RepairRequest,
-        sequence: u64,
+        (request, sequence): (RepairRequest, u64),
         packet: OwnedPacket,
         ingress: Option<NonZeroU64>,
     ) -> RepairQueue {
         let [a, b, c, d, ..] = sequence.to_le_bytes();
-        if self.pending_repair_until(now, target, request).is_none()
+        if self
+            .pending_repair_until(expectations, now, target, request)
+            .is_none()
             || !self.emission.accepts(&packet)
             || packet.header().sequence != u32::from_le_bytes([a, b, c, d])
         {
@@ -1397,16 +1282,8 @@ impl SourceFanout {
                 identity.unit_seq == request.fragment.unit_seq
                     && identity.index == request.fragment.index
                     && packet.header().marker == identity.final_fragment()
-                    && self
-                        .expectations
-                        .as_ref()
-                        .and_then(|expectations| {
-                            expectations.for_child(
-                                now,
-                                identity.unit_seq,
-                                (target.branch, target.destination),
-                            )
-                        })
+                    && expectations
+                        .for_child(now, identity.unit_seq, (target.branch, target.destination))
                         .is_some_and(|(unit, _)| unit.fragment_count == identity.count)
             });
         if !valid_fragment
@@ -1460,9 +1337,6 @@ impl SourceFanout {
         hops: u8,
         ingress: Option<NonZeroU64>,
     ) -> RepairQueue {
-        if self.repair_until(now, target, request).is_none() {
-            return RepairQueue::Unavailable;
-        }
         let Some(high) = self.high else {
             return RepairQueue::Unavailable;
         };
@@ -1523,9 +1397,9 @@ impl SourceFanout {
 
     pub(crate) fn admit_data<W: Into<DataWrite>>(
         &mut self,
+        expectations: Option<&Expectations>,
         now: Instant,
-        handle: FabricBranchHandle,
-        destination: ParticipantHandle,
+        (handle, destination): (FabricBranchHandle, ParticipantHandle),
         current_incarnation: Option<NonZeroU64>,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
         write: impl FnOnce(u64, PacketView<'_>, Option<RepairRequest>, Option<NonZeroU64>) -> W,
@@ -1551,7 +1425,8 @@ impl SourceFanout {
                 ))
             });
             let request = claim.and_then(|(target, request)| {
-                self.repair_until(now, target, request).map(|_| request)
+                self.repair_until(expectations?, now, target, request)
+                    .map(|_| request)
             });
             let branch = self.branches.get_mut(handle)?;
             if repair_only.is_some() && repair_only != request {
@@ -1562,8 +1437,7 @@ impl SourceFanout {
             if let Some(current) = current_incarnation
                 && !pulsebeam_proto::data_record::wire_identity(packet.payload()).is_ok_and(
                     |identity| {
-                        self.expectations
-                            .as_ref()
+                        expectations
                             .and_then(|expected| {
                                 expected.for_child(now, identity.unit_seq, (handle, destination))
                             })
@@ -1596,83 +1470,6 @@ impl SourceFanout {
             branch.discard_front();
             return Some(DataHandoff { written, completed });
         }
-    }
-
-    pub(crate) fn data_propagation_deadline(&self) -> Option<Instant> {
-        self.expectations.as_ref()?.deadline()
-    }
-
-    pub(crate) fn tick_data_propagation(
-        &mut self,
-        now: Instant,
-        write: impl FnOnce(
-            FabricBranchHandle,
-            ParticipantHandle,
-            DataExpectation,
-            NonZeroU64,
-        ) -> ExpectationWrite,
-    ) -> Option<PropagationStep> {
-        let branches = &self.branches;
-        let fenced = self.fenced;
-        self.expectations
-            .as_mut()?
-            .tick(now, |(branch, destination), unit, incarnation| {
-                if fenced
-                    || branches
-                        .get(branch)
-                        .is_none_or(|live| live.destination != destination)
-                {
-                    ExpectationWrite::Revoked
-                } else {
-                    write(branch, destination, unit, incarnation)
-                }
-            })
-    }
-
-    pub(crate) fn settle_data_propagation(
-        &mut self,
-        now: Instant,
-        unit: DataExpectation,
-        branch: FabricBranchHandle,
-        destination: ParticipantHandle,
-        outcome: PropagationOutcome,
-    ) -> bool {
-        self.authorizes(branch, destination)
-            && self
-                .expectations
-                .as_mut()
-                .is_some_and(|ledger| ledger.settle(now, unit, (branch, destination), outcome))
-    }
-
-    pub(crate) fn record_data_receipt(
-        &mut self,
-        now: Instant,
-        unit: DataExpectation,
-        branch: FabricBranchHandle,
-        destination: ParticipantHandle,
-        branch_incarnation: NonZeroU64,
-    ) -> Option<ReceiptAcceptance> {
-        if !self.authorizes(branch, destination) {
-            return None;
-        }
-        self.expectations.as_mut()?.record_receipt(
-            now,
-            unit,
-            (branch, destination),
-            branch_incarnation,
-        )
-    }
-
-    pub(crate) fn data_delivery_deadline(&self) -> Option<Instant> {
-        self.expectations.as_ref()?.delivery_deadline()
-    }
-
-    pub(crate) fn tick_data_delivery(
-        &mut self,
-        now: Instant,
-        write: impl FnOnce(DeliveryReport) -> ExpectationWrite,
-    ) -> Option<()> {
-        self.expectations.as_mut()?.tick_delivery(now, write)
     }
 
     pub(crate) fn branch_for(&self, destination: ParticipantHandle) -> Option<FabricBranchHandle> {

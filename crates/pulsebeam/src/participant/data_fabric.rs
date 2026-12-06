@@ -368,6 +368,7 @@ pub(crate) struct PublisherSource<I = pulsebeam_rtc::DataChannelInstallation> {
     installation: I,
     reliable_endpoint: Option<PublisherBinding>,
     ledger: Source,
+    pub(crate) expectations: Option<Box<crate::route::fabric::local::Expectations>>,
 }
 
 impl Input {
@@ -456,6 +457,7 @@ impl<I: Copy + Eq> PublisherSource<I> {
             installation,
             reliable_endpoint,
             ledger: Source::new(clock),
+            expectations: None,
         }
     }
 
