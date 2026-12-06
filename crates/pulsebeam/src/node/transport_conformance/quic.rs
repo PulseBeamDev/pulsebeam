@@ -22,7 +22,7 @@ use pulsebeam_agent_quic::{
         socket::bind,
     },
 };
-use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::{rt::EndpointSchedule, time::Instant};
 
 const AUTHORITY: &str = "edge.example";
 const BINDING: NonZeroU16 = NonZeroU16::MIN;
@@ -56,6 +56,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
     let mut now = Instant::now();
     let wall = SystemTime::now();
     let mut ingress = Ingress::on_shard(tls.listener_config()?, 0, now.into_std())?;
+    let mut schedule = EndpointSchedule::default();
     let mut client = ClientTransport::connect(
         now.into_std(),
         &roots,
@@ -147,67 +148,85 @@ async fn witness(ip: IpAddr) -> Result<()> {
             }
             if let Ok(batch) = server.try_recv_batch() {
                 for datagram in batch.iter() {
-                    ingress.receive(datagram, now.into_std(), |_, _| {});
+                    if let Some(handle) = ingress.receive(datagram, now.into_std(), |_, _| {}) {
+                        schedule.wake(handle);
+                    }
                 }
             }
+            for handle in ingress.resume_writes() {
+                schedule.wake(handle);
+            }
+            ingress.flush_replies(&mut server)?;
             let mut service = Ok(());
-            ingress.poll(&mut server, now.into_std(), |handle, peer| {
-                if service.is_err() {
-                    return false;
-                }
-                service = (|| -> Result<()> {
-                    if !peer.is_admitted() {
-                        if peer
-                            .take_admit(now.into_std())
-                            .map_err(|error| anyhow!("server admit: {error:?}"))?
-                            .is_some()
-                        {
-                            redemptions += 1;
-                            let reply =
-                                encode_admit_result(Ok(pulsebeam_agent_quic::records::Accepted {
-                                    connection: [
-                                        0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
-                                    ],
-                                    participant: "client",
-                                    room: Some("stage"),
-                                    capabilities: &[],
-                                    fabric: FabricOffer::CURRENT,
-                                }))
+            for _ in 0..schedule.begin(now, 32) {
+                let Some((handle, _)) = schedule.pop() else {
+                    break;
+                };
+                let turn = ingress.step(handle, &mut server, now.into_std(), |peer| {
+                    if service.is_err() {
+                        return false;
+                    }
+                    service = (|| -> Result<()> {
+                        if !peer.is_admitted() {
+                            if peer
+                                .take_admit(now.into_std())
+                                .map_err(|error| anyhow!("server admit: {error:?}"))?
+                                .is_some()
+                            {
+                                redemptions += 1;
+                                let reply = encode_admit_result(Ok(
+                                    pulsebeam_agent_quic::records::Accepted {
+                                        connection: [
+                                            0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
+                                        ],
+                                        participant: "client",
+                                        room: Some("stage"),
+                                        capabilities: &[],
+                                        fabric: FabricOffer::CURRENT,
+                                    },
+                                ))
                                 .map_err(|error| anyhow!("result: {error:?}"))?;
-                            peer.offer_control(Kind::AdmitResult, &reply)
-                                .map_err(|error| anyhow!("offer: {error:?}"))?;
-                        }
-                        if matches!(
-                            peer.write_control(now.into_std())
-                                .map_err(|error| anyhow!("write: {error:?}"))?,
-                            Write::Admitted {
-                                kind: Kind::AdmitResult,
-                                ..
+                                peer.offer_control(Kind::AdmitResult, &reply)
+                                    .map_err(|error| anyhow!("offer: {error:?}"))?;
                             }
-                        ) {
-                            ensure!(peer.finish_admission());
-                            ensure!(*association.get_or_insert(handle) == handle);
+                            if matches!(
+                                peer.write_control(now.into_std())
+                                    .map_err(|error| anyhow!("write: {error:?}"))?,
+                                Write::Admitted {
+                                    kind: Kind::AdmitResult,
+                                    ..
+                                }
+                            ) {
+                                ensure!(peer.finish_admission());
+                                ensure!(*association.get_or_insert(handle) == handle);
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    ensure!(*association.get_or_insert(handle) == handle);
-                    if !uploaded
-                        && peer.read_native_datagram(|value| {
-                            received(value, &mut server_receive, now, &payload)
-                        }) == Some(Ok(true))
-                    {
-                        uploaded = true;
-                        echo.start(now.into_std(), Box::from(payload))
-                            .map_err(|error| anyhow!("echo: {error:?}"))?;
-                    }
-                    if echo.is_pending() {
-                        peer.offer_packet(&mut echo, now.into_std())
-                            .map_err(|error| anyhow!("echo: {error:?}"))?;
-                    }
-                    Ok(())
-                })();
-                false
-            })?;
+                        ensure!(*association.get_or_insert(handle) == handle);
+                        if !uploaded
+                            && peer.read_native_datagram(|value| {
+                                received(value, &mut server_receive, now, &payload)
+                            }) == Some(Ok(true))
+                        {
+                            uploaded = true;
+                            echo.start(now.into_std(), Box::from(payload))
+                                .map_err(|error| anyhow!("echo: {error:?}"))?;
+                        }
+                        if echo.is_pending() {
+                            peer.offer_packet(&mut echo, now.into_std())
+                                .map_err(|error| anyhow!("echo: {error:?}"))?;
+                        }
+                        Ok(())
+                    })();
+                    false
+                })?;
+                if turn.again {
+                    schedule.wake(handle);
+                }
+                if let Some(deadline) = turn.deadline {
+                    schedule.arm(handle, Instant::from_std(deadline));
+                }
+            }
             service?;
             if let Ok(batch) = socket.try_recv_batch() {
                 for datagram in batch.iter() {

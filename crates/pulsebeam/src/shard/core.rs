@@ -19,11 +19,9 @@ use crate::{
         batcher::{AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue},
     },
     shard::{
-        dirty::DirtyTracker,
         events::EventPipeline,
-        participants::ParticipantRegistry,
+        participants::{Endpoint, ParticipantRegistry},
         router::{FabricLocalBranch, FabricSourceHandle, ShardRuntime},
-        timer::TimerWheel,
         updates::ShardUpdateApplication,
     },
 };
@@ -118,8 +116,6 @@ pub(crate) struct ShardExecution {
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
     publisher_interests: Vec<ActivePublisherInterest>,
     plans: SecondaryMap<crate::keys::TrackHandle, crate::shard::router::InstalledTrackPlan>,
-    timers: TimerWheel,
-    dirty: DirtyTracker,
     udp_send_batch: GsoSendBatch,
     pipeline: EventPipeline,
     wall: WallAnchor,
@@ -403,8 +399,15 @@ impl ShardCore {
             .map(|admission| admission.unit.unit_seq)
     }
 
-    pub(super) fn next_ready_quic(&mut self) -> Option<std::num::NonZeroU64> {
-        self.execution.registry.next_ready_quic()
+    pub(super) fn wake_quic(&mut self, handle: u64) {
+        self.execution.wake_quic(handle);
+    }
+
+    pub(super) fn arm_quic(&mut self, handle: u64, deadline: Instant) {
+        self.execution
+            .registry
+            .schedule
+            .arm(Endpoint::Quic(handle), deadline);
     }
 
     pub(super) fn pop_quic_publisher_refresh(
@@ -727,7 +730,10 @@ impl ShardCore {
     pub(super) fn apply_updates_with_retirement(
         &mut self,
         budget: usize,
-        retire: impl FnMut(crate::entity::ConnectionId, crate::route::NodeTransportAddress),
+        retire: impl FnMut(
+            crate::entity::ConnectionId,
+            crate::route::NodeTransportAddress,
+        ) -> Option<u64>,
     ) -> usize {
         self.updates
             .apply_with_retirement(&mut self.execution, budget, retire)
@@ -941,7 +947,7 @@ impl ShardCore {
             }
             TcpIngress::Closed { .. } => participant.retire_tcp_flow(route),
         }
-        self.execution.dirty.mark(key, participant);
+        self.execution.registry.wake_rtc(key);
     }
 
     pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
@@ -973,23 +979,55 @@ impl ShardCore {
         self.execution.runtime.routes.len()
     }
 
+    pub(super) fn endpoints_ready(&self) -> bool {
+        self.execution.registry.schedule.has_ready()
+    }
+
     pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
-        if !self.execution.dirty.is_empty() {
+        if self.endpoints_ready() {
             Some(Instant::now())
         } else {
             self.execution.next_timer_deadline()
         }
     }
 
-    pub(crate) fn poll_and_flush_dirty(
+    pub(super) fn begin_endpoint_turns(
         &mut self,
         now: Instant,
-        udp_socket: &mut pulsebeam_udp::UdpSocket,
         budget: usize,
         router: &impl IngressTransport,
-    ) -> usize {
-        self.execution
-            .poll_and_flush_dirty(now, udp_socket, budget, router)
+    ) -> (usize, crate::participant::data_fabric::DataTime) {
+        self.execution.fire_timers(now, |destination, frame| {
+            router.send_frame(destination, frame);
+        });
+        debug_assert!(self.execution.udp_send_batch.is_empty());
+        let turns = self.execution.registry.schedule.begin(now, budget);
+        let time = crate::participant::data_fabric::DataTime::from_reference(
+            self.execution
+                .global_clock
+                .as_mut()
+                .and_then(|clock| clock.now(now)),
+        );
+        (turns, time)
+    }
+
+    pub(super) fn next_endpoint(&mut self) -> Option<(Endpoint, bool)> {
+        self.execution.registry.schedule.pop()
+    }
+
+    pub(super) fn poll_rtc(
+        &mut self,
+        key: ParticipantHandle,
+        due: bool,
+        now: Instant,
+        time: crate::participant::data_fabric::DataTime,
+        udp: &mut pulsebeam_udp::UdpSocket,
+    ) {
+        self.execution.poll_rtc(key, due, now, time, udp);
+    }
+
+    pub(super) fn flush_endpoint_writes(&mut self, socket: &mut pulsebeam_udp::UdpSocket) {
+        self.execution.flush_udp(socket);
     }
 
     pub(crate) fn drain_pending_close(
@@ -1160,13 +1198,15 @@ impl ShardExecution {
             runtime,
             publisher_interests: Vec::new(),
             plans: SecondaryMap::new(),
-            timers: TimerWheel::new(PARTICIPANT_CAPACITY_HINT),
-            dirty: DirtyTracker::with_capacity(PARTICIPANT_CAPACITY_HINT),
             udp_send_batch: GsoSendBatch::preallocated(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
             global_clock: None,
         }
+    }
+
+    pub(super) fn wake_quic(&mut self, handle: u64) {
+        self.registry.schedule.wake(Endpoint::Quic(handle));
     }
 
     fn drain_participant_network(
@@ -1220,7 +1260,7 @@ impl ShardExecution {
             if let Some(participant) = self.registry.resolve_mut(handoff.participant)
                 && participant.resolve_handoff(handoff.id, accepted)
             {
-                self.timers.wake(handoff.participant);
+                self.registry.wake_rtc(handoff.participant);
             }
         }
     }
@@ -1359,7 +1399,7 @@ impl ShardExecution {
                     && let Some(receiver) = self.registry.resolve_mut(*member)
                 {
                     receiver.wake_fabric_receiver(publication);
-                    self.dirty.mark(*member, receiver);
+                    self.registry.wake_rtc(*member);
                 }
             }
         }
@@ -1471,7 +1511,7 @@ impl ShardExecution {
         }
         if let Some(owner) = self.registry.resolve_mut(participant) {
             owner.native_rtp_demand(lease.publisher.publication, true);
-            self.dirty.mark(participant, owner);
+            self.registry.wake_rtc(participant);
         }
     }
 
@@ -1492,7 +1532,7 @@ impl ShardExecution {
                     && let Some(owner) = self.registry.resolve_mut(participant)
                 {
                     owner.native_rtp_demand(lease.publisher.publication, false);
-                    self.dirty.mark(participant, owner);
+                    self.registry.wake_rtc(participant);
                 }
                 continue;
             }
@@ -1514,13 +1554,11 @@ impl ShardExecution {
                     continue;
                 }
                 let registry = &mut self.registry;
-                let dirty = &mut self.dirty;
                 let refreshed =
                     self.runtime
                         .request_interested_publisher_refresh(source, now, |ssrc| {
                             Self::deliver_fabric_refresh(
                                 registry,
-                                dirty,
                                 (now, unix_now),
                                 source,
                                 publisher,
@@ -1825,7 +1863,6 @@ impl ShardExecution {
                 };
                 let unix_now = self.fabric_unix_time();
                 let registry = &mut self.registry;
-                let dirty = &mut self.dirty;
                 let requested = self.runtime.request_peer_media_refresh(
                     source,
                     &route,
@@ -1834,7 +1871,6 @@ impl ShardExecution {
                     |ssrc| {
                         Self::deliver_fabric_refresh(
                             registry,
-                            dirty,
                             (now, unix_now),
                             source,
                             publisher,
@@ -1876,7 +1912,7 @@ impl ShardExecution {
                 if !owner.request_fabric_refresh(ssrc) {
                     return false;
                 }
-                self.dirty.mark(publisher, owner);
+                self.registry.wake_rtc(publisher);
                 true
             });
         None
@@ -2072,7 +2108,6 @@ impl ShardExecution {
                         .resolve_mut(handle)
                         .is_some_and(|meta| meta.ingress == *address)
                 {
-                    self.timers.cancel(handle);
                     self.runtime.retire_fabric_participant(handle);
                 }
                 let removed = self.registry.remove(*connection, *address);
@@ -2168,7 +2203,7 @@ impl ShardExecution {
             meta.prepare_dd_fabric_ingress(publication, track)
                 .map(|prepared| (track, prepared))
         });
-        self.dirty.mark(handle, meta);
+        self.registry.wake_rtc(handle);
         if let Some((track, (meta, encodings))) = simulcast {
             let expected = encodings.len();
             let mut installed =
@@ -2295,7 +2330,7 @@ impl ShardExecution {
                 .iter()
                 .any(|entry| entry.track == track_handle && now < entry.lease.expires);
             meta.native_rtp_demand(operation.publication_id, active || remotely_demanded);
-            self.dirty.mark(publisher, meta);
+            self.registry.wake_rtc(publisher);
         }
         self.bind_installed_fabric_rtp_receivers(track_handle, operation.publication_id);
         cost
@@ -2574,7 +2609,7 @@ impl ShardExecution {
                         feedback.lease.endpoint.source.get(),
                         unit.unit_seq,
                     );
-                    self.dirty.mark(destination, owner);
+                    self.registry.wake_rtc(destination);
                 }
             }
             FabricFeedbackKind::Repair(request) => {
@@ -2657,7 +2692,7 @@ impl ShardExecution {
         } else if let Some(receiver) = self.registry.resolve_mut(destination)
             && receiver.write_fabric_repair_outcome(lease, request, status)
         {
-            self.dirty.mark(destination, receiver);
+            self.registry.wake_rtc(destination);
         }
     }
 
@@ -2725,7 +2760,7 @@ impl ShardExecution {
                         handle: receiver,
                     });
             let completed = owner.complete_native_fabric_receiver(work, branch, &mut sink);
-            self.dirty.mark(receiver, owner);
+            self.registry.wake_rtc(receiver);
             completed
         } else {
             false
@@ -2807,7 +2842,7 @@ impl ShardExecution {
                     });
             let completed =
                 owner.complete_native_fabric_publisher(work, publication, source, &mut sink);
-            self.dirty.mark(publisher, owner);
+            self.registry.wake_rtc(publisher);
             completed
         } else {
             false
@@ -2868,7 +2903,7 @@ impl ShardExecution {
         let result = data.request_original(fanout, fragment.unit_seq, fragment.index, now);
         if let OriginalResolution::Request(request) = result {
             owner.send_fabric_original_request(owned, endpoint, request);
-            self.dirty.mark(publisher, owner);
+            self.registry.wake_rtc(publisher);
         }
         result
     }
@@ -2978,7 +3013,7 @@ impl ShardExecution {
             && let Some(owner) = registry.resolve_mut(publisher)
             && owner.acknowledge_fabric_admission(source, admission)
         {
-            self.dirty.mark(publisher, owner);
+            self.registry.wake_rtc(publisher);
         }
         true
     }
@@ -3357,7 +3392,7 @@ impl ShardExecution {
         self.runtime.retire_fabric_branch(branch, destination);
         if let Some(receiver) = self.registry.resolve_mut(destination) {
             receiver.retire_fabric_rtp_scope(branch);
-            self.dirty.mark(destination, receiver);
+            self.registry.wake_rtc(destination);
         }
     }
 
@@ -3421,8 +3456,10 @@ impl ShardExecution {
                         if let Some(branch) = replaced {
                             self.retire_bound_fabric_rtp(destination, branch);
                         }
-                        if let Some(receiver) = self.registry.resolve_mut(destination) {
-                            self.dirty.mark(destination, receiver);
+                        if let Some(_receiver) = self.registry.resolve_mut(destination) {
+                            #[cfg(feature = "sim")]
+                            let whep = _receiver.has_whep_output();
+                            self.registry.wake_rtc(destination);
                             #[cfg(feature = "sim")]
                             {
                                 crate::sim_metrics::record_routing_counter("fabric_rtp_enqueued");
@@ -3436,7 +3473,7 @@ impl ShardExecution {
                                         crate::sim_metrics::record_routing_counter(counter);
                                     }
                                 }
-                                if receiver.has_whep_output() {
+                                if whep {
                                     crate::sim_metrics::record_routing_counter(
                                         "fabric_whep_rtp_enqueued",
                                     );
@@ -3518,10 +3555,8 @@ impl ShardExecution {
                 receiver.queue_fabric_rtp(leg, branch, source, (sequence, &packet, evidence), now)
             },
         )?;
-        if admitted.is_some()
-            && let Some(receiver) = self.registry.resolve_mut(destination)
-        {
-            self.dirty.mark(destination, receiver);
+        if admitted.is_some() {
+            self.registry.wake_rtc(destination);
         }
         Ok(admitted)
     }
@@ -3655,7 +3690,7 @@ impl ShardExecution {
                     pulsebeam_proto::data_control::RepairStatus::HandedOff,
                 );
             }
-            self.dirty.mark(destination, receiver);
+            self.registry.wake_rtc(destination);
         } else {
             record_routing_drop("packet", "fabric_data", "local");
         }
@@ -3707,7 +3742,7 @@ impl ShardExecution {
             && let Some(receiver) = self.registry.resolve_mut(destination)
             && receiver.discard_pending_fabric_rtp(scope)
         {
-            self.dirty.mark(destination, receiver);
+            self.registry.wake_rtc(destination);
         }
     }
 
@@ -3729,12 +3764,10 @@ impl ShardExecution {
         }
         let unix_now = self.fabric_unix_time();
         let registry = &mut self.registry;
-        let dirty = &mut self.dirty;
         self.runtime
             .request_fabric_refresh(branch, destination, now, |publisher, ssrc| {
                 Self::deliver_fabric_refresh(
                     registry,
-                    dirty,
                     (now, unix_now),
                     branch.source(),
                     publisher,
@@ -3745,7 +3778,6 @@ impl ShardExecution {
 
     fn deliver_fabric_refresh(
         registry: &mut ParticipantRegistry,
-        dirty: &mut DirtyTracker,
         (now, unix_now): (Instant, Option<u64>),
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
@@ -3762,7 +3794,7 @@ impl ShardExecution {
         if !owner.fabric_source_authorized(source) || !owner.request_fabric_refresh(ssrc) {
             return false;
         }
-        dirty.mark(publisher, owner);
+        registry.wake_rtc(publisher);
         true
     }
 
@@ -3841,7 +3873,7 @@ impl ShardExecution {
             batch,
             source_shard,
         });
-        self.dirty.mark(key, participant);
+        self.registry.wake_rtc(key);
     }
 
     pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
@@ -4157,7 +4189,7 @@ impl ShardExecution {
                     && let Some(current) = self.registry.resolve_mut(key)
                 {
                     current.native_ready();
-                    self.dirty.mark(key, current);
+                    self.registry.wake_rtc(key);
                 }
             }
             ShardCommand::PublicationCutoffResult {
@@ -4172,7 +4204,7 @@ impl ShardExecution {
                         reference,
                         success,
                     });
-                    self.dirty.mark(key, current);
+                    self.registry.wake_rtc(key);
                 }
             }
             ShardCommand::AuthorizationResult {
@@ -4187,7 +4219,7 @@ impl ShardExecution {
                         revision,
                         expiry,
                     });
-                    self.dirty.mark(key, current);
+                    self.registry.wake_rtc(key);
                 }
             }
         }
@@ -4300,14 +4332,12 @@ impl ShardExecution {
             ShardFrame::FabricRefresh(binding) => {
                 let unix_now = self.fabric_unix_time();
                 let registry = &mut self.registry;
-                let dirty = &mut self.dirty;
                 let delivered = self.runtime.request_shard_fabric_refresh(
                     binding,
                     now,
                     |source, publisher, ssrc| {
                         Self::deliver_fabric_refresh(
                             registry,
-                            dirty,
                             (now, unix_now),
                             source,
                             publisher,
@@ -4446,7 +4476,7 @@ impl ShardExecution {
                 stream: target,
                 packet,
             });
-            self.dirty.mark(origin, meta);
+            self.registry.wake_rtc(origin);
         }
     }
 
@@ -4482,13 +4512,10 @@ impl ShardExecution {
             .endpoint(cfg.participant_id)
             .and_then(|endpoint| self.registry.resolve_endpoint(endpoint))
         {
-            self.timers.cancel(previous);
             self.runtime.retire_fabric_participant(previous);
         }
         let key = self.registry.insert(cfg, transport);
-        if let Some(participant) = self.registry.resolve_mut(key) {
-            self.dirty.mark(key, participant);
-        }
+        self.registry.wake_rtc(key);
         true
     }
 
@@ -4497,7 +4524,8 @@ impl ShardExecution {
     }
 
     pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
-        self.timers
+        self.registry
+            .schedule
             .next_deadline()
             .into_iter()
             .chain(
@@ -4805,7 +4833,7 @@ impl ShardExecution {
                     }
                     FabricDeliveryTarget::Publisher(publisher, installation) => {
                         let authorized = self.fabric_publisher_authorized(publisher, source);
-                        let (registry, dirty) = (&mut self.registry, &mut self.dirty);
+                        let registry = &mut self.registry;
                         self.runtime
                             .tick_fabric_delivery_report(source, now, |report| {
                                 let Some(owner) =
@@ -4819,7 +4847,7 @@ impl ShardExecution {
                                     report,
                                 );
                                 if written == ExpectationWrite::Queued {
-                                    dirty.mark(publisher, owner);
+                                    registry.wake_rtc(publisher);
                                 }
                                 written
                             });
@@ -4843,7 +4871,7 @@ impl ShardExecution {
                 }
             };
             let unix_now = self.fabric_unix_time();
-            let (registry, dirty) = (&mut self.registry, &mut self.dirty);
+            let registry = &mut self.registry;
             let step = self.runtime.tick_fabric_data_propagation(
                 source,
                 now,
@@ -4874,7 +4902,7 @@ impl ShardExecution {
                     };
                     let written = receiver.write_fabric_expectation(branch, unit, incarnation);
                     if written == ExpectationWrite::Queued {
-                        dirty.mark(destination, receiver);
+                        registry.wake_rtc(destination);
                     }
                     written
                 },
@@ -4895,64 +4923,36 @@ impl ShardExecution {
         if !self.publisher_interests.is_empty() {
             self.advance_publisher_interests(now);
         }
-        let registry = &mut self.registry;
-        let dirty = &mut self.dirty;
-        self.timers.drain_expired(now, |key| {
-            if let Some(participant) = registry.resolve_mut(key) {
-                participant.input(crate::participant::ParticipantInput::Timeout(now));
-                dirty.mark(key, participant);
-            }
-        });
         self.runtime.poll_endpoints(now);
         self.advance_fabric_control(now, send);
     }
 
-    pub(crate) fn poll_and_flush_dirty(
+    fn poll_rtc(
         &mut self,
+        key: ParticipantHandle,
+        due: bool,
         now: Instant,
-        udp_socket: &mut pulsebeam_udp::UdpSocket,
-        budget: usize,
-        router: &impl IngressTransport,
-    ) -> usize {
-        self.fire_timers(now, |destination, frame| {
-            router.send_frame(destination, frame);
-        });
-        debug_assert!(budget > 0);
-        debug_assert!(self.udp_send_batch.is_empty());
-        self.dirty.begin_phase();
-        let data_time = crate::participant::data_fabric::DataTime::from_reference(
-            self.global_clock.as_mut().and_then(|clock| clock.now(now)),
-        );
-        let mut processed = 0;
-        while processed < budget {
-            let Some(key) = self.dirty.next() else {
-                break;
-            };
-            processed = processed.saturating_add(1);
-            let Some(participant) = self.registry.resolve_mut(key) else {
-                continue;
-            };
-            participant.queued_dirty = false;
-            let who = crate::shard::events::ParticipantBinding {
-                participant_id: participant.participant_id,
-                connection_id: participant.connection_id,
-                handle: key,
-            };
-            let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
-            sink.data_time = data_time;
-            sink.media_clock = self.global_clock.as_ref();
-            if let Some(deadline) = participant.poll(now, &mut sink) {
-                self.timers.schedule(key, deadline);
-            }
-            self.drain_participant_network(key, udp_socket);
+        time: crate::participant::data_fabric::DataTime,
+        udp: &mut pulsebeam_udp::UdpSocket,
+    ) {
+        let Some(participant) = self.registry.resolve_mut(key) else {
+            return;
+        };
+        if due {
+            participant.input(crate::participant::ParticipantInput::Timeout(now));
         }
-        if !self.dirty.exhausted() {
-            self.dirty.finish_partial();
-        } else {
-            self.dirty.finish_phase();
+        let who = crate::shard::events::ParticipantBinding {
+            participant_id: participant.participant_id,
+            connection_id: participant.connection_id,
+            handle: key,
+        };
+        let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
+        sink.data_time = time;
+        sink.media_clock = self.global_clock.as_ref();
+        if let Some(deadline) = participant.poll(now, &mut sink) {
+            self.registry.schedule.arm(Endpoint::Rtc(key), deadline);
         }
-        self.flush_udp(udp_socket);
-        processed
+        self.drain_participant_network(key, udp);
     }
 }
 
@@ -5456,10 +5456,15 @@ mod wrong_owner_tests {
             .unwrap();
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
+            let (turns, time) = core.begin_endpoint_turns(wall_now, 256, &router);
+            assert_eq!(turns, 1);
             assert_eq!(
-                core.poll_and_flush_dirty(wall_now, &mut udp, 256, &router),
-                2
+                core.next_endpoint(),
+                Some((Endpoint::Rtc(new_handle), false))
             );
+            assert_eq!(core.next_endpoint(), None);
+            core.poll_rtc(new_handle, false, wall_now, time, &mut udp);
+            core.flush_endpoint_writes(&mut udp);
             let deadline = core.next_timer_deadline().unwrap();
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));

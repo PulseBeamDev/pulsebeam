@@ -2,14 +2,12 @@
 
 pub(crate) mod core;
 pub(crate) mod demux;
-mod dirty;
 pub(crate) mod events;
 pub mod metrics;
 pub(crate) mod participants;
 mod quic;
 pub(crate) mod recorder;
 pub(crate) mod router;
-mod timer;
 mod updates;
 pub(crate) mod worker;
 pub(crate) use worker::ShardContext;

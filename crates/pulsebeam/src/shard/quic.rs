@@ -17,7 +17,10 @@ use pulsebeam_agent_quic::{
 };
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
-use super::worker::{RenewalToken, ShardEvent};
+use super::{
+    core::ShardCore,
+    worker::{RenewalToken, ShardEvent},
+};
 use crate::{
     control::{
         api::creation::Delivery,
@@ -149,11 +152,8 @@ impl QuicShard {
     }
 
     pub fn install(&mut self, serial: NonZeroU64, installed: Installed) -> bool {
-        let Some((&handle, session)) = self
-            .sessions
-            .iter_mut()
-            .find(|(_, session)| session.serial == serial)
-        else {
+        let handle = serial.get();
+        let Some(session) = self.sessions.get_mut(&handle) else {
             return false;
         };
         if session.installed.is_some()
@@ -166,7 +166,11 @@ impl QuicShard {
         true
     }
 
-    pub fn retire(&mut self, connection: ConnectionId, transport: NodeTransportAddress) {
+    pub fn retire(
+        &mut self,
+        connection: ConnectionId,
+        transport: NodeTransportAddress,
+    ) -> Option<ConnectionHandle> {
         let handle = self.sessions.iter().find_map(|(&handle, session)| {
             session
                 .installed
@@ -175,14 +179,10 @@ impl QuicShard {
                     installed.connection == connection && installed.transport == transport
                 })
                 .map(|_| handle)
-        });
-        if let Some(handle) = handle {
-            self.sessions.remove(&handle);
-            if let Some(peer) = self.ingress.get(handle) {
-                peer.close();
-            }
-            self.ingress.schedule(handle);
-        }
+        })?;
+        self.sessions.remove(&handle);
+        self.ingress.get(handle)?.close();
+        Some(handle)
     }
 
     pub fn authorization_result(
@@ -190,6 +190,7 @@ impl QuicShard {
         connection: ConnectionId,
         revision: u64,
         expiry: Option<i64>,
+        core: &mut ShardCore,
     ) -> bool {
         let Some((handle, installed)) = self
             .sessions
@@ -216,7 +217,7 @@ impl QuicShard {
                 request: renewal.request,
                 accepted,
             });
-            self.ingress.schedule(handle);
+            core.wake_quic(handle);
         }
         true
     }
@@ -226,6 +227,7 @@ impl QuicShard {
         connection: ConnectionId,
         reference: u64,
         success: bool,
+        core: &mut ShardCore,
     ) -> bool {
         let Some((handle, installed)) = self
             .sessions
@@ -236,11 +238,11 @@ impl QuicShard {
             return false;
         };
         installed.publication_cutoff_result(reference, success);
-        self.ingress.schedule(handle);
+        core.wake_quic(handle);
         true
     }
 
-    pub fn native_ready(&mut self, connection: ConnectionId) -> bool {
+    pub fn native_ready(&mut self, connection: ConnectionId, core: &mut ShardCore) -> bool {
         let Some((handle, installed)) = self
             .sessions
             .iter()
@@ -250,44 +252,26 @@ impl QuicShard {
             return false;
         };
         installed.handoff.acknowledge_wakeup();
-        self.ingress.schedule(handle);
+        core.wake_quic(handle);
         true
-    }
-
-    pub fn deadline(&self) -> Option<Instant> {
-        (!self.ingress.wants_write())
-            .then(|| self.ingress.deadline().map(Instant::from_std))
-            .flatten()
     }
 
     pub fn wants_write(&self) -> bool {
         self.ingress.wants_write()
     }
 
-    pub async fn ready(&mut self) {
-        std::future::poll_fn(|cx| {
-            Self::poll_replies(&mut self.sessions, &mut self.ingress, cx);
-            if self.ingress.runnable() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
+    pub fn has_replies(&self) -> bool {
+        self.ingress.has_replies()
     }
 
-    fn poll_replies(
-        sessions: &mut BTreeMap<ConnectionHandle, Session>,
-        ingress: &mut Ingress,
-        cx: &mut Context<'_>,
-    ) {
-        for (&handle, session) in sessions {
+    pub fn poll_replies(&mut self, cx: &mut Context<'_>, mut wake: impl FnMut(ConnectionHandle)) {
+        for (&handle, session) in &mut self.sessions {
             if let Some(reply) = session.reply.as_mut()
                 && let Poll::Ready(result) = Pin::new(reply).poll(cx)
             {
                 session.reply = None;
                 session.response = Some(result.unwrap_or(Err(Denial::AttemptUnavailable)));
-                ingress.schedule(handle);
+                wake(handle);
             }
         }
     }
@@ -296,10 +280,11 @@ impl QuicShard {
         &mut self,
         datagram: pulsebeam_udp::ReceivedDatagram<'_>,
         now: Instant,
-        core: &mut super::core::ShardCore,
+        core: &mut ShardCore,
     ) {
         let sessions = &mut self.sessions;
-        self.ingress
+        let wake = self
+            .ingress
             .receive(datagram, now.into_std(), |handle, peer| {
                 if let Some(session) = sessions.get_mut(&handle)
                     && session.admitted
@@ -310,29 +295,52 @@ impl QuicShard {
                     installed.receive_datagram(session.serial, peer, now, core);
                 }
             });
+        if let Some(handle) = wake {
+            core.wake_quic(handle);
+        }
     }
 
-    pub fn poll(
+    pub fn flush_replies(
         &mut self,
+        socket: &mut pulsebeam_udp::UdpSocket,
+        core: &mut ShardCore,
+        cx: &mut Context<'_>,
+    ) -> std::io::Result<()> {
+        if self.wants_write() {
+            match socket.poll_writable(cx) {
+                Poll::Ready(Ok(())) => {
+                    for handle in self.ingress.resume_writes() {
+                        core.wake_quic(handle);
+                    }
+                }
+                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Pending => {}
+            }
+        }
+        self.ingress.flush_replies(socket)
+    }
+
+    pub fn step(
+        &mut self,
+        handle: ConnectionHandle,
         shard: ShardId,
         socket: &mut pulsebeam_udp::UdpSocket,
         now: Instant,
         events: &mut VecDeque<ShardEvent>,
-        core: &mut super::core::ShardCore,
+        core: &mut ShardCore,
     ) -> std::io::Result<()> {
-        while let Some(handle) = core.next_ready_quic() {
-            self.ingress.schedule(handle.get());
-        }
         let now_std = now.into_std();
-        self.ingress.poll(socket, now_std, |handle, peer| {
+        let sessions = &mut self.sessions;
+        let controller = &self.controller;
+        let turn = self.ingress.step(handle, socket, now_std, |peer| {
             if peer.is_closed() {
-                Self::closed(&mut self.sessions, handle, events, core);
+                Self::closed(sessions, handle, events, core);
                 return false;
             }
-            if let Some(session) = self.sessions.get_mut(&handle) {
+            if let Some(session) = sessions.get_mut(&handle) {
                 if !session.poll(peer, now, events, core) {
                     peer.close();
-                    Self::closed(&mut self.sessions, handle, events, core);
+                    Self::closed(sessions, handle, events, core);
                     return false;
                 }
                 return session.admitted
@@ -359,11 +367,11 @@ impl QuicShard {
                 body,
                 reply,
             });
-            if self.controller.try_send(command.into()).is_err() {
+            if controller.try_send(command.into()).is_err() {
                 peer.close();
                 return false;
             }
-            self.sessions.insert(
+            sessions.insert(
                 handle,
                 Session {
                     serial,
@@ -377,8 +385,11 @@ impl QuicShard {
             );
             false
         })?;
-        while let Some(handle) = core.next_ready_quic() {
-            self.ingress.schedule(handle.get());
+        if let Some(deadline) = turn.deadline {
+            core.arm_quic(handle, Instant::from_std(deadline));
+        }
+        if turn.again {
+            core.wake_quic(handle);
         }
         Ok(())
     }

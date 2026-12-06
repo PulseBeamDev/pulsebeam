@@ -127,10 +127,10 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         1
     );
 
-    assert!(!quic.native_ready(old_connection));
-    assert!(!quic.authorization_result(old_connection, 2, Some(200)));
-    assert!(!quic.publication_cutoff_result(old_connection, 1, true));
-    quic.retire(old_connection, old_transport);
+    assert!(!quic.native_ready(old_connection, &mut core));
+    assert!(!quic.authorization_result(old_connection, 2, Some(200), &mut core));
+    assert!(!quic.publication_cutoff_result(old_connection, 1, true, &mut core));
+    assert_eq!(quic.retire(old_connection, old_transport), None);
     assert!(
         !live_control.wake_endpoint(),
         "old readiness must not consume the live wake"
@@ -156,9 +156,9 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
             .execution_stopped()
     );
 
-    assert!(quic.native_ready(live_connection));
+    assert!(quic.native_ready(live_connection, &mut core));
     assert!(live_control.wake_endpoint());
-    assert!(quic.authorization_result(live_connection, 2, Some(300)));
+    assert!(quic.authorization_result(live_connection, 2, Some(300), &mut core));
     assert_eq!(
         renewal_result(&quic.sessions[&live_handle]),
         Some(&RenewResult {

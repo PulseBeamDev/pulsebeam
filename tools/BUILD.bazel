@@ -221,11 +221,29 @@ py_binary(
     args = [argument for key, target in FIX_INPUTS.items() for argument in ["--" + key, "$(rootpath %s)" % target]],
 )
 
+_TRANSPORT_ENGINES = [
+    "//agents/pulsebeam-agent-quic:pulsebeam-agent-quic",
+    "//crates/pulsebeam-rtc:pulsebeam-rtc",
+]
+
+genquery(
+    name = "transport_engine_dependencies",
+    expression = "deps(set(%s))" % " ".join(_TRANSPORT_ENGINES),
+    scope = _TRANSPORT_ENGINES,
+    opts = ["--noimplicit_deps", "--notool_deps"],
+)
+
 py_test(
     name = "runtime_boundary_contract",
     srcs = ["tests/runtime_boundary_test.py"],
     main = "tests/runtime_boundary_test.py",
-    data = ["//crates/pulsebeam:Cargo.toml"],
+    args = ["$(rootpath :transport_engine_dependencies)"],
+    data = [
+        ":transport_engine_dependencies",
+        "//agents/pulsebeam-agent-quic:Cargo.toml",
+        "//crates/pulsebeam-rtc:Cargo.toml",
+        "//crates/pulsebeam:Cargo.toml",
+    ],
 )
 
 py_test(

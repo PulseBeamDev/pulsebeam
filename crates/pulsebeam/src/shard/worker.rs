@@ -30,7 +30,10 @@ use crate::{
     track::Track,
 };
 
-use super::core::{IngressTransport, ShardCore};
+use super::{
+    core::{IngressTransport, ShardCore},
+    participants::Endpoint,
+};
 
 /// Depth of the shard -> controller topology queue.
 ///
@@ -581,7 +584,7 @@ impl Service for ShardWorker {
         let recorder = self.recorder.clone();
         let result = metrics::with_local_recorder(&*recorder, || {
             self.observe_health(previous_busy);
-            self.tick(at, io.socket())?;
+            self.tick(at, io.socket(), cx)?;
             self.flush_shard_events()
         });
         if let Err(error) = result {
@@ -725,21 +728,28 @@ impl ShardWorker {
         if !self.shard_event_backlog.is_empty() {
             return Ok(());
         }
-        let mut deadline = self.next_wait_deadline();
+        let deadline = self.next_wait_deadline();
+        let wait_for_write = self
+            .quic
+            .as_ref()
+            .is_some_and(super::quic::QuicShard::wants_write);
         let quic_enabled = self.quic.is_some();
-        let wait_for_write = self.quic.as_ref().is_some_and(|quic| {
-            deadline = deadline.into_iter().chain(quic.deadline()).min();
-            quic.wants_write()
-        });
+        let mut admission_replies = Vec::new();
 
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
             biased;
             true = self.core.update_readable() => {}
             true = self.clock_rx.readable() => {}
-            () = async {
-                if let Some(quic) = &mut self.quic { quic.ready().await; }
-            }, if quic_enabled => {}
+            () = std::future::poll_fn(|cx| {
+                if let Some(quic) = &mut self.quic {
+                    quic.poll_replies(cx, |handle| admission_replies.push(handle));
+                    if quic.has_replies() || !admission_replies.is_empty() {
+                        return Poll::Ready(());
+                    }
+                }
+                Poll::Pending
+            }), if quic_enabled => {}
             ready = io.udp_ready(deadline, wait_for_write) => { ready?; }
             true = self.frame_rx.readable() => {}
             true = async {
@@ -751,6 +761,9 @@ impl ShardWorker {
             true = self.command_rx.readable() => {}
             else => return Err(ShardError::ManagerDisconnected),
         }
+        for handle in admission_replies {
+            self.core.wake_quic(handle);
+        }
 
         Ok(())
     }
@@ -759,6 +772,7 @@ impl ShardWorker {
         &mut self,
         at: pulsebeam_runtime::net::ReceiveTime,
         udp_socket: &mut pulsebeam_udp::UdpSocket,
+        cx: &mut Context<'_>,
     ) -> std::io::Result<()> {
         let now = self.core.observe_execution_time(at).monotonic;
         if let Ok(snapshot) = self.clock_rx.try_recv() {
@@ -819,14 +833,19 @@ impl ShardWorker {
                     reference,
                     success,
                 } if self.quic.as_mut().is_some_and(|quic| {
-                    quic.publication_cutoff_result(connection_id, reference, success)
+                    quic.publication_cutoff_result(
+                        connection_id,
+                        reference,
+                        success,
+                        &mut self.core,
+                    )
                 }) => {}
                 ShardCommand::AuthorizationResult {
                     connection_id,
                     revision,
                     expiry,
                 } if self.quic.as_mut().is_some_and(|quic| {
-                    quic.authorization_result(connection_id, revision, expiry)
+                    quic.authorization_result(connection_id, revision, expiry, &mut self.core)
                 }) =>
                 {
                     self.core.update_quic_grant(connection_id, revision, expiry);
@@ -835,7 +854,7 @@ impl ShardWorker {
                     if self
                         .quic
                         .as_mut()
-                        .is_some_and(|quic| quic.native_ready(connection_id)) => {}
+                        .is_some_and(|quic| quic.native_ready(connection_id, &mut self.core)) => {}
                 cmd => {
                     let _ = self.core.on_command(cmd, &self.router);
                 }
@@ -845,14 +864,12 @@ impl ShardWorker {
             self.tick_budget_hit("commands");
         }
         let quic = &mut self.quic;
-        if self.core.apply_updates_with_retirement(
-            SHARD_UPDATE_OP_BUDGET,
-            |connection, transport| {
-                if let Some(quic) = quic {
-                    quic.retire(connection, transport);
-                }
-            },
-        ) >= SHARD_UPDATE_OP_BUDGET
+        if self
+            .core
+            .apply_updates_with_retirement(SHARD_UPDATE_OP_BUDGET, |connection, transport| {
+                quic.as_mut()?.retire(connection, transport)
+            })
+            >= SHARD_UPDATE_OP_BUDGET
         {
             self.tick_budget_hit("shard_update");
         }
@@ -952,23 +969,14 @@ impl ShardWorker {
 
         // Input can install a transport newer than the turn's input timestamp.
         let now = Instant::now();
-        if self
-            .core
-            .poll_and_flush_dirty(now, udp_socket, SHARD_PARTICIPANT_BUDGET, &self.router)
-            == SHARD_PARTICIPANT_BUDGET
-        {
-            self.tick_budget_hit("participants");
+        if let Some(quic) = &mut self.quic {
+            quic.flush_replies(udp_socket, &mut self.core, cx)?;
         }
+        self.drive_endpoints(now, udp_socket)?;
         if self.core.flush_stream_buffers(now, SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
             self.tick_budget_hit("pipeline");
         }
-        if self
-            .core
-            .poll_and_flush_dirty(now, udp_socket, SHARD_PARTICIPANT_BUDGET, &self.router)
-            == SHARD_PARTICIPANT_BUDGET
-        {
-            self.tick_budget_hit("participants");
-        }
+        self.drive_endpoints(now, udp_socket)?;
         if self
             .core
             .flush_participant_events(&self.router, SHARD_PIPELINE_BUDGET)
@@ -993,14 +1001,40 @@ impl ShardWorker {
                 self.core.on_tcp_ingress(event);
             }
         }
-        if let Some(quic) = &mut self.quic {
-            quic.poll(
-                self.router.shard_id,
-                udp_socket,
-                now,
-                &mut self.shard_event_backlog,
-                &mut self.core,
-            )?;
+        Ok(())
+    }
+
+    fn drive_endpoints(
+        &mut self,
+        now: Instant,
+        socket: &mut pulsebeam_udp::UdpSocket,
+    ) -> std::io::Result<()> {
+        let (turns, time) =
+            self.core
+                .begin_endpoint_turns(now, SHARD_PARTICIPANT_BUDGET, &self.router);
+        for _ in 0..turns {
+            match self.core.next_endpoint() {
+                Some((Endpoint::Rtc(handle), due)) => {
+                    self.core.poll_rtc(handle, due, now, time, socket);
+                }
+                Some((Endpoint::Quic(handle), _)) => {
+                    if let Some(quic) = &mut self.quic {
+                        quic.step(
+                            handle,
+                            self.router.shard_id,
+                            socket,
+                            now,
+                            &mut self.shard_event_backlog,
+                            &mut self.core,
+                        )?;
+                    }
+                }
+                None => break,
+            }
+        }
+        self.core.flush_endpoint_writes(socket);
+        if turns == SHARD_PARTICIPANT_BUDGET {
+            self.tick_budget_hit("participants");
         }
         Ok(())
     }

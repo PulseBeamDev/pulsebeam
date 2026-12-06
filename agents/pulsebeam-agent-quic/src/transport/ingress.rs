@@ -24,8 +24,6 @@ pub type Association = ServerAssociation;
 struct Resident {
     anchor: ServerCid,
     peer: Association,
-    queued: bool,
-    deadline: Option<Instant>,
 }
 
 /// Owns socket-side QUIC dispatch and exact association lifetimes. Socket I/O
@@ -34,8 +32,7 @@ pub struct Ingress {
     edge: ServerEdge<ConnectionHandle>,
     config: ServerConfig,
     peers: BTreeMap<ConnectionHandle, Resident>,
-    ready: VecDeque<ConnectionHandle>,
-    deadlines: BTreeSet<(Instant, ConnectionHandle)>,
+    write_waiters: BTreeSet<ConnectionHandle>,
     next: ConnectionHandle,
     blocked: bool,
     ingress: u64,
@@ -47,6 +44,12 @@ struct StatelessReply {
     payload: Box<[u8]>,
 }
 
+#[derive(Default)]
+pub struct Turn {
+    pub again: bool,
+    pub deadline: Option<Instant>,
+}
+
 impl Ingress {
     pub fn on_shard(config: ServerConfig, shard: u16, now: Instant) -> io::Result<Self> {
         let edge = ServerEdge::with_prefix(now, 8 * MAX_ASSOCIATIONS, Some(shard))
@@ -55,8 +58,7 @@ impl Ingress {
             edge,
             config,
             peers: BTreeMap::new(),
-            ready: VecDeque::new(),
-            deadlines: BTreeSet::new(),
+            write_waiters: BTreeSet::new(),
             next: 0,
             blocked: false,
             ingress: u64::from(shard),
@@ -64,51 +66,17 @@ impl Ingress {
         })
     }
 
-    pub fn deadline(&self) -> Option<Instant> {
-        self.deadlines.first().map(|&(at, _)| at)
-    }
-
     pub fn wants_write(&self) -> bool {
         self.blocked
     }
 
-    pub fn runnable(&self) -> bool {
-        !self.blocked && (!self.ready.is_empty() || !self.replies.is_empty())
+    pub fn has_replies(&self) -> bool {
+        !self.blocked && !self.replies.is_empty()
     }
 
-    fn enqueue(
-        ready: &mut VecDeque<ConnectionHandle>,
-        handle: ConnectionHandle,
-        peer: &mut Resident,
-    ) {
-        if !peer.queued {
-            peer.queued = true;
-            ready.push_back(handle);
-        }
-    }
-
-    pub fn schedule(&mut self, handle: ConnectionHandle) {
-        if let Some(peer) = self.peers.get_mut(&handle) {
-            Self::enqueue(&mut self.ready, handle, peer);
-        }
-    }
-
-    fn arm(
-        deadlines: &mut BTreeSet<(Instant, ConnectionHandle)>,
-        handle: ConnectionHandle,
-        resident: &mut Resident,
-        deadline: Option<Instant>,
-    ) {
-        if resident.deadline == deadline {
-            return;
-        }
-        if let Some(previous) = resident.deadline {
-            deadlines.remove(&(previous, handle));
-        }
-        if let Some(at) = deadline {
-            deadlines.insert((at, handle));
-        }
-        resident.deadline = deadline;
+    pub fn resume_writes(&mut self) -> impl Iterator<Item = ConnectionHandle> {
+        self.blocked = false;
+        std::mem::take(&mut self.write_waiters).into_iter()
     }
 
     pub fn get(&mut self, handle: ConnectionHandle) -> Option<&mut Association> {
@@ -120,11 +88,9 @@ impl Ingress {
         item: ReceivedDatagram<'_>,
         now: Instant,
         service: impl FnOnce(ConnectionHandle, &mut Association),
-    ) {
+    ) -> Option<ConnectionHandle> {
         let mut scratch = [0; UDP_PAYLOAD_BYTES as usize];
-        let Some(packet) = scratch.get_mut(..item.payload.len()) else {
-            return;
-        };
+        let packet = scratch.get_mut(..item.payload.len())?;
         packet.copy_from_slice(item.payload);
         let route = Route {
             ingress: self.ingress,
@@ -134,7 +100,7 @@ impl Ingress {
         self.edge.reap(now, POLL_BUDGET);
         let mut reply = [0; UDP_PAYLOAD_BYTES as usize];
         match self.edge.decide(now, route, packet, &mut reply) {
-            Decision::Drop => {}
+            Decision::Drop => None,
             Decision::Reply { len } => {
                 if self.replies.len() < POLL_BUDGET
                     && let Some(payload) = reply.get(..len)
@@ -144,14 +110,15 @@ impl Ingress {
                         payload: Box::from(payload),
                     });
                 }
+                None
             }
             Decision::Forward(handle) => {
-                let Some(peer) = self.get(handle) else { return };
+                let peer = self.get(handle)?;
                 peer.receive(now, item.received_at.wall, route, packet);
                 if peer.is_admitted() {
                     service(handle, peer);
                 }
-                self.schedule(handle);
+                Some(handle)
             }
             Decision::Admit(proof) => {
                 if self.peers.len() >= MAX_ASSOCIATIONS
@@ -163,56 +130,29 @@ impl Ingress {
                         .count()
                         >= MAX_PRE_ADMISSION
                 {
-                    return;
+                    return None;
                 }
-                let Some(handle) = self.next.checked_add(1) else {
-                    return;
-                };
-                let Ok((anchor, peer)) = Association::admit(
+                let handle = self.next.checked_add(1)?;
+                let (anchor, peer) = Association::admit(
                     &mut self.edge,
                     proof,
                     handle,
                     &mut self.config,
                     now,
                     item.received_at.wall,
-                ) else {
-                    return;
-                };
+                )
+                .ok()?;
                 self.next = handle;
-                self.peers.insert(
-                    handle,
-                    Resident {
-                        anchor,
-                        peer,
-                        queued: false,
-                        deadline: None,
-                    },
-                );
-                self.schedule(handle);
+                self.peers.insert(handle, Resident { anchor, peer });
+                Some(handle)
             }
         }
     }
 
-    pub fn poll(
-        &mut self,
-        socket: &mut UdpSocket,
-        now: Instant,
-        mut service: impl FnMut(ConnectionHandle, &mut Association) -> bool,
-    ) -> io::Result<()> {
-        for _ in 0..POLL_BUDGET {
-            let Some((at, handle)) = self.deadlines.first().copied() else {
-                break;
-            };
-            if at > now {
-                break;
-            }
-            self.deadlines.pop_first();
-            if let Some(resident) = self.peers.get_mut(&handle) {
-                resident.deadline = None;
-                Self::enqueue(&mut self.ready, handle, resident);
-            }
+    pub fn flush_replies(&mut self, socket: &mut UdpSocket) -> io::Result<()> {
+        if self.blocked {
+            return Ok(());
         }
-        self.blocked = false;
         for _ in 0..POLL_BUDGET {
             let Some(reply) = self.replies.pop_front() else {
                 break;
@@ -225,74 +165,80 @@ impl Ingress {
                 break;
             }
         }
-        let budget = POLL_BUDGET.min(self.ready.len());
-        for _ in 0..budget {
-            let Some(handle) = self.ready.pop_front() else {
-                break;
-            };
-            let Some(resident) = self.peers.get_mut(&handle) else {
-                continue;
-            };
-            resident.queued = false;
-            let peer = &mut resident.peer;
-            peer.tick(now);
-            let mut again = service(handle, peer);
-            while let Some(cid) = peer.take_retired_source_id() {
-                self.edge.retire(now, &cid, handle);
-                if resident.anchor.as_quiche() == cid
-                    && let Some(anchor) = peer.source_ids().find_map(|cid| ServerCid::parse(cid))
-                {
-                    resident.anchor = anchor;
-                }
-            }
-            if peer.is_closed() {
-                for cid in peer.source_ids() {
-                    self.edge.retire(now, cid, handle);
-                }
-                Self::arm(&mut self.deadlines, handle, resident, None);
-                self.peers.remove(&handle);
-                continue;
-            }
-            if peer.is_admitted() {
-                for _ in 0..peer.source_id_capacity() {
-                    if peer
-                        .issue_alias(&mut self.edge, resident.anchor, handle)
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            if self.blocked {
-                again = true;
-            } else if peer.prepare_output(now).is_err() {
-                peer.retire_output();
-                again = true;
-            } else {
-                again |= matches!(peer.output(now), Output::Invalidated(_));
-                if let Some(result) = peer.submit_output(
-                    now,
-                    |_| true,
-                    |packet| match submit(socket, packet.from, packet.to, packet.payload) {
-                        Ok(receipt) => (receipt, Ok(receipt)),
-                        Err(error) => (Submission::Failed, Err(error)),
-                    },
-                ) {
-                    again = true;
-                    match result? {
-                        Submission::Blocked => self.blocked = true,
-                        Submission::Failed => peer.close(),
-                        _ => (),
-                    }
-                }
-            }
-            let deadline = peer.next_deadline(now);
-            Self::arm(&mut self.deadlines, handle, resident, deadline);
-            if again {
-                Self::enqueue(&mut self.ready, handle, resident);
+        Ok(())
+    }
+
+    pub fn step(
+        &mut self,
+        handle: ConnectionHandle,
+        socket: &mut UdpSocket,
+        now: Instant,
+        service: impl FnOnce(&mut Association) -> bool,
+    ) -> io::Result<Turn> {
+        let Some(resident) = self.peers.get_mut(&handle) else {
+            return Ok(Turn::default());
+        };
+        let peer = &mut resident.peer;
+        peer.tick(now);
+        let mut again = service(peer);
+        while let Some(cid) = peer.take_retired_source_id() {
+            self.edge.retire(now, &cid, handle);
+            if resident.anchor.as_quiche() == cid
+                && let Some(anchor) = peer.source_ids().find_map(|cid| ServerCid::parse(cid))
+            {
+                resident.anchor = anchor;
             }
         }
-        Ok(())
+        if peer.is_closed() {
+            for cid in peer.source_ids() {
+                self.edge.retire(now, cid, handle);
+            }
+            self.peers.remove(&handle);
+            self.write_waiters.remove(&handle);
+            return Ok(Turn::default());
+        }
+        if peer.is_admitted() {
+            for _ in 0..peer.source_id_capacity() {
+                if peer
+                    .issue_alias(&mut self.edge, resident.anchor, handle)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        if self.blocked {
+            self.write_waiters.insert(handle);
+        } else if peer.prepare_output(now).is_err() {
+            peer.retire_output();
+            again = true;
+        } else {
+            again |= matches!(peer.output(now), Output::Invalidated(_));
+            if let Some(result) = peer.submit_output(
+                now,
+                |_| true,
+                |packet| match submit(socket, packet.from, packet.to, packet.payload) {
+                    Ok(receipt) => (receipt, Ok(receipt)),
+                    Err(error) => (Submission::Failed, Err(error)),
+                },
+            ) {
+                match result? {
+                    Submission::Blocked => {
+                        self.blocked = true;
+                        self.write_waiters.insert(handle);
+                    }
+                    Submission::Failed => {
+                        peer.close();
+                        again = true;
+                    }
+                    _ => again = true,
+                }
+            }
+        }
+        Ok(Turn {
+            again,
+            deadline: peer.next_deadline(now),
+        })
     }
 }
 

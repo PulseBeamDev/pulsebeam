@@ -7,7 +7,7 @@ use pulsebeam_proto::data_control::{
     publisher_observation::Record as PublisherRecord,
     subscriber_observation::Record as SubscriberRecord,
 };
-use pulsebeam_runtime::net::RecvPacketBatch;
+use pulsebeam_runtime::{net::RecvPacketBatch, rt::EndpointSchedule};
 use slotmap::SlotMap;
 
 use crate::{
@@ -23,9 +23,14 @@ use crate::{
 
 pub(crate) use crate::keys::ParticipantHandle;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) enum Endpoint {
+    Rtc(ParticipantHandle),
+    Quic(u64),
+}
+
 pub(crate) struct ParticipantMeta {
     connection: Connection,
-    pub(super) queued_dirty: bool,
     pub(super) ingress: NodeTransportAddress,
 }
 
@@ -141,7 +146,6 @@ struct QuicOwner {
     ingress: NodeTransportAddress,
     association: NonZeroU64,
     grant: QuicGrant,
-    queued_dirty: bool,
     data_receivers: BTreeMap<FabricLocalBranch, SubscriberLease>,
     data_control: VecDeque<(SubscriberLease, SubscriberRecord)>,
     publisher_control: VecDeque<(FabricSourceHandle, PublisherRecord)>,
@@ -164,7 +168,7 @@ pub(crate) struct ParticipantRegistry {
     /// shard's real-time media thread.
     participants: SlotMap<ParticipantHandle, Box<ShardOwner>>,
     index: ParticipantIndex,
-    quic_ready: VecDeque<ParticipantHandle>,
+    pub(super) schedule: EndpointSchedule<Endpoint>,
     demuxer: Demuxer,
     pending_close: VecDeque<(NodeTransportAddress, Vec<SocketAddr>)>,
 }
@@ -181,7 +185,7 @@ impl ParticipantRegistry {
             max_gso_segments,
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
-            quic_ready: VecDeque::new(),
+            schedule: EndpointSchedule::default(),
             demuxer: Demuxer::for_node(0, 0, shard_count),
             pending_close: VecDeque::new(),
         }
@@ -203,7 +207,6 @@ impl ParticipantRegistry {
             self.participants
                 .insert(Box::new(ShardOwner::Rtc(Box::new(ParticipantMeta {
                     connection,
-                    queued_dirty: false,
                     ingress,
                 }))));
         self.index.install(connection_id, endpoint, ingress, handle);
@@ -236,7 +239,6 @@ impl ParticipantRegistry {
                 ingress,
                 association,
                 grant,
-                queued_dirty: false,
                 data_receivers: BTreeMap::new(),
                 data_control: VecDeque::new(),
                 publisher_control: VecDeque::new(),
@@ -261,27 +263,15 @@ impl ParticipantRegistry {
     }
 
     pub(super) fn wake_quic(&mut self, handle: ParticipantHandle) -> bool {
-        let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
-        else {
+        let Some(ShardOwner::Quic(owner)) = self.participants.get(handle).map(Box::as_ref) else {
             return false;
         };
-        if !owner.queued_dirty {
-            owner.queued_dirty = true;
-            self.quic_ready.push_back(handle);
-        }
+        self.schedule.wake(Endpoint::Quic(owner.association.get()));
         true
     }
 
-    pub(super) fn next_ready_quic(&mut self) -> Option<NonZeroU64> {
-        while let Some(handle) = self.quic_ready.pop_front() {
-            if let Some(ShardOwner::Quic(owner)) =
-                self.participants.get_mut(handle).map(Box::as_mut)
-            {
-                owner.queued_dirty = false;
-                return Some(owner.association);
-            }
-        }
-        None
+    pub(super) fn wake_rtc(&mut self, handle: ParticipantHandle) {
+        self.schedule.wake(Endpoint::Rtc(handle));
     }
 
     pub(super) fn bind_quic_data_receiver(
@@ -538,6 +528,7 @@ impl ParticipantRegistry {
         let ShardOwner::Rtc(meta) = *self.participants.remove(handle)? else {
             return None;
         };
+        self.schedule.retire(Endpoint::Rtc(handle));
         self.index.remove(
             meta.connection_id,
             meta.scope.endpoint(meta.participant_id),

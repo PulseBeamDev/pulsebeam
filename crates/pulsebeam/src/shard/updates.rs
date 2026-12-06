@@ -37,14 +37,14 @@ impl ShardUpdateApplication {
 
     #[cfg(test)]
     pub(crate) fn apply(&mut self, execution: &mut ShardExecution, budget: usize) -> usize {
-        self.apply_with_retirement(execution, budget, |_, _| {})
+        self.apply_with_retirement(execution, budget, |_, _| None)
     }
 
     pub(super) fn apply_with_retirement(
         &mut self,
         execution: &mut ShardExecution,
         budget: usize,
-        mut retire: impl FnMut(ConnectionId, crate::route::NodeTransportAddress),
+        mut retire: impl FnMut(ConnectionId, crate::route::NodeTransportAddress) -> Option<u64>,
     ) -> usize {
         debug_assert!(budget > 0);
         let mut applied = 0;
@@ -119,8 +119,9 @@ impl ShardUpdateApplication {
                     connection,
                     address,
                 } = op
+                    && let Some(handle) = retire(*connection, *address)
                 {
-                    retire(*connection, *address);
+                    execution.wake_quic(handle);
                 }
                 self.apply_lifecycle_op(execution, op);
             }
