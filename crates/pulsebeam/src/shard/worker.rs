@@ -867,7 +867,7 @@ impl ShardWorker {
         if self
             .core
             .apply_updates_with_retirement(SHARD_UPDATE_OP_BUDGET, |connection, transport| {
-                quic.as_mut()?.retire(connection, transport)
+                quic.as_mut()?.retire(connection, transport, now)
             })
             >= SHARD_UPDATE_OP_BUDGET
         {
@@ -985,7 +985,7 @@ impl ShardWorker {
             self.tick_budget_hit("participant_events");
         }
 
-        self.core.drain_pending_close().for_each(drop);
+        self.core.poll_retirements(cx);
 
         // TCP is deliberately last. Charge every item at its configured maximum
         // so even hostile full-size frames fit the fixed 64 KiB per-tick budget.

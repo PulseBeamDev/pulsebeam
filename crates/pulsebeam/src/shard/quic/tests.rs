@@ -130,7 +130,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     assert!(!quic.native_ready(old_connection, &mut core));
     assert!(!quic.authorization_result(old_connection, 2, Some(200), &mut core));
     assert!(!quic.publication_cutoff_result(old_connection, 1, true, &mut core));
-    assert_eq!(quic.retire(old_connection, old_transport), None);
+    assert_eq!(quic.retire(old_connection, old_transport, now), None);
     assert!(
         !live_control.wake_endpoint(),
         "old readiness must not consume the live wake"

@@ -302,6 +302,7 @@ pub(crate) struct ShardUpdate {
     pub publisher_sends: Vec<UpdatePublisherSend>,
     pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
+    pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
 }
 
 impl ShardUpdate {
@@ -327,6 +328,7 @@ impl ShardUpdate {
             publisher_sends: Vec::new(),
             cutoff_bindings: Vec::new(),
             cutoff_acks: Vec::new(),
+            endpoint_cutoffs: Vec::new(),
         }
     }
 
@@ -349,6 +351,7 @@ impl ShardUpdate {
             && self.publisher_sends.is_empty()
             && self.cutoff_bindings.is_empty()
             && self.cutoff_acks.is_empty()
+            && self.endpoint_cutoffs.is_empty()
     }
 
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
@@ -652,6 +655,22 @@ impl ShardUpdateWriter {
         generation: u64,
     ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
         self.stage_link_cutoff(generation, Vec::new())
+    }
+
+    pub(crate) fn stage_endpoint_cutoff(
+        &mut self,
+        generation: u64,
+        connection: ConnectionId,
+    ) -> oneshot::Receiver<()> {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("an endpoint cutoff must have its own shard generation");
+        }
+        let (tx, rx) = oneshot::channel();
+        commit.endpoint_cutoffs.push((connection, tx));
+        rx
     }
 
     pub(crate) fn stage_link_cutoff(

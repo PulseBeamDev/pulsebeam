@@ -1,9 +1,9 @@
-#[cfg(test)]
-use crate::entity::EndpointKey;
+use crate::entity::{ConnectionId, EndpointKey};
 use pulsebeam_queue as mailbox;
-use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::{net, rt::EndpointRetirements, sync::oneshot};
 use slotmap::SecondaryMap;
+use std::task::Context;
 
 use crate::clock::WallAnchor;
 use crate::route::NodeTransportAddress;
@@ -112,6 +112,7 @@ pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
+    retirements: EndpointRetirements<ConnectionId, Option<EndpointKey>>,
     pub(super) runtime: ShardRuntime,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
     publisher_interests: Vec<ActivePublisherInterest>,
@@ -741,11 +742,37 @@ impl ShardCore {
 
     #[cfg(test)]
     pub(crate) fn apply_updates(&mut self, budget: usize) -> usize {
-        self.updates.apply(&mut self.execution, budget)
+        let applied = self.updates.apply(&mut self.execution, budget);
+        self.poll_retirements(&mut Context::from_waker(std::task::Waker::noop()));
+        applied
+    }
+
+    pub(super) fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
+        Self::poll_execution_retirements(&mut self.execution, cx)
+    }
+
+    fn poll_execution_retirements(execution: &mut ShardExecution, cx: &mut Context<'_>) -> bool {
+        let mut replacements = Vec::new();
+        let progressed = execution.retirements.poll_ready(cx, |_, endpoint| {
+            replacements.extend(endpoint);
+        });
+        for endpoint in replacements {
+            execution.finish_replacement(endpoint);
+        }
+        progressed
     }
 
     pub(crate) async fn update_readable(&mut self) -> bool {
-        self.updates.readable().await
+        pulsebeam_runtime::select! {
+            result = self.updates.readable() => result,
+            () = std::future::poll_fn(|cx| {
+                if Self::poll_execution_retirements(&mut self.execution, cx) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }) => true,
+        }
     }
 
     pub(crate) fn on_command(
@@ -939,7 +966,7 @@ impl ShardCore {
                 reply,
             } => {
                 let accepted =
-                    participant.bind_tcp_flow(flow) && participant.enqueue_tcp(first_stun);
+                    participant.bind_tcp_flow(*flow) && participant.enqueue_tcp(first_stun);
                 let _ = reply.send(accepted);
             }
             TcpIngress::Frame(packet) => {
@@ -1028,12 +1055,6 @@ impl ShardCore {
 
     pub(super) fn flush_endpoint_writes(&mut self, socket: &mut pulsebeam_udp::UdpSocket) {
         self.execution.flush_udp(socket);
-    }
-
-    pub(crate) fn drain_pending_close(
-        &mut self,
-    ) -> impl Iterator<Item = (NodeTransportAddress, Vec<std::net::SocketAddr>)> + '_ {
-        self.execution.registry.drain_pending_close()
     }
 }
 
@@ -1194,6 +1215,7 @@ impl ShardExecution {
             shard_id,
             registry: ParticipantRegistry::new(shard_id, max_gso_segments, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
+            retirements: EndpointRetirements::default(),
             pending_publisher_lookups: Vec::new(),
             runtime,
             publisher_interests: Vec::new(),
@@ -1207,6 +1229,13 @@ impl ShardExecution {
 
     pub(super) fn wake_quic(&mut self, handle: u64) {
         self.registry.schedule.wake(Endpoint::Quic(handle));
+    }
+
+    pub(super) fn retire_quic_endpoint(&mut self, connection: ConnectionId, handle: u64) {
+        self.registry.schedule.retire(Endpoint::Quic(handle));
+        // The same worker withdrew the association. UDP submission is synchronous,
+        // so none of this incarnation's writes can still be in flight here.
+        self.retirements.begin(connection, Vec::new(), None);
     }
 
     fn drain_participant_network(
@@ -2105,23 +2134,16 @@ impl ShardExecution {
                 if let Some(handle) = self.registry.resolve_connection(*connection)
                     && self
                         .registry
-                        .resolve_mut(handle)
-                        .is_some_and(|meta| meta.ingress == *address)
+                        .ingress_for(handle)
+                        .is_some_and(|ingress| ingress == *address)
                 {
                     self.runtime.retire_fabric_participant(handle);
                 }
-                let removed = self.registry.remove(*connection, *address);
-                if let Some(removed) = removed
-                    && let Some(index) = self.pending_replacements.iter().position(|pending| {
-                        removed.scope.room.is_some()
-                            && pending.config.scope == removed.scope
-                            && pending.config.participant_id == removed.participant_id
-                    })
-                    && let Some(pending) = self.pending_replacements.remove(index)
-                {
-                    // The retiring generation has already replaced its plans. Only
-                    // now may a new incarnation occupy the participant identity.
-                    let _ = self.install_rtc(pending, true);
+                if let Some(mut removed) = self.registry.remove(*connection, *address) {
+                    let endpoint = removed.scope.endpoint(removed.participant_id);
+                    let drains = removed.take_writer_drains();
+                    drop(removed);
+                    self.retirements.begin(*connection, drains, endpoint);
                 }
             }
             crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
@@ -4158,10 +4180,10 @@ impl ShardExecution {
                     config: *config,
                     installed,
                 };
-                let prepared = if endpoint
-                    .and_then(|endpoint| self.registry.resolve_endpoint(endpoint))
-                    .is_some()
-                {
+                let prepared = if endpoint.is_some_and(|endpoint| {
+                    self.registry.resolve_endpoint(endpoint).is_some()
+                        || self.retirements.any(|retiring| *retiring == Some(endpoint))
+                }) {
                     // Materialization and plan updates use independent mailboxes. The
                     // controller acknowledges this command before it can stage old
                     // incarnation cleanup, so defer insertion until that cleanup retires
@@ -4480,6 +4502,19 @@ impl ShardExecution {
         }
     }
 
+    fn finish_replacement(&mut self, endpoint: EndpointKey) {
+        if let Some(index) = self.pending_replacements.iter().position(|pending| {
+            pending.config.scope.endpoint(pending.config.participant_id) == Some(endpoint)
+        }) && let Some(pending) = self.pending_replacements.remove(index)
+        {
+            let _ = self.install_rtc(pending, true);
+        }
+    }
+
+    pub(super) fn fence_retirement(&mut self, connection: ConnectionId, ack: oneshot::Sender<()>) {
+        self.retirements.fence(connection, ack);
+    }
+
     fn install_rtc(&mut self, pending: PendingRtcInstall, deferred: bool) -> bool {
         let PendingRtcInstall {
             transport,
@@ -4507,12 +4542,13 @@ impl ShardExecution {
         cfg: ConnectionConfig,
     ) -> bool {
         debug_assert_eq!(transport.shard(), self.shard_id);
-        if let Some(previous) = cfg
+        if cfg
             .scope
             .endpoint(cfg.participant_id)
             .and_then(|endpoint| self.registry.resolve_endpoint(endpoint))
+            .is_some()
         {
-            self.runtime.retire_fabric_participant(previous);
+            return false;
         }
         let key = self.registry.insert(cfg, transport);
         self.registry.wake_rtc(key);
@@ -5328,6 +5364,22 @@ mod wrong_owner_tests {
             assert!(!output.contains(ROOM));
             assert!(!output.contains(PARTICIPANT));
             let old_handle = core.execution.registry.resolve_endpoint(endpoint).unwrap();
+            let local = "127.0.0.1:6000".parse().unwrap();
+            let remote = "127.0.0.1:5000".parse().unwrap();
+            let (old_flow, _outgoing, old_drained) =
+                crate::ice_tcp::fixture_with_drain(old_address, local, remote);
+            let (live_flow, _outgoing, live_drained) =
+                crate::ice_tcp::fixture_with_drain(old_address, local, remote);
+            let live_cancel = live_flow.cancellation();
+            for flow in [old_flow, live_flow] {
+                assert!(
+                    core.execution
+                        .registry
+                        .resolve_mut(old_handle)
+                        .unwrap()
+                        .bind_tcp_flow(flow)
+                );
+            }
             assert_eq!(
                 core.execution.registry.resolve_connection(old_id),
                 Some(old_handle)
@@ -5414,6 +5466,8 @@ mod wrong_owner_tests {
                     address: old_address,
                 },
             );
+            let mut cutoff = writer.stage_endpoint_cutoff(2, old_id);
+            let mut unrelated_cutoff = writer.stage_endpoint_cutoff(2, rejected_id);
             writer.publish();
             let turn_started = Instant::now();
             pulsebeam_runtime::time::sleep(Duration::from_millis(50)).await;
@@ -5422,6 +5476,25 @@ mod wrong_owner_tests {
                 rejected_install.try_recv(),
                 Err(TryRecvError::Closed)
             ));
+            assert!(live_cancel.is_cancelled());
+            assert!(
+                core.execution
+                    .registry
+                    .resolve_transport(old_address)
+                    .is_none()
+            );
+            assert!(unrelated_cutoff.try_recv().is_ok());
+            assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
+
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            old_drained.send(()).unwrap();
+            core.poll_retirements(&mut cx);
+            assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
+            live_drained.send(()).unwrap();
+            assert!(core.poll_retirements(&mut cx));
+            assert!(cutoff.try_recv().is_ok());
             assert_eq!(installed.try_recv().unwrap(), (replacement_id, new_address));
             let new_handle = core.execution.registry.resolve_endpoint(endpoint).unwrap();
             assert_ne!(new_handle, old_handle);

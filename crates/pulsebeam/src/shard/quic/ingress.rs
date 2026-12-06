@@ -107,6 +107,19 @@ impl Ingress {
         self.peers.get_mut(&handle).map(|r| &mut r.peer)
     }
 
+    pub(super) fn retire(&mut self, handle: ConnectionHandle, now: Instant) {
+        self.write_waiters.remove(&handle);
+        if let Some(mut resident) = self.peers.remove(&handle) {
+            while let Some(cid) = resident.peer.take_retired_source_id() {
+                self.edge.retire(now, &cid, handle);
+            }
+            for cid in resident.peer.source_ids() {
+                self.edge.retire(now, cid, handle);
+            }
+            resident.peer.retire_output();
+        }
+    }
+
     pub fn receive(
         &mut self,
         item: ReceivedDatagram<'_>,
@@ -250,11 +263,7 @@ impl Ingress {
             }
         }
         if peer.is_closed() {
-            for cid in peer.source_ids() {
-                self.edge.retire(now, cid, handle);
-            }
-            self.peers.remove(&handle);
-            self.write_waiters.remove(&handle);
+            self.retire(handle, now);
             return Ok(Turn::default());
         }
         if peer.is_admitted() {

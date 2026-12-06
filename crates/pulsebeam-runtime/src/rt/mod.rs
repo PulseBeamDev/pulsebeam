@@ -2,6 +2,7 @@
 
 mod config;
 mod endpoint_inbox;
+mod endpoint_retirement;
 mod endpoint_schedule;
 mod executor;
 mod managed;
@@ -20,6 +21,7 @@ mod process;
 
 pub use config::{ExecutionConfig, Profile};
 pub use endpoint_inbox::EndpointInbox;
+pub use endpoint_retirement::EndpointRetirements;
 pub use endpoint_schedule::EndpointSchedule;
 pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, ServiceSnapshot, WorkerSnapshot,

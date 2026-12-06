@@ -170,7 +170,6 @@ pub(crate) struct ParticipantRegistry {
     index: ParticipantIndex,
     pub(super) schedule: EndpointSchedule<Endpoint>,
     demuxer: Demuxer,
-    pending_close: VecDeque<(NodeTransportAddress, Vec<SocketAddr>)>,
 }
 
 impl ParticipantRegistry {
@@ -187,7 +186,6 @@ impl ParticipantRegistry {
             index: ParticipantIndex::default(),
             schedule: EndpointSchedule::default(),
             demuxer: Demuxer::for_node(0, 0, shard_count),
-            pending_close: VecDeque::new(),
         }
     }
 
@@ -199,9 +197,11 @@ impl ParticipantRegistry {
         debug_assert_eq!(ingress.shard(), self.shard_id);
         let endpoint = cfg.scope.endpoint(cfg.participant_id);
         let connection_id = cfg.connection_id;
-        if let Some(previous) = endpoint.and_then(|endpoint| self.resolve_endpoint(endpoint)) {
-            let _ = self.remove_handle(previous);
-        }
+        debug_assert!(
+            endpoint
+                .and_then(|endpoint| self.resolve_endpoint(endpoint))
+                .is_none()
+        );
         let connection = Connection::new(cfg, self.shard_id, self.max_gso_segments);
         let handle =
             self.participants
@@ -535,8 +535,7 @@ impl ParticipantRegistry {
             meta.ingress,
             handle,
         );
-        let addrs = self.demuxer.unregister(meta.ingress.route);
-        self.pending_close.push_back((meta.ingress, addrs));
+        self.demuxer.unregister(meta.ingress.route);
         Some(meta)
     }
 
@@ -557,6 +556,10 @@ impl ParticipantRegistry {
 
     pub fn resolve_transport(&self, address: NodeTransportAddress) -> Option<ParticipantHandle> {
         self.index.resolve_transport(address)
+    }
+
+    pub fn ingress_for(&self, handle: ParticipantHandle) -> Option<NodeTransportAddress> {
+        Some(self.participants.get(handle)?.ingress())
     }
 
     pub fn retire_transport(&mut self, address: NodeTransportAddress) {
@@ -592,12 +595,6 @@ impl ParticipantRegistry {
             return None;
         };
         Some(meta.ingress())
-    }
-
-    pub fn drain_pending_close(
-        &mut self,
-    ) -> impl Iterator<Item = (NodeTransportAddress, Vec<SocketAddr>)> + '_ {
-        self.pending_close.drain(..)
     }
 }
 

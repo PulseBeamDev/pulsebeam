@@ -615,6 +615,12 @@ impl Connection {
         self.transport.retire_tcp_flow(route);
     }
 
+    pub(crate) fn take_writer_drains(
+        &mut self,
+    ) -> Vec<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
+        self.transport.take_writer_drains()
+    }
+
     pub(crate) fn enqueue_tcp(&mut self, packet: crate::ice_tcp::TcpPacket) -> bool {
         self.transport.enqueue_tcp(packet)
     }

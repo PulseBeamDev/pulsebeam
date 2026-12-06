@@ -2474,7 +2474,7 @@ impl ControllerActor {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("materialization cutoff has no owning shard");
         };
-        let ack = update.stage_cutoff(generation);
+        let ack = update.stage_endpoint_cutoff(generation, connection);
         self.mark_update_touched(shard);
         self.publish_staged();
         pulsebeam_runtime::task::spawn(async move {
@@ -3182,7 +3182,7 @@ impl ControllerActor {
         self.publish_staged();
         let generation = self.lifecycle.next_generation();
         for (index, writer) in self.updates.iter_mut().enumerate() {
-            acks.push(writer.stage_cutoff(generation));
+            acks.push(writer.stage_endpoint_cutoff(generation, request.connection_id));
             if let Some(touched) = self.update_touched.get_mut(index) {
                 *touched = true;
             }
@@ -6617,7 +6617,7 @@ mod replacement_tests {
             actor.deletion_tx.clone(),
             bytes,
         ));
-        for ack in current.cutoff_acks.drain(..) {
+        for (_, ack) in current.endpoint_cutoffs.drain(..) {
             ack.send(()).unwrap();
         }
         pulsebeam_runtime::task::yield_now().await;
@@ -6639,7 +6639,7 @@ mod replacement_tests {
                 .unwrap(),
             2
         );
-        for ack in former.cutoff_acks.drain(..) {
+        for (_, ack) in former.endpoint_cutoffs.drain(..) {
             ack.send(()).unwrap();
         }
         assert!(response.await.unwrap().is_ok());

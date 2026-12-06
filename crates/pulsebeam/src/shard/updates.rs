@@ -121,7 +121,7 @@ impl ShardUpdateApplication {
                 } = op
                     && let Some(handle) = retire(*connection, *address)
                 {
-                    execution.wake_quic(handle);
+                    execution.retire_quic_endpoint(*connection, handle);
                 }
                 self.apply_lifecycle_op(execution, op);
             }
@@ -185,6 +185,9 @@ impl ShardUpdateApplication {
             }
             for sample in delta.viewer_projections.drain(..) {
                 execution.sample_viewer_projection(sample);
+            }
+            for (connection, ack) in delta.endpoint_cutoffs.drain(..) {
+                execution.fence_retirement(connection, ack);
             }
             for ack in delta.cutoff_acks.drain(..) {
                 let _ = ack.send(());

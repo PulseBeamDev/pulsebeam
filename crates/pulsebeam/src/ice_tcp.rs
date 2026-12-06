@@ -154,11 +154,16 @@ pub(crate) struct FlowRoute {
 pub(crate) struct TcpFlow {
     pub route: FlowRoute,
     outbound: mpsc::Sender<Vec<u8>>,
+    drained: Option<oneshot::Receiver<()>>,
     cancel: CancellationToken,
     max_frame_bytes: usize,
 }
 
 impl TcpFlow {
+    pub(crate) fn take_drain(&mut self) -> Option<oneshot::Receiver<()>> {
+        self.drained.take()
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         !self.cancel.is_cancelled() && !self.outbound.is_closed()
     }
@@ -199,11 +204,31 @@ pub(crate) fn fixture(
                 remote,
             },
             outbound,
+            drained: None,
             cancel: CancellationToken::new(),
             max_frame_bytes: usize::from(u16::MAX),
         },
         receiver,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_with_drain(
+    address: NodeTransportAddress,
+    local: SocketAddr,
+    remote: SocketAddr,
+) -> (TcpFlow, mpsc::Receiver<Vec<u8>>, oneshot::Sender<()>) {
+    let (mut flow, outgoing) = fixture(address, local, remote, 1);
+    let (done, drained) = oneshot::channel();
+    flow.drained = Some(drained);
+    (flow, outgoing, done)
+}
+
+#[cfg(test)]
+impl TcpFlow {
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
 }
 
 pub(crate) struct TcpPacket {
@@ -224,7 +249,7 @@ impl TcpPacket {
 
 pub(crate) enum TcpIngress {
     Adopt {
-        flow: TcpFlow,
+        flow: Box<TcpFlow>,
         first_stun: TcpPacket,
         reply: oneshot::Sender<bool>,
     },
@@ -433,7 +458,8 @@ async fn accept_loop(
                         }
                     }
                     let _ = done.try_send(ip);
-                    if let Some((route, sender)) = terminal {
+                    if let Some((route, sender, drained)) = terminal {
+                        let _ = drained.send(());
                         pulsebeam_runtime::select! {
                             biased;
                             _ = stop.cancelled() => {},
@@ -467,7 +493,7 @@ async fn flow(
     active: std::sync::Arc<Semaphore>,
     pending: AdmissionPermit,
     shutdown: &CancellationToken,
-    terminal: &mut Option<(FlowRoute, InboxSender)>,
+    terminal: &mut Option<(FlowRoute, InboxSender, oneshot::Sender<()>)>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let socket_local = canonical(stream.local_addr()?);
@@ -513,9 +539,11 @@ async fn flow(
         };
         let (outbound, outgoing) = mpsc::channel(limits.outbound_capacity);
         let (reply, adopted) = oneshot::channel();
+        let (drain, drained) = oneshot::channel();
         let handle = TcpFlow {
             route,
             outbound,
+            drained: Some(drained),
             cancel: cancel.clone(),
             max_frame_bytes: limits.max_frame_bytes,
         };
@@ -523,12 +551,12 @@ async fn flow(
         sender
             .channel
             .try_send(TcpIngress::Adopt {
-                flow: handle,
+                flow: Box::new(handle),
                 first_stun,
                 reply,
             })
             .map_err(|_| io::Error::other("ICE-TCP adoption inbox full or closed"))?;
-        *terminal = Some((route, sender.clone()));
+        *terminal = Some((route, sender.clone(), drain));
         if !adopted.await.unwrap_or(false) {
             return Err(io::Error::other("ICE-TCP adoption rejected"));
         }

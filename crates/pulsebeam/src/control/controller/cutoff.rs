@@ -66,7 +66,11 @@ struct AppliedReceipt {
 
 impl AppliedReceipt {
     fn stage(key: ShardCutoffKey, writer: &mut ShardUpdateWriter) -> Self {
-        let applied = writer.stage_cutoff(key.stamp.generation);
+        let applied = if key.shard == key.stamp.incarnation.transport.shard() {
+            writer.stage_endpoint_cutoff(key.stamp.generation, key.stamp.incarnation.connection)
+        } else {
+            writer.stage_cutoff(key.stamp.generation)
+        };
         Self { key, applied }
     }
 

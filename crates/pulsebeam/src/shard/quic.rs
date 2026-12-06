@@ -172,6 +172,7 @@ impl QuicShard {
         &mut self,
         connection: ConnectionId,
         transport: NodeTransportAddress,
+        now: Instant,
     ) -> Option<ConnectionHandle> {
         let handle = self.sessions.iter().find_map(|(&handle, session)| {
             session
@@ -183,7 +184,7 @@ impl QuicShard {
                 .map(|_| handle)
         })?;
         self.sessions.remove(&handle);
-        self.ingress.get(handle)?.close();
+        self.ingress.retire(handle, now.into_std());
         Some(handle)
     }
 
