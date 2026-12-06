@@ -1132,25 +1132,17 @@ async fn prove_joined_recovery(
         let evidence = evidence.lock().unwrap();
         let created = http::StatusCode::CREATED;
         anyhow::ensure!(
-            matches!(evidence.statuses.as_slice(), [first, lost, wrong_target, retry @ .., denied]
-                if *first == created && *lost == created && *wrong_target == http::StatusCode::GONE
+            matches!(evidence.statuses.as_slice(), [first, lost, retry @ .., denied]
+                if *first == created && *lost == created
                     && *denied == http::StatusCode::CONFLICT && retry.iter().all(|status| *status == http::StatusCode::SERVICE_UNAVAILABLE)),
             "unexpected admission sequence: {:?}",
             evidence.statuses
         );
         anyhow::ensure!(
-            evidence.requests[1] == evidence.requests[2],
-            "wrong-target replay changed the pinned request"
-        );
-        anyhow::ensure!(
-            evidence.requests[2].1 != evidence.requests[3].1,
-            "receiving controller reused the issuer attempt"
-        );
-        anyhow::ensure!(
-            evidence.requests[3..]
+            evidence.requests[1..]
                 .iter()
-                .all(|request| *request == evidence.requests[3]),
-            "authority retry changed the successor attempt or receipt"
+                .all(|request| *request == evidence.requests[1]),
+            "authority retry changed the pinned request, key or receipt"
         );
         let source = issuer_ip.to_string();
         let destination = receiver_ip.to_string();
@@ -1164,7 +1156,6 @@ async fn prove_joined_recovery(
             serde_json::from_slice::<serde_json::Value>(body).unwrap()["successor_receipt"].clone()
         };
         anyhow::ensure!(!receipt(&evidence.requests[1].0).is_null());
-        anyhow::ensure!(receipt(&evidence.requests[1].0) == receipt(&evidence.requests[3].0));
     }
     tokio::time::timeout(Duration::from_secs(5), viewer.close())
         .await
@@ -2613,8 +2604,18 @@ async fn run_peer(
     );
 
     if reconnect {
-        prove_takeover(successor_config.clone(), host.clone(), room.as_str()).await?;
-        prove_held_creation_takeover(successor_config, host, room.as_str()).await?;
+        let room = "native-cancel-bootstrap";
+        let mut config = successor_config;
+        config.session.token = pulsebeam_server::sign_participant_token(
+            &pulsebeam_server::insecure_dev_api_key()?,
+            &serde_json::from_value(
+                serde_json::json!([{"rooms":[room],"allow":["join","publish","subscribe"]}]),
+            )?,
+            "cancel-bootstrap",
+            crate::sim_clock::unix_time().as_secs() + 3600,
+        )?
+        .token;
+        prove_close_during_creation(config, host, room).await?;
     }
 
     Ok(PeerReport {
@@ -2633,118 +2634,19 @@ async fn run_peer(
     })
 }
 
-async fn prove_takeover(
-    config: Config,
-    host: NativeHost,
-    room: &str,
-) -> anyhow::Result<(String, String)> {
-    let evidence = Arc::new(Mutex::new(CreationEvidence {
-        dropped: true,
-        ..Default::default()
-    }));
-    let predecessor_host = host.clone();
-    let (predecessor, actor) = RuntimeAgent::managed_with_services(
-        config.clone(),
-        Host::new(Box::new(LostCreationResponse {
-            inner: create_http_client(),
-            evidence: evidence.clone(),
-            successor_receiver: None,
-        })),
-        move || predecessor_host.runtime(),
-    )?;
-    tokio::task::spawn_local(actor);
-    let old = Agent::from_runtime(predecessor.clone());
-    let video = old.create_video_input(Default::default()).await?;
-    let publication = old
-        .video("takeover-camera".into())?
-        .publish(Default::default())?;
-    let _pipe = video.pipe_to(&publication)?;
-    predecessor.join(room.to_owned())?;
-    let first = wait_connected(&old, None).await?;
-    let updates = publication.updates()?;
-    wait_publication_admitted(&updates).await?;
-    predecessor.reconnect().await?;
-    wait_connected(&old, first.generation).await?;
-    let incumbent = predecessor
-        .snapshot()
-        .connection_id
-        .context("missing predecessor connection")?;
-    publication.ready().await?;
-
-    let (successor, actor) =
-        RuntimeAgent::managed_with_services(config.clone(), Host::new(create_http_client()), {
-            let host = host.clone();
-            move || host.runtime()
-        })?;
-    tokio::task::spawn_local(actor);
-    let new = Agent::from_runtime(successor.clone());
-    successor.join(room.to_owned())?;
-    wait_connected(&new, None).await?;
-    let installed = successor
-        .snapshot()
-        .connection_id
-        .context("missing replacement connection")?;
-    anyhow::ensure!(
-        incumbent != installed,
-        "replacement reused predecessor identity"
-    );
-
-    // Actual captured initial and continuation POSTs are replayed directly to
-    // the server, independent of delivery of the replacement notification.
-    let posts = std::mem::take(&mut evidence.lock().unwrap().posts);
-    anyhow::ensure!(posts.len() == 2, "missing captured predecessor admissions");
-    let client = create_http_client();
-    for post in posts {
-        let response = client
-            .execute(post)
-            .await
-            .map_err(|error| anyhow::anyhow!("stale admission replay: {error}"))?;
-        anyhow::ensure!(
-            response.status() == http::StatusCode::CONFLICT,
-            "superseded admission was not fenced: {}",
-            response.status()
-        );
-    }
-    anyhow::ensure!(
-        new.snapshot().connection == core_ffi::ConnectionState::Connected,
-        "stale replay displaced successor"
-    );
-    tokio::time::timeout(Duration::from_secs(20), async {
-        let snapshots = old.snapshots();
-        loop {
-            let SnapshotUpdate::Snapshot { snapshot } = snapshots.next().await else {
-                anyhow::bail!("predecessor snapshot stream closed");
-            };
-            if snapshot.failure.as_ref().is_some_and(|failure| {
-                failure.class == core_ffi::FailureClass::ParticipantSuperseded
-            }) {
-                return anyhow::Ok(());
-            }
-        }
-    })
-    .await??;
-    anyhow::ensure!(
-        video.submit(video_frame(0)).await.is_err(),
-        "replaced predecessor retained media target"
-    );
-    publication.close().await?;
-    video.close().await?;
-    predecessor.abort().await?;
-    new.close().await?;
-    Ok((incumbent.as_str().to_owned(), installed.as_str().to_owned()))
-}
-
-async fn prove_held_creation_takeover(
+async fn prove_close_during_creation(
     config: Config,
     host: NativeHost,
     room: &str,
 ) -> anyhow::Result<()> {
+    let endpoint = config.session.endpoint.clone();
+    let token = config.session.token.clone();
     let evidence = Arc::new(Mutex::new(CreationEvidence {
         dropped: true,
         ..Default::default()
     }));
     let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (mut release_tx, release_rx) = tokio::sync::oneshot::channel();
     let http = HeldCreationResponse {
         inner: Box::new(LostCreationResponse {
             inner: create_http_client(),
@@ -2754,142 +2656,50 @@ async fn prove_held_creation_takeover(
         admitted: Mutex::new(Some(admitted_tx)),
         release: Mutex::new(Some(release_rx)),
     };
-    let old_host = host.clone();
-    let (predecessor, actor) = RuntimeAgent::managed_with_services(
-        config.clone(),
-        Host::new(Box::new(http)),
-        move || old_host.runtime(),
-    )?;
-    tokio::task::spawn_local(actor);
-    let old = Agent::from_runtime(predecessor.clone());
-    let video = old.create_video_input(Default::default()).await?;
-    let publication = old
-        .video("held-camera".into())?
-        .publish(Default::default())?;
-    let _pipe = video.pipe_to(&publication)?;
-    let snapshots = old.snapshots();
-    let connected = Rc::new(Cell::new(false));
-    let superseded = Rc::new(Cell::new(false));
-    let admitted = Rc::new(Cell::new(false));
-    let observed_connected = connected.clone();
-    let observed_superseded = superseded.clone();
-    let observed_admitted = admitted.clone();
-    let publication_updates = publication.updates()?;
-    let observed_publication = publication_updates.clone();
-    let observer = tokio::task::spawn_local(async move {
-        loop {
-            tokio::select! {
-                update = snapshots.next() => {
-                    let SnapshotUpdate::Snapshot { snapshot } = update else { return; };
-                    if snapshot.connection == core_ffi::ConnectionState::Connected {
-                        observed_connected.set(true);
-                    }
-                    if snapshot.participant_id.is_some() {
-                        observed_admitted.set(true);
-                    }
-                    if snapshot.failure.as_ref().is_some_and(|failure| {
-                        failure.class == core_ffi::FailureClass::ParticipantSuperseded
-                    }) {
-                        observed_superseded.set(true);
-                    }
-                }
-                update = observed_publication.next() => {
-                    let Ok(Some(state)) = update else { return; };
-                    if state.admission.status == core_ffi::PublicationAdmissionStatus::Admitted
-                        || state.admission.publication_id.is_some()
-                        || state.admission.execution == core_ffi::PublicationExecution::Installed
-                    {
-                        observed_admitted.set(true);
-                    }
-                }
-            }
-        }
-    });
-    predecessor.join(room.to_owned())?;
-    tokio::time::timeout(Duration::from_secs(20), admitted_rx).await??;
-    anyhow::ensure!(
-        !connected.get(),
-        "predecessor connected before held SDP answer"
-    );
-    let (successor, actor) =
-        RuntimeAgent::managed_with_services(config, Host::new(create_http_client()), move || {
+    let (runtime, actor) =
+        RuntimeAgent::managed_with_services(config, Host::new(Box::new(http)), move || {
             host.runtime()
         })?;
     tokio::task::spawn_local(actor);
-    let new = Agent::from_runtime(successor.clone());
-    successor.join(room.to_owned())?;
-    let successor_connected = wait_connected(&new, None).await?;
+    let agent = Agent::from_runtime(runtime.clone());
+    runtime.join(room.to_owned())?;
+
+    tokio::time::timeout(Duration::from_secs(5), admitted_rx)
+        .await
+        .context("server did not create the held session")??;
+    anyhow::ensure!(agent.snapshot().participant_id.is_none());
+    tokio::time::timeout(Duration::from_secs(5), runtime.disconnect())
+        .await
+        .context("disconnect waited on the held creation response")??;
+    tokio::time::timeout(Duration::from_secs(1), release_tx.closed())
+        .await
+        .context("abandoned POST still waiting for delivery")?;
     anyhow::ensure!(
-        !connected.get(),
-        "predecessor connected before answer release"
+        agent.snapshot().connection == core_ffi::ConnectionState::Disconnected
+            && agent.snapshot().participant_id.is_none(),
+        "canceled creation leaked an admitted snapshot"
     );
-    release_tx
-        .send(())
-        .map_err(|_| anyhow::anyhow!("held answer receiver closed"))?;
-    // Observe the whole bounded window, including transient connected snapshots.
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    if !superseded.get() {
-        predecessor.disconnect().await?;
-        predecessor.join(room.to_owned())?;
-    }
-    tokio::time::timeout(Duration::from_secs(20), async {
-        let snapshots = old.snapshots();
-        loop {
-            let SnapshotUpdate::Snapshot { snapshot } = snapshots.next().await else {
-                anyhow::bail!("held predecessor snapshot stream closed");
-            };
-            if snapshot.failure.as_ref().is_some_and(|failure| {
-                failure.class == core_ffi::FailureClass::ParticipantSuperseded
-            }) {
-                return anyhow::Ok(());
-            }
-        }
-    })
-    .await??;
-    anyhow::ensure!(
-        evidence
-            .lock()
-            .unwrap()
-            .statuses
-            .contains(&http::StatusCode::CONFLICT),
-        "predecessor continuation did not receive authoritative ownership rejection"
-    );
-    let requests = evidence.lock().unwrap().requests.clone();
-    anyhow::ensure!(!requests.is_empty(), "missing held admission evidence");
-    anyhow::ensure!(
-        requests.iter().all(|request| request.1 == requests[0].1),
-        "predecessor fell back to a fresh ownership family"
-    );
-    anyhow::ensure!(
-        !connected.get(),
-        "obsolete held admission reached Connected (superseded observed: {})",
-        superseded.get()
-    );
-    anyhow::ensure!(
-        !admitted.get(),
-        "obsolete predecessor restored an admitted session or publication"
-    );
-    anyhow::ensure!(
-        new.snapshot().connection == core_ffi::ConnectionState::Connected
-            && new.snapshot().generation == successor_connected.generation,
-        "held predecessor displaced successor"
-    );
-    println!(
-        "[held-creation] attempts={} superseded_observed={} bounded_seconds=20",
-        requests.len(),
-        superseded.get()
-    );
-    anyhow::ensure!(
-        !observer.is_finished(),
-        "held admission observation ended early"
-    );
-    observer.abort();
-    let _ = observer.await;
-    publication_updates.close();
-    publication.close().await?;
-    video.close().await?;
-    predecessor.abort().await?;
-    new.close().await?;
+    agent.close().await?;
+
+    // A canceled HTTP exchange may already have committed on the server.
+    // The application did not receive this resource; the fixture owns cleanup.
+    let location = {
+        let evidence = evidence.lock().unwrap();
+        anyhow::ensure!(
+            evidence.locations.len() == 1,
+            "unexpected extra session creation"
+        );
+        String::from_utf8(evidence.locations[0].clone())?
+    };
+    let response = create_http_client()
+        .execute(
+            http::Request::delete(format!("{endpoint}{location}"))
+                .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Vec::new())?,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("cleanup abandoned session: {error}"))?;
+    anyhow::ensure!(response.status() == http::StatusCode::NO_CONTENT);
     Ok(())
 }
 

@@ -774,7 +774,7 @@ fn churn_test() {
 }
 
 #[test]
-fn duplicate_participant_notice_stops_the_displaced_agent() {
+fn duplicate_native_creation_without_a_receipt_leaves_the_incumbent_live() {
     LocalNodeSim::new()
         .with_room(
             Room::new("terminal-takeover")
@@ -782,12 +782,7 @@ fn duplicate_participant_notice_stops_the_displaced_agent() {
                     Participant::data_participant("incumbent").with_external_id("same-user"),
                 )
                 .with_participant(
-                    Participant::data_participant("replacement")
-                        .with_external_id("same-user")
-                        .starts_disconnected(),
-                )
-                .with_participant(
-                    Participant::data_participant("fresh-agent")
+                    Participant::data_participant("contender")
                         .with_external_id("same-user")
                         .starts_disconnected(),
                 ),
@@ -797,48 +792,42 @@ fn duplicate_participant_notice_stops_the_displaced_agent() {
                 description: "Establish the incumbent signaling channel",
                 duration: Duration::from_secs(5),
             },
-            Step::CheckConnected {
-                description: "Incumbent is connected before takeover",
-                participant: "incumbent",
-            },
-            Step::Join {
-                description: "Another Agent deliberately claims the identity",
-                participant: "replacement",
+            Step::JoinOnce {
+                description: "Try a fresh creation for the incumbent's identity",
+                participant: "contender",
             },
             Step::Run {
-                description: "Deliver terminal state and tear down the old incarnation",
+                description: "Allow the creation request to be rejected",
+                duration: Duration::from_secs(2),
+            },
+            Step::CheckAdmissionFailed {
+                description: "Credentials alone cannot replace a live session",
+                participant: "contender",
+                expected: 1,
+            },
+            Step::CheckConnected {
+                description: "Incumbent remains connected",
+                participant: "incumbent",
+            },
+            Step::Disconnect {
+                description: "Release the incumbent session",
+                participant: "incumbent",
+            },
+            Step::Run {
+                description: "Allow graceful retirement to finish",
+                duration: Duration::from_secs(2),
+            },
+            Step::Join {
+                description: "A fresh creation can now claim the released identity",
+                participant: "contender",
+            },
+            Step::Run {
+                description: "Wait for the new owner to connect",
                 duration: Duration::from_secs(5),
             },
-            Step::CheckParticipantSuperseded {
-                description: "Displaced Agent is terminal without a second POST",
-                participant: "incumbent",
-                create_requests: 1,
-            },
             Step::CheckConnected {
-                description: "Replacement owns the connection",
-                participant: "replacement",
-            },
-            Step::Join {
-                description: "A fresh deliberate Agent may claim the identity again",
-                participant: "fresh-agent",
-            },
-            Step::Run {
-                description: "Allow teardown callbacks and retry timers to settle",
-                duration: Duration::from_secs(12),
-            },
-            Step::CheckParticipantSuperseded {
-                description: "Original Agent remains terminal without retrying",
-                participant: "incumbent",
-                create_requests: 1,
-            },
-            Step::CheckParticipantSuperseded {
-                description: "Second Agent also stops on its eviction notice",
-                participant: "replacement",
-                create_requests: 1,
-            },
-            Step::CheckConnected {
-                description: "Fresh Agent stays connected",
-                participant: "fresh-agent",
+                description: "Contender connects after retirement",
+                participant: "contender",
             },
         ]);
 }

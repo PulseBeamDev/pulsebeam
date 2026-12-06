@@ -1569,7 +1569,6 @@ fn install_nodes(
         sim.host(ip, move || {
             let options = options.clone();
             let standby = standby.clone();
-            let quic = quic.clone();
             let registry = registry.clone();
             let link_control = link_control.borrow_mut().take();
             let enrolled = enrolled.borrow_mut().take();

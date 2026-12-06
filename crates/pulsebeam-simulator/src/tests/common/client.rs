@@ -3539,7 +3539,6 @@ impl Drop for ReceiverObservation {
 
 #[derive(Clone, Debug, Default)]
 pub struct ClientObservation {
-    pub create_requests: u64,
     pub admission: Option<pulsebeam::entity::ConnectionId>,
     pub snapshot: pulsebeam_agent_native::agent_core::Snapshot,
     pub owned_receivers: Vec<OwnedReceiverEvidence>,
@@ -3721,7 +3720,6 @@ impl ClientContext {
             })
             .map(|(_, connection)| connection);
         ClientObservation {
-            create_requests: self.admission.lock().unwrap().create_requests,
             admission,
             snapshot,
             owned_receivers: self

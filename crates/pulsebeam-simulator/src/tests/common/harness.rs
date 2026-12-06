@@ -948,11 +948,6 @@ pub enum Step {
         description: &'static str,
         participant: &'static str,
     },
-    CheckParticipantSuperseded {
-        description: &'static str,
-        participant: &'static str,
-        create_requests: u64,
-    },
     /// Assert the participant has NO active peer connection.
     CheckNotConnected {
         description: &'static str,
@@ -1383,7 +1378,6 @@ impl ParticipantShared {
 }
 
 struct ParticipantHandle {
-    external_id: Option<&'static str>,
     shared: Arc<ParticipantShared>,
     cmd_tx: mpsc::Sender<ParticipantCmd>,
     room_name: &'static str,
@@ -1849,7 +1843,9 @@ async fn run_participant(
                 }
             }
             Some(ParticipantCmd::Reconnect) => {
-                client.abort().await?;
+                // A rebuilt SDK has no successor receipt. Release the current
+                // session before creating a fresh owner; Drop models a crash.
+                client.close().await?;
                 continue;
             }
         }
@@ -1925,7 +1921,6 @@ fn step_name(step: &Step) -> &'static str {
         Step::CheckIdentityStable { .. } => "CheckIdentityStable",
         Step::CheckConnected { .. } => "CheckConnected",
         Step::CheckNotConnected { .. } => "CheckNotConnected",
-        Step::CheckParticipantSuperseded { .. } => "CheckParticipantSuperseded",
         Step::CheckRxBytes { .. } => "CheckRxBytes",
         Step::CheckNativeAudioDecoded { .. } => "CheckNativeAudioDecoded",
         Step::WaitForNativeAudioRecovery { .. } => "WaitForNativeAudioRecovery",
@@ -2801,20 +2796,6 @@ async fn execute_plan(
                 handle.present = true;
                 handle.join_requested_at = Some(Instant::now());
                 handle.send_command(ParticipantCmd::Reconnect);
-                let (room, external_id) = (handle.room_name, handle.external_id);
-                if let Some(external_id) = external_id {
-                    // The authored join deliberately replaces the other client,
-                    // but leaves it running to observe terminal state and retries.
-                    for (name, previous) in handles.iter_mut() {
-                        if *name != *participant
-                            && previous.room_name == room
-                            && previous.external_id == Some(external_id)
-                        {
-                            previous.present = false;
-                            previous.retirement_deadline = None;
-                        }
-                    }
-                }
             }
 
             Step::Disconnect {
@@ -4365,34 +4346,6 @@ async fn execute_plan(
                 assert!(
                     handle.connected(),
                     "\nassertion failed\n  plan step:   {n}/{total} {kind}\n  description: \"{description}\"\n  participant:  {participant}\n  expected:     peer connection active\n  actual:       not connected"
-                );
-            }
-
-            Step::CheckParticipantSuperseded {
-                description,
-                participant,
-                create_requests,
-            } => {
-                let handle = get_handle(handles, participant, description)?;
-                let observation = handle.shared.observation.lock().unwrap();
-                let observation = observation.as_ref().expect("participant observation");
-                assert_eq!(
-                    observation.create_requests, *create_requests,
-                    "{description}: unexpected automatic create request"
-                );
-                let snapshot = &observation.snapshot;
-                assert_eq!(
-                    snapshot.connection,
-                    pulsebeam_agent_native::agent_core::ConnectionState::TerminalFailure,
-                    "{description}"
-                );
-                assert_eq!(
-                    snapshot
-                        .terminal_failure
-                        .as_ref()
-                        .map(|failure| failure.class),
-                    Some(pulsebeam_agent_native::agent_core::FailureClass::ParticipantSuperseded),
-                    "{description}"
                 );
             }
 
@@ -6675,7 +6628,6 @@ impl LocalNodeSim {
                 handles.insert(
                     participant.name,
                     ParticipantHandle {
-                        external_id: participant.external_id,
                         shared: shared.clone(),
                         cmd_tx,
                         room_name: room.name,
