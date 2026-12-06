@@ -5135,6 +5135,8 @@ mod replacement_tests {
         };
         let deadline = check_initial(&mut actor, bootstrap.initial_dcid).unwrap();
         assert!(check_initial(&mut actor, [0; 20]).is_none());
+        let (mut restarted, _) = actor_with_receivers(2);
+        assert!(check_initial(&mut restarted, bootstrap.initial_dcid).is_none());
         assert!(
             actor
                 .ownership
