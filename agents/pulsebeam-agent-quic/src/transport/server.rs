@@ -65,6 +65,7 @@ pub struct ServerAssociation<A = ()> {
     control: ControlFrames,
     control_authority: Option<A>,
     route: Route,
+    initial_destination: Option<ServerCid>,
     candidate: Option<Candidate>,
     admission: Admission,
     admission_deadline: Instant,
@@ -88,7 +89,7 @@ impl<A: Copy + Eq> ServerAssociation<A> {
             .checked_add(ADMISSION_TIMEOUT)
             .ok_or(StartError::InvalidDeadline)?;
         let route = proof.route();
-        let (cid, driver) = edge
+        let (cid, initial_destination, driver) = edge
             .admit_authorized(now, observed_utc, proof, target, config)
             .map_err(StartError::Edge)?;
         Ok((
@@ -98,6 +99,7 @@ impl<A: Copy + Eq> ServerAssociation<A> {
                 control: ControlFrames::new(Direction::Server),
                 control_authority: None,
                 route,
+                initial_destination,
                 candidate: None,
                 admission: Admission::Awaiting,
                 admission_deadline,
@@ -111,6 +113,11 @@ impl<A: Copy + Eq> ServerAssociation<A> {
     /// a prepared QUIC image on a different route than the image's own tuple.
     pub const fn published_route(&self) -> Route {
         self.route
+    }
+
+    /// The routing hint authenticated by Retry, not the current server CID.
+    pub const fn initial_destination(&self) -> Option<ServerCid> {
+        self.initial_destination
     }
 
     /// A packet already dispatched to this exact lifetime by its live CID.

@@ -46,6 +46,10 @@ impl ServerCid {
         ConnectionId::from_ref(&self.0)
     }
 
+    pub const fn as_bytes(&self) -> &[u8; CID_LEN] {
+        &self.0
+    }
+
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         Some(Self(bytes.try_into().ok()?))
     }
@@ -259,7 +263,8 @@ impl<T: Copy + Eq> ServerEdge<T> {
         target: T,
         config: &mut ServerConfig,
     ) -> Result<(ServerCid, ConnectionDriver), EdgeError> {
-        self.admit_authorized(now, observed_utc, initial, target, config)
+        let (cid, _, driver) = self.admit_authorized(now, observed_utc, initial, target, config)?;
+        Ok((cid, driver))
     }
 
     pub(crate) fn admit_authorized<A: Copy + Eq>(
@@ -269,7 +274,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
         initial: ValidatedInitial,
         target: T,
         config: &mut ServerConfig,
-    ) -> Result<(ServerCid, ConnectionDriver<A>), EdgeError> {
+    ) -> Result<(ServerCid, Option<ServerCid>, ConnectionDriver<A>), EdgeError> {
         self.observe(now);
         let ValidatedInitial {
             mut packet,
@@ -305,7 +310,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
             route,
             retry_expires: Some(expires),
         }));
-        Ok((cid, driver))
+        Ok((cid, ServerCid::parse(&original), driver))
     }
 
     /// Publish a fresh alias for the exact live target before asking quiche to

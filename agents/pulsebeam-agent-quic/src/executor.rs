@@ -920,7 +920,7 @@ mod tests {
             panic!("placement request")
         };
         agent.handle(HostEvent::Http(HttpEvent::Response { operation, response: HttpResponse {
-            status: 200, headers: vec![], body: br#"{"profile":"pulsebeam-rt-v1","authority":{"host":"edge.example","port":4443},"owner":"owner","initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","valid_for_ms":1000}"#.to_vec(),
+            effective_uri: None, status: 200, headers: vec![], body: br#"{"profile":"pulsebeam-rt-v1","authority":{"host":"edge.example","port":4443},"owner":"owner","initial_dcid":"AAAAAAAAAAAAAAAAAAAAAAAAAAA","valid_for_ms":1000}"#.to_vec(),
         } })).unwrap();
         let Some(Effect::Quic(QuicEffect::Admit(admit))) = agent.next_effect() else {
             panic!("dial effect")

@@ -1730,6 +1730,7 @@ async fn execute_placement(http: &reqwest::Client, request: HttpRequest) -> Opti
         }
     }
     Some(HttpResponse {
+        effective_uri: None,
         status,
         body,
         headers: Vec::new(),

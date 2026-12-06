@@ -59,13 +59,14 @@ async fn witness(ip: IpAddr) -> Result<()> {
     let wall = SystemTime::now();
     let mut ingress = Ingress::on_shard(tls.listener_config()?, 0, now.into_std())?;
     let mut schedule = EndpointSchedule::default();
+    let initial_destination = routing::mint(0)?;
     let mut client = ClientTransport::connect(
         now.into_std(),
         &pin,
         socket.local_addr(),
         server.local_addr(),
         AUTHORITY,
-        routing::mint(0)?,
+        initial_destination,
     )
     .map_err(|error| anyhow!("starting QUIC: {error:?}"))?;
     let mut admission = Some(
@@ -187,6 +188,11 @@ async fn witness(ip: IpAddr) -> Result<()> {
                                 .map_err(|error| anyhow!("server admit: {error:?}"))?
                                 .is_some()
                             {
+                                ensure!(
+                                    peer.initial_destination()
+                                        .is_some_and(|cid| *cid.as_bytes() == initial_destination),
+                                    "Retry lost the original HTTPS placement routing hint",
+                                );
                                 redemptions += 1;
                                 let reply = encode_admit_result(Ok(
                                     pulsebeam_agent_quic::records::Accepted {
