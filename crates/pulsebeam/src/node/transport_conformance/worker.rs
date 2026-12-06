@@ -23,11 +23,17 @@ use pulsebeam_agent_quic::{
         Opus, Packet, PacketBudget,
         units::{Access, Codec, Event},
     },
-    transport::DatagramAdmission,
+    quiche_driver::{Error as QuicError, Submission},
+    transport::{
+        DatagramAdmission,
+        client::{ClientTls, ClientTransport},
+        socket::bind,
+    },
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use pulsebeam_core::fabric::Profile;
+use pulsebeam_proto::native_quic;
 use pulsebeam_runtime::{
     net::tcp::{TcpListener, TcpStream},
     sync::CancellationToken,
@@ -358,6 +364,104 @@ async fn close(agent: &mut Agent) -> Result<()> {
     .context("real QUIC cleanup deadline")?
 }
 
+async fn reject_wrong_pin(endpoint: &str, certificate: &[u8], peer: SocketAddr) -> Result<()> {
+    use pulsebeam_runtime::time::{Instant, sleep, timeout};
+    use std::time::SystemTime;
+
+    let config = config(endpoint, "wrong-quic-pin")?.session;
+    let http = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(certificate)?)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = http
+        .post(format!("{endpoint}/api/v1/native/quic"))
+        .bearer_auth(&config.token)
+        .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&native_quic::Create {
+            profile: native_quic::PROFILE.into(),
+            fabric: pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT.encode(),
+            room: Some(ROOM.into()),
+            successor_receipt: None,
+        })?)
+        .send()
+        .await?;
+    ensure!(response.status() == reqwest::StatusCode::CREATED);
+    let location = response.headers()["Location"].to_str()?.to_owned();
+    let mut bootstrap: native_quic::Bootstrap = serde_json::from_slice(&response.bytes().await?)?;
+    ensure!(bootstrap.endpoints.contains(&peer));
+    bootstrap.leaf_sha256[0] ^= 1;
+    let mut socket = bind(SocketAddr::new(peer.ip(), 0)).await?.activate()?;
+    let local = socket.local_addr();
+    let mut client: ClientTransport = ClientTransport::connect(
+        Instant::now().into_std(),
+        &ClientTls::from_leaf_pin(bootstrap.leaf_sha256),
+        local,
+        peer,
+        bootstrap.initial_dcid,
+    )
+    .map_err(|error| anyhow!("starting wrong-pin QUIC: {error:?}"))?;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let now = Instant::now().into_std();
+            client.service_timer(now);
+            client.prepare_output(now, local, |_| true)?;
+            if let Some(submitted) = client.connection().submit_output(
+                now,
+                |_| true,
+                |packet| {
+                    let report =
+                        socket.try_send_one(packet.to, packet.payload, Some(local.ip()), false);
+                    let submitted = report.accepted == 1;
+                    (
+                        if submitted {
+                            Submission::Submitted
+                        } else {
+                            Submission::Failed
+                        },
+                        submitted,
+                    )
+                },
+            ) {
+                ensure!(submitted, "wrong-pin witness UDP submission failed");
+            }
+            if let Ok(batch) = socket.try_recv_batch() {
+                for datagram in batch.iter() {
+                    let mut packet = datagram.payload.to_vec();
+                    match client.connection().receive(
+                        now,
+                        SystemTime::now(),
+                        &mut packet,
+                        datagram.source,
+                        datagram.destination,
+                    ) {
+                        Err(QuicError::TlsFail) => {
+                            ensure!(!client.connection().is_established());
+                            return Ok(());
+                        }
+                        Ok(_) | Err(QuicError::Done) => (),
+                        Err(error) => return Err(anyhow!("wrong-pin QUIC receive: {error:?}")),
+                    }
+                }
+            }
+            ensure!(
+                !client.connection().is_established(),
+                "wrong QUIC pin accepted"
+            );
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .context("wrong QUIC pin did not fail the TLS handshake")??;
+    let response = http
+        .delete(format!("{endpoint}{location}"))
+        .bearer_auth(config.token)
+        .send()
+        .await?;
+    ensure!(response.status() == reqwest::StatusCode::NO_CONTENT);
+    Ok(())
+}
+
 pub(super) async fn witness(
     endpoint: &str,
     port: u16,
@@ -367,6 +471,7 @@ pub(super) async fn witness(
     let local = Ipv4Addr::LOCALHOST.into();
     let peer_v4 = Family::V4.address(port);
     let peer_v6 = Family::V6.address(port);
+    reject_wrong_pin(endpoint, certificate.as_ref(), peer_v4).await?;
     let make = |name, local| -> Result<Agent> {
         Agent::new(config(endpoint, name)?.session, local)
             .and_then(|agent| agent.with_https_root(certificate.as_ref()))
@@ -450,6 +555,18 @@ pub(super) async fn witness(
         .snapshot()
         .generation
         .context("native publisher generation")?;
+    let replacement_token = config(endpoint, "quic-source")?.session.token;
+    publisher.command(AgentCommand::RenewAuthorization(replacement_token))?;
+    pulsebeam_runtime::time::timeout(Duration::from_secs(3), async {
+        while publisher.snapshot().accepted_credential_revision != Some(1) {
+            check(&publisher)?;
+            drive_pair(&mut publisher, &mut subscriber).await?;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("QUIC grant renewal through HTTPS proxy")??;
+    ensure!(publisher.snapshot().generation == Some(generation));
     let directory =
         PathBuf::from(std::env::var_os("TEST_TMPDIR").context("Bazel test output isolation")?)
             .join("encoded-worker");
