@@ -810,21 +810,35 @@ mod tests {
     }
 
     #[test]
-    fn paced_output_is_cut_off_without_waiting_for_its_release() {
-        let now = Instant::now();
-        let mut conn = client(now);
-        conn.prepare_output(now).unwrap();
-        let packet = conn.pending.as_mut().unwrap();
-        let id = packet.id;
-        packet.datagrams[0] = Some(());
-        packet.info.at = packet.info.at.checked_add(Duration::from_secs(60)).unwrap();
-        assert!(matches!(conn.output(now), Output::Paced { .. }));
-        assert_eq!(conn.fence_output(|_| false), OutputCutoff::Enforced);
-        assert!(matches!(conn.output(now), Output::Empty));
-        assert_eq!(
-            conn.settle_output(id, Submission::Cancelled),
-            Err(OutputMismatch)
-        );
+    fn paced_and_blocked_output_is_cut_off_before_submission() {
+        for blocked in [false, true] {
+            let now = Instant::now();
+            let mut conn = client(now);
+            conn.prepare_output(now).unwrap();
+            let packet = conn.pending.as_mut().unwrap();
+            let id = packet.id;
+            packet.datagrams[0] = Some(());
+            if blocked {
+                packet.info.at = now;
+                assert_eq!(
+                    conn.submit_output(now, |_| true, |packet| (Submission::Blocked, packet.id)),
+                    Some(id)
+                );
+                assert!(matches!(conn.output(now), Output::Ready(packet) if packet.id == id));
+            } else {
+                packet.info.at = now.checked_add(Duration::from_secs(60)).unwrap();
+                assert!(matches!(conn.output(now), Output::Paced { .. }));
+            }
+            assert_eq!(
+                conn.submit_output::<()>(now, |_| false, |_| panic!("revoked output reached UDP")),
+                None
+            );
+            assert!(matches!(conn.output(now), Output::Empty));
+            assert_eq!(
+                conn.settle_output(id, Submission::Cancelled),
+                Err(OutputMismatch)
+            );
+        }
     }
 
     #[test]
