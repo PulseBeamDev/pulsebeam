@@ -169,12 +169,7 @@ fn data_v1_send_settles_local_admission_without_promising_host_acceptance() {
     assert_eq!(finished(&mut agent), vec![(send, None)]);
     let (operation, channel, payload) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
-    assert!(
-        pulsebeam_proto::data_record::Record::decode(&payload, None)
-            .unwrap()
-            .bytes()
-            .is_empty()
-    );
+    assert!(decode_data_payload(&payload).bytes().is_empty());
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
             operation,
@@ -255,12 +250,7 @@ fn owned_send_requires_authoritative_installation_not_discovery() {
     let ticket = agent.send_data(spec(TopicMode::Lossy), vec![255]).unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
-    assert_eq!(
-        pulsebeam_proto::data_record::Record::decode(&bytes, None)
-            .unwrap()
-            .bytes(),
-        [255]
-    );
+    assert_eq!(decode_data_payload(&bytes).bytes(), [255]);
     acknowledge_send(&mut agent, generation, channel, operation);
     assert_eq!(finished(&mut agent), vec![(ticket, None)]);
 }
@@ -370,12 +360,7 @@ fn send_queued_during_join_enters_only_the_verified_data_v1_binding() {
     );
     let (_, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
-    assert_eq!(
-        pulsebeam_proto::data_record::Record::decode(&bytes, None)
-            .unwrap()
-            .bytes(),
-        [0, 255]
-    );
+    assert_eq!(decode_data_payload(&bytes).bytes(), [0, 255]);
 }
 
 #[test]

@@ -158,7 +158,10 @@ def main():
         f'uniffi-runtime-javascript = {{ version = "{runtime[1]}", features = ["wasm32"] }}\n'
         f'wasm-bindgen = "={wasm}"\n'
     )
-    wasm_members = ["agents/pulsebeam-agent-web", "agents/pulsebeam-agent-core", "crates/pulsebeam-proto"]
+    wasm_members = [
+        "agents/pulsebeam-agent-web", "agents/pulsebeam-agent-core", "crates/pulsebeam-proto",
+        "crates/pulsebeam-core",
+    ]
     wasm_specs = {}
     wasm_deps = {}
     for member in wasm_members:

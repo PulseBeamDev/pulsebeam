@@ -988,11 +988,11 @@ fn payload(
                 break candidate;
             }
         };
-        let version = u32::from(pulsebeam_proto::data_endpoint::DATA_V1);
+        let packet_format = pulsebeam_proto::data_endpoint::FABRIC_PACKET;
         let parameters = if quic {
             state::DataV1Binding::Quic(state::QuicDataV1Parameters {
                 binding_id: u32::from(stream),
-                version,
+                packet_format,
                 incarnation: channel.get(),
                 delivery: data_v1 as i32,
                 record_dd,
@@ -1000,7 +1000,7 @@ fn payload(
         } else {
             state::DataV1Binding::Sctp(state::SctpDataV1Parameters {
                 stream_id: Some(u32::from(stream)),
-                version,
+                packet_format,
                 channel_incarnation: channel.get(),
                 delivery: data_v1 as i32,
             })

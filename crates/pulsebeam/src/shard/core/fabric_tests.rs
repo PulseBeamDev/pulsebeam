@@ -1593,7 +1593,7 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
         association: NonZeroU64::MIN,
         binding: DataBinding::from_parameters(QuicDataV1Parameters {
             binding_id: 7,
-            version: 1,
+            packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
             incarnation: 1,
             delivery: DataV1Delivery::Reliable as i32,
             record_dd: false,
@@ -1742,6 +1742,10 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
             .reliable_receiver(other, branch, Some(99))
             .is_none()
     );
+    let image = crate::participant::data_fabric::data_image(&r3_record(), None).unwrap();
+    let packet = pulsebeam_core::fabric::packet::Agreement::native_data(false)
+        .decode(&image)
+        .unwrap();
     for (owner, candidate) in [
         (other, installation),
         (publisher, wrong_association),
@@ -1752,21 +1756,20 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
                 source,
                 owner,
                 candidate,
-                crate::participant::data_fabric::QuicDataInput::Record(&[]),
+                &packet,
                 now,
                 Default::default()
             ),
             Err(Error::Fenced)
         ));
     }
-    let packet = r3_record();
     let admitted = execution
         .runtime
         .admit_quic_data(
             source,
             publisher,
             installation,
-            crate::participant::data_fabric::QuicDataInput::Record(&packet),
+            &packet,
             now,
             Default::default(),
         )
@@ -1884,7 +1887,7 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
             source,
             publisher,
             installation,
-            crate::participant::data_fabric::QuicDataInput::Record(&packet),
+            &packet,
             now,
             Default::default()
         ),

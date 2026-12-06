@@ -79,7 +79,7 @@ pub(crate) fn data_v1_binding(stream: u32) -> wire::TrackBinding {
         transport: Some(wire::track_binding::Transport::SctpDataV1(
             wire::SctpDataV1Parameters {
                 stream_id: Some(stream),
-                version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                 channel_incarnation: u64::from(stream),
                 delivery: wire::DataV1Delivery::Latest as i32,
             },

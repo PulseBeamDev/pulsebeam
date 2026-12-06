@@ -791,7 +791,7 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
                         transport: Some(wire::track_binding::Transport::SctpDataV1(
                             wire::SctpDataV1Parameters {
                                 stream_id: Some(1),
-                                version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+                                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                                 channel_incarnation: 1,
                                 delivery: wire::DataV1Delivery::Reliable as i32,
                             },
@@ -806,17 +806,17 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
 #[test]
 fn data_v1_publication_keeps_its_exact_transport_in_the_execution_plan() {
     use crate::control::native::Publication;
-    let version = u32::from(pulsebeam_proto::data_endpoint::DATA_V1);
+    let packet_format = pulsebeam_proto::data_endpoint::FABRIC_PACKET;
     let parameters = wire::SctpDataV1Parameters {
         stream_id: Some(1),
-        version,
+        packet_format,
         channel_incarnation: u64::MAX,
         delivery: wire::DataV1Delivery::Unreliable as i32,
     };
     let sctp = wire::track_binding::Transport::SctpDataV1(parameters);
     let quic_parameters = wire::QuicDataV1Parameters {
         binding_id: 1,
-        version,
+        packet_format,
         incarnation: u64::MAX,
         delivery: wire::DataV1Delivery::Unreliable as i32,
         record_dd: false,
@@ -899,7 +899,7 @@ fn subscription(publication_id: &str) -> wire::ResourceSpec {
                     transport: Some(wire::track_binding::Transport::SctpDataV1(
                         wire::SctpDataV1Parameters {
                             stream_id: Some(1),
-                            version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+                            packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                             channel_incarnation: 1,
                             delivery: wire::DataV1Delivery::Reliable as i32,
                         },
@@ -3079,7 +3079,7 @@ fn fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source
 
     let parameters = wire::SctpDataV1Parameters {
         stream_id: Some(2),
-        version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
         channel_incarnation: 19,
         delivery: wire::DataV1Delivery::Latest as i32,
     };
@@ -3167,7 +3167,7 @@ fn fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source
     assert_eq!(offer(&mut quic, &capable), (1, Some((10, 5))));
     let parameters = wire::QuicDataV1Parameters {
         binding_id: 2,
-        version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
         incarnation: 19,
         delivery: wire::DataV1Delivery::Latest as i32,
         record_dd: true,

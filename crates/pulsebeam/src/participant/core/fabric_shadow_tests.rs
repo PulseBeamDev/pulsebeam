@@ -531,7 +531,7 @@ fn reliable_native_data_uses_protected_admission_and_subscriber_expectation_cont
 fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
     use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::fabric::Profile;
-    use pulsebeam_proto::{data_endpoint::DATA_V1, state as wire};
+    use pulsebeam_proto::{data_endpoint::FABRIC_PACKET, state as wire};
     use str0m::media::{Direction, MediaKind};
 
     let sid = NonZeroU16::new(2).unwrap();
@@ -577,7 +577,7 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
                         transport: Some(wire::track_binding::Transport::SctpDataV1(
                             wire::SctpDataV1Parameters {
                                 stream_id: Some(u32::from(sid.get())),
-                                version: u32::from(DATA_V1),
+                                packet_format: FABRIC_PACKET,
                                 channel_incarnation: 1,
                                 delivery: delivery as i32,
                             },
@@ -660,7 +660,15 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
     let now = publisher.clock.monotonic.max(subscriber.clock.monotonic);
     publisher.clock.monotonic = now;
     subscriber.clock.monotonic = now;
-    let data = crate::participant::data_fabric::R4;
+    use crate::participant::data_fabric::{R4, data_image};
+    use pulsebeam_core::fabric::packet::Agreement;
+    let data = data_image(&R4, None).unwrap();
+    fn inner(bytes: &[u8]) -> &[u8] {
+        Agreement::native_data(false)
+            .decode(bytes)
+            .unwrap()
+            .into_payload()
+    }
     assert!(
         publisher
             .peer
@@ -696,7 +704,7 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
     let received = payloads.next().expect("exact Fabric record");
     assert!(payloads.next().is_none());
     assert!(received.binary);
-    assert_eq!(received.data, data);
+    assert_eq!(inner(&received.data), R4);
     assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(1));
     if reliable {
         let admission = admission.expect("protected source admission ACK");
@@ -754,12 +762,13 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
         assert_eq!(original.unit, unit.unit.and_then(|unit| unit.source));
         assert_eq!(original.fragment_index, Some(0));
         let first_fragment = crate::participant::data_fabric::r3_record();
+        let first_image = data_image(&first_fragment, None).unwrap();
         assert!(
             publisher
                 .peer
                 .channel(peer_channel)
                 .unwrap()
-                .write(true, &first_fragment)
+                .write(true, &first_image)
                 .unwrap()
         );
         let mut repair_outcome = None;
@@ -772,7 +781,7 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
                 .or_else(|| take_protected_repair_outcome(&mut subscriber, subscriber_endpoint));
             if repair_outcome.is_some()
                 && subscriber.data_received.iter().any(|message| {
-                    message.id == subscriber_channel && message.data == first_fragment
+                    message.id == subscriber_channel && inner(&message.data) == first_fragment
                 })
             {
                 break;
@@ -783,9 +792,9 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
                 .data_received
                 .iter()
                 .filter(|message| message.id == subscriber_channel)
-                .map(|message| message.data.as_slice())
+                .map(|message| inner(&message.data))
                 .collect::<Vec<_>>(),
-            [data.as_slice(), first_fragment.as_slice()]
+            [R4.as_slice(), first_fragment.as_slice()]
         );
         assert_eq!(
             repair_outcome.expect("live arrival consumed pending demand"),
@@ -835,9 +844,9 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
                 .data_received
                 .iter()
                 .filter(|message| message.id == subscriber_channel)
-                .map(|message| message.data.as_slice())
+                .map(|message| inner(&message.data))
                 .collect::<Vec<_>>(),
-            [data.as_slice(), first_fragment.as_slice(), data.as_slice()]
+            [R4.as_slice(), first_fragment.as_slice(), R4.as_slice()]
         );
         assert_protected_receipt_ack(&mut shard, &mut subscriber, subscriber_endpoint, unit);
         let mut reported = None;
@@ -1182,7 +1191,7 @@ fn install_fabric_test_subscription(
     now: u64,
     delivery: pulsebeam_proto::state::DataV1Delivery,
 ) -> pulsebeam_proto::data_control::SubscriberBinding {
-    use pulsebeam_proto::{data_endpoint::DATA_V1, state as wire};
+    use pulsebeam_proto::{data_endpoint::FABRIC_PACKET, state as wire};
     let meta = track.meta();
     let spec = wire::ResourceSpec {
         settings: Some(wire::ResourceSettings {
@@ -1222,7 +1231,7 @@ fn install_fabric_test_subscription(
         transport: Some(wire::track_binding::Transport::SctpDataV1(
             wire::SctpDataV1Parameters {
                 stream_id: Some(u32::from(stream.get())),
-                version: u32::from(DATA_V1),
+                packet_format: FABRIC_PACKET,
                 channel_incarnation: 2,
                 delivery: delivery as i32,
             },
@@ -1302,12 +1311,13 @@ fn protected_sctp_data_uses_the_bound_pt99_route_and_preserves_each_message() {
     use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::fabric::Profile;
     use pulsebeam_proto::{
-        data_endpoint::DATA_V1,
+        data_endpoint::FABRIC_PACKET,
         state::{DataV1Delivery, SctpDataV1Parameters},
     };
     use str0m::media::{Direction, MediaKind};
 
-    use crate::participant::data_fabric::{R4, r3_record};
+    use crate::participant::data_fabric::{R4, data_image, r3_record};
+    use pulsebeam_core::fabric::packet::Agreement;
     let r3 = r3_record();
     let sid = NonZeroU16::new(2).unwrap();
     let (mut publisher, pub_config, _, _, _, pub_channel) =
@@ -1319,7 +1329,7 @@ fn protected_sctp_data_uses_the_bound_pt99_route_and_preserves_each_message() {
     let mut shard = FabricRtpFixture::new(pub_config, sub_config, Profile::Data, None);
     let parameters = SctpDataV1Parameters {
         stream_id: Some(u32::from(sid.get())),
-        version: u32::from(DATA_V1),
+        packet_format: FABRIC_PACKET,
         channel_incarnation: 1,
         delivery: DataV1Delivery::Unreliable as i32,
     };
@@ -1328,7 +1338,7 @@ fn protected_sctp_data_uses_the_bound_pt99_route_and_preserves_each_message() {
             .publisher()
             .transport
             .install_fabric_data(SctpDataV1Parameters {
-                version: 2,
+                packet_format: 2,
                 ..parameters
             }),
         Err(pulsebeam_rtc::WriteError::InvalidState)
@@ -1364,16 +1374,14 @@ fn protected_sctp_data_uses_the_bound_pt99_route_and_preserves_each_message() {
         pair.step_with_sink(connection, None, &mut events);
         shard.flush_publisher_media(pair.clock.monotonic);
     };
-    // A valid DATA v1 descriptor cannot be forwarded over an unqualified path.
-    const WITH_DD: &[u8] = &[
-        0x50, 0x44, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 0xc0, 0, 0,
-    ];
-    assert!(pulsebeam_proto::data_record::Record::decode(WITH_DD, None).is_ok());
+    // A valid packet descriptor cannot be forwarded over an unqualified path.
+    let dd = data_image(&R4, Some(&[0xc0, 0, 0])).unwrap();
+    let data = data_image(&R4, None).unwrap();
     for (binary, bytes) in [
-        (false, R4.as_slice()),
+        (false, data.as_slice()),
         (true, b"".as_slice()),
-        (true, b"bad".as_slice()),
-        (true, WITH_DD),
+        (true, R4.as_slice()),
+        (true, dd.as_slice()),
     ] {
         assert!(
             publisher
@@ -1391,12 +1399,13 @@ fn protected_sctp_data_uses_the_bound_pt99_route_and_preserves_each_message() {
     assert!(subscriber.data_received.is_empty());
 
     for bytes in [R4.as_slice(), r3.as_slice()] {
+        let image = data_image(bytes, None).unwrap();
         assert!(
             publisher
                 .peer
                 .channel(pub_channel)
                 .unwrap()
-                .write(true, bytes)
+                .write(true, &image)
                 .unwrap()
         );
         for _ in 0..256 {
@@ -1412,7 +1421,8 @@ fn protected_sctp_data_uses_the_bound_pt99_route_and_preserves_each_message() {
             .expect("authenticated DATA reached the exact branch");
         assert_eq!(message.id, sub_channel);
         assert!(message.binary);
-        assert_eq!(message.data, bytes);
+        let received = Agreement::native_data(false).decode(&message.data).unwrap();
+        assert_eq!(received.payload(), bytes);
         assert!(delivered.next().is_none());
     }
 }
@@ -2498,8 +2508,8 @@ fn native_loopback_admission(
 
 #[cfg(feature = "transport-conformance")]
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn maximum_native_data_record_crosses_capped_dtls13_udp() {
-    use crate::stock_rtc::{FixtureDataEvent, PeerFixture, maximum_data_record};
+async fn maximum_native_data_packet_crosses_capped_dtls13_udp() {
+    use crate::stock_rtc::{FixtureDataEvent, PeerFixture, maximum_data_packet};
     use pulsebeam_rtc::{
         DataChannelEvent, DataMessage, Event, NetworkInput, Output, TransmitTarget,
     };
@@ -2537,7 +2547,20 @@ async fn maximum_native_data_record_crosses_capped_dtls13_udp() {
     receive_capped_fixture_udp(&mut edge, client_addr, 1, |bytes| assert_eq!(bytes, probe)).await;
     receive_capped_fixture_udp(&mut client, edge_addr, 1, |bytes| assert_eq!(bytes, probe)).await;
 
-    let record = maximum_data_record();
+    let record = maximum_data_packet();
+    use pulsebeam_core::fabric::{
+        Profile,
+        packet::{Agreement, Offer},
+    };
+    let offer = Offer::current(Profile::Data, 0x000c);
+    let packet = Agreement::negotiate(Profile::Data, offer, offer)
+        .unwrap()
+        .decode(&record)
+        .unwrap();
+    assert_eq!(
+        packet.payload().len(),
+        pulsebeam_proto::data_record::MAX_RECORD_BYTES
+    );
     assert_eq!(
         data.send(DataChannelMessage {
             kind: DataChannelMessageKind::Binary,

@@ -84,8 +84,8 @@ impl FabricOffer {
             && self.supported & peer.supported & DIRECTIONAL_VIDEO_DD != 0
     }
 
-    /// Enable the association capability only when the endpoint implements
-    /// the DATA_V1 record and extension projection in both directions.
+    /// Enable the association capability only when both DATA directions
+    /// support the dependency descriptor packet extension.
     pub const fn with_data_record_dd(mut self) -> Self {
         self.supported |= DATA_RECORD_DD;
         self
@@ -97,8 +97,8 @@ impl FabricOffer {
             && self.supported & peer.supported & DATA_RECORD_DD != 0
     }
 
-    /// Bind a logical DATA_V1 resource. A descriptor-capable resource may
-    /// carry descriptor-free records too; legacy resources cannot carry DD.
+    /// Bind a Native DATA resource. A descriptor-capable binding also
+    /// accepts packets without descriptors.
     pub fn bind_data(mut self, peer: Self, record_dd: bool) -> Result<FabricBinding, WireError> {
         let required = if record_dd {
             if !self.supports_data_record_dd(peer) {
@@ -108,7 +108,8 @@ impl FabricOffer {
         } else {
             0
         };
-        // Capture time and delivery coordinates remain fields of the record.
+        // Native DATA capture stays in the bound record clock. Receiving a
+        // FabricPacket does not qualify the sender to provide ACT.
         self.supported &= required;
         self.bind(peer, Profile::Data, required)
     }
@@ -363,7 +364,7 @@ mod tests {
         DataBinding::from_parameters(QuicDataV1Parameters {
             binding_id: id.into(),
             incarnation,
-            version: 1,
+            packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
             delivery: DataV1Delivery::Reliable as i32,
             record_dd: false,
         })
@@ -510,10 +511,7 @@ mod tests {
         let size = capable.write(&packet, &mut wire).unwrap();
         let restored = capable.decode(&wire[..size]).unwrap();
         assert_eq!(restored.extensions().next().unwrap().value, &hint);
-        assert_eq!(
-            Record::decode_without_descriptor(restored.payload(), None).unwrap(),
-            record
-        );
+        assert_eq!(Record::decode(restored.payload(), None).unwrap(), record);
         assert_eq!(
             legacy.decode(&wire[..size]).err(),
             Some(WireError::UnnegotiatedExtension)

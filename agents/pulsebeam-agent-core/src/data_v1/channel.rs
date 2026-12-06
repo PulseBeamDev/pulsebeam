@@ -1,6 +1,6 @@
 use super::{
     AdmittedUnit, AssembledUnit, Error, LIFETIME, OutgoingUnit, Publisher, ReliablePublisher,
-    Subscriber, record_capacity,
+    Subscriber, packet_capacity,
 };
 use crate::{
     ChannelId, DataChannelEffect, DataChannelEvent, DataChannelReliability, Generation,
@@ -9,8 +9,6 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use core::{num::NonZeroU64, time::Duration};
-#[cfg(test)]
-use pulsebeam_proto::data_record::MAX_RECORD_BYTES;
 use pulsebeam_proto::{
     data_endpoint::{Binding, Delivery, Endpoint},
     state::{DataV1Binding, TrackBinding},
@@ -205,7 +203,7 @@ impl SendChannel {
         let expires = self.now.checked_add(LIFETIME).ok_or(Error::Capacity)?;
         let (sequence, unit) = match &mut self.publisher {
             PublisherMode::BestEffort(publisher) => {
-                let unit = publisher.admit(self.channel.binding, bytes, options)?;
+                let unit = publisher.admit(self.channel.binding, bytes, options, self.now)?;
                 (unit.unit_seq(), TransmissionUnit::BestEffort(unit))
             }
             PublisherMode::Reliable { publisher, .. } => {
@@ -231,7 +229,7 @@ impl SendChannel {
             return Ok(None);
         }
         let (payload, kind) = if let Some(transmission) = &self.transmission {
-            let mut payload = vec![0; record_capacity(self.channel.record_dd)];
+            let mut payload = vec![0; packet_capacity(self.channel.record_dd)];
             let size = match (&transmission.unit, &mut self.publisher) {
                 (TransmissionUnit::BestEffort(unit), _) => {
                     unit.write(transmission.index, &mut payload)?

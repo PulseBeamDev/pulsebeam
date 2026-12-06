@@ -6,6 +6,7 @@
 use super::*;
 use crate::id::IdGenerator;
 use core::num::{NonZeroU16, NonZeroU64};
+use pulsebeam_core::fabric::packet::MAX_PACKET_BYTES;
 use pulsebeam_proto::{
     data_control::{PublisherBinding, SubscriberBinding},
     data_endpoint::{self, Delivery, Endpoint, Format},
@@ -40,7 +41,7 @@ fn pair_with_delivery(ids: &mut IdGenerator, delivery: DataV1Delivery) -> (Chann
     };
     let parameters = SctpDataV1Parameters {
         stream_id: Some(u32::from(stream.get())),
-        version: u32::from(data_endpoint::DATA_V1),
+        packet_format: data_endpoint::FABRIC_PACKET,
         channel_incarnation: source.get(),
         delivery: delivery as i32,
     };
@@ -73,7 +74,7 @@ fn pair_with_delivery(ids: &mut IdGenerator, delivery: DataV1Delivery) -> (Chann
             ..parameters
         }),
         accepted(SctpDataV1Parameters {
-            version: 2,
+            packet_format: 2,
             ..parameters
         }),
         accepted(SctpDataV1Parameters {
@@ -113,12 +114,17 @@ fn latest_only_suppresses_an_older_unit_after_a_newer_delivery() {
         let mut receive = ReceiveChannel::new(rx, None).unwrap();
         let mut make = |byte| {
             publisher
-                .admit(tx.binding, vec![byte; 1_025], DataSendOptions::default())
+                .admit(
+                    tx.binding,
+                    vec![byte; 1_025],
+                    DataSendOptions::default(),
+                    Duration::ZERO,
+                )
                 .unwrap()
         };
         let (oldest, middle, newest) = (make(0x10), make(0x11), make(0x12));
         let offer = |receive: &mut ReceiveChannel, unit: &OutgoingUnit, index, now| {
-            let mut payload = vec![0; MAX_RECORD_BYTES];
+            let mut payload = vec![0; MAX_PACKET_BYTES];
             let size = unit.write(index, &mut payload).unwrap();
             payload.truncate(size);
             receive
@@ -181,7 +187,7 @@ fn quic_confirmation_matches_exact_binding_without_sctp_preparation() {
     let (tx, rx) = pair(&mut ids);
     let parameters = QuicDataV1Parameters {
         binding_id: u32::from(tx.binding.channel.stream.get()),
-        version: u32::from(data_endpoint::DATA_V1),
+        packet_format: data_endpoint::FABRIC_PACKET,
         incarnation: tx.binding.channel.incarnation.get(),
         delivery: DataV1Delivery::Unreliable as i32,
         record_dd: false,
@@ -200,7 +206,7 @@ fn quic_confirmation_matches_exact_binding_without_sctp_preparation() {
                 ..parameters
             },
             QuicDataV1Parameters {
-                version: 2,
+                packet_format: 2,
                 ..parameters
             },
             QuicDataV1Parameters {
@@ -243,7 +249,7 @@ fn reliable_control_dispatch_uses_only_the_exact_active_receiver_lease() {
     let mut ids = IdGenerator::new();
     let (tx, mut rx) = pair(&mut ids);
     rx.binding.format =
-        Format::negotiate(Some(data_endpoint::DATA_V1), Delivery::Reliable).unwrap();
+        Format::negotiate(data_endpoint::FABRIC_PACKET, Delivery::Reliable).unwrap();
     let Endpoint::Subscriber(endpoint) = rx.binding.endpoint else {
         panic!("subscriber")
     };
@@ -254,9 +260,14 @@ fn reliable_control_dispatch_uses_only_the_exact_active_receiver_lease() {
     let mut receiver = ReceiveChannel::new_reliable(rx, None, owned, signaling).unwrap();
     let mut sender = Publisher::new(tx.binding, None, 0).unwrap();
     let unit = sender
-        .admit(tx.binding, vec![7], DataSendOptions::default())
+        .admit(
+            tx.binding,
+            vec![7],
+            DataSendOptions::default(),
+            Duration::ZERO,
+        )
         .unwrap();
-    let mut bytes = vec![0; MAX_RECORD_BYTES];
+    let mut bytes = vec![0; MAX_PACKET_BYTES];
     let count = unit.write(0, &mut bytes).unwrap();
     bytes.truncate(count);
     assert_eq!(
@@ -427,7 +438,7 @@ fn reliable_sender_retries_original_bytes_until_exact_publisher_control_ack() {
     let mut ids = IdGenerator::new();
     let (mut tx, _) = pair(&mut ids);
     tx.binding.format =
-        Format::negotiate(Some(data_endpoint::DATA_V1), Delivery::Reliable).unwrap();
+        Format::negotiate(data_endpoint::FABRIC_PACKET, Delivery::Reliable).unwrap();
     let Endpoint::Publisher(endpoint) = tx.binding.endpoint else {
         panic!("publisher")
     };
@@ -715,7 +726,7 @@ fn exact_host_completions_advance_only_one_record_at_a_time() {
     assert_eq!(send.next_effect(ids.operation(), now), Ok(None));
     assert_eq!(
         receive.offer_binary(generation, rx.id, b"legacy", now),
-        Err(Error::Record(pulsebeam_proto::data_record::Error::Length))
+        Err(Error::Packet(pulsebeam_core::fabric::WireError::Header))
     );
     assert!(receive.close(generation, rx.id));
     assert_eq!(

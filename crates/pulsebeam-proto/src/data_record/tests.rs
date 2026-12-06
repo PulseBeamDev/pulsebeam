@@ -47,37 +47,15 @@ fn header(unit_seq: u64, index: u16, count: u16, unit_len: u32) -> Header<'stati
 }
 
 #[test]
-fn endpoint_descriptor_moves_out_of_record_and_back() -> Result<(), &'static str> {
-    let bare = hex("50440100000000000000000000000001000000000000")?;
+fn embedded_descriptor_is_not_a_payload() -> Result<(), &'static str> {
     let endpoint = hex("5044010400000000000000000000000100000000000003c00000")?;
-    let record = Record::decode(&endpoint, None).map_err(|_| "endpoint decode")?;
-    assert_eq!(record.dependency_descriptor(), Some(&[0xc0, 0, 0][..]));
-    assert_eq!(
-        Record::decode_without_descriptor(&endpoint, None),
-        Err(Error::Flags)
-    );
+    assert_eq!(Record::decode(&endpoint, None), Err(Error::Flags));
     assert_eq!(wire_identity(&endpoint), Err(Error::Flags));
-    assert_eq!(
-        Record::decode(&bare, None),
-        Record::decode_without_descriptor(&bare, None)
-    );
-    let mut out = [0x5a; 27];
-    let len = record
-        .without_dependency_descriptor()
-        .write(&mut out)
-        .map_err(|_| "WAN payload")?;
-    assert_eq!(out.get(..len), Some(bare.as_slice()));
-    let len = Record::decode_without_descriptor(&bare, None)
-        .and_then(|record| record.with_dependency_descriptor(&[0xc0, 0, 0]))
-        .and_then(|record| record.write(&mut out))
-        .map_err(|_| "reconstruct endpoint")?;
-    assert_eq!(out.get(..len), Some(endpoint.as_slice()));
-    assert_eq!(out.get(len), Some(&0x5a));
     Ok(())
 }
 
 #[test]
-fn descriptor_and_clock_share_one_bounded_record() -> Result<(), Error> {
+fn clock_fields_fit_with_a_maximum_fragment() -> Result<(), Error> {
     let mut header = header(42, 0, 1, 1_024);
     header.capture = Some(Capture {
         clock: CLOCK,
@@ -85,42 +63,12 @@ fn descriptor_and_clock_share_one_bounded_record() -> Result<(), Error> {
         uncertainty_ns: Some(12),
     });
     let payload = [0x61; FRAGMENT_BYTES];
-    let descriptor = [0x15; MAX_DESCRIPTOR_BYTES];
-    let record =
-        Record::new(header, &payload, Some(CLOCK))?.with_dependency_descriptor(&descriptor)?;
-    let mut out = [0; MAX_ENDPOINT_RECORD_BYTES];
-    assert_eq!(record.write(&mut out)?, MAX_ENDPOINT_RECORD_BYTES);
-    assert_eq!(out.get(3), Some(&7));
-    assert_eq!(out.get(34), Some(&96));
+    let record = Record::new(header, &payload, Some(CLOCK))?;
+    let mut out = [0; MAX_RECORD_BYTES];
+    assert_eq!(record.write(&mut out)?, MAX_RECORD_BYTES);
+    assert_eq!(out.get(3), Some(&3));
     assert_eq!(Record::decode(&out, Some(CLOCK)), Ok(record));
     assert_eq!(Record::decode(&out, None), Err(Error::Clock));
-    let mut canonical = [0; MAX_RECORD_BYTES];
-    let split = split_endpoint_record(&out, &mut canonical)?;
-    assert_eq!(split.descriptor, Some(descriptor.as_slice()));
-    assert_eq!(split.identity, wire_identity(split.payload)?);
-    assert_eq!(
-        Record::decode_without_descriptor(split.payload, Some(CLOCK)),
-        Ok(record.without_dependency_descriptor())
-    );
-    let mut restored = [0; MAX_ENDPOINT_RECORD_BYTES];
-    assert_eq!(
-        restore_endpoint_record(split.payload, split.descriptor, &mut restored)?,
-        out
-    );
-    assert!(restore_endpoint_record(&out, split.descriptor, &mut restored).is_err());
-    for (offset, byte, error) in [
-        (3, 6, Error::Flags),
-        (3, 15, Error::Flags),
-        (34, 2, Error::DescriptorLength),
-        (34, 97, Error::DescriptorLength),
-        (34, 95, Error::Length),
-    ] {
-        let mut invalid = out;
-        *invalid.get_mut(offset).ok_or(Error::Length)? = byte;
-        assert_eq!(Record::decode(&invalid, Some(CLOCK)), Err(error));
-    }
-    assert_eq!(Record::decode(&out[..34], Some(CLOCK)), Err(Error::Length));
-    assert_eq!(Record::decode(&out[..35], Some(CLOCK)), Err(Error::Length));
     Ok(())
 }
 

@@ -615,8 +615,7 @@ fn reliable_receiver_uses_active_native_signaling_for_expectations_and_receipts(
         None,
     )
     .unwrap();
-    let mut bytes = vec![0; record.encoded_len()];
-    record.write(&mut bytes).unwrap();
+    let bytes = encode_data_packet(record);
     let message = |channel, payload| {
         HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
@@ -816,7 +815,7 @@ fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() 
     assert_eq!(report.source_revision, 1);
     let parameters = state::SctpDataV1Parameters {
         stream_id: specification.negotiated_id.map(u32::from),
-        version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
         channel_incarnation: channel.get(),
         delivery: state::DataV1Delivery::Latest as i32,
     };
@@ -863,8 +862,7 @@ fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() 
             Some(clock),
         )
         .unwrap();
-        let mut payload = vec![0; record.encoded_len()];
-        record.write(&mut payload).unwrap();
+        let payload = encode_data_packet(record);
         HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
             channel,
@@ -913,7 +911,6 @@ fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() 
 
 #[test]
 fn negotiated_publisher_admits_only_on_the_installed_lease_and_emits_records() {
-    use pulsebeam_proto::data_record::Record;
     let publisher = TopicPublisher {
         topic: "cursor".into(),
         mode: TopicMode::Latest,
@@ -970,7 +967,7 @@ fn negotiated_publisher_admits_only_on_the_installed_lease_and_emits_records() {
         };
         assert!(binary);
         assert_eq!(channel, prepared.channel);
-        let record = Record::decode(&payload, None).unwrap();
+        let record = decode_data_payload(&payload);
         assert_eq!(record.header().index, index);
         assert_eq!(record.header().unit_seq, 0);
         assert_eq!(record.bytes(), vec![255; length]);

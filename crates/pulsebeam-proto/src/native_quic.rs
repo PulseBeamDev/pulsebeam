@@ -33,12 +33,12 @@ pub struct Bootstrap {
 
 /// The RTC advertisement has at most one concrete address per family.
 pub fn valid_endpoints(endpoints: &[SocketAddr]) -> bool {
-    let Some(first) = endpoints.first() else {
-        return false;
+    let first = match endpoints {
+        [first] => first,
+        [first, second] if first.is_ipv4() != second.is_ipv4() => first,
+        _ => return false,
     };
-    (endpoints.len() == 1
-        || endpoints.len() == 2 && first.is_ipv4() != endpoints[1].is_ipv4())
-        && first.port() != 0
+    first.port() != 0
         && endpoints.iter().all(|addr| {
             let ip = addr.ip();
             addr.port() == first.port()

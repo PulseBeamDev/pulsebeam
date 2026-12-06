@@ -281,6 +281,10 @@ impl<P: AsRef<[u8]>> FabricPacket<P> {
 pub type BorrowedPacket<'a> = FabricPacket<&'a [u8], &'a [u8]>;
 
 impl<'a> BorrowedPacket<'a> {
+    pub const fn into_payload(self) -> &'a [u8] {
+        self.payload
+    }
+
     /// Move a validated borrowed image into owner-local immutable storage.
     pub fn into_owned(self) -> FabricPacket<Box<[u8]>> {
         FabricPacket {
@@ -335,6 +339,14 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
             source_protected_bytes: self.source_protected_bytes,
             wan_received_bytes: self.wan_received_bytes,
         })
+    }
+
+    /// Set a packet's position in a new binding without changing its body.
+    #[must_use]
+    pub fn with_position(mut self, sequence: u32, timestamp: u32) -> Self {
+        self.header.sequence = sequence;
+        self.header.timestamp = timestamp;
+        self
     }
 
     /// Set the canonical timestamp on a newly admitted endpoint media image,

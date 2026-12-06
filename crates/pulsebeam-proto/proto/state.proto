@@ -716,11 +716,13 @@ message TrackBinding {
 
 message QuicDataV1Parameters {
   uint32 binding_id = 1;
-  uint32 version = 2;
+  reserved 2;
+  reserved "version";
   fixed64 incarnation = 3;
   DataV1Delivery delivery = 4;
-  // Opt in only after both peers advertise DATA_V1 record DD carriage.
+  // Opt in only after both peers advertise DATA dependency descriptor carriage.
   bool record_dd = 5;
+  uint32 packet_format = 7; // Required; 1 selects DATA-profile FabricPacket.
 }
 
 message QuicRtpParameters {
@@ -749,9 +751,11 @@ enum QuicVideoDd {
 message SctpDataV1Parameters {
   // Required: 1..65534 and below the actual usable association ceiling.
   optional uint32 stream_id = 1;
-  uint32 version = 2;
+  reserved 2;
+  reserved "version";
   fixed64 channel_incarnation = 3; // Nonzero; echoed with the complete binding.
   DataV1Delivery delivery = 4;
+  uint32 packet_format = 7; // Required; 1 selects DATA-profile FabricPacket.
 }
 
 enum DataV1Delivery {

@@ -306,7 +306,7 @@ fn registration_churn_does_not_reduce_admitted_units() {
     agent.send_data(spec, vec![7; 1025]).unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
-    let first = pulsebeam_proto::data_record::Record::decode(&bytes, None).unwrap();
+    let first = decode_data_payload(&bytes);
     assert_eq!(first.bytes(), vec![7; 1024]);
     for (revision, publishers) in [
         (2, Vec::new()),
@@ -327,7 +327,7 @@ fn registration_churn_does_not_reduce_admitted_units() {
     acknowledge_send(&mut agent, generation, channel, operation);
     let (operation, next, bytes) = next_data_record(&mut agent);
     assert_eq!(next, channel);
-    let second = pulsebeam_proto::data_record::Record::decode(&bytes, None).unwrap();
+    let second = decode_data_payload(&bytes);
     assert_eq!(second.bytes(), [7]);
     assert_eq!(second.header().unit_seq, first.header().unit_seq);
     assert_eq!(second.header().index, 1);

@@ -2179,7 +2179,7 @@ impl ShardRuntime {
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
         installation: crate::participant::data_fabric::QuicInstallation,
-        input: crate::participant::data_fabric::QuicDataInput<'_>,
+        packet: &pulsebeam_core::fabric::BorrowedPacket<'_>,
         now: pulsebeam_runtime::time::Instant,
         time: crate::participant::data_fabric::DataTime,
     ) -> Result<
@@ -2202,7 +2202,7 @@ impl ShardRuntime {
         if *participant != publisher || !data.matches(installation) {
             return Err(Error::Fenced);
         }
-        data.publish_quic(&mut bound.fanout, input, now, time)
+        data.publish_quic(&mut bound.fanout, packet, now, time)
     }
 
     pub(super) fn data_publisher(

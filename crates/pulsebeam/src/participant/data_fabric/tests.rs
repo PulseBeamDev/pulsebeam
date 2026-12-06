@@ -5,6 +5,48 @@
 
 use super::*;
 use data_record::{Capture, FRAGMENT_BYTES, MAX_RECORD_BYTES};
+use pulsebeam_core::fabric::{Extension, Header};
+
+pub(crate) fn data_image(record: &[u8], descriptor: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+    let identity = data_record::wire_identity(record).map_err(Error::Record)?;
+    let extension = descriptor.map(|value| Extension {
+        kind: ExtensionKind::DependencyDescriptor,
+        value,
+    });
+    let packet = FabricPacket::new(
+        Header {
+            profile: Profile::Data,
+            marker: identity.final_fragment(),
+            sequence: 0,
+            timestamp: 0,
+        },
+        extension.as_slice(),
+        record,
+    )
+    .map_err(Error::Fabric)?;
+    let mut image = vec![0; MAX_PACKET_BYTES];
+    let size = Agreement::native_data(descriptor.is_some())
+        .write(&packet, &mut image)
+        .map_err(Error::Fabric)?;
+    image.truncate(size);
+    Ok(image)
+}
+
+impl Source {
+    fn admit_record<'a>(
+        &mut self,
+        fanout: &'a mut SourceFanout,
+        record: &[u8],
+        now: Instant,
+        time: DataTime,
+    ) -> Result<Admission<'a>, Error> {
+        let image = data_image(record, None)?;
+        let packet = Agreement::native_data(false)
+            .decode(&image)
+            .map_err(Error::Fabric)?;
+        self.admit_packet(fanout, &packet, now, time)
+    }
+}
 
 struct Fixture {
     ledger: Source,
@@ -37,7 +79,6 @@ impl Fixture {
                 fallback: stamp ^ 0x0070_0000,
                 reference: None,
             },
-            true,
         )
     }
 
@@ -55,25 +96,26 @@ impl Fixture {
                 fallback: timestamp,
                 reference: None,
             },
-            true,
         )
     }
 
-    fn admit_sctp(
+    fn admit_image(
         &mut self,
-        bytes: &[u8],
+        image: &[u8],
         now: Instant,
         stamp: u32,
     ) -> Result<Admission<'_>, Error> {
-        self.ledger.admit_record(
+        let packet = Agreement::native_data(true)
+            .decode(image)
+            .map_err(Error::Fabric)?;
+        self.ledger.admit_packet(
             &mut self.fanout,
-            bytes,
+            &packet,
             now,
             DataTime {
                 fallback: stamp ^ 0x0070_0000,
                 reference: None,
             },
-            false,
         )
     }
 
@@ -176,9 +218,9 @@ fn canonical_data_checks_marker_before_admission_and_retimes_without_losing_meta
         let mut bytes = [0; MAX_PACKET_BYTES];
         let len = agreement.write(&packet, &mut bytes).unwrap();
         let packet = agreement.decode(bytes.get(..len).unwrap()).unwrap();
-        let result = fixture.ledger.admit_input(
+        let result = fixture.ledger.admit_packet(
             &mut fixture.fanout,
-            DataIngress::Canonical(&packet),
+            &packet,
             now,
             DataTime {
                 fallback: 999,
@@ -202,7 +244,7 @@ fn canonical_data_checks_marker_before_admission_and_retimes_without_losing_meta
         );
         assert!(normalized.extensions().eq(metadata));
         assert_eq!(
-            Record::decode_without_descriptor(normalized.payload(), Some(CLOCK)).unwrap(),
+            Record::decode(normalized.payload(), Some(CLOCK)).unwrap(),
             record
         );
     }
@@ -314,7 +356,6 @@ fn data_admission_uses_only_current_qualified_capture_calibration() {
                 &bytes,
                 now,
                 DataTime::from_reference(Some(estimate)),
-                false,
             )
             .unwrap();
         assert_eq!(admitted.packet.header().timestamp, expected);
@@ -330,28 +371,22 @@ fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
     const BARE: [u8; 22] = [
         0x50, 0x44, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
     ];
-    const CLIENT: [u8; 26] = [
-        0x50, 0x44, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 0xc0, 0, 0,
+    const CLIENT: [u8; 38] = [
+        99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0x22, 0xc0, 0, 0, 0x50, 0x44, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
     ];
     const RTP: [u8; 42] = [
         0x90, 0xe6, 0, 0, 0, 0x70, 0, 42, 5, 6, 7, 10, 0xbe, 0xde, 0, 1, 0x22, 0xc0, 0, 0, 0x50,
         0x44, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
     ];
     let now = Instant::now();
-    let mut unqualified = Fixture::new(None);
+    assert!(Agreement::native_data(false).decode(&BARE).is_err());
     assert_eq!(
-        unqualified.admit_sctp(&CLIENT, now, 0),
-        Err(Error::Record(data_record::Error::Flags))
+        Agreement::native_data(false).decode(&CLIENT),
+        Err(WireError::UnnegotiatedExtension)
     );
-    assert_eq!(unqualified.admit_sctp(&BARE, now, 0).unwrap().sequence, 0);
     let mut source = Fixture::new(None);
-    let mut invalid = CLIENT;
-    invalid[22] = 2;
-    assert_eq!(
-        source.admit(&invalid, now, 0),
-        Err(Error::Record(data_record::Error::DescriptorLength))
-    );
-    let first = source.admit(&CLIENT, now, 42).unwrap();
+    let first = source.admit_image(&CLIENT, now, 42).unwrap();
     assert_eq!(first.sequence, 0);
     assert_eq!(first.packet.payload(), BARE);
     assert_eq!(project(first.packet, None), Err(Error::Projection));
@@ -376,30 +411,35 @@ fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
         let (position, received) = window.decode(&wire).unwrap();
         assert_eq!(position, 0);
         assert!(received.same_content(&first.packet.arrival_view(6).unwrap()));
-        let mut reconstructed = [0; 26];
         assert_eq!(
             project_sctp_record(&received, None, repair),
             Err(Error::Projection)
         );
-        let record = project_record(&received, None, repair).unwrap();
-        assert_eq!(record.write(&mut reconstructed), Ok(CLIENT.len()));
-        assert_eq!(reconstructed, CLIENT);
+        assert_eq!(
+            project_record(&received, None, repair).unwrap().bytes(),
+            b""
+        );
+        assert_eq!(packet_descriptor(&received), CLIENT.get(13..16));
     }
-    let incorrectly_embedded = FabricPacket::new(first.packet.header(), &[], CLIENT).unwrap();
+    let mut incorrectly_embedded = BARE;
+    incorrectly_embedded[3] = 4;
+    let incorrectly_embedded =
+        FabricPacket::new(first.packet.header(), &[], incorrectly_embedded).unwrap();
     assert_eq!(
         project_record(&incorrectly_embedded, None, None),
         Err(Error::Record(data_record::Error::Flags))
     );
-    assert!(!source.admit(&CLIENT, now, 0).unwrap().new_fragment);
+    assert!(!source.admit_image(&CLIENT, now, 0).unwrap().new_fragment);
     let mut conflict = CLIENT;
-    conflict[25] = 1;
-    assert_eq!(source.admit(&conflict, now, 0), Err(Error::SourceConflict));
-    assert_eq!(source.admit(&CLIENT, now, 0), Err(Error::Fenced));
+    conflict[15] = 1;
+    assert_eq!(
+        source.admit_image(&conflict, now, 0),
+        Err(Error::SourceConflict)
+    );
+    assert_eq!(source.admit_image(&CLIENT, now, 0), Err(Error::Fenced));
 }
 
-pub(crate) fn maximum_dd_bytes(
-    fragment: crate::route::fabric::local::RepairFragment,
-) -> [u8; data_record::MAX_ENDPOINT_RECORD_BYTES] {
+pub(crate) fn maximum_dd_bytes(fragment: crate::route::fabric::local::RepairFragment) -> Vec<u8> {
     let count = fragment.index + 1;
     let dd = [0x80; data_record::MAX_DESCRIPTOR_BYTES];
     let record = Record::new(
@@ -417,18 +457,16 @@ pub(crate) fn maximum_dd_bytes(
         &[0x61; FRAGMENT_BYTES],
         Some(CLOCK),
     )
-    .unwrap()
-    .with_dependency_descriptor(&dd)
     .unwrap();
-    let mut raw = [0; data_record::MAX_ENDPOINT_RECORD_BYTES];
-    assert_eq!(record.write(&mut raw), Ok(1155));
-    raw
+    let mut raw = [0; MAX_RECORD_BYTES];
+    assert_eq!(record.write(&mut raw), Ok(MAX_RECORD_BYTES));
+    data_image(&raw, Some(&dd)).unwrap()
 }
 
 pub(crate) fn admit_dd_fixture(bytes: &[u8], sequence: u64, now: Instant) -> OwnedPacket {
     let mut source = Fixture::new(Some(CLOCK));
     source.ledger.next_sequence = sequence;
-    let admitted = source.admit(bytes, now, 0).unwrap();
+    let admitted = source.admit_image(bytes, now, 0).unwrap();
     assert_eq!(admitted.sequence, sequence);
     assert_eq!(admitted.packet.payload().len(), MAX_RECORD_BYTES);
     admitted.packet.clone()
@@ -437,11 +475,14 @@ pub(crate) fn admit_dd_fixture(bytes: &[u8], sequence: u64, now: Instant) -> Own
 pub(crate) fn reconstruct_dd_fixture(
     packet: &FabricPacket<impl AsRef<[u8]>, impl AsRef<[u8]>>,
     repair: Option<crate::route::fabric::local::RepairFragment>,
-) -> [u8; data_record::MAX_ENDPOINT_RECORD_BYTES] {
-    let projected = project_record(packet, Some(CLOCK), repair).unwrap();
-    let mut output = [0; data_record::MAX_ENDPOINT_RECORD_BYTES];
-    assert_eq!(projected.write(&mut output), Ok(output.len()));
-    output
+) -> Vec<u8> {
+    project_record(packet, Some(CLOCK), repair).unwrap();
+    let mut image = vec![0; MAX_PACKET_BYTES];
+    let size = Agreement::native_data(true)
+        .write(packet, &mut image)
+        .unwrap();
+    image.truncate(size);
+    image
 }
 
 #[test]
@@ -482,9 +523,11 @@ fn maximum_dd_record_keeps_its_budget_across_wan_relay_and_repair() {
     let live = downstream.decode(&live_wire[..first_len]).unwrap();
     let repaired = repair.decode(&repair_wire[..first_len]).unwrap();
     assert_eq!(live, repaired);
+    let canonical = reconstruct_dd_fixture(&packet, None);
+    assert_eq!(canonical.get(12..), raw.get(12..));
     for ((received, packet), demand) in [(live, None), (repaired, Some(fragment))] {
         assert_eq!(received, sequence);
-        assert_eq!(reconstruct_dd_fixture(&packet, demand), raw);
+        assert_eq!(reconstruct_dd_fixture(&packet, demand), canonical);
     }
 }
 

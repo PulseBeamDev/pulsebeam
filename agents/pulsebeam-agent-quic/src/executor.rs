@@ -12,13 +12,9 @@ use pulsebeam_agent_core::{
     QuicEffect, QuicEvent,
 };
 use pulsebeam_core::{
-    fabric::{
-        Extension, ExtensionKind, FabricPacket, Header, Profile,
-        packet::{Agreement, MAX_PACKET_BYTES},
-    },
+    fabric::{FabricPacket, Profile, packet::Agreement},
     identity::ConnectionId,
 };
-use pulsebeam_proto::data_record;
 use pulsebeam_udp::ReceivedDatagram;
 
 use crate::{
@@ -201,9 +197,8 @@ impl Association {
             deadline,
         );
         let tls = ClientTls::from_leaf_pin(admit.leaf_sha256);
-        let transport =
-            ClientTransport::connect(now, &tls, local, peer, admit.initial_dcid)
-                .map_err(|_| failed(transient("could not start QUIC transport")))?;
+        let transport = ClientTransport::connect(now, &tls, local, peer, admit.initial_dcid)
+            .map_err(|_| failed(transient("could not start QUIC transport")))?;
         Ok(Self {
             generation,
             transport,
@@ -294,12 +289,6 @@ impl Association {
             QuicEffect::SendData(send) if send.generation == self.generation => {
                 const MAX_PENDING_DATA: usize = 64;
                 let peer = self.peer_fabric().ok_or(SubmitError::NotAdmitted)?;
-                let mut scratch = [0; data_record::MAX_RECORD_BYTES];
-                let record = data_record::split_endpoint_record(&send.payload, &mut scratch)
-                    .map_err(|_| SubmitError::Data(DatagramAdmission::Size))?;
-                if record.descriptor.is_some() && !send.record_dd {
-                    return Err(SubmitError::Data(DatagramAdmission::Unsupported));
-                }
                 if self.pending_data.len() >= MAX_PENDING_DATA {
                     return Err(SubmitError::Data(DatagramAdmission::Full));
                 }
@@ -325,6 +314,12 @@ impl Association {
                         },
                     );
                 }
+                self.data_senders
+                    .get(&send.binding)
+                    .ok_or(SubmitError::Stale)?
+                    .agreement
+                    .decode(&send.payload)
+                    .map_err(|_| SubmitError::Data(DatagramAdmission::Unsupported))?;
                 self.pending_data.push_back(PendingData::new(send, now));
                 #[cfg(feature = "sim")]
                 {
@@ -572,14 +567,14 @@ impl Association {
     }
 
     fn poll_data_send(&mut self, _now: Instant) -> Option<QuicEvent> {
-        let pending = &self.pending_data.front()?.send;
+        let pending = &mut self.pending_data.front_mut()?.send;
         let result = self
             .data_senders
             .get_mut(&pending.binding)
             .ok_or(SendError::Unsupported)
             .and_then(|sender| {
                 if !sender.framer.is_pending() {
-                    let bytes = encode_data(sender.agreement, &pending.payload)?;
+                    let bytes = std::mem::take(&mut pending.payload).into_boxed_slice();
                     sender.framer.start(_now, bytes)?;
                 }
                 self.transport.offer_packet_authorized(
@@ -662,29 +657,17 @@ fn receive_packet(
     if receiver.binding != binding {
         return None;
     }
-    let packet = receiver.framer.receive(now, wire).ok()??;
-    let packet = receiver.agreement.decode(packet.as_ref()).ok()?;
-    let header = packet.header();
+    let image = receiver.framer.receive(now, wire).ok()??;
+    let packet = receiver.agreement.decode(image.as_ref()).ok()?;
     match binding {
-        ReceiveBinding::Data { .. } => {
-            let identity = data_record::wire_identity(packet.payload()).ok()?;
-            if header.marker != identity.final_fragment() {
-                return None;
-            }
-            let descriptor = packet
-                .extensions()
-                .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
-                .map(|ext| ext.value);
-            let mut scratch = [0; data_record::MAX_ENDPOINT_RECORD_BYTES];
-            let payload =
-                data_record::restore_endpoint_record(packet.payload(), descriptor, &mut scratch)
-                    .ok()?;
-            Some(Event::Core(QuicEvent::Data {
-                generation,
-                binding: id,
-                payload: payload.to_vec(),
-            }))
-        }
+        ReceiveBinding::Data { .. } => Some(Event::Core(QuicEvent::Data {
+            generation,
+            binding: id,
+            payload: match image {
+                crate::transport::framing::Received::Whole(bytes) => bytes.to_vec(),
+                crate::transport::framing::Received::Reassembled(bytes) => bytes.into_vec(),
+            },
+        })),
         ReceiveBinding::Media {
             ssrc, payload_type, ..
         } => Some(Event::Rtp {
@@ -696,34 +679,6 @@ fn receive_packet(
             packet: packet.into_owned(),
         }),
     }
-}
-
-fn encode_data(agreement: Agreement, record: &[u8]) -> Result<Box<[u8]>, SendError> {
-    let mut scratch = [0; data_record::MAX_RECORD_BYTES];
-    let record =
-        data_record::split_endpoint_record(record, &mut scratch).map_err(|_| SendError::Size)?;
-    let descriptor = record.descriptor.map(|value| Extension {
-        kind: ExtensionKind::DependencyDescriptor,
-        value,
-    });
-    // The edge allocates DATA packet sequence and canonical timestamp on
-    // admission. The independent unit and fragment coordinates stay in DATA.
-    let packet = FabricPacket::new(
-        Header {
-            profile: Profile::Data,
-            marker: record.identity.final_fragment(),
-            sequence: 0,
-            timestamp: 0,
-        },
-        descriptor.as_slice(),
-        record.payload,
-    )
-    .map_err(|_| SendError::Size)?;
-    let mut bytes = [0; MAX_PACKET_BYTES];
-    let len = agreement
-        .write(&packet, &mut bytes)
-        .map_err(|_| SendError::Size)?;
-    Ok(Box::from(bytes.get(..len).ok_or(SendError::Size)?))
 }
 
 fn poll_active(

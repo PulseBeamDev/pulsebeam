@@ -130,9 +130,8 @@ fn local_and_remote_channels_preserve_messages_and_close() {
         "protected channel setup peaks: {setup_peaks:?}"
     );
 
-    // A maximum DATA record with capture time, uncertainty, and opaque DD.
     let smallest = [0x11; 22];
-    let largest = support::maximum_data_record();
+    let largest = support::maximum_data_packet();
     let multi_packet = [7; 8_000];
     for payload in [&smallest[..], &largest[..], &multi_packet[..]] {
         fixture.peer_send(true, payload);

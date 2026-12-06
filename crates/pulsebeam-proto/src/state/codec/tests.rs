@@ -68,7 +68,7 @@ fn publication(revision: u64) -> ClientStateBatch {
                                         transport: Some(track_binding::Transport::SctpDataV1(
                                             SctpDataV1Parameters {
                                                 stream_id: Some(1),
-                                                version: u32::from(crate::data_endpoint::DATA_V1),
+                                                packet_format: crate::data_endpoint::FABRIC_PACKET,
                                                 channel_incarnation: 1,
                                                 delivery: DataV1Delivery::Unreliable as i32,
                                             },
@@ -200,7 +200,7 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
     }
     let fmt = SctpDataV1Parameters {
         stream_id: Some(7),
-        version: u32::from(crate::data_endpoint::DATA_V1),
+        packet_format: crate::data_endpoint::FABRIC_PACKET,
         channel_incarnation: u64::MAX,
         delivery: DataV1Delivery::Unreliable as i32,
     };
@@ -210,8 +210,14 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
     assert_eq!(decode_client(&bytes), Ok(requested));
     assert_ne!(bytes, encode_client(&publication(1)).unwrap());
     for rejected in [
-        SctpDataV1Parameters { version: 0, ..fmt },
-        SctpDataV1Parameters { version: 2, ..fmt },
+        SctpDataV1Parameters {
+            packet_format: 0,
+            ..fmt
+        },
+        SctpDataV1Parameters {
+            packet_format: 2,
+            ..fmt
+        },
         SctpDataV1Parameters {
             channel_incarnation: 0,
             ..fmt
@@ -257,7 +263,7 @@ fn data_bindings_are_scoped_to_their_carrier_and_reject_retired_sctp() {
     let binding = TrackBinding {
         transport: Some(Transport::QuicDataV1(QuicDataV1Parameters {
             binding_id: 7,
-            version: 1,
+            packet_format: crate::data_endpoint::FABRIC_PACKET,
             incarnation: 9,
             delivery: DataV1Delivery::Unreliable as i32,
             record_dd: false,
@@ -496,7 +502,7 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
     let binding = TrackBinding {
         transport: Some(track_binding::Transport::SctpDataV1(SctpDataV1Parameters {
             stream_id: Some(5),
-            version: u32::from(crate::data_endpoint::DATA_V1),
+            packet_format: crate::data_endpoint::FABRIC_PACKET,
             channel_incarnation: 9,
             delivery: DataV1Delivery::Unreliable as i32,
         })),
@@ -552,7 +558,7 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
             TrackBinding {
                 transport: Some(track_binding::Transport::SctpDataV1(SctpDataV1Parameters {
                     stream_id: Some(5),
-                    version: u32::from(crate::data_endpoint::DATA_V1),
+                    packet_format: crate::data_endpoint::FABRIC_PACKET,
                     channel_incarnation: 9,
                     delivery: delivery as i32,
                 })),
@@ -627,7 +633,7 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
     );
     let mut quic = QuicDataV1Parameters {
         binding_id: 5,
-        version: u32::from(crate::data_endpoint::DATA_V1),
+        packet_format: crate::data_endpoint::FABRIC_PACKET,
         incarnation: 9,
         delivery: DataV1Delivery::Unreliable as i32,
         record_dd: false,

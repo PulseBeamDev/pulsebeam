@@ -26,7 +26,7 @@ use crate::{
     },
     entity::{PublicationId, PublicationKey},
     participant::{
-        data_fabric::{QuicDataInput, QuicInstallation},
+        data_fabric::QuicInstallation,
         policy::{
             ExecutionFailure, ExecutionFailureKind, PublicationExecution, ResourceObservation,
         },
@@ -581,7 +581,7 @@ impl Installed {
                         association,
                         binding,
                     },
-                    QuicDataInput::Packet(&packet),
+                    &packet,
                     now,
                 )
                 .map(|unit_seq| (reference, unit_seq)),

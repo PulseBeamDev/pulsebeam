@@ -63,6 +63,7 @@
     }));
   const controlConfigurations = [];
   const payloadChannels = [];
+  let receivedDataPacket = false;
   const originalGetStats = RTCPeerConnection.prototype.getStats;
   RTCPeerConnection.prototype.getStats = () =>
     Promise.reject(new Error("connection statistics unavailable"));
@@ -72,6 +73,18 @@
     const channel = originalCreateDataChannel.apply(this, args);
     if (channel.label.startsWith("native/payload/")) {
       payloadChannels.push({ peer: this, channel });
+      channel.addEventListener("message", ({ data }) => {
+        if (!(data instanceof ArrayBuffer) || data.byteLength !== 35) return;
+        const bytes = new Uint8Array(data);
+        receivedDataPacket ||=
+          bytes[0] === 99 &&
+          bytes[1] === 1 &&
+          bytes[10] === 0 &&
+          bytes[11] === 0 &&
+          bytes[12] === 0x50 &&
+          bytes[13] === 0x44 &&
+          bytes[14] === 1;
+      });
     }
     if (channel.label === "v1/sys/signaling") {
       controlConfigurations.push({
@@ -477,6 +490,10 @@
       .subscribe();
     await warmOrdered(steadyPublisher, steadyIterator, 0);
     await sendOrdered(steadyPublisher, steadyIterator, 1);
+    assert(
+      receivedDataPacket,
+      "browser received the complete DATA FabricPacket",
+    );
     const steadyChannels = payloadChannels.filter(
       ({ channel }) => channel.readyState === "open",
     );

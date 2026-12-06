@@ -331,7 +331,7 @@ impl ShardCore {
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
         installation: crate::participant::data_fabric::QuicInstallation,
-        input: crate::participant::data_fabric::QuicDataInput<'_>,
+        packet: &pulsebeam_core::fabric::BorrowedPacket<'_>,
         now: Instant,
     ) -> Option<u64> {
         let execution = &mut self.execution;
@@ -346,7 +346,7 @@ impl ShardCore {
         );
         let position = execution
             .runtime
-            .admit_quic_data(source, publisher, installation, input, now, data_time)
+            .admit_quic_data(source, publisher, installation, packet, now, data_time)
             .ok()?;
         if let Some(admission) = position.reliable {
             let unix_now = execution.fabric_unix_time();

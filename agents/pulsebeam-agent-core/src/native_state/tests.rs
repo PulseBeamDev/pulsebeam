@@ -75,7 +75,7 @@ fn binding(stream: u32) -> wire::TrackBinding {
         transport: Some(wire::track_binding::Transport::SctpDataV1(
             wire::SctpDataV1Parameters {
                 stream_id: Some(stream),
-                version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                 channel_incarnation: u64::from(stream),
                 delivery: wire::DataV1Delivery::Reliable as i32,
             },
@@ -120,7 +120,7 @@ fn negotiated_native_profile_reuses_resource_revision_and_state_codec() {
         transport: Some(wire::track_binding::Transport::QuicDataV1(
             wire::QuicDataV1Parameters {
                 binding_id: 1,
-                version: 1,
+                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                 incarnation: 1,
                 delivery: wire::DataV1Delivery::Reliable as i32,
                 record_dd: false,

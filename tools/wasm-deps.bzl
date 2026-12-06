@@ -29,6 +29,10 @@ WASM_DEPS = {
         "@wasm_crates//:prost-types",
         "@wasm_crates//:pbjson",
         "@wasm_crates//:serde"
+    ],
+    "crates/pulsebeam-core": [
+        "@wasm_crates//:arrayvec",
+        "@wasm_crates//:thiserror"
     ]
 }
 

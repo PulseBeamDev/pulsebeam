@@ -2,7 +2,7 @@ use std::{net::IpAddr, rc::Rc, time::Duration};
 
 use anyhow::Context;
 use pulsebeam_proto::{
-    data_endpoint::DATA_V1,
+    data_endpoint::FABRIC_PACKET,
     data_record::{Header, Record},
     state::{self as wire, codec, validation},
 };
@@ -627,7 +627,7 @@ fn payload_binding(channel: u32) -> wire::TrackBinding {
         transport: Some(wire::track_binding::Transport::SctpDataV1(
             wire::SctpDataV1Parameters {
                 stream_id: Some(channel),
-                version: u32::from(DATA_V1),
+                packet_format: FABRIC_PACKET,
                 channel_incarnation: u64::from(channel),
                 delivery: wire::DataV1Delivery::Latest as i32,
             },
@@ -713,7 +713,7 @@ fn subscription(source: &Published, enabled: bool) -> wire::ResourceSpec {
     }
 }
 
-fn message(sequence: u64, payload: u8) -> Vec<u8> {
+fn data_record(sequence: u64, payload: u8) -> Vec<u8> {
     let bytes = [payload];
     let record = Record::new(
         Header {
@@ -730,6 +730,29 @@ fn message(sequence: u64, payload: u8) -> Vec<u8> {
     let mut output = vec![0; record.encoded_len()];
     record.write(&mut output).unwrap();
     output
+}
+
+fn message(sequence: u64, payload: u8) -> Vec<u8> {
+    use pulsebeam_core::fabric::{FabricPacket, Header, Profile, packet::MAX_PACKET_BYTES};
+    let packet = FabricPacket::new(
+        Header {
+            profile: Profile::Data,
+            marker: true,
+            sequence: u32::try_from(sequence).unwrap(),
+            timestamp: 0,
+        },
+        &[],
+        data_record(sequence, payload),
+    )
+    .unwrap();
+    let mut image = vec![0; MAX_PACKET_BYTES];
+    let length = agreement().write(&packet, &mut image).unwrap();
+    image.truncate(length);
+    image
+}
+
+fn agreement() -> pulsebeam_core::fabric::packet::Agreement {
+    pulsebeam_core::fabric::packet::Agreement::native_data(false)
 }
 
 async fn install_receiver(
@@ -849,7 +872,13 @@ async fn run_receiver(
     peer.desire(1, 1, Some(spec.clone()));
     let first_binding = install_receiver(&mut peer, &first, 1, 2, 1).await?;
     tx.send(PeerStep::Ready).await?;
-    assert_eq!(peer.payload(0).await?, message(1, 43));
+    assert_eq!(
+        agreement()
+            .decode(&peer.payload(0).await?)
+            .unwrap()
+            .payload(),
+        data_record(1, 43)
+    );
 
     let disabled = subscription(&first, false);
     peer.desire(1, 3, Some(disabled.clone()));
@@ -870,7 +899,13 @@ async fn run_receiver(
         first_binding.data_v1.unwrap().branch
     );
     tx.send(PeerStep::Ready).await?;
-    assert_eq!(peer.payload(1).await?, message(2, 44));
+    assert_eq!(
+        agreement()
+            .decode(&peer.payload(1).await?)
+            .unwrap()
+            .payload(),
+        data_record(2, 44)
+    );
     tx.send(PeerStep::Delivered).await?;
 
     peer.logical_when(4, |state| {
@@ -890,7 +925,13 @@ async fn run_receiver(
         resumed.data_v1.unwrap().branch
     );
     tx.send(PeerStep::Ready).await?;
-    assert_eq!(peer.payload(2).await?, message(0, 46));
+    assert_eq!(
+        agreement()
+            .decode(&peer.payload(2).await?)
+            .unwrap()
+            .payload(),
+        data_record(0, 46)
+    );
     tx.send(PeerStep::Delivered).await?;
     peer.logical_when(4, |state| {
         state.source.is_none() && state.execution.is_none()

@@ -130,7 +130,7 @@ fn message(
                 1,
                 0,
             ) => 1,
-            (Some(Shape::SctpDataV1Parameters | Shape::QuicDataV1Parameters), 2, 0)
+            (Some(Shape::SctpDataV1Parameters | Shape::QuicDataV1Parameters), 7, 0)
             | (Some(Shape::QuicRtpParameters), 2, 1) => 2,
             (Some(Shape::SctpDataV1Parameters | Shape::QuicDataV1Parameters), 3, 1)
             | (Some(Shape::QuicRtpParameters), 3, 2) => 4,

@@ -67,7 +67,7 @@ fn logical_receiver_reports_follow_the_owned_offer_not_the_publication() {
         transport: Some(wire::track_binding::Transport::SctpDataV1(
             wire::SctpDataV1Parameters {
                 stream_id: Some(9),
-                version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                 channel_incarnation: 9,
                 delivery: wire::DataV1Delivery::Reliable as i32,
             },

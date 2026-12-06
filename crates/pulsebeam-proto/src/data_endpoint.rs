@@ -6,6 +6,8 @@ use core::num::{NonZeroU16, NonZeroU64};
 use crate::data_control::{PublisherBinding, SubscriberBinding};
 
 pub const DATA_V1: u8 = 1;
+/// Native binding capability for the DATA-profile FabricPacket carrier image.
+pub const FABRIC_PACKET: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -20,13 +22,8 @@ pub struct Format {
 }
 
 impl Format {
-    /// An absent version cannot select a format, even when the payload resembles DATA_V1.
-    pub fn negotiate(version: Option<u8>, delivery: Delivery) -> Option<Self> {
-        (version == Some(DATA_V1)).then_some(Self { delivery })
-    }
-
-    pub const fn version(self) -> u8 {
-        DATA_V1
+    pub fn negotiate(packet_format: u32, delivery: Delivery) -> Option<Self> {
+        (packet_format == FABRIC_PACKET).then_some(Self { delivery })
     }
 
     pub const fn delivery(self) -> Delivery {
@@ -72,12 +69,10 @@ mod tests {
     #[test]
     fn version_is_explicit_and_acknowledgment_matches_the_full_channel_lifetime()
     -> Result<(), &'static str> {
-        assert_eq!(Format::negotiate(None, Delivery::Reliable), None);
-        assert_eq!(Format::negotiate(Some(0), Delivery::Reliable), None);
-        assert_eq!(Format::negotiate(Some(2), Delivery::Reliable), None);
-        let format =
-            Format::negotiate(Some(DATA_V1), Delivery::Reliable).ok_or("DATA_V1 must negotiate")?;
-        assert_eq!(format.version(), DATA_V1);
+        assert_eq!(Format::negotiate(0, Delivery::Reliable), None);
+        assert_eq!(Format::negotiate(2, Delivery::Reliable), None);
+        let format = Format::negotiate(FABRIC_PACKET, Delivery::Reliable)
+            .ok_or("FabricPacket must negotiate")?;
         let endpoint = Endpoint::Publisher(PublisherBinding {
             source: NonZeroU64::MIN,
         });

@@ -6,8 +6,7 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use pulsebeam_proto::{
     data_control::{PublisherBinding, SubscriberBinding},
-    data_endpoint::{Channel, DATA_V1, Format},
-    data_record::MAX_RECORD_BYTES,
+    data_endpoint::{Channel, FABRIC_PACKET, Format},
 };
 
 use super::*;
@@ -19,7 +18,7 @@ fn endpoints(delivery: Delivery) -> (Binding<u64>, Binding<u64>) {
         stream: NonZeroU16::MIN,
         incarnation: NonZeroU64::MIN,
     };
-    let format = Format::negotiate(Some(DATA_V1), delivery).unwrap();
+    let format = Format::negotiate(FABRIC_PACKET, delivery).unwrap();
     (
         Binding {
             channel,
@@ -38,7 +37,7 @@ fn endpoints(delivery: Delivery) -> (Binding<u64>, Binding<u64>) {
 }
 
 fn raw(unit: &OutgoingUnit, index: u16) -> Vec<u8> {
-    let mut bytes = vec![0; MAX_RECORD_BYTES];
+    let mut bytes = vec![0; MAX_PACKET_BYTES];
     let len = unit.write(index, &mut bytes).unwrap();
     bytes.truncate(len);
     bytes
@@ -49,19 +48,36 @@ fn descriptor_capable_receiver_preserves_sparse_metadata_and_rejects_conflicting
     let (tx, rx) = endpoints(Delivery::Unreliable);
     let mut publisher = Publisher::new(tx, None, 0).unwrap();
     let unit = publisher
-        .admit(tx, vec![9; 1025], DataSendOptions::default())
+        .admit(
+            tx,
+            vec![9; 1025],
+            DataSendOptions::default(),
+            Duration::ZERO,
+        )
         .unwrap();
     let first = raw(&unit, 0);
     let last = raw(&unit, 1);
     let descriptor = [0xc0, 0, 1];
-    let mut scratch = [0; data_record::MAX_ENDPOINT_RECORD_BYTES];
-    let extended =
-        data_record::restore_endpoint_record(&last, Some(&descriptor), &mut scratch).unwrap();
+    let packet = Agreement::native_data(false).decode(&last).unwrap();
+    let decorated = FabricPacket::new(
+        packet.header(),
+        &[Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: &descriptor,
+        }],
+        packet.payload(),
+    )
+    .unwrap();
+    let mut scratch = [0; MAX_PACKET_BYTES];
+    let len = Agreement::native_data(true)
+        .write(&decorated, &mut scratch)
+        .unwrap();
+    let extended = &scratch[..len];
     let mut legacy = Subscriber::new(rx, None).unwrap();
     let now = Duration::ZERO;
     assert!(matches!(
         legacy.offer(rx, extended, now),
-        Err(Error::Record(_))
+        Err(Error::Packet(_))
     ));
     let mut capable = Subscriber::new(rx, None).unwrap().with_record_dd(true);
     assert_eq!(capable.offer(rx, extended, now), Ok(None));
@@ -110,7 +126,7 @@ fn reliable_retry_reuses_the_initial_descriptor_bytes() {
         .unwrap()
         .with_record_dd(true);
     let admitted = capable.admit(tx, vec![0; 1024], options, now).unwrap();
-    let mut initial = vec![0; data_record::MAX_ENDPOINT_RECORD_BYTES];
+    let mut initial = vec![0; MAX_PACKET_BYTES];
     let len = capable
         .write_initial(admitted, 0, &mut initial, now)
         .unwrap();
@@ -130,10 +146,20 @@ fn late_join_suffix_never_delivers_but_a_later_complete_unit_does() {
     let mut publisher = Publisher::new(tx, None, 0).unwrap();
     let mut subscriber = Subscriber::new(rx, None).unwrap();
     let missed = publisher
-        .admit(tx, vec![7; 1_025], DataSendOptions::default())
+        .admit(
+            tx,
+            vec![7; 1_025],
+            DataSendOptions::default(),
+            Duration::ZERO,
+        )
         .unwrap();
     let current = publisher
-        .admit(tx, vec![9; 1_025], DataSendOptions::default())
+        .admit(
+            tx,
+            vec![9; 1_025],
+            DataSendOptions::default(),
+            Duration::ZERO,
+        )
         .unwrap();
     let now = Duration::ZERO;
     assert_eq!(subscriber.offer(rx, &raw(&missed, 1), now), Ok(None));
@@ -189,7 +215,12 @@ fn reliable_assembly_requires_the_bound_expectation_in_either_order() {
     let (_, rx) = endpoints(Delivery::Reliable);
     let mut publisher = Publisher::new(tx, None, 0).unwrap();
     let outgoing = publisher
-        .admit(tx, vec![9; 1_025], DataSendOptions::default())
+        .admit(
+            tx,
+            vec![9; 1_025],
+            DataSendOptions::default(),
+            Duration::ZERO,
+        )
         .unwrap();
     let expected = expectation(outgoing.unit_seq(), 2);
     let now = Duration::ZERO;
@@ -349,7 +380,12 @@ fn reliable_partial_payload_credit_includes_reserved_descriptors() {
     let now = Duration::ZERO;
     for index in 0..=accepted {
         let outgoing = sender
-            .admit(tx, vec![0; unit_bytes], DataSendOptions::default())
+            .admit(
+                tx,
+                vec![0; unit_bytes],
+                DataSendOptions::default(),
+                Duration::ZERO,
+            )
             .unwrap();
         let expected = expectation(outgoing.unit_seq(), u32::from(count));
         let first = raw(&outgoing, 0);
@@ -363,7 +399,12 @@ fn reliable_partial_payload_credit_includes_reserved_descriptors() {
             receiver.expire(LIFETIME);
             assert_eq!(receiver.bytes, 0);
             let fresh = sender
-                .admit(tx, vec![0; unit_bytes], DataSendOptions::default())
+                .admit(
+                    tx,
+                    vec![0; unit_bytes],
+                    DataSendOptions::default(),
+                    Duration::ZERO,
+                )
                 .unwrap();
             assert_eq!(receiver.offer(rx, &raw(&fresh, 0), LIFETIME), Ok(None));
             assert_eq!(receiver.bytes, reservation);
@@ -377,7 +418,7 @@ fn reliable_receipt_retries_only_after_assembly_and_stops_at_exact_ack_or_deadli
     let (_, rx) = endpoints(Delivery::Reliable);
     let mut publisher = Publisher::new(tx, None, 0).unwrap();
     let outgoing = publisher
-        .admit(tx, vec![7], DataSendOptions::default())
+        .admit(tx, vec![7], DataSendOptions::default(), Duration::ZERO)
         .unwrap();
     let expected = expectation(0, 1);
     let now = Duration::ZERO;
@@ -441,7 +482,7 @@ fn pending_receipts_take_bounded_credit_even_after_unit_window_advances() {
     for seq in (0..u64::try_from(UNIT_LIMIT).unwrap()).map(|index| index * WINDOW) {
         let mut publisher = Publisher::new(tx, None, seq).unwrap();
         let outgoing = publisher
-            .admit(tx, vec![7], DataSendOptions::default())
+            .admit(tx, vec![7], DataSendOptions::default(), Duration::ZERO)
             .unwrap();
         assert_eq!(subscriber.expect(rx, expectation(seq, 1), now), Ok(None));
         assert!(
@@ -492,7 +533,7 @@ fn reliable_publisher_retries_identical_first_record_until_bound_admission() {
             .unwrap();
         assert_eq!(publisher.next_action(now), Ok(None));
         assert_eq!(outgoing.fragment_count, 2);
-        let mut original = vec![0; MAX_RECORD_BYTES];
+        let mut original = vec![0; MAX_PACKET_BYTES];
         let len = publisher
             .write_initial(outgoing, 0, &mut original, now)
             .unwrap();
@@ -577,7 +618,7 @@ fn publisher_terminal_reports_are_per_branch_and_do_not_retain_payloads() {
         Ok(Some(AdmissionAction::Unconfirmed { unit_seq: 0 }))
     );
     assert_eq!(
-        publisher.write_initial(admitted, 0, &mut [0; MAX_RECORD_BYTES], LIFETIME),
+        publisher.write_initial(admitted, 0, &mut [0; MAX_PACKET_BYTES], LIFETIME),
         Err(Error::Retired)
     );
     let notice = PublisherDelivery {
@@ -662,11 +703,11 @@ fn publisher_original_lookup_is_exact_and_does_not_renew_the_retention_window() 
         fragment_index: Some(index),
         request_id: 1,
     };
-    let mut original = [0; MAX_RECORD_BYTES];
+    let mut original = [0; MAX_PACKET_BYTES];
     let expected = publisher
         .write_initial(admitted, 1, &mut original, Duration::ZERO)
         .unwrap();
-    let mut result = [0; MAX_RECORD_BYTES];
+    let mut result = [0; MAX_PACKET_BYTES];
     let before_expiry = LIFETIME.saturating_sub(Duration::from_millis(1));
     assert_eq!(
         publisher.write_original(rx, request(0, 1, 1), &mut result, before_expiry),
@@ -804,7 +845,12 @@ fn bounded_incomplete_units_expire_and_a_conflict_is_terminal() {
     let mut subscriber = Subscriber::new(rx, None).unwrap();
     let mut make = || {
         publisher
-            .admit(tx, vec![5; 1_025], DataSendOptions::default())
+            .admit(
+                tx,
+                vec![5; 1_025],
+                DataSendOptions::default(),
+                Duration::ZERO,
+            )
             .unwrap()
     };
     let now = Duration::ZERO;
@@ -855,7 +901,7 @@ fn capture_clock_and_sequence_exhaustion_fail_without_changing_unit_identity() {
         }),
     };
     assert!(matches!(
-        publisher.admit(tx, vec![], missing),
+        publisher.admit(tx, vec![], missing, Duration::ZERO),
         Err(Error::Record(data_record::Error::Clock))
     ));
     let capture = CaptureTimestamp {
@@ -871,6 +917,7 @@ fn capture_clock_and_sequence_exhaustion_fail_without_changing_unit_identity() {
                 captured_at: Some(capture.clone()),
                 fragment_descriptors: None,
             },
+            Duration::ZERO,
         )
         .unwrap();
     assert_eq!(unit.count(), 1);
@@ -884,7 +931,7 @@ fn capture_clock_and_sequence_exhaustion_fail_without_changing_unit_identity() {
         }))
     );
     assert!(matches!(
-        publisher.admit(tx, vec![], DataSendOptions::default()),
+        publisher.admit(tx, vec![], DataSendOptions::default(), Duration::ZERO),
         Err(Error::Exhausted)
     ));
 }

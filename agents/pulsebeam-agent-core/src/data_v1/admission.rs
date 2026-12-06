@@ -131,7 +131,7 @@ impl<A: Copy + Eq> ReliablePublisher<A> {
             .now
             .checked_add(DELIVERY_LIFETIME)
             .ok_or(Error::Capacity)?;
-        let unit = self.publisher.admit(binding, bytes, options)?;
+        let unit = self.publisher.admit(binding, bytes, options, self.now)?;
         let admitted = AdmittedUnit {
             unit_seq: unit.unit_seq(),
             fragment_count: unit.count(),
@@ -259,7 +259,7 @@ impl<A: Copy + Eq> ReliablePublisher<A> {
         else {
             return Ok(None);
         };
-        let mut record = vec![0; super::record_capacity(self.publisher.record_dd)];
+        let mut record = vec![0; super::packet_capacity(self.publisher.record_dd)];
         let len = entry.unit.write(0, &mut record)?;
         record.truncate(len);
         entry.retry_at = Some(self.now.saturating_add(CONTROL_RETRY));

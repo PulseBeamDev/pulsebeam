@@ -13,18 +13,22 @@
     )
 )]
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod auth;
 pub mod dd;
 pub mod fabric;
 pub mod framing;
 pub mod h264;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod identity;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod net;
 pub mod rtp_serial;
 pub mod simulcast;
 pub mod vla;
 
 pub mod prelude {
+    #[cfg(not(target_arch = "wasm32"))]
     pub use super::net::AsyncHttpClient;
     pub use super::simulcast::LayerQuality;
 }

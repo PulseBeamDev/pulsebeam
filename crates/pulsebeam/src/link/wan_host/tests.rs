@@ -56,7 +56,7 @@ fn cross_stock_sctp(leg: StockSctpLeg, bytes: &[u8]) -> anyhow::Result<Vec<u8>> 
                 {
                     assert_eq!(received, channel);
                     let DataMessage::Binary(bytes) = message else {
-                        anyhow::bail!("expected a binary DATA v1 record")
+                        anyhow::bail!("expected a binary DATA packet")
                     };
                     return Ok(bytes.to_vec());
                 }
@@ -70,7 +70,7 @@ fn cross_stock_sctp(leg: StockSctpLeg, bytes: &[u8]) -> anyhow::Result<Vec<u8>> 
                     channel,
                     DataMessage::Binary(bytes::Bytes::copy_from_slice(bytes)),
                 )
-                .map_err(|error| anyhow::anyhow!("send stock SCTP record: {error:?}"))?;
+                .map_err(|error| anyhow::anyhow!("send stock SCTP packet: {error:?}"))?;
             loop {
                 if let FixtureDataEvent::PeerMessage { binary, payload } = fixture.next_data_event()
                 {
@@ -1254,11 +1254,12 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     let repaired = child.accept_image(image).unwrap();
     assert!(repaired.same_content(&original));
     let output = reconstruct_dd_fixture(&repaired, Some(fragment));
-    assert_eq!(output, raw);
+    assert_eq!(output, reconstruct_dd_fixture(&original, None));
+    assert_eq!(output.get(12..), raw.get(12..));
     #[cfg(feature = "transport-conformance")]
     assert_eq!(
         cross_stock_sctp(StockSctpLeg::Egress, &output).unwrap(),
-        raw
+        output
     );
 
     let fresh = live

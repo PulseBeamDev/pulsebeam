@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(bytes, expected);
         let decoded = agreement.decode(bytes).unwrap();
         assert_eq!(
-            Record::decode_without_descriptor(decoded.payload(), Some(clock)).unwrap(),
+            Record::decode(decoded.payload(), Some(clock)).unwrap(),
             record
         );
         assert!(decoded.same_content(&packet.arrival_view(packet.remaining_hops()).unwrap()));

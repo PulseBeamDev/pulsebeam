@@ -216,7 +216,7 @@ fn declaration() -> wire::ResourceSpec {
                         transport: Some(wire::track_binding::Transport::SctpDataV1(
                             wire::SctpDataV1Parameters {
                                 stream_id: Some(1),
-                                version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+                                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                                 channel_incarnation: 1,
                                 delivery: wire::DataV1Delivery::Latest as i32,
                             },
@@ -359,7 +359,7 @@ fn data_v1_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation()
     };
     let parameters = wire::SctpDataV1Parameters {
         stream_id: Some(1),
-        version: u32::from(pulsebeam_proto::data_endpoint::DATA_V1),
+        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
         channel_incarnation: 7,
         delivery: wire::DataV1Delivery::Latest as i32,
     };

@@ -6,6 +6,10 @@
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::{num::NonZeroU64, time::Duration};
 
+use pulsebeam_core::fabric::{
+    Extension, ExtensionKind, FabricPacket, Header as PacketHeader, Profile, WireError,
+    packet::{Agreement, BASE_BYTES, MAX_PACKET_BYTES},
+};
 use pulsebeam_proto::{
     data_control::{
         self, Record as _, SubscriberBinding, SubscriberControl, SubscriberObservation,
@@ -38,6 +42,7 @@ const REPAIR_SPACING: Duration = Duration::from_millis(10);
 pub enum Error {
     Binding,
     Record(data_record::Error),
+    Packet(WireError),
     Control(data_control::Error),
     Exhausted,
     Retired,
@@ -94,6 +99,7 @@ pub struct Publisher<A> {
     binding: Binding<A>,
     record_dd: bool,
     next: Option<u64>,
+    next_packet: u32,
     clock: Option<CaptureClock>,
 }
 
@@ -121,6 +127,7 @@ impl<A: Copy + Eq> Publisher<A> {
             binding,
             record_dd: false,
             next: Some(first),
+            next_packet: 0,
             clock,
         })
     }
@@ -137,6 +144,7 @@ impl<A: Copy + Eq> Publisher<A> {
         binding: Binding<A>,
         bytes: Vec<u8>,
         options: DataSendOptions,
+        now: Duration,
     ) -> Result<OutgoingUnit, Error> {
         if binding != self.binding {
             return Err(Error::Binding);
@@ -150,9 +158,19 @@ impl<A: Copy + Eq> Publisher<A> {
         )?;
         let descriptors = options.fragment_descriptors.unwrap_or_default();
         self.next = seq.checked_add(1);
+        let first_packet = self.next_packet;
+        self.next_packet = first_packet.wrapping_add(u32::from(count));
+        let rate = u64::from(Profile::Data.clock_rate());
+        let ticks = now
+            .as_secs()
+            .wrapping_mul(rate)
+            .wrapping_add(u64::from(now.subsec_nanos()).saturating_mul(rate) / 1_000_000_000);
+        let [a, b, c, d, ..] = ticks.to_le_bytes();
         Ok(OutgoingUnit {
             seq,
             count,
+            first_packet,
+            timestamp: u32::from_le_bytes([a, b, c, d]),
             bytes,
             captured_at: options.captured_at,
             descriptors,
@@ -163,6 +181,8 @@ impl<A: Copy + Eq> Publisher<A> {
 pub struct OutgoingUnit {
     seq: u64,
     count: u16,
+    first_packet: u32,
+    timestamp: u32,
     bytes: Vec<u8>,
     captured_at: Option<CaptureTimestamp>,
     descriptors: Vec<DataFragmentDescriptor>,
@@ -197,7 +217,7 @@ impl OutgoingUnit {
             nanos: value.nanos,
             uncertainty_ns: value.uncertainty_ns,
         });
-        Record::new(
+        let record = Record::new(
             Header {
                 unit_seq: self.seq,
                 index,
@@ -208,18 +228,32 @@ impl OutgoingUnit {
             bytes,
             capture.map(|value| value.clock),
         )
-        .and_then(|record| {
-            let descriptor = self
-                .descriptors
-                .binary_search_by_key(&index, |entry| entry.fragment_index)
-                .ok()
-                .and_then(|slot| self.descriptors.get(slot));
-            match descriptor {
-                Some(entry) => record.with_dependency_descriptor(&entry.bytes)?.write(out),
-                None => record.write(out),
-            }
-        })
-        .map_err(Error::Record)
+        .map_err(Error::Record)?;
+        let descriptor = self
+            .descriptors
+            .binary_search_by_key(&index, |entry| entry.fragment_index)
+            .ok()
+            .and_then(|slot| self.descriptors.get(slot))
+            .map(|entry| Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value: &entry.bytes,
+            });
+        let mut payload = [0; data_record::MAX_RECORD_BYTES];
+        let len = record.write(&mut payload).map_err(Error::Record)?;
+        let packet = FabricPacket::new(
+            PacketHeader {
+                profile: Profile::Data,
+                sequence: self.first_packet.wrapping_add(u32::from(index)),
+                timestamp: self.timestamp,
+                marker: record.final_fragment(),
+            },
+            descriptor.as_slice(),
+            payload.get(..len).ok_or(Error::Capacity)?,
+        )
+        .map_err(Error::Packet)?;
+        Agreement::native_data(descriptor.is_some())
+            .write(&packet, out)
+            .map_err(Error::Packet)
     }
 }
 
@@ -239,11 +273,11 @@ fn descriptor_budget(record_dd: bool, count: u16) -> usize {
     }
 }
 
-fn record_capacity(record_dd: bool) -> usize {
+fn packet_capacity(record_dd: bool) -> usize {
     if record_dd {
-        data_record::MAX_ENDPOINT_RECORD_BYTES
+        MAX_PACKET_BYTES
     } else {
-        data_record::MAX_RECORD_BYTES
+        BASE_BYTES + data_record::MAX_RECORD_BYTES
     }
 }
 
@@ -575,12 +609,13 @@ impl<A: Copy + Eq> Subscriber<A> {
             return Err(Error::Binding);
         }
         let clock = bound_clock(self.clock.as_ref());
-        let record = if self.record_dd {
-            Record::decode(raw, clock)
-        } else {
-            Record::decode_without_descriptor(raw, clock)
+        let packet = Agreement::native_data(self.record_dd)
+            .decode(raw)
+            .map_err(Error::Packet)?;
+        let record = Record::decode(packet.payload(), clock).map_err(Error::Record)?;
+        if packet.header().marker != record.final_fragment() {
+            return Err(Error::Conflict);
         }
-        .map_err(Error::Record)?;
         let header = record.header();
         let seq = header.unit_seq;
         let index = header.index;
@@ -594,7 +629,10 @@ impl<A: Copy + Eq> Subscriber<A> {
                 .map(|capture| (capture.nanos, capture.uncertainty_ns)),
         };
         let fragment = record.bytes();
-        let descriptor = record.dependency_descriptor();
+        let descriptor = packet
+            .extensions()
+            .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
+            .map(|ext| ext.value);
         let reserved_bytes = shape
             .len
             .checked_add(descriptor_budget(self.record_dd, count))

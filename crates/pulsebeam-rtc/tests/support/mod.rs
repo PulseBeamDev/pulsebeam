@@ -3009,16 +3009,18 @@ fn mono_opus() -> SdpAudioFormat {
     format
 }
 
-pub fn maximum_data_record() -> [u8; 1_155] {
-    let mut record = [0; 1_155];
-    record[..22].copy_from_slice(&[
-        0x50, 0x44, 1, 7, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 4, 0, 0, 0, 4, 0,
+pub fn maximum_data_packet() -> [u8; 1_186] {
+    let mut image = [0; 1_186];
+    image[..14].copy_from_slice(&[99, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 116, 2, 96]);
+    image[14..110].fill(0xc0);
+    image[110..112].copy_from_slice(&[3, 16]);
+    image[112..128].fill(0x24);
+    image[128..150].copy_from_slice(&[
+        0x50, 0x44, 1, 3, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 4, 0, 0, 0, 4, 0,
     ]);
-    record[22..30].copy_from_slice(&(-50_i64).to_be_bytes());
-    record[34] = 96;
-    record[35..131].fill(0xc0);
-    record[131..].fill(0xa3);
-    record
+    image[150..158].copy_from_slice(&(-50_i64).to_be_bytes());
+    image[162..].fill(0xa3);
+    image
 }
 
 pub fn stock_opus_packet() -> Vec<u8> {

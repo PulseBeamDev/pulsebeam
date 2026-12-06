@@ -794,7 +794,7 @@ fn quic_data_proposal(delivery: DataV1Delivery) -> Result<Vec<u8>> {
                         transport: Some(wire::track_binding::Transport::QuicDataV1(
                             wire::QuicDataV1Parameters {
                                 binding_id: 1,
-                                version: 1,
+                                packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                                 incarnation: 1,
                                 delivery: delivery as i32,
                                 record_dd: false,
@@ -920,7 +920,8 @@ async fn prepare_subscription(
                                     transport: Some(wire::track_binding::Transport::QuicDataV1(
                                         wire::QuicDataV1Parameters {
                                             binding_id: 2,
-                                            version: 1,
+                                            packet_format:
+                                                pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                                             incarnation: 1,
                                             delivery: delivery as i32,
                                             record_dd: false,
@@ -1697,29 +1698,28 @@ async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str
     });
     let continuations = Rc::new(Cell::new(0_u32));
     let seen = continuations.clone();
-    let mut agent =
-        sim_quic_agent_with_placement(address, edge.ip(), token, move |request| {
-            let seen = seen.clone();
-            async move {
-                if request.method != pulsebeam_agent_core::HttpMethod::Post {
-                    return sim_placement(request).await;
-                }
-                let inputs: native_quic::Create = serde_json::from_slice(&request.body).ok()?;
-                let mut response = sim_placement(request).await?;
-                if response.status != 201 {
-                    return Some(response);
-                }
-                if inputs.successor_receipt.is_some() {
-                    seen.set(seen.get().saturating_add(1));
-                } else {
-                    let mut bootstrap: native_quic::Bootstrap =
-                        serde_json::from_slice(&response.body).ok()?;
-                    bootstrap.endpoints = vec![proxy_address];
-                    response.body = serde_json::to_vec(&bootstrap).ok()?;
-                }
-                Some(response)
+    let mut agent = sim_quic_agent_with_placement(address, edge.ip(), token, move |request| {
+        let seen = seen.clone();
+        async move {
+            if request.method != pulsebeam_agent_core::HttpMethod::Post {
+                return sim_placement(request).await;
             }
-        })?;
+            let inputs: native_quic::Create = serde_json::from_slice(&request.body).ok()?;
+            let mut response = sim_placement(request).await?;
+            if response.status != 201 {
+                return Some(response);
+            }
+            if inputs.successor_receipt.is_some() {
+                seen.set(seen.get().saturating_add(1));
+            } else {
+                let mut bootstrap: native_quic::Bootstrap =
+                    serde_json::from_slice(&response.body).ok()?;
+                bootstrap.endpoints = vec![proxy_address];
+                response.body = serde_json::to_vec(&bootstrap).ok()?;
+            }
+            Some(response)
+        }
+    })?;
     agent.command(AgentCommand::ReplaceDesired(DesiredState {
         revision: 1,
         publications: vec![PublicationIntent {

@@ -1,8 +1,7 @@
 //! PRODUCTION WIRE CONTRACT — EDIT WITH EXTREME CARE. Changes can break deployed clients, mixed-version nodes, and production traffic. Require compatibility review and wire-vector tests.
 //!
-//! [FabricPacket #275 §5.4][rfc]: authenticated binary SCTP messages map 1:1
-//! to logical DATA packets. The WAN projection carries optional DATA v1 DD
-//! as a packet extension rather than in the payload. The Fabric sequence is
+//! [FabricPacket #275 §5.4][rfc]: Native DATA uses the same logical packet
+//! on SCTP and QUIC. The Fabric sequence is
 //! assigned on first fragment admission. Every fragment of a unit keeps the
 //! first admitted 90 kHz time; M marks only the final fragment. Unit identity
 //! and capture metadata remain in the record and do not qualify ACT.
@@ -17,7 +16,8 @@ use pulsebeam_clock::{
     time::{ClockRate, GlobalDuration, MonotonicTime, SourceTime},
 };
 use pulsebeam_core::fabric::{
-    BorrowedPacket, Extension, ExtensionKind, FabricPacket, Header, Profile, WireError,
+    BorrowedPacket, ExtensionKind, FabricPacket, Profile, WireError,
+    packet::{Agreement, MAX_PACKET_BYTES},
 };
 use pulsebeam_proto::{
     data_control::{OriginalDemand, PublisherBinding, SourceUnit},
@@ -313,7 +313,11 @@ impl Output {
             .map(|(id, epoch)| Clock { id, epoch: *epoch });
         let _record =
             project_sctp_record(&packet, clock, repair).map_err(|_| WriteError::Projection)?;
-        let bytes = packet.payload();
+        let mut image = [0; MAX_PACKET_BYTES];
+        let size = Agreement::native_data(false)
+            .write(&packet, &mut image)
+            .map_err(|_| WriteError::Projection)?;
+        let bytes = image.get(..size).ok_or(WriteError::Projection)?;
         transport
             .write_installed_binary(self.installation, bytes)
             .map_err(WriteError::Sctp)?;
@@ -324,7 +328,7 @@ impl Output {
                 self.source.get(),
                 header.unit_seq,
                 header.index,
-                bytes,
+                packet.payload(),
                 false,
             );
         }
@@ -521,11 +525,11 @@ impl<I: Copy + Eq> PublisherSource<I> {
     fn admit(
         &mut self,
         fanout: &mut SourceFanout,
-        input: DataIngress<'_>,
+        packet: &BorrowedPacket<'_>,
         now: Instant,
         time: DataTime,
     ) -> Result<super::event::FabricDataPosition<I>, Error> {
-        let admission = self.ledger.admit_input(fanout, input, now, time)?;
+        let admission = self.ledger.admit_packet(fanout, packet, now, time)?;
         Ok(super::event::FabricDataPosition {
             source: self.source,
             installation: self.installation,
@@ -553,15 +557,17 @@ impl PublisherSource {
         now: Instant,
         time: DataTime,
     ) -> Result<super::event::FabricDataPosition, Error> {
-        // Protected DATA DD is not qualified for this SCTP binding.
-        let position = self.admit(fanout, DataIngress::Endpoint(bytes, false), now, time)?;
+        let packet = Agreement::native_data(false)
+            .decode(bytes)
+            .map_err(Error::Fabric)?;
+        let position = self.admit(fanout, &packet, now, time)?;
         #[cfg(feature = "sim")]
         if let (Some(endpoint), Some(admission)) = (self.reliable_endpoint, position.reliable) {
             crate::sim_metrics::record_wan_data_sctp(
                 endpoint.source.get(),
                 admission.unit.unit_seq,
                 admission.fragment_index,
-                bytes,
+                packet.payload(),
                 true,
             );
         }
@@ -573,28 +579,12 @@ impl PublisherSource<QuicInstallation> {
     pub(crate) fn publish_quic(
         &mut self,
         fanout: &mut SourceFanout,
-        input: QuicDataInput<'_>,
+        packet: &BorrowedPacket<'_>,
         now: Instant,
         time: DataTime,
     ) -> Result<super::event::FabricDataPosition<QuicInstallation>, Error> {
-        let input = match input {
-            #[cfg(test)]
-            QuicDataInput::Record(bytes) => DataIngress::Endpoint(bytes, false),
-            QuicDataInput::Packet(packet) => DataIngress::Canonical(packet),
-        };
-        self.admit(fanout, input, now, time)
+        self.admit(fanout, packet, now, time)
     }
-}
-
-pub(crate) enum QuicDataInput<'a> {
-    #[cfg(test)]
-    Record(&'a [u8]),
-    Packet(&'a BorrowedPacket<'a>),
-}
-
-enum DataIngress<'a> {
-    Endpoint(&'a [u8], bool),
-    Canonical(&'a BorrowedPacket<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -965,27 +955,10 @@ impl Source {
         true
     }
 
-    #[cfg(test)]
-    fn admit_record<'a>(
+    fn admit_packet<'a>(
         &mut self,
         fanout: &'a mut SourceFanout,
-        bytes: &[u8],
-        now: Instant,
-        time: DataTime,
-        allow_descriptor: bool,
-    ) -> Result<Admission<'a>, Error> {
-        self.admit_input(
-            fanout,
-            DataIngress::Endpoint(bytes, allow_descriptor),
-            now,
-            time,
-        )
-    }
-
-    fn admit_input<'a>(
-        &mut self,
-        fanout: &'a mut SourceFanout,
-        input: DataIngress<'_>,
+        packet: &BorrowedPacket<'_>,
         now: Instant,
         time: DataTime,
     ) -> Result<Admission<'a>, Error> {
@@ -996,47 +969,14 @@ impl Source {
             .clock
             .as_ref()
             .map(|(id, epoch)| Clock { id, epoch: *epoch });
-        let mut projected;
-        let (record, payload, extensions) = match input {
-            DataIngress::Canonical(packet) => {
-                let record = project_record(packet, clock, None)?;
-                (
-                    record,
-                    packet.payload(),
-                    packet.extensions().collect::<arrayvec::ArrayVec<_, 2>>(),
-                )
-            }
-            DataIngress::Endpoint(bytes, allow_descriptor) => {
-                let record = if allow_descriptor {
-                    Record::decode(bytes, clock)
-                } else {
-                    Record::decode_without_descriptor(bytes, clock)
-                }
-                .map_err(Error::Record)?;
-                let mut extensions = arrayvec::ArrayVec::new();
-                let payload = if let Some(value) = record.dependency_descriptor() {
-                    extensions.push(Extension {
-                        kind: ExtensionKind::DependencyDescriptor,
-                        value,
-                    });
-                    projected = [0; data_record::MAX_RECORD_BYTES];
-                    let len = record
-                        .without_dependency_descriptor()
-                        .write(&mut projected)
-                        .map_err(Error::Record)?;
-                    projected.get(..len).ok_or(Error::Projection)?
-                } else {
-                    bytes
-                };
-                (record, payload, extensions)
-            }
-        };
+        let record = project_record(packet, clock, None)?;
+        let payload = packet.payload();
+        let image_extensions = || packet.extensions();
         let header = record.header();
         let shape = UnitShape::from(header);
         let capture = header
             .capture
             .and_then(|capture| Some((capture.nanos, capture.uncertainty_ns?)));
-        let marker = record.final_fragment();
         let unit_id = header.unit_seq;
         let fragment_index = header.index;
         let index = usize::from(fragment_index);
@@ -1054,9 +994,7 @@ impl Source {
             Slot::Open(unit) if unit.id == unit_id => {
                 if let Some(sequence) = unit.fragments.get(index).and_then(Option::as_ref) {
                     let packet = fanout.endpoint_data(*sequence).ok_or(Error::Sequence)?;
-                    if packet.payload() != payload
-                        || !packet.extensions().eq(extensions.iter().copied())
-                    {
+                    if packet.payload() != payload || !packet.extensions().eq(image_extensions()) {
                         self.fenced = true;
                         return Err(Error::SourceConflict);
                     }
@@ -1092,13 +1030,12 @@ impl Source {
         } else {
             0
         };
-        let extension_header = if extensions.iter().any(|ext| ext.value.len() > 16) {
+        let extension_header = if image_extensions().any(|ext| ext.value.len() > 16) {
             2
         } else {
             1
         };
-        let fragment_charge = extensions
-            .iter()
+        let fragment_charge = image_extensions()
             .fold(payload.len(), |charge, ext| {
                 charge
                     .saturating_add(extension_header)
@@ -1123,17 +1060,10 @@ impl Source {
         let sequence = self.next_sequence;
         let next_sequence = sequence.checked_add(1).ok_or(Error::Sequence)?;
         let expires = now.checked_add(LIFETIME).ok_or(Error::Sequence)?;
-        let packet = FabricPacket::new(
-            Header {
-                profile: Profile::Data,
-                sequence: low32(sequence),
-                timestamp,
-                marker,
-            },
-            &extensions,
-            Box::from(payload),
-        )
-        .map_err(Error::Fabric)?;
+        let packet = packet
+            .clone()
+            .with_position(low32(sequence), timestamp)
+            .into_owned();
 
         for old in old_floor..new_floor {
             let slot = slot_index(old)?;
@@ -1267,8 +1197,6 @@ fn low32(value: u64) -> u32 {
     u32::from_le_bytes([a, b, c, d])
 }
 
-/// Strip precisely the canonical envelope. Authorization and last-handoff
-/// binding checks belong to the destination owner before SCTP enqueue.
 #[cfg(test)]
 pub(super) fn project<'a>(
     packet: &'a FabricPacket<impl AsRef<[u8]>, impl AsRef<[u8]>>,
@@ -1285,13 +1213,13 @@ fn packet_descriptor<P: AsRef<[u8]>, E: AsRef<[u8]>>(packet: &FabricPacket<P, E>
         .map(|ext| ext.value)
 }
 
-pub(crate) fn project_sctp_record<'data, 'clock>(
+fn project_sctp_record<'data, 'clock>(
     packet: &'data FabricPacket<impl AsRef<[u8]>, impl AsRef<[u8]>>,
     clock: Option<Clock<'clock>>,
     repair: Option<crate::route::fabric::local::RepairFragment>,
 ) -> Result<Record<'data, 'clock>, Error> {
     let record = project_record(packet, clock, repair)?;
-    if record.dependency_descriptor().is_some() {
+    if packet_descriptor(packet).is_some() {
         return Err(Error::Projection);
     }
     Ok(record)
@@ -1306,8 +1234,7 @@ pub(crate) fn project_record<'data, 'clock>(
     if header.profile != Profile::Data {
         return Err(Error::Projection);
     }
-    let record =
-        Record::decode_without_descriptor(packet.payload(), clock).map_err(Error::Record)?;
+    let record = Record::decode(packet.payload(), clock).map_err(Error::Record)?;
     if header.marker != record.final_fragment()
         || repair.is_some_and(|repair| {
             repair.unit_seq != record.header().unit_seq || repair.index != record.header().index
@@ -1315,17 +1242,12 @@ pub(crate) fn project_record<'data, 'clock>(
     {
         return Err(Error::Projection);
     }
-    match packet_descriptor(packet) {
-        None => Ok(record),
-        Some(value) => record
-            .with_dependency_descriptor(value)
-            .map_err(Error::Record),
-    }
+    Ok(record)
 }
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{R4, r3_record};
+pub(crate) use tests::{R4, data_image, r3_record};
 #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
 pub(crate) use tests::{admit_dd_fixture, maximum_dd_bytes, reconstruct_dd_fixture};

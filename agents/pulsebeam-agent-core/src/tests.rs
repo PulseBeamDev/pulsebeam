@@ -104,6 +104,39 @@ fn quic_bootstrap(id: &str, port: u16) -> HttpResponse {
     }
 }
 
+fn encode_data_packet(record: pulsebeam_proto::data_record::Record<'_, '_>) -> Vec<u8> {
+    use pulsebeam_core::fabric::{
+        FabricPacket, Header, Profile,
+        packet::{Agreement, MAX_PACKET_BYTES},
+    };
+    let mut payload = vec![0; record.encoded_len()];
+    record.write(&mut payload).unwrap();
+    let packet = FabricPacket::new(
+        Header {
+            profile: Profile::Data,
+            sequence: 0,
+            timestamp: 0,
+            marker: record.final_fragment(),
+        },
+        &[],
+        payload,
+    )
+    .unwrap();
+    let mut bytes = vec![0; MAX_PACKET_BYTES];
+    let size = Agreement::native_data(false)
+        .write(&packet, &mut bytes)
+        .unwrap();
+    bytes.truncate(size);
+    bytes
+}
+
+fn decode_data_payload(bytes: &[u8]) -> pulsebeam_proto::data_record::Record<'_, 'static> {
+    let packet = pulsebeam_core::fabric::packet::Agreement::native_data(true)
+        .decode(bytes)
+        .unwrap();
+    pulsebeam_proto::data_record::Record::decode(packet.into_payload(), None).unwrap()
+}
+
 #[test]
 fn quic_bootstrap_fences_late_http_and_transport_outcomes() {
     use pulsebeam_proto::state;
@@ -703,8 +736,7 @@ fn data_record_input(
         None,
     )
     .unwrap();
-    let mut payload = vec![0; record.encoded_len()];
-    record.write(&mut payload).unwrap();
+    let payload = encode_data_packet(record);
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
@@ -1148,7 +1180,7 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
             .unwrap();
         let (_, output, payload) = next_data_record(&mut agent);
         assert_eq!(output, accepted.channel);
-        let record = pulsebeam_proto::data_record::Record::decode(&payload, None).unwrap();
+        let record = decode_data_payload(&payload);
         assert_eq!(record.bytes(), b"still accepted");
     }
 }

@@ -13,6 +13,8 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.tom
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
+_WIRE_DEPS = ["//crates/pulsebeam-core:agent-core-wire", "//crates/pulsebeam-proto:pulsebeam-proto-json"]
+
 rust_library(
     name = "pulsebeam-agent-core",
     crate_root = "src/lib.rs",
@@ -23,7 +25,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-proto:pulsebeam-proto-json"],
+    deps = all_crate_deps(normal = True) + _WIRE_DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -38,7 +40,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-proto:pulsebeam-proto-json"],
+    deps = all_crate_deps(normal = True) + _WIRE_DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -62,7 +64,7 @@ rust_shared_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-proto:pulsebeam-proto-json"],
+    deps = all_crate_deps(normal = True) + _WIRE_DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
