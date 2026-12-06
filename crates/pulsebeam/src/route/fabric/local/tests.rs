@@ -2314,6 +2314,7 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
         .unwrap();
         let work = LiveWork::new(position, position, now, packet.remaining_hops()).unwrap();
         let transit = Transit {
+            interests_through: None,
             work,
             packet: packet.arrival_view(packet.remaining_hops()).unwrap(),
             projection: excluded.then_some(proof),

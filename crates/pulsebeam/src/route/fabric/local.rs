@@ -381,6 +381,7 @@ pub struct SourceFanout {
     retired_before: u64,
     branches: IndexMap<FabricBranchHandle, Branch>,
     last_branch: u64,
+    publisher_interests_through: u64,
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
     media_identity: Option<Box<MediaIdentity>>,
@@ -664,6 +665,7 @@ impl LiveWork {
 }
 
 pub(crate) struct Transit<'a> {
+    pub(crate) interests_through: Option<u64>,
     pub(crate) sender_ntp: Option<u64>,
     pub work: LiveWork,
     pub packet: PacketView<'a>,
@@ -724,6 +726,7 @@ impl SourceFanout {
             media_identity: None,
             branches: IndexMap::new(),
             last_branch: 0,
+            publisher_interests_through: 0,
             fenced: false,
             evidence: emission.selects_dd_encoding().then(Box::default),
         }
@@ -822,6 +825,10 @@ impl SourceFanout {
             },
         );
         Some(handle)
+    }
+
+    pub(crate) fn advance_publisher_interests(&mut self, through: u64) {
+        self.publisher_interests_through = self.publisher_interests_through.max(through);
     }
 
     pub(crate) fn set_branch_interest_start(&mut self, branch: FabricBranchHandle, start: u64) {
@@ -1809,7 +1816,7 @@ impl SourceFanout {
         ready_at: Option<std::time::Instant>,
     ) -> Result<Offers, Rejection> {
         let (ingress, omitted, interests_through) = match origin {
-            LiveIngress::Publisher => (None, None, None),
+            LiveIngress::Publisher => (None, None, Some(self.publisher_interests_through)),
             LiveIngress::Shard { interests_through } => (None, None, Some(interests_through)),
             LiveIngress::Network { ingress, omitted } => (Some(ingress), omitted, None),
         };
@@ -2197,6 +2204,7 @@ impl SourceFanout {
     pub(crate) fn transit(&self, sequence: u64, hops: u8) -> Option<Transit<'_>> {
         let frozen = self.fates.get(&sequence)?;
         Some(Transit {
+            interests_through: frozen.interests_through,
             sender_ntp: frozen.sender_ntp,
             work: LiveWork::new(self.high?, sequence, frozen.live_arrival?, hops)?,
             packet: frozen.packet.arrival_view(hops)?,

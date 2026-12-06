@@ -786,9 +786,8 @@ impl ShardRuntime {
             .clone();
         let source =
             self.fabric_source_for_incarnation(binding.publication, binding.incarnation)?;
-        let FabricIngress::Publisher { destinations, .. } =
-            &mut self.fabric_sources.get_mut(&source)?.ingress
-        else {
+        let source = self.fabric_sources.get_mut(&source)?;
+        let FabricIngress::Publisher { destinations, .. } = &mut source.ingress else {
             return None;
         };
         if let Some(existing) = destinations
@@ -799,6 +798,7 @@ impl ShardRuntime {
                 return None;
             }
             existing.interests_through = existing.interests_through.max(generation);
+            source.fanout.advance_publisher_interests(generation);
             return Some(());
         }
         if destinations.len() >= MAX_BRANCHES {
@@ -811,6 +811,7 @@ impl ShardRuntime {
             interests_through: generation,
             ordered_receivers: Vec::new(),
         });
+        source.fanout.advance_publisher_interests(generation);
         Some(())
     }
 
@@ -2981,7 +2982,9 @@ impl ShardRuntime {
                     }
                     destination.route.offer_fabric(ShardOffer {
                         binding: destination.binding,
-                        interests_through: destination.interests_through,
+                        interests_through: destination
+                            .interests_through
+                            .min(frozen.interests_through.unwrap_or_default()),
                         arrival: frozen.work.arrival(),
                         ready_at: frozen.ready_at,
                         sequence: frozen.work.sequence(),

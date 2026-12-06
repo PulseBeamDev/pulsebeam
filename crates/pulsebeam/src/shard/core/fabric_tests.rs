@@ -2641,6 +2641,30 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         .offer_fabric(source, publisher, now, now, 1, offer.packet.clone())
         .unwrap();
     assert_eq!((blocked.enqueued, blocked.full), (0, 1));
+
+    // A retry after backpressure must not gain a newer receiver.
+    let (new_viewer_id, _, new_viewer) = participant(&mut execution, 3, "new-viewer");
+    execution.apply_fabric_interests_at(
+        &FabricInterests::fixture(publication, Vec::new(), vec![new_viewer_id]),
+        2,
+    );
+    assert!(
+        execution
+            .install_fabric_branch(track, original.source(), new_viewer, emission)
+            .is_none()
+    );
+    let refresh = ShardUpdateOp::InstallShardFabricSource {
+        binding,
+        encoding: None,
+        emission,
+    };
+    let bind = ShardUpdateOp::BindShardFabricDestination { binding };
+    execution.apply_lifecycle_op_at(&refresh, 2);
+    producer.apply_lifecycle_op_at(&bind, 2);
+    let survivor = execution
+        .install_fabric_branch(track, original.source(), new_viewer, emission)
+        .unwrap();
+
     let mut frames = Vec::new();
     assert!(rx.try_recv_batch(&mut frames, 2048) > 0);
     frames.clear();
@@ -2665,6 +2689,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         unreachable!()
     };
     assert_eq!(attempt.arrival, now);
+    assert_eq!(attempt.interests_through, 1);
     let tag = received.tag;
     received.tag = crate::link::delivery_tag(NodeRouteAddress::new(RouteId::new(shard, 3), 1));
     assert!(!bind_received_frame(shard, &mut received));
@@ -2678,6 +2703,13 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
             Ok::<_, ()>(())
         }),
         Ok(Some(()))
+    );
+
+    assert_eq!(
+        execution.admit_fabric(survivor, new_viewer, now, |_, _, _, _| -> Result<(), ()> {
+            panic!("retry reached a receiver that subscribed after the first offer")
+        }),
+        Ok(None)
     );
 
     let large = packet(2);
@@ -2728,37 +2760,14 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
             .unwrap()
     });
 
-    // A second interest does not disturb the existing branch, but cannot bind
-    // against an earlier cross-worker source installation.
-    let (new_viewer_id, _, new_viewer) = participant(&mut execution, 3, "new-viewer");
-    let old_source = execution.runtime.shard_fabric_source(binding).unwrap();
-    execution.apply_fabric_interests_at(
-        &FabricInterests::fixture(publication, Vec::new(), vec![new_viewer_id, receiver_id]),
-        2,
+    // The new receiver can receive fresh work without disrupting the old match.
+    assert_eq!(
+        execution.admit_fabric(survivor, new_viewer, retry_at, |_, sequence, _, _| {
+            Ok::<_, ()>(sequence)
+        }),
+        Ok(Some(2))
     );
-    assert!(
-        execution
-            .runtime
-            .fabric_handoff_owner(original, receiver)
-            .is_some()
-    );
-    assert!(
-        execution
-            .install_fabric_branch(track, old_source, new_viewer, emission)
-            .is_none()
-    );
-
-    let refresh = ShardUpdateOp::InstallShardFabricSource {
-        binding,
-        encoding: None,
-        emission,
-    };
-    let bind = ShardUpdateOp::BindShardFabricDestination { binding };
-    execution.apply_lifecycle_op_at(&refresh, 2);
-    producer.apply_lifecycle_op_at(&bind, 2);
-    let survivor = execution
-        .install_fabric_branch(track, old_source, new_viewer, emission)
-        .unwrap();
+    let old_source = original.source();
 
     // Removing and re-adding the same live connection cannot grant it the
     // entitlement of mailbox work sent before the removal.
