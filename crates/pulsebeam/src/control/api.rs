@@ -111,7 +111,7 @@ impl IntoResponse for ProblemResponse {
     fn into_response(self) -> Response {
         match self.problem {
             Some(problem) => (self.status, self.headers, Json(problem)).into_response(),
-            None => self.status.into_response(),
+            None => (self.status, self.headers).into_response(),
         }
     }
 }
@@ -234,11 +234,25 @@ impl From<controller::OwnedAdmissionError> for ProblemResponse {
     fn from(error: controller::OwnedAdmissionError) -> Self {
         use controller::{OwnedAdmissionError, ownership::Error};
         match error {
+            OwnedAdmissionError::PendingHttp => {
+                let mut headers = HeaderMap::new();
+                headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+                headers.insert(
+                    hyper::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                );
+                return Self {
+                    status: StatusCode::ACCEPTED,
+                    headers,
+                    problem: None,
+                };
+            }
             OwnedAdmissionError::Request(error) => ApiError::JoinError(error),
             OwnedAdmissionError::Authority(Error::UnknownProof | Error::ReplayUnavailable) => {
                 ApiError::AttemptUnavailable
             }
-            OwnedAdmissionError::Authority(Error::Replaced | Error::StaleAttempt) => {
+            OwnedAdmissionError::ChangedHttp
+            | OwnedAdmissionError::Authority(Error::Replaced | Error::StaleAttempt) => {
                 ApiError::OwnershipSuperseded
             }
             OwnedAdmissionError::Authority(Error::InvalidProof | Error::ChangedAttempt) => {
@@ -487,7 +501,14 @@ fn preflight_offer(
     tag = "native"
 )]
 async fn create_native(state: State<AppState>, request: Request) -> Result<Response, ApiError> {
-    admission::create(state, request).await
+    admission::create(state, request, false).await
+}
+
+async fn create_native_webrtc(
+    state: State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    admission::create(state, request, true).await
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -1125,6 +1146,7 @@ pub(crate) fn cors() -> tower_http::cors::CorsLayer {
             hyper::header::ACCEPT,
             hyper::header::HeaderName::from_static("pulsebeam-owner"),
             hyper::header::HeaderName::from_static("pulsebeam-attempt"),
+            hyper::header::HeaderName::from_static("idempotency-key"),
         ])
         .expose_headers([LOCATION, ETAG, RETRY_AFTER, ALLOW, ACCEPT_POST])
         .max_age(std::time::Duration::from_secs(86400))
@@ -1134,6 +1156,7 @@ pub fn router(controller: ControllerSender, cfg: ApiConfig, key_registry: KeyReg
     let openapi = build_openapi(&cfg.base_path);
     let api = Router::new()
         .route("/native", post(create_native))
+        .route("/native/webrtc", post(create_native_webrtc))
         .route("/native/admissions", post(issue_native_admission))
         .route(
             "/native/{connection_id}",

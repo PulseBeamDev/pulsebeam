@@ -55,7 +55,7 @@ if __name__ == "__main__":
         exec_checks=(
             "lookup", "remove", "insert", "count", "Work::pending", "Work::waiters",
             "Record::new", "Record::pins", "Record::fresh_slots", "Record::work", "Record::works",
-            "Record::apply", "Record::update_work", "Record::insert_work", "Ledger::new", "Ledger::fresh",
+            "Record::apply", "Record::retain_fresh", "Record::update_work", "Record::insert_work", "Ledger::new", "Ledger::fresh",
             "Ledger::in_flight", "Ledger::records", "Ledger::record", "Ledger::apply", "Ledger::replace",
             "Phase::clone", "Physical::clone", "Slot::empty", "Slot::from_state", "Slot::physical",
             "Removal::into_ticket", "Indexes::new", "Indexes::ticket", "Indexes::edit", "step",

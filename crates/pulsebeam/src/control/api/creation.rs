@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, LOCATION};
+use hyper::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, LOCATION};
 use pulsebeam_core::auth::VerifiedAuthorization;
 use pulsebeam_proto::state::RtpCapabilities;
 
@@ -27,6 +27,8 @@ use crate::{
 pub(crate) enum PreflightError {
     #[error("exactly one canonical owner proof and attempt are required")]
     Ownership,
+    #[error("exactly one Idempotency-Key UUID is required")]
+    IdempotencyKey,
     #[error("malformed Accept-Encoding header")]
     AcceptEncoding,
     #[error("cached creation responses require acceptable identity encoding")]
@@ -54,6 +56,23 @@ pub(crate) fn ownership_headers(
     }
     let attempt = attempt.parse().map_err(|_| PreflightError::Ownership)?;
     Ok((proof, attempt))
+}
+
+pub(super) fn idempotency_key(headers: &HeaderMap) -> Result<uuid::Uuid, PreflightError> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let value = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .ok_or(PreflightError::IdempotencyKey)?;
+    let key = uuid::Uuid::try_parse(value).map_err(|_| PreflightError::IdempotencyKey)?;
+    if values.next().is_some()
+        || value.len() != uuid::fmt::Hyphenated::LENGTH
+        || key.get_variant() != uuid::Variant::RFC4122
+        || key.get_version().is_none()
+    {
+        return Err(PreflightError::IdempotencyKey);
+    }
+    Ok(key)
 }
 
 pub(crate) fn require_identity(headers: &HeaderMap) -> Result<(), PreflightError> {
@@ -288,6 +307,9 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
             .map_err(|_| Error::InvalidImage)?,
     );
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if prefix == NATIVE_PREFIX {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     // The cached byte owner must survive delivery, rather than a compressor copying it into uncharged storage.
     headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
     Ok((

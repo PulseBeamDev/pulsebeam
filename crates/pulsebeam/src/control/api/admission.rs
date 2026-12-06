@@ -150,11 +150,17 @@ pub(super) async fn issue(
 pub(super) async fn create(
     State(state): State<AppState>,
     request: Request,
+    http_key: bool,
 ) -> Result<Response, ApiError> {
     let headers = request.headers().clone();
     let principal = authenticate(&state, &headers)?;
     ensure_json_content_type(&headers)?;
-    let (proof, sequence) = creation::ownership_headers(&headers)?;
+    let key = http_key
+        .then(|| creation::idempotency_key(&headers))
+        .transpose()?;
+    let legacy = (!http_key)
+        .then(|| creation::ownership_headers(&headers))
+        .transpose()?;
     creation::require_identity(&headers)?;
     let body = to_bytes(request.into_body(), MAX_NATIVE_BODY_BYTES)
         .await
@@ -170,11 +176,12 @@ pub(super) async fn create(
         .authorize_presence(room)
         .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
     let (message, _) = native_message(&authorization, request.offer, SystemTime::now())?;
-    let location = build_location(
-        &headers,
-        &state.api_config,
-        &format!("/native/{}", message.state.connection_id),
-    )?;
+    let path = format!("/native/{}", message.state.connection_id);
+    let location = if http_key {
+        format!("{}{path}", state.api_config.base_path)
+    } else {
+        build_location(&headers, &state.api_config, &path)?
+    };
     let location = HeaderValue::from_str(&location).map_err(|_| ApiError::BadUrl)?;
     let (reply, received) = pulsebeam_runtime::sync::oneshot::channel();
     let binding =
@@ -187,8 +194,7 @@ pub(super) async fn create(
                 );
             }
         };
-    enqueue(
-        &state,
+    let command = if let Some((proof, sequence)) = legacy {
         controller::AdmissionCommand::create(
             message,
             proof,
@@ -197,8 +203,20 @@ pub(super) async fn create(
             binding,
             request.successor_receipt,
             reply,
-        ),
-    )?;
+        )
+    } else if let Some(key) = key {
+        controller::AdmissionCommand::create_http(
+            message,
+            key,
+            location,
+            binding,
+            request.successor_receipt,
+            reply,
+        )
+    } else {
+        pulsebeam_runtime::fatal!("Native creation lost its attempt key");
+    };
+    enqueue(&state, command)?;
     let delivery = match received.await.map_err(|_| ApiError::ServiceUnavailable)? {
         Ok(delivery) => delivery,
         Err(problem) => return Ok(problem.into_response()),

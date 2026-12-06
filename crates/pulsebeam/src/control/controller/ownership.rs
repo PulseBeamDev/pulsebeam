@@ -142,11 +142,17 @@ impl fmt::Debug for PrincipalKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Proof([u8; 32]);
+pub(crate) enum Proof {
+    Issued([u8; 32]),
+    Http(uuid::Uuid),
+}
 
 impl Proof {
     pub(crate) fn encode(self) -> String {
-        base32::encode(base32::Alphabet::Crockford, &self.0)
+        match self {
+            Self::Issued(bytes) => base32::encode(base32::Alphabet::Crockford, &bytes),
+            Self::Http(_) => pulsebeam_runtime::fatal!("an HTTP attempt key is not a bearer proof"),
+        }
     }
 
     pub(crate) fn parse(encoded: &str) -> Result<Self, Error> {
@@ -156,7 +162,7 @@ impl Proof {
         let bytes = base32::decode(base32::Alphabet::Crockford, encoded)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(Error::InvalidProof)?;
-        let proof = Self(bytes);
+        let proof = Self::Issued(bytes);
         if proof.encode() != encoded {
             return Err(Error::InvalidProof);
         }
@@ -299,6 +305,7 @@ impl Default for Limits {
 struct Fresh {
     proof: Proof,
     carrier: Carrier,
+    http_binding: Option<RequestBinding>,
     base: Option<Proof>,
     deadline: Instant,
 }
@@ -400,7 +407,7 @@ impl Authority {
             .find_map(|_| {
                 let mut bytes = [0; 32];
                 entropy.fill_bytes(&mut bytes);
-                let proof = Proof(bytes);
+                let proof = Proof::Issued(bytes);
                 record
                     .is_none_or(|record| {
                         record.data.generation != Some(proof)
@@ -423,6 +430,7 @@ impl Authority {
             Fresh {
                 proof,
                 carrier,
+                http_binding: None,
                 base,
                 deadline,
             },
@@ -445,7 +453,7 @@ impl Authority {
         for _ in 0..4 {
             let mut bytes = [0; 32];
             entropy.fill_bytes(&mut bytes);
-            let proof = Proof(bytes);
+            let proof = Proof::Issued(bytes);
             let key = principal.clone().roomless(proof);
             if self.ledger().record(&key).is_some() {
                 continue;
@@ -455,12 +463,88 @@ impl Authority {
                 Fresh {
                     proof,
                     carrier,
+                    http_binding: None,
                     base: None,
                     deadline,
                 },
             );
         }
         Err(Error::Capacity)
+    }
+
+    // Roomless requests do not share a presence or a replacement domain.
+    pub(super) fn http_attempt(
+        &mut self,
+        principal: PrincipalKey,
+        key: uuid::Uuid,
+        binding: RequestBinding,
+        now: Instant,
+    ) -> Result<Ticket, Error> {
+        let proof = Proof::Http(key);
+        let principal = if principal.room.is_none() {
+            principal.roomless(proof)
+        } else {
+            principal
+        };
+        self.expire_principal(&principal, now);
+        let ticket = Ticket {
+            principal: principal.clone(),
+            proof,
+            sequence: NonZeroU64::MIN,
+        };
+        let record = self.ledger().record(&principal);
+        if let Some(record) = record {
+            let retained = record
+                .data
+                .accepted
+                .as_ref()
+                .filter(|accepted| accepted.matches(&ticket))
+                .map(|accepted| accepted.binding)
+                .or_else(|| {
+                    record
+                        .data
+                        .family
+                        .as_ref()
+                        .filter(|family| family.proof == proof)
+                        .map(|family| family.binding)
+                })
+                .or_else(|| {
+                    record
+                        .fresh_slots()
+                        .iter()
+                        .flatten()
+                        .find(|entry| entry.proof == proof)
+                        .and_then(|entry| entry.http_binding)
+                });
+            if let Some(retained) = retained {
+                return if retained == binding {
+                    Ok(ticket)
+                } else {
+                    Err(Error::ChangedAttempt)
+                };
+            }
+            if record.work(&ticket.key()).is_some() {
+                return Err(Error::Replaced);
+            }
+        }
+        if self.ledger().fresh() >= self.limits.fresh
+            || record.is_some_and(|record| record.fresh_slots().iter().all(Option::is_some))
+            || record.is_none() && self.ledger().records().len() >= self.limits.records
+        {
+            return Err(Error::Capacity);
+        }
+        let deadline = now.checked_add(FRESH_LIFETIME).ok_or(Error::Capacity)?;
+        self.issue_fresh(
+            principal,
+            Fresh {
+                proof,
+                carrier: binding.1,
+                http_binding: Some(binding),
+                base: record.and_then(|record| record.data.generation),
+                deadline,
+            },
+        )?;
+        Ok(ticket)
     }
 
     fn issue_fresh(&mut self, principal: PrincipalKey, fresh: Fresh) -> Result<Proof, Error> {
@@ -543,7 +627,7 @@ impl Authority {
                         if family.retryable_materialization {
                             return Err(Error::QuiescencePending);
                         }
-                        if work.waiters() >= MAX_WAITERS {
+                        if matches!(proof, Proof::Issued(_)) && work.waiters() >= MAX_WAITERS {
                             return Err(Error::Capacity);
                         }
                         return Ok(Admission::Pending(ticket));
@@ -556,16 +640,24 @@ impl Authority {
                 }
                 Ordering::Greater => {}
             }
-        } else if !record.fresh_slots().iter().flatten().any(|fresh| {
-            fresh.proof == proof
-                && fresh.carrier == binding.1
-                && fresh.base == record.data.generation
-        }) {
-            return Err(if record.data.generation.is_some() {
-                Error::Replaced
-            } else {
-                Error::UnknownProof
-            });
+        } else {
+            let fresh = record
+                .fresh_slots()
+                .iter()
+                .flatten()
+                .find(|fresh| fresh.proof == proof && fresh.base == record.data.generation);
+            if fresh.is_some_and(|fresh| fresh.http_binding.is_some_and(|value| value != binding)) {
+                return Err(Error::ChangedAttempt);
+            }
+            if fresh.is_none_or(|fresh| fresh.carrier != binding.1)
+                || matches!(proof, Proof::Http(_)) && record.data.generation == Some(proof)
+            {
+                return Err(if record.data.generation.is_some() {
+                    Error::Replaced
+                } else {
+                    Error::UnknownProof
+                });
+            }
         }
         if self.work(&ticket).is_some() {
             return Err(Error::QuiescencePending);
@@ -601,7 +693,15 @@ impl Authority {
             .family
             .as_ref()
             .is_some_and(|family| family.proof == proof && !family.expired);
-        self.book.start(&ticket, !continuation, &self.limits)?;
+        let keep_fresh = record.fresh_slots().map(|slot| {
+            continuation
+                || slot.is_some_and(|fresh| {
+                    // Preserve the HTTP binding for the full request lifetime even
+                    // if another attempt supersedes this key before it commits.
+                    fresh.http_binding.is_some()
+                })
+        });
+        self.book.start(&ticket, keep_fresh, &self.limits)?;
         self.book.select(
             principal,
             (!continuation).then_some(proof),
@@ -1048,6 +1148,50 @@ mod tests {
             room: Some(RoomId::new("main").unwrap()),
             roomless_attempt: None,
         }
+    }
+
+    #[test]
+    fn superseded_http_keys_keep_their_original_binding_until_expiry() {
+        let now = Instant::now();
+        let principal = principal("alice");
+        let binding = RequestBinding::for_native(b"original", "token").unwrap();
+        let changed = RequestBinding::for_native(b"changed", "token").unwrap();
+        let first_key = uuid::Uuid::from_u128(1);
+        let second_key = uuid::Uuid::from_u128(2);
+        let mut authority = Authority::default();
+        let first = authority
+            .http_attempt(principal.clone(), first_key, binding, now)
+            .unwrap();
+        assert_eq!(
+            authority.begin(&principal, first.proof, first.sequence, binding, now),
+            Ok(Admission::Start(first.clone())),
+        );
+        let second = authority
+            .http_attempt(principal.clone(), second_key, binding, now)
+            .unwrap();
+        assert_eq!(
+            authority.begin(&principal, second.proof, second.sequence, binding, now),
+            Ok(Admission::Start(second)),
+        );
+        authority.retire(&first, now);
+        assert_eq!(
+            authority.http_attempt(principal.clone(), first_key, changed, now),
+            Err(Error::ChangedAttempt),
+        );
+        assert_eq!(
+            authority.preview(&principal, first.proof, first.sequence, binding, now),
+            Err(Error::Replaced),
+        );
+        let expired = now + FRESH_LIFETIME;
+        assert_eq!(
+            authority.http_attempt(principal.clone(), first_key, changed, expired),
+            Ok(first.clone()),
+        );
+        assert_eq!(
+            authority.preview(&principal, first.proof, first.sequence, changed, expired),
+            Ok(Admission::Start(first)),
+        );
+        check(&authority);
     }
 
     #[test]

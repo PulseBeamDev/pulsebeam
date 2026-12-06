@@ -61,7 +61,7 @@ if __name__ == "__main__":
         spec_checks=("FRESH_PER_PRINCIPAL",),
         exec_checks=("lookup", "remove", "insert", "count", "Work::pending", "Work::waiters",
                      "Record::new", "Record::pins", "Record::fresh_slots", "Record::work", "Record::works",
-                     "Record::apply", "Record::update_work", "Record::insert_work",
+                     "Record::apply", "Record::retain_fresh", "Record::update_work", "Record::insert_work",
                      "Ledger::new", "Ledger::fresh", "Ledger::in_flight", "Ledger::records",
                      "Ledger::record", "Ledger::apply", "Ledger::replace"),
         proof_checks=("sum_empty", "sum_insert", "sum_frame", "sum_nonnegative", "total_empty",

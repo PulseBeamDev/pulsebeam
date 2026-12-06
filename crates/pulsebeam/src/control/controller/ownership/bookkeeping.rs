@@ -100,7 +100,7 @@ impl Bookkeeping {
     pub(super) fn start(
         &mut self,
         ticket: &Ticket,
-        consume_fresh: bool,
+        keep_fresh: [bool; super::ticket_ledger::FRESH_PER_PRINCIPAL],
         limits: &Limits,
     ) -> Result<(), Error> {
         let approved = self.admission_bytes(limits)?;
@@ -121,7 +121,7 @@ impl Bookkeeping {
                             retiring_claim: None,
                         },
                     },
-                    consume_fresh,
+                    keep_fresh,
                 }
             ),
             Outcome::Applied

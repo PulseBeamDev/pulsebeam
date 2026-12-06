@@ -27,7 +27,7 @@ pub(crate) struct Record<K, F, R, W> {
 
 pub enum Change<K, F, R, W> {
     Issue(F, R),
-    Start { key: K, data: W, consume_fresh: bool },
+    Start { key: K, data: W, keep_fresh: [bool; FRESH_PER_PRINCIPAL] },
     Attach(K, usize),
     Detach(K),
     Commit(K),
@@ -321,21 +321,16 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
                 }
                 Outcome::Applied
             },
-            Change::Start { key, data, consume_fresh } => {
+            Change::Start { key, data, keep_fresh } => {
                 if self.work(&key).is_some() || self.pending == usize::MAX {
                     return Outcome::Refused;
                 }
-                if consume_fresh {
-                    self.fresh = [None, None, None, None];
-                }
+                self.retain_fresh(keep_fresh);
                 self.insert_work(key, Work { pending: true, waiters: 1, data });
                 Outcome::Applied
             },
             Change::Expire(keep) => {
-                if !keep[0] { self.fresh[0] = None; }
-                if !keep[1] { self.fresh[1] = None; }
-                if !keep[2] { self.fresh[2] = None; }
-                if !keep[3] { self.fresh[3] = None; }
+                self.retain_fresh(keep);
                 Outcome::Applied
             },
             Change::RemoveEmpty => Outcome::Refused,
@@ -352,6 +347,19 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
                 self.update_work(key, change)
             },
         }
+    }
+
+    fn retain_fresh(&mut self, keep: [bool; FRESH_PER_PRINCIPAL])
+        ensures
+            final(self).work == old(self).work,
+            final(self).pending == old(self).pending,
+            final(self).data == old(self).data,
+            fresh_count(final(self).fresh) <= fresh_count(old(self).fresh),
+    {
+        if !keep[0] { self.fresh[0] = None; }
+        if !keep[1] { self.fresh[1] = None; }
+        if !keep[2] { self.fresh[2] = None; }
+        if !keep[3] { self.fresh[3] = None; }
     }
 
     closed spec fn weight(work: Work<W>) -> int { if work.pending { 1int } else { 0int } }

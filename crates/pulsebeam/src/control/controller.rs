@@ -363,6 +363,25 @@ impl AdmissionCommand {
         })))
     }
 
+    pub(crate) fn create_http(
+        message: CreateParticipant,
+        key: uuid::Uuid,
+        location: axum::http::HeaderValue,
+        binding: ownership::RequestBinding,
+        successor_receipt: Option<Vec<u8>>,
+        reply: OwnedReply,
+    ) -> Self {
+        Self::create(
+            message,
+            ownership::Proof::Http(key),
+            std::num::NonZeroU64::MIN,
+            location,
+            binding,
+            successor_receipt,
+            reply,
+        )
+    }
+
     pub(crate) fn create(
         message: CreateParticipant,
         proof: ownership::Proof,
@@ -671,6 +690,8 @@ pub(crate) enum OwnedAdmissionError {
     Request(ControllerError),
     Authority(ownership::Error),
     Image(creation::Error),
+    PendingHttp,
+    ChangedHttp,
 }
 
 impl From<ControllerError> for OwnedAdmissionError {
@@ -1767,10 +1788,29 @@ impl ControllerActor {
             binding,
             successor_receipt,
         } = attempt;
+        let http = if let ownership::Proof::Http(key) = proof {
+            self.ownership
+                .http_attempt(
+                    ownership::PrincipalKey::from_verified(&lease.authority),
+                    key,
+                    binding,
+                    now,
+                )
+                .map_err(|error| match error {
+                    ownership::Error::ChangedAttempt => OwnedAdmissionError::ChangedHttp,
+                    error => error.into(),
+                })?;
+            true
+        } else {
+            false
+        };
         let preview = self
             .ownership
             .preview(&principal, proof, sequence, binding, now)?;
         if !matches!(preview, ownership::Admission::Start(_)) {
+            if http && matches!(preview, ownership::Admission::Pending(_)) {
+                return Err(OwnedAdmissionError::PendingHttp);
+            }
             return match self
                 .ownership
                 .begin(&principal, proof, sequence, binding, now)?
@@ -1789,11 +1829,13 @@ impl ControllerActor {
             },
             participant: lease.authority.participant_id,
         });
-        let claim = if let Some(proof) = successor_receipt.as_deref() {
-            self.successor_rank(proof, endpoint, state.connection_id, wall_now)?
-        } else {
-            ownership::ClaimRank::root(state.connection_id)
-        };
+        let claim = self.admission_claim(
+            endpoint,
+            state.connection_id,
+            successor_receipt.as_deref(),
+            http,
+            wall_now,
+        )?;
         if let Some(endpoint) =
             endpoint.filter(|&endpoint| !self.candidate_is_newer(endpoint, claim))
         {
@@ -1936,6 +1978,37 @@ impl ControllerActor {
         }
         replies.push(reply);
         Ok(())
+    }
+
+    fn admission_claim(
+        &self,
+        endpoint: Option<EndpointKey>,
+        connection: ConnectionId,
+        successor: Option<&[u8]>,
+        require_successor: bool,
+        wall_now: SystemTime,
+    ) -> Result<ownership::ClaimRank, OwnedAdmissionError> {
+        if let Some(receipt) = successor {
+            return self.successor_rank(receipt, endpoint, connection, wall_now);
+        }
+        if require_successor
+            && endpoint.is_some_and(|key| {
+                self.core.registry.get_endpoint(key).is_some()
+                    || self
+                        .materializations
+                        .iter()
+                        .any(|work| work.pending.endpoint() == Some(key))
+                    || self
+                        .peer_ownership
+                        .highest(key, Instant::now(), |rank| {
+                            !self.peer_lineage_retired(key, rank)
+                        })
+                        .is_some()
+            })
+        {
+            return Err(ControllerError::Superseded.into());
+        }
+        Ok(ownership::ClaimRank::root(connection))
     }
 
     fn successor_rank(
@@ -7387,14 +7460,6 @@ mod replacement_tests {
                 .as_secs()
                 + 60;
             let key = pulsebeam_server::insecure_dev_api_key().unwrap();
-            let issue_token = pulsebeam_server::sign_participant_token(
-                &key,
-                &full_grants("unselected"),
-                "http-native",
-                expiry,
-            )
-            .unwrap()
-            .token;
             let claim_token = pulsebeam_server::sign_participant_token(
                 &key,
                 &full_grants("http-target"),
@@ -7425,51 +7490,19 @@ mod replacement_tests {
                     .body(Body::from(body))
                     .unwrap()
             };
-            let mut scoped_request = br#"{"room":"http-target"}"#.to_vec();
-            scoped_request.resize(1_024, b' ');
-            let mut issuing = Box::pin(app.clone().oneshot(request(
-                "native/admissions",
-                &issue_token,
-                scoped_request,
-            )));
-            let command = pulsebeam_runtime::select! {
-                command = commands.recv() => command.unwrap(),
-                _ = &mut issuing => panic!("capability HTTP response preceded controller processing"),
-            };
-            let ControllerCommand::Admission(command) = command else {
-                panic!("expected issuance")
-            };
-            actor.process_admission(command, SystemTime::now());
-            let issued = issuing.await.unwrap();
-            assert_eq!(issued.status(), StatusCode::OK);
-            assert_eq!(issued.headers()["cache-control"], "no-store");
-            assert_eq!(issued.headers()["content-encoding"], "identity");
-            assert!(actor.materializations.is_empty());
-            assert!(actor.command_backlog.is_empty());
-            let issued = to_bytes(issued.into_body(), 1_024).await.unwrap();
-            let issued: serde_json::Value = serde_json::from_slice(&issued).unwrap();
-            let owner = issued["owner"].as_str().unwrap();
             let body = serde_json::to_vec(&serde_json::json!({
                 "profile": pulsebeam_proto::state::PROFILE, "room": "http-target", "offer": native_offer,
             }))
             .unwrap();
             let create = |token: &str| {
-                let mut request = request("native", token, body.clone());
+                let mut request = request("native/webrtc", token, body.clone());
                 request.headers_mut().insert(
-                    "pulsebeam-owner",
-                    axum::http::HeaderValue::from_str(owner).unwrap(),
-                );
-                request.headers_mut().insert(
-                    "pulsebeam-attempt",
-                    axum::http::HeaderValue::from_static("2"),
+                    "idempotency-key",
+                    axum::http::HeaderValue::from_static("907f1be8-abbd-42eb-ae95-1083e264ffa3"),
                 );
                 request
             };
             let mut malformed = create(&claim_token);
-            malformed.headers_mut().insert(
-                "pulsebeam-attempt",
-                axum::http::HeaderValue::from_static("1"),
-            );
             *malformed.body_mut() = Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "profile": pulsebeam_proto::state::PROFILE,
@@ -7526,6 +7559,16 @@ mod replacement_tests {
                     .is_none()
             );
             assert!(!actor.current_incarnation(http_participant, http_connection));
+            let mut retrying = Box::pin(app.clone().oneshot(create(&claim_token)));
+            let command = pulsebeam_runtime::select! {
+                command = commands.recv() => command.unwrap(),
+                _ = &mut retrying => panic!("pending retry bypassed controller"),
+            };
+            assert!(actor.process_command(command).is_none());
+            let pending_response = retrying.await.unwrap();
+            assert_eq!(pending_response.status(), StatusCode::ACCEPTED);
+            assert_eq!(pending_response.headers()["retry-after"], "1");
+            assert_eq!(actor.materializations.len(), 1);
             let (destination, command) = actor.command_backlog.pop_front().unwrap();
             shards[destination.index()].on_command(command, &NoFrames);
             actor.advance_materializations();
@@ -7567,43 +7610,20 @@ mod replacement_tests {
                     .is_ok()
             );
             assert_eq!(expected_headers["content-type"], "application/json");
+            assert_eq!(expected_headers["cache-control"], "no-store");
             assert_eq!(
                 expected_headers["location"],
-                format!("https://media.example/api/v1/native/{http_connection}")
+                format!("/api/v1/native/{http_connection}")
             );
             let mut rejected_candidate = create(&claim_token);
             rejected_candidate.headers_mut().insert(
-                "pulsebeam-attempt",
-                axum::http::HeaderValue::from_static("3"),
+                "idempotency-key",
+                axum::http::HeaderValue::from_static("e6309d90-49ec-4019-96ca-e01acbdf8fc8"),
             );
-            let mut replacing = Box::pin(app.clone().oneshot(rejected_candidate));
-            let command = pulsebeam_runtime::select! {
-                command = commands.recv() => command.unwrap(),
-                _ = &mut replacing => panic!("replacement bypassed materialization"),
-            };
-            let ControllerCommand::Admission(command) = command else {
-                panic!("expected owned creation");
-            };
-            actor.process_admission(command, SystemTime::now());
-            let (_, ShardCommand::MaterializeParticipant { ack, .. }) =
-                actor.command_backlog.pop_front().unwrap()
-            else {
-                panic!("expected replacement preparation");
-            };
+            let rejected = mutate(app.clone(), rejected_candidate, &mut commands, &mut actor).await;
+            assert_eq!(rejected.status(), StatusCode::CONFLICT);
             assert!(actor.current_incarnation(http_participant, http_connection));
-            ack.send(false).unwrap();
-            actor.advance_materializations();
-            assert_eq!(
-                replacing.await.unwrap().status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
-            assert!(actor.current_incarnation(http_participant, http_connection));
-            actor.advance_incarnation_cutoffs();
-            for shard in &mut shards {
-                shard.apply_updates(usize::MAX);
-            }
-            let completed = actor.deletion_rx.recv().await.unwrap();
-            actor.release_deletion(completed);
+            assert!(actor.command_backlog.is_empty());
             let changed_token = pulsebeam_server::sign_participant_token(
                 &key,
                 &full_grants("http-target"),
@@ -7617,8 +7637,8 @@ mod replacement_tests {
             reserialized.push(b' ');
             *changed_image.body_mut() = Body::from(reserialized);
             for (request, status) in [
-                (create(&changed_token), StatusCode::BAD_REQUEST),
-                (changed_image, StatusCode::BAD_REQUEST),
+                (create(&changed_token), StatusCode::CONFLICT),
+                (changed_image, StatusCode::CONFLICT),
                 (create(&claim_token), StatusCode::CREATED),
                 (create(&claim_token), StatusCode::CREATED),
             ] {
@@ -7744,41 +7764,21 @@ mod replacement_tests {
 
             let catalog_version = actor.core.registry.catalog_version();
             let mut unjoined = Vec::new();
-            for _ in 0..2 {
-                let mut issuing = Box::pin(app.clone().oneshot(request(
-                    "native/admissions",
-                    &issue_token,
-                    b"{}".to_vec(),
-                )));
-                let command = pulsebeam_runtime::select! {
-                    command = commands.recv() => command.unwrap(),
-                    _ = &mut issuing => panic!("roomless ticket bypassed the controller"),
-                };
-                let ControllerCommand::Admission(command) = command else {
-                    panic!("expected issuance")
-                };
-                actor.process_admission(command, SystemTime::now());
-                let issued = issuing.await.unwrap();
-                assert_eq!(issued.status(), StatusCode::OK);
-                let issued: serde_json::Value =
-                    serde_json::from_slice(&to_bytes(issued.into_body(), 1_024).await.unwrap())
-                        .unwrap();
+            for key in [
+                "38cfc1cf-b1f3-46d1-abb1-83ae19f89481",
+                "6f334334-0cc2-411a-9057-b5034d782ded",
+            ] {
                 let mut create = request(
-                    "native",
-                    &issue_token,
+                    "native/webrtc",
+                    &claim_token,
                     serde_json::to_vec(&serde_json::json!({
                         "profile": pulsebeam_proto::state::PROFILE, "offer": native_offer,
                     }))
                     .unwrap(),
                 );
-                create.headers_mut().insert(
-                    "pulsebeam-owner",
-                    issued["owner"].as_str().unwrap().parse().unwrap(),
-                );
-                create.headers_mut().insert(
-                    "pulsebeam-attempt",
-                    axum::http::HeaderValue::from_static("1"),
-                );
+                create
+                    .headers_mut()
+                    .insert("idempotency-key", axum::http::HeaderValue::from_static(key));
                 let mut creating = Box::pin(app.clone().oneshot(create));
                 let command = pulsebeam_runtime::select! {
                     command = commands.recv() => command.unwrap(),
