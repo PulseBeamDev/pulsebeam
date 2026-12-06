@@ -16,7 +16,6 @@ mod rtp;
 pub(super) struct NativeReceivers {
     pub(super) receivers: BTreeMap<u64, Receiver>,
     reliable_owners: BTreeMap<u64, u64>,
-    reliable_branches: BTreeMap<crate::shard::router::FabricLocalBranch, u64>,
     sources: BTreeMap<[u8; 16], Source>,
     source_refs: BTreeSet<([u8; 16], u64)>,
     received: BTreeSet<(u64, u64)>,
@@ -29,7 +28,7 @@ pub(super) struct NativeReceivers {
 pub(super) struct Receiver {
     transport: ReceiveTransport,
     fabric: Option<Box<crate::control::native::FabricDataReceiver>>,
-    fabric_branch: Option<crate::shard::router::FabricLocalBranch>,
+    fabric_bound: bool,
     reliable_owner: Option<u64>,
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
@@ -46,7 +45,7 @@ pub(super) struct Receiver {
 
 impl Receiver {
     fn installed(&self) -> bool {
-        self.opened && (self.fabric.is_none() || self.fabric_branch.is_some())
+        self.opened && (self.fabric.is_none() || self.fabric_bound)
     }
 
     fn execution(
@@ -138,7 +137,7 @@ impl NativeReceivers {
                     && receiver.opened
                     && !receiver.retiring
                     && receiver.fabric.is_some()
-                    && receiver.fabric_branch.is_none()
+                    && !receiver.fabric_bound
                     && receiver.preparation.is_some()
             })
     }
@@ -152,7 +151,7 @@ impl NativeReceivers {
             .and_then(|reference| self.receivers.get(reference))
             .is_some_and(|receiver| {
                 receiver.installation == Some(installation)
-                    && receiver.fabric_branch.is_some()
+                    && receiver.fabric_bound
                     && self.receiver_ready(receiver)
             })
     }
@@ -162,7 +161,7 @@ impl NativeReceivers {
         reference: u64,
     ) -> Option<crate::entity::ProjectRoomKey> {
         let receiver = self.receivers.get(&reference)?;
-        (receiver.fabric.is_some() && receiver.fabric_branch.is_none() && receiver.opened)
+        (receiver.fabric.is_some() && !receiver.fabric_bound && receiver.opened)
             .then_some(receiver.source_room)
     }
 
@@ -241,13 +240,10 @@ impl NativeReceivers {
 
     fn remove_receiver(&mut self, reference: u64) -> Option<Receiver> {
         let receiver = self.receivers.remove(&reference)?;
-        if let Some(owned) = receiver.reliable_owner {
-            if self.reliable_owners.get(&owned) == Some(&reference) {
-                self.reliable_owners.remove(&owned);
-            }
-            if let Some(branch) = receiver.fabric_branch {
-                self.reliable_branches.remove(&branch);
-            }
+        if let Some(owned) = receiver.reliable_owner
+            && self.reliable_owners.get(&owned) == Some(&reference)
+        {
+            self.reliable_owners.remove(&owned);
         }
         match &receiver.transport {
             ReceiveTransport::Sctp { channel, .. } => {
@@ -439,7 +435,7 @@ impl Connection {
         let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
             return true;
         };
-        if receiver.fabric.is_some() && receiver.fabric_branch.is_none() {
+        if receiver.fabric.is_some() && !receiver.fabric_bound {
             if receiver.opened
                 && bound
                 && handle.is_some()
@@ -674,7 +670,7 @@ impl Connection {
                 failed: false,
                 transport,
                 fabric,
-                fabric_branch: None,
+                fabric_bound: false,
                 reliable_owner: None,
                 opened,
                 installation,
@@ -836,7 +832,7 @@ impl Connection {
             || !policy.enabled
             || !receiver.opened
             || receiver.retiring
-            || receiver.fabric_branch.is_some()
+            || receiver.fabric_bound
         {
             return None;
         }
@@ -866,7 +862,7 @@ impl Connection {
     pub(crate) fn complete_native_fabric_receiver(
         &mut self,
         work: Preparation,
-        branch: Option<crate::shard::router::FabricLocalBranch>,
+        bound: bool,
         events: &mut impl ParticipantSink,
     ) -> bool {
         if self.prepared_native_fabric_receiver(work).is_none() {
@@ -877,12 +873,12 @@ impl Connection {
             return false;
         };
         let room = receiver.source_room;
-        let Some(branch) = branch else {
+        if !bound {
             events.unsubscribe_owned(reference, room);
             self.fail_native_receiver(reference, ExecutionFailureKind::Conflict);
             return false;
-        };
-        receiver.fabric_branch = Some(branch);
+        }
+        receiver.fabric_bound = true;
         let Some((work, policy)) = receiver.preparation.take() else {
             return false;
         };
@@ -916,26 +912,37 @@ impl Connection {
             self.native_receivers
                 .reliable_owners
                 .insert(owned, reference);
-            self.native_receivers
-                .reliable_branches
-                .insert(branch, owned);
         }
         true
     }
 
-    pub(crate) fn reliable_subscriber_branch(
+    pub(crate) fn reliable_subscriber_installation(
         &self,
-        branch: crate::shard::router::FabricLocalBranch,
+        installation: pulsebeam_rtc::DataChannelInstallation,
     ) -> Option<data_fabric::SubscriberLease> {
-        let owned = self.native_receivers.reliable_branches.get(&branch)?;
-        self.reliable_subscriber_lease(*owned)
-            .filter(|lease| lease.branch == branch)
+        let reference = self
+            .native_receivers
+            .channels
+            .get(&installation.channel())?;
+        let receiver = self.native_receivers.receivers.get(reference)?;
+        (receiver.installation == Some(installation)).then_some(())?;
+        self.reliable_subscriber_lease(receiver.reliable_owner?)
     }
 
     pub(crate) fn reliable_subscriber_lease(
         &self,
         owned: u64,
     ) -> Option<data_fabric::SubscriberLease> {
+        self.reliable_subscriber(owned).map(|(_, lease)| lease)
+    }
+
+    pub(crate) fn reliable_subscriber(
+        &self,
+        owned: u64,
+    ) -> Option<(
+        pulsebeam_rtc::DataChannelInstallation,
+        data_fabric::SubscriberLease,
+    )> {
         if !self.fabric_io_authorized() {
             return None;
         }
@@ -947,23 +954,24 @@ impl Connection {
         let installation = receiver
             .installation
             .filter(|lease| self.transport.supports_fabric_data(*lease))?;
-        let branch = receiver.fabric_branch?;
+        if !receiver.fabric_bound {
+            return None;
+        }
         let Some(super::FabricDataLease::Output(output)) =
             self.fabric_data.get(&installation.channel())
         else {
             return None;
         };
-        if output.installation != installation
-            || output.branch != branch
-            || receiver.reliable_owner != Some(owned)
-        {
+        if output.installation != installation || receiver.reliable_owner != Some(owned) {
             return None;
         }
-        Some(data_fabric::SubscriberLease {
-            owned,
-            branch,
-            endpoint: receiver.fabric.as_ref()?.endpoint,
-        })
+        Some((
+            installation,
+            data_fabric::SubscriberLease {
+                owned,
+                endpoint: receiver.fabric.as_ref()?.endpoint,
+            },
+        ))
     }
 
     pub(super) fn ready_fabric_receiver_fid(&self, mid: Mid, primary: u32) -> Option<[u32; 2]> {

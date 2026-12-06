@@ -25,6 +25,7 @@ use pulsebeam_proto::{
     data_endpoint::Delivery,
     state::{DataV1CaptureClock, QuicVideoDd, TrackKind, validation::QuicRtpBinding},
 };
+use pulsebeam_rtc::MediaScope;
 use pulsebeam_runtime::time::Instant;
 
 use super::{Association, Fact, Installed, SendScope, ShardEvent};
@@ -32,7 +33,7 @@ use crate::{
     control::native::{Preparation, ReceiveTransport, ReceiverPreparation, ResourceExecution},
     entity::ProjectRoomKey,
     participant::{
-        data_fabric::project_record,
+        data_fabric::{SubscriberLease, project_record},
         policy::{
             ExecutionFailure, ExecutionFailureKind, ReceiverBinding, ReceiverExecution,
             ResourceObservation,
@@ -40,7 +41,7 @@ use crate::{
     },
     route::fabric::local::{DataWrite, Emission, OutputEvidence, PacketView, RepairRequest},
     rtp::fabric_egress::timeline,
-    shard::{core::ShardCore, router::FabricLocalBranch},
+    shard::core::ShardCore,
     track::Track,
 };
 
@@ -58,7 +59,6 @@ struct Subscriber {
     target: Option<DecodeTarget>,
     payload: SubscriberPayload,
     emission: Emission,
-    branch: Option<FabricLocalBranch>,
     execution: ReceiverExecution,
     sequence: u64,
 }
@@ -76,13 +76,13 @@ struct RtpOutput {
     profile: Profile,
     ssrc: NonZeroU32,
     wire: FramedOutput<RtpCommit>,
-    dd: output::OutputMapper<FabricLocalBranch>,
-    dd_reset: Option<(FabricLocalBranch, u64)>,
+    dd: output::OutputMapper<MediaScope>,
+    dd_reset: Option<(MediaScope, u64)>,
     requires_source_dd: bool,
     await_whole_entry: bool,
-    timeline: timeline::Timeline<FabricLocalBranch>,
+    timeline: timeline::Timeline<MediaScope>,
     admitted: Option<u64>,
-    last_branch: Option<FabricLocalBranch>,
+    last_scope: Option<MediaScope>,
     packets: u32,
     octets: u32,
     pending_report: Option<(Instant, SendScope, RtcpSenderReport)>,
@@ -91,8 +91,8 @@ struct RtpOutput {
 
 struct RtpCommit {
     projected: timeline::Projected,
-    timeline: timeline::Timeline<FabricLocalBranch>,
-    dd: Option<output::Prepared<FabricLocalBranch>>,
+    timeline: timeline::Timeline<MediaScope>,
+    dd: Option<output::Prepared<MediaScope>>,
     sender_ntp: Option<u64>,
 }
 
@@ -107,8 +107,7 @@ struct RtpEvidenceKey {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OutputKey {
-    branch: FabricLocalBranch,
-    ingress: Option<NonZeroU64>,
+    scope: MediaScope,
     position: u64,
     repair: Option<RepairRequest>,
     rtp: Option<RtpEvidenceKey>,
@@ -198,10 +197,7 @@ impl<T> FramedOutput<T> {
         let result = peer.offer_packet_authorized(
             &mut self.sender,
             now.into_std(),
-            SendScope::Subscriber {
-                branch: key.branch,
-                ingress: key.ingress,
-            },
+            SendScope::Subscriber(key.scope),
         );
         match result {
             Ok(SendProgress::Admitted) => self
@@ -224,7 +220,7 @@ impl<T> FramedOutput<T> {
 impl RtpOutput {
     fn offer(
         &mut self,
-        branch: FabricLocalBranch,
+        branch: MediaScope,
         now: Instant,
         packet: PacketView<'_>,
         sequence: u64,
@@ -251,8 +247,7 @@ impl RtpOutput {
         }
         let position = evidence.output_position;
         let key = OutputKey {
-            branch,
-            ingress: evidence.ingress,
+            scope: branch.with_provenance(evidence.ingress),
             position,
             repair: None,
             rtp: Some(RtpEvidenceKey {
@@ -290,7 +285,7 @@ impl RtpOutput {
                         primary: self.admitted,
                         sender_report: None,
                     },
-                    self.last_branch.is_some_and(|previous| previous != branch),
+                    self.last_scope.is_some_and(|previous| previous != branch),
                 )
                 .ok()?;
             let [.., a, b, c, d] = projected.sequence.to_be_bytes();
@@ -350,11 +345,11 @@ impl RtpOutput {
         }
         self.await_whole_entry = false;
         self.timeline = next;
-        if self.last_branch != Some(branch) {
+        if self.last_scope != Some(branch) {
             self.pending_report = None;
             self.last_report = None;
         }
-        self.last_branch = Some(branch);
+        self.last_scope = Some(branch);
         self.packets = self.packets.wrapping_add(1);
         self.octets = self.octets.wrapping_add(payload_bytes);
         if let Some(ntp) = sender_ntp
@@ -364,10 +359,7 @@ impl RtpOutput {
         {
             self.pending_report = Some((
                 now,
-                SendScope::Subscriber {
-                    branch,
-                    ingress: key.ingress,
-                },
+                SendScope::Subscriber(key.scope),
                 RtcpSenderReport {
                     ssrc: self.ssrc,
                     ntp,
@@ -503,7 +495,7 @@ impl Installed {
                                 await_whole_entry: false,
                                 timeline,
                                 admitted: None,
-                                last_branch: None,
+                                last_scope: None,
                                 packets: 0,
                                 octets: 0,
                                 pending_report: None,
@@ -539,7 +531,6 @@ impl Installed {
                         target: plan.policy.decode_target,
                         payload,
                         emission,
-                        branch: None,
                         execution,
                         sequence,
                     },
@@ -587,12 +578,8 @@ impl Installed {
                             output.await_whole_entry |= leaving_filtered;
                         }
                     }
-                    if let Some((branch, receiver)) = subscriber
-                        .branch
-                        .take()
-                        .zip(core.quic_owner_handle(self.transport))
-                    {
-                        core.retire_quic_data_branch(branch, receiver);
+                    if let Some(receiver) = core.quic_owner_handle(self.transport) {
+                        core.retire_quic_receiver(receiver, subscriber.owned);
                     }
                     subscriber.execution.ready = false;
                 }
@@ -629,11 +616,8 @@ impl Installed {
         }
         let subscriber = self.subscribers.owned.remove(&scope.binding)?;
         self.subscribers.bindings.retire(subscriber.binding);
-        if let Some((branch, receiver)) = subscriber
-            .branch
-            .zip(core.quic_owner_handle(self.transport))
-        {
-            core.retire_quic_data_branch(branch, receiver);
+        if let Some(receiver) = core.quic_owner_handle(self.transport) {
+            core.retire_quic_receiver(receiver, subscriber.owned);
         }
         events.push_back(ShardEvent::OwnedSubscriptionRemoved {
             source_room: subscriber.source_room,
@@ -649,19 +633,6 @@ impl Installed {
         )
     }
 
-    pub(super) fn retire_receivers(&self, core: &mut ShardCore) {
-        if let Some(receiver) = core.quic_owner_handle(self.transport) {
-            for branch in self
-                .subscribers
-                .owned
-                .values()
-                .filter_map(|subscriber| subscriber.branch)
-            {
-                core.retire_quic_data_branch(branch, receiver);
-            }
-        }
-    }
-
     pub(super) fn ingest_receiver_pli(
         &self,
         receiver: crate::shard::participants::ParticipantHandle,
@@ -674,7 +645,7 @@ impl Installed {
         let Some((binding, _)) = self.subscribers.bindings.resolve(packet.binding) else {
             return;
         };
-        let Some(branch) = self.subscribers.owned.values().find_map(|subscriber| {
+        let Some(owned) = self.subscribers.owned.values().find_map(|subscriber| {
             let SubscriberPayload::Rtp(output) = &subscriber.payload else {
                 return None;
             };
@@ -682,12 +653,11 @@ impl Installed {
                 && subscriber.execution.enabled
                 && output.profile == pulsebeam_core::fabric::Profile::H264
                 && output.ssrc == pli.media_ssrc)
-                .then_some(subscriber.branch)
-                .flatten()
+                .then_some(subscriber.owned)
         }) else {
             return;
         };
-        core.request_quic_receiver_refresh(receiver, branch);
+        core.request_quic_receiver_refresh(receiver, owned);
     }
 
     /// Commit the Fabric handoff only after QUIC admits every frame.
@@ -714,11 +684,15 @@ impl Installed {
             if !subscriber.execution.enabled {
                 continue;
             }
-            if let SubscriberPayload::Rtp(output) = &mut subscriber.payload
-                && let Some(branch) = subscriber.branch
-                && !core.quic_rtp_branch_live(branch, receiver)
-            {
-                subscriber.branch = None;
+            let owned = subscriber.owned;
+            let mut scope = core.quic_receiver_scope(receiver, owned);
+            if subscriber.execution.ready && scope.is_none() {
+                let SubscriberPayload::Rtp(output) = &mut subscriber.payload else {
+                    // DATA feedback carries the negotiated incarnation, not the local branch.
+                    // A lost match must not silently rebind that incarnation to a new branch.
+                    continue;
+                };
+                core.retire_quic_receiver(receiver, owned);
                 subscriber.execution.ready = false;
                 output.wire.discard();
                 output.dd.lose_context();
@@ -734,31 +708,34 @@ impl Installed {
                     return true;
                 }
             }
-            if subscriber.branch.is_none() {
-                subscriber.branch = match (&subscriber.payload, subscriber.binding) {
+            if scope.is_none() {
+                scope = match (&subscriber.payload, subscriber.binding) {
                     (SubscriberPayload::Data { endpoint, .. }, PayloadBinding::Data(binding)) => {
-                        core.install_quic_data_branch(
+                        core.install_quic_data_receiver(
                             receiver,
                             subscriber.execution.source,
-                            *endpoint,
-                            (binding.format.delivery() == Delivery::Reliable)
-                                .then_some((reference, subscriber.owned)),
+                            SubscriberLease {
+                                owned,
+                                endpoint: *endpoint,
+                            },
+                            (binding.format.delivery() == Delivery::Reliable).then_some(reference),
                             subscriber.emission,
                         )
                     }
                     (SubscriberPayload::Rtp(_), PayloadBinding::Rtp { .. }) => core
-                        .install_quic_rtp_branch(
+                        .install_quic_rtp_receiver(
                             receiver,
+                            owned,
                             subscriber.execution.source,
                             subscriber.emission,
                             subscriber.target,
                         ),
                     _ => None,
                 };
-                if let Some(branch) = subscriber.branch {
+                if scope.is_some() {
                     if matches!(&subscriber.payload, SubscriberPayload::Rtp(output) if output.profile == Profile::H264 || subscriber.target.is_some() || output.await_whole_entry)
                     {
-                        core.request_quic_receiver_refresh(receiver, branch);
+                        core.request_quic_receiver_refresh(receiver, owned);
                     }
                     subscriber.execution.ready = true;
                     if !self
@@ -773,7 +750,7 @@ impl Installed {
                     }
                 }
             }
-            let Some(branch) = subscriber.branch else {
+            let Some(scope) = scope else {
                 continue;
             };
             let (capture_clock, wire) = match &mut subscriber.payload {
@@ -784,9 +761,7 @@ impl Installed {
                 } => (capture_clock, wire),
                 SubscriberPayload::Rtp(output) => {
                     if output.pending_report.is_some() {
-                        if !core.quic_rtp_branch_live(branch, receiver)
-                            || output.last_branch != Some(branch)
-                        {
+                        if output.last_scope != Some(scope) {
                             output.pending_report = None;
                         } else {
                             retry |= output.poll_report(subscriber.binding.binding_id(), now, peer);
@@ -794,9 +769,9 @@ impl Installed {
                     }
                     let mut rejected_filtered = false;
                     let handoff =
-                        core.admit_quic_rtp(branch, receiver, now, |sequence, packet, evidence| {
+                        core.admit_quic_rtp(receiver, owned, now, |sequence, packet, evidence| {
                             let filtered = matches!(evidence.mode, output::Mode::Filtered(_));
-                            match output.offer(branch, now, packet, sequence, evidence, peer) {
+                            match output.offer(scope, now, packet, sequence, evidence, peer) {
                                 Ok(()) => Ok(()),
                                 Err(OutputError::Rejected) => {
                                     output.wire.discard();
@@ -824,7 +799,7 @@ impl Installed {
                         }
                     }
                     if rejected_filtered {
-                        core.reject_filtered_quic_rtp(branch, receiver, now);
+                        core.reject_filtered_quic_rtp(receiver, owned, now);
                     }
                     continue;
                 }
@@ -839,14 +814,13 @@ impl Installed {
                     epoch: clock.epoch,
                 });
             if core.admit_quic_receiver_data(
-                branch,
                 receiver,
+                owned,
                 now,
                 binding.format.delivery() == Delivery::Reliable,
                 |position, packet, repair, ingress| {
                     let key = OutputKey {
-                        branch,
-                        ingress,
+                        scope: scope.with_provenance(ingress),
                         position,
                         repair,
                         rtp: None,

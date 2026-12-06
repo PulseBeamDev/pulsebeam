@@ -1264,34 +1264,45 @@ impl Connection {
 
     pub(crate) fn matches_network_repair(
         &self,
-        branch: crate::shard::router::FabricLocalBranch,
+        installation: pulsebeam_rtc::DataChannelInstallation,
         child: crate::route::fabric::network_repair::RepairChild,
         packet: &crate::route::fabric::local::OwnedPacket,
     ) -> bool {
         self.connection_id == child.receiver
-            && self.reliable_subscriber_branch(branch).is_some_and(|lease| {
-                lease.endpoint.source == child.route.source && lease.endpoint.branch == child.route.branch
-            })
-            && self.fabric_data.values().any(|lease| {
-                matches!(lease, FabricDataLease::Output(output) if output.branch == branch && output.matches_repair(packet, child.demand.request.fragment))
-            })
+            && self
+                .reliable_subscriber_installation(installation)
+                .is_some_and(|lease| {
+                    lease.endpoint.source == child.route.source
+                        && lease.endpoint.branch == child.route.branch
+                })
+            && self
+                .fabric_data_output(installation)
+                .is_some_and(|output| output.matches_repair(packet, child.demand.request.fragment))
+    }
+
+    fn fabric_data_output(
+        &self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+    ) -> Option<&data_fabric::Output> {
+        match self.fabric_data.get(&installation.channel())? {
+            FabricDataLease::Output(output) if output.installation == installation => Some(output),
+            _ => None,
+        }
     }
 
     pub(crate) fn write_fabric_data(
         &mut self,
-        branch: crate::shard::router::FabricLocalBranch,
+        installation: pulsebeam_rtc::DataChannelInstallation,
         packet: crate::route::fabric::local::PacketView<'_>,
         repair: Option<crate::route::fabric::local::RepairFragment>,
     ) -> Result<(), data_fabric::WriteError> {
-        let output = self
-            .fabric_data
-            .values()
-            .find_map(|lease| match lease {
-                FabricDataLease::Output(output) if output.branch == branch => Some(output),
-                _ => None,
-            })
-            .ok_or(data_fabric::WriteError::Binding)?;
-        let installation = output.installation;
+        let Some(FabricDataLease::Output(output)) = self.fabric_data.get(&installation.channel())
+        else {
+            return Err(data_fabric::WriteError::Binding);
+        };
+        if output.installation != installation {
+            return Err(data_fabric::WriteError::Binding);
+        }
         if !self.fabric_io_authorized()
             || (self
                 .native_receivers
@@ -1301,16 +1312,18 @@ impl Connection {
         {
             return Err(data_fabric::WriteError::Binding);
         }
-        if repair.is_some() && self.reliable_subscriber_branch(branch).is_none() {
+        if repair.is_some()
+            && self
+                .reliable_subscriber_installation(installation)
+                .is_none()
+        {
             return Err(data_fabric::WriteError::Binding);
         }
         output.write(&mut self.transport, packet, repair)
     }
 
     pub(crate) fn attach_fabric_data_output(&mut self, output: data_fabric::Output) -> bool {
-        if !self.can_stage_fabric_data(output.installation, false)
-            || self.fabric_data.values().any(|entry| matches!(entry, FabricDataLease::Output(other) if other.branch == output.branch))
-        {
+        if !self.can_stage_fabric_data(output.installation, false) {
             return false;
         }
         self.fabric_data.insert(
@@ -1546,7 +1559,7 @@ impl Connection {
 
     pub(crate) fn write_fabric_expectation(
         &mut self,
-        branch: crate::shard::router::FabricLocalBranch,
+        installation: pulsebeam_rtc::DataChannelInstallation,
         unit: crate::route::fabric::local::DataExpectation,
         incarnation: std::num::NonZeroU64,
     ) -> crate::route::fabric::local::ExpectationWrite {
@@ -1555,7 +1568,7 @@ impl Connection {
 
         self.observe_native_terminal();
         let Some(lease) = self
-            .reliable_subscriber_branch(branch)
+            .reliable_subscriber_installation(installation)
             .filter(|lease| lease.endpoint.branch == incarnation)
         else {
             return ExpectationWrite::Revoked;

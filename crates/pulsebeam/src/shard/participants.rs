@@ -17,7 +17,7 @@ use crate::{
     route::NodeTransportAddress,
     shard::{
         demux::Demuxer,
-        router::{FabricLocalBranch, FabricSourceHandle},
+        router::{FabricLocalBranch, FabricSourceHandle, ReceiverInstallation, SubscriberBindings},
     },
 };
 
@@ -146,8 +146,8 @@ struct QuicOwner {
     ingress: NodeTransportAddress,
     association: NonZeroU64,
     grant: QuicGrant,
-    data_receivers: BTreeMap<FabricLocalBranch, SubscriberLease>,
-    data_control: VecDeque<(SubscriberLease, SubscriberRecord)>,
+    data_receivers: BTreeMap<u64, SubscriberLease>,
+    data_control: VecDeque<(pulsebeam_rtc::MediaScope, SubscriberLease, SubscriberRecord)>,
     publisher_control: VecDeque<(FabricSourceHandle, PublisherRecord)>,
     publisher_refresh: VecDeque<(FabricSourceHandle, u32, pulsebeam_runtime::time::Instant)>,
 }
@@ -283,7 +283,7 @@ impl ParticipantRegistry {
         else {
             return false;
         };
-        match owner.data_receivers.entry(lease.branch) {
+        match owner.data_receivers.entry(lease.owned) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(lease);
                 true
@@ -292,22 +292,19 @@ impl ParticipantRegistry {
         }
     }
 
-    pub(super) fn unbind_quic_data_receiver(
-        &mut self,
-        handle: ParticipantHandle,
-        branch: FabricLocalBranch,
-    ) {
+    pub(super) fn unbind_quic_data_receiver(&mut self, handle: ParticipantHandle, owned: u64) {
         if let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut) {
-            owner.data_receivers.remove(&branch);
+            owner.data_receivers.remove(&owned);
             owner
                 .data_control
-                .retain(|(lease, _)| lease.branch != branch);
+                .retain(|(_, lease, _)| lease.owned != owned);
         }
     }
 
     pub(super) fn enqueue_quic_subscriber_control(
         &mut self,
         handle: ParticipantHandle,
+        scope: pulsebeam_rtc::MediaScope,
         lease: SubscriberLease,
         record: SubscriberRecord,
     ) -> bool {
@@ -317,18 +314,18 @@ impl ParticipantRegistry {
             return false;
         };
         if owner.data_control.len() >= MAX_PENDING
-            || owner.data_receivers.get(&lease.branch) != Some(&lease)
+            || owner.data_receivers.get(&lease.owned) != Some(&lease)
         {
             return false;
         }
-        owner.data_control.push_back((lease, record));
+        owner.data_control.push_back((scope, lease, record));
         self.wake_quic(handle)
     }
 
     pub(super) fn pop_quic_subscriber_control(
         &mut self,
         handle: ParticipantHandle,
-    ) -> Option<(SubscriberLease, SubscriberRecord)> {
+    ) -> Option<(pulsebeam_rtc::MediaScope, SubscriberLease, SubscriberRecord)> {
         let ShardOwner::Quic(owner) = self.participants.get_mut(handle)?.as_mut() else {
             return None;
         };
@@ -403,27 +400,48 @@ impl ParticipantRegistry {
         let ShardOwner::Quic(owner) = self.participants.get(handle)?.as_ref() else {
             return None;
         };
-        owner
-            .data_receivers
-            .values()
-            .find(|lease| lease.owned == owned)
-            .copied()
+        owner.data_receivers.get(&owned).copied()
     }
 
     pub(super) fn reliable_receiver(
         &self,
+        bindings: &SubscriberBindings,
         handle: ParticipantHandle,
         branch: FabricLocalBranch,
         unix_now: Option<u64>,
     ) -> Option<SubscriberLease> {
-        match self.participants.get(handle)?.as_ref() {
-            ShardOwner::Rtc(owner) => owner.reliable_subscriber_branch(branch),
-            ShardOwner::Quic(owner)
+        match (
+            self.participants.get(handle)?.as_ref(),
+            bindings.installation(branch, handle)?,
+        ) {
+            (ShardOwner::Rtc(owner), ReceiverInstallation::Sctp(installation)) => {
+                owner.reliable_subscriber_installation(installation)
+            }
+            (ShardOwner::Quic(owner), ReceiverInstallation::Quic(owned))
                 if self.quic_owner_authorized(handle, owner.association, unix_now?) =>
             {
-                owner.data_receivers.get(&branch).copied()
+                owner.data_receivers.get(&owned).copied()
             }
-            ShardOwner::Quic(_) => None,
+            _ => None,
+        }
+    }
+
+    pub(super) fn reliable_installation(
+        &self,
+        handle: ParticipantHandle,
+        lease: SubscriberLease,
+        unix_now: Option<u64>,
+    ) -> Option<ReceiverInstallation> {
+        match self.participants.get(handle)?.as_ref() {
+            ShardOwner::Rtc(owner) => {
+                let (installation, current) = owner.reliable_subscriber(lease.owned)?;
+                (current == lease).then_some(ReceiverInstallation::Sctp(installation))
+            }
+            ShardOwner::Quic(owner) => {
+                (self.quic_owner_authorized(handle, owner.association, unix_now?)
+                    && owner.data_receivers.get(&lease.owned) == Some(&lease))
+                .then_some(ReceiverInstallation::Quic(lease.owned))
+            }
         }
     }
 

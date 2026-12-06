@@ -1548,20 +1548,21 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
             revoke: Vec::new(),
             subscribe: vec![receiver_id],
         });
-        let branch = core
-            .install_quic_rtp_branch(receiver, publication, emission(rx), None)
+        let owned = 3;
+        let scope = core
+            .install_quic_rtp_receiver(receiver, owned, publication, emission(rx), None)
             .unwrap();
         let now = expiry;
         core.ingest_quic_media_packet(source, receiver, ingress, &packet, now);
         assert_eq!(
-            core.admit_quic_rtp(branch, receiver, now, |_, _, _| panic!("foreign owner")),
+            core.admit_quic_rtp(receiver, owned, now, |_, _, _| panic!("foreign owner")),
             Ok(None)
         );
         core.ingest_quic_media_packet(source, publisher, ingress, &packet, now);
         let mut output = [0; MAX_PACKET_BYTES];
         let mut len = 0;
         assert_eq!(
-            core.admit_quic_rtp(branch, receiver, now, |_, packet, _| {
+            core.admit_quic_rtp(receiver, owned, now, |_, packet, _| {
                 len = rx.write(&packet, &mut output).map_err(|_| ())?;
                 Ok(())
             }),
@@ -1573,18 +1574,44 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         assert_eq!(packet.payload(), &[0x42, 0x24]);
         assert_eq!(packet.extensions().next().unwrap().value, &capture);
         use crate::shard::quic::SendScope;
-        let scope = SendScope::Subscriber {
-            branch,
-            ingress: None,
-        };
+        let scope = SendScope::Subscriber(scope);
         assert!(core.quic_send_authorized(receiver_id, receiver_transport, receiver_serial, scope));
         assert!(!core.quic_send_authorized(receiver_id, receiver_transport, association, scope));
-        core.retire_quic_publication(publication);
+        core.execution.apply_fabric_interests_at(
+            &FabricInterests {
+                publication,
+                revoke: vec![receiver_id],
+                subscribe: vec![receiver_id],
+            },
+            2,
+        );
+        assert!(core.quic_receiver_scope(receiver, owned).is_none());
+        assert_eq!(
+            core.admit_quic_rtp(receiver, owned, now, |_, _, _| panic!("revoked receiver")),
+            Ok(None)
+        );
+        let successor = SendScope::Subscriber(
+            core.install_quic_rtp_receiver(receiver, owned, publication, emission(rx), None)
+                .unwrap(),
+        );
         assert!(!core.quic_send_authorized(
             receiver_id,
             receiver_transport,
             receiver_serial,
             scope
+        ));
+        assert!(core.quic_send_authorized(
+            receiver_id,
+            receiver_transport,
+            receiver_serial,
+            successor
+        ));
+        core.retire_quic_publication(publication);
+        assert!(!core.quic_send_authorized(
+            receiver_id,
+            receiver_transport,
+            receiver_serial,
+            successor
         ));
         assert!(core.quic_send_authorized(
             receiver_id,
@@ -1691,29 +1718,48 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
         .unwrap();
     let lease = crate::participant::data_fabric::SubscriberLease {
         owned: 1,
-        branch,
         endpoint: pulsebeam_proto::data_control::SubscriberBinding {
             source: execution.runtime.fabric_incarnation(source).unwrap(),
             branch: NonZeroU64::new(11).unwrap(),
         },
     };
-    assert!(execution.registry.bind_quic_data_receiver(other, lease));
-    assert_eq!(
+    let receiver_installation = ReceiverInstallation::Quic(lease.owned);
+    assert!(
         execution
-            .registry
-            .reliable_receiver(other, branch, Some(99)),
+            .runtime
+            .bind_receiver(other, receiver_installation, branch)
+    );
+    assert!(execution.registry.bind_quic_data_receiver(other, lease));
+    let scope = branch.scope().unwrap();
+    assert_eq!(
+        execution.registry.reliable_receiver(
+            &execution.runtime.subscriber_bindings,
+            other,
+            branch,
+            Some(99)
+        ),
         Some(lease)
     );
     assert!(
         execution
             .registry
-            .reliable_receiver(other, branch, Some(100))
+            .reliable_receiver(
+                &execution.runtime.subscriber_bindings,
+                other,
+                branch,
+                Some(100)
+            )
             .is_none()
     );
     assert!(
         execution
             .registry
-            .reliable_receiver(publisher, branch, Some(99))
+            .reliable_receiver(
+                &execution.runtime.subscriber_bindings,
+                publisher,
+                branch,
+                Some(99)
+            )
             .is_none()
     );
     let unit = crate::route::fabric::local::DataExpectation {
@@ -1748,7 +1794,8 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
         },
     };
     let status = pulsebeam_proto::data_control::RepairStatus::HandedOff;
-    execution.report_fabric_repair(other, lease, request, status);
+    assert!(execution.quic_subscriber_control_live(other, scope, lease));
+    execution.report_fabric_repair(other, branch, lease, request, status);
     assert_eq!(
         execution.registry.schedule.pop(),
         Some((Endpoint::Quic(2), false))
@@ -1756,7 +1803,7 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
     assert_eq!(execution.registry.schedule.pop(), None);
     assert_eq!(
         execution.registry.pop_quic_subscriber_control(other),
-        Some((lease, lease.repair_outcome(request, status)))
+        Some((scope, lease, lease.repair_outcome(request, status)))
     );
     let record = pulsebeam_proto::data_control::subscriber_observation::Record::Expectation(
         lease.expectation(unit),
@@ -1765,24 +1812,44 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
         assert!(
             execution
                 .registry
-                .enqueue_quic_subscriber_control(other, lease, record)
+                .enqueue_quic_subscriber_control(other, scope, lease, record)
         );
     }
     assert!(
         !execution
             .registry
-            .enqueue_quic_subscriber_control(other, lease, record)
+            .enqueue_quic_subscriber_control(other, scope, lease, record)
     );
     assert_eq!(
         execution.registry.pop_quic_subscriber_control(other),
-        Some((lease, record))
+        Some((scope, lease, record))
     );
     assert_eq!(
         execution.registry.schedule.pop(),
         Some((Endpoint::Quic(2), false))
     );
     assert_eq!(execution.registry.schedule.pop(), None);
-    execution.registry.unbind_quic_data_receiver(other, branch);
+    execution
+        .runtime
+        .retire_receiver(other, receiver_installation);
+    assert!(!execution.quic_subscriber_control_live(other, scope, lease));
+    let successor = execution
+        .runtime
+        .install_fabric_branch(track, source, other, Emission::data(false), None)
+        .unwrap();
+    assert!(
+        execution
+            .runtime
+            .bind_receiver(other, receiver_installation, successor)
+    );
+    assert!(execution.quic_subscriber_control_live(other, successor.scope().unwrap(), lease));
+    assert!(!execution.quic_subscriber_control_live(other, scope, lease));
+    execution
+        .runtime
+        .retire_receiver(other, receiver_installation);
+    execution
+        .registry
+        .unbind_quic_data_receiver(other, lease.owned);
     assert!(
         execution
             .registry
@@ -1792,7 +1859,12 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
     assert!(
         execution
             .registry
-            .reliable_receiver(other, branch, Some(99))
+            .reliable_receiver(
+                &execution.runtime.subscriber_bindings,
+                other,
+                branch,
+                Some(99)
+            )
             .is_none()
     );
     let image = crate::participant::data_fabric::data_image(&r3_record(), None).unwrap();
@@ -1895,21 +1967,21 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
         other,
         reliable,
         now,
-        |_, _| None
+        |_, _, _| None
     ));
     assert!(!execution.runtime.accept_quic_data_expectation(
         source,
         publisher,
         reliable,
         reliable.expires,
-        |_, _| None
+        |_, _, _| None
     ));
     assert!(execution.runtime.accept_quic_data_expectation(
         source,
         publisher,
         reliable,
         now,
-        |_, _| None
+        |_, _, _| None
     ));
     assert!(matches!(
         execution
@@ -2137,7 +2209,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     assert_eq!(
         execution
             .runtime
-            .accept_shard_data_expectation(&notice, now, |_, member| {
+            .accept_shard_data_expectation(&notice, now, |_, _, member| {
                 Some(if member == replacement {
                     ShardDataReceiver {
                         branch: NonZeroU64::MAX,
@@ -2153,7 +2225,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     assert_eq!(
         execution
             .runtime
-            .accept_shard_data_expectation(&notice, now, |_, _| panic!(
+            .accept_shard_data_expectation(&notice, now, |_, _, _| panic!(
                 "replay must not widen cohort"
             )),
         Some(ExpectationAdmission::Replay)
@@ -2162,7 +2234,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         execution.runtime.tick_fabric_data_propagation(
             source,
             now,
-            |candidate, _, expected, incarnation| {
+            |_, candidate, _, expected, incarnation| {
                 assert_eq!(
                     (candidate, expected, incarnation),
                     (branch, unit, receiver.branch)
@@ -2175,7 +2247,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     assert_eq!(
         execution
             .runtime
-            .tick_fabric_data_propagation(source, now, |_, _, _, _| panic!("no second member")),
+            .tick_fabric_data_propagation(source, now, |_, _, _, _, _| panic!("no second member")),
         None
     );
     assert!(execution.runtime.settle_fabric_data_propagation(
@@ -2249,19 +2321,15 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
             )
             .is_some_and(|handoff| handoff.completed == Some(request))
     );
-    let lease = crate::participant::data_fabric::SubscriberLease {
-        owned: 1,
-        branch,
-        endpoint: pulsebeam_proto::data_control::SubscriberBinding {
-            source: binding.incarnation,
-            branch: receiver.branch,
-        },
-    };
     use crate::route::fabric::local::ReceiptAcceptance;
     assert_eq!(
-        execution
-            .runtime
-            .record_fabric_assembly_receipt(receiver_handle, lease, unit, now),
+        execution.runtime.record_fabric_assembly_receipt(
+            receiver_handle,
+            branch,
+            receiver.branch,
+            unit,
+            now
+        ),
         Some(ReceiptAcceptance::First)
     );
     assert!(execution.runtime.next_fabric_delivery_report().is_some());
@@ -2285,22 +2353,30 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     });
     assert!(execution.runtime.next_fabric_delivery_report().is_none());
     assert_eq!(
-        execution
-            .runtime
-            .record_fabric_assembly_receipt(receiver_handle, lease, unit, now),
+        execution.runtime.record_fabric_assembly_receipt(
+            receiver_handle,
+            branch,
+            receiver.branch,
+            unit,
+            now
+        ),
         Some(ReceiptAcceptance::Replay)
     );
     assert_eq!(
-        execution
-            .runtime
-            .record_fabric_assembly_receipt(receiver_handle, lease, unit, expires),
+        execution.runtime.record_fabric_assembly_receipt(
+            receiver_handle,
+            branch,
+            receiver.branch,
+            unit,
+            expires
+        ),
         None
     );
     execution.apply_lifecycle_op(&ShardUpdateOp::RetireRoute { address });
     assert_eq!(
         execution
             .runtime
-            .accept_shard_data_expectation(&notice, now, |_, _| panic!("retired route")),
+            .accept_shard_data_expectation(&notice, now, |_, _, _| panic!("retired route")),
         None
     );
 }

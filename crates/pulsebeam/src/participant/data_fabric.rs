@@ -67,7 +67,6 @@ pub(crate) struct ReceiverStage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SubscriberLease {
     pub(crate) owned: u64,
-    pub(crate) branch: crate::shard::router::FabricLocalBranch,
     pub(crate) endpoint: pulsebeam_proto::data_control::SubscriberBinding,
 }
 
@@ -254,12 +253,9 @@ impl<I> PreparedBinding<I> {
     }
 }
 
-/// Compiled by the destination owner from an acknowledged subscriber binding.
-/// The branch and installation are compared again at handoff, not recovered
-/// from the packet, DATA channel label or stream number.
+/// Negotiated output mapping for one physical channel installation.
 pub(crate) struct Output {
-    pub(super) branch: crate::shard::router::FabricLocalBranch,
-    pub(super) installation: pulsebeam_rtc::DataChannelInstallation,
+    pub(crate) installation: pulsebeam_rtc::DataChannelInstallation,
     clock: Option<(Box<str>, u64)>,
     #[cfg(feature = "sim")]
     source: core::num::NonZeroU64,
@@ -267,7 +263,6 @@ pub(crate) struct Output {
 
 impl Output {
     pub(crate) fn from_subscriber(
-        branch: crate::shard::router::FabricLocalBranch,
         binding: InstalledBinding,
         clock: Option<Clock<'_>>,
     ) -> Option<Self> {
@@ -278,7 +273,6 @@ impl Output {
             return None;
         }
         Some(Self {
-            branch,
             installation: binding.channel.association,
             clock: clock.map(|clock| (Box::from(clock.id), clock.epoch)),
             #[cfg(feature = "sim")]

@@ -30,7 +30,7 @@ mod ownership_proof;
 use ownership::{Delivery, Generation, StreamUse};
 
 /// One RTC-owned installation lifetime. Copying this token does not grant SID reuse.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DataChannelInstallation {
     context: [u8; 32],
     channel: DataChannelId,

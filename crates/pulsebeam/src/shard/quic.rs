@@ -48,11 +48,11 @@ type Association = ServerAssociation<SendScope>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendScope {
     Session,
-    Subscriber {
-        branch: super::router::FabricLocalBranch,
-        ingress: Option<NonZeroU64>,
+    Subscriber(pulsebeam_rtc::MediaScope),
+    SubscriberControl {
+        scope: pulsebeam_rtc::MediaScope,
+        lease: crate::participant::data_fabric::SubscriberLease,
     },
-    SubscriberControl(crate::participant::data_fabric::SubscriberLease),
     Publisher(super::router::FabricSourceHandle),
 }
 
@@ -133,8 +133,8 @@ impl Installed {
             }
         }
         let owner = core.quic_owner_handle(self.transport)?;
-        if let Some((lease, frame)) = core.take_quic_subscriber_control(owner) {
-            return Some((SendScope::SubscriberControl(lease), frame));
+        if let Some(control) = core.take_quic_subscriber_control(owner) {
+            return Some(control);
         }
         while let Some((source, record)) = core.pop_quic_publisher_control(owner) {
             if let Some(frame) = self.publisher_control(source, record) {
@@ -410,7 +410,6 @@ impl QuicShard {
             .and_then(|session| Some((session.serial, session.installed?)))
         {
             installed.retire_publishers(core);
-            installed.retire_receivers(core);
             core.retire_quic_owner(installed.connection, installed.transport, serial);
             events.push_back(ShardEvent::ParticipantClosed {
                 participant: installed.participant,
