@@ -2406,6 +2406,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     let value = first.arrival_view(0).unwrap();
     let offer = ShardOffer {
         binding,
+        interests_through: 1,
         arrival: now,
         ready_at: None,
         sequence: 1,
@@ -2515,11 +2516,14 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     // against an earlier cross-worker source installation.
     let (new_viewer_id, _, new_viewer) = participant(&mut execution, 3, "new-viewer");
     let old_source = execution.runtime.shard_fabric_source(binding).unwrap();
-    execution.apply_fabric_interests(&FabricInterests {
-        publication,
-        revoke: Vec::new(),
-        subscribe: vec![new_viewer_id, receiver_id],
-    });
+    execution.apply_fabric_interests_at(
+        &FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: vec![new_viewer_id, receiver_id],
+        },
+        2,
+    );
     assert!(
         execution
             .runtime
@@ -2532,6 +2536,18 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
             .is_none()
     );
 
+    let refresh = ShardUpdateOp::InstallShardFabricSource {
+        binding,
+        encoding: None,
+        emission,
+    };
+    let bind = ShardUpdateOp::BindShardFabricDestination { binding };
+    execution.apply_lifecycle_op_at(&refresh, 2);
+    producer.apply_lifecycle_op_at(&bind, 2);
+    let survivor = execution
+        .install_fabric_branch(track, old_source, new_viewer, emission)
+        .unwrap();
+
     // Removing and re-adding the same live connection cannot grant it the
     // entitlement of mailbox work sent before the removal.
     assert_eq!(
@@ -2541,29 +2557,60 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
             .enqueued,
         1
     );
-    execution.apply_fabric_interests(&FabricInterests {
-        publication,
-        revoke: vec![receiver_id],
-        subscribe: vec![receiver_id],
-    });
+    execution.apply_fabric_interests_at(
+        &FabricInterests {
+            publication,
+            revoke: vec![receiver_id],
+            subscribe: vec![receiver_id],
+        },
+        3,
+    );
     assert!(
         execution
             .install_fabric_branch(track, old_source, receiver, emission)
             .is_none()
     );
-    assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
-    let ShardFrame::Fabric(pending) = frames.pop().unwrap().packet else {
-        unreachable!()
+    execution.apply_lifecycle_op_at(&refresh, 3);
+    producer.apply_lifecycle_op_at(&bind, 3);
+    let rebound = execution
+        .install_fabric_branch(track, old_source, receiver, emission)
+        .unwrap();
+    let read_sequence = |_: &mut crate::participant::Connection, sequence, _: PacketView<'_>, _| {
+        Ok::<_, ()>(sequence)
     };
+    assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
+    execution.on_shard_frames([frames.pop().unwrap().packet], retry_at, &Local);
     assert_eq!(
-        execution.runtime.offer_shard_fabric(retry_at, pending),
-        Err(Rejection::Binding)
+        execution.admit_fabric(survivor, new_viewer, retry_at, read_sequence),
+        Ok(Some(3))
+    );
+    assert_eq!(
+        execution.admit_fabric(rebound, receiver, retry_at, read_sequence),
+        Ok(None)
+    );
+
+    assert_eq!(
+        producer
+            .offer_fabric(source, publisher, retry_at, retry_at, 4, packet(4))
+            .unwrap()
+            .enqueued,
+        1
+    );
+    assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
+    execution.on_shard_frames([frames.pop().unwrap().packet], retry_at, &Local);
+    assert_eq!(
+        execution.admit_fabric(survivor, new_viewer, retry_at, read_sequence),
+        Ok(Some(4))
+    );
+    assert_eq!(
+        execution.admit_fabric(rebound, receiver, retry_at, read_sequence),
+        Ok(Some(4))
     );
 
     // A frame held in the mailbox must not alias a replacement at this slot.
     assert_eq!(
         producer
-            .offer_fabric(source, publisher, retry_at, retry_at, 4, packet(4))
+            .offer_fabric(source, publisher, retry_at, retry_at, 5, packet(5))
             .unwrap()
             .enqueued,
         1
@@ -2589,7 +2636,24 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         incarnation: producer.runtime.fabric_incarnation(new_source).unwrap(),
         ..binding
     };
-    let successor = install(&mut execution, new_binding, reconnected);
+    execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
+        address: new_binding.destination,
+        action: TrackRouteAction::Forward {
+            publication_id: publication,
+        },
+    });
+    execution.apply_lifecycle_op_at(
+        &ShardUpdateOp::InstallShardFabricSource {
+            binding: new_binding,
+            encoding: None,
+            emission,
+        },
+        4,
+    );
+    let imported = execution.runtime.shard_fabric_source(new_binding).unwrap();
+    let successor = execution
+        .install_fabric_branch(track, imported, reconnected, emission)
+        .unwrap();
     execution.apply_lifecycle_op(&ShardUpdateOp::RetireRoute { address });
     execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
         binding,
@@ -2636,9 +2700,12 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         publication_id: publication,
         plan: Some(plan),
     });
-    producer.apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination {
-        binding: new_binding,
-    });
+    producer.apply_lifecycle_op_at(
+        &ShardUpdateOp::BindShardFabricDestination {
+            binding: new_binding,
+        },
+        4,
+    );
     assert_eq!(
         producer
             .offer_fabric(new_source, publisher, retry_at, retry_at, 4, packet(4))

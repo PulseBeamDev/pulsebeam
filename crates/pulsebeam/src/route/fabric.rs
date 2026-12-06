@@ -230,6 +230,7 @@ impl LiveRelayChange {
 #[derive(Clone, Debug)]
 pub(crate) struct ShardOffer {
     pub binding: ShardBinding,
+    pub interests_through: u64,
     pub arrival: Instant,
     pub ready_at: Option<std::time::Instant>,
     pub sequence: u64,

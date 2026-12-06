@@ -2127,7 +2127,16 @@ impl ShardExecution {
             .install_network_repair(child, target, lifetime, Instant::now())
     }
 
+    #[cfg(test)]
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
+        self.apply_lifecycle_op_at(op, 1);
+    }
+
+    pub(super) fn apply_lifecycle_op_at(
+        &mut self,
+        op: &crate::shard_update::ShardUpdateOp,
+        generation: u64,
+    ) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
             crate::shard_update::ShardUpdateOp::InstallRoute { address, action } => {
@@ -2153,7 +2162,7 @@ impl ShardExecution {
                 if let Some(track) = self.runtime.track_handle(binding.publication)
                     && self
                         .runtime
-                        .install_shard_fabric_source(*binding, *encoding, *emission)
+                        .install_shard_fabric_source(*binding, *encoding, *emission, generation)
                         .is_some()
                     && (emission.profile() == pulsebeam_core::fabric::Profile::Data
                         || Self::local_rtp_profile_enabled(emission.profile()))
@@ -2162,7 +2171,9 @@ impl ShardExecution {
                 }
             }
             crate::shard_update::ShardUpdateOp::BindShardFabricDestination { binding } => {
-                let _ = self.runtime.bind_shard_fabric_destination(*binding);
+                let _ = self
+                    .runtime
+                    .bind_shard_fabric_destination(*binding, generation);
             }
             crate::shard_update::ShardUpdateOp::SetShardDataReceiver { ready, enabled } => {
                 self.runtime.set_shard_data_ready(*ready, *enabled);
@@ -2376,9 +2387,18 @@ impl ShardExecution {
         cost
     }
 
+    #[cfg(test)]
     pub(super) fn apply_fabric_interests(
         &mut self,
         change: &crate::shard_update::FabricInterests,
+    ) -> usize {
+        self.apply_fabric_interests_at(change, 1)
+    }
+
+    pub(super) fn apply_fabric_interests_at(
+        &mut self,
+        change: &crate::shard_update::FabricInterests,
+        generation: u64,
     ) -> usize {
         let Some(track) = self.runtime.track_handle(change.publication) else {
             return 0;
@@ -2388,7 +2408,7 @@ impl ShardExecution {
         let subscribe: Vec<_> = change.subscribe.iter().filter_map(resolve).collect();
         let previous = self.has_planned_subscribers(track);
         self.runtime
-            .change_fabric_interests(track, &revoke, &subscribe);
+            .change_fabric_interests(track, &revoke, &subscribe, generation);
         self.update_fabric_demand(track, change.publication, previous);
         for destination in subscribe {
             if !self.registry.wake_quic(destination) {

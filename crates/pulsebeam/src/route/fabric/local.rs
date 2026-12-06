@@ -571,9 +571,15 @@ fn covers_omission(run: Option<OmissionRun>, positions: std::ops::Range<u64>) ->
 }
 
 #[derive(Clone, Copy)]
-struct NetworkLive {
-    ingress: NonZeroU64,
-    omitted: Option<OmissionRun>,
+enum LiveIngress {
+    Publisher,
+    Shard {
+        interests_through: u64,
+    },
+    Network {
+        ingress: NonZeroU64,
+        omitted: Option<OmissionRun>,
+    },
 }
 
 struct Frozen {
@@ -583,6 +589,7 @@ struct Frozen {
     live_arrival: Option<Instant>,
     ready_at: Option<std::time::Instant>,
     live_ingress: Option<NonZeroU64>,
+    interests_through: Option<u64>,
     omitted: Option<OmissionRun>,
     projection: Option<ProjectionEvidence>,
     h264_base: BasePacket,
@@ -655,6 +662,7 @@ pub(crate) struct Transit<'a> {
 
 struct Branch {
     destination: ParticipantHandle,
+    interest_start: u64,
     admissions: LiveAdmissions,
     repairs: Option<Box<repair::Repairs>>,
     queue: VecDeque<Queued>,
@@ -765,6 +773,7 @@ impl SourceFanout {
         }
         Some(self.branches.insert(Branch {
             destination,
+            interest_start: 0,
             admissions: LiveAdmissions::default(),
             repairs: None,
             queue: VecDeque::with_capacity(QUEUE_PACKETS),
@@ -776,6 +785,12 @@ impl SourceFanout {
             last_omitted: None,
             missing: VecDeque::new(),
         }))
+    }
+
+    pub(crate) fn set_branch_interest_start(&mut self, branch: FabricBranchHandle, start: u64) {
+        if let Some(branch) = self.branches.get_mut(branch) {
+            branch.interest_start = start;
+        }
     }
 
     pub(crate) fn branch_target(&self, branch: FabricBranchHandle) -> Option<DecodeTarget> {
@@ -1424,6 +1439,7 @@ impl SourceFanout {
                     live_arrival: None,
                     ready_at: None,
                     live_ingress: None,
+                    interests_through: None,
                     omitted: None,
                     projection: None,
                     h264_base: BasePacket::Unknown,
@@ -1747,7 +1763,14 @@ impl SourceFanout {
         sequence: u64,
         packet: OwnedPacket,
     ) -> Result<Offers, Rejection> {
-        self.offer_from(now, arrival, sequence, Some(packet), None, None)
+        self.offer_from(
+            now,
+            arrival,
+            sequence,
+            Some(packet),
+            LiveIngress::Publisher,
+            None,
+        )
     }
 
     pub(crate) fn offer_from_shard(
@@ -1760,7 +1783,9 @@ impl SourceFanout {
             offer.arrival,
             offer.sequence,
             Some(offer.packet),
-            None,
+            LiveIngress::Shard {
+                interests_through: offer.interests_through,
+            },
             offer.ready_at,
         )?;
         if let Some(ntp) = offer.sender_ntp {
@@ -1847,7 +1872,7 @@ impl SourceFanout {
             Instant::from_std(arrival),
             sequence,
             original,
-            None,
+            LiveIngress::Publisher,
             Some(input.ready_at),
         )?;
         report.admitted_endpoint = admitted_endpoint;
@@ -1878,6 +1903,7 @@ impl SourceFanout {
                 live_arrival: None,
                 ready_at: None,
                 live_ingress: None,
+                interests_through: None,
                 omitted: None,
                 projection: None,
                 h264_base: BasePacket::Unknown,
@@ -1931,7 +1957,7 @@ impl SourceFanout {
         sequence: u64,
     ) -> Result<Offers, Rejection> {
         self.endpoint_data(sequence).ok_or(Rejection::Stale)?;
-        self.offer_from(now, arrival, sequence, None, None, None)
+        self.offer_from(now, arrival, sequence, None, LiveIngress::Publisher, None)
     }
 
     fn offer_from(
@@ -1940,11 +1966,14 @@ impl SourceFanout {
         arrival: Instant,
         sequence: u64,
         packet: Option<OwnedPacket>,
-        network: Option<NetworkLive>,
+        origin: LiveIngress,
         ready_at: Option<std::time::Instant>,
     ) -> Result<Offers, Rejection> {
-        let ingress = network.map(|live| live.ingress);
-        let omitted = network.and_then(|live| live.omitted);
+        let (ingress, omitted, interests_through) = match origin {
+            LiveIngress::Publisher => (None, None, None),
+            LiveIngress::Shard { interests_through } => (None, None, Some(interests_through)),
+            LiveIngress::Network { ingress, omitted } => (Some(ingress), omitted, None),
+        };
         if self.fenced {
             return Err(Rejection::Fenced);
         }
@@ -2018,6 +2047,11 @@ impl SourceFanout {
             })
             .flatten();
         let new_live = original.is_none_or(|frozen| frozen.live_arrival.is_none());
+        let interests_through = if new_live {
+            interests_through
+        } else {
+            original.and_then(|frozen| frozen.interests_through)
+        };
         let mut dd_sample = DecodeTargetSample::None;
         if new_live && self.emission.selects_dd_encoding() && !ordered {
             dd_sample.record(
@@ -2037,6 +2071,7 @@ impl SourceFanout {
                 frozen.live_arrival = Some(arrival);
                 frozen.ready_at = ready_at;
                 frozen.live_ingress = ingress;
+                frozen.interests_through = interests_through;
                 frozen.omitted = omitted;
                 frozen.projection = projection;
                 frozen.h264_base = h264_base;
@@ -2055,6 +2090,7 @@ impl SourceFanout {
                         live_arrival: Some(arrival),
                         ready_at,
                         live_ingress: ingress,
+                        interests_through,
                         omitted,
                         projection,
                         h264_base,
@@ -2114,6 +2150,9 @@ impl SourceFanout {
         };
         for branch in self.branches.values_mut() {
             branch.discard_stale(now, &self.fates, |_| true);
+            if interests_through.is_some_and(|through| branch.interest_start > through) {
+                continue;
+            }
             branch.offer(
                 now,
                 work,
@@ -2202,6 +2241,12 @@ impl SourceFanout {
                 continue;
             };
             for branch in self.branches.values_mut() {
+                if frozen
+                    .interests_through
+                    .is_some_and(|through| branch.interest_start > through)
+                {
+                    continue;
+                }
                 branch.discard_stale(now, &self.fates, |_| true);
                 if evidence.protected_omissions && !padding_only {
                     branch.reserve_missing(now, next..position.saturating_sub(skipped));
@@ -2242,7 +2287,7 @@ impl SourceFanout {
             arrival,
             sequence,
             Some(packet),
-            Some(NetworkLive { ingress, omitted }),
+            LiveIngress::Network { ingress, omitted },
             None,
         )
         .map(|offers| (sequence, offers))

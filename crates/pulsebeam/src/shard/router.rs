@@ -317,7 +317,7 @@ enum FabricIngress {
     },
     Shard {
         binding: ShardBinding,
-        // A shard binding covers only subscriptions already present when installed.
+        // Match only interests committed at both ends of this mailbox handoff.
         subscriptions_through: u64,
         last_refresh: Option<pulsebeam_runtime::time::Instant>,
     },
@@ -405,6 +405,7 @@ struct ShardFabricDestination {
     binding: ShardBinding,
     route: crate::shard_update::CompiledRoute,
     admissions: LiveAdmissions,
+    interests_through: u64,
     ordered_receivers: Vec<crate::route::fabric::ShardDataReceiver>,
 }
 
@@ -463,7 +464,6 @@ struct TrackRuntime {
     origin: Option<ParticipantHandle>,
     publisher: Option<ParticipantHandle>,
     plan: Option<InstalledTrackPlan>,
-    last_subscription: u64,
     subscriptions: Vec<LocalSubscription>,
 }
 
@@ -477,7 +477,7 @@ pub(crate) struct InstalledTrackPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LocalSubscription {
     destination: ParticipantHandle,
-    serial: u64,
+    since: u64,
 }
 
 fn admits_fabric_encoding<'a>(
@@ -656,7 +656,11 @@ impl ShardRuntime {
         })
     }
 
-    pub(super) fn bind_shard_fabric_destination(&mut self, binding: ShardBinding) -> Option<()> {
+    pub(super) fn bind_shard_fabric_destination(
+        &mut self,
+        binding: ShardBinding,
+        generation: u64,
+    ) -> Option<()> {
         if binding.origin != self.shard_id || binding.destination.shard() == self.shard_id {
             return None;
         }
@@ -675,10 +679,14 @@ impl ShardRuntime {
             return None;
         };
         if let Some(existing) = destinations
-            .iter()
+            .iter_mut()
             .find(|branch| branch.binding.destination.shard() == route.address.shard())
         {
-            return (existing.binding == binding && existing.route == route).then_some(());
+            if existing.binding != binding || existing.route != route {
+                return None;
+            }
+            existing.interests_through = existing.interests_through.max(generation);
+            return Some(());
         }
         if destinations.len() >= MAX_BRANCHES {
             return None;
@@ -687,6 +695,7 @@ impl ShardRuntime {
             binding,
             route,
             admissions: LiveAdmissions::default(),
+            interests_through: generation,
             ordered_receivers: Vec::new(),
         });
         Some(())
@@ -740,6 +749,7 @@ impl ShardRuntime {
         binding: ShardBinding,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: Emission,
+        generation: u64,
     ) -> Option<FabricSourceHandle> {
         let track = self.shard_fabric_track(binding)?;
         let existing_source = self.shard_fabric_source(binding);
@@ -772,7 +782,7 @@ impl ShardRuntime {
             {
                 return None;
             }
-            *subscriptions_through = bound.last_subscription;
+            *subscriptions_through = (*subscriptions_through).max(generation);
             return Some(source);
         }
         if !admits_fabric_encoding(
@@ -795,7 +805,7 @@ impl ShardRuntime {
             encoding,
             ingress: FabricIngress::Shard {
                 binding,
-                subscriptions_through: bound.last_subscription,
+                subscriptions_through: generation,
                 last_refresh: None,
             },
             fanout: SourceFanout::new(emission),
@@ -837,7 +847,7 @@ impl ShardRuntime {
     pub(super) fn offer_shard_fabric(
         &mut self,
         now: pulsebeam_runtime::time::Instant,
-        offer: ShardOffer,
+        mut offer: ShardOffer,
     ) -> Result<Offers, Rejection> {
         let source = self
             .shard_fabric_source(offer.binding)
@@ -853,11 +863,12 @@ impl ShardRuntime {
         else {
             return Err(Rejection::Binding);
         };
+        offer.interests_through = offer.interests_through.min(subscriptions_through);
         if !self
             .tracks
             .get(bound.track)
             .and_then(|track| track.subscriptions.first())
-            .is_some_and(|entry| entry.serial <= subscriptions_through)
+            .is_some_and(|entry| entry.since <= offer.interests_through)
         {
             return Err(Rejection::Binding);
         }
@@ -1680,6 +1691,7 @@ impl ShardRuntime {
         track: TrackHandle,
         revoke: &[ParticipantHandle],
         subscribe: &[ParticipantHandle],
+        generation: u64,
     ) {
         let Some(bound) = self.tracks.get_mut(track) else {
             return;
@@ -1706,12 +1718,9 @@ impl ShardRuntime {
             {
                 continue;
             }
-            bound.last_subscription = bound.last_subscription.checked_add(1).unwrap_or_else(|| {
-                pulsebeam_runtime::fatal!("Fabric subscription lifetime exhausted")
-            });
             bound.subscriptions.push(LocalSubscription {
                 destination,
-                serial: bound.last_subscription,
+                since: generation,
             });
         }
         self.reconcile_fabric_tracks(track);
@@ -1970,20 +1979,20 @@ impl ShardRuntime {
         receiver: Emission,
         target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     ) -> Option<FabricLocalBranch> {
-        let serial = self
+        let since = self
             .tracks
             .get(track)?
             .subscriptions
             .iter()
             .find(|entry| entry.destination == destination)?
-            .serial;
+            .since;
         let bound = self.fabric_sources.get_mut(source)?;
         if bound.track != track
             || match &bound.ingress {
                 FabricIngress::Shard {
                     subscriptions_through,
                     ..
-                } => serial > *subscriptions_through,
+                } => since > *subscriptions_through,
                 FabricIngress::Network { members, .. } => !members.contains(&destination),
                 FabricIngress::Publisher { .. } => false,
             }
@@ -1996,6 +2005,9 @@ impl ShardRuntime {
                 .install_filtered_branch(destination, receiver, target),
             None => bound.fanout.install_branch(destination, receiver),
         }?;
+        if matches!(bound.ingress, FabricIngress::Shard { .. }) {
+            bound.fanout.set_branch_interest_start(branch, since);
+        }
         Some(FabricLocalBranch { source, branch })
     }
 
@@ -2630,6 +2642,7 @@ impl ShardRuntime {
                     }
                     destination.route.offer_fabric(ShardOffer {
                         binding: destination.binding,
+                        interests_through: destination.interests_through,
                         arrival: frozen.work.arrival(),
                         ready_at: frozen.ready_at,
                         sequence: frozen.work.sequence(),
@@ -3918,7 +3931,6 @@ impl ShardRuntime {
             origin,
             publisher,
             plan: None,
-            last_subscription: 0,
             subscriptions: Vec::new(),
         });
         self.track_handles.insert(publication_id, handle);
@@ -4015,7 +4027,7 @@ mod tests {
             ..Default::default()
         };
         runtime.apply_fabric_plan(track, Some(plan));
-        assert_eq!(runtime.bind_shard_fabric_destination(binding), Some(()));
+        assert_eq!(runtime.bind_shard_fabric_destination(binding, 1), Some(()));
         let wrong_source = ShardDataReady {
             binding: ShardBinding {
                 incarnation: NonZeroU64::MAX,
@@ -4279,7 +4291,7 @@ mod tests {
             ..Default::default()
         };
         runtime.apply_fabric_plan(track, Some(plan));
-        assert_eq!(runtime.bind_shard_fabric_destination(binding), Some(()));
+        assert_eq!(runtime.bind_shard_fabric_destination(binding, 1), Some(()));
         assert!(
             runtime.request_shard_fabric_refresh(binding, now, |source, owner, ssrc| {
                 assert_eq!((source, owner, ssrc), (second, publisher, 2));
@@ -4327,7 +4339,7 @@ mod tests {
             .routes
             .install_action(route, RouteAction::Forward { target: track });
         let plan = InstalledTrackPlan::default();
-        runtime.change_fabric_interests(track, &[], &[receiver]);
+        runtime.change_fabric_interests(track, &[], &[receiver], 1);
         let emission =
             Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let install = |runtime: &mut ShardRuntime, number: u32| {
@@ -4343,7 +4355,7 @@ mod tests {
                 payload_type: 96_u8.into(),
             };
             let source = runtime
-                .install_shard_fabric_source(binding, Some(encoding), emission)
+                .install_shard_fabric_source(binding, Some(encoding), emission, 1)
                 .unwrap();
             assert_eq!(runtime.shard_fabric_source(binding), Some(source));
             (binding, source)
