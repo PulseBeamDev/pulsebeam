@@ -615,12 +615,6 @@ impl Connection {
         self.transport.retire_tcp_flow(route);
     }
 
-    pub(crate) fn take_writer_drains(
-        &mut self,
-    ) -> Vec<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
-        self.transport.take_writer_drains()
-    }
-
     pub(crate) fn enqueue_tcp(&mut self, packet: crate::ice_tcp::TcpPacket) -> bool {
         self.transport.enqueue_tcp(packet)
     }
@@ -1834,7 +1828,12 @@ impl Connection {
     }
 
     pub(crate) fn fabric_io_authorized(&self) -> bool {
-        !self.native_terminal && self.media_ingress_authorized()
+        !self.native_terminal
+            && !self
+                .native_handoff
+                .as_ref()
+                .is_some_and(EndpointHandoff::execution_stopped)
+            && self.media_ingress_authorized()
     }
 
     pub(crate) fn fence_fabric_media(&mut self, source: FabricSourceHandle) {

@@ -641,10 +641,12 @@ async fn flow(
         read,
         &cancel,
         limits.stalled_io_timeout,
-        async |writer: &mut tcp::Writer, packet| writer.send(packet).await,
+        async |writer: &mut tcp::Writer, packet, check| writer.send_checked(packet, check).await,
     )
     .await
 }
+
+type WriteCheck<'a> = dyn FnMut(&mut std::task::Context<'_>) -> io::Result<()> + Send + 'a;
 
 // The writer, in-flight send and queue are all owned by this incarnation.
 // Leaving the select retires them together, rather than retrying on a new flow.
@@ -654,7 +656,7 @@ async fn drive_adopted<W>(
     read: impl Future<Output = io::Result<()>>,
     cancel: &CancellationToken,
     stalled_io_timeout: Duration,
-    mut send: impl AsyncFnMut(&mut W, &[u8]) -> io::Result<()>,
+    mut send: impl AsyncFnMut(&mut W, &[u8], &mut WriteCheck<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     let write = async {
         while let Some(packet) = outgoing.recv().await {
@@ -674,26 +676,26 @@ async fn drive_adopted<W>(
             if expired() || done.as_ref().is_some_and(oneshot::Sender::is_closed) {
                 continue;
             }
-            let write = send(&mut writer, &payload);
-            let write = std::pin::pin!(write);
-            let mut write = write;
-            let write = std::future::poll_fn(|cx| {
-                if expired() {
-                    return std::task::Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+            let mut check = |cx: &mut std::task::Context<'_>| {
+                if cancel.is_cancelled()
+                    || done
+                        .as_mut()
+                        .is_some_and(|done| done.poll_closed(cx).is_ready())
+                {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else if expired() {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
                 }
-                write.as_mut().poll(cx)
-            });
-            pulsebeam_runtime::select! {
-                biased;
-                _ = async { if let Some(done) = &mut done { done.closed().await; } },
-                    if done.is_some() => return Err(io::ErrorKind::Interrupted.into()),
-                result = time::timeout(stalled_io_timeout, write) => match result {
-                    Ok(result) => result?,
-                    Err(error) => {
-                        metrics::counter!("ice_tcp_stalled_write_close").increment(1);
-                        return Err(io::Error::other(error));
-                    }
-                },
+            };
+            let write = send(&mut writer, &payload, &mut check);
+            match time::timeout(stalled_io_timeout, write).await {
+                Ok(result) => result?,
+                Err(error) => {
+                    metrics::counter!("ice_tcp_stalled_write_close").increment(1);
+                    return Err(io::Error::other(error));
+                }
             }
             if let Some(done) = done {
                 let _ = done.send(());

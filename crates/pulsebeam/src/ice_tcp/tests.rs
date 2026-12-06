@@ -162,7 +162,8 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
     }
 
     impl LocalWriter<'_> {
-        async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        async fn send(&mut self, packet: &[u8], check: &mut WriteCheck<'_>) -> io::Result<()> {
+            poll_fn(|cx| Poll::Ready(check(cx))).await?;
             // Script a prefix from the local writer. Real short byte writes and
             // framing are checked independently against raw bytes in pulsebeam-tcp.
             let wire = match packet {
@@ -174,11 +175,14 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
             let cut = self.split.take().unwrap_or(wire.len());
             self.wire.borrow_mut().extend_from_slice(&wire[..cut]);
             if cut < wire.len() {
-                poll_fn(|_| match self.disposition.get() {
-                    Disposition::Hold => Poll::Pending,
-                    Disposition::Resume => Poll::Ready(Ok(())),
-                    Disposition::Fail => {
-                        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+                poll_fn(|cx| {
+                    if let Err(error) = check(cx) {
+                        return Poll::Ready(Err(error));
+                    }
+                    match self.disposition.get() {
+                        Disposition::Hold => Poll::Pending,
+                        Disposition::Resume => Poll::Ready(Ok(())),
+                        Disposition::Fail => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                     }
                 })
                 .await?;
@@ -222,7 +226,9 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     pending(),
                     &old.cancel,
                     Duration::from_secs(2),
-                    async |socket: &mut LocalWriter<'_>, packet| socket.send(packet).await,
+                    async |socket: &mut LocalWriter<'_>, packet, check| socket
+                        .send(packet, check)
+                        .await,
                 ));
                 let mut expired = old
                     .try_send_tracked(
@@ -262,7 +268,9 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     pending(),
                     &replacement.cancel,
                     Duration::from_secs(2),
-                    async |socket: &mut LocalWriter<'_>, packet| socket.send(packet).await,
+                    async |socket: &mut LocalWriter<'_>, packet, check| socket
+                        .send(packet, check)
+                        .await,
                 ));
                 let mut fresh_receipt = replacement.try_send_tracked(b"new", None).unwrap();
                 assert!(fresh_owner.as_mut().poll(&mut cx).is_pending());

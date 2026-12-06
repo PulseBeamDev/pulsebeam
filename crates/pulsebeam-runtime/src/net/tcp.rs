@@ -115,6 +115,14 @@ impl Writer {
     pub async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         self.0.send(packet).await
     }
+
+    pub async fn send_checked(
+        &mut self,
+        packet: &[u8],
+        check: impl FnMut(&mut std::task::Context<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.0.send_checked(packet, check).await
+    }
 }
 
 pub fn split(connection: Connection, max_frame_bytes: usize) -> io::Result<(Reader, Writer)> {

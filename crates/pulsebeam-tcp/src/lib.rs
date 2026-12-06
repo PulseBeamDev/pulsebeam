@@ -7,8 +7,13 @@
     reason = "standalone framing API transfers owned frames; it has no shard or shared-payload policy"
 )]
 use bytes::Bytes;
-use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use std::{
+    future::poll_fn,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf};
 
 /// A cancellation-safe, bounded RFC 4571 frame reader.
 pub struct FrameReader<R> {
@@ -143,20 +148,45 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     /// Cancellation or an I/O error can leave a partial frame on the wire. The
     /// caller must retire the stream, never retry or send another frame on it.
     pub async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.send_checked(packet, |_| Ok(())).await
+    }
+
+    /// Check the caller's write permission before each underlying write, including
+    /// between the frame header and payload. On denial, retire the stream.
+    pub async fn send_checked(
+        &mut self,
+        packet: &[u8],
+        mut check: impl FnMut(&mut Context<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let len = u16::try_from(packet.len())
             .ok()
             .filter(|_| packet.len() <= self.max)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "RFC 4571 frame exceeds limit")
             })?;
-        self.io.write_all(&len.to_be_bytes()).await?;
-        self.io.write_all(packet).await
+        for mut remaining in [len.to_be_bytes().as_slice(), packet] {
+            while !remaining.is_empty() {
+                let written = poll_fn(|cx| {
+                    if let Err(error) = check(cx) {
+                        return Poll::Ready(Err(error));
+                    }
+                    Pin::new(&mut self.io).poll_write(cx, remaining)
+                })
+                .await?;
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                remaining = remaining.get(written..).ok_or(io::ErrorKind::InvalidData)?;
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn partial_io_null_frames_and_wire_order() {
@@ -253,6 +283,7 @@ mod tests {
         enum Ending {
             Resume,
             Close,
+            Revoke,
             Fail,
         }
 
@@ -263,8 +294,8 @@ mod tests {
             (b"abcde", b"\0\x05abcde"),
         ] {
             for cut in 0..=wire.len() {
-                for ending in [Ending::Resume, Ending::Close, Ending::Fail] {
-                    if cut == wire.len() && matches!(ending, Ending::Fail) {
+                for ending in [Ending::Resume, Ending::Close, Ending::Revoke, Ending::Fail] {
+                    if cut == wire.len() && matches!(ending, Ending::Revoke | Ending::Fail) {
                         continue; // A complete frame has no pending write to fail.
                     }
                     let old_wire = RefCell::new(Vec::new());
@@ -280,9 +311,19 @@ mod tests {
                     )
                     .unwrap();
                     {
-                        let mut send = pin!(old.send(packet));
+                        let mut send = pin!(old.send_checked(packet, |_| {
+                            if matches!(ending, Ending::Revoke) && old_wire.borrow().len() == cut {
+                                return Err(io::ErrorKind::PermissionDenied.into());
+                            }
+                            Ok(())
+                        }));
                         let first = send.as_mut().poll(&mut cx);
-                        if cut == wire.len() {
+                        if matches!(ending, Ending::Revoke) {
+                            let Poll::Ready(Err(error)) = first else {
+                                panic!("authorization was not checked at byte {cut}");
+                            };
+                            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                        } else if cut == wire.len() {
                             assert!(matches!(first, Poll::Ready(Ok(()))));
                         } else {
                             assert!(first.is_pending());
@@ -297,7 +338,7 @@ mod tests {
                                         Poll::Ready(Ok(()))
                                     ));
                                 }
-                                Ending::Close => {} // Cancel the in-flight frame, then retire the writer below.
+                                Ending::Close | Ending::Revoke => {} // Retire the writer below.
                                 Ending::Fail => {
                                     disposition.set(WriteDisposition::Fail);
                                     let Poll::Ready(Err(error)) = send.as_mut().poll(&mut cx)

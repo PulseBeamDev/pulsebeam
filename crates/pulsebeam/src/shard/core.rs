@@ -1,7 +1,7 @@
 use crate::entity::{ConnectionId, EndpointKey};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
-use pulsebeam_runtime::{net, rt::EndpointRetirements, sync::oneshot};
+use pulsebeam_runtime::{net, rt::EndpointWrites, sync::oneshot};
 use slotmap::SecondaryMap;
 use std::task::Context;
 
@@ -112,13 +112,12 @@ pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
-    retirements: EndpointRetirements<ConnectionId, Option<EndpointKey>>,
+    writes: EndpointWrites<ConnectionId, Handoff, Option<EndpointKey>>,
     pub(super) runtime: ShardRuntime,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
     publisher_interests: Vec<ActivePublisherInterest>,
     plans: SecondaryMap<crate::keys::TrackHandle, crate::shard::router::InstalledTrackPlan>,
     udp_send_batch: GsoSendBatch,
-    tcp_writes: Vec<(Handoff, oneshot::Receiver<()>)>,
     pipeline: EventPipeline,
     wall: WallAnchor,
     global_clock: Option<crate::clock::reference::ShardClock>,
@@ -981,23 +980,30 @@ impl ShardCore {
         let Some(key) = self.execution.registry.resolve_transport(route.address) else {
             return;
         };
-        let Some(participant) = self.execution.registry.resolve_mut(key) else {
-            return;
-        };
         match event {
             TcpIngress::Adopt {
                 flow,
                 first_stun,
                 reply,
             } => {
-                let accepted =
-                    participant.bind_tcp_flow(*flow) && participant.enqueue_tcp(first_stun);
+                let accepted = self.execution.bind_tcp_flow(key, *flow)
+                    && self
+                        .execution
+                        .registry
+                        .resolve_mut(key)
+                        .is_some_and(|participant| participant.enqueue_tcp(first_stun));
                 let _ = reply.send(accepted);
             }
             TcpIngress::Frame(packet) => {
-                participant.enqueue_tcp(packet);
+                if let Some(participant) = self.execution.registry.resolve_mut(key) {
+                    participant.enqueue_tcp(packet);
+                }
             }
-            TcpIngress::Closed { .. } => participant.retire_tcp_flow(route),
+            TcpIngress::Closed { .. } => {
+                if let Some(participant) = self.execution.registry.resolve_mut(key) {
+                    participant.retire_tcp_flow(route);
+                }
+            }
         }
         self.execution.registry.wake_rtc(key);
     }
@@ -1240,13 +1246,12 @@ impl ShardExecution {
             shard_id,
             registry: ParticipantRegistry::new(shard_id, max_gso_segments, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
-            retirements: EndpointRetirements::default(),
+            writes: EndpointWrites::default(),
             pending_publisher_lookups: Vec::new(),
             runtime,
             publisher_interests: Vec::new(),
             plans: SecondaryMap::new(),
             udp_send_batch: GsoSendBatch::preallocated(),
-            tcp_writes: Vec::new(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
             global_clock: None,
@@ -1261,7 +1266,21 @@ impl ShardExecution {
         self.registry.schedule.retire(Endpoint::Quic(handle));
         // The same worker withdrew the association. UDP submission is synchronous,
         // so none of this incarnation's writes can still be in flight here.
-        self.retirements.begin(connection, Vec::new(), None);
+        self.writes.retire(connection, None);
+    }
+
+    fn bind_tcp_flow(&mut self, key: ParticipantHandle, mut flow: crate::ice_tcp::TcpFlow) -> bool {
+        let Some(participant) = self.registry.resolve_mut(key) else {
+            return false;
+        };
+        let drain = flow.take_drain();
+        if !participant.bind_tcp_flow(flow) {
+            return false;
+        }
+        if let Some(drain) = drain {
+            self.writes.track_socket(participant.connection_id, drain);
+        }
+        true
     }
 
     fn drain_participant_network(
@@ -1306,47 +1325,35 @@ impl ShardExecution {
                 && let Some(receipt) =
                     participant.dispatch_handoff(handoff, authorized, source_expiry)
             {
-                self.tcp_writes.push((handoff, receipt));
+                self.writes
+                    .track_frame(participant.connection_id, handoff, receipt);
             }
         }
     }
 
     fn poll_writer_completions(&mut self, cx: &mut Context<'_>) -> bool {
-        let wrote = self.poll_tcp_writes(cx);
+        let unix_now = self.fabric_unix_time();
+        let mut settled = Vec::new();
         let mut replacements = Vec::new();
-        let retired = self.retirements.poll_ready(cx, |_, endpoint| {
-            replacements.extend(endpoint);
-        });
+        let progressed = self.writes.poll(
+            cx,
+            |handoff| {
+                Self::authorize_media_handoff(&self.runtime, &mut self.registry, *handoff, unix_now)
+            },
+            |handoff, accepted| settled.push((handoff, accepted)),
+            |_, endpoint| replacements.extend(endpoint),
+        );
+        for (handoff, accepted) in settled {
+            // A scope change may already have invalidated the engine ticket.
+            // The endpoint still needs a turn now that the host's slot is free.
+            if let Some(participant) = self.registry.resolve_mut(handoff.participant) {
+                participant.resolve_handoff(handoff.id, accepted);
+                self.registry.wake_rtc(handoff.participant);
+            }
+        }
         for endpoint in replacements {
             self.finish_replacement(endpoint);
         }
-        wrote || retired
-    }
-
-    fn poll_tcp_writes(&mut self, cx: &mut Context<'_>) -> bool {
-        use std::{future::Future, pin::Pin, task::Poll};
-        let unix_now = self.fabric_unix_time();
-        let mut settled = Vec::new();
-        self.tcp_writes.retain_mut(|(handoff, receipt)| {
-            let accepted = match Pin::new(receipt).poll(cx) {
-                Poll::Ready(result) => result.is_ok(),
-                Poll::Pending
-                    if Self::authorize_media_handoff(
-                        &self.runtime,
-                        &mut self.registry,
-                        *handoff,
-                        unix_now,
-                    ) =>
-                {
-                    return true;
-                }
-                Poll::Pending => false,
-            };
-            settled.push((*handoff, accepted));
-            false
-        });
-        let progressed = !settled.is_empty();
-        self.resolve_media_submissions(settled);
         progressed
     }
 
@@ -2215,14 +2222,11 @@ impl ShardExecution {
                         .is_some_and(|ingress| ingress == *address)
                 {
                     self.runtime.retire_fabric_participant(handle);
-                    self.tcp_writes
-                        .retain(|(handoff, _)| handoff.participant != handle);
                 }
-                if let Some(mut removed) = self.registry.remove(*connection, *address) {
+                if let Some(removed) = self.registry.remove(*connection, *address) {
                     let endpoint = removed.scope.endpoint(removed.participant_id);
-                    let drains = removed.take_writer_drains();
+                    self.writes.retire(*connection, endpoint);
                     drop(removed);
-                    self.retirements.begin(*connection, drains, endpoint);
                 }
             }
             crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
@@ -4261,7 +4265,9 @@ impl ShardExecution {
                 };
                 let prepared = if endpoint.is_some_and(|endpoint| {
                     self.registry.resolve_endpoint(endpoint).is_some()
-                        || self.retirements.any(|retiring| *retiring == Some(endpoint))
+                        || self
+                            .writes
+                            .any_retiring(|retiring| *retiring == Some(endpoint))
                 }) {
                     // Materialization and plan updates use independent mailboxes. The
                     // controller acknowledges this command before it can stage old
@@ -4591,7 +4597,7 @@ impl ShardExecution {
     }
 
     pub(super) fn fence_retirement(&mut self, connection: ConnectionId, ack: oneshot::Sender<()>) {
-        self.retirements.fence(connection, ack);
+        self.writes.fence(connection, ack);
     }
 
     fn install_rtc(&mut self, pending: PendingRtcInstall, deferred: bool) -> bool {
@@ -5056,6 +5062,9 @@ impl ShardExecution {
         if due {
             participant.input(crate::participant::ParticipantInput::Timeout(now));
         }
+        if self.writes.frame_pending(participant.connection_id) {
+            return;
+        }
         let who = crate::shard::events::ParticipantBinding {
             participant_id: participant.participant_id,
             connection_id: participant.connection_id,
@@ -5067,10 +5076,7 @@ impl ShardExecution {
         let deadline = participant.poll(now, &mut sink);
         self.drain_participant_network(key, udp);
         if let Some(deadline) = deadline
-            && !self
-                .tcp_writes
-                .iter()
-                .any(|(handoff, _)| handoff.participant == key)
+            && !self.writes.frame_pending(who.connection_id)
         {
             self.registry.schedule.arm(Endpoint::Rtc(key), deadline);
         }
@@ -5457,13 +5463,7 @@ mod wrong_owner_tests {
                 crate::ice_tcp::fixture_with_drain(old_address, local, remote);
             let live_cancel = live_flow.cancellation();
             for flow in [old_flow, live_flow] {
-                assert!(
-                    core.execution
-                        .registry
-                        .resolve_mut(old_handle)
-                        .unwrap()
-                        .bind_tcp_flow(flow)
-                );
+                assert!(core.execution.bind_tcp_flow(old_handle, flow));
             }
             assert_eq!(
                 core.execution.registry.resolve_connection(old_id),

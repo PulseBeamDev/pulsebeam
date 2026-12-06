@@ -414,39 +414,6 @@ impl<A> ConnectionDriver<A> {
         })
     }
 
-    pub(crate) fn with_send_authorities(&self, mut visit: impl FnMut(&A)) {
-        for (authority, _) in &self.stream {
-            visit(authority);
-        }
-        for authority in self.datagrams.iter().filter_map(Option::as_ref) {
-            visit(authority);
-        }
-        if let Some(packet) = &self.pending {
-            for authority in packet.datagrams.iter().flatten() {
-                visit(authority);
-            }
-        }
-    }
-
-    /// Visit the grants that a writer must recheck for this exact wire image.
-    /// Stream ranges are conservative: quiche cannot identify which ranges
-    /// contributed to a sealed datagram.
-    pub(crate) fn with_output_authorities(&self, id: OutputId, mut visit: impl FnMut(&A)) -> bool {
-        let Some(packet) = self.pending.as_ref().filter(|packet| packet.id == id) else {
-            return false;
-        };
-        if self.invalidated(packet) {
-            return false;
-        }
-        for (authority, _) in &self.stream {
-            visit(authority);
-        }
-        for authority in packet.datagrams.iter().flatten() {
-            visit(authority);
-        }
-        true
-    }
-
     fn invalidated(&self, packet: &Pending<A>) -> bool {
         self.conn.is_closed()
             || self.conn.peer_error().is_some()
@@ -548,10 +515,8 @@ impl<A> ConnectionDriver<A> {
                 let id = packet.id;
                 let (receipt, result) = submit(packet);
                 // Same exclusive slot, no await and no loan past the call.
-                debug_assert!(self.pending.as_ref().is_some_and(|packet| packet.id == id));
-                if receipt != Submission::Blocked {
-                    self.pending = None;
-                }
+                self.settle_output(id, receipt)
+                    .expect("synchronous submit retains the exact output slot");
                 Some(result)
             }
             Output::Invalidated(_) => {

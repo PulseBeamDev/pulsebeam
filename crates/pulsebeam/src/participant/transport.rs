@@ -272,7 +272,6 @@ pub(crate) struct RtcDriver {
     udp_packets: OwnedPacketQueue,
     scoped_media: Option<ScopedMedia>,
     tcp_flows: HashMap<SocketAddr, TcpFlow>,
-    closing_tcp: Vec<pulsebeam_runtime::sync::oneshot::Receiver<()>>,
     pending_ingress: EndpointInbox<PendingIngress>,
     pending_tcp: usize,
     pending_timeout: Option<Instant>,
@@ -327,7 +326,6 @@ impl RtcDriver {
             udp_packets: OwnedPacketQueue::with_capacity(udp_gso_size),
             scoped_media: None,
             tcp_flows: HashMap::new(),
-            closing_tcp: Vec::new(),
             pending_ingress: EndpointInbox::new(MAX_PENDING_INGRESS + MAX_PENDING_TCP),
             pending_tcp: 0,
             pending_timeout: None,
@@ -361,15 +359,13 @@ impl RtcDriver {
         if !matches!(change.decide(current), Update::Install(_)) {
             return false;
         }
-        let old = match entry {
+        match entry {
             Entry::Vacant(entry) => {
                 entry.insert(flow);
-                None
             }
-            Entry::Occupied(mut entry) => Some(entry.insert(flow)),
-        };
-        if let Some(old) = old {
-            self.close_tcp(old);
+            Entry::Occupied(mut entry) => {
+                entry.insert(flow);
+            }
         }
         true
     }
@@ -378,27 +374,8 @@ impl RtcDriver {
         if let Entry::Occupied(entry) = self.tcp_flows.entry(route.remote)
             && Change::Withdraw(route).decide(Some(&entry.get().route)) == Update::Clear
         {
-            let flow = entry.remove();
-            self.close_tcp(flow);
+            entry.remove();
         }
-    }
-
-    fn close_tcp(&mut self, mut flow: TcpFlow) {
-        use pulsebeam_runtime::sync::oneshot::error::TryRecvError;
-        self.closing_tcp
-            .retain_mut(|drain| matches!(drain.try_recv(), Err(TryRecvError::Empty)));
-        if let Some(mut drain) = flow.take_drain()
-            && matches!(drain.try_recv(), Err(TryRecvError::Empty))
-        {
-            self.closing_tcp.push(drain);
-        }
-    }
-
-    pub(super) fn take_writer_drains(
-        &mut self,
-    ) -> Vec<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
-        self.disconnect();
-        std::mem::take(&mut self.closing_tcp)
     }
 
     pub(crate) fn enqueue_tcp(&mut self, packet: TcpPacket) -> bool {
@@ -1469,9 +1446,7 @@ impl RtcDriver {
         self.input_observation = None;
         self.udp_packets.discard();
         self.pending_tcp = 0;
-        for (_, mut flow) in self.tcp_flows.drain() {
-            self.closing_tcp.extend(flow.take_drain());
-        }
+        self.tcp_flows.clear();
         self.rtc.abort();
         self.rtc_needs_drain = true;
     }
