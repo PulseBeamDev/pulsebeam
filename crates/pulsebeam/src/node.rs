@@ -148,8 +148,6 @@ pub struct NodeBuilder {
     udp_only: bool,
     ice_tcp: Option<IceTcpConfig>,
 
-    max_connections: Option<std::num::NonZeroUsize>,
-
     /// How many participants of one room share a shard before the next join
     /// spills to another.
     room_partition_size: usize,
@@ -224,7 +222,6 @@ impl NodeBuilder {
             tcp_only: false,
             udp_only: false,
             ice_tcp: None,
-            max_connections: None,
             room_partition_size: crate::control::core::DEFAULT_ROOM_PARTITION_SIZE,
             room_placement: crate::control::core::RoomPartitionPlacement::Balanced,
         }
@@ -313,12 +310,6 @@ impl NodeBuilder {
             "a room partition must hold at least one participant"
         );
         self.room_partition_size = participants;
-        self
-    }
-
-    /// Cap committed and materializing connections. Placement tickets do not consume slots.
-    pub fn max_connections(mut self, limit: Option<std::num::NonZeroUsize>) -> Self {
-        self.max_connections = limit;
         self
     }
 
@@ -1048,7 +1039,6 @@ impl NodeBuilder {
             self.room_placement,
             view_writers,
         );
-        controller.set_max_connections(self.max_connections);
         controller.set_ownership_mode(ownership_mode);
         controller.set_quic_authority(quic_authority);
         if let Some(store) = self.publisher_handoff_store {

@@ -7,7 +7,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-mod capacity;
 mod catalog;
 mod cutoff;
 mod native_service;
@@ -465,8 +464,6 @@ pub enum ControllerError {
     OfferRejected(#[from] NegotiatorError),
     #[error("server is busy, please try again later.")]
     ServiceUnavailable,
-    #[error("node connection limit reached")]
-    ConnectionCapacity,
     #[error("participant connection was superseded")]
     Superseded,
     #[error("participant authorization expired")]
@@ -820,7 +817,6 @@ pub struct ControllerActor {
     standby_outbox: standby_egress::Outbox,
     delivery_budget: creation::DeliveryBudget,
     steering: Option<Box<dyn Steering>>,
-    max_connections: Option<std::num::NonZeroUsize>,
     materializations: VecDeque<MaterializationWork>,
     native_connections: std::collections::HashMap<ConnectionId, NativeService>,
     // Removed from the live registry but still retaining a terminal transport.
@@ -914,7 +910,6 @@ impl ControllerActor {
             standby_outbox: standby_egress::Outbox::default(),
             delivery_budget: creation::DeliveryBudget::new(),
             steering: None,
-            max_connections: None,
             materializations: VecDeque::new(),
             native_connections: std::collections::HashMap::new(),
             retiring_native: std::collections::HashMap::new(),
@@ -930,26 +925,6 @@ impl ControllerActor {
     #[cfg(feature = "sim")]
     pub(crate) fn set_sim_ownership_peer(&mut self, peer: ownership::sim::SimOwnershipPeer) {
         self.receipt_trust = Some(ownership::receipt::Authority::Local(peer.trust()));
-    }
-
-    pub(crate) fn set_max_connections(&mut self, limit: Option<std::num::NonZeroUsize>) {
-        self.max_connections = limit;
-    }
-
-    fn check_connection_capacity(&self) -> Result<(), ControllerError> {
-        // The actor owns all three stores. Prepared work is enqueued or rolled
-        // back before handling another admission; a successful commit moves its
-        // unit to the registry without charging it twice.
-        if capacity::allows_connection(
-            self.max_connections.map(std::num::NonZeroUsize::get),
-            self.core.registry.connection_count(),
-            self.materializations.len(),
-            self.retiring_native.len(),
-        ) {
-            Ok(())
-        } else {
-            Err(ControllerError::ConnectionCapacity)
-        }
     }
 
     pub(crate) fn set_quic_authority(&mut self, authority: Option<(String, u16)>) {
@@ -4312,7 +4287,6 @@ impl ControllerActor {
             }
             _ => return Err(NegotiatorError::InvalidResources.into()),
         };
-        self.check_connection_capacity()?;
         let (slot, shard) = self.select_placement(scope, participant_id)?;
         let at = self
             .clock
@@ -5207,7 +5181,6 @@ mod replacement_tests {
     #[test]
     fn quic_issuance_pins_placement_without_committing_presence() {
         let (mut actor, mut shards) = actor_with_receivers(1);
-        actor.set_max_connections(std::num::NonZeroUsize::new(1));
         let shard_rx = shards.first_mut().unwrap();
         let now = pulsebeam_runtime::time::Instant::now();
         let wall = SystemTime::now();
@@ -5259,10 +5232,6 @@ mod replacement_tests {
             Some(shard)
         );
         assert_eq!(actor.core.registry.connections().count(), 0);
-        assert!(
-            actor.check_connection_capacity().is_ok(),
-            "a placement is not a connection"
-        );
         let expiry = actor.quic_placements.deadline().unwrap();
         assert!(expiry > now);
         let check = |shard, at| {
@@ -5386,36 +5355,6 @@ mod replacement_tests {
         ));
         assert_eq!(actor.materializations.len(), 1);
         assert_eq!(actor.core.registry.connections().count(), 0);
-        assert!(matches!(
-            actor.check_connection_capacity(),
-            Err(ControllerError::ConnectionCapacity)
-        ));
-        let spare_body = pulsebeam_agent_quic::records::Admit {
-            owner: &spare.proof.encode(),
-            token: &spare_token,
-            ..request
-        }
-        .encode()
-        .unwrap();
-        let (reply, mut at_limit) = oneshot::channel();
-        actor.process_admission(
-            AdmissionCommand::redeem_quic(quic_redeem::Command {
-                shard,
-                association: std::num::NonZeroU64::new(3).unwrap(),
-                body: spare_body.clone(),
-                reply,
-            }),
-            wall,
-        );
-        assert!(matches!(
-            at_limit.try_recv().unwrap(),
-            Err(Denial::Capacity)
-        ));
-        assert!(
-            actor
-                .preflight_quic_redeem(shard, &spare_body, wall, now)
-                .is_ok()
-        );
         let (reply, mut retry) = oneshot::channel();
         actor.process_admission(
             AdmissionCommand::redeem_quic(quic_redeem::Command {
@@ -5433,7 +5372,6 @@ mod replacement_tests {
             result_rx.try_recv().unwrap(),
             Err(Denial::Capacity)
         ));
-        assert!(actor.check_connection_capacity().is_ok());
         assert!(
             actor.core.registry.get_room_shard(&scope).is_some(),
             "the independent placement still holds"
@@ -5603,7 +5541,6 @@ mod replacement_tests {
                 standby_outbox: standby_egress::Outbox::default(),
                 delivery_budget: creation::DeliveryBudget::new(),
                 steering: None,
-                max_connections: None,
                 materializations: VecDeque::new(),
                 native_connections: std::collections::HashMap::new(),
                 retiring_native: std::collections::HashMap::new(),
@@ -6166,10 +6103,6 @@ mod replacement_tests {
                     .count(),
                 1
             );
-            // A replacement requires a second unit, but revocation leaves only
-            // the bounded terminal transport.
-            actor.set_max_connections(std::num::NonZeroUsize::new(if revoke_join { 1 } else { 2 }));
-            assert_eq!(actor.check_connection_capacity().is_ok(), !revoke_join);
             let reason = if revoke_join {
                 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet};
                 let mut joined = lease
@@ -6272,13 +6205,9 @@ mod replacement_tests {
             assert!(!actor.native_connections.contains_key(&old));
             assert!(actor.retiring_native.contains_key(&old));
             assert_eq!(
-                actor.core.registry.connection_count(),
+                actor.core.registry.connections().count(),
                 usize::from(!revoke_join)
             );
-            assert!(matches!(
-                actor.check_connection_capacity(),
-                Err(ControllerError::ConnectionCapacity)
-            ));
             let cleanup_context = actor.native_resource_lease(old).unwrap();
             assert_eq!(cleanup_context.authority.room_id, Some(room));
             assert_eq!(cleanup_context.authority.participant_id, participant);
@@ -6320,7 +6249,6 @@ mod replacement_tests {
             pulsebeam_runtime::time::advance(Duration::from_millis(100)).await;
             actor.service_native_connections();
             assert!(actor.retiring_native.is_empty());
-            assert!(actor.check_connection_capacity().is_ok());
             assert!(actor.native_resource_lease(old).is_none());
             assert!(actor.native_deadlines.is_empty());
             assert!(endpoint.failed());
@@ -6401,8 +6329,6 @@ mod replacement_tests {
     #[test]
     fn pending_materialization_does_not_block_other_completion_or_teardown() {
         let (mut actor, _receivers) = actor_with_receivers(2);
-        actor.set_max_connections(std::num::NonZeroUsize::new(2));
-        assert!(actor.check_connection_capacity().is_ok());
         let room_id = RoomId::new("materializations").unwrap();
         let participants = [
             crate::entity::fixture_participant_id(),
@@ -6458,10 +6384,6 @@ mod replacement_tests {
                 started: pulsebeam_runtime::time::Instant::now(),
             });
         }
-        assert!(matches!(
-            actor.check_connection_capacity(),
-            Err(ControllerError::ConnectionCapacity)
-        ));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(
             ControllerActor::poll_materializations(&mut actor.materializations, &mut cx)
@@ -6477,10 +6399,6 @@ mod replacement_tests {
             mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
         actor.tick(&mut commands, &mut events, false);
         assert_eq!(replies[1].try_recv().unwrap().unwrap().answer, "answer");
-        assert!(matches!(
-            actor.check_connection_capacity(),
-            Err(ControllerError::ConnectionCapacity)
-        ));
         assert!(matches!(
             replies[0].try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -6512,7 +6430,6 @@ mod replacement_tests {
             )
             .unwrap();
         actor.tick(&mut commands, &mut events, false);
-        assert!(actor.check_connection_capacity().is_ok());
         assert!(
             actor
                 .core
@@ -7828,10 +7745,8 @@ mod replacement_tests {
             assert_eq!(stale.headers()["etag"], "\"auth-2\"");
 
             let catalog_version = actor.core.registry.catalog_version();
-            let installed = actor.core.registry.connection_count();
-            actor.set_max_connections(std::num::NonZeroUsize::new(installed + 2));
             let mut unjoined = Vec::new();
-            for index in 0..3 {
+            for _ in 0..2 {
                 let mut issuing = Box::pin(app.clone().oneshot(request(
                     "native/admissions",
                     &issue_token,
@@ -7875,20 +7790,11 @@ mod replacement_tests {
                     panic!("expected admission")
                 };
                 actor.process_admission(command, SystemTime::now());
-                if index == 2 {
-                    let denied = creating.await.unwrap();
-                    assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
-                    assert!(actor.materializations.is_empty());
-                    assert_eq!(actor.core.registry.connection_count(), installed + 2);
-                    break;
-                }
                 assert_eq!(actor.materializations.len(), 1);
-                assert_eq!(actor.check_connection_capacity().is_ok(), index == 0);
                 actor.advance_materializations();
                 let (destination, command) = actor.command_backlog.pop_front().unwrap();
                 shards[destination.index()].on_command(command, &NoFrames);
                 actor.advance_materializations();
-                assert_eq!(actor.check_connection_capacity().is_ok(), index == 0);
                 let created = creating.await.unwrap();
                 assert_eq!(created.status(), StatusCode::CREATED);
                 let body = to_bytes(created.into_body(), ownership::MAX_RESULT_BYTES)

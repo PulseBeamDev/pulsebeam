@@ -1,38 +1,27 @@
 use futures::future::try_join_all;
-use http::StatusCode;
 
 use super::*;
 
 const ROOM_LIMIT: usize = 1_000_000;
-const DEFAULT_CAPACITY: usize = 16;
+const DEFAULT_ROOMS: usize = 16;
+const WAVE_SIZE: usize = 256;
 const WAIT: Duration = Duration::from_secs(5);
 const WITNESS_LIFETIME: Duration = Duration::from_secs(86_400);
 
 #[test]
-fn sparse_regional_rooms_isolate_catalog_and_delivery_at_capacity() -> anyhow::Result<()> {
-    let capacity =
-        setting("PULSEBEAM_REGIONAL_SCALE_CAPACITY", 2, 128)?.unwrap_or(DEFAULT_CAPACITY);
-    let offered = setting("PULSEBEAM_REGIONAL_SCALE_ROOMS", 1, ROOM_LIMIT)?.map_or_else(
-        || vec![capacity - 1, capacity, capacity + 1],
-        |rooms| vec![rooms],
-    );
-    let duration = Duration::from_secs(24 + offered.iter().sum::<usize>() as u64 / 8);
+fn sparse_regional_rooms_isolate_catalog_and_delivery_under_churn() -> anyhow::Result<()> {
+    let rooms = setting("PULSEBEAM_REGIONAL_SCALE_ROOMS", 1, ROOM_LIMIT)?.unwrap_or(DEFAULT_ROOMS);
+    let duration = Duration::from_secs(24 + rooms as u64 / 8);
     let seed = crate::tests::common::sim_seed();
     let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
-    let (mut sim, [origin, _, _, edge, client], mut fixture) = Fixture::cold_path_configured(
-        seed,
-        root.path(),
-        None,
-        None,
-        NonZeroUsize::new(capacity + 1),
-        duration,
-    )?;
+    let (mut sim, [origin, _, _, edge, client], mut fixture) =
+        Fixture::cold_path_configured(seed, root.path(), None, None, duration)?;
     sim.client(client, async move {
         fixture.connect();
-        exercise(client, origin, edge, &fixture.streams, capacity, &offered)
+        exercise(client, origin, edge, &fixture.streams, rooms)
             .await
             .map_err(Into::into)
     });
@@ -60,33 +49,14 @@ async fn join_tiny_room(
     edge: IpAddr,
     key: &str,
     ordinal: usize,
-) -> anyhow::Result<Option<Arc<Agent>>> {
+) -> anyhow::Result<Arc<Agent>> {
     let room = format!("tiny-{ordinal:08}");
-    let (observed, mut statuses) = tokio::sync::mpsc::channel(1);
-    let http = Box::new(ObserveCreationStatus {
-        http: create_http_client(),
-        observed,
-    });
     let token = regional_token("member", &["join"], key, &room, Duration::from_secs(60))?;
-    let (agent, _) =
-        start_regional_agent_with_config(NativeHost::bind(client)?, edge, token, http, |_| {})?;
+    let (agent, _) = start_regional_agent(client, edge, token, false)?;
     agent.join(room.clone())?;
-    let status = tokio::time::timeout(WAIT, statuses.recv())
-        .await
-        .with_context(|| format!("no admission decision for {room}"))?;
-    match status {
-        Some(StatusCode::CREATED) => {
-            let state = wait_connected(&agent, None).await?;
-            anyhow::ensure!(state.room_id.as_deref() == Some(room.as_str()));
-            Ok(Some(agent))
-        }
-        Some(StatusCode::SERVICE_UNAVAILABLE) => {
-            anyhow::ensure!(agent.snapshot().room_id.is_none());
-            agent.close().await?;
-            Ok(None)
-        }
-        _ => anyhow::bail!("unexpected admission decision for {room}: {status:?}"),
-    }
+    let state = wait_connected(&agent, None).await?;
+    anyhow::ensure!(state.room_id.as_deref() == Some(room.as_str()));
+    Ok(agent)
 }
 
 async fn exercise(
@@ -94,8 +64,7 @@ async fn exercise(
     origin: IpAddr,
     edge: IpAddr,
     streams: &[ControlBridge],
-    capacity: usize,
-    workloads: &[usize],
+    rooms: usize,
 ) -> anyhow::Result<()> {
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let publisher = regional_token("alice", &["join", "publish"], &key, ROOM, WITNESS_LIFETIME)?;
@@ -135,72 +104,33 @@ async fn exercise(
         anyhow::ensure!(actual == publication && viewer.snapshot().generation == Some(generation));
         Ok::<(), anyhow::Error>(())
     };
-    let mut first_room = 0;
-    for &offered in workloads {
-        let before = control();
-        let started = tokio::time::Instant::now();
-        let (mut admitted, mut refused) = (0, 0);
-        let wave_size = if offered <= capacity + 1 {
-            offered
-        } else {
-            capacity * 16
-        };
-        for first in (first_room..first_room + offered).step_by(wave_size) {
-            let last = (first + wave_size).min(first_room + offered);
-            let mut live = Vec::with_capacity(capacity);
-            let mut refused_in_wave = 0;
-            for base in (first..last).step_by(16) {
-                let batch = base..(base + 16).min(last);
-                for agent in
-                    try_join_all(batch.map(|room| join_tiny_room(client, edge, &key, room))).await?
-                {
-                    if let Some(agent) = agent {
-                        live.push(agent);
-                    } else {
-                        refused_in_wave += 1;
-                    }
-                }
-            }
-            anyhow::ensure!(
-                live.len() == (last - first).min(capacity),
-                "unexpected admitted count for rooms {first}..{last}"
+    let before = control();
+    let started = tokio::time::Instant::now();
+    for first in (0..rooms).step_by(WAVE_SIZE) {
+        let last = (first + WAVE_SIZE).min(rooms);
+        let mut live = Vec::with_capacity(last - first);
+        for base in (first..last).step_by(16) {
+            let batch = base..(base + 16).min(last);
+            live.extend(
+                try_join_all(batch.map(|room| join_tiny_room(client, edge, &key, room))).await?,
             );
-            anyhow::ensure!(refused_in_wave == last - first - live.len());
-            admitted += live.len();
-            refused += refused_in_wave;
-            delivery(format!("scale-live-{first}").into_bytes()).await?;
-            let (_, listed) = catalog_feed(&watch, 0, |entry| entry.is_some()).await?;
-            anyhow::ensure!(listed.as_deref() == Some(publication.as_str()));
-            for agent in live {
-                agent.close().await?;
-            }
-            delivery(format!("scale-drained-{first}").into_bytes()).await?;
         }
-        // A full independent cohort on the next wave is stronger than an empty
-        // local SDK snapshot: it proves that physical admission slots reopened.
-        first_room += offered;
-        let after = control();
-        println!(
-            "regional-scale offered={offered} admission_cap={capacity} admitted={admitted} refused={refused} control_frames={} control_bytes={} elapsed_us={} peak_rss_kib={}",
-            after.0 - before.0,
-            after.1 - before.1,
-            started.elapsed().as_micros(),
-            peak_rss_kib()?
-        );
+        delivery(format!("scale-live-{first}").into_bytes()).await?;
+        let (_, listed) = catalog_feed(&watch, 0, |entry| entry.is_some()).await?;
+        anyhow::ensure!(listed.as_deref() == Some(publication.as_str()));
+        for agent in live {
+            agent.close().await?;
+        }
+        delivery(format!("scale-drained-{first}").into_bytes()).await?;
     }
-    // Check the final cleanup too, including profiles with just one wave.
-    let reopened = try_join_all(
-        (first_room..first_room + capacity).map(|room| join_tiny_room(client, edge, &key, room)),
-    )
-    .await?;
-    anyhow::ensure!(
-        reopened.iter().all(Option::is_some),
-        "not all physical slots recovered"
+    let after = control();
+    println!(
+        "regional-scale rooms={rooms} control_frames={} control_bytes={} elapsed_us={} peak_rss_kib={}",
+        after.0 - before.0,
+        after.1 - before.1,
+        started.elapsed().as_micros(),
+        peak_rss_kib()?
     );
-    for agent in reopened.into_iter().flatten() {
-        agent.close().await?;
-    }
-    delivery(b"scale-recovered".to_vec()).await?;
     watch.close().await;
     Ok(())
 }

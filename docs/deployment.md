@@ -103,12 +103,6 @@ logical routes on one shared uplink do not protect against loss of that uplink.
   TLS name, CA, and peer certificate in DER form. Both sides check the exact TLS
   leaf; the dialing side also checks the TLS name. Restrict these ports to the
   configured peers. Keep private TLS and receipt keys separate from API keys.
-- Set `--max-connections` per node from a load rehearsal of the deployed
-  workload, including reconnect and single-node-loss headroom. It counts
-  materializing and committed connections across projects and transports.
-  At the limit, new materializations, including replacements, are rejected
-  before allocating a media transport. The flag is optional and does not
-  limit viewers per source or replace the directed-link budgets.
 - Set `cluster.protected_base_stream_bps` for the subscribed base stream and
   `protected_egress_bps` independently for each qualified directed adjacency.
   Reserve enough capacity for the surviving route before accepting protected

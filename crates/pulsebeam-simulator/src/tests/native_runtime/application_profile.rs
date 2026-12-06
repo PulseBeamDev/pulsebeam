@@ -8,9 +8,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 
-#[path = "capacity.rs"]
-mod capacity;
-
 const ROOM: &str = "application-profile";
 const BUDGET: usize = pulsebeam_proto::state::validation::MAX_SELECTOR_MATCHES;
 const TRACKS_PER_HOST: usize = 8;

@@ -28,7 +28,6 @@ const FIRST_DECODE_BUDGET: Duration = Duration::from_secs(35);
 #[derive(serde::Deserialize)]
 struct Clients {
     tokens: Vec<String>,
-    capacity_probe_token: Option<String>,
     recovery: Option<Recovery>,
 }
 
@@ -63,10 +62,6 @@ async fn main() -> Result<()> {
     ensure!(source != destination, "expected distinct server endpoints");
     let sample = Duration::from_secs(seconds.parse()?);
     let clients: Clients = serde_json::from_reader(io::stdin().lock())?;
-    let probe = clients
-        .capacity_probe_token
-        .as_deref()
-        .map(|token| (destination.as_str(), token));
     let mut tokens = clients.tokens.into_iter();
     let publisher = agent(&source, tokens.next().context("missing publisher token")?).await?;
     if let Some(recovery) = clients.recovery {
@@ -90,7 +85,6 @@ async fn main() -> Result<()> {
                 &viewers,
                 &publisher_id,
                 &recovery.coordination,
-                probe.context("missing recovery capacity probe")?,
                 &mut timing,
             ),
         )
@@ -107,7 +101,7 @@ async fn main() -> Result<()> {
     ensure!(!viewers.is_empty(), "missing viewer tokens");
     let report = tokio::time::timeout(
         FIRST_DECODE_BUDGET + sample + Duration::from_secs(3),
-        decoded(&publisher, &viewers, &publisher_id, &metrics, sample, probe),
+        decoded(&publisher, &viewers, &publisher_id, &metrics, sample),
     )
     .await
     .context("cross-node decode deadline")??;
@@ -115,7 +109,7 @@ async fn main() -> Result<()> {
     let successful = report.iter().all(|viewer| viewer["outcome"] == "decoded");
     println!(
         "{}",
-        json!({"viewers": report, "sample_seconds": sample.as_secs(), "capacity_rejected": probe.is_some()})
+        json!({"viewers": report, "sample_seconds": sample.as_secs()})
     );
     ensure!(
         successful,
@@ -186,7 +180,6 @@ async fn decoded(
     publisher_id: &str,
     metrics: &str,
     sample: Duration,
-    capacity_probe: Option<(&str, &str)>,
 ) -> Result<Vec<Value>> {
     let camera = publisher.create_video_input(Default::default()).await?;
     let publication = publisher
@@ -258,18 +251,9 @@ async fn decoded(
         check_unprotected(metrics).await?;
         anyhow::Ok(reports)
     };
-    let reject_excess = async {
-        if let Some((endpoint, token)) = capacity_probe {
-            for viewer in viewers {
-                joined(viewer).await?;
-            }
-            check_capacity(endpoint, token).await?;
-        }
-        anyhow::Ok(())
-    };
     tokio::select! {
         result = frames => result,
-        result = async { Ok(tokio::try_join!(collect, reject_excess)?.0) } => result,
+        result = collect => result,
     }
 }
 
@@ -549,7 +533,6 @@ async fn installed_recovery(
     viewers: &[Agent; 2],
     publisher_id: &str,
     coordination: &Path,
-    capacity_probe: (&str, &str),
     timing: &mut RecoveryTiming,
 ) -> Result<Value> {
     let camera = publisher.create_video_input(Default::default()).await?;
@@ -608,22 +591,7 @@ async fn installed_recovery(
         trace
             .until(FIRST_DECODE_BUDGET, |trace| trace.sustained_pair(0, 0))
             .await
-            .context("both paths must decode the same changing source before overload")?;
-        let capacity = Instant::now();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            check_capacity(capacity_probe.0, capacity_probe.1),
-        )
-        .await
-        .context("overload refusal exceeded its deadline")??;
-        let capacity_ms = capacity.elapsed().as_millis();
-        let after_probe_ms = trace.elapsed();
-        trace
-            .until(Duration::from_secs(5), |trace| {
-                trace.sustained_pair(after_probe_ms, 0)
-            })
-            .await
-            .context("both paths must remain live after overload refusal")?;
+            .context("both paths must decode the same changing source before cutting the relay")?;
         trace.armed = true;
         let armed_ms = trace.elapsed();
         fs::write(coordination.join("armed"), [])?;
@@ -679,7 +647,6 @@ async fn installed_recovery(
             "room": ROOM, "publisher": publisher_id, "track": CAMERA,
             "clock": "witness monotonic milliseconds since recovery clients were created",
             "stamp": {"origin_tag": STAMP_TAG, "restored_bit": RESTORED_STAMP},
-            "capacity": {"http_status": 503, "elapsed_ms": capacity_ms, "deadline_ms": 5000},
             "armed_ms": armed_ms, "cut_observed_ms": cut_ms, "interruption_observed_ms": interrupted_ms,
             "first_routed_return_ms": next.at_ms, "first_routed_fresh_ms": fresh.at_ms,
             "routed_decode_gap_ms": next.at_ms - last_before.at_ms,
@@ -715,44 +682,6 @@ async fn installed_recovery(
         );
     }
     result
-}
-
-async fn check_capacity(endpoint: &str, token: &str) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()?;
-    let proof = client
-        .post(format!("{endpoint}/api/v1/native/admissions"))
-        .bearer_auth(token)
-        .header("Content-Type", "application/json")
-        .body(json!({"room": ROOM}).to_string())
-        .send()
-        .await?
-        .error_for_status()?;
-    let proof: Value = serde_json::from_slice(&proof.bytes().await?)?;
-    let owner = proof["owner"].as_str().context("missing owner proof")?;
-    // At capacity admission must stop before SDP negotiation.
-    let rejected = client
-        .post(format!("{endpoint}/api/v1/native"))
-        .bearer_auth(token)
-        .header("Content-Type", "application/json")
-        .header("PulseBeam-Owner", owner)
-        .header("PulseBeam-Attempt", "1")
-        .body(json!({"profile": "pulsebeam.media.v1", "room": ROOM, "offer": ""}).to_string())
-        .send()
-        .await?;
-    ensure!(
-        rejected.status() == 503,
-        "expected HTTP 503 at the node connection limit, got {}",
-        rejected.status()
-    );
-    let problem: Value = serde_json::from_slice(&rejected.bytes().await?)?;
-    ensure!(
-        problem["detail"] == "join failed: node connection limit reached",
-        "unexpected capacity response: {problem}"
-    );
-    Ok(())
 }
 
 async fn observe(remote: RemoteMedia, start: Instant, sample: Duration) -> Value {

@@ -238,7 +238,6 @@ pub(in crate::tests) const WHIP_CAMERA: &str = "whip?room=native-state-wire&trac
 pub(in crate::tests) const CAMERA_OWNER: &str = "whip-camera";
 const WHEP_CAMERA: &str = "whep?track=native-state-wire.whip-camera.video.whip-h264";
 const SOURCE_UNAVAILABLE: &str = "requested receive source is unavailable";
-const NODE_CAPACITY: &str = "node connection limit reached";
 
 pub(in crate::tests) fn camera(
     factory: &PeerConnectionFactory,
@@ -378,49 +377,10 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
         )?;
         anyhow::ensure!(incompatible.descriptions()?.current_remote.is_none());
         incompatible.close()?;
-        let (mut abandoned, _, _) = camera(&factory, ReceiveOnly, b"1", b"42001f")?;
-        let abandoned_request = SdpRequest::gather(
-            &abandoned,
-            server,
-            WHEP_CAMERA,
-            "whep-abandoned",
-            &["subscribe"],
-            3,
-        )
-        .await?;
-        require_status(&abandoned_request.post().await?, StatusCode::CREATED, "")?;
-        require_status(
-            &request.post().await?,
-            StatusCode::SERVICE_UNAVAILABLE,
-            NODE_CAPACITY,
-        )?;
-        anyhow::ensure!(abandoned.descriptions()?.current_remote.is_none());
-        abandoned.close()?;
     }
 
-    // The first request could not resolve the source. On the capped path the
-    // next retry must also wait for the unapplied session's grant to expire.
-    let accepted = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let response = request.post().await?;
-            if response.status() == StatusCode::CREATED {
-                break Ok::<_, anyhow::Error>(response);
-            }
-            require_status(&response, StatusCode::SERVICE_UNAVAILABLE, NODE_CAPACITY)?;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .context("waiting for the available WHEP slot")??;
-    let whep = request.apply(&receiver, accepted).await?;
+    let whep = request.apply(&receiver, request.post().await?).await?;
     require_camera_sdp(&receiver, &receive, &whep, ReceiveOnly).await?;
-    if !cross_shard {
-        require_status(
-            &request.post().await?,
-            StatusCode::SERVICE_UNAVAILABLE,
-            NODE_CAPACITY,
-        )?;
-    }
 
     let remote = receive
         .receiver()
@@ -534,7 +494,6 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
         .build();
     sim.host(server, move || async move {
         sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
-            .max_connections((shards == 1).then(|| std::num::NonZeroUsize::new(2).unwrap()))
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)

@@ -220,12 +220,6 @@ participant cleanup time. The sweep stops at the first point that misses its
 playback checks. Keep the raw report, including any incomplete point, with the
 binary digest and runner information.
 
-To exercise overload admission, also pass
-`--test_arg=--profile-connection-limit --test_arg=<viewers>`, where
-`<viewers>` is the largest load point. At that point the test attempts one
-more authenticated admission and requires an explicit capacity rejection while
-the admitted viewers continue to meet the same playback checks.
-
 The fixture runs two server processes and all clients on one host, with a
 single regional path and one low-motion 160 × 96 source at 10 FPS. It does not
 measure physical network redundancy, realistic bitrate mixes, or a production

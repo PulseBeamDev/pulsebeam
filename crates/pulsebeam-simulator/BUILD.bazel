@@ -15,7 +15,7 @@ extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Car
 ROUTED_RECOVERY_CASE = "tests::native_runtime::provisioned::regional::recovery::routed_media_recovery"
 REGIONAL_PROGRAM = "src/tests/native_runtime/provisioned/regional/replay-v1.json"
 REGIONAL_DISCOVERY_CASE = "tests::native_runtime::provisioned::regional::regional_wan_does_not_route_foreign_project_demand_for_the_same_names"
-REGIONAL_SCALE_CASE = "tests::native_runtime::provisioned::regional::scale::sparse_regional_rooms_isolate_catalog_and_delivery_at_capacity"
+REGIONAL_SCALE_CASE = "tests::native_runtime::provisioned::regional::scale::sparse_regional_rooms_isolate_catalog_and_delivery_under_churn"
 REGIONAL_PROTECTED_CASE_PREFIX = "tests::native_runtime::provisioned::regional::regional_h264_protected_"
 REGIONAL_SIBLING_CASE = "tests::native_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source"
 REGIONAL_WEIGHTED_CASE = "tests::native_runtime::provisioned::regional::regional_weighted_routes_aggregate_child_demand"
@@ -158,7 +158,6 @@ py_test(
         "--exclude-prefix", REGIONAL_SIBLING_CASE,
         "--exclude-prefix", REGIONAL_WEIGHTED_CASE,
         "--exclude-prefix", ROUTED_RECOVERY_CASE,
-        "--exclude-prefix", "tests::native_runtime::application_profile::capacity::node_capacity_",
     ] + [arg for case in ENDPOINT_MEDIA_CASES.values() + PUBLIC_RTC_CASES.values() for arg in ["--skip", case]] + INCIDENT_ARGS + select({
         ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
         "//conditions:default": [],
@@ -181,7 +180,6 @@ py_test(
 test_suite(
     name = "regional_scale_contract",
     tests = [
-        ":node_capacity_replay",
         ":regional_room_scale",
         "//crates/pulsebeam:cluster_tests",
         "//crates/pulsebeam:unit_tests",
@@ -298,15 +296,6 @@ py_test(
     data = ["//tools:run-simulations.py", ":sim_binary"],
     size = "small",
     tags = ["manual"],
-)
-
-py_test(
-    name = "node_capacity_replay",
-    srcs = ["//tools:run-simulations.py"],
-    main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--filter", "application_profile::capacity::node_capacity_", "--seed", "1"] + INCIDENT_ARGS,
-    data = [":sim_binary"] + INCIDENT_DATA,
-    size = "small",
 )
 
 py_test(
@@ -603,7 +592,7 @@ test_suite(name = "provenance_contract", tests = ["//tools:simulation_provenance
 test_suite(
     name = "fast",
     tests = [
-        ":admission_refinement", ":endpoint_media_contract", ":media_fast", ":media_qualification", ":membership_fast", ":node_capacity_replay", ":provenance_contract",
+        ":admission_refinement", ":endpoint_media_contract", ":media_fast", ":media_qualification", ":membership_fast", ":provenance_contract",
         ":public_rtc_contract", ":regional_discovery_reconnect", ":regional_path_histories", ":regional_receipt_history", ":regional_room_scale",
     ],
 )

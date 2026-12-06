@@ -1590,12 +1590,6 @@ fn install_nodes(
             _ => None,
         };
         let enrolled = std::cell::RefCell::new(enrolled);
-        let max_connections = match &routing {
-            RoutingFixture::Regional(fixture, _) if index == viewer_index => {
-                fixture.recipient_connection_limit
-            }
-            _ => None,
-        };
         let ports = std::cell::RefCell::new(std::mem::take(&mut regional_ports[index]));
         let identities: Vec<_> = nodes.iter().map(|entry| entry.2.0).collect();
         sim.host(ip, move || {
@@ -1619,9 +1613,7 @@ fn install_nodes(
                     .await
                     .map_err(Into::into);
                 }
-                let mut node = builder()
-                    .with_cluster(options)
-                    .max_connections(max_connections);
+                let mut node = builder().with_cluster(options);
                 if let Some(registry) = registry {
                     node = node.with_key_registry(registry);
                 }

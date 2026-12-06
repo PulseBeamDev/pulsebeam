@@ -80,7 +80,7 @@ def run_profile(command, clients, nodes, specs, fanout, seconds, env):
 
 
 def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
-                           fanouts, profile_seconds, connection_limit):
+                           fanouts, profile_seconds):
     directory.mkdir()
     recovery = not profile_seconds
     fixture = json.loads(subprocess.check_output(
@@ -105,7 +105,6 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         paths += [extra / f"node-{i}" for i in (0, 1)]
         # Publisher 1 -> relay 2 -> affected 0; publisher 1 -> direct control 3.
         peers = [(2,), (2, 3), (0, 1), (1,)]
-        connection_limit = 1
         # Routed boot discovery requires a qualified local kernel clock. Do not
         # change the runner's clock or provide a fallback that bypasses admission.
         policy = Path("/usr/share/zoneinfo/leap-seconds.list")
@@ -131,14 +130,12 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
             "pulsebeam=info,pulsebeam::control::controller::regional_routing=debug,"
             "pulsebeam::link::wan_host=debug,pulsebeam::clock=debug"
         ))
-        cap = (["--max-connections", str(connection_limit)]
-               if index == 0 and connection_limit is not None else [])
         with log.open("ab") as output, subprocess.Popen([
             str(binary), "--config", str(path / "server.toml"), "--data-dir", str(path / "state"),
             "--iface", "lo", "--shards", "1", "--rtc-port", str(ports["rtc"]), "--utc-policy", str(policy),
             "--http-listen", f"127.0.0.1:{ports['http']}",
             "--internal-listen", f"127.0.0.1:{ports['internal']}",
-            *clock_flags, *cap,
+            *clock_flags,
         ], cwd=path, env=server_env, stdout=output, stderr=subprocess.STDOUT) as node:
             try:
                 wait_for(node, lambda deadline: (
@@ -292,16 +289,12 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                 "topology": "two processes, one routed loopback path, clients on the same host",
                 "workload": "one low-motion 160x96 I420 source at 10 FPS, native SDK encoding",
                 "sample_seconds": profile_seconds,
-                "destination_connection_limit": connection_limit,
                 "samples": [],
             }
             output = Path(env["TEST_UNDECLARED_OUTPUTS_DIR"]) / "release-profile.json"
             print("release profile:", json.dumps(report), flush=True)
             for fanout, wave in zip(fanouts, fixture["waves"], strict=True):
-                clients = {"tokens": wave["tokens"]}
-                if fanout == connection_limit:
-                    clients["capacity_probe_token"] = token
-                sample = run_profile([*command, wave["publisher"]], clients,
+                sample = run_profile([*command, wave["publisher"]], {"tokens": wave["tokens"]},
                                      [first, restarted], specs, fanout, profile_seconds, env)
                 report["samples"].append(sample)
                 output.write_text(json.dumps(report, indent=2) + "\n")
@@ -336,7 +329,7 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
     coordination.mkdir()
     command = [media_tool, url(1), url(0), f"http://127.0.0.1:{specs[0]['internal']}/metrics",
                "0", wave["publisher"]]
-    clients = {"tokens": wave["tokens"], "capacity_probe_token": token,
+    clients = {"tokens": wave["tokens"],
                "recovery": {"direct": url(3), "coordination": str(coordination)}}
     with ExitStack() as stack:
         affected, origin, direct = (stack.enter_context(serve(index)) for index in (0, 1, 3))
@@ -405,12 +398,7 @@ def main():
     parser.add_argument("--media-witness", required=True, type=Path)
     parser.add_argument("--profile-viewers", type=int, nargs="+", default=[1])
     parser.add_argument("--profile-seconds", type=int, default=0)
-    parser.add_argument("--profile-connection-limit", type=int)
     args = parser.parse_args()
-    if args.profile_connection_limit is not None and not (
-        args.profile_seconds and args.profile_connection_limit == max(args.profile_viewers)
-    ):
-        parser.error("a connection-limit rehearsal needs a sample at the configured limit")
     if not (0 <= args.profile_seconds <= 60 and all(1 <= n <= 128 for n in args.profile_viewers)):
         parser.error("profile supports 1..128 viewers per point and up to 60 seconds per sample")
     if not args.profile_seconds and args.profile_viewers != [1]:
@@ -429,7 +417,7 @@ def main():
         receipt["binary_sha256"] = archive_binary(archive, out=binary)
         recovery = smoke_enrolled_restart(
             binary, args.auth_fixture.resolve(), args.media_witness.resolve(), root / "runtime", loopback_env(root),
-            args.profile_viewers, args.profile_seconds, args.profile_connection_limit,
+            args.profile_viewers, args.profile_seconds,
         )
     if recovery is not None:
         receipt["installed_recovery"] = recovery

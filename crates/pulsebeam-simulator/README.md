@@ -126,23 +126,21 @@ or overload beyond the measured envelope must report degraded or unavailable.
 Run `./bazel test //crates/pulsebeam-simulator:regional_scale_contract` for the
 bounded checks. They exercise 63, 64 and 65 offered mesh members; 15, 16 and 17
 remote catalog responders; and 31, 32 and 33 declaration interests per lane.
-The small room profile checks admission below, at and above a configured quota,
-with an established viewer receiving the same source across two gateways.
+The small room profile checks that room churn does not disturb the source an
+established viewer discovers and receives across two gateways.
 
 Use the same workload for larger profiles on Linux:
 
 ```sh
 PULSEBEAM_REGIONAL_SCALE_ROOMS=512 ./bazel run --config=local //:replay -- \
-  --filter sparse_regional_rooms_isolate_catalog_and_delivery_at_capacity \
+  --filter sparse_regional_rooms_isolate_catalog_and_delivery_under_churn \
   --seed 1 --jobs 1 --show-output --artifacts-dir /var/tmp/pulsebeam-regional-scale
 ```
 
-The report distinguishes offered, admitted and refused rooms, and records WAN
-control frames and bytes, simulated elapsed time, and process peak RSS. Counts
-are cumulative across churn waves. The default quota is 16 concurrent tiny
-rooms in addition to the established viewer. The scenario verifies that all
-slots reopen at the end. Declaration-owner tests report logical entry and item
-bytes separately from wire traffic; logical bytes exclude allocator overhead.
+The report records the room count, WAN control frames and bytes, simulated
+elapsed time, and process peak RSS. Declaration-owner tests report logical
+entry and item bytes separately from wire traffic; logical bytes exclude
+allocator overhead.
 
 For the one-million-room workload, use `PULSEBEAM_REGIONAL_SCALE_ROOMS=1000000`
 on a separately provisioned runner with sufficient time and artifact storage,

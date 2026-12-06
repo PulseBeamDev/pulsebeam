@@ -263,9 +263,6 @@ PROOFS = {
         "consume_reservation: exact substitution of one reservation by the materialized byte charge and conservation at the permit split"),
     "//crates/pulsebeam:ticket_ledger_proof": verus("crates/pulsebeam/src/control/controller/ownership/ticket_ledger.rs",
         "Ledger::conservation: arbitrary history conservation of fresh slots, pending work and principal-local pins"),
-    "//crates/pulsebeam:node_connection_capacity": verus(
-        "crates/pulsebeam/src/control/controller/capacity.rs",
-        "allows_connection: one more physical connection fits iff the current sum is below the cap"),
     "//crates/pulsebeam:partition_hold_capacity": verus(
         "crates/pulsebeam/src/control/room/holds.rs",
         "replace_hold: exact disjoint live/reserved-only deltas and strict partition capacity"),
@@ -389,7 +386,6 @@ REQUIRED_CHECKS = {
 SIM_REPLAY_TARGETS = {
     "//crates/pulsebeam-simulator:media_fast": "//:replay",
     "//crates/pulsebeam-simulator:membership_fast": "//crates/pulsebeam-simulator:membership_replay",
-    "//crates/pulsebeam-simulator:node_capacity_replay": "//:replay",
     "//crates/pulsebeam-simulator:regional_replay_contract": "//:replay",
     "//crates/pulsebeam-simulator:regional_discovery_reconnect": "//:replay",
 }
@@ -404,7 +400,6 @@ WITNESSES = {
 
     "//crates/pulsebeam-simulator:media_fast": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:membership_fast": ("simulation", (SIM_MANIFEST,)),
-    "//crates/pulsebeam-simulator:node_capacity_replay": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:regional_replay_contract": ("simulation", (REGIONAL_MANIFEST,)),
     "//crates/pulsebeam-simulator:regional_discovery_reconnect": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:admission_refinement": ("simulation/tlc", (

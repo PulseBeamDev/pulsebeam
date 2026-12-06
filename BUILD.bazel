@@ -112,7 +112,6 @@ qa_test_gate(
         "//crates/pulsebeam:mesh_lifecycle_transition_proof",
         "//crates/pulsebeam:mesh_path_proof",
         "//crates/pulsebeam:mesh_sync_model",
-        "//crates/pulsebeam:node_connection_capacity",
         "//crates/pulsebeam:ownership_physical_index_proof",
         "//crates/pulsebeam:partition_hold_capacity",
         "//crates/pulsebeam:protection_envelope_numeric_proof",

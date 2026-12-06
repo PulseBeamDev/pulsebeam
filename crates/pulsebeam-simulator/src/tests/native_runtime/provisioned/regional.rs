@@ -29,7 +29,6 @@ pub(super) struct Fixture {
     pub(super) protection: Option<ProtectionFixture>,
     pub(super) foreign_registry: Option<(usize, pulsebeam_core::auth::KeyRegistry)>,
     pub(super) enrollment: Option<recovery::Enrollment>,
-    pub(super) recipient_connection_limit: Option<NonZeroUsize>,
 }
 
 pub(super) struct ProtectionFixture {
@@ -79,14 +78,7 @@ impl Fixture {
         tls: pulsebeam_agent_quic::transport::ServerConfig,
         enrollment: Option<recovery::Enrollment>,
     ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
-        Self::cold_path_configured(
-            seed,
-            root,
-            Some(tls),
-            enrollment,
-            None,
-            Duration::from_secs(24),
-        )
+        Self::cold_path_configured(seed, root, Some(tls), enrollment, Duration::from_secs(24))
     }
 
     fn cold_path_configured(
@@ -94,7 +86,6 @@ impl Fixture {
         root: &std::path::Path,
         tls: Option<pulsebeam_agent_quic::transport::ServerConfig>,
         enrollment: Option<recovery::Enrollment>,
-        recipient_connection_limit: Option<NonZeroUsize>,
         duration: Duration,
     ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
         use SimRegionalRole::{Gateway, Router};
@@ -105,7 +96,6 @@ impl Fixture {
             protection: None,
             foreign_registry: None,
             enrollment,
-            recipient_connection_limit,
             hierarchy: Some(Hierarchy {
                 regions: &[
                     ("parent", None, &[0, 1]),
@@ -288,7 +278,6 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         protection: None,
         foreign_registry: None,
         enrollment: None,
-        recipient_connection_limit: None,
         hierarchy: None,
     };
     install_nodes(
@@ -327,7 +316,6 @@ fn single_region() -> Fixture {
         protection: None,
         foreign_registry: None,
         enrollment: None,
-        recipient_connection_limit: None,
     }
 }
 
@@ -630,7 +618,6 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         }),
         foreign_registry: None,
         enrollment: None,
-        recipient_connection_limit: None,
         protection: Some(ProtectionFixture {
             viewer: 3,
             wire_bps: NonZeroU64::new(2_000_000).unwrap(),
@@ -1005,7 +992,6 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
         protection: None,
         foreign_registry: None,
         enrollment: None,
-        recipient_connection_limit: None,
         hierarchy: Some(Hierarchy {
             regions: &[
                 ("parent", None, &[2]),
