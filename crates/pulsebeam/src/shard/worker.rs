@@ -665,7 +665,7 @@ impl ShardWorker {
 
     pub(crate) fn enable_quic(
         &mut self,
-        ingress: pulsebeam_agent_quic::transport::ingress::Ingress,
+        ingress: super::quic::ingress::Ingress,
         controller: mailbox::Sender<crate::control::controller::ControllerCommand>,
     ) {
         self.quic = Some(super::quic::QuicShard::new(ingress, controller));

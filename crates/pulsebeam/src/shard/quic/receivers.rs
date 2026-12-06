@@ -11,7 +11,6 @@ use pulsebeam_agent_quic::{
     transport::{
         DatagramAdmission,
         framing::{SendProgress, Sender},
-        ingress::Association,
     },
 };
 use pulsebeam_core::{
@@ -28,7 +27,7 @@ use pulsebeam_proto::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use super::{Fact, Installed, ShardEvent};
+use super::{Association, Fact, Installed, ShardEvent};
 use crate::{
     control::native::{Preparation, ReceiveTransport, ReceiverPreparation, ResourceExecution},
     entity::ProjectRoomKey,

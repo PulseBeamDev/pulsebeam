@@ -11,8 +11,11 @@ use pulsebeam_rtc::{
     AcceptedConnection, AuthenticatedPath, DataMessage, EcnCodepoint, Event, NetworkInput,
     NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
 };
-use pulsebeam_runtime::net::{Ecn, RecvPacketBatch};
-use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::{
+    net::{Ecn, RecvPacketBatch},
+    rt::EndpointInbox,
+    time::Instant,
+};
 use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
@@ -27,6 +30,7 @@ use crate::rtp::{Codec as RtpCodec, Frequency, RtpExtensions, RtpPacket};
 use crate::track::SourceEncoding;
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
+const MAX_PENDING_TCP: usize = 8;
 pub(crate) const MAX_PENDING_FANOUT: usize = 256;
 const MAX_ENCODINGS: usize = super::upstream::MAX_UPSTREAM_ENCODED_STREAMS;
 
@@ -188,9 +192,12 @@ pub(crate) enum AppliedMutation {
     RtpWritten,
 }
 
-struct PendingIngress {
-    batch: RecvPacketBatch,
-    source_shard: crate::id::ShardId,
+enum PendingIngress {
+    Udp {
+        batch: RecvPacketBatch,
+        source_shard: crate::id::ShardId,
+    },
+    Tcp(TcpPacket),
 }
 pub(super) type AuthenticatedIngressObserver<'a> =
     dyn for<'packet> FnMut(pulsebeam_rtc::AuthenticatedRtp<'packet>) + 'a;
@@ -265,8 +272,8 @@ pub(crate) struct RtcDriver {
     udp_packets: OwnedPacketQueue,
     scoped_media: Option<ScopedMedia>,
     tcp_flows: HashMap<SocketAddr, TcpFlow>,
-    pending_tcp: VecDeque<TcpPacket>,
-    pending_ingress: VecDeque<PendingIngress>,
+    pending_ingress: EndpointInbox<PendingIngress>,
+    pending_tcp: usize,
     pending_timeout: Option<Instant>,
     pending_mutations: VecDeque<TransportMutation>,
     signaling: SignalingWriter,
@@ -319,8 +326,8 @@ impl RtcDriver {
             udp_packets: OwnedPacketQueue::with_capacity(udp_gso_size),
             scoped_media: None,
             tcp_flows: HashMap::new(),
-            pending_tcp: VecDeque::new(),
-            pending_ingress: VecDeque::new(),
+            pending_ingress: EndpointInbox::new(MAX_PENDING_INGRESS + MAX_PENDING_TCP),
+            pending_tcp: 0,
             pending_timeout: None,
             pending_mutations: VecDeque::new(),
             signaling: SignalingWriter::default(),
@@ -373,12 +380,18 @@ impl RtcDriver {
         ) {
             return false;
         }
-        if self.pending_tcp.len() >= 8 {
-            self.retire_tcp_flow(packet.route);
+        let route = packet.route;
+        if self.pending_tcp >= MAX_PENDING_TCP
+            || self
+                .pending_ingress
+                .offer(PendingIngress::Tcp(packet))
+                .is_err()
+        {
+            self.retire_tcp_flow(route);
             metrics::counter!("participant_tcp_ingress_close", "reason" => "full").increment(1);
             return false;
         }
-        self.pending_tcp.push_back(packet);
+        self.pending_tcp = self.pending_tcp.saturating_add(1);
         true
     }
 
@@ -405,14 +418,16 @@ impl RtcDriver {
         batch: RecvPacketBatch,
         source_shard: crate::id::ShardId,
     ) {
-        if self.pending_ingress.len() >= MAX_PENDING_INGRESS {
-            let _ = self.pending_ingress.pop_front();
+        if self.pending_ingress.len().saturating_sub(self.pending_tcp) >= MAX_PENDING_INGRESS {
+            self.pending_ingress
+                .shed_oldest(|input| matches!(input, PendingIngress::Udp { .. }));
             metrics::counter!("participant_ingress_shed").increment(1);
         }
-        self.pending_ingress.push_back(PendingIngress {
+        let offered = self.pending_ingress.offer(PendingIngress::Udp {
             batch,
             source_shard,
         });
+        debug_assert!(offered.is_ok());
     }
     pub(crate) fn enqueue_timeout(&mut self, now: Instant) {
         self.pending_timeout = Some(now);
@@ -1136,7 +1151,7 @@ impl RtcDriver {
         })
     }
     pub(crate) fn has_pending_ingress(&self) -> bool {
-        !self.pending_ingress.is_empty() || !self.pending_tcp.is_empty()
+        !self.pending_ingress.is_empty()
     }
     pub(crate) fn clock(&self) -> Instant {
         self.rtc_clock
@@ -1303,62 +1318,74 @@ impl RtcDriver {
 
     pub(crate) fn receive_pending(&mut self, at: Instant) -> IngressResult {
         let (protocol, local, remote, received_at, tcp_flow, source_shard, input) =
-            if let Some(pending) = self.pending_ingress.front_mut() {
-                let source_shard = pending.source_shard;
-                let batch = &mut pending.batch;
-                let (remote, local, received_at) = (batch.src, batch.dst, batch.received_at);
-                let batch_ecn = batch.ecn.map(|ecn| match ecn {
-                    Ecn::NotEct => EcnCodepoint::NotEct,
-                    Ecn::Ect0 => EcnCodepoint::Ect0,
-                    Ecn::Ect1 => EcnCodepoint::Ect1,
-                    Ecn::Ce => EcnCodepoint::Ce,
-                });
-                let Some(packet) = batch.next_packet() else {
-                    self.pending_ingress.pop_front();
-                    return IngressResult::Empty;
-                };
-                (
-                    NetworkProtocol::Udp,
-                    local,
-                    remote,
-                    received_at,
-                    None,
+            match self.pending_ingress.front_mut() {
+                Some(PendingIngress::Udp {
+                    batch,
                     source_shard,
-                    NetworkInput::Udp {
+                }) => {
+                    let source_shard = *source_shard;
+                    let (remote, local, received_at) = (batch.src, batch.dst, batch.received_at);
+                    let batch_ecn = batch.ecn.map(|ecn| match ecn {
+                        Ecn::NotEct => EcnCodepoint::NotEct,
+                        Ecn::Ect0 => EcnCodepoint::Ect0,
+                        Ecn::Ect1 => EcnCodepoint::Ect1,
+                        Ecn::Ce => EcnCodepoint::Ce,
+                    });
+                    let Some(packet) = batch.next_packet() else {
+                        self.pending_ingress.pop();
+                        return IngressResult::Empty;
+                    };
+                    let payload = rtc_bytes(packet);
+                    if batch.offset == batch.len {
+                        self.pending_ingress.pop();
+                    }
+                    (
+                        NetworkProtocol::Udp,
                         local,
                         remote,
-                        ecn: batch_ecn,
-                        payload: rtc_bytes(packet),
-                    },
-                )
-            } else if let Some(packet) = self.pending_tcp.pop_front() {
-                let FlowRoute {
-                    local,
-                    remote,
-                    id,
-                    address,
-                } = packet.route;
-                let Ok(length) = u16::try_from(packet.packet.len()) else {
-                    return IngressResult::Received;
-                };
-                let mut frame = Vec::with_capacity(packet.packet.len().saturating_add(2));
-                frame.extend_from_slice(&length.to_be_bytes());
-                frame.extend_from_slice(&packet.packet);
-                (
-                    NetworkProtocol::IceTcp,
-                    local,
-                    remote,
-                    packet.received_at,
-                    Some(id),
-                    address.shard(),
-                    NetworkInput::IceTcp {
+                        received_at,
+                        None,
+                        source_shard,
+                        NetworkInput::Udp {
+                            local,
+                            remote,
+                            ecn: batch_ecn,
+                            payload,
+                        },
+                    )
+                }
+                Some(PendingIngress::Tcp(_)) => {
+                    let Some(PendingIngress::Tcp(packet)) = self.pending_ingress.pop() else {
+                        return IngressResult::Empty;
+                    };
+                    self.pending_tcp = self.pending_tcp.saturating_sub(1);
+                    let FlowRoute {
                         local,
                         remote,
-                        frame: rtc_bytes(&frame),
-                    },
-                )
-            } else {
-                return IngressResult::Empty;
+                        id,
+                        address,
+                    } = packet.route;
+                    let Ok(length) = u16::try_from(packet.packet.len()) else {
+                        return IngressResult::Received;
+                    };
+                    let mut frame = Vec::with_capacity(packet.packet.len().saturating_add(2));
+                    frame.extend_from_slice(&length.to_be_bytes());
+                    frame.extend_from_slice(&packet.packet);
+                    (
+                        NetworkProtocol::IceTcp,
+                        local,
+                        remote,
+                        packet.received_at,
+                        Some(id),
+                        address.shard(),
+                        NetworkInput::IceTcp {
+                            local,
+                            remote,
+                            frame: rtc_bytes(&frame),
+                        },
+                    )
+                }
+                None => return IngressResult::Empty,
             };
         let arrival = received_at.monotonic;
         self.input_observation = Some(InputObservation {
@@ -1388,7 +1415,7 @@ impl RtcDriver {
         self.pending_timeout = None;
         self.input_observation = None;
         self.udp_packets.discard();
-        self.pending_tcp.clear();
+        self.pending_tcp = 0;
         self.tcp_flows.clear();
         self.rtc.abort();
         self.rtc_needs_drain = true;
@@ -1400,7 +1427,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deferred_tcp_ingress_never_moves_its_output_to_a_replacement_flow() {
+    fn mixed_ingress_keeps_fifo_and_never_moves_tcp_output_to_a_replacement_flow() {
         let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.16");
         pulsebeam_runtime::testing::run_local(host, async move {
             let (accepted, _, binding) =
@@ -1421,16 +1448,35 @@ mod tests {
             let (flow, mut original_output) = crate::ice_tcp::fixture(address, local, remote, 4);
             let original = flow.route;
             assert!(transport.bind_tcp_flow(flow));
-            for _ in 0..2 {
-                assert!(transport.enqueue_tcp(TcpPacket::fixture(original, &binding)));
-            }
-            let receive_and_drain = |transport: &mut RtcDriver| {
+            assert!(transport.enqueue_tcp(TcpPacket::fixture(original, &binding)));
+            transport.enqueue_ingress(
+                RecvPacketBatch {
+                    src: remote,
+                    dst: local,
+                    buf: vec![0],
+                    stride: 1,
+                    len: 1,
+                    transport: pulsebeam_runtime::net::Transport::Udp(
+                        pulsebeam_runtime::net::UdpMode::Scalar,
+                    ),
+                    received_at: pulsebeam_runtime::net::ReceiveTime::now(),
+                    ecn: None,
+                    offset: 0,
+                },
+                address.shard(),
+            );
+            assert!(transport.enqueue_tcp(TcpPacket::fixture(original, &binding)));
+            let receive_and_drain = |transport: &mut RtcDriver, expected: NetworkProtocol| {
                 let now = Instant::now();
                 transport.advance_clock(now, now);
                 assert!(matches!(
                     transport.receive_pending(now),
                     IngressResult::Received
                 ));
+                assert_eq!(
+                    transport.input_observation.as_ref().unwrap().path.protocol,
+                    expected
+                );
                 loop {
                     match transport.poll_output(None) {
                         TransportPollOutput::Timeout(_) => break,
@@ -1449,14 +1495,15 @@ mod tests {
                     }
                 }
             };
-            receive_and_drain(&mut transport);
+            receive_and_drain(&mut transport, NetworkProtocol::IceTcp);
             assert!(original_output.try_recv().is_ok());
+            receive_and_drain(&mut transport, NetworkProtocol::Udp);
             transport.retire_tcp_flow(original);
             let (replacement, mut replacement_output) =
                 crate::ice_tcp::fixture(address, local, remote, 4);
             let replacement_route = replacement.route;
             assert!(transport.bind_tcp_flow(replacement));
-            receive_and_drain(&mut transport);
+            receive_and_drain(&mut transport, NetworkProtocol::IceTcp);
             assert!(replacement_output.try_recv().is_err());
             // Late close and frame events cannot retire or feed a successor.
             transport.retire_tcp_flow(original);

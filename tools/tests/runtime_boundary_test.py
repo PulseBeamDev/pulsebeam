@@ -36,8 +36,10 @@ class RuntimeBoundaryTests(unittest.TestCase):
         dependencies = ENGINE_GRAPH.read_text().splitlines()
         self.assertIn("//crates/pulsebeam-rtc:pulsebeam-rtc", dependencies)
         self.assertIn("//agents/pulsebeam-agent-quic:pulsebeam-agent-quic", dependencies)
+        self.assertTrue(any("//quiche-" in label for label in dependencies))
         for dependency in dependencies:
             self.assertNotRegex(dependency, r"^//crates/pulsebeam(?:-runtime|-fabric)?[:/]")
+            self.assertNotRegex(dependency, r"//noq(?:-proto)?-\d")
 
 
 if __name__ == "__main__":

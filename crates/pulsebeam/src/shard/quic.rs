@@ -12,7 +12,7 @@ use pulsebeam_agent_quic::{
     records::{Denial, Lease, Renew, RenewResult, encode_admit_result},
     transport::{
         control::{Read, Write},
-        ingress::{Association, ConnectionHandle, Ingress},
+        server::ServerAssociation as Association,
     },
 };
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
@@ -39,6 +39,8 @@ use crate::{
 use pulsebeam_queue as mailbox;
 
 mod data;
+pub(crate) mod ingress;
+use ingress::{ConnectionHandle, Ingress, Phase};
 mod receivers;
 
 #[cfg(test)]
@@ -319,17 +321,18 @@ impl QuicShard {
         let now_std = now.into_std();
         let sessions = &mut self.sessions;
         let controller = &self.controller;
-        let input_remaining = self.ingress.receive_pending(handle, now_std, |peer| {
-            if let Some(session) = sessions.get_mut(&handle)
-                && session.admitted
-                && let Some(installed) = &mut session.installed
-                && !installed.failed
-                && !installed.handoff.failed()
-            {
-                installed.receive_datagram(session.serial, peer, now, core);
+        let turn = self.ingress.step(handle, socket, now_std, |peer, phase| {
+            if let Phase::Datagram = phase {
+                if let Some(session) = sessions.get_mut(&handle)
+                    && session.admitted
+                    && let Some(installed) = &mut session.installed
+                    && !installed.failed
+                    && !installed.handoff.failed()
+                {
+                    installed.receive_datagram(session.serial, peer, now, core);
+                }
+                return false;
             }
-        });
-        let turn = self.ingress.step(handle, socket, now_std, |peer| {
             if peer.is_closed() {
                 Self::closed(sessions, handle, events, core);
                 return false;
@@ -385,7 +388,7 @@ impl QuicShard {
         if let Some(deadline) = turn.deadline {
             core.arm_quic(handle, Instant::from_std(deadline));
         }
-        if turn.again || input_remaining && self.ingress.get(handle).is_some() {
+        if turn.again {
             core.wake_quic(handle);
         }
         Ok(())

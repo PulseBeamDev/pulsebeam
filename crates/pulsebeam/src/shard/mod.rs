@@ -5,7 +5,7 @@ pub(crate) mod demux;
 pub(crate) mod events;
 pub mod metrics;
 pub(crate) mod participants;
-mod quic;
+pub(crate) mod quic;
 pub(crate) mod recorder;
 pub(crate) mod router;
 mod updates;

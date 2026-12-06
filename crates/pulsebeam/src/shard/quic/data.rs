@@ -6,7 +6,7 @@ use pulsebeam_agent_quic::{
         BindingId, Bindings, DataBinding, FabricBinding, FabricOffer, InstallError, PayloadBinding,
     },
     records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
-    transport::{DatagramAdmission, NativeDatagram, framing::Receiver, ingress::Association},
+    transport::{DatagramAdmission, NativeDatagram, framing::Receiver},
 };
 use pulsebeam_core::fabric::{MAJOR, Profile};
 use pulsebeam_proto::{
@@ -15,7 +15,10 @@ use pulsebeam_proto::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use super::{ExecutionAction, ExecutionCompletion, ExecutionDeferral, Fact, Installed, ShardEvent};
+use super::{
+    Association, ExecutionAction, ExecutionCompletion, ExecutionDeferral, Fact, Installed,
+    ShardEvent,
+};
 use crate::{
     control::native::{
         DataPublication, Preparation, PreparedResource, Publication, QuicRtpPublication,

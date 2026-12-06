@@ -1,6 +1,7 @@
 //! Owned process execution and movable shard services.
 
 mod config;
+mod endpoint_inbox;
 mod endpoint_schedule;
 mod executor;
 mod managed;
@@ -18,6 +19,7 @@ pub use monitor::monitor;
 mod process;
 
 pub use config::{ExecutionConfig, Profile};
+pub use endpoint_inbox::EndpointInbox;
 pub use endpoint_schedule::EndpointSchedule;
 pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, ServiceSnapshot, WorkerSnapshot,

@@ -17,12 +17,13 @@ use pulsebeam_agent_quic::{
         client::{ClientTls, ClientTransport, admission::ClientAdmission},
         control::Write,
         framing::{Receiver, Sender, WHOLE_CAPACITY},
-        ingress::Ingress,
         routing,
         socket::bind,
     },
 };
 use pulsebeam_runtime::{rt::EndpointSchedule, time::Instant};
+
+use crate::shard::quic::ingress::{Ingress, Phase};
 
 const AUTHORITY: &str = "edge.example";
 const BINDING: NonZeroU16 = NonZeroU16::MIN;
@@ -170,8 +171,10 @@ async fn witness(ip: IpAddr) -> Result<()> {
                         "socket receive drove QUIC Initial"
                     );
                 }
-                let pending = ingress.receive_pending(handle, now.into_std(), |_| {});
-                let turn = ingress.step(handle, &mut server, now.into_std(), |peer| {
+                let turn = ingress.step(handle, &mut server, now.into_std(), |peer, phase| {
+                    if let Phase::Datagram = phase {
+                        return false;
+                    }
                     drove_initial = true;
                     if service.is_err() {
                         return false;
@@ -230,7 +233,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
                     })();
                     false
                 })?;
-                if pending || turn.again {
+                if turn.again {
                     schedule.wake(handle);
                 }
                 if let Some(deadline) = turn.deadline {

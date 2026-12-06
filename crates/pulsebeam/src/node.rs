@@ -972,7 +972,7 @@ impl NodeBuilder {
             let initial_global_clock = initial_global_clock.clone();
             let quic = quic_tls.as_ref().map(|tls| -> Result<_> {
                 let shard = u16::try_from(shard_id.index()).context("QUIC shard index exceeds CID prefix")?;
-                pulsebeam_agent_quic::transport::ingress::Ingress::on_shard(tls.listener_config()?, shard, clock_origin.into_std())
+                crate::shard::quic::ingress::Ingress::on_shard(tls.listener_config()?, shard, clock_origin.into_std())
                     .context("configuring shard QUIC endpoint")
             }).transpose()?;
             let controller = controller_command_tx.clone();

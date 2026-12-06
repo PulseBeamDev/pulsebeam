@@ -85,7 +85,7 @@ pub struct ValidatedInitial {
 }
 
 impl ValidatedInitial {
-    pub(crate) const fn cid(&self) -> ServerCid {
+    pub const fn cid(&self) -> ServerCid {
         self.cid
     }
 
@@ -136,7 +136,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
         Self::with_prefix(now, max_aliases, None)
     }
 
-    pub(crate) fn with_prefix(
+    pub fn with_prefix(
         now: Instant,
         max_aliases: usize,
         prefix: Option<u16>,

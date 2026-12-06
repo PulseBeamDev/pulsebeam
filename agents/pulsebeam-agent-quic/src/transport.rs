@@ -78,5 +78,4 @@ pub mod socket;
 
 pub use server_tls::ServerTls;
 
-pub mod ingress;
 pub mod routing;

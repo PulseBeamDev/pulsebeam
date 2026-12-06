@@ -7,12 +7,14 @@ use std::{
 
 use pulsebeam_udp::{Ecn, ReceiveTime, ReceivedDatagram, SendStop, UdpSocket};
 
-use crate::{
+use pulsebeam_agent_quic::{
     quiche_driver::{Output, ServerConfig, Submission},
     quiche_edge::{Decision, Route, ServerCid, ServerEdge, ValidatedInitial},
+    transport::UDP_PAYLOAD_BYTES,
 };
+use pulsebeam_runtime::rt::EndpointInbox;
 
-use super::{UDP_PAYLOAD_BYTES, server::ServerAssociation};
+use super::Association;
 
 const MAX_PRE_ADMISSION: usize = 64;
 const MAX_ASSOCIATIONS: usize = 256;
@@ -20,13 +22,12 @@ const POLL_BUDGET: usize = 32;
 const INPUT_CAPACITY: usize = 32;
 const INPUT_BUDGET: usize = 8;
 
-pub type ConnectionHandle = u64;
-pub type Association = ServerAssociation;
+pub(crate) type ConnectionHandle = u64;
 
 struct Resident {
     anchor: ServerCid,
     peer: Association,
-    input: VecDeque<Input>,
+    input: EndpointInbox<Input>,
 }
 
 struct Initial {
@@ -42,8 +43,8 @@ struct Input {
     packet: Box<[u8]>,
 }
 
-/// Owns socket-side QUIC dispatch and exact association lifetimes. Socket I/O
-/// is supplied by the caller; no UDP loan or output attempt spans a turn.
+/// Shard-side QUIC dispatch and association projection. Only the worker
+/// drives associations; socket receive can offer input but cannot run quiche.
 pub struct Ingress {
     edge: ServerEdge<ConnectionHandle>,
     config: ServerConfig,
@@ -61,8 +62,13 @@ struct StatelessReply {
     payload: Box<[u8]>,
 }
 
+pub(crate) enum Phase {
+    Datagram,
+    Progress,
+}
+
 #[derive(Default)]
-pub struct Turn {
+pub(crate) struct Turn {
     pub again: bool,
     pub deadline: Option<Instant>,
 }
@@ -131,16 +137,15 @@ impl Ingress {
             }
             Decision::Forward(handle) => {
                 let resident = self.peers.get_mut(&handle)?;
-                if resident.input.len() >= INPUT_CAPACITY {
-                    return None;
-                }
-                resident.input.push_back(Input {
-                    route,
-                    received_at: item.received_at,
-                    _ecn: item.ecn,
-                    packet: Box::from(packet),
-                });
-                Some(handle)
+                resident
+                    .input
+                    .offer_with(|| Input {
+                        route,
+                        received_at: item.received_at,
+                        _ecn: item.ecn,
+                        packet: Box::from(packet),
+                    })
+                    .then_some(handle)
             }
             Decision::Admit(proof) => {
                 let pending = self.initials.len();
@@ -193,38 +198,12 @@ impl Ingress {
         Ok(())
     }
 
-    /// Consume a bounded FIFO prefix at the host's turn time. Drain application
-    /// datagrams between packets so a single burst cannot overfill quiche's
-    /// smaller decoded datagram queue before the composition can read it.
-    pub fn receive_pending(
-        &mut self,
-        handle: ConnectionHandle,
-        now: Instant,
-        mut service: impl FnMut(&mut Association),
-    ) -> bool {
-        let Some(resident) = self.peers.get_mut(&handle) else {
-            return false;
-        };
-        for _ in 0..INPUT_BUDGET {
-            let Some(mut input) = resident.input.pop_front() else {
-                break;
-            };
-            resident
-                .peer
-                .receive(now, input.received_at.wall, input.route, &mut input.packet);
-            if resident.peer.is_admitted() {
-                service(&mut resident.peer);
-            }
-        }
-        !resident.input.is_empty()
-    }
-
     pub fn step(
         &mut self,
         handle: ConnectionHandle,
         socket: &mut UdpSocket,
         now: Instant,
-        service: impl FnOnce(&mut Association) -> bool,
+        mut service: impl FnMut(&mut Association, Phase) -> bool,
     ) -> io::Result<Turn> {
         if let Some(initial) = self.initials.remove(&handle) {
             let Ok((anchor, peer)) = Association::admit(
@@ -242,7 +221,7 @@ impl Ingress {
                 Resident {
                     anchor,
                     peer,
-                    input: VecDeque::new(),
+                    input: EndpointInbox::new(INPUT_CAPACITY),
                 },
             );
         }
@@ -250,8 +229,18 @@ impl Ingress {
             return Ok(Turn::default());
         };
         let peer = &mut resident.peer;
+        for _ in 0..INPUT_BUDGET {
+            let Some(mut input) = resident.input.pop() else {
+                break;
+            };
+            peer.receive(now, input.received_at.wall, input.route, &mut input.packet);
+            // Drain between inputs: the decoded DATAGRAM queue is smaller than the inbox.
+            if peer.is_admitted() {
+                service(peer, Phase::Datagram);
+            }
+        }
         peer.tick(now);
-        let mut again = service(peer);
+        let mut again = service(peer, Phase::Progress) || !resident.input.is_empty();
         while let Some(cid) = peer.take_retired_source_id() {
             self.edge.retire(now, &cid, handle);
             if resident.anchor.as_quiche() == cid
