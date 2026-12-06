@@ -465,21 +465,8 @@ impl ShardCore {
         emission: Emission,
         target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     ) -> Option<pulsebeam_rtc::MediaScope> {
-        let execution = &mut self.execution;
-        let installation = ReceiverInstallation::Quic(owned);
-        if execution
-            .runtime
-            .receiver_branch(receiver, installation)
-            .is_some()
-        {
-            return None;
-        }
-        let branch = execution.install_quic_rtp_branch(receiver, publication, emission, target)?;
-        execution
-            .runtime
-            .bind_receiver(receiver, installation, branch)
-            .then_some(())?;
-        branch.scope()
+        self.execution
+            .install_quic_rtp_receiver(receiver, owned, publication, emission, target)
     }
 
     pub(super) fn request_quic_receiver_refresh(
@@ -524,14 +511,7 @@ impl ShardCore {
             crate::route::fabric::local::OutputEvidence,
         ) -> Result<(), ()>,
     ) -> Result<Option<()>, ()> {
-        let Some(branch) = self
-            .execution
-            .runtime
-            .receiver_branch(receiver, ReceiverInstallation::Quic(owned))
-        else {
-            return Ok(None);
-        };
-        self.execution.admit_quic_rtp(branch, receiver, now, write)
+        self.execution.admit_quic_rtp(receiver, owned, now, write)
     }
 
     pub(super) fn reject_filtered_quic_rtp(
@@ -1166,7 +1146,30 @@ impl ShardExecution {
         }
     }
 
-    fn install_quic_rtp_branch(
+    fn install_quic_rtp_receiver(
+        &mut self,
+        receiver: ParticipantHandle,
+        owned: u64,
+        publication: crate::entity::PublicationKey,
+        emission: Emission,
+        target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
+    ) -> Option<pulsebeam_rtc::MediaScope> {
+        let installation = ReceiverInstallation::Quic(owned);
+        if self
+            .runtime
+            .receiver_branch(receiver, installation)
+            .is_some()
+        {
+            return None;
+        }
+        let branch = self.select_quic_rtp_branch(receiver, publication, emission, target)?;
+        self.runtime
+            .bind_receiver(receiver, installation, branch)
+            .then_some(())?;
+        branch.scope()
+    }
+
+    fn select_quic_rtp_branch(
         &mut self,
         receiver: ParticipantHandle,
         publication: crate::entity::PublicationKey,
@@ -1235,8 +1238,8 @@ impl ShardExecution {
 
     fn admit_quic_rtp(
         &mut self,
-        branch: FabricLocalBranch,
         receiver: ParticipantHandle,
+        owned: u64,
         now: Instant,
         write: impl FnOnce(
             u64,
@@ -1244,6 +1247,12 @@ impl ShardExecution {
             crate::route::fabric::local::OutputEvidence,
         ) -> Result<(), ()>,
     ) -> Result<Option<()>, ()> {
+        let Some(branch) = self
+            .runtime
+            .receiver_branch(receiver, ReceiverInstallation::Quic(owned))
+        else {
+            return Ok(None);
+        };
         if !self.quic_receiver_branch_live(branch, receiver) {
             return Ok(None);
         }
@@ -3395,7 +3404,7 @@ impl ShardExecution {
         &mut self,
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
-        leg: crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
+        leg: crate::rtp::fabric_egress::SenderLeg,
         source: crate::rtp::fabric_egress::SourceMetadata,
     ) -> bool {
         let Some(crate::shard::router::FabricOwner::Local(publisher)) =
@@ -3412,7 +3421,7 @@ impl ShardExecution {
         &mut self,
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
-        leg: crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
+        leg: crate::rtp::fabric_egress::SenderLeg,
         source: crate::rtp::fabric_egress::SourceMetadata,
     ) -> bool {
         let mid = leg.output().mid;
@@ -3652,6 +3661,9 @@ impl ShardExecution {
             let Some((mid, slot)) = self.runtime.rtp_subscription_for(destination, branch) else {
                 continue;
             };
+            let Some(scope) = branch.scope() else {
+                continue;
+            };
             if let Some((track, encoding)) = video_source
                 && !self
                     .runtime
@@ -3681,7 +3693,7 @@ impl ShardExecution {
                     |receiver, sequence, packet, evidence| {
                         receiver.queue_bound_fabric_rtp(
                             mid,
-                            branch,
+                            scope,
                             (sequence, &packet, evidence),
                             video_source,
                             now,
@@ -3792,15 +3804,16 @@ impl ShardExecution {
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
         now: Instant,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
+        leg: &mut crate::rtp::fabric_egress::SenderLeg,
         source: crate::rtp::fabric_egress::SourceMetadata,
     ) -> Result<Option<()>, crate::rtp::fabric_egress::AdmissionError> {
+        let scope = branch.scope().unwrap();
         let admitted = self.admit_fabric(
             branch,
             destination,
             now,
             |receiver, sequence, packet, evidence| {
-                receiver.queue_fabric_rtp(leg, branch, source, (sequence, &packet, evidence), now)
+                receiver.queue_fabric_rtp(leg, scope, source, (sequence, &packet, evidence), now)
             },
         )?;
         if admitted.is_some() {

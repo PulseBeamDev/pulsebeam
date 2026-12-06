@@ -27,7 +27,7 @@ use crate::participant::downstream::SlotConfig;
 use crate::participant::effect::ParticipantEffect;
 use crate::participant::event::ParticipantSink;
 use crate::participant::reverse::{ReverseInput, ReversePacket};
-use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
+use crate::shard::router::FabricSourceHandle;
 
 #[cfg(test)]
 use crate::participant::TrackPacketRef;
@@ -149,7 +149,7 @@ struct PendingSdpSender {
 }
 
 struct FabricRtpOutput {
-    leg: SenderLeg<FabricLocalBranch>,
+    leg: SenderLeg,
     source: SourceMetadata,
 }
 
@@ -1033,7 +1033,7 @@ impl Connection {
 
     pub(crate) fn attach_fabric_rtp_output(
         &mut self,
-        leg: SenderLeg<FabricLocalBranch>,
+        leg: SenderLeg,
         source: SourceMetadata,
     ) -> bool {
         let output = leg.output();
@@ -1171,7 +1171,6 @@ impl Connection {
                 mid,
                 primary: Some(primary),
                 max_wire_bytes: usize::MAX,
-                replace_queued: false,
             },
             hints,
             timeline,
@@ -1206,7 +1205,7 @@ impl Connection {
     pub(crate) fn queue_bound_fabric_rtp(
         &mut self,
         mid: Mid,
-        branch: FabricLocalBranch,
+        scope: pulsebeam_rtc::MediaScope,
         packet: CandidatePacket<'_, '_>,
         video_source: Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)>,
         now: Instant,
@@ -1221,12 +1220,11 @@ impl Connection {
             Mode::Filtered(index) => Some(index),
             Mode::Whole => None,
         };
-        let previous = output.leg.committed_branch();
+        let previous = output.leg.projected_epoch();
         let profile = packet.1.header().profile;
-        output.leg.stage_branch(branch);
         self.transport
-            .queue_fabric_rtp(&mut output.leg, branch, output.source, packet)?;
-        if previous != Some(branch) {
+            .queue_fabric_rtp(&mut output.leg, scope, output.source, packet)?;
+        if previous != Some(scope) {
             use pulsebeam_core::fabric::Profile;
             let profile = match profile {
                 Profile::Opus => Some("opus"),
@@ -1252,14 +1250,14 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn queue_fabric_rtp(
         &mut self,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
-        branch: crate::shard::router::FabricLocalBranch,
+        leg: &mut SenderLeg,
+        scope: pulsebeam_rtc::MediaScope,
         source: crate::rtp::fabric_egress::SourceMetadata,
         packet: crate::rtp::fabric_egress::CandidatePacket<'_, '_>,
         now: Instant,
     ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
         self.advance_rtc_clock(now, now);
-        self.transport.queue_fabric_rtp(leg, branch, source, packet)
+        self.transport.queue_fabric_rtp(leg, scope, source, packet)
     }
 
     pub(crate) fn matches_network_repair(

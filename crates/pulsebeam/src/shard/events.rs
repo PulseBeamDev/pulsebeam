@@ -22,7 +22,7 @@ pub(crate) struct ParticipantBinding {
     pub handle: ParticipantHandle,
 }
 
-pub enum ParticipantEvent {
+pub(super) enum ParticipantEvent {
     Binding(ParticipantBindingEvent),
     Lifecycle(ParticipantLifecycleEvent),
     Control(ShardEvent),
@@ -55,7 +55,7 @@ pub enum ParticipantLifecycleEvent {
     },
 }
 
-pub enum ShardInternalEvent {
+pub(super) enum ShardInternalEvent {
     FabricSubscriberFeedback {
         destination: ParticipantHandle,
         feedback: FabricSubscriberFeedback,
@@ -143,7 +143,7 @@ impl EventPipeline {
         sink
     }
 
-    pub fn pop_participant_event(&mut self) -> Option<ParticipantEvent> {
+    pub(super) fn pop_participant_event(&mut self) -> Option<ParticipantEvent> {
         self.participant_events.pop_front()
     }
 

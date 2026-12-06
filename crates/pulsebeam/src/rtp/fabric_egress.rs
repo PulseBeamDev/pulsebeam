@@ -12,6 +12,7 @@
 use arrayvec::ArrayVec;
 use pulsebeam_core::dd::output::{self, Mode, OutputMapper, Retention};
 use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Profile};
+use pulsebeam_rtc::MediaScope;
 
 use crate::route::fabric::local::{OutputEvidence, PacketView};
 
@@ -75,24 +76,25 @@ pub struct OutputLeg {
     pub mid: crate::media::Mid,
     pub primary: Option<u32>,
     pub max_wire_bytes: usize,
-    pub replace_queued: bool,
 }
 
 struct WriteLayout<'a> {
     leg: OutputLeg,
-    scope: pulsebeam_rtc::MediaScope,
+    scope: MediaScope,
+    replace_queued: bool,
     dd: Option<&'a [u8]>,
     marker: bool,
     answer_fid: Option<[u32; 2]>,
 }
 
-/// Candidate state for a single negotiated output sender.
-pub struct SenderLeg<B> {
+/// RTP projection for one negotiated sender. The scope labels projection history;
+/// eligibility and selection are checked by the caller before admission.
+pub struct SenderLeg {
     output: OutputLeg,
     hints: EndpointHints,
-    timeline: timeline::Timeline<B>,
-    dd: Option<OutputMapper<B>>,
-    dd_reset: Option<(B, u64)>,
+    timeline: timeline::Timeline<MediaScope>,
+    dd: Option<OutputMapper<MediaScope>>,
+    dd_reset: Option<(MediaScope, u64)>,
     answer_fid: Option<[u32; 2]>,
     strict_dd: bool,
 }
@@ -106,11 +108,11 @@ pub enum AdmissionError {
     Rtc(pulsebeam_rtc::WriteError),
 }
 
-impl SenderLeg<crate::shard::router::FabricLocalBranch> {
+impl SenderLeg {
     pub fn new(
         output: OutputLeg,
         hints: EndpointHints,
-        timeline: timeline::Timeline<crate::shard::router::FabricLocalBranch>,
+        timeline: timeline::Timeline<MediaScope>,
     ) -> Self {
         Self {
             output,
@@ -150,16 +152,12 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
         &mut self,
         rtc: &mut pulsebeam_rtc::RtcConnection,
         at: std::time::Instant,
-        branch: crate::shard::router::FabricLocalBranch,
+        scope: MediaScope,
         source: SourceMetadata,
         (_, packet, evidence): CandidatePacket<'_, '_>,
     ) -> Result<(), AdmissionError> {
-        let OutputLeg {
-            mid,
-            primary,
-            replace_queued,
-            ..
-        } = self.output;
+        let OutputLeg { mid, primary, .. } = self.output;
+        let replace_queued = self.changes_epoch(scope);
         let (primary, sender_report) =
             rtc.rtp_egress_progress(mid.as_str(), primary)
                 .ok_or(AdmissionError::Rtc(
@@ -168,7 +166,7 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
         let (output, next) = self
             .timeline
             .prepare(
-                branch,
+                scope,
                 timeline::Input {
                     sequence: evidence.output_position,
                     timestamp: packet.header().timestamp,
@@ -181,10 +179,6 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
                 replace_queued,
             )
             .map_err(AdmissionError::Timeline)?;
-        let scope = branch
-            .scope()
-            .ok_or(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidState))?
-            .with_provenance(evidence.ingress);
         if self.answer_fid.is_some()
             && !self.strict_dd
             && (evidence.mode != Mode::Whole
@@ -212,7 +206,8 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
                 at,
                 WriteLayout {
                     leg,
-                    scope,
+                    scope: scope.with_provenance(evidence.ingress),
+                    replace_queued,
                     dd,
                     marker: evidence.marker,
                     answer_fid: self.answer_fid,
@@ -229,13 +224,13 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
         };
         if let Some(mapper) = &mut self.dd {
             if let Some(fence) = evidence.reset_after
-                && self.dd_reset != Some((branch, fence))
+                && self.dd_reset != Some((scope, fence))
             {
                 mapper.lose_context();
-                self.dd_reset = Some((branch, fence));
+                self.dd_reset = Some((scope, fence));
             }
             let input = output::Packet {
-                source: branch,
+                source: scope,
                 output_sequence: output.sequence,
                 mode: evidence.mode,
                 entry: evidence.entry,
@@ -278,7 +273,7 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
                         at,
                         retention,
                         output::Packet {
-                            source: branch,
+                            source: scope,
                             output_sequence: output.sequence,
                             mode: Mode::Whole,
                             entry: false,
@@ -303,27 +298,21 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
             ));
         }
         self.timeline = next;
-        self.output.replace_queued = false;
         Ok(())
     }
 
-    pub(crate) fn committed_branch(&self) -> Option<crate::shard::router::FabricLocalBranch> {
+    pub(crate) fn projected_epoch(&self) -> Option<MediaScope> {
         self.timeline.committed_source()
     }
 
-    pub(crate) fn stage_branch(&mut self, branch: crate::shard::router::FabricLocalBranch) {
-        self.output.replace_queued = self
-            .committed_branch()
-            .is_some_and(|active| active != branch);
+    pub(crate) fn changes_epoch(&self, scope: MediaScope) -> bool {
+        self.projected_epoch()
+            .is_some_and(|previous| previous != scope)
     }
 
     #[cfg(test)]
     pub(crate) fn set_wire_budget(&mut self, max_wire_bytes: usize) {
         self.output.max_wire_bytes = max_wire_bytes;
-    }
-
-    pub(crate) fn cut_pending(&self) -> bool {
-        self.output.replace_queued
     }
 }
 
@@ -433,6 +422,7 @@ impl EndpointHints {
         WriteLayout {
             leg,
             scope,
+            replace_queued,
             dd,
             marker,
             answer_fid,
@@ -506,7 +496,7 @@ impl EndpointHints {
             max_primary_wire_bytes: None,
             clock: Some(clock),
             scope: Some(scope),
-            replace_queued: leg.replace_queued,
+            replace_queued,
         };
         match answer_fid {
             Some(pair) => rtc.write_fabric_rtp_bounded(at, mid, leg.primary, write, policy, pair),

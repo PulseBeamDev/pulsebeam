@@ -1092,8 +1092,8 @@ impl RtcDriver {
 
     pub(super) fn queue_fabric_rtp(
         &mut self,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
-        branch: crate::shard::router::FabricLocalBranch,
+        leg: &mut crate::rtp::fabric_egress::SenderLeg,
+        scope: pulsebeam_rtc::MediaScope,
         source: crate::rtp::fabric_egress::SourceMetadata,
         packet: crate::rtp::fabric_egress::CandidatePacket<'_, '_>,
     ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
@@ -1101,10 +1101,10 @@ impl RtcDriver {
 
         // Let already protected UDP datagrams cross the adapter before
         // committing a cut. At this point they cannot be scoped by sender.
-        if leg.cut_pending() && !self.udp_packets.is_empty() {
+        if leg.changes_epoch(scope) && !self.udp_packets.is_empty() {
             return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock));
         }
-        leg.admit(&mut self.rtc, self.rtc_clock.into(), branch, source, packet)?;
+        leg.admit(&mut self.rtc, self.rtc_clock.into(), scope, source, packet)?;
         self.rtc_needs_drain = true;
         Ok(())
     }

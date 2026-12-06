@@ -328,6 +328,75 @@ struct CrossShardRtpMailbox {
     rx: pulsebeam_link::LinkRx<ShardFrame>,
 }
 
+pub(crate) struct FixtureRemoteRtp {
+    execution: ShardExecution,
+    _links: pulsebeam_link::LinkControl<ShardFrame>,
+    rx: pulsebeam_link::LinkRx<ShardFrame>,
+    binding: crate::route::fabric::ShardBinding,
+    emission: Emission,
+}
+
+impl FixtureRemoteRtp {
+    pub(crate) fn subscribe(&mut self, emission: Emission) -> ParticipantHandle {
+        let (connection, receiver, _) = register_quic_rtp_owner(&mut self.execution, 1);
+        let publication = self.binding.publication;
+        self.execution.apply_fabric_interests(&FabricInterests {
+            publication,
+            revoke: Vec::new(),
+            subscribe: vec![connection],
+        });
+        assert!(
+            self.execution
+                .install_quic_rtp_receiver(receiver, 1, publication, emission, None)
+                .is_none()
+        );
+        self.execution
+            .apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
+                binding: self.binding,
+                encoding: None,
+                emission: self.emission,
+            });
+        self.execution
+            .install_quic_rtp_receiver(receiver, 1, publication, emission, None)
+            .unwrap();
+        receiver
+    }
+
+    pub(crate) fn take_frame(&mut self) -> Option<pulsebeam_link::Received<ShardFrame>> {
+        let mut frames = Vec::new();
+        self.rx.try_recv_batch(&mut frames, 1);
+        frames.pop()
+    }
+
+    pub(crate) fn deliver(
+        &mut self,
+        mut frame: pulsebeam_link::Received<ShardFrame>,
+        now: Instant,
+    ) {
+        struct Local;
+        impl IngressTransport for Local {
+            fn send_frame(&self, _: ShardId, _: ShardFrame) {
+                panic!("receiving shard must not re-originate the offer");
+            }
+        }
+        assert!(crate::shard::worker::bind_received_frame(
+            self.execution.shard_id,
+            &mut frame
+        ));
+        self.execution.on_shard_frames([frame.packet], now, &Local);
+    }
+
+    pub(crate) fn read_quic_receiver(
+        &mut self,
+        receiver: ParticipantHandle,
+        now: Instant,
+        agreement: pulsebeam_core::fabric::packet::Agreement,
+        output: &mut [u8],
+    ) -> Option<usize> {
+        FabricRtpFixture::read_quic(&mut self.execution, receiver, now, agreement, output)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FixtureRtpBinding {
     track: crate::keys::TrackHandle,
@@ -511,32 +580,34 @@ impl FabricRtpFixture {
         );
     }
 
-    pub(crate) fn add_quic_receiver(
-        &mut self,
-        emission: Emission,
-    ) -> (FabricLocalBranch, ParticipantHandle) {
-        let (connection, receiver, _) = register_quic_rtp_owner(&mut self.execution, 8);
+    pub(crate) fn add_quic_receiver(&mut self, emission: Emission, slot: u32) -> ParticipantHandle {
         let publication = self
             .execution
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
-        self.execution.apply_fabric_interests(&FabricInterests {
+        Self::subscribe_quic_receiver(&mut self.execution, publication, emission, slot)
+    }
+
+    fn subscribe_quic_receiver(
+        execution: &mut ShardExecution,
+        publication: crate::entity::PublicationKey,
+        emission: Emission,
+        slot: u32,
+    ) -> ParticipantHandle {
+        let (connection, receiver, _) = register_quic_rtp_owner(execution, slot);
+        execution.apply_fabric_interests(&FabricInterests {
             publication,
             revoke: Vec::new(),
             subscribe: vec![connection],
         });
-        let branch = self
-            .execution
-            .install_quic_rtp_branch(receiver, publication, emission, None)
+        execution
+            .install_quic_rtp_receiver(receiver, 1, publication, emission, None)
             .unwrap();
-        (branch, receiver)
+        receiver
     }
 
-    pub(crate) fn keep_only_rtc_receiver(
-        &mut self,
-        (branch, receiver): (FabricLocalBranch, ParticipantHandle),
-    ) {
+    pub(crate) fn keep_only_rtc_receiver(&mut self, receiver: ParticipantHandle) {
         let publication = self
             .execution
             .runtime
@@ -548,26 +619,39 @@ impl FabricRtpFixture {
             revoke: vec![connection],
             subscribe: Vec::new(),
         });
-        assert!(!self.execution.quic_receiver_branch_live(branch, receiver));
+        assert!(
+            self.execution
+                .runtime
+                .receiver_branch(receiver, ReceiverInstallation::Quic(1))
+                .is_none()
+        );
     }
 
     pub(crate) fn read_quic_receiver(
         &mut self,
-        (branch, receiver): (FabricLocalBranch, ParticipantHandle),
+        receiver: ParticipantHandle,
         now: Instant,
         agreement: pulsebeam_core::fabric::packet::Agreement,
         output: &mut [u8],
-    ) -> usize {
+    ) -> Option<usize> {
+        Self::read_quic(&mut self.execution, receiver, now, agreement, output)
+    }
+
+    fn read_quic(
+        execution: &mut ShardExecution,
+        receiver: ParticipantHandle,
+        now: Instant,
+        agreement: pulsebeam_core::fabric::packet::Agreement,
+        output: &mut [u8],
+    ) -> Option<usize> {
         let mut size = 0;
-        assert_eq!(
-            self.execution
-                .admit_quic_rtp(branch, receiver, now, |_, packet, _| {
-                    size = agreement.write(&packet, output).map_err(|_| ())?;
-                    Ok(())
-                }),
-            Ok(Some(()))
-        );
-        size
+        execution
+            .admit_quic_rtp(receiver, 1, now, |_, packet, _| {
+                size = agreement.write(&packet, output).map_err(|_| ())?;
+                Ok(())
+            })
+            .unwrap()
+            .map(|()| size)
     }
 
     pub(crate) fn attach_publisher_ingress_with_clock(
@@ -975,18 +1059,13 @@ impl FabricRtpFixture {
         ));
     }
 
-    pub(crate) fn bind_publisher_mailbox(
-        &mut self,
-        now: Instant,
-    ) -> (
-        pulsebeam_link::LinkControl<ShardFrame>,
-        pulsebeam_link::LinkRx<ShardFrame>,
-    ) {
+    pub(crate) fn bind_publisher_mailbox(&mut self, now: Instant) -> FixtureRemoteRtp {
         use crate::route::{NodeRouteAddress, RouteId, fabric::ShardBinding};
         use crate::shard_update::CompiledRoute;
         let track = self.binding().track;
         let publication = self.execution.runtime.publication_id(track).unwrap();
-        let address = NodeRouteAddress::new(RouteId::new(ShardId::new(1), 2), 1);
+        let shard = ShardId::new(1);
+        let address = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
         let mut links =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         let (port, rx) = links.create_port().unwrap();
@@ -1018,7 +1097,32 @@ impl FabricRtpFixture {
         };
         self.execution
             .apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination { binding });
-        (links, rx)
+        let mut execution = ShardExecution::new(
+            shard,
+            8,
+            1,
+            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
+        );
+        execution
+            .runtime
+            .install_track(publication, None, None, None);
+        execution.apply_plan(&TrackPlanUpdate {
+            publication_id: publication,
+            plan: Some(TrackPlan::default()),
+        });
+        execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
+            address,
+            action: crate::shard_update::TrackRouteAction::Forward {
+                publication_id: publication,
+            },
+        });
+        FixtureRemoteRtp {
+            execution,
+            _links: links,
+            rx,
+            binding,
+            emission: self.emission,
+        }
     }
 
     pub(crate) fn flush_publisher_media(&mut self, now: Instant) -> usize {
@@ -1174,7 +1278,7 @@ impl FabricRtpFixture {
 
     pub(crate) fn bind_output(
         &mut self,
-        leg: crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
+        leg: crate::rtp::fabric_egress::SenderLeg,
         metadata: crate::rtp::fabric_egress::SourceMetadata,
     ) -> bool {
         let branch = self.binding().branch;
@@ -1196,7 +1300,7 @@ impl FabricRtpFixture {
     pub(crate) fn write(
         &mut self,
         now: Instant,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
+        leg: &mut crate::rtp::fabric_egress::SenderLeg,
         metadata: crate::rtp::fabric_egress::SourceMetadata,
     ) {
         assert_eq!(self.try_write(now, leg, metadata), Ok(Some(())));
@@ -1205,7 +1309,7 @@ impl FabricRtpFixture {
     pub(crate) fn try_write(
         &mut self,
         now: Instant,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
+        leg: &mut crate::rtp::fabric_egress::SenderLeg,
         metadata: crate::rtp::fabric_egress::SourceMetadata,
     ) -> Result<Option<()>, crate::rtp::fabric_egress::AdmissionError> {
         self.execution
@@ -1219,6 +1323,10 @@ impl FabricRtpFixture {
             .unwrap()
             .staged_handoff(self.receiver)
             .is_some()
+    }
+
+    pub(crate) fn receiver_datagrams_queued(&self) -> bool {
+        !self.execution.udp_send_batch.is_empty()
     }
 
     pub(crate) fn queue_receiver_datagrams(&mut self) {
@@ -1298,7 +1406,7 @@ impl FabricRtpFixture {
         assert_ne!(slot.selected, Some(branch));
     }
 
-    pub(crate) fn replace_source(&mut self) -> FabricLocalBranch {
+    pub(crate) fn replace_source(&mut self) -> pulsebeam_rtc::MediaScope {
         let FixtureRtpBinding {
             track,
             source: old_source,
@@ -1329,7 +1437,7 @@ impl FabricRtpFixture {
             source,
             branch,
         });
-        branch
+        branch.scope().unwrap()
     }
 }
 
@@ -3161,7 +3269,6 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
             mid: crate::media::Mid::new("absent").unwrap(),
             primary: Some(1),
             max_wire_bytes: 1200,
-            replace_queued: false,
         },
         hints,
         timeline::Timeline::new(500, 1500, 48_000, 64).unwrap(),

@@ -47,7 +47,7 @@ fn fabric_reservations_full(sources: &SlotMap<FabricSourceHandle, FabricSource>)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct FabricLocalBranch {
+pub(super) struct FabricLocalBranch {
     source: FabricSourceHandle,
     branch: FabricBranchHandle,
 }
@@ -79,7 +79,7 @@ impl FabricLocalBranch {
         }
     }
 
-    pub(crate) fn scope(self) -> Option<pulsebeam_rtc::MediaScope> {
+    pub(super) fn scope(self) -> Option<pulsebeam_rtc::MediaScope> {
         use slotmap::Key;
         let source = u128::from(self.source.data().as_ffi());
         let branch = u128::from(self.branch.data().as_ffi());
@@ -2197,7 +2197,7 @@ impl ShardRuntime {
         }
     }
 
-    pub(crate) fn install_fabric_branch(
+    pub(super) fn install_fabric_branch(
         &mut self,
         track: TrackHandle,
         source: FabricSourceHandle,

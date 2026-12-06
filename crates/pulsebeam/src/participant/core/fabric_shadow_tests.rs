@@ -1638,7 +1638,6 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
             mid,
             primary: None,
             max_wire_bytes: 1200,
-            replace_queued: false,
         },
         hints,
         timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
@@ -1651,7 +1650,7 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
             same_topology: true,
         }
     ));
-    let (_mailbox_owner, mut mailbox) = shard.bind_publisher_mailbox(tx.clock.monotonic);
+    let mut mailbox = shard.bind_publisher_mailbox(tx.clock.monotonic);
     send(&mut tx, 100, &bytes);
     for _ in 0..200 {
         let (owner, mut sink) = shard.publisher_with_sink();
@@ -1704,8 +1703,8 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
         .expect("only the authenticated RTX copy can deliver the lost payload");
     assert!(repaired.header.marker);
 
-    let mut frames = Vec::new();
-    assert_eq!(mailbox.try_recv_batch(&mut frames, 8), 3);
+    let frames: Vec<_> = std::iter::from_fn(|| mailbox.take_frame()).collect();
+    assert_eq!(frames.len(), 3);
     let window =
         Window::from_tuple([3, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8], 0).unwrap();
     let mut large_positions = Vec::new();
@@ -1961,7 +1960,6 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
                 mid: endpoint.mid,
                 primary: None,
                 max_wire_bytes: usize::from(PUBLISHER_WIRE_BYTES),
-                replace_queued: false,
             },
             EndpointHints::new(Profile::Opus, endpoint.form, &[]).unwrap(),
             timeline::Timeline::new(500, 1500, 48_000, 64).unwrap(),
@@ -2186,7 +2184,6 @@ async fn prove_stock_video_on_capped_udp(
                     mid: endpoint.mid,
                     primary: None,
                     max_wire_bytes: 1_216,
-                    replace_queued: false,
                 },
                 EndpointHints::new(profile, endpoint.form, &[]).unwrap(),
                 timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
@@ -3105,7 +3102,6 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
             mid,
             primary: None,
             max_wire_bytes: usize::from(WIRE_CAP),
-            replace_queued: false,
         },
         EndpointHints::new(Profile::H264, form, mapping.as_slice()).unwrap(),
         timeline::Timeline::new(FIRST_OUTPUT_SEQUENCE, 1500, 90_000, 64).unwrap(),
@@ -3301,7 +3297,6 @@ fn prove_filtered_dd_switch(
             mid,
             primary: None,
             max_wire_bytes: 32,
-            replace_queued: false,
         },
         endpoint,
         timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
@@ -3536,10 +3531,10 @@ fn prove_filtered_dd_switch(
         Some(507)
     );
 
-    let previous = leg.committed_branch();
+    let previous = leg.projected_epoch();
     let replacement = shard.replace_source();
-    leg.stage_branch(replacement);
-    assert_eq!(leg.committed_branch(), previous);
+    assert!(leg.changes_epoch(replacement));
+    assert_eq!(leg.projected_epoch(), previous);
     let now = rx.clock.monotonic;
     shard.offer(
         now,
@@ -3560,7 +3555,7 @@ fn prove_filtered_dd_switch(
             break;
         }
     }
-    assert_eq!(leg.committed_branch(), Some(replacement));
+    assert_eq!(leg.projected_epoch(), Some(replacement));
     let cut = &rx.received[6];
     assert_eq!(cut.header.sequence_number, 511);
     assert_eq!(cut.payload.as_ref(), b"new source");
@@ -3656,7 +3651,6 @@ fn native_video_reaches_a_protected_rtc_receiver_on_one_timeline() {
                 mid,
                 primary: None,
                 max_wire_bytes: 1200,
-                replace_queued: false,
             },
             EndpointHints::new(profile, form, &[]).unwrap(),
             timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
@@ -3771,7 +3765,6 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
             mid,
             primary: None,
             max_wire_bytes: 1200,
-            replace_queued: false,
         },
         endpoint,
         timeline::Timeline::new(500, 1500, clock_rate, 64).unwrap(),
@@ -3880,9 +3873,9 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         agreement.revision(),
     )
     .unwrap();
-    let native_receiver = shard.add_quic_receiver(emission);
-    let (mailbox_control, mut mailbox) = shard.bind_publisher_mailbox(publisher.clock.monotonic);
-    let mut frames = Vec::new();
+    let native_receiver = shard.add_quic_receiver(emission, 8);
+    let mut remote = shard.bind_publisher_mailbox(publisher.clock.monotonic);
+    let remote_receiver = remote.subscribe(emission);
     let mut first_timestamp = None;
     // Use exact nanosecond intervals at both source clock rates.
     let step = if profile == Profile::Opus { 300 } else { 315 };
@@ -3896,16 +3889,16 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     {
         publisher.clock.monotonic = publisher.clock.monotonic.max(pair.clock.monotonic);
         send(&mut publisher, sequence, timestamp, marker);
-        for _ in 0..200 {
-            let (owner, mut sink) = shard.publisher_with_sink();
-            publisher.step_with_sink(owner, None, &mut sink);
-            shard.flush_publisher_media(publisher.clock.monotonic);
-            if mailbox.try_recv_batch(&mut frames, 2) != 0 {
-                break;
-            }
-        }
-        assert_eq!(frames.len(), 1, "one Fabric publication and no legacy copy");
-        let crate::shard::worker::ShardFrame::Fabric(offer) = frames.pop().unwrap().packet else {
+        let frame = (0..200)
+            .find_map(|_| {
+                let (owner, mut sink) = shard.publisher_with_sink();
+                publisher.step_with_sink(owner, None, &mut sink);
+                shard.flush_publisher_media(publisher.clock.monotonic);
+                remote.take_frame()
+            })
+            .expect("one Fabric publication");
+        assert!(remote.take_frame().is_none(), "no duplicate worker copy");
+        let crate::shard::worker::ShardFrame::Fabric(offer) = &frame.packet else {
             panic!("expected authenticated Fabric publication");
         };
         assert_eq!(offer.sequence, u64::from(sequence));
@@ -3929,12 +3922,29 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         assert_eq!(offer.packet.remaining_hops(), 7);
         let now = publisher.clock.monotonic;
         let mut wire = [0; MAX_PACKET_BYTES];
-        let len = shard.read_quic_receiver(native_receiver, now, agreement, &mut wire);
+        let len = shard
+            .read_quic_receiver(native_receiver, now, agreement, &mut wire)
+            .unwrap();
         let native = agreement.decode(&wire[..len]).unwrap();
         assert_eq!(native.header().profile, profile);
         assert_eq!(native.header().marker, marker);
         assert_eq!(native.header().timestamp, expected_canonical);
         assert_eq!(native.payload(), opaque);
+        remote.deliver(frame, now);
+        let len = remote
+            .read_quic_receiver(remote_receiver, now, agreement, &mut wire)
+            .unwrap();
+        let imported = agreement.decode(&wire[..len]).unwrap();
+        assert_eq!(imported.header().timestamp, expected_canonical);
+        assert_eq!(imported.payload(), opaque);
+        assert_eq!(
+            shard.read_quic_receiver(native_receiver, now, agreement, &mut wire),
+            None
+        );
+        assert_eq!(
+            remote.read_quic_receiver(remote_receiver, now, agreement, &mut wire),
+            None
+        );
         pair.clock.monotonic = now;
         for _ in 0..200 {
             pair.step_receiver(&mut shard);
@@ -3953,23 +3963,66 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         assert_eq!(received.payload.as_ref(), opaque);
     }
     assert_eq!(pair.received.len(), 3);
-    let mut leg = shard.receiver().media_egress.remove(&mid).unwrap().leg;
-    shard.keep_only_rtc_receiver(native_receiver);
-    drop(mailbox);
-    drop(mailbox_control);
-
     for _ in 0..1100 {
         pair.step_receiver(&mut shard);
     }
     let now = pair.clock.monotonic;
     let origin = first_timestamp.unwrap();
-    shard.offer(now, now, 103, packet(103, origin.wrapping_add(900), false));
-    shard.write(now, &mut leg, source);
+    assert_eq!(
+        shard
+            .offer_report(now, now, 103, packet(103, origin.wrapping_add(900), false))
+            .enqueued,
+        3
+    );
     pair.stage_receiver_handoff(&mut shard);
+    // Hold the protected RTC datagram in the socket batch while a new local
+    // subscriber joins. Both QUIC installations and the other worker must make progress.
+    let newcomer = shard.add_quic_receiver(emission, 9);
+    let next = packet(104, origin.wrapping_add(199_000), false);
+    assert_eq!(shard.offer_report(now, now, 104, next).enqueued, 4);
+    assert!(shard.receiver_datagrams_queued());
+    let mut wire = [0; MAX_PACKET_BYTES];
+    for sequence in [103, 104] {
+        let len = shard
+            .read_quic_receiver(native_receiver, now, agreement, &mut wire)
+            .unwrap();
+        let received = agreement.decode(&wire[..len]).unwrap();
+        assert_eq!(received.header().sequence, sequence);
+        assert_eq!(received.payload(), opaque);
+        let frame = remote.take_frame().unwrap();
+        remote.deliver(frame, now);
+        let len = remote
+            .read_quic_receiver(remote_receiver, now, agreement, &mut wire)
+            .unwrap();
+        let received = agreement.decode(&wire[..len]).unwrap();
+        assert_eq!(received.header().sequence, sequence);
+        assert_eq!(received.payload(), opaque);
+    }
+    let len = shard
+        .read_quic_receiver(newcomer, now, agreement, &mut wire)
+        .unwrap();
+    let received = agreement.decode(&wire[..len]).unwrap();
+    assert_eq!(received.header().sequence, 104);
+    assert_eq!(received.payload(), opaque);
+    for receiver in [native_receiver, newcomer] {
+        assert_eq!(
+            shard.read_quic_receiver(receiver, now, agreement, &mut wire),
+            None
+        );
+    }
+    assert_eq!(
+        remote.read_quic_receiver(remote_receiver, now, agreement, &mut wire),
+        None
+    );
+    assert!(remote.take_frame().is_none());
     shard.submit_receiver(|offered| {
         assert_eq!(offered.len(), 1);
         0
     });
+    let mut leg = shard.receiver().media_egress.remove(&mid).unwrap().leg;
+    shard.keep_only_rtc_receiver(native_receiver);
+    shard.keep_only_rtc_receiver(newcomer);
+    drop(remote);
     assert_eq!(
         shard.receiver().transport.fabric_primary_progress(mid),
         Some(502)
@@ -3977,14 +4030,6 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
 
     // The old epoch reserves a future timestamp. Revoke the branch after
     // protection and batching, but before the socket sees the datagram.
-    let now = pair.clock.monotonic;
-    shard.offer(
-        now,
-        now,
-        104,
-        packet(104, origin.wrapping_add(199_000), false),
-    );
-    shard.write(now, &mut leg, source);
     pair.stage_receiver_handoff(&mut shard);
     shard.queue_receiver_datagrams();
     shard.renew_rtc_interest(mid);
@@ -3995,7 +4040,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         Some(502)
     );
     let cut_at = pair.clock.monotonic;
-    leg.stage_branch(replacement);
+    assert!(leg.changes_epoch(replacement));
     shard.offer(cut_at, cut_at, 4, packet(4, origin.wrapping_add(800), true));
     shard.write(cut_at, &mut leg, source);
     for _ in 0..1100 {
