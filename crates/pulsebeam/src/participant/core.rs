@@ -2629,6 +2629,7 @@ mod rtc_clock_tests {
                         offset: 0,
                         transport: net::Transport::Udp(net::UdpMode::Scalar),
                         received_at,
+                        ecn: None,
                     },
                     source_shard,
                 };

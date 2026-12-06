@@ -16,7 +16,7 @@ pub use bound_udp::{
 #[cfg(feature = "sim")]
 pub use udp_sim::bind_directed_udp_socket;
 
-pub use pulsebeam_udp::{BATCH_SIZE, ReceiveTime};
+pub use pulsebeam_udp::{BATCH_SIZE, Ecn, ReceiveTime};
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 pub use tokio::net::UnixListener;
@@ -49,6 +49,7 @@ pub struct RecvPacketBatch {
     pub len: usize,
     pub transport: Transport,
     pub received_at: ReceiveTime,
+    pub ecn: Option<Ecn>,
 
     pub offset: usize,
 }
@@ -125,6 +126,7 @@ mod tests {
             len: 20,
             transport: Transport::Udp(UdpMode::Scalar),
             received_at: ReceiveTime::now(),
+            ecn: None,
             offset: 0,
         };
 
@@ -145,6 +147,7 @@ mod tests {
             len: 18,
             transport: Transport::Udp(UdpMode::Scalar),
             received_at: ReceiveTime::now(),
+            ecn: None,
             offset: 0,
         };
 
@@ -164,6 +167,7 @@ mod tests {
             len: 2,
             transport: Transport::Udp(UdpMode::Batch),
             received_at: ReceiveTime::now(),
+            ecn: None,
             offset: 0,
         };
 

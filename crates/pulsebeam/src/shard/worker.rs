@@ -1090,6 +1090,7 @@ fn append_owned_udp(
         && previous.dst == datagram.destination
         && previous.transport == net::Transport::Udp(mode)
         && previous.received_at == datagram.received_at
+        && previous.ecn == datagram.ecn
         && previous.offset == 0
         && previous.stride == len
         && previous.len.div_ceil(previous.stride) < net::UDP_MAX_GSO_SEGMENTS
@@ -1107,6 +1108,7 @@ fn append_owned_udp(
         len,
         transport: net::Transport::Udp(mode),
         received_at: datagram.received_at,
+        ecn: datagram.ecn,
         offset: 0,
     });
 }
@@ -1117,7 +1119,7 @@ mod tests {
     use crate::shard::recorder::MetricSeries;
 
     #[test]
-    fn owned_udp_handoff_preserves_bounded_batches_and_arrival_identity() {
+    fn owned_udp_handoff_preserves_bounded_batches_and_receive_metadata() {
         let mut out = Vec::new();
         let payload = [7; 800];
         let datagram = pulsebeam_udp::ReceivedDatagram {
@@ -1125,7 +1127,7 @@ mod tests {
             destination: "127.0.0.1:2000".parse().unwrap(),
             payload: &payload,
             received_at: net::ReceiveTime::now(),
-            ecn: None,
+            ecn: Some(net::Ecn::Ect0),
         };
         for _ in 0..=net::UDP_MAX_GSO_SEGMENTS {
             append_owned_udp(&mut out, net::UdpMode::Batch, datagram);
@@ -1134,6 +1136,7 @@ mod tests {
         assert_eq!(out[0].len, payload.len() * net::UDP_MAX_GSO_SEGMENTS);
         assert_eq!(out[1].len, payload.len());
         assert_eq!(out[0].received_at, datagram.received_at);
+        assert_eq!(out[0].ecn, datagram.ecn);
         for _ in 0..net::UDP_MAX_GSO_SEGMENTS {
             assert_eq!(out[0].next_packet().unwrap(), payload);
         }
@@ -1156,9 +1159,18 @@ mod tests {
             },
         );
         assert_eq!(out.len(), 4);
+        let ce = pulsebeam_udp::ReceivedDatagram {
+            destination: out[3].dst,
+            ecn: Some(net::Ecn::Ce),
+            ..later
+        };
+        append_owned_udp(&mut out, net::UdpMode::Batch, ce);
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[3].ecn, later.ecn);
+        assert_eq!(out[4].ecn, ce.ecn);
         append_owned_udp(&mut out, net::UdpMode::Scalar, later);
         append_owned_udp(&mut out, net::UdpMode::Scalar, later);
-        assert_eq!(out.len(), 6);
+        assert_eq!(out.len(), 7);
     }
 
     #[test]
