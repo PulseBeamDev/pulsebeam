@@ -54,12 +54,12 @@ async fn portable_scalar_association_admits_and_renews() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = server.local_addr().unwrap();
     let (mut core, mut admit) = dial(tls.leaf_pin().unwrap());
-    admit.port = NonZeroU16::new(address.port()).unwrap();
+    admit.endpoints = vec![address];
     let dcid = admit.initial_dcid;
     let fabric = FabricOffer::decode(admit.fabric);
     let generation = admit.generation;
     let start = Instant::now();
-    let mut client = udp::UdpAssociation::connect(start, address.ip(), address.ip(), admit)
+    let mut client = udp::UdpAssociation::connect(start, address.ip(), admit)
         .await
         .unwrap();
     let (grant, mut updated) = tokio::sync::mpsc::channel(1);

@@ -105,12 +105,11 @@ impl ControllerActor {
         request: native_quic::Create,
         wall_now: SystemTime,
     ) -> Result<creation::Delivery, OwnedAdmissionError> {
-        let Some((host, port)) = self.quic_authority.clone() else {
-            return Err(ControllerError::ServiceUnavailable.into());
-        };
-        let pin = self
-            .quic_leaf_pin
+        let advertisement = self
+            .quic_advertisement
+            .as_ref()
             .ok_or(ControllerError::ServiceUnavailable)?;
+        let (endpoints, leaf_sha256) = (advertisement.endpoints.clone(), advertisement.leaf_sha256);
         if !self
             .receipt_trust
             .as_ref()
@@ -186,11 +185,10 @@ impl ControllerActor {
                 .map_err(|_| ControllerError::ServiceUnavailable)?;
         let bootstrap = native_quic::Bootstrap {
             profile: native_quic::PROFILE.to_owned(),
-            host,
-            port,
+            endpoints,
             valid_for_ms,
             initial_dcid: initial,
-            leaf_sha256: pin,
+            leaf_sha256,
             attach_ticket,
             fabric: fabric.encode(),
         };

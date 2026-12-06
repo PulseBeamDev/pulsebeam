@@ -166,7 +166,6 @@ pub(in crate::tests) async fn prove_projected_video(
     let mut receiver = sim_quic_agent_with_placement(
         viewer_edge.placement,
         local,
-        viewer_edge.edge,
         viewer_token,
         sim_placement,
     )?;
@@ -455,7 +454,7 @@ pub(in crate::tests) async fn connect_dd_publisher(
     codec: Codec,
 ) -> Result<(Agent, Publication)> {
     let mut publisher =
-        sim_quic_agent_with_placement(address, local, edge, publisher_token, sim_placement)?;
+        sim_quic_agent_with_placement(address, local, publisher_token, sim_placement)?;
     match codec {
         Codec::H264 => publisher.enable_h264_dependency_descriptors(TRACK)?,
         Codec::Vp8 => publisher.enable_vp8_dependency_descriptors(TRACK)?,
@@ -487,6 +486,7 @@ pub(in crate::tests) async fn connect_dd_publisher(
     })
     .await
     .with_context(|| format!("{codec:?} DD publication not installed"))??;
+    ensure!(publisher.quic_peer() == Some(edge), "DD publisher used an unexpected edge");
     Ok((publisher, source))
 }
 

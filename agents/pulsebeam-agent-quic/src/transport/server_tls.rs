@@ -178,7 +178,6 @@ mod tests {
                 &ClientTls::from_leaf_pin(expected),
                 local,
                 remote,
-                "unrelated.example",
                 initial,
             )
             .unwrap();

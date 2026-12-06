@@ -1598,7 +1598,7 @@ fn install_nodes(
                     node = node.with_key_registry(registry);
                 }
                 if quic {
-                    node = node.with_native_quic("edge.example".into());
+                    node = node.with_native_quic();
                 }
                 if let Some(control) = link_control {
                     node = node.with_provisioned_link_control(control);

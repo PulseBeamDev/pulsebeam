@@ -179,7 +179,7 @@ impl Association {
         clock_origin: Instant,
         now: Instant,
         local: SocketAddr,
-        resolved: SocketAddr,
+        peer: SocketAddr,
         admit: QuicAdmit,
     ) -> Result<Self, QuicEvent> {
         let generation = admit.generation;
@@ -200,10 +200,9 @@ impl Association {
             FabricOffer::decode(admit.fabric),
             deadline,
         );
-        let address = SocketAddr::new(resolved.ip(), admit.port.get());
         let tls = ClientTls::from_leaf_pin(admit.leaf_sha256);
         let transport =
-            ClientTransport::connect(now, &tls, local, address, &admit.host, admit.initial_dcid)
+            ClientTransport::connect(now, &tls, local, peer, admit.initial_dcid)
                 .map_err(|_| failed(transient("could not start QUIC transport")))?;
         Ok(Self {
             generation,
@@ -837,8 +836,7 @@ mod tests {
                     }],
                     body: serde_json::to_vec(&pulsebeam_proto::native_quic::Bootstrap {
                         profile: pulsebeam_proto::native_quic::PROFILE.into(),
-                        host: "edge.example".into(),
-                        port: 4443,
+                        endpoints: vec!["127.0.0.1:4443".parse().unwrap()],
                         valid_for_ms: 1000,
                         initial_dcid: [0; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
                         leaf_sha256: pin,

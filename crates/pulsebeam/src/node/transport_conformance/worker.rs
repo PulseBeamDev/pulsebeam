@@ -365,13 +365,15 @@ pub(super) async fn witness(
     rtc_probe: impl AsyncFn(&'static [u8]) -> Result<()>,
 ) -> Result<()> {
     let local = Ipv4Addr::LOCALHOST.into();
-    let make = |name| -> Result<Agent> {
+    let peer_v4 = Family::V4.address(port);
+    let peer_v6 = Family::V6.address(port);
+    let make = |name, local| -> Result<Agent> {
         Agent::new(config(endpoint, name)?.session, local)
             .and_then(|agent| agent.with_https_root(certificate.as_ref()))
             .map_err(|error| anyhow!("production Agent setup: {error:?}"))
     };
-    let mut publisher = make("quic-source")?;
-    let mut subscriber = make("quic-worker")?;
+    let mut publisher = make("quic-source", local)?;
+    let mut subscriber = make("quic-worker", peer_v6.ip())?;
     let mut publications = vec![PublicationIntent {
         slot: "voice".into(),
         track_id: "voice".into(),
@@ -440,9 +442,8 @@ pub(super) async fn witness(
         "Opus",
     )
     .await?;
-    let peer = Some(Family::V4.address(port));
     ensure!(
-        publisher.quic_peer() == peer && subscriber.quic_peer() == peer,
+        publisher.quic_peer() == Some(peer_v4) && subscriber.quic_peer() == Some(peer_v6),
         "authenticated QUIC selected different UDP endpoint from WebRTC"
     );
     let generation = publisher
@@ -516,7 +517,10 @@ pub(super) async fn witness(
         ),
         rtc_probe(b"RTC DATA after native QUIC address change"),
     )?;
-    ensure!(publisher.snapshot().generation == Some(generation) && publisher.quic_peer() == peer);
+    ensure!(
+        publisher.snapshot().generation == Some(generation)
+            && publisher.quic_peer() == Some(peer_v4)
+    );
 
     close(&mut subscriber).await?;
     ensure!(
@@ -534,7 +538,7 @@ pub(super) async fn witness(
         "replacement Opus",
     )
     .await?;
-    ensure!(first != next && subscriber.quic_peer() == peer);
+    ensure!(first != next && subscriber.quic_peer() == Some(peer_v6));
     send_read(
         &mut publisher,
         &mut subscriber,

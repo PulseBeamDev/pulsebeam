@@ -43,7 +43,7 @@ pub async fn start_destination() -> TestResult<(DestinationServer, QuicEndpoint,
             tokio::task::spawn_local(serve_placement_tls(listener, acceptor, address));
             Ok(node
                 .with_internal_metrics_listener(metrics)
-                .with_native_quic("localhost".into()))
+                .with_native_quic())
         })
         .await?;
     Ok((destination, endpoint, metrics_address))

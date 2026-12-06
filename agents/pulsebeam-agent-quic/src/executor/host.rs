@@ -54,8 +54,6 @@ type DialResult = Result<Box<UdpAssociation>, QuicEvent>;
 #[cfg(feature = "sim")]
 struct SimServices {
     http: Box<dyn Fn(HttpRequest) -> Work<Option<HttpResponse>>>,
-    authority: String,
-    address: IpAddr,
 }
 
 #[derive(Debug)]
@@ -436,15 +434,13 @@ impl Agent {
     }
 
     #[cfg(feature = "sim")]
-    pub fn with_sim_services<F, Fut>(mut self, authority: String, address: IpAddr, http: F) -> Self
+    pub fn with_sim_http<F, Fut>(mut self, http: F) -> Self
     where
         F: Fn(HttpRequest) -> Fut + 'static,
         Fut: Future<Output = Option<HttpResponse>> + 'static,
     {
         self.sim = Some(SimServices {
             http: Box::new(move |request| Box::pin(http(request))),
-            authority,
-            address,
         });
         self
     }
@@ -1402,13 +1398,6 @@ impl Agent {
                 let generation = admit.generation;
                 let local = self.local;
                 let origin = self.clock_origin;
-                #[cfg(feature = "sim")]
-                let sim_address = self.sim.as_ref().map(|sim| {
-                    (sim.authority == admit.host && sim.address.is_ipv4() == local.is_ipv4())
-                        .then_some(sim.address)
-                });
-                #[cfg(not(feature = "sim"))]
-                let sim_address: Option<Option<IpAddr>> = None;
                 self.dialing = Some((
                     generation,
                     Box::pin(async move {
@@ -1418,28 +1407,15 @@ impl Agent {
                         };
                         let deadline =
                             origin.checked_add(admit.deadline).ok_or_else(unavailable)?;
-                        let connect = async {
-                            let remote = if let Some(sim_address) = sim_address {
-                                sim_address.ok_or_else(unavailable)?
-                            } else {
-                                tokio::net::lookup_host((admit.host.as_str(), admit.port.get()))
-                                    .await
-                                    .map_err(|_| unavailable())?
-                                    .find(|address| address.is_ipv4() == local.is_ipv4())
-                                    .ok_or_else(unavailable)?
-                                    .ip()
-                            };
-                            UdpAssociation::connect(origin.into_std(), local, remote, admit)
-                                .await
-                                .map(Box::new)
-                                .map_err(|error| match error {
-                                    OpenError::Admission(event) => event,
-                                    OpenError::Socket(_) => unavailable(),
-                                })
-                        };
+                        let connect = UdpAssociation::connect(origin.into_std(), local, admit);
                         time::timeout_at(deadline, connect)
                             .await
                             .map_err(|_| unavailable())?
+                            .map(Box::new)
+                            .map_err(|error| match error {
+                                OpenError::Admission(event) => event,
+                                OpenError::Socket(_) => unavailable(),
+                            })
                     }),
                 ));
             }

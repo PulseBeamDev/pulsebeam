@@ -29,7 +29,6 @@ use crate::shard::quic::{
     ingress::{Ingress, Phase},
 };
 
-const AUTHORITY: &str = "edge.example";
 const BINDING: NonZeroU16 = NonZeroU16::MIN;
 const PAYLOAD_BYTES: usize = WHOLE_CAPACITY + 1;
 
@@ -66,7 +65,6 @@ async fn witness(ip: IpAddr) -> Result<()> {
         &pin,
         socket.local_addr(),
         server.local_addr(),
-        AUTHORITY,
         initial_destination,
     )
     .map_err(|error| anyhow!("starting QUIC: {error:?}"))?;

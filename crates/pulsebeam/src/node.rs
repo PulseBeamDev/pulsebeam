@@ -108,7 +108,7 @@ pub struct NodeBuilder {
     local_addr: Option<SocketAddr>,
     external_addrs: Vec<SocketAddr>,
     advertise_bound_udp: bool,
-    native_quic: Option<String>,
+    native_quic: bool,
 
     // Dependencies (Transport / Logic)
     rng: Option<rand::Rng>,
@@ -180,7 +180,7 @@ impl NodeBuilder {
             local_addr: None,
             external_addrs: Vec::new(),
             advertise_bound_udp: false,
-            native_quic: None,
+            native_quic: false,
             rng: None,
             udp_mode: UdpMode::Batch,
             #[cfg(not(test))]
@@ -372,9 +372,9 @@ impl NodeBuilder {
         self.shard_runtime.shard_count()
     }
 
-    /// Serve authenticated native QUIC on the RTC UDP port using this DNS authority and TLS identity.
-    pub fn with_native_quic(mut self, host: String) -> Self {
-        self.native_quic = Some(host);
+    /// Serve authenticated Native QUIC on the advertised RTC UDP addresses.
+    pub fn with_native_quic(mut self) -> Self {
+        self.native_quic = true;
         self
     }
 
@@ -662,7 +662,7 @@ impl NodeBuilder {
             advertised_addrs.first().copied(),
             self.configured_shard_count()?,
             self.udp_mode,
-            self.native_quic.is_some(),
+            self.native_quic,
         )
         .await?;
         self.run_bound(
@@ -767,31 +767,24 @@ impl NodeBuilder {
             );
         }
 
-        let (quic_authority, quic_tls) = if let Some(host) = self.native_quic {
+        let quic = if self.native_quic {
             anyhow::ensure!(
                 !self.tcp_only && self.key_registry.is_some() && self.http_api.is_some(),
                 "QUIC requires RTC UDP, native admission and a key registry"
             );
+            let endpoints = udp_advertisement(&udp_sockets, &advertised_addrs);
             anyhow::ensure!(
-                pulsebeam_proto::valid_native_quic_host(&host),
-                "invalid QUIC advertised DNS authority"
+                pulsebeam_proto::native_quic::valid_endpoints(&endpoints),
+                "QUIC requires concrete advertised RTC UDP addresses on a common port"
             );
-            let port = advertised_addrs
-                .first()
-                .copied()
-                .or_else(|| {
-                    udp_sockets
-                        .first()
-                        .map(pulsebeam_udp::BoundUdpSocket::local_addr)
-                })
-                .map_or(0, |addr| addr.port());
-            anyhow::ensure!(
-                port != 0 && advertised_addrs.iter().all(|addr| addr.port() == port),
-                "QUIC requires a common advertised RTC UDP port"
-            );
-            (Some((host, port)), Some(NativeQuicTls::generate()?))
+            let tls = NativeQuicTls::generate()?;
+            let advertisement = crate::control::controller::QuicAdvertisement {
+                endpoints,
+                leaf_sha256: tls.leaf_pin()?,
+            };
+            Some((tls, advertisement))
         } else {
-            (None, None)
+            None
         };
 
         let steering = match self.steering {
@@ -826,7 +819,10 @@ impl NodeBuilder {
                 }
             }
         });
-        let mut candidates = sockets_to_candidates(&udp_sockets, &advertised_addrs);
+        let mut candidates: Vec<_> = udp_advertisement(&udp_sockets, &advertised_addrs)
+            .into_iter()
+            .map(LocalCandidate::Udp)
+            .collect();
         if self.tcp_only {
             candidates.clear();
         }
@@ -965,7 +961,7 @@ impl NodeBuilder {
             let (clock_tx, clock_rx) = mailbox::bounded(core::num::NonZeroUsize::MIN);
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
-            let quic = quic_tls.as_ref().map(|tls| -> Result<_> {
+            let quic = quic.as_ref().map(|(tls, _)| -> Result<_> {
                 let shard = u16::try_from(shard_id.index()).context("QUIC shard index exceeds CID prefix")?;
                 crate::shard::quic::ingress::Ingress::on_shard(tls.listener_config()?, shard, clock_origin.into_std())
                     .context("configuring shard QUIC endpoint")
@@ -1032,8 +1028,9 @@ impl NodeBuilder {
             view_writers,
         );
         controller.set_ownership_mode(ownership_mode);
-        let quic_pin = quic_tls.as_ref().map(NativeQuicTls::leaf_pin).transpose()?;
-        controller.set_quic_authority(quic_authority, quic_pin);
+        if let Some((_, advertisement)) = quic {
+            controller.set_quic_advertisement(advertisement);
+        }
         if let Some(store) = self.publisher_handoff_store {
             controller.set_publisher_handoff_store(store)?;
         }
@@ -1445,11 +1442,11 @@ async fn bind_udp_sockets(
     Ok(sockets)
 }
 
-fn sockets_to_candidates(
+fn udp_advertisement(
     sockets: &[pulsebeam_udp::BoundUdpSocket],
     advertised_addrs: &[SocketAddr],
-) -> Vec<LocalCandidate> {
-    let candidate_addrs = if advertised_addrs.is_empty() {
+) -> Vec<SocketAddr> {
+    if advertised_addrs.is_empty() {
         let mut unique = Vec::with_capacity(sockets.len());
         let mut seen = HashSet::with_capacity(sockets.len());
         for socket in sockets {
@@ -1461,15 +1458,7 @@ fn sockets_to_candidates(
         unique
     } else {
         advertised_addrs.to_vec()
-    };
-
-    let mut candidates = Vec::with_capacity(candidate_addrs.len());
-    for addr in candidate_addrs {
-        let candidate = LocalCandidate::Udp(addr);
-        candidates.push(candidate);
     }
-
-    candidates
 }
 
 pub async fn ignore<T>(fut: impl Future<Output = T>) {

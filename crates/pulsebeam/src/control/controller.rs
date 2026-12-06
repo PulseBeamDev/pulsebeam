@@ -740,6 +740,11 @@ struct NativeService {
     deadline: Option<pulsebeam_runtime::time::Instant>,
 }
 
+pub(crate) struct QuicAdvertisement {
+    pub endpoints: Vec<std::net::SocketAddr>,
+    pub leaf_sha256: [u8; 32],
+}
+
 pub struct ControllerActor {
     links: Option<super::link::Links>,
     router: crate::control::router::ShardRouter,
@@ -763,8 +768,7 @@ pub struct ControllerActor {
     deletion_rx: pulsebeam_runtime::sync::mpsc::Receiver<NativeDeletionCompletion>,
     deletion_bytes: usize,
     ownership: ownership::Authority,
-    quic_authority: Option<(String, u16)>,
-    quic_leaf_pin: Option<[u8; 32]>,
+    quic_advertisement: Option<QuicAdvertisement>,
     peer_ownership: ownership::observations::Observations,
     peer_selections: peer_ownership::Selections,
     provisioned_peers: Vec<peer_ownership::provisioned::Peer>,
@@ -851,8 +855,7 @@ impl ControllerActor {
             deletion_rx,
             deletion_bytes: 0,
             ownership: ownership::Authority::default(),
-            quic_authority: None,
-            quic_leaf_pin: None,
+            quic_advertisement: None,
             peer_ownership: peer_ownership::new_observations(),
             peer_selections: peer_ownership::Selections::default(),
             provisioned_peers: Vec::new(),
@@ -881,13 +884,8 @@ impl ControllerActor {
         self.receipt_trust = Some(ownership::receipt::Authority::Local(peer.trust()));
     }
 
-    pub(crate) fn set_quic_authority(
-        &mut self,
-        authority: Option<(String, u16)>,
-        pin: Option<[u8; 32]>,
-    ) {
-        self.quic_authority = authority;
-        self.quic_leaf_pin = pin;
+    pub(crate) fn set_quic_advertisement(&mut self, advertisement: QuicAdvertisement) {
+        self.quic_advertisement = Some(advertisement);
     }
 
     pub(crate) fn set_publisher_handoff_store(
@@ -5011,7 +5009,10 @@ mod replacement_tests {
 
         let (mut actor, mut shards) = actor_with_receivers(1);
         actor.set_ownership_mode(OwnershipMode::Standalone);
-        actor.set_quic_authority(Some(("edge.example".into(), 9443)), Some([17; 32]));
+        actor.set_quic_advertisement(QuicAdvertisement {
+            endpoints: vec!["127.0.0.1:9443".parse().unwrap()],
+            leaf_sha256: [17; 32],
+        });
         let wall = SystemTime::now();
         let unix = wall.duration_since(UNIX_EPOCH).unwrap().as_secs();
         let room = RoomId::new("stage").unwrap();
@@ -5255,8 +5256,7 @@ mod replacement_tests {
                 deletion_rx,
                 deletion_bytes: 0,
                 ownership: ownership::Authority::default(),
-                quic_authority: None,
-                quic_leaf_pin: None,
+                quic_advertisement: None,
                 peer_ownership: peer_ownership::new_observations(),
                 peer_selections: peer_ownership::Selections::default(),
                 provisioned_peers: Vec::new(),

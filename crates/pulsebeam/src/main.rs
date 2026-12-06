@@ -99,23 +99,6 @@ struct Args {
     json_logs: bool,
     #[command(flatten)]
     host_clock: HostClockOptions,
-    #[command(flatten)]
-    native_quic: NativeQuicOptions,
-}
-
-#[derive(clap::Args, Debug)]
-struct NativeQuicOptions {
-    /// Advertise this DNS name for Native QUIC on the RTC UDP port.
-    #[arg(long, value_parser = parse_quic_host)]
-    quic_host: Option<String>,
-}
-
-fn parse_quic_host(host: &str) -> Result<String, &'static str> {
-    if pulsebeam_proto::valid_native_quic_host(host) {
-        Ok(host.to_owned())
-    } else {
-        Err("invalid QUIC advertised DNS authority")
-    }
 }
 
 #[derive(clap::Args, Debug)]
@@ -231,6 +214,17 @@ fn configured_key_registry(args: &Args, path: &Path) -> Result<KeyRegistry> {
     Ok(KeyRegistry::parse_json(&json)?)
 }
 
+fn advertised_ips(dev: bool, iface: Option<&str>) -> Vec<IpAddr> {
+    if dev && iface.is_none() {
+        vec![
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Ipv6Addr::LOCALHOST.into(),
+        ]
+    } else {
+        pulsebeam_runtime::system::select_host_addresses(iface)
+    }
+}
+
 async fn run(
     shutdown: CancellationToken,
     execution: ExecutionConfig,
@@ -241,8 +235,7 @@ async fn run(
     let rtc_port = args
         .rtc_port
         .map_or(if args.dev { 3478 } else { 443 }, NonZeroU16::get);
-    let native_quic = args.native_quic.quic_host;
-    let external_ips = pulsebeam_runtime::system::select_host_addresses(args.iface.as_deref());
+    let external_ips = advertised_ips(args.dev, args.iface.as_deref());
     let external_addrs: Vec<SocketAddr> = external_ips
         .iter()
         .copied()
@@ -265,14 +258,11 @@ async fn run(
         .runtime_profile(execution.profile, execution.shards_per_worker)
         .with_http_api(args.http_listen)
         .with_key_registry(key_registry)
-        .with_internal_metrics(args.internal_listen);
+        .with_internal_metrics(args.internal_listen)
+        .with_native_quic();
 
     let node_builder = match cluster {
         Some(options) => node_builder.with_cluster(options),
-        None => node_builder,
-    };
-    let node_builder = match native_quic {
-        Some(host) => node_builder.with_native_quic(host),
         None => node_builder,
     };
     let node = node_builder.run(shutdown.child_token());
@@ -332,16 +322,13 @@ mod tests {
     }
 
     #[test]
-    fn native_quic_requires_a_dns_authority_but_no_tls_files() {
-        let disabled = Args::try_parse_from(["pulsebeam"]).unwrap();
-        assert!(disabled.native_quic.quic_host.is_none());
-        let enabled = Args::try_parse_from(["pulsebeam", "--quic-host", "edge.example"]).unwrap();
-        assert_eq!(
-            enabled.native_quic.quic_host.as_deref(),
-            Some("edge.example")
-        );
+    fn native_quic_uses_the_rtc_advertisement_without_tls_flags() {
+        let args = Args::try_parse_from(["pulsebeam", "--dev"]).unwrap();
+        let advertised = advertised_ips(args.dev, args.iface.as_deref());
+        assert_eq!(advertised.len(), 2);
+        assert!(advertised.iter().all(IpAddr::is_loopback));
         for invalid in [
-            ["--quic-host", "127.0.0.1"],
+            ["--quic-host", "edge.example"],
             ["--quic-key", "key.pem"],
             ["--quic-cert", "cert.pem"],
         ] {

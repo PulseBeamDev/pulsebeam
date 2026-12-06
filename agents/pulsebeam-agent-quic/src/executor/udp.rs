@@ -33,32 +33,33 @@ impl UdpAssociation {
     pub async fn connect(
         clock_origin: Instant,
         local: IpAddr,
-        remote: IpAddr,
         admit: QuicAdmit,
     ) -> Result<Self, OpenError> {
-        if local.is_ipv4() != remote.is_ipv4() {
-            return Err(OpenError::Socket(io::Error::new(
+        let peer = admit
+            .endpoints
+            .iter()
+            .copied()
+            .find(|addr| addr.is_ipv4() == local.is_ipv4())
+            .ok_or_else(|| OpenError::Socket(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "QUIC address family mismatch",
-            )));
-        }
+                "no QUIC endpoint in the local address family",
+            )))?;
         let socket = socket::bind(SocketAddr::new(local, 0))
             .await
             .map_err(OpenError::Socket)?
             .activate()
             .map_err(OpenError::Socket)?;
-        let resolved = SocketAddr::new(remote, admit.port.get());
         let association = Association::connect(
             clock_origin,
             time::Instant::now().into_std(),
             socket.local_addr(),
-            resolved,
+            peer,
             admit,
         )
         .map_err(OpenError::Admission)?;
         Ok(Self {
             socket,
-            peer: resolved,
+            peer,
             association,
             io_error: None,
         })

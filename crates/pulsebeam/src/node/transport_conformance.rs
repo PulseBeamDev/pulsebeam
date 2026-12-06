@@ -889,7 +889,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         let origin = format!("https://{}", https.local_addr()?);
         let placement = worker::placement_https(https, tls.https, http_addr, shutdown.clone());
         (
-            builder.with_native_quic(worker::AUTHORITY.into()),
+            builder.with_native_quic(),
             Some((origin, tls.certificate, placement)),
         )
     } else {

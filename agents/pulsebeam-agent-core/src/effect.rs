@@ -61,8 +61,7 @@ impl core::fmt::Debug for QuicDataSend {
 pub struct QuicAdmit {
     pub generation: Generation,
     pub room: Option<String>,
-    pub host: String,
-    pub port: core::num::NonZeroU16,
+    pub endpoints: Vec<core::net::SocketAddr>,
     pub initial_dcid: [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
     pub leaf_sha256: [u8; 32],
     pub attach_ticket: [u8; 32],
@@ -75,8 +74,7 @@ impl core::fmt::Debug for QuicAdmit {
         formatter
             .debug_struct("QuicAdmit")
             .field("generation", &self.generation)
-            .field("host", &self.host)
-            .field("port", &self.port)
+            .field("endpoints", &self.endpoints)
             .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }

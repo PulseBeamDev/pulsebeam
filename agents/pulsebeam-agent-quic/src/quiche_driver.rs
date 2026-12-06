@@ -241,20 +241,17 @@ impl<A> ConnectionDriver<A> {
     pub fn connect_placed(
         now: Instant,
         config: &mut ClientConfig,
-        server_name: &str,
         source_id: &ConnectionId<'_>,
         initial_destination_id: &ConnectionId<'_>,
         local: SocketAddr,
         peer: SocketAddr,
     ) -> Result<Self, Error> {
         check_cid(source_id)?;
-        if server_name.is_empty()
-            || initial_destination_id.len() != pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES
-        {
+        if initial_destination_id.len() != pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES {
             return Err(Error::InvalidState);
         }
         quiche::connect_with_dcid_and_buffer_factory_at(
-            Some(server_name),
+            None,
             source_id,
             initial_destination_id,
             local,

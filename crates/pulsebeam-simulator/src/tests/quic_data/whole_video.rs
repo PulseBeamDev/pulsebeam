@@ -87,13 +87,7 @@ pub(in crate::tests) async fn prove_whole_video(
 ) -> Result<()> {
     let (profile, codec, mime, name) = case.format();
     let connect = |endpoint: Endpoint, token| {
-        sim_quic_agent_with_placement(
-            endpoint.placement,
-            local,
-            endpoint.edge,
-            token,
-            sim_placement,
-        )
+        sim_quic_agent_with_placement(endpoint.placement, local, token, sim_placement)
     };
     let mut publisher = connect(source_edge, publisher_token)?;
     publisher.configure_video_codec(TRACK, profile)?;

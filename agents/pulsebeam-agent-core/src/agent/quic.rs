@@ -401,16 +401,24 @@ impl Agent {
         let Some(attempt) = self.attempt.as_mut() else {
             return Ok(());
         };
-        let port_and_binding = || -> Option<_> {
+        let validated_bootstrap = || -> Option<_> {
             if response.body.len() > 2048 {
                 return None;
             }
-            let bootstrap: native_quic::Bootstrap = serde_json::from_slice(&response.body).ok()?;
-            let port = core::num::NonZeroU16::new(bootstrap.port)?;
+            let mut bootstrap: native_quic::Bootstrap =
+                serde_json::from_slice(&response.body).ok()?;
+            if !native_quic::valid_endpoints(&bootstrap.endpoints) {
+                return None;
+            }
+            if location.scheme() == "http" {
+                bootstrap.endpoints.retain(|addr| addr.ip().is_loopback());
+                if bootstrap.endpoints.is_empty() {
+                    return None;
+                }
+            }
             let [framing, major, min, max, a, b] = self.quic_fabric;
             let [chosen_framing, chosen_major, revision, end, x, y] = bootstrap.fabric;
             if bootstrap.profile != native_quic::PROFILE
-                || !pulsebeam_proto::valid_native_quic_host(&bootstrap.host)
                 || !(1..=10_000).contains(&bootstrap.valid_for_ms)
                 || framing != chosen_framing
                 || major != chosen_major
@@ -421,9 +429,9 @@ impl Agent {
             {
                 return None;
             }
-            Some((bootstrap, port))
+            Some(bootstrap)
         };
-        let Some((bootstrap, port)) = port_and_binding() else {
+        let Some(bootstrap) = validated_bootstrap() else {
             self.emit_untracked_delete(resource_uri, credential.token);
             return Err(invalid());
         };
@@ -452,8 +460,7 @@ impl Agent {
             .push_back(Effect::Quic(QuicEffect::Admit(QuicAdmit {
                 generation: attempt.generation,
                 room: attempt.room.clone(),
-                host: bootstrap.host,
-                port,
+                endpoints: bootstrap.endpoints,
                 initial_dcid: bootstrap.initial_dcid,
                 leaf_sha256: bootstrap.leaf_sha256,
                 attach_ticket: bootstrap.attach_ticket,

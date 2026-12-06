@@ -4,7 +4,7 @@ Use the Rust `encoded_worker` example to record a pinned Opus, H.264, VP8, VP9, 
 
 ## Configure access
 
-- On the Linux edge, set `--quic-host edge.example.com`. The name must resolve to the edge. The edge generates its own QUIC TLS identity. Allow native QUIC and WebRTC on the **same advertised UDP port**. Do not assign QUIC a second UDP port. The HTTPS API still uses its normal endpoint and certificate.
+- On the Linux edge, allow Native QUIC and WebRTC on the **same advertised RTC UDP addresses and port**. The edge generates its own QUIC TLS identity. Use the API's normal HTTPS endpoint and certificate.
 - Obtain a short-lived participant token from your application backend. It needs access to join the room and discover and subscribe to the publication. Keep signing keys on the backend. Pass the token in `PULSEBEAM_TOKEN`, not as a command argument.
 - Set `PULSEBEAM_LOCAL_IP` to this host's local interface address in the edge's IP family, not a wildcard address.
 - Obtain the publication ID while the upstream publisher is live. Select `opus`, `h264`, `vp8`, `vp9`, or `av1` to match the publication. The worker supplies the stock codec format and room as `RtpSource` facts for the pinned ID. It does not transcode or fall back to another codec. For a custom publication, supply its exact signaled format and source room in your Rust client. The client pins the QUIC leaf from authenticated HTTPS. To add a private CA for the HTTPS API, set `PULSEBEAM_HTTPS_CA_DER`.

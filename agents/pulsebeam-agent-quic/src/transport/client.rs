@@ -39,7 +39,6 @@ impl<A> ClientTransport<A> {
         tls: &ClientTls,
         local: SocketAddr,
         remote: SocketAddr,
-        authority: &str,
         initial_dcid: [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
     ) -> Result<Self, StartError> {
         let mut config =
@@ -49,7 +48,6 @@ impl<A> ClientTransport<A> {
         let connection = ConnectionDriver::connect_placed(
             now,
             &mut config,
-            authority,
             &ConnectionId::from_ref(&scid),
             &ConnectionId::from_ref(&initial_dcid),
             local,

@@ -93,8 +93,7 @@ fn quic_bootstrap(id: &str, port: u16) -> HttpResponse {
         }],
         body: serde_json::to_vec(&native_quic::Bootstrap {
             profile: native_quic::PROFILE.into(),
-            host: "edge.example".into(),
-            port,
+            endpoints: vec![core::net::SocketAddr::from(([127, 0, 0, 1], port))],
             valid_for_ms: 5000,
             initial_dcid: [0; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES],
             leaf_sha256: [17; 32],
@@ -154,7 +153,7 @@ fn quic_bootstrap_fences_late_http_and_transport_outcomes() {
         panic!("QUIC admission")
     };
     assert_eq!(admit.generation, generation);
-    assert_eq!(admit.host, "edge.example");
+    assert_eq!(admit.endpoints, ["127.0.0.1:443".parse().unwrap()]);
     assert_eq!(admit.attach_ticket, [23; 32]);
     let accepted = |generation| {
         HostEvent::Quic(crate::QuicEvent::Accepted {
@@ -375,7 +374,7 @@ fn quic_transport_loss_recovers_joined_session_only_with_current_continuation() 
     let Effect::Quic(QuicEffect::Admit(next)) = next_effect(&mut agent) else {
         panic!("replacement admission")
     };
-    assert_eq!(next.port.get(), 4443);
+    assert_eq!(next.endpoints, ["127.0.0.1:4443".parse().unwrap()]);
     assert_ne!(next.generation, initial.generation);
     agent.handle(accepted(next.generation, second_id)).unwrap();
     agent.handle(loss).unwrap();

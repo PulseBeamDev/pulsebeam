@@ -51,8 +51,8 @@ struct Client {
 impl Client {
     async fn new(edge: SocketAddr, placement: &native_quic::Bootstrap) -> Result<Self> {
         ensure!(
-            placement.port == edge.port(),
-            "placement did not advertise the RTC UDP port"
+            placement.endpoints.contains(&edge),
+            "bootstrap did not advertise the RTC UDP endpoint"
         );
         let socket = transport::socket::bind(SocketAddr::new(edge.ip(), 0))
             .await?
@@ -62,7 +62,6 @@ impl Client {
             &ClientTls::from_leaf_pin(placement.leaf_sha256),
             socket.local_addr(),
             edge,
-            &placement.host,
             placement.initial_dcid,
         )
         .map_err(|e| anyhow::anyhow!("client start: {e:?}"))?;
@@ -346,7 +345,7 @@ async fn issue(
         .to_str()?
         .to_owned();
     let bootstrap: native_quic::Bootstrap = serde_json::from_slice(response.body())?;
-    ensure!(bootstrap.host == "edge.example");
+    ensure!(native_quic::valid_endpoints(&bootstrap.endpoints));
     Ok((bootstrap, location))
 }
 
@@ -1265,13 +1264,12 @@ fn sim_quic_agent(
     edge: SocketAddr,
     token: &str,
 ) -> Result<pulsebeam_agent_quic::executor::host::Agent> {
-    sim_quic_agent_with_placement(address, edge.ip(), edge, token, sim_placement)
+    sim_quic_agent_with_placement(address, edge.ip(), token, sim_placement)
 }
 
 fn sim_quic_agent_with_placement<F, Fut>(
     address: SocketAddr,
     local: std::net::IpAddr,
-    edge: SocketAddr,
     token: &str,
     placement: F,
 ) -> Result<pulsebeam_agent_quic::executor::host::Agent>
@@ -1291,7 +1289,7 @@ where
         local,
     )
     .map_err(|error| anyhow::anyhow!("QUIC Agent startup: {error:?}"))?
-    .with_sim_services("edge.example".into(), edge.ip(), placement))
+    .with_sim_http(placement))
 }
 
 async fn data_record_dd_exchange(
@@ -1666,7 +1664,7 @@ async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str
     use turmoil::net::UdpSocket;
 
     let proxy = Rc::new(UdpSocket::bind(SocketAddr::new(edge.ip(), 0)).await?);
-    let proxy_port = proxy.local_addr()?.port();
+    let proxy_address = proxy.local_addr()?;
     let mtu = Rc::new(Cell::new(usize::from(transport::UDP_PAYLOAD_BYTES)));
     let held = Rc::new(RefCell::new(None));
     let (relay, path_mtu, delayed) = (proxy.clone(), mtu.clone(), held.clone());
@@ -1700,7 +1698,7 @@ async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str
     let continuations = Rc::new(Cell::new(0_u32));
     let seen = continuations.clone();
     let mut agent =
-        sim_quic_agent_with_placement(address, edge.ip(), edge, token, move |request| {
+        sim_quic_agent_with_placement(address, edge.ip(), token, move |request| {
             let seen = seen.clone();
             async move {
                 if request.method != pulsebeam_agent_core::HttpMethod::Post {
@@ -1716,7 +1714,7 @@ async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str
                 } else {
                     let mut bootstrap: native_quic::Bootstrap =
                         serde_json::from_slice(&response.body).ok()?;
-                    bootstrap.port = proxy_port;
+                    bootstrap.endpoints = vec![proxy_address];
                     response.body = serde_json::to_vec(&bootstrap).ok()?;
                 }
                 Some(response)
@@ -3724,7 +3722,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .workers(shards)
         .room_partition_size(1)
         .round_robin_rooms()
-        .with_native_quic("edge.example".to_owned());
+        .with_native_quic();
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run(shutdown.clone()));
     pulsebeam_runtime::select! {
         notification = ready.recv() => ensure!(notification.is_some(), "node stopped before startup"),
@@ -3733,6 +3731,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
     let result = async {
         if let Scenario::SpatialVp9Bandwidth(witness) = scenario {
             let SpatialVp9Bandwidth { server, companion, publish, begun, finished } = *witness;
+            let edge = SocketAddr::new(server, edge.port());
             let other = if matches!(companion, SpatialCompanion::Layered) {
                 Some(dd_video::connect_publisher(address, edge.ip(), edge, &subscriber_token).await?)
             } else {
