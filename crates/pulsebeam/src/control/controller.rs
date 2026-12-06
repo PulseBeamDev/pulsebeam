@@ -1835,12 +1835,15 @@ impl ControllerActor {
                         .materializations
                         .iter()
                         .any(|work| work.pending.endpoint() == Some(key))
-                    || self
-                        .peer_ownership
-                        .highest(key, Instant::now(), |rank| {
-                            !self.peer_lineage_retired(key, rank)
-                        })
-                        .is_some()
+                    // A durable handoff reserves the exact candidate, but admission
+                    // still waits for the remote claim to disappear from fresh views.
+                    || (self.reserved_handoff_connection(key) != Some(connection)
+                        && self
+                            .peer_ownership
+                            .highest(key, Instant::now(), |rank| {
+                                !self.peer_lineage_retired(key, rank)
+                            })
+                            .is_some())
             })
         {
             return Err(ControllerError::Superseded.into());
