@@ -19,6 +19,7 @@ Development and defensive security engineering of PulseBeam, including vulnerabi
 * When an architectural lint or repository check rejects a design, follow it to the owning contract. Do not bypass it with a broad allow or suppression.
 * Any necessary exception must be narrow and justified beside the code.
 * Change generated output through its owning source or generator, never by hand.
+* Patches require explicit human approval before implementation. Justify their necessity, explain why fixing the underlying cause is insufficient or impractical, and minimize their scope.
 
 ## Repository convention
 
