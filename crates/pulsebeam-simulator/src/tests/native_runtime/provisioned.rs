@@ -152,6 +152,18 @@ fn provisioned_wan_responder_repairs_reliable_sdk_fragments() -> anyhow::Result<
 }
 
 #[test]
+fn provisioned_wan_ordered_repairs_relay_handoff_loss() -> anyhow::Result<()> {
+    // The static fixture uses SCTP-carried RTP at the SDK edges. The direct RTP
+    // publisher does not seed the private per-record DATA expectation/receipt path.
+    prove_provisioned_cluster(
+        3,
+        &[(0, 1), (1, 2)],
+        core_ffi::TopicMode::Ordered,
+        RepairProof::DataHandoff,
+    )
+}
+
+#[test]
 fn fabric_wan_diamond_converges() -> anyhow::Result<()> {
     prove_provisioned_cluster(
         4,
@@ -1422,7 +1434,7 @@ fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
                 mode: core_ffi::TopicMode::Ordered,
                 relays: None,
                 repair_edges: &[],
-                exercise_data_repair: false,
+                data_repair: None,
             },
         )
         .await
@@ -1639,7 +1651,14 @@ fn install_nodes(
 enum RepairProof {
     None,
     Data,
+    DataHandoff,
     Opus,
+}
+
+#[derive(Clone, Copy)]
+enum DataRepair {
+    Wire,
+    Handoff { relay: IpAddr },
 }
 
 fn prove_provisioned_cluster(
@@ -1679,7 +1698,15 @@ fn prove_provisioned_cluster(
     } else {
         Vec::new()
     };
-    let mut sim = turmoil::Builder::new()
+    let mut builder = turmoil::Builder::new();
+    if repair == RepairProof::DataHandoff {
+        // The only loss in this case is the named handoff fault, not path jitter.
+        let latency = Duration::from_millis(1);
+        builder
+            .min_message_latency(latency)
+            .max_message_latency(latency);
+    }
+    let mut sim = builder
         .simulation_duration(Duration::from_secs(
             if relays.is_some() || exercise_media_repair {
                 40
@@ -1705,7 +1732,11 @@ fn prove_provisioned_cluster(
                 mode,
                 relays,
                 repair_edges: &repair_edges,
-                exercise_data_repair: repair == RepairProof::Data,
+                data_repair: match repair {
+                    RepairProof::Data => Some(DataRepair::Wire),
+                    RepairProof::DataHandoff => Some(DataRepair::Handoff { relay: ips[1] }),
+                    _ => None,
+                },
             },
         )
         .await?;
@@ -1757,7 +1788,7 @@ struct PayloadScenario<'a> {
     mode: core_ffi::TopicMode,
     relays: Option<[IpAddr; 2]>,
     repair_edges: &'a [(SocketAddr, SocketAddr)],
-    exercise_data_repair: bool,
+    data_repair: Option<DataRepair>,
 }
 
 async fn prove_payload(
@@ -1770,7 +1801,7 @@ async fn prove_payload(
         mode,
         relays,
         repair_edges,
-        exercise_data_repair,
+        data_repair,
     } = scenario;
     let exercise_media_repair = !repair_edges.is_empty();
     const ROOM: &str = "provisioned-stage";
@@ -1998,6 +2029,10 @@ async fn prove_payload(
         return Ok(Value::Null);
     }
     if mode == core_ffi::TopicMode::Ordered {
+        let live_sender = match data_repair {
+            Some(DataRepair::Handoff { relay }) => relay,
+            _ => publisher_ip,
+        };
         tokio::time::timeout(Duration::from_secs(5), async {
             while !pulsebeam::sim_metrics::wan_data_send_ready(&pub_id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2007,7 +2042,12 @@ async fn prove_payload(
         .map_err(|_| {
             anyhow::anyhow!("Reliable publisher WAN route never became ready: {pub_id}")
         })?;
-        let before = pulsebeam::sim_metrics::wan_live_data(publisher_ip, viewer_ip).0;
+        if let Some(DataRepair::Handoff { .. }) = data_repair {
+            // Viewer installation precedes the relay applying the downstream ACK.
+            // Give the provisioned control loop a round trip before sending Ordered bytes.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let before = pulsebeam::sim_metrics::wan_live_data(live_sender, viewer_ip).0;
         publication.send(initial_payload.to_vec(), None).await?;
         let received = tokio::time::timeout(Duration::from_secs(3), feed.next())
             .await
@@ -2018,17 +2058,17 @@ async fn prove_payload(
             "first Ordered record changed over WAN"
         );
         anyhow::ensure!(
-            pulsebeam::sim_metrics::wan_live_data(publisher_ip, viewer_ip)
+            pulsebeam::sim_metrics::wan_live_data(live_sender, viewer_ip)
                 .0
                 .saturating_sub(before)
                 >= 2,
             "first Ordered record did not exercise fragmented WAN delivery"
         );
-        if !exercise_data_repair {
+        let Some(data_repair) = data_repair else {
             viewer.close().await?;
             origin.close().await?;
             return Ok(Value::Null);
-        }
+        };
 
         use pulsebeam::sim_metrics;
 
@@ -2036,10 +2076,10 @@ async fn prove_payload(
         const LATER: &[u8] = b"live sequence evidence after the Ordered WAN loss";
         let identity = (TRACK, PUBLISHER, pub_id.as_str());
         // Anchor the second probe position to a single packet, independent of arrival order.
-        let live_before_anchor = sim_metrics::wan_live_data(publisher_ip, viewer_ip).0;
+        let live_before_anchor = sim_metrics::wan_live_data(live_sender, viewer_ip).0;
         publication.send(ANCHOR.to_vec(), None).await?;
         await_ordered_wan_record(&feed, identity, ANCHOR).await?;
-        let (live_after_anchor, anchor, _) = sim_metrics::wan_live_data(publisher_ip, viewer_ip);
+        let (live_after_anchor, anchor, _) = sim_metrics::wan_live_data(live_sender, viewer_ip);
         anyhow::ensure!(
             live_after_anchor == live_before_anchor + 1,
             "expected exactly one authenticated WAN DATA anchor packet"
@@ -2048,7 +2088,12 @@ async fn prove_payload(
             .checked_add(2)
             .context("WAN DATA position exhausted")?;
         let probe: Vec<_> = initial_payload.iter().map(|&byte| byte ^ 0x80).collect();
-        sim_metrics::arm_wan_data_loss(publisher_ip, viewer_ip, position);
+        match data_repair {
+            DataRepair::Wire => sim_metrics::arm_wan_data_loss(publisher_ip, viewer_ip, position),
+            DataRepair::Handoff { relay } => {
+                sim_metrics::arm_wan_data_handoff_loss(publisher_ip, relay, viewer_ip, position);
+            }
+        }
         let outcome = async {
             publication.send(probe.clone(), None).await?;
             // Offer later sequence evidence without waiting for assembly of the damaged record.
@@ -2084,11 +2129,28 @@ async fn prove_payload(
                     .is_some_and(|(low, high)| low < position && position < high),
             "loss did not expose an interior WAN DATA hole at {position} on authenticated ingress: {loss:?}; SDK: {outcome:?}"
         );
+        if let DataRepair::Handoff { .. } = data_repair {
+            anyhow::ensure!(
+                loss.handoff.as_ref().is_some_and(|handoff| {
+                    handoff.downstream_nacks > 0
+                        && handoff.coalesced_misses > 0
+                        && handoff.parent_nacks == 1
+                        && !handoff.premature_parent_nack
+                }),
+                "downstream hole did not drive an authorized exact-parent NACK: {loss:?}; SDK: {outcome:?}"
+            );
+        }
         anyhow::ensure!(
             loss.repaired.len() == 1 && loss.repaired.contains(&position),
             "WAN DATA position {position} did not receive exact authenticated RTX: {loss:?}; SDK: {outcome:?}"
         );
         outcome.with_context(|| format!("repaired WAN DATA record did not assemble: {loss:?}"))?;
+        if let DataRepair::Handoff { .. } = data_repair {
+            println!("[ordered-relay-handoff] position={position} {loss:?}");
+            viewer.close().await?;
+            origin.close().await?;
+            return Ok(Value::Null);
+        }
         let (late, _) = agent_for(
             viewer_ip,
             token("late-viewer", &["join", "subscribe"], 3600_u64)?.token,

@@ -716,6 +716,10 @@ impl WanHost {
             repair
                 .schedule
                 .request(highest, miss.position, now.into_std(), expires);
+            #[cfg(feature = "sim")]
+            if window.profile() == pulsebeam_core::fabric::Profile::Data {
+                crate::sim_metrics::record_wan_data_miss((self.id, route.window), miss.position);
+            }
         }
     }
 
@@ -779,6 +783,17 @@ impl WanHost {
         match received {
             Ok(Some(wan::Ingress::Media(image))) => self.deliver(image, observed, now),
             Ok(Some(wan::Ingress::Repair(requests))) => {
+                #[cfg(feature = "sim")]
+                for request in &requests {
+                    let window = request.primary().descriptor();
+                    if window.profile() == pulsebeam_core::fabric::Profile::Data {
+                        crate::sim_metrics::record_wan_data_nack(
+                            (self.socket.local_addr().ip(), binding.peer.ip()),
+                            window,
+                            request.position(),
+                        );
+                    }
+                }
                 self.dispatch_repairs(now, observed, requests);
             }
             Err(error) if self.driver.is_closed() => return Err(error.into()),
@@ -959,6 +974,7 @@ impl WanHost {
         {
             crate::sim_metrics::record_wan_data_rtx(
                 (self.binding().peer.ip(), self.socket.local_addr().ip()),
+                (self.id, image.route),
                 image.position,
             );
         }
@@ -1005,6 +1021,18 @@ impl WanHost {
                 }
                 if let Some(repair) = &mut route.repair {
                     repair.observe(now.into_std(), image.position, image.expires);
+                    // The link has accounted for this original. Only the Fabric handoff fails.
+                    #[cfg(feature = "sim")]
+                    if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Data
+                        && !image.repaired
+                        && crate::sim_metrics::drop_wan_data_handoff(
+                            (peer_ip, self.socket.local_addr().ip()),
+                            (self.id, image.route),
+                            image.position,
+                        )
+                    {
+                        return;
+                    }
                 }
                 let mut frame: crate::route::fabric::NetworkPacket = image.into();
                 frame.omitted = omitted;

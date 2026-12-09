@@ -19,6 +19,8 @@
 pub mod regional_permit;
 pub mod wan_repair;
 
+use pulsebeam_core::fabric::wan::Window;
+use pulsebeam_link::{NetworkId, wan::Staged};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -155,12 +157,25 @@ pub struct WanDataLossReport {
     pub dropped: Option<u64>,
     pub live_bounds_before_repair: Option<(u64, u64)>,
     pub repaired: std::collections::BTreeSet<u64>,
+    pub handoff: Option<WanDataHandoffReport>,
 }
+
+#[derive(Clone, Debug, Default)]
+pub struct WanDataHandoffReport {
+    pub downstream_nacks: usize,
+    pub coalesced_misses: usize,
+    pub parent_nacks: usize,
+    pub premature_parent_nack: bool,
+}
+
+type WanDataPrimary = (NetworkId, Staged<Window>);
 
 #[derive(Clone, Debug)]
 struct WanDataLoss {
     edge: (IpAddr, IpAddr),
     position: u64,
+    downstream: Option<(IpAddr, IpAddr)>,
+    primary: Option<WanDataPrimary>,
     report: WanDataLossReport,
 }
 
@@ -180,11 +195,24 @@ pub fn wan_data_send_ready(publication: &str) -> bool {
 }
 
 pub fn arm_wan_data_loss(from: IpAddr, to: IpAddr, position: u64) {
+    arm_wan_data_probe((from, to), position, None);
+}
+
+pub fn arm_wan_data_handoff_loss(from: IpAddr, relay: IpAddr, viewer: IpAddr, position: u64) {
+    arm_wan_data_probe((from, relay), position, Some((relay, viewer)));
+}
+
+fn arm_wan_data_probe(edge: (IpAddr, IpAddr), position: u64, downstream: Option<(IpAddr, IpAddr)>) {
     SAMPLES.with_borrow_mut(|samples| {
         samples.wan_data_loss = Some(WanDataLoss {
-            edge: (from, to),
+            edge,
             position,
-            report: WanDataLossReport::default(),
+            downstream,
+            primary: None,
+            report: WanDataLossReport {
+                handoff: downstream.map(|_| WanDataHandoffReport::default()),
+                ..WanDataLossReport::default()
+            },
         });
     });
 }
@@ -198,17 +226,15 @@ pub(crate) fn wan_data_loss_armed(edge: (IpAddr, IpAddr)) -> bool {
         samples
             .wan_data_loss
             .as_ref()
-            .is_some_and(|loss| loss.edge == edge)
+            .is_some_and(|loss| loss.edge == edge && loss.downstream.is_none())
     })
 }
 
 pub(crate) fn drop_wan_live_data(edge: (IpAddr, IpAddr), position: u64) -> bool {
     SAMPLES.with_borrow_mut(|samples| {
-        let Some(loss) = samples
-            .wan_data_loss
-            .as_mut()
-            .filter(|loss| loss.edge == edge && loss.position == position)
-        else {
+        let Some(loss) = samples.wan_data_loss.as_mut().filter(|loss| {
+            loss.edge == edge && loss.position == position && loss.downstream.is_none()
+        }) else {
             return false;
         };
         loss.report.dropped = Some(position);
@@ -216,13 +242,64 @@ pub(crate) fn drop_wan_live_data(edge: (IpAddr, IpAddr), position: u64) -> bool 
     })
 }
 
-pub(crate) fn record_wan_data_rtx(edge: (IpAddr, IpAddr), position: u64) {
+pub(crate) fn drop_wan_data_handoff(
+    edge: (IpAddr, IpAddr),
+    primary: WanDataPrimary,
+    position: u64,
+) -> bool {
     SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples
-            .wan_data_loss
-            .as_mut()
-            .filter(|loss| loss.edge == edge)
+        let Some(loss) = samples.wan_data_loss.as_mut().filter(|loss| {
+            loss.edge == edge
+                && loss.position == position
+                && loss.downstream.is_some()
+                && loss.report.dropped.is_none()
+        }) else {
+            return false;
+        };
+        loss.primary = Some(primary);
+        loss.report.dropped = Some(position);
+        true
+    })
+}
+
+pub(crate) fn record_wan_data_miss(primary: WanDataPrimary, position: u64) {
+    SAMPLES.with_borrow_mut(|samples| {
+        if let Some(loss) = samples.wan_data_loss.as_mut()
+            && loss.primary == Some(primary)
+            && loss.position == position
+            && let Some(handoff) = &mut loss.report.handoff
         {
+            handoff.coalesced_misses += 1;
+        }
+    });
+}
+
+pub(crate) fn record_wan_data_nack(edge: (IpAddr, IpAddr), window: Window, position: u64) {
+    SAMPLES.with_borrow_mut(|samples| {
+        if let Some(loss) = samples.wan_data_loss.as_mut()
+            && loss.position == position
+            && let Some(handoff) = &mut loss.report.handoff
+        {
+            if loss.downstream == Some(edge) {
+                handoff.downstream_nacks += 1;
+            } else if loss.edge == edge
+                && loss
+                    .primary
+                    .is_some_and(|(_, primary)| primary.descriptor() == window)
+            {
+                handoff.parent_nacks += 1;
+                handoff.premature_parent_nack |=
+                    handoff.downstream_nacks == 0 || handoff.coalesced_misses == 0;
+            }
+        }
+    });
+}
+
+pub(crate) fn record_wan_data_rtx(edge: (IpAddr, IpAddr), primary: WanDataPrimary, position: u64) {
+    SAMPLES.with_borrow_mut(|samples| {
+        if let Some(loss) = samples.wan_data_loss.as_mut().filter(|loss| {
+            loss.edge == edge && (loss.downstream.is_none() || loss.primary == Some(primary))
+        }) {
             loss.report.repaired.insert(position);
         }
     });
@@ -235,7 +312,7 @@ pub(crate) fn record_wan_live_data(from: IpAddr, to: IpAddr, position: u64, time
         if let Some(loss) = samples
             .wan_data_loss
             .as_mut()
-            .filter(|loss| loss.edge == (from, to))
+            .filter(|loss| loss.downstream.unwrap_or(loss.edge) == (from, to))
         {
             let report = &mut loss.report;
             // Arrival can reorder the packets on either side of the suppressed position.
