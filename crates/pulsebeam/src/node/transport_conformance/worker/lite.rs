@@ -1,8 +1,12 @@
 use std::{net::Ipv4Addr, num::NonZeroU64, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use pulsebeam_agent_core::lite_control::{LiteControl, Update};
-use pulsebeam_agent_lite::{ClientAttempt, ClientSession};
+use pulsebeam_agent_core::{
+    byte_record::MAX_BYTES,
+    lite_control::{LiteControl, Update},
+};
+use pulsebeam_agent_lite::{ClientAttempt, ClientSession, byte_record};
+use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
     native_lite::{
         ByteRecordCapability, Create, Direction, DirectionCapabilities, DirectionalCapabilities,
@@ -11,8 +15,8 @@ use pulsebeam_proto::{
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
 use pulsebeam_rtc::{
-    ConnectionEntropy, Event, NetworkInput, Output, RtpConfigurationPatch, RtpWrite, Transmit,
-    TransmitTarget, WriteError,
+    ConnectionEntropy, Event, MediaScope, NetworkInput, Output, RtpConfigurationPatch, RtpWrite,
+    Transmit, TransmitTarget, WriteError,
 };
 use pulsebeam_runtime::{
     rand::RngCore,
@@ -79,7 +83,10 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     );
     rx.catalog_contains(&voice.publication, &record.publication)
         .await?;
-    for installed in [voice, record] {
+    for mut installed in [voice, record] {
+        if let Some(sender) = &mut installed.sender {
+            sender.retire(&mut tx.session.rtc)?;
+        }
         let resource = installed.intent.resource;
         tx.control
             .retire_resource(resource, 2, tx.control_time(Instant::now()))?;
@@ -112,6 +119,7 @@ struct Installed {
     source: wire::LiteRtpInstance,
     publication: String,
     version: u64,
+    sender: Option<byte_record::Sender>,
 }
 
 async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> Result<Installed> {
@@ -123,7 +131,9 @@ async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> 
     let resource = tx.control.open_resource()?;
     let profile = tx.profile(Direction::ClientToEdge, byte_record)?;
     let source = instance(name, source_ssrc, byte_record);
-    tx.install(Direction::ClientToEdge, profile, &source)?;
+    if !byte_record {
+        tx.install(Direction::ClientToEdge, profile, &source)?;
+    }
     let intent = wire::ControlIntent {
         resource,
         revision: 1,
@@ -141,9 +151,11 @@ async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> 
     };
     ensure!(publication.binding_id == resource && publication.publication_id.starts_with("pub_"));
 
-    let profile = rx.profile(Direction::EdgeToClient, byte_record)?;
+    let receive_profile = rx.profile(Direction::EdgeToClient, byte_record)?;
     let sink = instance(sink_name, sink_ssrc, byte_record);
-    rx.install(Direction::EdgeToClient, profile, &sink)?;
+    if !byte_record {
+        rx.install(Direction::EdgeToClient, receive_profile, &sink)?;
+    }
     let subscription = rx.control.open_resource()?;
     let subscribe = wire::ControlIntent {
         resource: subscription,
@@ -151,7 +163,7 @@ async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> 
         action: Some(Action::Subscription(wire::ControlSubscription {
             room: ROOM.into(),
             publication_id: publication.publication_id.clone(),
-            profile_id: profile,
+            profile_id: receive_profile,
             settings: Some(wire::ResourceSettings {
                 receive: (!byte_record).then_some(wire::resource_settings::Receive::Audio(
                     wire::AudioReceiveOptions {},
@@ -166,14 +178,20 @@ async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> 
         matches!(&subscribed.outcome, Some(Outcome::Live(target)) if target.binding_id == subscription && target.publication_id == publication.publication_id),
         "cold Lite subscription did not install: {subscribed:?}"
     );
-    verify_media(tx, rx, &source, &sink)
-        .await
-        .with_context(|| format!("cold Lite {name} did not reach the exact receiver binding"))?;
+    let sender = if byte_record {
+        Some(verify_byte_record(tx, rx, profile, &source, receive_profile, &sink).await?)
+    } else {
+        verify_opus(tx, rx, &source, &sink)
+            .await
+            .context("cold Lite voice did not reach the exact receiver binding")?;
+        None
+    };
     Ok(Installed {
         intent,
         source,
         publication: publication.publication_id,
         version: live.version,
+        sender,
     })
 }
 
@@ -554,20 +572,119 @@ impl Peer {
     }
 }
 
-async fn verify_media(
+async fn verify_byte_record(
+    tx: &mut Peer,
+    rx: &mut Peer,
+    send_profile: u32,
+    source: &wire::LiteRtpInstance,
+    receive_profile: u32,
+    sink: &wire::LiteRtpInstance,
+) -> Result<byte_record::Sender> {
+    use byte_record::{Lifetime, ReceiveConfig, ReceiveStep, SendConfig, SendStep, TopicMode};
+
+    let at = Instant::now();
+    let lifetime = |instance: &wire::LiteRtpInstance| -> Result<Lifetime> {
+        Ok(Lifetime {
+            scope: MediaScope::new(
+                std::num::NonZeroU128::new(instance.primary.into()).context("zero witness SSRC")?,
+            ),
+            clock_origin: at.into(),
+        })
+    };
+    let mut sender = tx.session.profiles.install_byte_record_sender(
+        &mut tx.session.rtc,
+        send_profile,
+        source,
+        lifetime(source)?,
+        SendConfig {
+            first_sequence: 1,
+            max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
+        },
+    )?;
+    let receive_lifetime = lifetime(sink)?;
+    let mut receiver = rx.session.profiles.install_byte_record_receiver(
+        &mut rx.session.rtc,
+        receive_profile,
+        sink,
+        receive_lifetime,
+        ReceiveConfig {
+            mode: TopicMode::Lossy,
+            reorder_delay: Duration::from_millis(60),
+            reorder_distance: 64,
+            buffered_packets: 64,
+            buffered_bytes: 80_000,
+            assembly_lifetime: Duration::from_secs(2),
+        },
+    )?;
+    let bytes: Vec<_> = (0_u32..)
+        .flat_map(u32::to_be_bytes)
+        .take(MAX_BYTES)
+        .collect();
+    let limit = Duration::from_secs(4);
+    sender.enqueue(bytes.clone(), at.into(), (at + limit).into())?;
+    timeout(limit, async {
+        loop {
+            let now = Instant::now();
+            for _ in 0..4 {
+                match sender.poll_send(&mut tx.session.rtc, now.into())? {
+                    SendStep::Admitted {
+                        end_of_record: false,
+                    } => (),
+                    SendStep::Admitted {
+                        end_of_record: true,
+                    }
+                    | SendStep::Idle
+                    | SendStep::Blocked => break,
+                    SendStep::Expired => anyhow::bail!("Lite sender expired the record"),
+                }
+            }
+            tx.drive(now, |_, _, _| None::<()>)?;
+            let failure = rx.drive(now, |_, event, _| {
+                receiver
+                    .push_event(receive_lifetime.scope, now.into(), &event)
+                    .err()
+            })?;
+            if let Some(error) = failure {
+                return Err(error.into());
+            }
+            loop {
+                match receiver
+                    .poll(now.into())
+                    .map_err(|_| anyhow!("Lite receiver clock went backwards"))?
+                {
+                    ReceiveStep::Pending => break,
+                    ReceiveStep::Packet(assembly) => {
+                        ensure!(
+                            !assembly.discontinuity,
+                            "Lite record assembly was discontinuous"
+                        );
+                        if let Some(record) = assembly.record {
+                            ensure!(
+                                record.bytes == bytes,
+                                "Lite assembled different ByteRecord bytes"
+                            );
+                            return Ok(sender);
+                        }
+                    }
+                    ReceiveStep::Gap(_) | ReceiveStep::RecordExpired(_) => {
+                        anyhow::bail!("Lite receive lost part of the record")
+                    }
+                }
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .context("cold Lite ByteRecord did not reach the exact receiver binding")?
+}
+
+async fn verify_opus(
     tx: &mut Peer,
     rx: &mut Peer,
     source: &wire::LiteRtpInstance,
     sink: &wire::LiteRtpInstance,
 ) -> Result<()> {
-    let (stride, payload) = if source.repair.is_some() {
-        (
-            1800,
-            bytes::Bytes::from_iter((0..=u8::MAX).rev().cycle().take(1024)),
-        )
-    } else {
-        (960, DATA.into())
-    };
+    let payload = bytes::Bytes::from_static(DATA);
     timeout(Duration::from_secs(4), async {
         let mut sequence = 1_u16;
         let mut next = Instant::now();
@@ -579,7 +696,7 @@ async fn verify_media(
                     &source.mid,
                     RtpWrite {
                         sequence: u64::from(sequence),
-                        timestamp: u32::from(sequence) * stride,
+                        timestamp: u32::from(sequence) * 960,
                         marker: sequence == 1,
                         payload: payload.clone(),
                         extensions: Vec::new(),
