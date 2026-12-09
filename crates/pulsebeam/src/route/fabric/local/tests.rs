@@ -1720,6 +1720,17 @@ fn network_wrap_and_differing_hop_counts_share_one_local_admission() {
             .duplicates,
         1
     );
+    // A duplicate on a successor can't lend its parent or its hop budget to
+    // the image retained from the original ingress.
+    assert!(fanout.network_transit(anchor, alternate).is_none());
+    assert_eq!(
+        fanout
+            .network_transit(anchor, original)
+            .unwrap()
+            .packet
+            .remaining_hops(),
+        0
+    );
     assert_eq!(
         fanout
             .offer_network(now, now, anchor, alternate, packet(0, b"next"))
@@ -1732,6 +1743,9 @@ fn network_wrap_and_differing_hop_counts_share_one_local_admission() {
         fanout.offer_network(now, now, anchor, alternate, packet(1 << 31, b"ambiguous")),
         Err(Rejection::Stale)
     );
+    let next = anchor.saturating_add(1);
+    assert!(fanout.network_transit(next, original).is_none());
+    assert!(fanout.network_transit(next, alternate).is_some());
     let delivered = fanout.admit_with_evidence(
         now,
         branch,

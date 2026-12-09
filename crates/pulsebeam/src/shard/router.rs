@@ -1731,7 +1731,6 @@ impl ShardRuntime {
         if input.window != Some(window) || !window.contains(position) {
             return Err(Rejection::Binding);
         }
-        let hops = packet.remaining_hops();
         let admission = bound.fanout.offer_bound_network(
             now,
             arrival,
@@ -1777,9 +1776,7 @@ impl ShardRuntime {
                 );
             }
         }
-        if hops != 0
-            && let Some(frozen) = bound.fanout.transit(sequence, hops)
-        {
+        if let Some(frozen) = bound.fanout.network_transit(sequence, child.ingress) {
             relays.offer(now, input, frozen, &mut report);
         }
         Ok(report)

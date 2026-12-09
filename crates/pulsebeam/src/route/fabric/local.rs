@@ -2207,7 +2207,27 @@ impl SourceFanout {
     }
 
     pub(crate) fn transit(&self, sequence: u64, hops: u8) -> Option<Transit<'_>> {
+        self.transit_image(sequence, self.fates.get(&sequence)?, hops)
+    }
+
+    pub(crate) fn network_transit(
+        &self,
+        sequence: u64,
+        ingress: NonZeroU64,
+    ) -> Option<Transit<'_>> {
         let frozen = self.fates.get(&sequence)?;
+        if frozen.live_ingress != Some(ingress) {
+            return None;
+        }
+        self.transit_image(sequence, frozen, frozen.packet.remaining_hops())
+    }
+
+    fn transit_image<'a>(
+        &self,
+        sequence: u64,
+        frozen: &'a Frozen,
+        hops: u8,
+    ) -> Option<Transit<'a>> {
         Some(Transit {
             interests_through: frozen.interests_through,
             sender_ntp: frozen.sender_ntp,
