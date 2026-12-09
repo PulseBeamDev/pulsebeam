@@ -62,6 +62,43 @@ fn bounded_rtp_round_trip_preserves_a_full_record_across_sequence_wrap() {
 }
 
 #[test]
+fn initial_suffix_can_wait_for_its_reordered_prefix_across_wrap() {
+    let stream = ByteStream::new(15, 103, 24).unwrap();
+    let packets = fragments(stream, u16::MAX, 7, b"abcd");
+    let early = HOLD / 2;
+    for push in [Receiver::push, Receiver::push_latest] {
+        let mut rx = receiver(stream);
+        push(&mut rx, NOW, NOW, &packets[1]).unwrap();
+        assert_eq!(rx.deadline(), Some(HOLD));
+        assert!(matches!(rx.poll(early).unwrap(), Step::Pending));
+        push(&mut rx, early, early, &packets[0]).unwrap();
+        assert_eq!(rx.deadline(), Some(early));
+        assert!(decoded(&mut rx, early).record.is_none());
+        assert_eq!(decoded(&mut rx, early).record.unwrap().bytes, b"abcd");
+        assert_eq!(rx.deadline(), None);
+    }
+}
+
+#[test]
+fn initial_suffix_expires_without_inventing_a_preceding_gap() {
+    let stream = ByteStream::new(15, 103, 24).unwrap();
+    let mut rx = receiver(stream);
+    let packets = fragments(stream, 99, 7, b"abcd");
+    rx.push(NOW, NOW, &packets[1]).unwrap();
+    assert_eq!(
+        rx.push(HOLD, HOLD, &packets[0]),
+        Err(Refused::Ordering(jitter::Rejected::Late))
+    );
+    let rejected_suffix = decoded(&mut rx, HOLD);
+    assert!(rejected_suffix.record.is_none());
+    assert_eq!(rx.deadline(), None);
+    assert!(matches!(rx.poll(HOLD).unwrap(), Step::Pending));
+    let next = fragments(stream, 101, 8, b"xy");
+    rx.push(HOLD, HOLD, &next[0]).unwrap();
+    assert_eq!(decoded(&mut rx, HOLD).record.unwrap().bytes, b"xy");
+}
+
+#[test]
 fn rtp_reorder_settles_one_gap_without_more_input_and_cannot_reopen_it() {
     let stream = ByteStream::new(15, 103, 24).unwrap();
     let mut rx = receiver(stream);

@@ -168,9 +168,14 @@ struct Entry<S, P, T> {
     input: Input<S, P, T>,
 }
 
-/// Bounded storage and work per insert or drain. The first packet establishes
-/// the sequence origin. A gap needs evidence from a later packet; silence
-/// without such evidence does not create an invented loss or deadline.
+struct ProvisionalStart<T> {
+    first: u64,
+    until: T,
+}
+
+/// Bounded storage and work per insert or drain. Normally the first packet
+/// establishes the sequence origin. Record suffixes may defer that choice
+/// without creating a gap before the first observed packet.
 pub struct Buffer<S, P, T = Duration> {
     source: S,
     limits: Limits,
@@ -178,6 +183,7 @@ pub struct Buffer<S, P, T = Duration> {
     expiries: BTreeSet<(T, u64)>,
     bytes: usize,
     next: Option<u64>,
+    provisional: Option<ProvisionalStart<T>>,
     exhausted: bool,
     clock: Option<T>,
     timestamp: Option<u64>,
@@ -192,6 +198,7 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
             expiries: BTreeSet::new(),
             bytes: 0,
             next: None,
+            provisional: None,
             exhausted: false,
             clock: None,
             timestamp: None,
@@ -238,7 +245,33 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         input: Input<S, P, T>,
         outer: Usage,
     ) -> Push<S, P, T> {
-        let (sequence, expiry) = match self.classify(now, &input) {
+        self.push_with_start(now, input, outer, false)
+    }
+
+    pub(crate) fn push_waiting_for_prefix(
+        &mut self,
+        now: T,
+        input: Input<S, P, T>,
+    ) -> Push<S, P, T> {
+        self.push_with_start(
+            now,
+            input,
+            Usage {
+                packets: usize::MAX,
+                bytes: usize::MAX,
+            },
+            true,
+        )
+    }
+
+    fn push_with_start(
+        &mut self,
+        now: T,
+        input: Input<S, P, T>,
+        outer: Usage,
+        defer_origin: bool,
+    ) -> Push<S, P, T> {
+        let (sequence, expiry) = match self.classify(now, &input, defer_origin) {
             Ok(position) => position,
             Err(reason) => return Push::Rejected { input, reason },
         };
@@ -268,7 +301,13 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
             }
             displaced = self.remove(last).map(|entry| entry.input);
         }
-        self.next.get_or_insert(sequence);
+        if defer_origin && self.next.is_none() && now < expiry {
+            self.provisional = Some(ProvisionalStart {
+                first: sequence,
+                until: expiry,
+            });
+        }
+        self.next = Some(self.next.map_or(sequence, |next| next.min(sequence)));
         self.bytes = self.bytes.saturating_add(input.retained_bytes.get());
         self.expiries.insert((expiry, sequence));
         self.queue.insert(sequence, Entry { expiry, input });
@@ -291,9 +330,23 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
             self.remove(first);
         }
         self.next = Some(sequence);
+        self.provisional = None;
     }
 
-    fn classify(&mut self, now: T, input: &Input<S, P, T>) -> Result<(u64, T), Rejected> {
+    pub(crate) fn confirm_prefix(&mut self, raw: u32) {
+        if self.provisional.is_some()
+            && self.limits.extend_sequence(raw, self.next).ok() == self.next
+        {
+            self.provisional = None;
+        }
+    }
+
+    fn classify(
+        &mut self,
+        now: T,
+        input: &Input<S, P, T>,
+        defer_origin: bool,
+    ) -> Result<(u64, T), Rejected> {
         if self.source != input.source {
             return Err(Rejected::Retired);
         }
@@ -304,11 +357,22 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         if self.exhausted {
             return Err(Rejected::Sequence(ExtensionError::Overflow));
         }
-        let sequence = self
+        let mut sequence = self
             .limits
             .extend_sequence(input.sequence, self.next)
             .map_err(Rejected::Sequence)?;
-        if self.next.is_some_and(|next| sequence < next)
+        if defer_origin && self.next.is_none() {
+            // Leave room for a prefix from the preceding wire cycle.
+            sequence |= match self.limits.sequence_space {
+                SequenceSpace::Rtp => 1 << 16,
+                SequenceSpace::Canonical => 1 << 32,
+            };
+        }
+        let may_precede = self.provisional.as_ref().is_some_and(|start| {
+            now < start.until
+                && start.first.saturating_sub(sequence) <= u64::from(self.limits.reorder)
+        });
+        if self.next.is_some_and(|next| sequence < next) && !may_precede
             || self
                 .pending_gap(now)
                 .is_some_and(|(gap, _)| sequence < gap.end)
@@ -329,6 +393,9 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
     pub fn deadline(&self) -> Option<T> {
         let clock = self.clock?;
         let next = self.next?;
+        if let Some(start) = &self.provisional {
+            return Some(start.until);
+        }
         if self.queue.contains_key(&next) || self.distance_exceeded(next) {
             return Some(clock);
         }
@@ -339,6 +406,12 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
     /// caller's work budget until no event is ready.
     pub fn poll(&mut self, now: T) -> Result<Option<Output<S, P, T>>, ClockWentBackwards> {
         self.advance_clock(now)?;
+        if let Some(start) = &self.provisional {
+            if now < start.until {
+                return Ok(None);
+            }
+            self.provisional = None;
+        }
         let Some(next) = self.next else {
             return Ok(None);
         };

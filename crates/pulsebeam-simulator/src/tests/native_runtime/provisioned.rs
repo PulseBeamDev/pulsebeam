@@ -123,22 +123,32 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
 
 #[test]
 fn provisioned_native_cluster_relays_payload_and_reconstructs_incident() -> anyhow::Result<()> {
-    prove_provisioned_cluster(2, &[(0, 1)], core_ffi::TopicMode::Latest, false)
+    prove_provisioned_cluster(2, &[(0, 1)], core_ffi::TopicMode::Latest, RepairProof::None)
 }
 
 #[test]
 fn provisioned_wan_delivers_lossy_sdk_fragments() -> anyhow::Result<()> {
-    prove_provisioned_cluster(2, &[(0, 1)], core_ffi::TopicMode::Lossy, false)
+    prove_provisioned_cluster(2, &[(0, 1)], core_ffi::TopicMode::Lossy, RepairProof::None)
 }
 
 #[test]
 fn provisioned_wan_delivers_reliable_sdk_fragments() -> anyhow::Result<()> {
-    prove_provisioned_cluster(2, &[(0, 1)], core_ffi::TopicMode::Ordered, false)
+    prove_provisioned_cluster(
+        2,
+        &[(0, 1)],
+        core_ffi::TopicMode::Ordered,
+        RepairProof::None,
+    )
 }
 
 #[test]
 fn provisioned_wan_responder_repairs_reliable_sdk_fragments() -> anyhow::Result<()> {
-    prove_provisioned_cluster(2, &[(1, 0)], core_ffi::TopicMode::Ordered, false)
+    prove_provisioned_cluster(
+        2,
+        &[(1, 0)],
+        core_ffi::TopicMode::Ordered,
+        RepairProof::Data,
+    )
 }
 
 #[test]
@@ -147,13 +157,18 @@ fn fabric_wan_diamond_converges() -> anyhow::Result<()> {
         4,
         &[(0, 1), (0, 2), (1, 3), (2, 3)],
         core_ffi::TopicMode::Latest,
-        false,
+        RepairProof::None,
     )
 }
 
 #[test]
 fn provisioned_wan_opus_repairs_exact_position_on_fresh_window() -> anyhow::Result<()> {
-    prove_provisioned_cluster(3, &[(0, 1), (1, 2)], core_ffi::TopicMode::Latest, true)
+    prove_provisioned_cluster(
+        3,
+        &[(0, 1), (1, 2)],
+        core_ffi::TopicMode::Latest,
+        RepairProof::Opus,
+    )
 }
 
 #[test]
@@ -1407,7 +1422,7 @@ fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
                 mode: core_ffi::TopicMode::Ordered,
                 relays: None,
                 repair_edges: &[],
-                verify_subscriptions: false,
+                exercise_data_repair: false,
             },
         )
         .await
@@ -1620,12 +1635,20 @@ fn install_nodes(
         .collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepairProof {
+    None,
+    Data,
+    Opus,
+}
+
 fn prove_provisioned_cluster(
     nodes: u8,
     edges: &[(usize, usize)],
     mode: core_ffi::TopicMode,
-    exercise_media_repair: bool,
+    repair: RepairProof,
 ) -> anyhow::Result<()> {
+    let exercise_media_repair = repair == RepairProof::Opus;
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
@@ -1682,7 +1705,7 @@ fn prove_provisioned_cluster(
                 mode,
                 relays,
                 repair_edges: &repair_edges,
-                verify_subscriptions,
+                exercise_data_repair: repair == RepairProof::Data,
             },
         )
         .await?;
@@ -1734,7 +1757,7 @@ struct PayloadScenario<'a> {
     mode: core_ffi::TopicMode,
     relays: Option<[IpAddr; 2]>,
     repair_edges: &'a [(SocketAddr, SocketAddr)],
-    verify_subscriptions: bool,
+    exercise_data_repair: bool,
 }
 
 async fn prove_payload(
@@ -1747,7 +1770,7 @@ async fn prove_payload(
         mode,
         relays,
         repair_edges,
-        verify_subscriptions,
+        exercise_data_repair,
     } = scenario;
     let exercise_media_repair = !repair_edges.is_empty();
     const ROOM: &str = "provisioned-stage";
@@ -1984,16 +2007,29 @@ async fn prove_payload(
         .map_err(|_| {
             anyhow::anyhow!("Reliable publisher WAN route never became ready: {pub_id}")
         })?;
-        let clean_events = origin.events();
-        prove_reliable_sdk_unit(
-            &clean_events,
-            &publication,
-            &feed,
-            (TRACK, PUBLISHER, &pub_id),
-            initial_payload,
-        )
-        .await?;
-        clean_events.close().await;
+        let before = pulsebeam::sim_metrics::wan_live_data(publisher_ip, viewer_ip).0;
+        publication.send(initial_payload.to_vec(), None).await?;
+        let received = tokio::time::timeout(Duration::from_secs(3), feed.next())
+            .await
+            .context("first Ordered record did not assemble over WAN")??;
+        anyhow::ensure!(
+            matches!(received, Some(DataEvent::Message { publication_id, participant_id, data, .. })
+                if publication_id == pub_id && participant_id == PUBLISHER && data == initial_payload),
+            "first Ordered record changed over WAN"
+        );
+        anyhow::ensure!(
+            pulsebeam::sim_metrics::wan_live_data(publisher_ip, viewer_ip)
+                .0
+                .saturating_sub(before)
+                >= 2,
+            "first Ordered record did not exercise fragmented WAN delivery"
+        );
+        if !exercise_data_repair {
+            viewer.close().await?;
+            origin.close().await?;
+            return Ok(Value::Null);
+        }
+
         let lost: Vec<_> = initial_payload.iter().map(|&byte| byte ^ 0x80).collect();
         let repair_events = origin.events();
         let fragment_count = pulsebeam_proto::data_record::fragment_count(lost.len())
@@ -2034,24 +2070,22 @@ async fn prove_payload(
             "every lost live fragment needs authenticated exact repair: {loss:?}"
         );
         repair_events.close().await;
-        if verify_subscriptions {
-            let (late, _) = agent_for(
-                viewer_ip,
-                token("late-viewer", &["join", "subscribe"], 3600_u64)?.token,
-            )?;
-            let (denied, _) = agent_for(
-                viewer_ip,
-                token("denied-viewer", &["join"], 3600_u64)?.token,
-            )?;
-            prove_reliable_subscription_boundary(
-                &origin,
-                &publication,
-                &feed,
-                (&late, &denied),
-                (ROOM, TRACK, PUBLISHER, &pub_id),
-            )
-            .await?;
-        }
+        let (late, _) = agent_for(
+            viewer_ip,
+            token("late-viewer", &["join", "subscribe"], 3600_u64)?.token,
+        )?;
+        let (denied, _) = agent_for(
+            viewer_ip,
+            token("denied-viewer", &["join"], 3600_u64)?.token,
+        )?;
+        prove_reliable_subscription_boundary(
+            &origin,
+            &publication,
+            &feed,
+            (&late, &denied),
+            (ROOM, TRACK, PUBLISHER, &pub_id),
+        )
+        .await?;
         viewer.close().await?;
         origin.close().await?;
         return Ok(Value::Null);

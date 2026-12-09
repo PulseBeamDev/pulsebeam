@@ -240,9 +240,8 @@ impl Receiver {
         let payload = packet.payload();
         let retained_bytes = NonZeroUsize::new(payload.len()).ok_or(Refused::Wire)?;
         let sequence = u32::from(packet.sequence());
-        let supersede = latest
-            && Fragment::read(packet.marker(), payload)
-                .is_some_and(|fragment| fragment.starts_record());
+        let prefix =
+            Fragment::read(packet.marker(), payload).map(|fragment| fragment.starts_record());
         let input = Input {
             source: (),
             sequence,
@@ -254,10 +253,19 @@ impl Receiver {
                 payload: payload.into(),
             },
         };
-        match self.order.push(now, input) {
+        let push = if prefix == Some(false) {
+            self.order.push_waiting_for_prefix(now, input)
+        } else {
+            self.order.push(now, input)
+        };
+        match push {
             Push::Queued | Push::Evicted(_) => {
-                if supersede {
-                    self.order.supersede_before(sequence);
+                if prefix == Some(true) {
+                    if latest {
+                        self.order.supersede_before(sequence);
+                    } else {
+                        self.order.confirm_prefix(sequence);
+                    }
                 }
                 Ok(())
             }
