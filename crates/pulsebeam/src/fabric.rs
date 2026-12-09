@@ -1,0 +1,677 @@
+//! In-process Fabric. Only the driver owns source history and the match graph.
+
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    io,
+    num::{NonZeroU64, NonZeroUsize},
+    ops::Bound::{Excluded, Included},
+    pin::pin,
+    task::{Context, Poll},
+};
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "exact cutoff capabilities and immutable fanout images"
+)]
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+};
+
+use pulsebeam_core::{
+    dd::evidence::{FrameProof, Qualified},
+    fabric::{FabricPacket, Profile},
+};
+use pulsebeam_queue::{Receiver, Sender, TrySendError};
+use pulsebeam_runtime::{
+    rt::{ManagedIo, Service},
+    time::Instant,
+};
+
+use crate::route::fabric::{
+    local::{MAX_AGE, MAX_BRANCHES},
+    subscriber::Subscriber as Grant,
+};
+
+mod history;
+use history::History;
+
+const INGRESS_RING: NonZeroUsize = ring_for(256, 1);
+const LIFECYCLE_RING: NonZeroUsize = ring_for(128, 1);
+// The RTC edge can hold one packet outside the inbox for deferred admission.
+const SINK_RING: NonZeroUsize = ring_for(32, 2);
+
+#[allow(
+    clippy::unwrap_used,
+    reason = "ring budgets are validated at compile time"
+)]
+const fn ring_for(budget: usize, reserved: usize) -> NonZeroUsize {
+    NonZeroUsize::new(budget.saturating_sub(reserved)).unwrap()
+}
+
+const LIFECYCLE_BATCH: usize = 32;
+const INGRESS_BATCH: usize = 8;
+const SWEEP_BATCH: usize = 8;
+
+type SourceKey = NonZeroU64;
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "one shared lifecycle identity for this driver"
+)]
+pub(crate) fn channel() -> (Control, Driver) {
+    let (ingress, packets) = pulsebeam_queue::bounded(INGRESS_RING);
+    let (lifecycle, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
+    let fabric = Arc::new(Fabric::default());
+    (
+        Control {
+            ingress,
+            lifecycle: Arc::new(LifecycleSender {
+                fabric: fabric.clone(),
+                queue: lifecycle,
+            }),
+        },
+        Driver {
+            fabric,
+            packets,
+            changes,
+            sources: BTreeMap::new(),
+            sweep: None,
+        },
+    )
+}
+
+#[derive(Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "shutdown and sweep are independent flags; identity allocation is lifecycle-only"
+)]
+struct Fabric {
+    closed: AtomicBool,
+    dirty: AtomicBool,
+    next: AtomicU64,
+}
+
+impl Fabric {
+    fn allocate(&self) -> Option<NonZeroU64> {
+        let previous = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()?;
+        NonZeroU64::new(previous.saturating_add(1))
+    }
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "a one-way cutoff for one exact owner"
+)]
+struct Gate {
+    fabric: Arc<Fabric>,
+    closed: AtomicBool,
+}
+
+impl Gate {
+    #[allow(clippy::disallowed_types, reason = "one one-way fence per owner")]
+    fn new(fabric: Arc<Fabric>) -> Self {
+        Self {
+            fabric,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    fn is_live(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && !self.fabric.closed.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "cloneable lifecycle capability, not used in fanout"
+)]
+pub(crate) struct Control {
+    ingress: Sender<Ingress>,
+    lifecycle: Arc<LifecycleSender>,
+}
+
+impl Control {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "allocates the exact source identity"
+    )]
+    pub(crate) fn publisher(&self, profile: Profile) -> Option<Publisher> {
+        let fabric = &self.lifecycle.fabric;
+        if fabric.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(Publisher {
+            source: Source(Arc::new(Origin {
+                key: fabric.allocate()?,
+                profile,
+                gate: Gate::new(fabric.clone()),
+            })),
+            ingress: self.ingress.clone(),
+            lifecycle: self.lifecycle.clone(),
+        })
+    }
+
+    #[allow(clippy::disallowed_types, reason = "allocates the exact sink identity")]
+    pub(crate) fn subscriber(&self) -> (Sink, Subscriber) {
+        let (out, inbox) = pulsebeam_queue::bounded(SINK_RING);
+        let sink = Sink {
+            gate: Arc::new(Gate::new(self.lifecycle.fabric.clone())),
+            out,
+        };
+        if !sink.is_live() {
+            sink.out.close();
+        }
+        (
+            sink.clone(),
+            Subscriber {
+                sink,
+                inbox,
+                lifecycle: self.lifecycle.clone(),
+            },
+        )
+    }
+
+    /// Control resolves the grant to these exact capabilities. `None` refuses
+    /// lifecycle admission; the driver resolves admitted requests, including
+    /// duplicate, stale and over-limit refusal.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one shared cutoff for the exact install"
+    )]
+    pub(crate) fn try_install(&self, source: &Source, sink: &Sink, grant: Grant) -> Option<Match> {
+        let fabric = &self.lifecycle.fabric;
+        if !Arc::ptr_eq(fabric, &source.0.gate.fabric)
+            || !Arc::ptr_eq(fabric, &sink.gate.fabric)
+            || !source.is_live()
+            || !sink.is_live()
+            || !grant.is_live()
+        {
+            return None;
+        }
+        let authority = Match(Arc::new(Authority {
+            id: fabric.allocate()?,
+            source: source.clone(),
+            sink: sink.gate.clone(),
+            grant,
+            state: AtomicU8::new(InstallState::Pending as u8),
+            lifecycle: Arc::downgrade(&self.lifecycle),
+        }));
+        self.lifecycle
+            .queue
+            .try_send(Change::Install {
+                authority: authority.clone(),
+                out: sink.out.clone(),
+            })
+            .ok()?;
+        Some(authority)
+    }
+}
+
+#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "immutable exact identity and its owner's cutoff"
+)]
+pub(crate) struct Source(Arc<Origin>);
+
+struct Origin {
+    key: SourceKey,
+    profile: Profile,
+    gate: Gate,
+}
+
+impl Source {
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.gate.is_live()
+    }
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "the unique publication owner issues retirement on drop"
+)]
+pub(crate) struct Publisher {
+    source: Source,
+    ingress: Sender<Ingress>,
+    lifecycle: Arc<LifecycleSender>,
+}
+
+impl Publisher {
+    pub(crate) fn publish(&self, packet: Packet) {
+        if self.source.is_live()
+            && packet.image.retained_body_bytes() <= pulsebeam_udp::MAX_DATAGRAM_BYTES
+        {
+            let _ = self.ingress.try_send(Ingress {
+                source: self.source.clone(),
+                packet,
+            });
+        }
+    }
+
+    pub(crate) fn source(&self) -> Source {
+        self.source.clone()
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.source.0.gate.close();
+        self.lifecycle
+            .retire(Change::RetireSource(self.source.0.key));
+    }
+}
+
+pub(crate) struct Packet {
+    pub image: FabricPacket<Box<[u8]>>,
+    pub position: u64,
+    pub arrival: Instant,
+    pub sender_ntp: Option<u64>,
+}
+
+#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "a stable inbox capability with one consuming owner"
+)]
+pub(crate) struct Sink {
+    gate: Arc<Gate>,
+    out: Sender<Delivery>,
+}
+
+impl Sink {
+    pub(crate) fn is_live(&self) -> bool {
+        self.gate.is_live()
+    }
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "the unique inbox owner issues retirement on drop"
+)]
+pub(crate) struct Subscriber {
+    sink: Sink,
+    inbox: Receiver<Delivery>,
+    lifecycle: Arc<LifecycleSender>,
+}
+
+impl Subscriber {
+    /// The consumer must still check the exact authority at admission.
+    pub(crate) fn try_receive(&mut self) -> Option<Delivery> {
+        self.inbox.try_recv().ok()
+    }
+
+    pub(crate) async fn readable(&mut self) -> bool {
+        self.inbox.readable().await
+    }
+}
+
+impl Drop for Subscriber {
+    fn drop(&mut self) {
+        self.sink.gate.close();
+        self.sink.out.close();
+        self.lifecycle.request_sweep();
+    }
+}
+
+#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "queued deliveries retain their exact cutoff authority"
+)]
+pub(crate) struct Match(Arc<Authority>);
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "one atomic install/cutoff state and exact lifetime references"
+)]
+struct Authority {
+    id: NonZeroU64,
+    source: Source,
+    sink: Arc<Gate>,
+    grant: Grant,
+    state: AtomicU8,
+    lifecycle: Weak<LifecycleSender>,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallState {
+    Pending,
+    Installed,
+    Refused,
+    Revoked,
+}
+
+impl Match {
+    pub(crate) fn id(&self) -> NonZeroU64 {
+        self.0.id
+    }
+
+    /// Installation outcome, not packet or carrier progress. Installed work
+    /// still needs the lifetime checks in `is_live`.
+    pub(crate) fn install_state(&self) -> InstallState {
+        match self.0.state.load(Ordering::Acquire) {
+            n if n == InstallState::Installed as u8 => InstallState::Installed,
+            n if n == InstallState::Revoked as u8 => InstallState::Revoked,
+            n if n == InstallState::Pending as u8
+                && !self.0.source.0.gate.fabric.closed.load(Ordering::Acquire) =>
+            {
+                InstallState::Pending
+            }
+            _ => InstallState::Refused,
+        }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.state.load(Ordering::Acquire) == InstallState::Installed as u8
+            && self.lifetimes_live()
+    }
+
+    pub(crate) fn revoke(&self) {
+        let previous = self
+            .0
+            .state
+            .swap(InstallState::Revoked as u8, Ordering::AcqRel);
+        if previous == InstallState::Installed as u8
+            && let Some(lifecycle) = self.0.lifecycle.upgrade()
+        {
+            lifecycle.retire(Change::RetireMatch {
+                source: self.0.source.0.key,
+                sink: self.sink_key(),
+                id: self.id(),
+            });
+        }
+    }
+
+    fn lifetimes_live(&self) -> bool {
+        self.0.source.is_live() && self.0.sink.is_live() && self.0.grant.is_live()
+    }
+
+    fn finish_install(&self, state: InstallState) -> bool {
+        self.0
+            .state
+            .compare_exchange(
+                InstallState::Pending as u8,
+                state as u8,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the retained gate is the sink identity"
+    )]
+    fn sink_key(&self) -> usize {
+        // Private index only. Pending and installed matches retain the gate,
+        // so another sink cannot reuse this index while it can be matched.
+        Arc::as_ptr(&self.0.sink) as usize
+    }
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "fanout shares immutable packet bytes and DD evidence"
+)]
+pub(crate) struct Delivery {
+    pub authority: Match,
+    pub packet: Arc<Packet>,
+    pub dd: Option<Arc<Dd>>,
+}
+
+pub(crate) struct Dd {
+    pub frame: u64,
+    pub qualified: Qualified,
+    pub proof: FrameProof,
+}
+
+struct Ingress {
+    source: Source,
+    packet: Packet,
+}
+
+struct LifecycleSender {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "shared shutdown and coalesced cleanup hint"
+    )]
+    fabric: Arc<Fabric>,
+    queue: Sender<Change>,
+}
+
+impl LifecycleSender {
+    fn retire(&self, change: Change) {
+        if let Err(TrySendError::Full(_)) = self.queue.try_send(change) {
+            self.request_sweep();
+        }
+    }
+
+    fn request_sweep(&self) {
+        if !self.fabric.dirty.swap(true, Ordering::AcqRel) {
+            // Already-full also wakes the driver. The dirty flag is separate
+            // from this hint, so cleanup cannot be dropped by congestion.
+            let _ = self.queue.try_send(Change::Sweep);
+        }
+    }
+}
+
+enum Change {
+    Install {
+        authority: Match,
+        out: Sender<Delivery>,
+    },
+    RetireSource(SourceKey),
+    RetireMatch {
+        source: SourceKey,
+        sink: usize,
+        id: NonZeroU64,
+    },
+    Sweep,
+}
+
+struct Installed {
+    authority: Match,
+    out: Sender<Delivery>,
+}
+
+struct Publication {
+    source: Source,
+    history: History,
+    matches: BTreeMap<usize, Installed>,
+}
+
+impl Publication {
+    fn new(source: Source) -> Self {
+        Self {
+            source,
+            history: History::default(),
+            matches: BTreeMap::new(),
+        }
+    }
+
+    fn retain_live_matches(&mut self) {
+        self.matches.retain(|_, route| route.authority.is_live());
+    }
+}
+
+pub(crate) struct Driver {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "closes this Fabric lifetime on driver drop"
+    )]
+    fabric: Arc<Fabric>,
+    packets: Receiver<Ingress>,
+    changes: Receiver<Change>,
+    sources: BTreeMap<SourceKey, Publication>,
+    sweep: Option<(Option<SourceKey>, SourceKey)>,
+}
+
+impl Driver {
+    fn change(&mut self, change: Change) {
+        match change {
+            Change::Install { authority, out } => self.install(authority, out),
+            Change::RetireSource(source) => {
+                self.sources.remove(&source);
+            }
+            Change::RetireMatch { source, sink, id } => {
+                if let Some(publication) = self.sources.get_mut(&source)
+                    && publication
+                        .matches
+                        .get(&sink)
+                        .is_some_and(|installed| installed.authority.id() == id)
+                {
+                    publication.matches.remove(&sink);
+                }
+            }
+            Change::Sweep => {}
+        }
+    }
+
+    fn install(&mut self, authority: Match, out: Sender<Delivery>) {
+        if authority.install_state() != InstallState::Pending {
+            return;
+        }
+        if !authority.lifetimes_live() {
+            authority.finish_install(InstallState::Refused);
+            return;
+        }
+        let source = &authority.0.source;
+        let publication = self
+            .sources
+            .entry(source.0.key)
+            .or_insert_with(|| Publication::new(source.clone()));
+        publication.retain_live_matches();
+        let key = authority.sink_key();
+        if publication.matches.len() >= MAX_BRANCHES || publication.matches.contains_key(&key) {
+            authority.finish_install(InstallState::Refused);
+        } else if authority.finish_install(InstallState::Installed) {
+            publication
+                .matches
+                .insert(key, Installed { authority, out });
+        }
+    }
+
+    fn sweep(&mut self) {
+        if self.sweep.is_none() && self.fabric.dirty.swap(false, Ordering::AcqRel) {
+            self.sweep = self.sources.last_key_value().map(|(&end, _)| (None, end));
+        }
+        for _ in 0..SWEEP_BATCH {
+            let Some((through, end)) = self.sweep else {
+                break;
+            };
+            let bounds = (
+                through.map_or(std::ops::Bound::Unbounded, Excluded),
+                Included(end),
+            );
+            let Some((&key, publication)) = self.sources.range_mut(bounds).next() else {
+                self.sweep = None;
+                break;
+            };
+            if publication.source.is_live() {
+                publication.retain_live_matches();
+            } else {
+                self.sources.remove(&key);
+            }
+            self.sweep = (key < end).then_some((Some(key), end));
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "each fanout shares one immutable image and DD snapshot"
+    )]
+    fn forward(&mut self, Ingress { source, packet }: Ingress, now: Instant) {
+        let header = packet.image.header();
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "the image carries the low 32 bits of the extended source position"
+        )]
+        let sequence = packet.position as u32;
+        if !source.is_live()
+            || header.profile != source.0.profile
+            || header.sequence != sequence
+            || now
+                .checked_duration_since(packet.arrival)
+                .is_none_or(|age| age >= MAX_AGE)
+        {
+            return;
+        }
+        let publication = self
+            .sources
+            .entry(source.0.key)
+            .or_insert_with(|| Publication::new(source));
+        publication.retain_live_matches();
+        let Ok(dd) = publication
+            .history
+            .observe(&packet, !publication.matches.is_empty())
+        else {
+            return;
+        };
+        if publication.matches.is_empty() {
+            return;
+        }
+        let packet = Arc::new(packet);
+        let dd = dd.map(Arc::new);
+        for route in publication.matches.values() {
+            // Fullness does not change source history or create retry work.
+            if route.authority.is_live() {
+                let _ = route.out.try_send(Delivery {
+                    authority: route.authority.clone(),
+                    packet: packet.clone(),
+                    dd: dd.clone(),
+                });
+            }
+        }
+    }
+}
+
+impl Service for Driver {
+    fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        for _ in 0..LIFECYCLE_BATCH {
+            let Ok(change) = self.changes.try_recv() else {
+                break;
+            };
+            self.change(change);
+        }
+        self.sweep();
+        for _ in 0..INGRESS_BATCH {
+            let Ok(ingress) = self.packets.try_recv() else {
+                break;
+            };
+            // Another worker may have enqueued this packet during this turn.
+            self.forward(ingress, Instant::now());
+        }
+        let lifecycle = pin!(self.changes.readable()).poll(cx);
+        let ingress = pin!(self.packets.readable()).poll(cx);
+        if self.sweep.is_some()
+            || self.fabric.dirty.load(Ordering::Acquire)
+            || lifecycle == Poll::Ready(true)
+            || ingress == Poll::Ready(true)
+        {
+            io.yield_after_tick(cx);
+        } else if lifecycle == Poll::Ready(false) && ingress == Poll::Ready(false) {
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.fabric.closed.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests;

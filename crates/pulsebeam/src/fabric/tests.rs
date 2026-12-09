@@ -1,0 +1,238 @@
+use std::task::{Wake, Waker};
+
+use pulsebeam_core::{
+    fabric::{Extension, ExtensionKind, Header},
+    identity::TrackKind,
+};
+use pulsebeam_runtime::rt::ManagedService;
+
+use crate::entity::ConnectionId;
+
+use super::*;
+
+fn grant() -> Grant {
+    let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "source");
+    Grant::new(ConnectionId::new(), publication)
+}
+
+fn packet(position: u32, raw: Option<&[u8]>) -> Packet {
+    let dd = raw.map(|value| Extension {
+        kind: ExtensionKind::DependencyDescriptor,
+        value,
+    });
+    Packet {
+        image: FabricPacket::new(
+            Header {
+                profile: Profile::H264,
+                marker: true,
+                sequence: position,
+                timestamp: 1000,
+            },
+            dd.as_slice(),
+            Box::from([0xff, 0x00, 0x17]),
+        )
+        .unwrap(),
+        position: u64::from(position),
+        arrival: Instant::now(),
+        sender_ntp: None,
+    }
+}
+
+fn turn(service: &mut ManagedService<Driver>) {
+    assert!(
+        pin!(service)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+}
+
+#[test]
+fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
+    let (control, driver) = channel();
+    let mut service = ManagedService::without_socket(driver);
+    let (slow_sink, mut slow) = control.subscriber();
+    let (fast_sink, mut fast) = control.subscriber();
+    let publisher = control.publisher(Profile::H264).unwrap();
+    let source = publisher.source();
+    control.try_install(&source, &slow_sink, grant()).unwrap();
+    control.try_install(&source, &fast_sink, grant()).unwrap();
+    publisher.publish(packet(1, None));
+    turn(&mut service);
+    {
+        let mut readable = pin!(slow.readable());
+        assert_eq!(
+            readable
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(true)
+        );
+    }
+    let shared = fast.try_receive().unwrap().packet;
+    let last = u32::try_from(SINK_RING.get() + 2).unwrap();
+    for position in 2..=last {
+        publisher.publish(packet(position, None));
+        turn(&mut service);
+        assert_eq!(
+            fast.try_receive().unwrap().packet.position,
+            u64::from(position)
+        );
+    }
+    assert!(Arc::ptr_eq(&slow.try_receive().unwrap().packet, &shared));
+    assert_eq!(shared.image.payload(), [0xff, 0x00, 0x17]);
+    for position in 2..last {
+        assert_eq!(
+            slow.try_receive().unwrap().packet.position,
+            u64::from(position)
+        );
+    }
+    assert!(slow.try_receive().is_none());
+
+    let (late_sink, mut late) = control.subscriber();
+    control.try_install(&source, &late_sink, grant()).unwrap();
+    publisher.publish(packet(last, None));
+    turn(&mut service);
+    assert!(slow.try_receive().is_none());
+    assert!(fast.try_receive().is_none());
+    assert!(late.try_receive().is_none());
+    publisher.publish(packet(last + 1, None));
+    turn(&mut service);
+    assert_eq!(
+        late.try_receive().unwrap().packet.position,
+        u64::from(last + 1)
+    );
+}
+
+#[test]
+fn duplicate_and_late_revocation_never_fence_the_successor() {
+    let (control, driver) = channel();
+    let mut service = ManagedService::without_socket(driver);
+    let publisher = control.publisher(Profile::H264).unwrap();
+    let source = publisher.source();
+    let (sink, mut subscriber) = control.subscriber();
+    let grant = grant();
+    let original = control.try_install(&source, &sink, grant.clone()).unwrap();
+    let duplicate = control.try_install(&source, &sink, grant.clone()).unwrap();
+    assert_eq!(original.install_state(), InstallState::Pending);
+    assert!(!original.is_live());
+    publisher.publish(packet(1, None));
+    turn(&mut service);
+    assert_eq!(original.install_state(), InstallState::Installed);
+    assert_eq!(duplicate.install_state(), InstallState::Refused);
+    let held = subscriber.try_receive().unwrap();
+    assert_eq!(held.authority.id(), original.id());
+    assert!(subscriber.try_receive().is_none());
+
+    // Enqueue a replacement first; the following old retirement record must
+    // not remove the new match that the driver has installed for the pair.
+    let replacement = control.try_install(&source, &sink, grant.clone()).unwrap();
+    original.revoke();
+    assert!(!held.authority.is_live());
+    publisher.publish(packet(2, None));
+    turn(&mut service);
+    assert!(replacement.is_live());
+    assert_ne!(replacement.id(), held.authority.id());
+    assert_eq!(
+        subscriber.try_receive().unwrap().authority.id(),
+        replacement.id()
+    );
+
+    drop(publisher);
+    assert!(!source.is_live());
+    assert!(!replacement.is_live());
+    assert!(control.try_install(&source, &sink, grant.clone()).is_none());
+    let successor = control.publisher(Profile::H264).unwrap();
+    assert_ne!(successor.source().0.key, source.0.key);
+    let pending = control
+        .try_install(&successor.source(), &sink, grant)
+        .unwrap();
+    drop(subscriber);
+    assert!(!sink.is_live());
+    turn(&mut service);
+    assert_eq!(pending.install_state(), InstallState::Refused);
+}
+
+#[test]
+fn lifecycle_full_refuses_installs_but_retires_the_source() {
+    let (control, mut driver) = channel();
+    let publisher = control.publisher(Profile::H264).unwrap();
+    let source = publisher.source();
+    let (sink, _subscriber) = control.subscriber();
+    let grant = grant();
+    let installed = control.try_install(&source, &sink, grant.clone()).unwrap();
+    let install = driver.changes.try_recv().unwrap();
+    driver.change(install);
+    assert!(installed.is_live());
+    for _ in 0..LIFECYCLE_RING.get() {
+        assert!(control.try_install(&source, &sink, grant.clone()).is_some());
+    }
+    assert!(control.try_install(&source, &sink, grant).is_none());
+    drop(publisher);
+    assert!(!installed.is_live());
+    assert!(driver.fabric.dirty.load(Ordering::Acquire));
+    driver.sweep();
+    assert!(driver.sources.is_empty());
+}
+
+#[test]
+fn one_delivery_wakes_a_parked_subscriber() {
+    struct Signal(AtomicBool);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let (control, driver) = channel();
+    let mut service = ManagedService::without_socket(driver);
+    let publisher = control.publisher(Profile::H264).unwrap();
+    let (sink, mut sub) = control.subscriber();
+    control
+        .try_install(&publisher.source(), &sink, grant())
+        .unwrap();
+    let signal = Arc::new(Signal(AtomicBool::new(false)));
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    {
+        let mut readable = pin!(sub.readable());
+        assert!(readable.as_mut().poll(&mut cx).is_pending());
+        publisher.publish(packet(1, None));
+        turn(&mut service);
+        assert!(signal.0.load(Ordering::Relaxed));
+        assert_eq!(readable.as_mut().poll(&mut cx), Poll::Ready(true));
+    }
+    assert_eq!(sub.try_receive().unwrap().packet.position, 1);
+}
+
+#[test]
+fn credible_late_dd_invalidates_held_evidence_without_rewinding() {
+    let (control, driver) = channel();
+    let mut service = ManagedService::without_socket(driver);
+    let publisher = control.publisher(Profile::H264).unwrap();
+    let (sink, mut sub) = control.subscriber();
+    control
+        .try_install(&publisher.source(), &sink, grant())
+        .unwrap();
+    publisher.publish(packet(100, Some(&[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0])));
+    turn(&mut service);
+    let held = sub.try_receive().unwrap().dd.unwrap();
+    assert_eq!(held.frame, 10);
+    assert_eq!(held.qualified.structure_sequence, 100);
+    publisher.publish(packet(98, Some(&[0xc0, 0, 10])));
+    publisher.publish(packet(97, None));
+    turn(&mut service);
+    assert!(!held.proof.is_contradicted());
+    assert!(sub.try_receive().is_none());
+
+    publisher.publish(packet(99, Some(&[0x80, 0, 10, 0x80, 0, 0x3b, 0x40, 0])));
+    turn(&mut service);
+    assert!(held.proof.is_contradicted());
+    assert!(sub.try_receive().is_none());
+    publisher.publish(packet(101, Some(&[0xc0, 0, 11])));
+    turn(&mut service);
+    let next = sub.try_receive().unwrap();
+    assert_eq!(next.packet.position, 101);
+    let dd = next.dd.unwrap();
+    assert_eq!(dd.frame, 11);
+    assert_eq!(dd.qualified.structure_sequence, 100);
+    assert!(!dd.proof.is_contradicted());
+}
