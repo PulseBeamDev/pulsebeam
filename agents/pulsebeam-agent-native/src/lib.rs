@@ -17,6 +17,7 @@
 pub use agent_core;
 pub use pulsebeam_core::net::AsyncHttpClient;
 pub mod ffi;
+mod lite_audio;
 pub mod media;
 mod native_actor;
 mod native_media;
