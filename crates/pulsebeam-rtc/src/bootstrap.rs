@@ -1,3 +1,7 @@
+mod control;
+
+pub use control::UdpRtpControlStream;
+
 use std::{net::SocketAddr, time::Instant};
 
 use is::{Candidate, IceCreds};
@@ -31,6 +35,7 @@ pub enum UdpRtpRole {
 }
 
 pub const CONTROL_MID: &str = "control";
+const CONTROL_CLOCK_RATE: u32 = 90_000;
 
 /// The agreed bidirectional control binding. Both ends install the same facts
 /// with opposite directions. Each pair is primary SSRC followed by RTX SSRC.
@@ -44,6 +49,13 @@ pub struct UdpRtpControl {
 }
 
 impl UdpRtpControl {
+    fn receive_and_send(self, role: UdpRtpRole) -> ([u32; 2], [u32; 2]) {
+        match role {
+            UdpRtpRole::Client => (self.edge, self.client),
+            UdpRtpRole::Edge => (self.client, self.edge),
+        }
+    }
+
     fn binding(self, [primary, repair]: [u32; 2], parameters: RtpCodecParameters) -> RtpBinding {
         RtpBinding {
             mid: CONTROL_MID.to_owned(),
@@ -146,7 +158,7 @@ impl UdpRtpBootstrap {
         }
         let parameters = RtpCodecParameters {
             name: CONTROL_CODEC.to_owned(),
-            clock_rate: 90_000,
+            clock_rate: CONTROL_CLOCK_RATE,
             channels: None,
             fmtp: Default::default(),
             feedback: ["ack ccfb".to_owned(), "nack".to_owned()].into(),
@@ -156,10 +168,7 @@ impl UdpRtpBootstrap {
             repair: true,
         });
         capabilities.extensions.insert(MID_EXTENSION.to_owned());
-        let (rx, tx) = match role {
-            UdpRtpRole::Client => (control.edge, control.client),
-            UdpRtpRole::Edge => (control.client, control.edge),
-        };
+        let (rx, tx) = control.receive_and_send(role);
         let mut connection = self.connect(peer, role, capabilities, at)?;
         connection
             .update_rtp(RtpConfigurationPatch {
