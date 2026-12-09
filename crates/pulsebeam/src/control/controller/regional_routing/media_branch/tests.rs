@@ -110,6 +110,7 @@ impl Fixture {
             incarnation: publisher.incarnation,
             sequence_anchor: source.sequence_anchor,
             offer_cut: None,
+            rtx: None,
             window,
         };
         let branch = Lease {

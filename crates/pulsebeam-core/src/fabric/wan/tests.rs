@@ -222,20 +222,39 @@ fn timing_revision_does_not_restore_the_retired_opus_budget_extension() {
 
 #[test]
 fn accepts_through_envelope_and_rejects_next_byte() {
-    let mut tuple = H264;
-    tuple[16] = 0x0b;
-    let window = Window::from_tuple(tuple, 0).unwrap();
-    const BASE: [u8; 12] = [0x80, 0x61, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 0x0b];
-    let cap = MAX_WAN_RTP_BYTES;
+    for (profile, cap) in [
+        (Profile::H264, MAX_WAN_RTP_BYTES),
+        (Profile::Data, MAX_WAN_RTP_BYTES - 2),
+    ] {
+        check_envelope(profile, cap);
+    }
+}
+
+fn check_envelope(profile: Profile, cap: usize) {
+    let window = Window::new(profile, 0x18000, 0, NonZeroU32::new(0x0506070b).unwrap(), 0).unwrap();
+    let base = [
+        0x80,
+        window.payload_types()[0],
+        0x80,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        0x0b,
+    ];
     for (len, seq_low) in [(cap - 1, 0), (cap, 1), (cap + 1, 2)] {
-        let mut image = BASE.to_vec();
+        let mut image = base.to_vec();
         image[3] = seq_low;
         image.resize(len, 0x61);
         if len > cap {
             assert_eq!(window.decode(&image), Err(WireError::Oversize));
             let header = Header {
                 sequence: 0x18002,
-                profile: Profile::H264,
+                profile,
                 marker: false,
                 timestamp: 0,
             };
@@ -248,6 +267,10 @@ fn accepts_through_envelope_and_rejects_next_byte() {
         } else {
             let (position, packet) = window.decode(&image).unwrap();
             assert_eq!(packet.wan_plaintext_len(), len);
+            assert_eq!(
+                Window::protected_len(&packet, None),
+                Ok(len + GCM_TAG_BYTES)
+            );
             let mut out = [0; MAX_WAN_RTP_BYTES];
             assert_eq!(window.write(position, &packet, &mut out), Ok(len));
             let repair_label = NonZeroU32::new(12).unwrap();

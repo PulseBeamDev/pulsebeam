@@ -193,6 +193,7 @@ impl Fixture {
             incarnation: source.publisher.incarnation,
             sequence_anchor: source.sequence_anchor,
             offer_cut: source.offer_cut,
+            rtx: None,
             window: Window::new(
                 Profile::H264,
                 source.window_start,

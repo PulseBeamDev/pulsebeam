@@ -403,13 +403,6 @@ fn wan_size(optional_len: usize, payload_len: usize) -> usize {
         .saturating_add(payload_len)
 }
 
-fn check_wan_size(optional_len: usize, payload_len: usize) -> Result<usize, WireError> {
-    let len = wan_size(optional_len, payload_len);
-    (len <= MAX_WAN_RTP_BYTES)
-        .then_some(len)
-        .ok_or(WireError::Oversize)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtensionWidth {
     One,

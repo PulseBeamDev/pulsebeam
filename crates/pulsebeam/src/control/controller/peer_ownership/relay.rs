@@ -114,7 +114,8 @@ pub(super) fn reconcile_wan_receives(
             {
                 return None;
             }
-            Some((source, canonical, addresses.clone(), may_stage))
+            let ordered = matches!(track, crate::track::Track::Data(data) if data.lane == crate::track::DataLane::Ordered);
+            Some((source, canonical, addresses.clone(), may_stage, ordered))
         }));
     }
     links.retain_wan_live_receives(
@@ -122,22 +123,24 @@ pub(super) fn reconcile_wan_receives(
         now,
         expires,
         |ack, canonical, children, regional, lineage| {
-            if let Some(index) = desired
-                .iter()
-                .position(|(source, selected, destinations, _)| {
-                    *selected == canonical
-                        && source.matches_ack(ack)
-                        && source.lineage == lineage
-                        && regional.is_none_or(|offered| {
-                            offered.origin == source.origin && offered.same_window(*source)
-                        })
-                        && children
-                            .iter()
-                            .map(|child| child.destination)
-                            .eq(destinations.iter().copied())
-                })
+            if let Some(index) =
+                desired
+                    .iter()
+                    .position(|(source, selected, destinations, _, ordered)| {
+                        *selected == canonical
+                            && source.matches_ack(ack)
+                            && ack.rtx.is_some() == *ordered
+                            && source.lineage == lineage
+                            && regional.is_none_or(|offered| {
+                                offered.origin == source.origin && offered.same_window(*source)
+                            })
+                            && children
+                                .iter()
+                                .map(|child| child.destination)
+                                .eq(destinations.iter().copied())
+                    })
             {
-                let (source, _, _, _) = desired.swap_remove(index);
+                let (source, _, _, _, _) = desired.swap_remove(index);
                 if canonical == peer
                     && regional_peer.is_none_or(|member| source.origin == Some(member))
                     && let Some(track) = actor
@@ -152,8 +155,8 @@ pub(super) fn reconcile_wan_receives(
             }
         },
     );
-    desired.retain(|(_, _, _, may_stage)| *may_stage);
-    for (source, canonical_ingress, addresses, _) in desired {
+    desired.retain(|(_, _, _, may_stage, _)| *may_stage);
+    for (source, canonical_ingress, addresses, _, ordered) in desired {
         let _ = actor.stage_peer_wan_live_receive(
             now,
             crate::control::link::wan::WanLiveReceiveSpec {
@@ -174,6 +177,7 @@ pub(super) fn reconcile_wan_receives(
                 regional: regional_peer.map(|member| (member, source)),
                 routed: false,
                 protected: false,
+                ordered,
                 expires,
                 timing: source.window_timing(),
             },

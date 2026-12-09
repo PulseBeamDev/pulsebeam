@@ -277,7 +277,11 @@ impl PublisherSends {
             ) else {
                 continue;
             };
-            if publisher == source.publisher {
+            let ordered = matches!(
+                actor.lifecycle.source_exact(source.room, source.publisher.publication),
+                Some(crate::track::Track::Data(data)) if data.lane == crate::track::DataLane::Ordered
+            );
+            if publisher == source.publisher && ack.rtx.is_some() == ordered {
                 desired.insert(ack.window.ssrc(), (Permit { send, shard }, expires));
             }
         }

@@ -20,7 +20,7 @@ use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 
 use super::{
     BorrowedPacket, ExtensionKind, FabricPacket, Form, Header, MAX_WAN_RTP_BYTES, Profile,
-    WireError, check_wan_size, wan_size,
+    WireError, wan_size,
 };
 
 mod window_bits;
@@ -34,6 +34,25 @@ pub const WINDOW_REVISION: u8 = 2;
 const RTX_PT_OFFSET: u8 = 8;
 const GCM_TAG_BYTES: usize = 16;
 const OMISSION_ID: u8 = 10;
+
+fn primary_budget(profile: Profile) -> usize {
+    // DATA has one managed envelope across lanes, including the RTX OSN.
+    match profile {
+        Profile::Data => MAX_WAN_RTP_BYTES - size_of::<u16>(),
+        _ => MAX_WAN_RTP_BYTES,
+    }
+}
+
+fn check_size(
+    profile: Profile,
+    optional_len: usize,
+    payload_len: usize,
+) -> Result<usize, WireError> {
+    let len = wan_size(optional_len, payload_len);
+    (len <= primary_budget(profile))
+        .then_some(len)
+        .ok_or(WireError::Oversize)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OmissionRun(NonZeroU8);
@@ -253,7 +272,7 @@ impl Window {
         bytes: &[u8],
         allow_omission: bool,
     ) -> Result<(u64, BorrowedPacket<'_>, Option<OmissionRun>), WireError> {
-        if bytes.len() > MAX_WAN_RTP_BYTES {
+        if bytes.len() > primary_budget(self.profile) {
             return Err(WireError::Oversize);
         }
         let [
@@ -341,7 +360,12 @@ impl Window {
             .as_ref()
             .len()
             .saturating_add(run.map_or(0, |run| run.element(packet.form).1));
-        Ok(check_wan_size(optional_len, packet.payload().len())?.saturating_add(GCM_TAG_BYTES))
+        Ok(check_size(
+            packet.header().profile,
+            optional_len,
+            packet.payload().len(),
+        )?
+        .saturating_add(GCM_TAG_BYTES))
     }
 
     pub fn accommodates_omission<P: AsRef<[u8]>, E: AsRef<[u8]>>(
@@ -354,7 +378,8 @@ impl Window {
         run.fits(self, position)
             && !optional.is_empty()
             && self.allows_form(packet.form)
-            && check_wan_size(
+            && check_size(
+                self.profile,
                 optional.len().saturating_add(run.element(packet.form).1),
                 packet.payload().len(),
             )
@@ -402,7 +427,7 @@ impl Window {
             return Err(WireError::ExtensionLayout);
         }
         let payload = packet.payload();
-        let len = check_wan_size(optional_len, payload.len())?;
+        let len = check_size(self.profile, optional_len, payload.len())?;
         let header_len = wan_size(optional_len, 0);
         let (rtp, payload_out) = output
             .get_mut(..len)

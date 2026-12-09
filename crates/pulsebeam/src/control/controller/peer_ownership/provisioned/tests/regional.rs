@@ -391,6 +391,7 @@ async fn send_data(
         regional: None,
         routed: false,
         protected: false,
+        ordered: false,
         expires: deadline,
         timing: None,
     };

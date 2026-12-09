@@ -566,6 +566,7 @@ impl Input<()> {
                 regional: Some((hop.upstream.link.member, source)),
                 routed: true,
                 protected: true,
+                ordered: false,
                 expires: permit.expires,
                 timing: source.window_timing(),
             },
@@ -577,6 +578,7 @@ impl Input<()> {
             sequence_anchor: source.sequence_anchor,
             offer_cut: source.offer_cut,
             window,
+            rtx: None,
         };
         Some(Self::new(permit, hop, ack, (), now))
     }
@@ -591,7 +593,7 @@ impl Input<()> {
         let peer = self.hop.upstream.network;
         let window = self.ack.window;
         links
-            .retain_routed_wan_receive(peer, window, addresses, expires, now)
+            .retain_routed_wan_receive(peer, window, addresses, false, expires, now)
             .then(|| links.routed_wan_ack(peer, window, now) == Some(self.ack))
     }
 

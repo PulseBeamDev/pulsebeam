@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{
+    collections::BTreeSet,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use pulsebeam_core::fabric::{
     Profile,
@@ -24,6 +27,7 @@ pub(in crate::control) struct WanLiveRouteAck {
     pub sequence_anchor: u64,
     pub offer_cut: Option<NonZeroU64>,
     pub window: Window,
+    pub rtx: Option<NonZeroU32>,
 }
 
 /// Wire form shared by WAN ownership exchanges and routed branch leases.
@@ -39,6 +43,8 @@ pub(in crate::control) struct WireWanLiveRouteAck {
     offer_cut: Option<NonZeroU64>,
     extensions: u16,
     window: [u8; WINDOW_TUPLE_BYTES],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rtx: Option<NonZeroU32>,
 }
 
 impl From<WanLiveRouteAck> for WireWanLiveRouteAck {
@@ -52,6 +58,7 @@ impl From<WanLiveRouteAck> for WireWanLiveRouteAck {
             offer_cut: ack.offer_cut,
             extensions: ack.window.emission(),
             window: ack.window.to_tuple(),
+            rtx: ack.rtx,
         }
     }
 }
@@ -59,6 +66,12 @@ impl From<WanLiveRouteAck> for WireWanLiveRouteAck {
 impl WireWanLiveRouteAck {
     pub(in crate::control) fn decode(self) -> Option<WanLiveRouteAck> {
         let window = Window::from_tuple(self.window, self.extensions).ok()?;
+        if self
+            .rtx
+            .is_some_and(|alias| alias == window.ssrc() || window.profile() != Profile::Data)
+        {
+            return None;
+        }
         Some(WanLiveRouteAck {
             room: ProjectRoomKey {
                 project: self.project,
@@ -69,6 +82,7 @@ impl WireWanLiveRouteAck {
             sequence_anchor: self.sequence_anchor,
             offer_cut: self.offer_cut,
             window,
+            rtx: self.rtx,
         })
     }
 }
@@ -84,7 +98,8 @@ pub(in crate::control) fn decode_wan(
         .into_iter()
         .map(|wire| {
             let ack = wire.decode()?;
-            keys.insert(ack.window.ssrc()).then_some(ack)
+            (keys.insert(ack.window.ssrc()) && ack.rtx.is_none_or(|alias| keys.insert(alias)))
+                .then_some(ack)
         })
         .collect()
 }
@@ -92,6 +107,42 @@ pub(in crate::control) fn decode_wan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_alias_cannot_overlap_a_primary_or_another_alias() {
+        let window =
+            |label| Window::new(Profile::Data, 0, 0, NonZeroU32::new(label).unwrap(), 0).unwrap();
+        let ack = WanLiveRouteAck {
+            room: ProjectRoomKey {
+                project: ProjectId::from_bytes([1; 16]),
+                room: RoomId::new("fabric").unwrap(),
+            },
+            publication: crate::entity::ConnectionId::from_bytes([7; 16])
+                .fixture_publication(TrackKind::Data, "data"),
+            incarnation: NonZeroU64::MIN,
+            sequence_anchor: 0,
+            offer_cut: None,
+            window: window(1),
+            rtx: NonZeroU32::new(2),
+        };
+        assert_eq!(WireWanLiveRouteAck::from(ack).decode(), Some(ack));
+        for (label, alias) in [(2, None), (3, ack.rtx)] {
+            let other = WanLiveRouteAck {
+                window: window(label),
+                rtx: alias,
+                ..ack
+            };
+            assert!(decode_wan(Box::new([ack.into(), other.into()])).is_none());
+        }
+        assert!(
+            WireWanLiveRouteAck::from(WanLiveRouteAck {
+                rtx: Some(ack.window.ssrc()),
+                ..ack
+            })
+            .decode()
+            .is_none()
+        );
+    }
 
     #[test]
     fn wan_live_ack_pins_the_window_separately_from_the_source_anchor() {
@@ -108,6 +159,7 @@ mod tests {
             incarnation: NonZeroU64::MIN,
             sequence_anchor: 0x17fff,
             offer_cut: None,
+            rtx: None,
             window: Window::new(
                 Profile::H264,
                 0x18000,
@@ -132,6 +184,9 @@ mod tests {
             Some(&[ack][..])
         );
         assert!(decode_wan(Box::new([ack.into(), ack.into()])).is_none());
+        let mut invalid = WireWanLiveRouteAck::from(ack);
+        invalid.rtx = NonZeroU32::new(1);
+        assert!(invalid.decode().is_none());
         for revision in [0, 2] {
             let mut invalid = WireWanLiveRouteAck::from(ack);
             invalid.window[2] = revision;

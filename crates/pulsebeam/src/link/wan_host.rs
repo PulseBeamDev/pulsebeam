@@ -8,7 +8,10 @@ use std::{
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
 };
 
-use pulsebeam_core::fabric::wan::{OmissionRun, Window};
+use pulsebeam_core::{
+    fabric::wan::{OmissionRun, Window},
+    rtp_serial::nack::{NackSchedule, Timing},
+};
 use pulsebeam_link::{
     LinkTime, LinkTx, NetworkId, ReceiveTime,
     wan::{
@@ -122,6 +125,39 @@ struct LiveReceive {
     activity: Option<ReceiveActivity>,
     timing: Option<crate::route::fabric::WindowTiming>,
     destinations: Vec<Destination>,
+    repair: Option<ReceiveRepair>,
+}
+
+struct ReceiveRepair {
+    alias: NonZeroU32,
+    highest: Option<u64>,
+    schedule: NackSchedule,
+}
+
+impl ReceiveRepair {
+    fn new(alias: NonZeroU32) -> Self {
+        Self {
+            alias,
+            highest: None,
+            schedule: NackSchedule::new(Timing {
+                reorder: std::time::Duration::from_millis(12),
+                retry: std::time::Duration::from_millis(60),
+                attempts: 4,
+            }),
+        }
+    }
+
+    fn observe(&mut self, now: std::time::Instant, position: u64, expires: std::time::Instant) {
+        let expires = now
+            .checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+            .map_or(expires, |limit| expires.min(limit));
+        self.schedule
+            .observe(self.highest, position, now, Some(expires));
+        self.highest = Some(
+            self.highest
+                .map_or(position, |highest| highest.max(position)),
+        );
+    }
 }
 
 impl LiveReceive {
@@ -306,6 +342,7 @@ impl WanHost {
             activity,
             timing: timing.filter(|point| point.position == first.sequence_anchor),
             destinations,
+            repair: None,
         })
     }
 
@@ -632,8 +669,36 @@ impl WanHost {
             };
             self.receive_datagram(now, binding, &bytes, observed, ecn)?;
         }
+        self.send_pending_nacks(now);
         self.drain_media(now);
         Ok(())
+    }
+
+    fn send_pending_nacks(&mut self, now: Instant) {
+        let now = now.into_std();
+        let socket = &mut self.socket;
+        for (ticket, pair) in self
+            .receives
+            .values_mut()
+            .filter_map(|route| {
+                if now >= route.expires()
+                    || route
+                        .destinations
+                        .iter()
+                        .all(|destination| !destination.tx.is_live())
+                {
+                    return None;
+                }
+                Some((route.window, route.repair.as_mut()?.schedule.poll(now)?))
+            })
+            .take(RECEIVE_BUDGET)
+        {
+            let _ = self
+                .driver
+                .send_nack(now, ticket, pair, &mut |destination, bytes| {
+                    send(socket, destination, bytes)
+                });
+        }
     }
 
     fn receive_datagram(
@@ -755,6 +820,11 @@ impl WanHost {
             .chain(self.pending.values().map(Pending::expires))
             .chain(self.egress.next_deadline())
             .chain(self.receives.values().map(LiveReceive::expires))
+            .chain(
+                self.receives
+                    .values()
+                    .filter_map(|route| route.repair.as_ref()?.schedule.next_deadline()),
+            )
             .chain(self.warm.values().map(warm::Active::expires))
             .chain(
                 self.repairs
@@ -883,6 +953,9 @@ impl WanHost {
                         image.position,
                         image.packet.header().timestamp,
                     );
+                }
+                if let Some(repair) = &mut route.repair {
+                    repair.observe(now.into_std(), image.position, image.expires);
                 }
                 let mut frame: crate::route::fabric::NetworkPacket = image.into();
                 frame.omitted = omitted;

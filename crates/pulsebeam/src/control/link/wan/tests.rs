@@ -174,6 +174,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         regional: None,
         routed: false,
         protected: false,
+        ordered: true,
         expires: now + Duration::from_secs(2),
         timing: None,
     };
@@ -244,6 +245,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .await
     .unwrap();
+    let alias = offers[0].rtx.expect("Ordered alias");
+    assert_ne!(alias, live_window.ssrc());
     assert_eq!(
         offers.as_ref(),
         &[WanLiveRouteAck {
@@ -252,6 +255,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             incarnation: child.incarnation,
             sequence_anchor: 0,
             offer_cut: None,
+            rtx: Some(alias),
             window: live_window
         }]
     );
@@ -491,6 +495,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .unwrap();
     let relay_ack = WanLiveRouteAck {
         window: relay_window,
+        rtx: NonZeroU32::new(91),
         ..ack
     };
     let now = Instant::now();
@@ -583,10 +588,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .await
     .unwrap();
+    let routed_alias = routed_ack.rtx.expect("routed Ordered alias");
+    assert_ne!(routed_alias, routed_window.ssrc());
+    assert_ne!(routed_alias, alias);
     assert_eq!(
         routed_ack,
         WanLiveRouteAck {
             window: routed_window,
+            rtx: Some(routed_alias),
             ..ack
         }
     );

@@ -36,6 +36,7 @@ pub(in crate::control) struct WanLiveReceiveSpec {
     pub regional: Option<(Member, WanSourceWindow)>,
     pub routed: bool,
     pub protected: bool,
+    pub ordered: bool,
     pub expires: Instant,
     pub timing: Option<crate::route::fabric::WindowTiming>,
 }
@@ -254,6 +255,7 @@ impl Links {
                 sequence_anchor: source.sequence_anchor,
                 offer_cut: source.offer_cut,
                 window,
+                rtx: None,
             },
             warming,
         ))
@@ -487,6 +489,7 @@ impl Links {
             || renewable != live.routed
             || (live.routed && live.lineage.is_none())
             || !live.children.contains(&input)
+            || ack.rtx.is_some() != live.ack.rtx.is_some()
             || ack.room != live.ack.room
             || ack.publication != input.publication
             || ack.incarnation != input.incarnation
@@ -653,6 +656,7 @@ impl Links {
             || live.addresses.len() > crate::route::fabric::local::MAX_BRANCHES
             || !self.is_wan_peer(spec.canonical_ingress)
             || (spec.protected && !(spec.routed && spec.regional.is_some()))
+            || (spec.ordered && live.emission.profile() != fabric::Profile::Data)
         {
             return Err(BindError::Closed);
         }
@@ -689,6 +693,7 @@ impl Links {
             return Err(BindError::Closed);
         }
         let ssrc = peer.allocate_label()?;
+        let rtx = spec.ordered.then(|| peer.allocate_label()).transpose()?;
         let window = Window::new(
             live.emission.profile(),
             spec.start,
@@ -753,6 +758,7 @@ impl Links {
             deadline: deadline.clone(),
             timing: spec.timing,
             activity: regional.as_ref().map(|receive| receive.activity.clone()),
+            rtx,
             children,
             report,
         }) {
@@ -766,6 +772,7 @@ impl Links {
             sequence_anchor: live.sequence_anchor,
             offer_cut: spec.offer_cut,
             window,
+            rtx,
         };
         peer.receives.insert(
             ssrc,
@@ -945,6 +952,7 @@ impl Links {
         peer: NetworkId,
         window: Window,
         addresses: &[NodeRouteAddress],
+        ordered: bool,
         expires: Instant,
         now: Instant,
     ) -> bool {
@@ -957,6 +965,7 @@ impl Links {
                     && receive.bindings.iter().all(|(_, tx)| tx.is_live())
                     && receive.live.as_ref().is_some_and(|live| {
                         live.routed
+                            && live.ack.rtx.is_some() == ordered
                             && receive.bindings.len() == live.children.len()
                             && live
                                 .children

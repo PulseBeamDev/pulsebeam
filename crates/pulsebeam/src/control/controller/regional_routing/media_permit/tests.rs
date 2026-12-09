@@ -326,6 +326,7 @@ fn check_branch(
         incarnation: source.publisher.incarnation,
         sequence_anchor: source.sequence_anchor,
         offer_cut: None,
+        rtx: None,
         window: Window::new(
             source.publisher.emission.profile(),
             source.window_start,

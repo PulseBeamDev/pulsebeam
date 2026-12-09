@@ -620,6 +620,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             deadline: None,
             timing: None,
             activity: Some(activity.clone()),
+            rtx: None,
             children: vec![ChildInstall {
                 child,
                 tx: tx.clone(),
@@ -818,6 +819,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
             deadline: None,
             timing: None,
             activity: None,
+            rtx: None,
             children: vec![ChildInstall {
                 child: next_child,
                 tx,
@@ -932,6 +934,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
             deadline: None,
             timing: None,
             activity: None,
+            rtx: None,
             children: vec![ChildInstall { child, tx, receipt }],
             report,
         },
@@ -1106,6 +1109,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
             deadline: None,
             timing: None,
             activity: None,
+            rtx: None,
             children: vec![ChildInstall {
                 child: parent,
                 tx: live_tx.clone(),

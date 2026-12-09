@@ -100,6 +100,7 @@ pub(crate) enum ReceiveCommand {
         deadline: Option<wan::LiveDeadline>,
         timing: Option<crate::route::fabric::WindowTiming>,
         activity: Option<ReceiveActivity>,
+        rtx: Option<NonZeroU32>,
         children: Vec<ChildInstall<LiveNetworkChild>>,
         report: Report,
     },
@@ -311,6 +312,7 @@ impl WanHost {
                 deadline,
                 timing,
                 activity,
+                rtx,
                 children,
                 report,
             } => {
@@ -322,7 +324,10 @@ impl WanHost {
                     .unzip();
                 let result = self
                     .stage_live_receive(now, expires, deadline, timing, destinations, activity)
-                    .map(|route| Route::Live(Box::new(route), receipts));
+                    .map(|mut route| {
+                        route.repair = rtx.map(super::ReceiveRepair::new);
+                        Route::Live(Box::new(route), receipts)
+                    });
                 (result, report)
             }
             ReceiveCommand::Repair {
@@ -422,8 +427,20 @@ impl WanHost {
         let result = if acknowledged && live {
             self.driver
                 .activate(now.into_std(), ticket, ticket.descriptor(), ticket.spec())
-                .map(|()| ticket.descriptor())
                 .map_err(Error::from)
+                .and_then(|()| {
+                    if let Route::Live(route, _) = &route
+                        && let Some(repair) = &route.repair
+                    {
+                        self.driver.install_rtx(
+                            now.into_std(),
+                            ticket,
+                            repair.alias,
+                            ticket.descriptor().payload_types(),
+                        )?;
+                    }
+                    Ok(ticket.descriptor())
+                })
         } else {
             Err(Error::Binding)
         };
