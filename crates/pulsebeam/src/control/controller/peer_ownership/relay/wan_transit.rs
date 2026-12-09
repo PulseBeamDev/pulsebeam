@@ -33,6 +33,7 @@ impl Advertisement {
     pub(in crate::control) fn same_source(&self, other: &Self) -> bool {
         self.source.same_window(other.source)
             && self.source.origin == other.source.origin
+            && self.source.lineage == other.source.lineage
             && self.endpoint == other.endpoint
             && self.upstream == other.upstream
             && self.upstream_cut == other.upstream_cut

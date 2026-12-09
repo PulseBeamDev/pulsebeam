@@ -387,6 +387,7 @@ async fn send_data(
         start,
         forms: 0,
         offer_cut: None,
+        lineage: None,
         regional: None,
         routed: false,
         protected: false,
@@ -425,6 +426,7 @@ async fn send_data(
         timing: None,
         ladder: None,
         origin: None,
+        lineage: None,
         offer_cut: None,
     };
     // The receiver's lease does not order the sender's socket task.

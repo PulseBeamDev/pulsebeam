@@ -1078,13 +1078,15 @@ impl Association {
                     )
                     .is_some_and(|(_, current)| current == source.publisher)
         });
-        if self.mesh_outbound.is_some()
-            && let Some(mesh) = &actor.regional_mesh
-        {
-            let (origin, _) = mesh.identity();
-            for source in &mut wan_sources {
-                source.origin = Some(origin);
-            }
+        let origin = self
+            .mesh_outbound
+            .as_ref()
+            .and(actor.regional_mesh.as_ref())
+            .map(|mesh| mesh.identity().0);
+        let lineage = super::relay::wan_source::Lineage::root(trust.issuer().node);
+        for source in &mut wan_sources {
+            source.origin = origin;
+            source.lineage = Some(lineage);
         }
         let mut wan_sources = super::relay::wan_source::plan_windows(
             wan_sources,
@@ -1092,14 +1094,12 @@ impl Association {
             super::relay::LIMIT,
         )
         .into_vec();
-        if self.mesh_outbound.is_some() {
-            wan_sources.retain_mut(|source| {
-                if source.offer_cut.is_none() {
-                    source.offer_cut = self.next_offer_cut();
-                }
-                source.offer_cut.is_some()
-            });
-        }
+        wan_sources.retain_mut(|source| {
+            if source.offer_cut.is_none() {
+                source.offer_cut = self.next_offer_cut();
+            }
+            source.offer_cut.is_some()
+        });
         let mut snapshot = snapshot.into_vec();
         for advertisement in self
             .transit_advertisements
@@ -1745,7 +1745,14 @@ impl Association {
                             )
                             .is_ok()
                     {
-                        let wan = image.wan;
+                        let mut wan = image.wan;
+                        let mut sources = wan.sources.into_vec();
+                        sources.retain(|source| {
+                            actor.receipt_trust.as_ref().is_some_and(|trust| {
+                                source.admits_provisioned_receive(remote.0, trust.issuer().node)
+                            })
+                        });
+                        wan.sources = sources.into_boxed_slice();
                         if let Some(links) = &mut actor.links
                             && links.accept_wan_retirements(self.network, &wan.retired)
                         {
@@ -2219,6 +2226,9 @@ impl ControllerActor {
         if !is_router && !peers.iter().any(|peer| peer.relay_from.is_some()) {
             return;
         }
+        let Some(local) = self.receipt_trust.as_ref().map(|trust| trust.issuer().node) else {
+            return;
+        };
         let mut desired = HashSet::new();
         if let Some(links) = &mut self.links {
             links.reap();
@@ -2260,6 +2270,13 @@ impl ControllerActor {
                     if advertisements.len() >= super::relay::LIMIT {
                         break;
                     }
+                    let Some(lineage) = source
+                        .lineage
+                        .and_then(|path| path.extend(local))
+                        .filter(|path| path.can_send_to(child_member.node))
+                    else {
+                        continue;
+                    };
                     if regional {
                         let Some(path) = source
                             .origin
@@ -2269,7 +2286,6 @@ impl ControllerActor {
                         };
                         if !is_router
                             || !authority
-                            || source.offer_cut.is_none()
                             || path.first() != Some(&parent.mesh_member())
                             || path.contains(&child_member)
                         {
@@ -2296,29 +2312,31 @@ impl ControllerActor {
                     else {
                         continue;
                     };
+                    if advertisements
+                        .iter()
+                        .any(|old| old.source.same_window(source))
+                    {
+                        continue;
+                    }
                     let mut ad = wan_transit::Advertisement {
-                        source,
+                        source: WanSourceWindow {
+                            lineage: Some(lineage),
+                            offer_cut: None,
+                            ..source
+                        },
                         endpoint: (*key, fact.clone()),
                         upstream: network,
                         upstream_cut: source.offer_cut,
                         expires: *deadline,
                     };
-                    if regional {
-                        if advertisements
-                            .iter()
-                            .any(|previous| previous.source.same_window(source))
-                        {
-                            continue;
-                        }
-                        ad.source.offer_cut = outbound
-                            .transit_advertisements
-                            .iter()
-                            .find(|old| now < old.expires && old.same_source(&ad))
-                            .and_then(|old| old.source.offer_cut)
-                            .or_else(|| outbound.next_offer_cut());
-                        if ad.source.offer_cut.is_none() {
-                            continue;
-                        }
+                    ad.source.offer_cut = outbound
+                        .transit_advertisements
+                        .iter()
+                        .find(|old| now < old.expires && old.same_source(&ad))
+                        .and_then(|old| old.source.offer_cut)
+                        .or_else(|| outbound.next_offer_cut());
+                    if ad.source.offer_cut.is_none() {
+                        continue;
                     }
                     let demanded = !regional
                         || (outbound.has_live_view(now)

@@ -1,9 +1,12 @@
 use std::num::NonZeroU64;
 
 use pulsebeam_clock::domain::{Projection, Provenance, Quality};
-use pulsebeam_core::fabric::{
-    MAJOR, Profile, REGISTRY_REVISION,
-    wan::{WINDOW_SPAN, Window},
+use pulsebeam_core::{
+    fabric::{
+        MAJOR, MAX_HOPS, Profile, REGISTRY_REVISION,
+        wan::{WINDOW_SPAN, Window},
+    },
+    identity::NodeId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +40,7 @@ pub(in crate::control) fn plan_windows(
             .find(|&source| {
                 source.room == candidate.room
                     && source.origin == candidate.origin
+                    && source.lineage == candidate.lineage
                     && source.publisher == candidate.publisher
                     && source.window_start == candidate.window_start
             })
@@ -135,6 +139,48 @@ impl WanTimingPoint {
     }
 }
 
+const MAX_WAN_LEGS: usize = MAX_HOPS as usize;
+
+/// Ordered emitting nodes for an exact provisioned offer. An offer for the
+/// final allowed leg can terminate at its receiver but cannot be re-exported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::control) struct Lineage {
+    nodes: [NodeId; MAX_WAN_LEGS],
+    len: usize,
+}
+
+impl Lineage {
+    pub(in crate::control) fn root(node: NodeId) -> Self {
+        Self {
+            nodes: [node; MAX_WAN_LEGS],
+            len: 1,
+        }
+    }
+
+    fn decode(nodes: &[NodeId]) -> Option<Self> {
+        let (root, rest) = nodes.split_first()?;
+        rest.iter()
+            .try_fold(Self::root(*root), |path, node| path.extend(*node))
+    }
+
+    fn nodes(&self) -> &[NodeId] {
+        self.nodes.get(..self.len).unwrap_or_default()
+    }
+
+    pub(in crate::control) fn extend(mut self, node: NodeId) -> Option<Self> {
+        if !self.can_send_to(node) {
+            return None;
+        }
+        *self.nodes.get_mut(self.len)? = node;
+        self.len = self.len.saturating_add(1);
+        Some(self)
+    }
+
+    pub(in crate::control) fn can_send_to(&self, destination: NodeId) -> bool {
+        !self.nodes().contains(&destination)
+    }
+}
+
 /// One publisher-owned position window, before the receiver allocates its SSRC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::control) struct WanSourceWindow {
@@ -146,6 +192,7 @@ pub(in crate::control) struct WanSourceWindow {
     pub ladder: Option<MeasuredTargetLadder>,
     // Routing provenance, not the owner or signer of the publication.
     pub origin: Option<Member>,
+    pub lineage: Option<Lineage>,
     pub offer_cut: Option<NonZeroU64>,
 }
 
@@ -163,8 +210,24 @@ impl WanSourceWindow {
             timing: None,
             ladder: None,
             origin: None,
+            lineage: None,
             offer_cut: None,
         }
+    }
+
+    pub(in crate::control) fn admits_provisioned_receive(
+        self,
+        sender: NodeId,
+        receiver: NodeId,
+    ) -> bool {
+        self.offer_cut.is_some()
+            && self.lineage.is_some_and(|path| {
+                path.nodes().last() == Some(&sender)
+                    && path.can_send_to(receiver)
+                    && self
+                        .origin
+                        .is_none_or(|origin| path.nodes().first() == Some(&origin.node))
+            })
     }
 
     pub(in crate::control) fn with_projection(mut self, projection: Option<Projection>) -> Self {
@@ -344,6 +407,8 @@ pub(in crate::control) struct WireWanSourceWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<Member>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    lineage: Option<Box<[NodeId]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     offer_cut: Option<NonZeroU64>,
 }
 
@@ -364,6 +429,7 @@ impl From<WanSourceWindow> for WireWanSourceWindow {
             timing: source.timing,
             ladder: source.ladder,
             origin: source.origin,
+            lineage: source.lineage.map(|path| path.nodes().into()),
             offer_cut: source.offer_cut,
         }
     }
@@ -395,6 +461,10 @@ impl WireWanSourceWindow {
             sequence_anchor: self.sequence_anchor,
             window_start: self.window_start,
             origin: self.origin,
+            lineage: match self.lineage {
+                Some(nodes) => Some(Lineage::decode(&nodes)?),
+                None => None,
+            },
             offer_cut: self.offer_cut,
             ladder: None,
             timing: self.timing.filter(|point| {

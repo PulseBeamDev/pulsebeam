@@ -645,6 +645,7 @@ fn receive(
             start: source.window_start,
             forms: source.forms(),
             offer_cut: None,
+            lineage: None,
             regional: Some((upstream.link.member, source)),
             routed: true,
             protected: false,

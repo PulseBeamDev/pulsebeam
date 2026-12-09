@@ -167,6 +167,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         start,
         forms: 0,
         offer_cut: None,
+        lineage: None,
         regional: None,
         routed: false,
         protected: false,
@@ -296,6 +297,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         timing: None,
         ladder: None,
         origin: None,
+        lineage: None,
         offer_cut: None,
     };
     let ack = offers[0];
@@ -525,13 +527,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!links.accept_wan_retirements(sender_peer, &retired_label));
     assert!(relay_tx.is_live());
     let renewed = deadline + Duration::from_secs(3);
-    links.retain_wan_live_receives(peer, now, renewed, |current, _, _, _| current == ack);
+    links.retain_wan_live_receives(peer, now, renewed, |current, _, _, _, _| current == ack);
     assert_eq!(
         links.wan[&peer].receives[&live_window.ssrc()].expires(),
         renewed
     );
     assert!(live_cutoff.is_live());
-    links.retain_wan_live_receives(peer, now, renewed, |current, ingress, children, _| {
+    links.retain_wan_live_receives(peer, now, renewed, |current, ingress, children, _, _| {
         assert_eq!(current, ack);
         assert_eq!(ingress, peer);
         assert_eq!(children, [child]);

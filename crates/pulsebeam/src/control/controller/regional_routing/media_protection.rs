@@ -562,6 +562,7 @@ impl Input<()> {
                 start: source.window_start,
                 forms: source.forms(),
                 offer_cut: source.offer_cut,
+                lineage: None,
                 regional: Some((hop.upstream.link.member, source)),
                 routed: true,
                 protected: true,

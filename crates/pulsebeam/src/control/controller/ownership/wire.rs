@@ -734,8 +734,15 @@ mod tests {
             node: pulsebeam_core::identity::NodeId::new(),
             generation: NonZeroU64::MIN,
         };
+        let sender = pulsebeam_core::identity::NodeId::new();
+        let receiver = pulsebeam_core::identity::NodeId::new();
+        let lineage = relay::wan_source::Lineage::root(origin.node)
+            .extend(sender)
+            .unwrap();
         let timed = WanSourceWindow {
             origin: Some(origin),
+            lineage: Some(lineage),
+            offer_cut: Some(NonZeroU64::MIN),
             ..source
         }
         .with_projection(Some(Projection {
@@ -776,9 +783,20 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(decode_wan(&image).unwrap().wan.sources, timed_windows);
+        let decoded = decode_wan(&image).unwrap().wan.sources;
+        assert_eq!(decoded, timed_windows);
+        assert!(decoded[0].admits_provisioned_receive(sender, receiver));
+        assert!(!decoded[0].admits_provisioned_receive(sender, origin.node));
+        assert!(!decoded[0].admits_provisioned_receive(origin.node, receiver));
+        assert!(!source.admits_provisioned_receive(sender, receiver));
+        let too_long = (0..pulsebeam_core::fabric::MAX_HOPS)
+            .try_fold(relay::wan_source::Lineage::root(sender), |path, _| {
+                path.extend(pulsebeam_core::identity::NodeId::new())
+            });
+        assert!(too_long.is_none());
         let advanced = WanSourceWindow {
             origin: Some(origin),
+            lineage: Some(lineage),
             ..WanSourceWindow::from_sample(source.room, publisher, source.sequence_anchor + 1)
         };
         let updated = plan_windows(vec![advanced], &timed_windows, 3);

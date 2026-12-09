@@ -7,7 +7,8 @@ use super::*;
 use crate::{
     cluster::mesh::Member,
     control::controller::peer_ownership::relay::{
-        fabric::WanLiveRouteAck, wan_source::WanSourceWindow,
+        fabric::WanLiveRouteAck,
+        wan_source::{Lineage, WanSourceWindow},
     },
     link::wan_host::{self, ChildInstall, Commands, ReceiveCommand},
     route::fabric::{
@@ -31,6 +32,7 @@ pub(in crate::control) struct WanLiveReceiveSpec {
     pub start: u64,
     pub forms: u8,
     pub offer_cut: Option<NonZeroU64>,
+    pub lineage: Option<Lineage>,
     pub regional: Option<(Member, WanSourceWindow)>,
     pub routed: bool,
     pub protected: bool,
@@ -92,6 +94,7 @@ struct LiveAdvertisement {
     ack: WanLiveRouteAck,
     canonical_ingress: NetworkId,
     children: Vec<LiveNetworkChild>,
+    lineage: Option<Lineage>,
     regional: Option<RegionalReceive>,
     routed: bool,
     protected: bool,
@@ -379,6 +382,7 @@ impl Links {
                     || receive.pending.is_some()
                     || now >= receive.expires()
                     || !source.matches_ack(live.ack)
+                    || source.lineage != live.lineage
                 {
                     return None;
                 }
@@ -709,6 +713,7 @@ impl Links {
                     ack,
                     canonical_ingress: spec.canonical_ingress,
                     children: live_children,
+                    lineage: spec.lineage,
                     regional,
                     routed: spec.routed,
                     protected: spec.protected,
@@ -828,6 +833,7 @@ impl Links {
             NetworkId,
             &[LiveNetworkChild],
             Option<WanSourceWindow>,
+            Option<Lineage>,
         ) -> bool,
     ) {
         let Some(peer) = self.wan.get_mut(&peer) else {
@@ -848,6 +854,7 @@ impl Links {
                     live.canonical_ingress,
                     &live.children,
                     live.regional.as_ref().map(|regional| regional.source),
+                    live.lineage,
                 )
                 && if receive.pending.is_some() {
                     expires >= receive.expires()

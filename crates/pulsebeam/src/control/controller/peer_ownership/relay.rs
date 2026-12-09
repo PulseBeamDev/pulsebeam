@@ -117,35 +117,41 @@ pub(super) fn reconcile_wan_receives(
             Some((source, canonical, addresses.clone(), may_stage))
         }));
     }
-    links.retain_wan_live_receives(peer, now, expires, |ack, canonical, children, regional| {
-        if let Some(index) = desired
-            .iter()
-            .position(|(source, selected, destinations, _)| {
-                *selected == canonical
-                    && source.matches_ack(ack)
-                    && regional.is_none_or(|offered| {
-                        offered.origin == source.origin && offered.same_window(*source)
-                    })
-                    && children
-                        .iter()
-                        .map(|child| child.destination)
-                        .eq(destinations.iter().copied())
-            })
-        {
-            let (source, _, _, _) = desired.swap_remove(index);
-            if canonical == peer
-                && regional_peer.is_none_or(|member| source.origin == Some(member))
-                && let Some(track) = actor
-                    .lifecycle
-                    .source_exact(source.room, source.publisher.publication)
+    links.retain_wan_live_receives(
+        peer,
+        now,
+        expires,
+        |ack, canonical, children, regional, lineage| {
+            if let Some(index) = desired
+                .iter()
+                .position(|(source, selected, destinations, _)| {
+                    *selected == canonical
+                        && source.matches_ack(ack)
+                        && source.lineage == lineage
+                        && regional.is_none_or(|offered| {
+                            offered.origin == source.origin && offered.same_window(*source)
+                        })
+                        && children
+                            .iter()
+                            .map(|child| child.destination)
+                            .eq(destinations.iter().copied())
+                })
             {
-                source.refresh_track_ladder(track, expires, now);
+                let (source, _, _, _) = desired.swap_remove(index);
+                if canonical == peer
+                    && regional_peer.is_none_or(|member| source.origin == Some(member))
+                    && let Some(track) = actor
+                        .lifecycle
+                        .source_exact(source.room, source.publisher.publication)
+                {
+                    source.refresh_track_ladder(track, expires, now);
+                }
+                true
+            } else {
+                false
             }
-            true
-        } else {
-            false
-        }
-    });
+        },
+    );
     desired.retain(|(_, _, _, may_stage)| *may_stage);
     for (source, canonical_ingress, addresses, _) in desired {
         let _ = actor.stage_peer_wan_live_receive(
@@ -164,6 +170,7 @@ pub(super) fn reconcile_wan_receives(
                 start: source.window_start,
                 forms: source.forms(),
                 offer_cut: source.offer_cut,
+                lineage: source.lineage,
                 regional: regional_peer.map(|member| (member, source)),
                 routed: false,
                 protected: false,
