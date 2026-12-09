@@ -18,6 +18,11 @@ pub use agent_core;
 pub use pulsebeam_core::net::AsyncHttpClient;
 pub mod ffi;
 mod lite_audio;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "standalone leaf for the Lite actor cutover")
+)]
+mod lite_video;
 pub mod media;
 mod native_actor;
 mod native_media;
