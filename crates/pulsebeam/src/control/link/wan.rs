@@ -368,34 +368,38 @@ impl Links {
         upstream: NetworkId,
         source: WanSourceWindow,
         shard: ShardId,
-        routed: bool,
+        routed_window: Option<Window>,
         now: Instant,
     ) -> Option<(LiveNetworkChild, Instant)> {
-        self.wan
-            .get(&upstream)?
-            .receives
-            .values()
-            .find_map(|receive| {
-                let live = receive.live.as_ref()?;
-                if live.routed != routed
-                    || live.protected
-                    || receive.pending.is_some()
-                    || now >= receive.expires()
-                    || !source.matches_ack(live.ack)
-                    || source.lineage != live.lineage
-                {
-                    return None;
-                }
-                live.children.iter().find_map(|child| {
-                    let tag = crate::link::delivery_tag(child.destination);
-                    (child.destination.shard() == shard
-                        && receive
-                            .bindings
-                            .iter()
-                            .any(|(_, tx)| tx.is_live() && tx.local_delivery_tag() == Some(tag)))
-                    .then_some((*child, receive.expires()))
-                })
+        let receives = &self.wan.get(&upstream)?.receives;
+        let input_for = |receive: &Receive| {
+            let live = receive.live.as_ref()?;
+            if live.routed != routed_window.is_some()
+                || live.protected
+                || receive.pending.is_some()
+                || now >= receive.expires()
+                || !source.matches_ack(live.ack)
+                || source.lineage != live.lineage
+            {
+                return None;
+            }
+            live.children.iter().find_map(|child| {
+                let tag = crate::link::delivery_tag(child.destination);
+                (child.destination.shard() == shard
+                    && receive
+                        .bindings
+                        .iter()
+                        .any(|(_, tx)| tx.is_live() && tx.local_delivery_tag() == Some(tag)))
+                .then_some((*child, receive.expires()))
             })
+        };
+        match routed_window {
+            Some(window) => receives
+                .get(&window.ssrc())
+                .filter(|receive| receive.window == window)
+                .and_then(input_for),
+            None => receives.values().find_map(input_for),
+        }
     }
 
     /// Bind an already-authorized outgoing branch to the exact live receive

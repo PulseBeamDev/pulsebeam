@@ -2367,7 +2367,7 @@ impl ControllerActor {
                                 network,
                                 source,
                                 wan_transit::SHARD,
-                                false,
+                                None,
                                 now,
                             )
                         })

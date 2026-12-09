@@ -545,7 +545,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut routed = spec();
     routed.routed = true;
     let now = Instant::now();
-    routed.expires = now + timeout;
+    let routed_expires = now + timeout;
+    routed.expires = routed_expires;
     let mut gate = None;
     let routed_window = links
         .stage_wan_live_receive(now, routed, |child, cutoff| {
@@ -582,12 +583,27 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             .is_none()
     );
     assert!(links.routed_wan_ack(peer, live_window, now).is_none());
+    let shard = routed_child.destination.shard();
+    assert_eq!(
+        links.wan_transit_input(peer, source, shard, Some(routed_window), now),
+        Some((routed_child, routed_expires))
+    );
+    assert!(
+        links
+            .wan_transit_input(peer, source, shard, Some(live_window), now)
+            .is_none()
+    );
     links.retire_routed_wan_receive(peer, live_window);
     assert!(routed_cutoff.is_live());
     for _ in 0..2 {
         links.retire_routed_wan_receive(peer, routed_window);
         assert!(!routed_cutoff.is_live());
         assert!(links.routed_wan_ack(peer, routed_window, now).is_none());
+        assert!(
+            links
+                .wan_transit_input(peer, source, shard, Some(routed_window), now)
+                .is_none()
+        );
     }
 
     let mut replacement = spec();

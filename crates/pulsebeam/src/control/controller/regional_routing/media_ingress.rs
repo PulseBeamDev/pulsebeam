@@ -550,7 +550,7 @@ impl Receives {
                         upstream.network,
                         source,
                         wan_transit::SHARD,
-                        true,
+                        Some(window),
                         now,
                     )
                 {
