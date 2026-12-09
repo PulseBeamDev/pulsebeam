@@ -2361,7 +2361,7 @@ impl ControllerActor {
                     {
                         self.publish_track_lifecycle(outcome);
                     }
-                    if let Some((input, expires)) = demanded
+                    if let Some((input, expires, _)) = demanded
                         .then(|| {
                             self.links.as_ref()?.wan_transit_input(
                                 network,

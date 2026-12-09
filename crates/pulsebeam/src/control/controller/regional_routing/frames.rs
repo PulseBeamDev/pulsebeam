@@ -2,7 +2,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use pulsebeam_core::identity::NodeId;
 
-use super::Member;
+use super::{super::peer_ownership::relay::wan_source::Lineage, Member};
 
 const TAG: &[u8] = &[1, 0x13];
 pub(super) const HOPS: u8 = 64;
@@ -77,6 +77,7 @@ pub(super) enum Frame<'a> {
     Reply(NonZeroU64, &'a [u8]),
     Branch(Request<'a>),
     BranchRetired(NonZeroU32),
+    BranchPath(NonZeroU32, Lineage),
 }
 
 pub(in crate::control::controller) fn recognizes(frame: &[u8]) -> bool {
@@ -96,6 +97,21 @@ impl Frame<'_> {
                 return Some(Frame::BranchRetired(NonZeroU32::new(u32::from_be_bytes(
                     rest.try_into().ok()?,
                 ))?));
+            }
+            4 => {
+                let (label, nodes) = rest.split_first_chunk::<4>()?;
+                let ([root, others @ ..], []) = nodes.as_chunks::<16>() else {
+                    return None;
+                };
+                let lineage = others
+                    .iter()
+                    .try_fold(Lineage::root(NodeId::from_bytes(*root)), |path, node| {
+                        path.extend(NodeId::from_bytes(*node))
+                    })?;
+                return Some(Frame::BranchPath(
+                    NonZeroU32::new(u32::from_be_bytes(*label))?,
+                    lineage,
+                ));
             }
             _ => {}
         }
@@ -130,11 +146,49 @@ impl Frame<'_> {
                 bytes.extend_from_slice(&label.get().to_be_bytes());
                 return Some(bytes.into_boxed_slice());
             }
+            Self::BranchPath(label, lineage) => {
+                bytes.push(4);
+                bytes.extend_from_slice(&label.get().to_be_bytes());
+                for node in lineage.nodes() {
+                    bytes.extend_from_slice(node.as_bytes());
+                }
+                return Some(bytes.into_boxed_slice());
+            }
         };
         if bytes.len().saturating_add(payload.len()) > MAX_BYTES || payload.is_empty() {
             return None;
         }
         bytes.extend_from_slice(payload);
         Some(bytes.into_boxed_slice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pulsebeam_core::fabric::MAX_HOPS;
+
+    use super::*;
+
+    #[test]
+    fn branch_path_frames_bound_the_emitters_and_preserve_the_exact_label() {
+        let label = NonZeroU32::new(7).unwrap();
+        let full = (2..=MAX_HOPS).fold(Lineage::root(NodeId::from_bytes([1; 16])), |path, node| {
+            path.extend(NodeId::from_bytes([node; 16])).unwrap()
+        });
+        let encoded = Frame::BranchPath(label, full).encode().unwrap();
+        assert!(
+            matches!(Frame::decode(&encoded), Some(Frame::BranchPath(decoded, path)) if decoded == label && path == full)
+        );
+        let header = TAG.len() + 1 + size_of::<u32>();
+        for length in [header, encoded.len() - 1] {
+            assert!(Frame::decode(&encoded[..length]).is_none());
+        }
+        let mut overlong = encoded.to_vec();
+        overlong.extend_from_slice(&[MAX_HOPS + 1; 16]);
+        assert!(Frame::decode(&overlong).is_none());
+        let mut cycle = encoded.to_vec();
+        let second_node = header + 16;
+        cycle[second_node..second_node + 16].fill(1);
+        assert!(Frame::decode(&cycle).is_none());
     }
 }

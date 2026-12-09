@@ -7,6 +7,7 @@ use std::{
 use pulsebeam_runtime::time::Instant;
 
 use super::{
+    super::peer_ownership::relay::wan_source::Lineage,
     Member, RegionTree,
     frames::{Frame, HOPS, Request},
 };
@@ -58,6 +59,7 @@ pub(super) enum Arrival<'a> {
     Reply(Member, &'a [u8]),
     Branch(Request<'a>),
     BranchRetired(NonZeroU32),
+    BranchPath(NonZeroU32, Lineage),
 }
 
 /// Forwarding state is per request, not per room, with one bounded lease per
@@ -237,6 +239,7 @@ impl Forwarding {
                 Some(Arrival::Branch(request))
             }
             Frame::BranchRetired(label) => Some(Arrival::BranchRetired(label)),
+            Frame::BranchPath(label, lineage) => Some(Arrival::BranchPath(label, lineage)),
             Frame::Request(id, mut request) => {
                 router.validate_ingress(from.member, &mut request)?;
                 let ticket = Ticket {

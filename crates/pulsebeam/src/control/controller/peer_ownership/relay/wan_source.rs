@@ -141,8 +141,8 @@ impl WanTimingPoint {
 
 const MAX_WAN_LEGS: usize = MAX_HOPS as usize;
 
-/// Ordered emitting nodes for an exact provisioned offer. An offer for the
-/// final allowed leg can terminate at its receiver but cannot be re-exported.
+/// Ordered emitting nodes for an exact WAN route. The final allowed leg
+/// can terminate at its receiver but cannot be re-exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::control) struct Lineage {
     nodes: [NodeId; MAX_WAN_LEGS],
@@ -163,8 +163,19 @@ impl Lineage {
             .try_fold(Self::root(*root), |path, node| path.extend(*node))
     }
 
-    fn nodes(&self) -> &[NodeId] {
+    pub(in crate::control) fn nodes(&self) -> &[NodeId] {
         self.nodes.get(..self.len).unwrap_or_default()
+    }
+
+    pub(in crate::control) fn admits(
+        &self,
+        origin: Option<NodeId>,
+        sender: NodeId,
+        receiver: NodeId,
+    ) -> bool {
+        self.nodes().last() == Some(&sender)
+            && self.can_send_to(receiver)
+            && origin.is_none_or(|origin| self.nodes().first() == Some(&origin))
     }
 
     pub(in crate::control) fn extend(mut self, node: NodeId) -> Option<Self> {
@@ -222,11 +233,7 @@ impl WanSourceWindow {
     ) -> bool {
         self.offer_cut.is_some()
             && self.lineage.is_some_and(|path| {
-                path.nodes().last() == Some(&sender)
-                    && path.can_send_to(receiver)
-                    && self
-                        .origin
-                        .is_none_or(|origin| path.nodes().first() == Some(&origin.node))
+                path.admits(self.origin.map(|origin| origin.node), sender, receiver)
             })
     }
 

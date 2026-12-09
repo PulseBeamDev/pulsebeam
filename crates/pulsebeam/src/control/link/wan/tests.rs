@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
+use pulsebeam_core::{
+    fabric::{FabricPacket, Header, Profile},
+    identity::NodeId,
+};
 use pulsebeam_link::{LinkTime, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
 
 use crate::{
@@ -542,8 +545,18 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!live_cutoff.is_live());
     assert!(!relay_tx.is_live());
 
+    let member = || Member {
+        node: NodeId::new(),
+        generation: NonZeroU64::MIN,
+    };
+    let (origin, sender, receiver_member, other_relay) = (member(), member(), member(), member());
+    let routed_source = WanSourceWindow {
+        origin: Some(origin),
+        ..source
+    };
     let mut routed = spec();
     routed.routed = true;
+    routed.regional = Some((sender, routed_source));
     let now = Instant::now();
     let routed_expires = now + timeout;
     routed.expires = routed_expires;
@@ -584,10 +597,46 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     );
     assert!(links.routed_wan_ack(peer, live_window, now).is_none());
     let shard = routed_child.destination.shard();
-    assert_eq!(
-        links.wan_transit_input(peer, source, shard, Some(routed_window), now),
-        Some((routed_child, routed_expires))
+    let path = Lineage::root(origin.node).extend(sender.node).unwrap();
+    let competing = Lineage::root(origin.node)
+        .extend(other_relay.node)
+        .unwrap()
+        .extend(sender.node)
+        .unwrap();
+    let cycle = Lineage::root(origin.node)
+        .extend(receiver_member.node)
+        .unwrap()
+        .extend(sender.node)
+        .unwrap();
+    links.bind_routed_wan_lineage(
+        sender_peer,
+        routed_window,
+        sender,
+        receiver_member,
+        path,
+        now,
     );
+    links.bind_routed_wan_lineage(
+        peer,
+        routed_window,
+        other_relay,
+        receiver_member,
+        competing,
+        now,
+    );
+    links.bind_routed_wan_lineage(peer, routed_window, sender, receiver_member, cycle, now);
+    assert!(
+        links
+            .wan_transit_input(peer, routed_source, shard, Some(routed_window), now)
+            .is_none()
+    );
+    for announced in [path, competing] {
+        links.bind_routed_wan_lineage(peer, routed_window, sender, receiver_member, announced, now);
+        assert_eq!(
+            links.wan_transit_input(peer, routed_source, shard, Some(routed_window), now),
+            Some((routed_child, routed_expires, Some(path)))
+        );
+    }
     assert!(
         links
             .wan_transit_input(peer, source, shard, Some(live_window), now)

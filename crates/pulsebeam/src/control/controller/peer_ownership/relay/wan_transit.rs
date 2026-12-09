@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
     task::Poll,
+    time::Duration,
 };
 
 use pulsebeam_link::{BindingCutoff, NetworkId, NodeRouteKey};
@@ -58,6 +59,7 @@ struct Entry {
     expires: Instant,
     cutoff: BindingCutoff,
     phase: Phase,
+    next_path_announcement: Instant,
 }
 
 enum Phase {
@@ -69,6 +71,28 @@ enum Phase {
 impl Sends {
     pub(in crate::control) fn retired(&self, label: NonZeroU32) -> bool {
         self.used.contains(&label) && !self.entries.contains_key(&label)
+    }
+
+    pub(in crate::control::controller) fn poll_path_input(
+        &mut self,
+        ack: WanLiveRouteAck,
+        now: Instant,
+        interval: Duration,
+    ) -> Option<(LiveNetworkChild, Instant)> {
+        let entry = self.entries.get_mut(&ack.window.ssrc())?;
+        let Phase::Active(route) = &entry.phase else {
+            return None;
+        };
+        if entry.ack != ack
+            || now < entry.next_path_announcement
+            || now >= entry.expires
+            || !entry.cutoff.is_live()
+            || !route.tx.is_live()
+        {
+            return None;
+        }
+        entry.next_path_announcement = now.checked_add(interval)?;
+        Some((entry.input, entry.expires.min(entry.next_path_announcement)))
     }
 
     pub(in crate::control::controller) fn media_repair_grant(
@@ -193,6 +217,7 @@ impl Sends {
                         expires,
                         cutoff,
                         phase: Phase::Host(pending),
+                        next_path_announcement: now,
                     },
                 );
             }

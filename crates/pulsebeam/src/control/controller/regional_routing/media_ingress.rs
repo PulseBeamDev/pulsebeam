@@ -19,7 +19,10 @@ use crate::{
             ControllerActor,
             ownership::observations::PublicationFact,
             peer_ownership::relay::{
-                self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow, wan_transit,
+                self,
+                fabric::WanLiveRouteAck,
+                wan_source::{Lineage, WanSourceWindow},
+                wan_transit,
             },
         },
         link::{Links as MediaLinks, LiveReceiveSpec, wan::WanLiveReceiveSpec},
@@ -302,19 +305,67 @@ impl Receives {
             .is_some_and(|sends| sends.retired(label))
     }
 
+    fn receive_window(&self, upstream: Edge, label: NonZeroU32) -> Option<Window> {
+        self.installed.values().find_map(|installed| {
+            installed
+                .window
+                .filter(|window| installed.upstream == upstream && window.ssrc() == label)
+        })
+    }
+
     pub(super) fn retire_remote_label(
         &self,
         links: &mut MediaLinks,
         upstream: Edge,
         label: NonZeroU32,
     ) {
-        if let Some(window) = self.installed.values().find_map(|installed| {
-            (installed.upstream == upstream)
-                .then_some(installed.window)
-                .flatten()
-                .filter(|window| window.ssrc() == label)
-        }) {
+        if let Some(window) = self.receive_window(upstream, label) {
             links.retire_routed_wan_receive(upstream.network, window);
+        }
+    }
+
+    pub(super) fn bind_forward_path(
+        &self,
+        links: &mut MediaLinks,
+        upstream: Edge,
+        label: NonZeroU32,
+        lineage: Lineage,
+        local: Member,
+        now: Instant,
+    ) {
+        if let Some(window) = self.receive_window(upstream, label) {
+            links.bind_routed_wan_lineage(
+                upstream.network,
+                window,
+                upstream.link.member,
+                local,
+                lineage,
+                now,
+            );
+        }
+    }
+
+    pub(super) fn announce_paths<'a>(
+        &mut self,
+        router: &Router<'_, Connected<'_>>,
+        leases: impl Iterator<Item = &'a Lease>,
+        links: &MediaLinks,
+        now: Instant,
+    ) {
+        for lease in leases {
+            let edge = lease.downstream;
+            if let Some(sends) = self.transit.get_mut(&edge.network)
+                && let Some((input, expires)) = sends.poll_path_input(lease.ack, now, RENEW)
+                && let Some(path) = links
+                    .routed_wan_lineage(input, now)
+                    .and_then(|path| path.extend(router.local.node))
+                    .filter(|path| path.can_send_to(edge.link.member.node))
+                && let Some(frame) = Frame::BranchPath(lease.ack.window.ssrc(), path).encode()
+            {
+                router
+                    .links
+                    .send(edge.link, frame, expires.min(lease.expires));
+            }
         }
     }
 
@@ -399,6 +450,7 @@ impl Receives {
         &mut self,
         actor: &mut ControllerActor,
         plans: Vec<Plan<'_>>,
+        local_member: Member,
         protected: &media_protection::Receivers,
         now: Instant,
     ) -> Vec<BranchUpdate> {
@@ -546,17 +598,20 @@ impl Receives {
                     installed.last_sent_permit = Some(offer.issued_ms);
                 }
                 if !children.is_empty()
-                    && let Some((input, deadline)) = links.wan_transit_input(
+                    && let Some((input, deadline, Some(lineage))) = links.wan_transit_input(
                         upstream.network,
                         source,
                         wan_transit::SHARD,
                         Some(window),
                         now,
                     )
+                    && let Some(lineage) = lineage.extend(local_member.node)
                 {
                     for lease in children {
                         let network = lease.downstream.network;
-                        if network != upstream.network {
+                        if network != upstream.network
+                            && lineage.can_send_to(lease.downstream.link.member.node)
+                        {
                             outputs.entry(network).or_default().insert(
                                 lease.ack.window.ssrc(),
                                 (input, lease.ack, deadline.min(lease.permit_deadline)),
@@ -614,7 +669,7 @@ fn receive(
         let same_source = installed.source.same_window(source);
         if same_source
             && !installed.base_only
-            && installed.upstream.network == upstream.network
+            && installed.upstream == upstream
             && links.retain_routed_wan_receive(upstream.network, window, &addresses, expires, now)
         {
             return Some(window);
@@ -645,7 +700,8 @@ fn receive(
             start: source.window_start,
             forms: source.forms(),
             offer_cut: None,
-            lineage: None,
+            lineage: (source.origin == Some(upstream.link.member))
+                .then(|| Lineage::root(upstream.link.member.node)),
             regional: Some((upstream.link.member, source)),
             routed: true,
             protected: false,

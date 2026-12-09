@@ -618,6 +618,14 @@ impl Routing {
                         }
                     }
                 }
+                Some(Arrival::BranchPath(label, path)) => {
+                    if let Some(edge) = router.links.media_edge(from)
+                        && let Some(links) = actor.links.as_mut()
+                    {
+                        self.media_receives
+                            .bind_forward_path(links, edge, label, path, self.local, now);
+                    }
+                }
                 Some(Arrival::BranchRetired(label)) => {
                     if let Some(edge) = router.links.media_edge(from)
                         && let Some(links) = actor.links.as_mut()
@@ -694,9 +702,9 @@ impl Routing {
             self.protected_base_stream_bps.is_some(),
         );
         self.media_owner.stage(actor, now, wall_now);
-        let updates = self
-            .media_receives
-            .step(actor, plans, &self.protected_receivers, now);
+        let updates =
+            self.media_receives
+                .step(actor, plans, self.local, &self.protected_receivers, now);
         let protected_updates = actor
             .links
             .as_mut()
@@ -722,6 +730,10 @@ impl Routing {
                 borders: &self.borders,
             },
         };
+        if let Some(links) = actor.links.as_ref() {
+            self.media_receives
+                .announce_paths(&router, self.media_branches.iter(), links, now);
+        }
         for update in updates {
             update.send(&router);
         }

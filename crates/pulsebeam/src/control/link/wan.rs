@@ -363,6 +363,62 @@ impl Links {
         self.wan.contains_key(&peer)
     }
 
+    pub(in crate::control) fn bind_routed_wan_lineage(
+        &mut self,
+        upstream: NetworkId,
+        window: Window,
+        sender: Member,
+        receiver: Member,
+        lineage: Lineage,
+        now: Instant,
+    ) {
+        let Some(live) = self
+            .wan
+            .get_mut(&upstream)
+            .and_then(|peer| peer.receives.get_mut(&window.ssrc()))
+            .filter(|receive| {
+                receive.window == window && receive.pending.is_none() && now < receive.expires()
+            })
+            .and_then(|receive| receive.live.as_mut())
+            .filter(|live| live.routed && !live.protected)
+        else {
+            return;
+        };
+        let Some(origin) = live.regional.as_ref().and_then(|regional| {
+            (regional.peer == sender)
+                .then_some(regional.source.origin)
+                .flatten()
+        }) else {
+            return;
+        };
+        if (sender != origin || lineage == Lineage::root(origin.node))
+            && lineage.admits(Some(origin.node), sender.node, receiver.node)
+        {
+            // A conflicting announcement cannot rebind a consumed alias.
+            live.lineage.get_or_insert(lineage);
+        }
+    }
+
+    pub(in crate::control) fn routed_wan_lineage(
+        &self,
+        input: LiveNetworkChild,
+        now: Instant,
+    ) -> Option<Lineage> {
+        let window = input.window?;
+        let receive = self
+            .wan
+            .get(&input.ingress.association)?
+            .receives
+            .get(&window.ssrc())?;
+        if receive.window != window || receive.pending.is_some() || now >= receive.expires() {
+            return None;
+        }
+        let live = receive.live.as_ref()?;
+        (live.routed && !live.protected && live.children.contains(&input))
+            .then_some(live.lineage)
+            .flatten()
+    }
+
     pub(in crate::control) fn wan_transit_input(
         &self,
         upstream: NetworkId,
@@ -370,7 +426,7 @@ impl Links {
         shard: ShardId,
         routed_window: Option<Window>,
         now: Instant,
-    ) -> Option<(LiveNetworkChild, Instant)> {
+    ) -> Option<(LiveNetworkChild, Instant, Option<Lineage>)> {
         let receives = &self.wan.get(&upstream)?.receives;
         let input_for = |receive: &Receive| {
             let live = receive.live.as_ref()?;
@@ -379,7 +435,11 @@ impl Links {
                 || receive.pending.is_some()
                 || now >= receive.expires()
                 || !source.matches_ack(live.ack)
-                || source.lineage != live.lineage
+                || if live.routed {
+                    live.lineage.is_none()
+                } else {
+                    source.lineage != live.lineage
+                }
             {
                 return None;
             }
@@ -390,7 +450,7 @@ impl Links {
                         .bindings
                         .iter()
                         .any(|(_, tx)| tx.is_live() && tx.local_delivery_tag() == Some(tag)))
-                .then_some((*child, receive.expires()))
+                .then_some((*child, receive.expires(), live.lineage))
             })
         };
         match routed_window {
@@ -424,6 +484,8 @@ impl Links {
             .ok_or(BindError::Closed)?;
         let live = receive.live.as_ref().ok_or(BindError::Closed)?;
         if peer == upstream
+            || renewable != live.routed
+            || (live.routed && live.lineage.is_none())
             || !live.children.contains(&input)
             || ack.room != live.ack.room
             || ack.publication != input.publication
