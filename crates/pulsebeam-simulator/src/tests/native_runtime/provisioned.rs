@@ -2030,46 +2030,65 @@ async fn prove_payload(
             return Ok(Value::Null);
         }
 
-        let lost: Vec<_> = initial_payload.iter().map(|&byte| byte ^ 0x80).collect();
-        let repair_events = origin.events();
-        let fragment_count = pulsebeam_proto::data_record::fragment_count(lost.len())
-            .map_err(|error| anyhow::anyhow!("fixture fragment count: {error:?}"))?;
-        pulsebeam::sim_metrics::arm_wan_data_loss(publisher_ip, viewer_ip);
+        use pulsebeam::sim_metrics;
+
+        const ANCHOR: &[u8] = b"one live position before the loss probe";
+        const LATER: &[u8] = b"live sequence evidence after the Ordered WAN loss";
+        let identity = (TRACK, PUBLISHER, pub_id.as_str());
+        // Anchor the second probe position to a single packet, independent of arrival order.
+        let live_before_anchor = sim_metrics::wan_live_data(publisher_ip, viewer_ip).0;
+        publication.send(ANCHOR.to_vec(), None).await?;
+        await_ordered_wan_record(&feed, identity, ANCHOR).await?;
+        let (live_after_anchor, anchor, _) = sim_metrics::wan_live_data(publisher_ip, viewer_ip);
+        anyhow::ensure!(
+            live_after_anchor == live_before_anchor + 1,
+            "expected exactly one authenticated WAN DATA anchor packet"
+        );
+        let position = anchor
+            .checked_add(2)
+            .context("WAN DATA position exhausted")?;
+        let probe: Vec<_> = initial_payload.iter().map(|&byte| byte ^ 0x80).collect();
+        sim_metrics::arm_wan_data_loss(publisher_ip, viewer_ip, position);
         let outcome = async {
-            let (source, unit) = prove_reliable_sdk_unit(
-                &repair_events,
-                &publication,
-                &feed,
-                (TRACK, PUBLISHER, &pub_id),
-                &lost,
-            )
-            .await?;
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while !pulsebeam::sim_metrics::wan_data_receipt_ack(source, unit) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+            publication.send(probe.clone(), None).await?;
+            // Offer later sequence evidence without waiting for assembly of the damaged record.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match publication.send(LATER.to_vec(), None).await {
+                        Ok(()) => return anyhow::Ok(()),
+                        Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
+                            if info.code == core_ffi::ErrorCode::CapacityExceeded =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             })
             .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "subscriber edge did not acknowledge assembly for source {source}, unit {unit}"
-                )
-            })?;
+            .context("later Ordered WAN record could not be sent")??;
+            let repaired = await_ordered_wan_record(&feed, identity, &probe).await?;
+            let later = await_ordered_wan_record(&feed, identity, LATER).await?;
             anyhow::ensure!(
-                pulsebeam::sim_metrics::wan_data_raw_records_match(source, unit, fragment_count),
-                "SCTP records differ after WAN repair for source {source}, unit {unit}"
+                later > repaired,
+                "Ordered WAN record sequence did not advance"
             );
             Ok(())
         }
         .await;
-        let loss = pulsebeam::sim_metrics::take_wan_data_loss()
-            .ok_or_else(|| anyhow::anyhow!("missing Reliable WAN loss probe"))?;
-        outcome.map_err(|error| anyhow::anyhow!("{error:#}; WAN loss: {loss:?}"))?;
+        let loss = sim_metrics::take_wan_data_loss().context("missing Ordered WAN loss probe")?;
         anyhow::ensure!(
-            loss.dropped.len() == usize::from(fragment_count) && loss.repaired == loss.dropped,
-            "every lost live fragment needs authenticated exact repair: {loss:?}"
+            loss.dropped == Some(position)
+                && loss
+                    .live_bounds_before_repair
+                    .is_some_and(|(low, high)| low < position && position < high),
+            "loss did not expose an interior WAN DATA hole at {position} on authenticated ingress: {loss:?}; SDK: {outcome:?}"
         );
-        repair_events.close().await;
+        anyhow::ensure!(
+            loss.repaired.len() == 1 && loss.repaired.contains(&position),
+            "WAN DATA position {position} did not receive exact authenticated repair: {loss:?}; SDK: {outcome:?}"
+        );
+        outcome.with_context(|| format!("repaired WAN DATA record did not assemble: {loss:?}"))?;
         let (late, _) = agent_for(
             viewer_ip,
             token("late-viewer", &["join", "subscribe"], 3600_u64)?.token,
@@ -2079,7 +2098,6 @@ async fn prove_payload(
             token("denied-viewer", &["join"], 3600_u64)?.token,
         )?;
         prove_reliable_subscription_boundary(
-            &origin,
             &publication,
             &feed,
             (&late, &denied),
@@ -2280,8 +2298,40 @@ async fn prove_payload(
     )
 }
 
+async fn await_ordered_wan_record(
+    feed: &pulsebeam_agent_native::ffi::DataSubscription,
+    (track, publisher, source): (&str, &str, &str),
+    expected: &[u8],
+) -> anyhow::Result<u64> {
+    use pulsebeam_agent_core::DataEvent;
+
+    let observed = tokio::time::timeout(Duration::from_secs(3), feed.next())
+        .await
+        .context("timed out waiting for Ordered SDK assembly")??;
+    let Some(DataEvent::Message {
+        track_id,
+        participant_id,
+        publication_id,
+        delivery,
+        sequence,
+        data,
+        ..
+    }) = observed
+    else {
+        anyhow::bail!("expected assembled Ordered SDK record, got {observed:?}");
+    };
+    anyhow::ensure!(
+        track_id == track
+            && participant_id == publisher
+            && publication_id == source
+            && delivery == core_ffi::DataDelivery::Reliable,
+        "unexpected Ordered SDK record identity"
+    );
+    anyhow::ensure!(data == expected, "unexpected Ordered SDK record bytes");
+    Ok(sequence)
+}
+
 async fn prove_reliable_subscription_boundary(
-    origin: &Agent,
     publication: &pulsebeam_agent_native::ffi::DataPublication,
     original: &pulsebeam_agent_native::ffi::DataSubscription,
     (late, denied): (&Agent, &Agent),
@@ -2293,20 +2343,14 @@ async fn prove_reliable_subscription_boundary(
         prove_reliable_subscription_denied(denied, room, track, publisher)
     )?;
 
-    let events = origin.events();
-    let admitted_at = tokio::time::Instant::now();
-    let (_, old_unit) = prove_reliable_sdk_unit(
-        &events,
-        publication,
-        original,
-        (track, publisher, source),
-        b"source admitted before late branch",
-    )
-    .await?;
-    events.close().await;
+    let sent_at = tokio::time::Instant::now();
+    let before_join = b"record delivered before late branch";
+    publication.send(before_join.to_vec(), None).await?;
+    let old_unit =
+        await_ordered_wan_record(original, (track, publisher, source), before_join).await?;
     let late_feed = subscribe_reliable(late, room, track, publisher)?;
     let updates = late_feed.updates()?;
-    tokio::time::timeout_at(admitted_at + Duration::from_millis(1500), async {
+    tokio::time::timeout_at(sent_at + Duration::from_millis(1500), async {
         while let Some(state) = updates.next().await? {
             if state.execution == core_ffi::PublicationExecution::Installed {
                 anyhow::ensure!(state.source_track_id.as_deref() == Some(source));
@@ -2318,25 +2362,19 @@ async fn prove_reliable_subscription_boundary(
     .await
     .map_err(|_| {
         anyhow::anyhow!(
-            "late branch did not bind while the prior Reliable unit was retained: {:?}",
+            "late branch did not bind promptly after the prior Ordered record: {:?}",
             late_feed.state()
         )
     })??;
-    let events = origin.events();
-    let (_, new_unit) = prove_reliable_sdk_unit(
-        &events,
-        publication,
-        &late_feed,
-        (track, publisher, source),
-        b"fresh unit reaches late branch",
-    )
-    .await?;
+    let after_join = b"fresh record reaches late branch";
+    publication.send(after_join.to_vec(), None).await?;
+    let new_unit =
+        await_ordered_wan_record(&late_feed, (track, publisher, source), after_join).await?;
     anyhow::ensure!(
         new_unit > old_unit,
         "late branch did not advance past the prior Reliable unit"
     );
     assert_denied_data_stays_uninstalled(&refused).await?;
-    events.close().await;
     late.close().await?;
     denied.close().await?;
     Ok(())

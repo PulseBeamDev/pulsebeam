@@ -152,20 +152,16 @@ pub fn record_downstream_bwe_for(subscriber: ParticipantId, bwe_bps: u64, desire
 
 #[derive(Clone, Debug, Default)]
 pub struct WanDataLossReport {
-    pub dropped: std::collections::BTreeSet<u64>,
+    pub dropped: Option<u64>,
+    pub live_bounds_before_repair: Option<(u64, u64)>,
     pub repaired: std::collections::BTreeSet<u64>,
-    receipt_acks: std::collections::BTreeSet<(u64, u64)>,
 }
-
-type RawDataRecords = std::collections::BTreeMap<(u64, u64, u16), Box<[u8]>>;
 
 #[derive(Clone, Debug)]
 struct WanDataLoss {
     edge: (IpAddr, IpAddr),
+    position: u64,
     report: WanDataLossReport,
-    ingress: RawDataRecords,
-    egress: RawDataRecords,
-    conflicting_records: bool,
 }
 
 pub(crate) fn record_wan_data_send(publication: String, cutoff: pulsebeam_link::BindingCutoff) {
@@ -183,73 +179,18 @@ pub fn wan_data_send_ready(publication: &str) -> bool {
     })
 }
 
-pub fn arm_wan_data_loss(from: IpAddr, to: IpAddr) {
+pub fn arm_wan_data_loss(from: IpAddr, to: IpAddr, position: u64) {
     SAMPLES.with_borrow_mut(|samples| {
         samples.wan_data_loss = Some(WanDataLoss {
             edge: (from, to),
+            position,
             report: WanDataLossReport::default(),
-            ingress: RawDataRecords::new(),
-            egress: RawDataRecords::new(),
-            conflicting_records: false,
         });
     });
 }
 
-pub(crate) fn record_wan_data_sctp(
-    source: u64,
-    unit: u64,
-    index: u16,
-    bytes: &[u8],
-    ingress: bool,
-) {
-    SAMPLES.with_borrow_mut(|samples| {
-        let Some(loss) = samples.wan_data_loss.as_mut() else {
-            return;
-        };
-        let records = if ingress {
-            &mut loss.ingress
-        } else {
-            &mut loss.egress
-        };
-        let key = (source, unit, index);
-        if let Some(existing) = records.get(&key) {
-            loss.conflicting_records |= existing.as_ref() != bytes;
-        } else if records.len() < usize::from(pulsebeam_proto::data_record::MAX_FRAGMENTS) {
-            records.insert(key, bytes.into());
-        }
-    });
-}
-
-pub fn wan_data_raw_records_match(source: u64, unit: u64, count: u16) -> bool {
-    SAMPLES.with_borrow(|samples| {
-        samples.wan_data_loss.as_ref().is_some_and(|loss| {
-            !loss.conflicting_records
-                && (0..count).all(|index| {
-                    let key = (source, unit, index);
-                    loss.ingress
-                        .get(&key)
-                        .is_some_and(|input| loss.egress.get(&key) == Some(input))
-                })
-        })
-    })
-}
-
-pub(crate) fn record_wan_data_receipt_ack(source: u64, unit: u64) {
-    SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_data_loss.as_mut() {
-            loss.report.receipt_acks.insert((source, unit));
-        }
-    });
-}
-
-pub fn wan_data_receipt_ack(source: u64, unit: u64) -> bool {
-    SAMPLES.with_borrow(|samples| {
-        samples
-            .wan_data_loss
-            .as_ref()
-            .is_some_and(|loss| loss.report.receipt_acks.contains(&(source, unit)))
-    })
-}
+// The legacy shard receipt path still calls this; the WAN probe no longer observes receipts.
+pub(crate) fn record_wan_data_receipt_ack(_source: u64, _unit: u64) {}
 
 pub fn take_wan_data_loss() -> Option<WanDataLossReport> {
     SAMPLES.with_borrow_mut(|samples| samples.wan_data_loss.take().map(|loss| loss.report))
@@ -269,11 +210,11 @@ pub(crate) fn drop_wan_live_data(edge: (IpAddr, IpAddr), position: u64) -> bool 
         let Some(loss) = samples
             .wan_data_loss
             .as_mut()
-            .filter(|loss| loss.edge == edge)
+            .filter(|loss| loss.edge == edge && loss.position == position)
         else {
             return false;
         };
-        loss.report.dropped.insert(position);
+        loss.report.dropped = Some(position);
         true
     })
 }
@@ -294,6 +235,21 @@ pub(crate) fn record_wan_live_data(from: IpAddr, to: IpAddr, position: u64, time
     SAMPLES.with_borrow_mut(|samples| {
         let entry = samples.wan_live_data.entry((from, to)).or_default();
         *entry = (entry.0.saturating_add(1), position, timestamp);
+        if let Some(loss) = samples
+            .wan_data_loss
+            .as_mut()
+            .filter(|loss| loss.edge == (from, to))
+        {
+            let report = &mut loss.report;
+            // Arrival can reorder the packets on either side of the suppressed position.
+            if report.repaired.is_empty() {
+                let (low, high) = report
+                    .live_bounds_before_repair
+                    .get_or_insert((position, position));
+                *low = (*low).min(position);
+                *high = (*high).max(position);
+            }
+        }
     });
 }
 

@@ -257,8 +257,6 @@ impl<I> PreparedBinding<I> {
 pub(crate) struct Output {
     pub(crate) installation: pulsebeam_rtc::DataChannelInstallation,
     clock: Option<(Box<str>, u64)>,
-    #[cfg(feature = "sim")]
-    source: core::num::NonZeroU64,
 }
 
 impl Output {
@@ -266,7 +264,7 @@ impl Output {
         binding: InstalledBinding,
         clock: Option<Clock<'_>>,
     ) -> Option<Self> {
-        let Endpoint::Subscriber(_endpoint) = binding.endpoint else {
+        let Endpoint::Subscriber(_) = binding.endpoint else {
             return None;
         };
         if binding.channel.stream.get() != binding.channel.association.channel().value() {
@@ -275,8 +273,6 @@ impl Output {
         Some(Self {
             installation: binding.channel.association,
             clock: clock.map(|clock| (Box::from(clock.id), clock.epoch)),
-            #[cfg(feature = "sim")]
-            source: _endpoint.source,
         })
     }
 
@@ -305,8 +301,7 @@ impl Output {
             .clock
             .as_ref()
             .map(|(id, epoch)| Clock { id, epoch: *epoch });
-        let _record =
-            project_sctp_record(&packet, clock, repair).map_err(|_| WriteError::Projection)?;
+        project_sctp_record(&packet, clock, repair).map_err(|_| WriteError::Projection)?;
         let mut image = [0; MAX_PACKET_BYTES];
         let size = Agreement::native_data(false)
             .write(&packet, &mut image)
@@ -314,19 +309,7 @@ impl Output {
         let bytes = image.get(..size).ok_or(WriteError::Projection)?;
         transport
             .write_installed_binary(self.installation, bytes)
-            .map_err(WriteError::Sctp)?;
-        #[cfg(feature = "sim")]
-        {
-            let header = _record.header();
-            crate::sim_metrics::record_wan_data_sctp(
-                self.source.get(),
-                header.unit_seq,
-                header.index,
-                packet.payload(),
-                false,
-            );
-        }
-        Ok(())
+            .map_err(WriteError::Sctp)
     }
 }
 
@@ -556,18 +539,7 @@ impl PublisherSource {
         let packet = Agreement::native_data(false)
             .decode(bytes)
             .map_err(Error::Fabric)?;
-        let position = self.admit(fanout, &packet, now, time)?;
-        #[cfg(feature = "sim")]
-        if let (Some(endpoint), Some(admission)) = (self.reliable_endpoint, position.reliable) {
-            crate::sim_metrics::record_wan_data_sctp(
-                endpoint.source.get(),
-                admission.unit.unit_seq,
-                admission.fragment_index,
-                packet.payload(),
-                true,
-            );
-        }
-        Ok(position)
+        self.admit(fanout, &packet, now, time)
     }
 }
 
