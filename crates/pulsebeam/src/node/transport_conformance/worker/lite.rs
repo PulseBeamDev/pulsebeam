@@ -40,26 +40,38 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .add_root_certificate(reqwest::Certificate::from_der(certificate)?)
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let mut tx = Peer::join(&http, endpoint, "lite-opus-source", true).await?;
-    let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
+    let mut tx = Peer::join(&http, endpoint, "lite-opus-source", true, None).await?;
+    let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false, None).await?;
     tx.connect_control(1)?;
     rx.connect_control(1)?;
-    tx.query_ownership().await?;
     let voice = Box::pin(attach_and_forward(&mut tx, &mut rx, false)).await?;
     let record = Box::pin(attach_and_forward(&mut tx, &mut rx, true)).await?;
     rx.catalog_contains(&voice.publication, &record.publication)
         .await?;
-    let predecessor = rx.location.clone();
-    let clock_origin = rx.clock_origin;
-    let mut control = std::mem::take(&mut rx.control);
-    control.disconnect(rx.generation);
+    let receipt = rx.query_ownership().await?;
+    let mut predecessor = rx;
+    let clock_origin = predecessor.clock_origin;
+    let mut control = std::mem::take(&mut predecessor.control);
+    control.disconnect(predecessor.generation);
     ensure!(
         control
             .catalog(ROOM)
             .is_some_and(|view| view.stale && view.completed.is_some())
     );
-    rx.leave(&http, endpoint).await?;
-    let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
+    let mut rx = Peer::join(
+        &http,
+        endpoint,
+        "lite-opus-sink",
+        false,
+        Some(receipt.proof),
+    )
+    .await?;
+    ensure!(
+        rx.location != predecessor.location,
+        "Lite successor reused its predecessor connection"
+    );
+    // Admission replaces the still-live predecessor; no DELETE precedes POST.
+    drop(predecessor);
     rx.control = control;
     rx.clock_origin = clock_origin;
     rx.connect_control(2)?;
@@ -67,10 +79,6 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         rx.control
             .catalog(ROOM)
             .is_some_and(|view| view.stale && view.collecting.is_none())
-    );
-    ensure!(
-        rx.location != predecessor,
-        "Lite reconnect reused the old connection"
     );
     rx.catalog_contains(&voice.publication, &record.publication)
         .await?;
@@ -208,6 +216,7 @@ impl Peer {
         endpoint: &str,
         name: &str,
         replay: bool,
+        successor_receipt: Option<Vec<u8>>,
     ) -> Result<Self> {
         let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
             (Ipv4Addr::LOCALHOST, 0).into(),
@@ -249,7 +258,7 @@ impl Peer {
                 client_to_edge: directional.clone(),
                 edge_to_client: directional,
             },
-            successor_receipt: None,
+            successor_receipt,
         };
         let token = config(endpoint, name)?.session.token;
         let body = serde_json::to_vec(&create)?;
@@ -379,12 +388,15 @@ impl Peer {
         )?;
         self.await_result(intent.resource, intent.revision).await
     }
-    async fn query_ownership(&mut self) -> Result<()> {
+    async fn query_ownership(&mut self) -> Result<wire::SuccessorReceipt> {
         self.control
             .request_ownership(self.generation, self.control_time(Instant::now()))?;
-        self.await_update(|update| matches!(update, Update::Ownership(_)).then_some(()))
-            .await
-            .context("Lite ownership query did not answer")
+        self.await_update(|update| match update {
+            Update::Ownership(Some(proof)) => Some(proof.into_receipt()),
+            _ => None,
+        })
+        .await
+        .context("Lite ownership query did not return a successor proof")
     }
 
     async fn await_result(&mut self, resource: u64, revision: u64) -> Result<wire::ControlResult> {
