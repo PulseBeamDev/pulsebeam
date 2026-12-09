@@ -230,10 +230,12 @@ fn is_direct_whep(
         && receiver == SignalingProtocol::Whep
         && match track {
             Track::Audio(_) => true,
-            Track::Video(video) => video
-                .format
-                .as_ref()
-                .is_some_and(|format| matches!(format.known_codec(), Some(Codec::H264(_)))),
+            Track::Video(video) => video.format.as_ref().is_some_and(|format| {
+                matches!(
+                    format.known_codec(),
+                    Some(Codec::H264(_) | Codec::Vp8(_) | Codec::Vp9(_))
+                )
+            }),
             Track::Data(_) => false,
         }
 }
@@ -2999,7 +3001,7 @@ mod tests {
     #[test]
     fn whip_to_whep_installs_an_exact_grant_without_a_remote_view() {
         use pulsebeam_core::fabric::Profile;
-        for profile in [Profile::Opus, Profile::H264] {
+        for profile in [Profile::Opus, Profile::H264, Profile::Vp8, Profile::Vp9] {
             assert_direct_whip_match(profile);
         }
     }
@@ -3048,6 +3050,7 @@ mod tests {
         let (kind, extensions) = match profile {
             Profile::Opus => (TrackKind::Audio, &[][..]),
             Profile::H264 => (TrackKind::Video, &[ExtensionKind::DependencyDescriptor][..]),
+            Profile::Vp8 | Profile::Vp9 => (TrackKind::Video, &[][..]),
             _ => unreachable!(),
         };
         let mut meta = track(kind, 1, 1, "direct-rtp").meta().clone();
@@ -3063,11 +3066,21 @@ mod tests {
             let Track::Video(mut video) = Track::video(meta.clone(), vec![layer], None) else {
                 unreachable!()
             };
-            use pulsebeam_proto::state::{CodecFormat, H264Parameters, codec_format::Codec};
-            video.format = Some(CodecFormat::from(Codec::H264(H264Parameters {
-                profile_level_id: Some(0x42e01f),
-                level_asymmetry_allowed: Some(true),
-            })));
+            use pulsebeam_proto::state::{
+                CodecFormat, H264Parameters, Vp8Parameters, Vp9Parameters, codec_format::Codec,
+            };
+            let codec = match profile {
+                Profile::H264 => Codec::H264(H264Parameters {
+                    profile_level_id: Some(0x42e01f),
+                    level_asymmetry_allowed: Some(true),
+                }),
+                Profile::Vp8 => Codec::Vp8(Vp8Parameters {}),
+                Profile::Vp9 => Codec::Vp9(Vp9Parameters {
+                    profile_id: Some(0),
+                }),
+                _ => unreachable!(),
+            };
+            video.format = Some(CodecFormat::from(codec));
             Track::Video(video)
         } else {
             Track::audio(meta.clone(), None)

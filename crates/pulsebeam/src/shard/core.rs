@@ -2795,14 +2795,18 @@ impl ShardExecution {
         emission: Emission,
     ) -> Option<FabricSourceHandle> {
         let primary = ingress.primary_ssrc();
-        let refresh = if matches!(
-            emission.profile(),
-            pulsebeam_core::fabric::Profile::H264 | pulsebeam_core::fabric::Profile::Av1
-        ) {
-            std::num::NonZeroU32::new(primary)
-        } else {
-            None
-        };
+        use pulsebeam_core::fabric::Profile;
+        let profile = emission.profile();
+        let whip = self
+            .registry
+            .resolve_mut(publisher)
+            .is_some_and(|owner| owner.is_whip());
+        let refresh =
+            if matches!(profile, Profile::H264 | Profile::Av1) || (whip && profile.is_video()) {
+                std::num::NonZeroU32::new(primary)
+            } else {
+                None
+            };
         if !self.fabric_io_authorized(publisher) {
             return None;
         }
@@ -2818,19 +2822,16 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        use pulsebeam_core::fabric::Profile;
-        if matches!(emission.profile(), Profile::Opus | Profile::H264)
-            && let Some(owner) = self.registry.resolve_mut(publisher)
-            && owner.is_whip()
-        {
-            let channel = (emission.profile() == Profile::H264)
+        if whip && let Some(owner) = self.registry.resolve_mut(publisher) {
+            let channel = profile
+                .is_video()
                 .then(|| {
                     self.fabric_wakes
                         .register(owner.connection_id)
                         .map(crate::fabric::RefreshInbox::channel)
                 })
                 .flatten();
-            if emission.profile() == Profile::Opus || channel.is_some() {
+            if !profile.is_video() || channel.is_some() {
                 let (signal, inbox) = channel.unzip();
                 if self
                     .runtime
