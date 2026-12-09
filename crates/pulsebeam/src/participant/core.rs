@@ -96,13 +96,36 @@ pub enum DisconnectReason {
     SystemTerminated,
 }
 
+pub struct EndpointRtc {
+    pub(crate) connection: pulsebeam_rtc::RtcConnection,
+    pub(crate) sdp: Option<pulsebeam_rtc::SessionInfo>,
+}
+
+impl From<pulsebeam_rtc::AcceptedConnection> for EndpointRtc {
+    fn from(accepted: pulsebeam_rtc::AcceptedConnection) -> Self {
+        Self {
+            connection: accepted.connection,
+            sdp: Some(accepted.session),
+        }
+    }
+}
+
+impl From<pulsebeam_rtc::RtcConnection> for EndpointRtc {
+    fn from(connection: pulsebeam_rtc::RtcConnection) -> Self {
+        Self {
+            connection,
+            sdp: None,
+        }
+    }
+}
+
 pub struct ConnectionConfig {
     pub scope: entity::ConnectionScope,
     pub participant_id: entity::ParticipantId,
     pub connection_id: entity::ConnectionId,
     pub profile: SignalingProtocol,
     pub authorization_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-    pub rtc: pulsebeam_rtc::AcceptedConnection,
+    pub rtc: EndpointRtc,
     pub resources: NegotiatedResources,
 }
 
@@ -2845,7 +2868,7 @@ mod rtc_clock_tests {
                     crate::control::core::RoomPartitionPlacement::Balanced,
                 )
                 .prepare_participant(
-                    rtc,
+                    rtc.into(),
                     resources,
                     crate::control::controller::ParticipantState {
                         room_id: Some(room_id),
@@ -2859,7 +2882,7 @@ mod rtc_clock_tests {
                     },
                     entity::ProjectRoomKey::fixture(room_id).into(),
                 );
-                assert_eq!(config.rtc.session.offered_media, offered);
+                assert_eq!(config.rtc.sdp.as_ref().unwrap().offered_media, offered);
                 assert_eq!(
                     config.resources.media_sections().len(),
                     if profile == SignalingProtocol::State {
@@ -2938,7 +2961,7 @@ mod rtc_clock_tests {
                         connection_id,
                         profile: SignalingProtocol::State,
                         authorization_expiry: None,
-                        rtc,
+                        rtc: rtc.into(),
                         resources,
                     },
                     ShardId::new(0),
@@ -3000,7 +3023,7 @@ mod rtc_clock_tests {
                 connection_id,
                 profile: SignalingProtocol::State,
                 authorization_expiry: None,
-                rtc,
+                rtc: rtc.into(),
                 resources,
             },
             ShardId::new(0),
@@ -3039,7 +3062,7 @@ mod rtc_clock_tests {
                 authorization_expiry: Some(
                     pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(200),
                 ),
-                rtc,
+                rtc: rtc.into(),
                 resources,
             },
             ShardId::new(0),
@@ -3236,7 +3259,7 @@ mod upstream_route_table_tests {
                 connection_id,
                 profile: SignalingProtocol::Whip,
                 authorization_expiry: None,
-                rtc: crate::control::application_only_test_connection(),
+                rtc: crate::control::application_only_test_connection().into(),
                 resources: NegotiatedResources::empty_for_test(),
             },
             ShardId::new(0),

@@ -549,7 +549,7 @@ fn endpoint_pair_at(
             SignalingProtocol::Whep
         },
         authorization_expiry: None,
-        rtc: accepted,
+        rtc: accepted.into(),
         resources,
     };
     let pair = Pair {
@@ -2774,7 +2774,6 @@ fn native_loopback_admission(
     media: crate::stock_rtc::LoopbackMedia,
 ) -> (
     crate::stock_rtc::PeerFixture,
-    pulsebeam_rtc::SdpAnswer,
     pulsebeam_rtc::SessionInfo,
     NegotiatedResources,
 ) {
@@ -2813,12 +2812,12 @@ fn native_loopback_admission(
                     capabilities,
                 )
                 .unwrap();
-            negotiated = Some((accepted.answer.clone(), accepted.session.clone(), resources));
+            negotiated = Some((accepted.session.clone(), resources));
             accepted
         },
     );
-    let (answer, session, resources) = negotiated.unwrap();
-    (stock, answer, session, resources)
+    let (session, resources) = negotiated.unwrap();
+    (stock, session, resources)
 }
 
 #[cfg(feature = "transport-conformance")]
@@ -2985,8 +2984,7 @@ impl NativePublisherUdp {
         cap: u16,
     ) -> (Self, ConnectionConfig, Mid, NonZeroU32) {
         let local = bind_fixture_udp(SocketAddr::from(([127, 0, 0, 1], 0)), cap).await;
-        let (stock, answer, session, resources) =
-            native_loopback_admission(local.local_addr(), media);
+        let (stock, session, resources) = native_loopback_admission(local.local_addr(), media);
         let [media] = session.inbound_media.as_ref() else {
             panic!("one stock media source");
         };
@@ -3008,10 +3006,9 @@ impl NativePublisherUdp {
             connection_id: entity::ConnectionId::new(),
             profile: SignalingProtocol::Whip,
             authorization_expiry: None,
-            rtc: pulsebeam_rtc::AcceptedConnection {
+            rtc: EndpointRtc {
                 connection,
-                answer,
-                session,
+                sdp: Some(session),
             },
             resources,
         };
@@ -3235,7 +3232,7 @@ impl NativeParticipantUdp {
         };
         let local = bind_fixture_udp(SocketAddr::from(([127, 0, 0, 1], 0)), cap).await;
         let local_addr = local.local_addr();
-        let (stock, answer, session, resources) = native_loopback_admission(local_addr, media);
+        let (stock, session, resources) = native_loopback_admission(local_addr, media);
         let mid = Mid::new(&stock.sender_mid).unwrap();
         let (primary, repair) = if matches!(media, LoopbackMedia::Opus) {
             (stock.connection.stats().senders[0].ssrc, None)
@@ -3283,10 +3280,9 @@ impl NativeParticipantUdp {
             connection_id: entity::ConnectionId::new(),
             profile: SignalingProtocol::Whep,
             authorization_expiry: None,
-            rtc: pulsebeam_rtc::AcceptedConnection {
+            rtc: EndpointRtc {
                 connection,
-                answer,
-                session,
+                sdp: Some(session),
             },
             resources,
         };
@@ -4109,7 +4105,7 @@ fn direct_whip_video(profile: pulsebeam_core::fabric::Profile) -> DirectVideo {
     let (mut tx, mut sender, _, tx_mid, tx_pt, _) = pair_for(Direction::SendOnly);
     sender
         .resources
-        .name_whip_tracks(&sender.rtc.session, &Default::default())
+        .name_whip_tracks(sender.rtc.sdp.as_ref().unwrap(), &Default::default())
         .unwrap();
     sender.authorization_expiry =
         Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(4_102_444_800));
@@ -4238,7 +4234,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         endpoint_pair(MediaKind::Audio, Direction::SendOnly, true, None);
     sender
         .resources
-        .name_whip_tracks(&sender.rtc.session, &Default::default())
+        .name_whip_tracks(sender.rtc.sdp.as_ref().unwrap(), &Default::default())
         .unwrap();
     sender.authorization_expiry =
         Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(4_102_444_800));
@@ -4490,11 +4486,9 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             );
             (answer_mid, pair[0], pair[1])
         };
-        let rx_rtx = receiver.rtc.session.senders[0]
-            .codec
-            .retransmission_payload_type
-            .unwrap();
-        let answer_extensions: Vec<_> = receiver.rtc.session.senders[0]
+        let negotiated = &receiver.rtc.sdp.as_ref().unwrap().senders[0];
+        let rx_rtx = negotiated.codec.retransmission_payload_type.unwrap();
+        let answer_extensions: Vec<_> = negotiated
             .extensions
             .iter()
             .map(|extension| wire::RtpHeaderExtensionParameters {

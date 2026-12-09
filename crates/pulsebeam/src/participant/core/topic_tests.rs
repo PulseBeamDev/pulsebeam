@@ -12,7 +12,7 @@ fn unowned_topic_channels_cannot_create_routes() {
             connection_id: entity::ConnectionId::new(),
             profile: SignalingProtocol::Whip,
             authorization_expiry: None,
-            rtc: crate::control::application_only_test_connection(),
+            rtc: crate::control::application_only_test_connection().into(),
             resources: NegotiatedResources::empty_for_test(),
         },
         ShardId::new(0),

@@ -4314,7 +4314,9 @@ impl ControllerActor {
         } else {
             None
         };
-        let config = self.core.prepare_participant(rtc, resources, state, scope);
+        let config = self
+            .core
+            .prepare_participant(rtc.into(), resources, state, scope);
         let (ack_tx, ack_rx) = oneshot::channel();
         if let (Some(room), Some(slot)) = (scope.joined_room(), slot) {
             self.core
@@ -6662,7 +6664,7 @@ mod replacement_tests {
                     connection_id,
                     profile: SignalingProtocol::State,
                     authorization_expiry: None,
-                    rtc,
+                    rtc: rtc.into(),
                     resources,
                 }),
                 handoff,
@@ -8781,7 +8783,7 @@ mod replacement_tests {
                     connection_id: subscriber_connection,
                     profile: SignalingProtocol::State,
                     authorization_expiry: None,
-                    rtc: crate::control::application_only_test_connection(),
+                    rtc: crate::control::application_only_test_connection().into(),
                     resources,
                 }),
                 ack,

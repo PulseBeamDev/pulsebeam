@@ -5824,7 +5824,7 @@ mod wrong_owner_tests {
                             connection_id,
                             profile: crate::control::controller::SignalingProtocol::State,
                             authorization_expiry: None,
-                            rtc: crate::control::application_only_test_connection(),
+                            rtc: crate::control::application_only_test_connection().into(),
                             resources,
                         }),
                         ack,
@@ -5941,7 +5941,7 @@ mod wrong_owner_tests {
                     connection_id,
                     profile: crate::control::controller::SignalingProtocol::State,
                     authorization_expiry: None,
-                    rtc: crate::control::application_only_test_connection(),
+                    rtc: crate::control::application_only_test_connection().into(),
                     resources,
                 }
             };

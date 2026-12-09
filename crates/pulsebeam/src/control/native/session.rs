@@ -869,207 +869,216 @@ impl NativeSession {
                 continue;
             }
             let target = record.desired.ok_or(InputError::Revision)?;
-            let key = Key::Owned(reference);
-            if matches!(target.value, Some(wire::desired_state::Value::Absent(true))) {
-                if self
-                    .rows
-                    .get(&key)
-                    .and_then(|row| row.owned.as_ref())
-                    .is_some_and(|owned| is_observed_intent(&owned.declaration))
-                {
-                    let previous = self
-                        .rows
-                        .get(&key)
-                        .and_then(|row| row.owned.as_ref())
-                        .map_or(0, |owned| owned.target.encoded_len());
-                    self.charge(previous, target.encoded_len())
-                        .map_err(|_| InputError::Capacity)?;
-                    let owned = self
-                        .rows
-                        .get_mut(&key)
-                        .and_then(|row| row.owned.as_mut())
-                        .ok_or(InputError::Capacity)?;
-                    owned.target = target;
-                    self.finish_source_lookup(reference, wire::AbsenceReason::Removed)?;
-                    continue;
-                }
+            if self.apply_desired(reference, target)? {
+                effects.cutoffs.push(reference);
+            }
+        }
+        Ok(effects)
+    }
+
+    fn apply_desired(
+        &mut self,
+        reference: u64,
+        target: wire::DesiredState,
+    ) -> Result<bool, InputError> {
+        let key = Key::Owned(reference);
+        if matches!(target.value, Some(wire::desired_state::Value::Absent(true))) {
+            if self
+                .rows
+                .get(&key)
+                .and_then(|row| row.owned.as_ref())
+                .is_some_and(|owned| is_observed_intent(&owned.declaration))
+            {
                 let previous = self
                     .rows
                     .get(&key)
                     .and_then(|row| row.owned.as_ref())
                     .map_or(0, |owned| owned.target.encoded_len());
-                if previous != 0 {
-                    self.charge(previous, target.encoded_len())
-                        .map_err(|_| InputError::Capacity)?;
-                }
-                if let Some(row) = self.rows.get_mut(&key)
-                    && let Some(owned) = &mut row.owned
-                {
-                    owned.target = target;
-                    owned.retired = true;
-                    owned.cutoff_pending = true;
-                    owned.cutoff_reason = wire::AbsenceReason::Removed;
-                    effects.cutoffs.push(reference);
-                } else {
-                    self.put(
-                        key,
-                        absence(target.revision, wire::AbsenceReason::Gone, None),
-                    )
+                self.charge(previous, target.encoded_len())
                     .map_err(|_| InputError::Capacity)?;
-                }
-                continue;
+                let owned = self
+                    .rows
+                    .get_mut(&key)
+                    .and_then(|row| row.owned.as_mut())
+                    .ok_or(InputError::Capacity)?;
+                owned.target = target;
+                self.finish_source_lookup(reference, wire::AbsenceReason::Removed)?;
+                return Ok(false);
             }
-            let Some(wire::desired_state::Value::Present(spec)) = target.value.as_ref() else {
-                return Err(InputError::Revision);
-            };
-            if self.rows.get(&key).is_some_and(|row| {
-                row.owned.as_ref().is_some_and(|owned| {
-                    !owned.retired && row.value.evaluated_revision < owned.target.revision
-                })
-            }) {
-                return Err(InputError::Revision);
-            }
-            let existing = self.rows.get(&key).and_then(|row| row.owned.as_ref());
-            if reference < target.revision && existing.is_none_or(|owned| owned.retired) {
-                self.put(
-                    key,
-                    absence(
-                        target.revision,
-                        wire::AbsenceReason::Gone,
-                        Some(failure(wire::FailureCode::ResourceGone)),
-                    ),
-                )
-                .map_err(|_| InputError::Capacity)?;
-                continue;
-            }
-            let invalid = validation::validate_spec_for(spec, self.binding_profile).is_err()
-                || matches!(
-                    spec.declaration.as_ref(),
-                    Some(wire::resource_spec::Declaration::Subscription(subscription))
-                        if crate::entity::RoomId::new(&subscription.source_room).is_err()
-                )
-                || existing.is_some_and(|owned| {
-                    !validation::declarations_equivalent(&owned.declaration, spec)
-                });
-            if invalid {
-                self.reject(
-                    reference,
-                    target,
-                    failure(wire::FailureCode::InvalidConfiguration),
-                )?;
-                continue;
-            }
-            if !self.permits_owned_intent(spec) {
-                if existing.is_some() {
-                    let previous = existing.map_or(0, |owned| owned.target.encoded_len());
-                    let lookup =
-                        existing.is_some_and(|owned| is_observed_intent(&owned.declaration));
-                    self.charge(previous, target.encoded_len())
-                        .map_err(|_| InputError::Capacity)?;
-                    self.rows
-                        .get_mut(&key)
-                        .and_then(|row| row.owned.as_mut())
-                        .ok_or(InputError::Capacity)?
-                        .target = target;
-                    let reason = self.permission_denial_reason(reference);
-                    if lookup {
-                        self.finish_source_lookup(reference, reason)?;
-                    } else {
-                        self.revoke(reference, reason)?;
-                        effects.cutoffs.push(reference);
-                    }
-                } else {
-                    self.reject(
-                        reference,
-                        target,
-                        failure(wire::FailureCode::PermissionDenied),
-                    )?;
-                }
-                continue;
-            }
-            let is_new = existing.is_none();
-            if let Some(label) = publication_key(spec)
-                && self
-                    .publications
-                    .get(&label)
-                    .is_some_and(|owner| *owner != reference)
-            {
-                self.reject(
-                    reference,
-                    target,
-                    failure(wire::FailureCode::InvalidConfiguration),
-                )?;
-                continue;
-            }
-            if !live_fits(spec)
-                || (selector_spec(spec).is_some() && is_new && self.selectors.full())
-                || (publication_key(spec).is_some()
-                    && is_new
-                    && self.publications.len() >= MAX_PUBLICATIONS)
-            {
-                self.reject(
-                    reference,
-                    target,
-                    failure(wire::FailureCode::CapacityExceeded),
-                )?;
-                continue;
-            }
-            let accepted_revision = target.revision;
-            let observes_source = is_observed_intent(spec);
             let previous = self
                 .rows
                 .get(&key)
                 .and_then(|row| row.owned.as_ref())
                 .map_or(0, |owned| owned.target.encoded_len());
-            let next =
-                target
-                    .encoded_len()
-                    .saturating_add(if is_new { spec.encoded_len() } else { 0 });
-            self.charge(previous, next)
-                .map_err(|_| InputError::Capacity)?;
-            let (publication, declaration) = if is_new {
-                (publication_key(spec), Some(spec.as_ref().clone()))
-            } else {
-                (None, None)
-            };
+            if previous != 0 {
+                self.charge(previous, target.encoded_len())
+                    .map_err(|_| InputError::Capacity)?;
+            }
             if let Some(row) = self.rows.get_mut(&key)
                 && let Some(owned) = &mut row.owned
             {
                 owned.target = target;
+                owned.retired = true;
+                owned.cutoff_pending = true;
+                owned.cutoff_reason = wire::AbsenceReason::Removed;
+                return Ok(true);
             } else {
-                // The pending creation exists before preparation and owns its immutable declaration.
-                self.put(key.clone(), absence(0, wire::AbsenceReason::Gone, None))
-                    .map_err(|_| InputError::Capacity)?;
-                if let Some(label) = publication {
-                    self.publications.insert(label, reference);
-                }
-                let declaration = declaration.ok_or(InputError::Capacity)?;
-                let row = self.rows.get_mut(&key).ok_or(InputError::Capacity)?;
-                row.owned = Some(Owned {
-                    receiver_source: None,
-                    receiver_binding: None,
-                    receiver_failure: None,
-                    logical_binding: None,
-                    declaration,
-                    target,
-                    active: None,
-                    queued: false,
-                    retired: false,
-                    cutoff_pending: false,
-                    cutoff_reason: wire::AbsenceReason::Removed,
-                    execution_bytes: 0,
-                    storage_sequence: 0,
-                });
-                // Pending entries have no authoritative absence to send.
-                row.dirty = false;
+                self.put(
+                    key,
+                    absence(target.revision, wire::AbsenceReason::Gone, None),
+                )
+                .map_err(|_| InputError::Capacity)?;
             }
-            if observes_source {
-                self.project_observed_intent(reference, accepted_revision)?;
-            } else {
-                self.queue_preparation(reference);
-            }
+            return Ok(false);
         }
-        Ok(effects)
+        let Some(wire::desired_state::Value::Present(spec)) = target.value.as_ref() else {
+            return Err(InputError::Revision);
+        };
+        if self.rows.get(&key).is_some_and(|row| {
+            row.owned.as_ref().is_some_and(|owned| {
+                !owned.retired && row.value.evaluated_revision < owned.target.revision
+            })
+        }) {
+            return Err(InputError::Revision);
+        }
+        let existing = self.rows.get(&key).and_then(|row| row.owned.as_ref());
+        if reference < target.revision && existing.is_none_or(|owned| owned.retired) {
+            self.put(
+                key,
+                absence(
+                    target.revision,
+                    wire::AbsenceReason::Gone,
+                    Some(failure(wire::FailureCode::ResourceGone)),
+                ),
+            )
+            .map_err(|_| InputError::Capacity)?;
+            return Ok(false);
+        }
+        let invalid = validation::validate_spec_for(spec, self.binding_profile).is_err()
+            || matches!(
+                spec.declaration.as_ref(),
+                Some(wire::resource_spec::Declaration::Subscription(subscription))
+                    if crate::entity::RoomId::new(&subscription.source_room).is_err()
+            )
+            || existing.is_some_and(|owned| {
+                !validation::declarations_equivalent(&owned.declaration, spec)
+            });
+        if invalid {
+            self.reject(
+                reference,
+                target,
+                failure(wire::FailureCode::InvalidConfiguration),
+            )?;
+            return Ok(false);
+        }
+        if !self.permits_owned_intent(spec) {
+            if existing.is_some() {
+                let previous = existing.map_or(0, |owned| owned.target.encoded_len());
+                let lookup = existing.is_some_and(|owned| is_observed_intent(&owned.declaration));
+                self.charge(previous, target.encoded_len())
+                    .map_err(|_| InputError::Capacity)?;
+                self.rows
+                    .get_mut(&key)
+                    .and_then(|row| row.owned.as_mut())
+                    .ok_or(InputError::Capacity)?
+                    .target = target;
+                let reason = self.permission_denial_reason(reference);
+                if lookup {
+                    self.finish_source_lookup(reference, reason)?;
+                } else {
+                    self.revoke(reference, reason)?;
+                    return Ok(true);
+                }
+            } else {
+                self.reject(
+                    reference,
+                    target,
+                    failure(wire::FailureCode::PermissionDenied),
+                )?;
+            }
+            return Ok(false);
+        }
+        let is_new = existing.is_none();
+        if let Some(label) = publication_key(spec)
+            && self
+                .publications
+                .get(&label)
+                .is_some_and(|owner| *owner != reference)
+        {
+            self.reject(
+                reference,
+                target,
+                failure(wire::FailureCode::InvalidConfiguration),
+            )?;
+            return Ok(false);
+        }
+        if !live_fits(spec)
+            || (selector_spec(spec).is_some() && is_new && self.selectors.full())
+            || (publication_key(spec).is_some()
+                && is_new
+                && self.publications.len() >= MAX_PUBLICATIONS)
+        {
+            self.reject(
+                reference,
+                target,
+                failure(wire::FailureCode::CapacityExceeded),
+            )?;
+            return Ok(false);
+        }
+        let accepted_revision = target.revision;
+        let observes_source = is_observed_intent(spec);
+        let previous = self
+            .rows
+            .get(&key)
+            .and_then(|row| row.owned.as_ref())
+            .map_or(0, |owned| owned.target.encoded_len());
+        let next = target
+            .encoded_len()
+            .saturating_add(if is_new { spec.encoded_len() } else { 0 });
+        self.charge(previous, next)
+            .map_err(|_| InputError::Capacity)?;
+        let (publication, declaration) = if is_new {
+            (publication_key(spec), Some(spec.as_ref().clone()))
+        } else {
+            (None, None)
+        };
+        if let Some(row) = self.rows.get_mut(&key)
+            && let Some(owned) = &mut row.owned
+        {
+            owned.target = target;
+        } else {
+            // The pending creation exists before preparation and owns its immutable declaration.
+            self.put(key.clone(), absence(0, wire::AbsenceReason::Gone, None))
+                .map_err(|_| InputError::Capacity)?;
+            if let Some(label) = publication {
+                self.publications.insert(label, reference);
+            }
+            let declaration = declaration.ok_or(InputError::Capacity)?;
+            let row = self.rows.get_mut(&key).ok_or(InputError::Capacity)?;
+            row.owned = Some(Owned {
+                receiver_source: None,
+                receiver_binding: None,
+                receiver_failure: None,
+                logical_binding: None,
+                declaration,
+                target,
+                active: None,
+                queued: false,
+                retired: false,
+                cutoff_pending: false,
+                cutoff_reason: wire::AbsenceReason::Removed,
+                execution_bytes: 0,
+                storage_sequence: 0,
+            });
+            // Pending entries have no authoritative absence to send.
+            row.dirty = false;
+        }
+        if observes_source {
+            self.project_observed_intent(reference, accepted_revision)?;
+        } else {
+            self.queue_preparation(reference);
+        }
+        Ok(false)
     }
 
     fn finish_source_lookup(

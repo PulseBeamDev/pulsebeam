@@ -6,10 +6,9 @@ use crate::{
     },
     entity::{ParticipantId, ProjectRoomKey},
     id::ShardId,
-    participant::ConnectionConfig,
+    participant::{ConnectionConfig, EndpointRtc},
     route::{NodeTransportAddress, PackedRoute, SlotAllocator, TransportRoute},
 };
-use pulsebeam_rtc::AcceptedConnection;
 
 pub const DEFAULT_ROOM_PARTITION_SIZE: usize = 16;
 
@@ -111,7 +110,7 @@ impl ControllerCore {
 
     pub fn prepare_participant(
         &self,
-        rtc: AcceptedConnection,
+        rtc: EndpointRtc,
         resources: NegotiatedResources,
         state: ParticipantState,
         scope: crate::entity::ConnectionScope,

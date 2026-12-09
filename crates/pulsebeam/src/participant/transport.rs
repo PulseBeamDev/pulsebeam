@@ -8,8 +8,8 @@ use ahash::{HashMap, HashMapExt};
 #[cfg(test)]
 use bytes::Bytes;
 use pulsebeam_rtc::{
-    AcceptedConnection, AuthenticatedPath, DataMessage, EcnCodepoint, Event, NetworkInput,
-    NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
+    AuthenticatedPath, DataMessage, EcnCodepoint, Event, NetworkInput, NetworkProtocol, Output,
+    RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
 };
 use pulsebeam_runtime::{
     net::{Ecn, RecvPacketBatch},
@@ -264,7 +264,7 @@ impl Sender {
 
 pub(crate) struct RtcDriver {
     rtc: RtcConnection,
-    session: SessionInfo,
+    sdp: Option<SessionInfo>,
     senders: HashMap<Mid, Sender>,
     encodings: HashMap<Ssrc, Encoding>,
     input_observation: Option<InputObservation>,
@@ -288,37 +288,35 @@ pub(crate) struct RtcDriver {
 
 impl RtcDriver {
     pub(crate) fn new(
-        accepted: AcceptedConnection,
+        endpoint: super::EndpointRtc,
         udp_gso_size: usize,
         now: Instant,
         #[cfg(feature = "sim")] sim_span: tracing::Span,
     ) -> Self {
         let mut senders = HashMap::new();
-        for stats in accepted.connection.stats().senders {
-            if let Some(info) = accepted
-                .session
-                .senders
-                .iter()
-                .find(|info| info.mid == stats.mid)
-                && let Ok(mid) = Mid::new(&stats.mid)
-            {
-                senders.insert(
-                    mid,
-                    Sender {
-                        ssrc: stats.ssrc.into(),
-                        pt: info.codec.payload_type.into(),
-                        sequence_origin: None,
-                        highest_accepted: None,
-                        source: None,
-                        descriptor_writer: Default::default(),
-                        extensions: info.extensions.to_vec(),
-                    },
-                );
+        if let Some(sdp) = &endpoint.sdp {
+            for stats in endpoint.connection.stats().senders {
+                if let Some(info) = sdp.senders.iter().find(|info| info.mid == stats.mid)
+                    && let Ok(mid) = Mid::new(&stats.mid)
+                {
+                    senders.insert(
+                        mid,
+                        Sender {
+                            ssrc: stats.ssrc.into(),
+                            pt: info.codec.payload_type.into(),
+                            sequence_origin: None,
+                            highest_accepted: None,
+                            source: None,
+                            descriptor_writer: Default::default(),
+                            extensions: info.extensions.to_vec(),
+                        },
+                    );
+                }
             }
         }
         Self {
-            rtc: accepted.connection,
-            session: accepted.session,
+            rtc: endpoint.connection,
+            sdp: endpoint.sdp,
             senders,
             encodings: HashMap::new(),
             input_observation: None,
@@ -402,10 +400,13 @@ impl RtcDriver {
     }
 
     pub(crate) fn incoming_layers(&self, mid: Mid) -> Vec<crate::media::SimulcastLayer> {
-        self.session
-            .inbound_media
-            .iter()
-            .find(|info| info.mid.as_ref() == mid.as_str())
+        self.sdp
+            .as_ref()
+            .and_then(|sdp| {
+                sdp.inbound_media
+                    .iter()
+                    .find(|info| info.mid.as_ref() == mid.as_str())
+            })
             .map(|info| {
                 info.rids
                     .iter()
@@ -1053,7 +1054,8 @@ impl RtcDriver {
         pulsebeam_rtc::RtpReceiveBinding<'_>,
     )> {
         let media = self
-            .session
+            .sdp
+            .as_ref()?
             .inbound_media
             .iter()
             .find(|media| media.mid.as_ref() == mid.as_str())?;
@@ -1079,7 +1081,8 @@ impl RtcDriver {
         mid: Mid,
     ) -> Option<pulsebeam_core::fabric::Profile> {
         let sender = self
-            .session
+            .sdp
+            .as_ref()?
             .senders
             .iter()
             .find(|sender| sender.mid.as_ref() == mid.as_str())?;
@@ -1319,12 +1322,11 @@ impl RtcDriver {
         let mut accepted = false;
         if let Some(ssrc) = known {
             accepted = self.rtc.request_keyframe(*ssrc).is_ok();
-        } else if let Some(media) = self
-            .session
-            .inbound_media
-            .iter()
-            .find(|media| media.mid.as_ref() == request.mid.as_str())
-        {
+        } else if let Some(media) = self.sdp.as_ref().and_then(|sdp| {
+            sdp.inbound_media
+                .iter()
+                .find(|media| media.mid.as_ref() == request.mid.as_str())
+        }) {
             // A fresh publisher may need a keyframe before emitting its first
             // RTP. SDP does not bind these SSRCs to RIDs, so do not invent one.
             for &ssrc in media.primary_ssrcs.iter() {
@@ -1529,7 +1531,7 @@ mod tests {
                 1,
             );
             let mut transport = RtcDriver::new(
-                accepted,
+                accepted.into(),
                 8,
                 Instant::now(),
                 #[cfg(feature = "sim")]
@@ -1626,13 +1628,13 @@ mod tests {
     fn ingress_uses_accepted_encoding_formats_not_bootstrap_media() {
         let accepted = crate::control::application_only_test_connection();
         let mut transport = RtcDriver::new(
-            accepted,
+            accepted.into(),
             8,
             Instant::now(),
             #[cfg(feature = "sim")]
             tracing::Span::none(),
         );
-        assert!(transport.session.inbound_media.is_empty());
+        assert!(transport.sdp.as_ref().unwrap().inbound_media.is_empty());
         let mid = Mid::from("dynamic");
         let info = |ssrc, payload_type, name: &str, kind| pulsebeam_rtc::EncodingInfo {
             mid: mid.as_str().into(),
@@ -1733,7 +1735,7 @@ mod tests {
 
         let accepted = crate::control::application_only_test_connection();
         let mut transport = RtcDriver::new(
-            accepted,
+            accepted.into(),
             8,
             Instant::now(),
             #[cfg(feature = "sim")]

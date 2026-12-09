@@ -403,7 +403,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         );
         let (accepted, _, _) = crate::control::application_only_test_connection_and_binding();
         let mut transport = crate::participant::transport::RtcDriver::new(
-            accepted,
+            accepted.into(),
             8,
             pulsebeam_runtime::time::Instant::now(),
             #[cfg(feature = "sim")]

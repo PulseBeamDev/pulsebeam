@@ -169,7 +169,7 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         authorization_expiry: Some(
             pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry),
         ),
-        rtc,
+        rtc: rtc.into(),
         resources,
     };
     let (signaling, endpoint) = crate::control::native::fixture::NativeControl::new(
