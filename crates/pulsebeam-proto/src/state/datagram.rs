@@ -10,12 +10,17 @@
 use alloc::vec::Vec;
 use prost::Message;
 
+use crate::catalog::MAX_CATALOG_CURSOR_BYTES;
+
 use super::{
-    ControlIntent, ControlResult, FailureCode, ResourceSettings, control_intent, control_result,
-    resource_settings, validation::is_application_name,
+    ControlCatalogRequest, ControlCatalogResult, ControlIntent, ControlResult, Failure,
+    FailureCode, ResourceSettings, control_catalog_page, control_catalog_record,
+    control_catalog_result, control_intent, control_result, resource_settings,
+    validation::{is_application_name, validate_participant, validate_track},
 };
 
 pub const MAX_CONTROL_BYTES: usize = 1024;
+pub const MAX_CATALOG_ROWS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -38,6 +43,34 @@ pub fn encode_result(result: &ControlResult, max_rtp_payload: usize) -> Result<V
 
 pub fn decode_result(payload: &[u8], max_rtp_payload: usize) -> Result<ControlResult, Error> {
     decode(payload, max_rtp_payload, valid_result)
+}
+
+pub fn encode_catalog_request(
+    request: &ControlCatalogRequest,
+    max_rtp_payload: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(request, max_rtp_payload, valid_catalog_request)
+}
+
+pub fn decode_catalog_request(
+    payload: &[u8],
+    max_rtp_payload: usize,
+) -> Result<ControlCatalogRequest, Error> {
+    decode(payload, max_rtp_payload, valid_catalog_request)
+}
+
+pub fn encode_catalog_result(
+    result: &ControlCatalogResult,
+    max_rtp_payload: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(result, max_rtp_payload, valid_catalog_result)
+}
+
+pub fn decode_catalog_result(
+    payload: &[u8],
+    max_rtp_payload: usize,
+) -> Result<ControlCatalogResult, Error> {
+    decode(payload, max_rtp_payload, valid_catalog_result)
 }
 
 fn check_size(len: usize, max_rtp_payload: usize) -> Result<(), Error> {
@@ -136,10 +169,53 @@ fn valid_result(result: &ControlResult) -> bool {
                 valid_publication_id(&live.publication_id) && live.binding_id != 0
             }
             Some(Outcome::Retired(_)) => true,
-            Some(Outcome::Failure(failure)) => {
-                failure.code != 0
-                    && FailureCode::try_from(failure.code).is_ok()
-                    && failure.diagnostic.len() <= 256
+            Some(Outcome::Failure(failure)) => valid_failure(failure),
+            None => false,
+        }
+}
+
+fn valid_failure(failure: &Failure) -> bool {
+    failure.code != 0
+        && FailureCode::try_from(failure.code).is_ok()
+        && failure.diagnostic.len() <= 256
+}
+
+fn valid_catalog_request(request: &ControlCatalogRequest) -> bool {
+    request.query != 0
+        && request.request != 0
+        && is_application_name(&request.room)
+        && request.cursor.len() <= MAX_CATALOG_CURSOR_BYTES
+}
+
+fn valid_catalog_result(result: &ControlCatalogResult) -> bool {
+    use control_catalog_page::Progress;
+    use control_catalog_record::Value;
+    use control_catalog_result::Outcome;
+
+    result.query != 0
+        && result.request != 0
+        && match &result.outcome {
+            Some(Outcome::Failure(failure)) => valid_failure(failure),
+            Some(Outcome::Page(page)) => {
+                page.view_revision != 0
+                    && is_application_name(&page.room)
+                    && match &page.progress {
+                        Some(Progress::Complete(_)) => true,
+                        Some(Progress::NextCursor(cursor)) => {
+                            (1..=MAX_CATALOG_CURSOR_BYTES).contains(&cursor.len())
+                        }
+                        None => false,
+                    }
+                    && page.records.len() <= MAX_CATALOG_ROWS
+                    && page.records.iter().all(|record| match &record.value {
+                        Some(Value::Participant(value)) => {
+                            value.room_id == page.room && validate_participant(value).is_ok()
+                        }
+                        Some(Value::Track(value)) => {
+                            value.room_id == page.room && validate_track(value).is_ok()
+                        }
+                        None => false,
+                    })
             }
             None => false,
         }
@@ -155,6 +231,8 @@ fn valid_publication_id(id: &str) -> bool {
     reason = "wire fixtures must decode for the test to proceed"
 )]
 mod tests {
+    use alloc::vec;
+
     use super::*;
     use crate::state::{
         AudioReceiveOptions, ControlLive, ControlPublication, ControlSubscription, Failure,
@@ -437,6 +515,99 @@ mod tests {
                 decode_result(&invalid.encode_to_vec(), MAX_CONTROL_BYTES),
                 Err(Error::Structure)
             );
+        }
+    }
+
+    #[test]
+    fn catalog_wire_is_directional_and_distinct_from_resource_control() {
+        const REQUEST: &[u8] = &[0x50, 1, 0x58, 2, 0x62, 1, b'r'];
+        const COMPLETE: &[u8] = &[0x50, 1, 0x58, 2, 0x72, 7, 0x0a, 1, b'r', 0x10, 3, 0x2a, 0];
+        let request = decode_catalog_request(REQUEST, REQUEST.len()).unwrap();
+        assert_eq!(
+            (request.query, request.request, request.room.as_str()),
+            (1, 2, "r")
+        );
+        assert_eq!(
+            encode_catalog_request(&request, REQUEST.len()).unwrap(),
+            REQUEST
+        );
+        let complete = decode_catalog_result(COMPLETE, COMPLETE.len()).unwrap();
+        let Some(control_catalog_result::Outcome::Page(page)) = &complete.outcome else {
+            panic!("expected page");
+        };
+        assert_eq!(page.view_revision, 3);
+        assert!(matches!(
+            page.progress,
+            Some(control_catalog_page::Progress::Complete(_))
+        ));
+        assert_eq!(
+            encode_catalog_result(&complete, COMPLETE.len()).unwrap(),
+            COMPLETE
+        );
+        assert!(decode_intent(REQUEST, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_result(COMPLETE, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_catalog_request(PUBLISH, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_catalog_result(LIVE, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_catalog_result(REQUEST, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_catalog_request(COMPLETE, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_catalog_result(&[REQUEST, COMPLETE].concat(), MAX_CONTROL_BYTES).is_err());
+    }
+
+    #[test]
+    fn catalog_page_carries_whole_scoped_rows_and_fits_one_rtp_payload() {
+        use crate::state::{
+            ControlCatalogPage, ControlCatalogRecord, DataDelivery, DataTrack, Track,
+            control_catalog_page::Progress, control_catalog_record::Value,
+            control_catalog_result::Outcome, track,
+        };
+
+        let page = ControlCatalogPage {
+            room: "r".into(),
+            view_revision: u64::MAX,
+            records: vec![ControlCatalogRecord {
+                value: Some(Value::Track(Track {
+                    room_id: "r".into(),
+                    publication_id: "pub_1".into(),
+                    participant_id: "alice".into(),
+                    track_id: "updates".into(),
+                    kind: Some(track::Kind::Data(DataTrack {
+                        delivery: DataDelivery::Ordered.into(),
+                        ..Default::default()
+                    })),
+                })),
+            }],
+            progress: Some(Progress::NextCursor(vec![1; MAX_CATALOG_CURSOR_BYTES])),
+        };
+        let mut result = ControlCatalogResult {
+            query: u64::MAX,
+            request: 7,
+            outcome: Some(Outcome::Page(page.clone())),
+        };
+        let len = result.encoded_len();
+        let encoded = encode_catalog_result(&result, len).unwrap();
+        assert_eq!(decode_catalog_result(&encoded, len).unwrap(), result);
+        assert_eq!(
+            encode_catalog_result(&result, len - 1),
+            Err(Error::FrameSize)
+        );
+        assert_eq!(
+            decode_catalog_result(&encoded, len - 1),
+            Err(Error::FrameSize)
+        );
+        let invalid_pages: &[fn(&mut ControlCatalogPage)] = &[
+            |p| p.room = "outside".into(),
+            |p| p.view_revision = 0,
+            |p| p.progress = None,
+            |p| p.progress = Some(Progress::NextCursor(vec![])),
+            |p| p.progress = Some(Progress::NextCursor(vec![1; MAX_CATALOG_CURSOR_BYTES + 1])),
+            |p| p.records.resize(MAX_CATALOG_ROWS + 1, p.records[0].clone()),
+            |p| p.records[0].value = None,
+        ];
+        for invalidate in invalid_pages {
+            let mut invalid = page.clone();
+            invalidate(&mut invalid);
+            result.outcome = Some(Outcome::Page(invalid));
+            assert_eq!(encode_catalog_result(&result, len), Err(Error::Structure));
         }
     }
 

@@ -985,3 +985,42 @@ message ControlLive {
   string publication_id = 1; // Opaque canonical publication ID, 1..128 UTF-8 bytes.
   uint64 binding_id = 2; // Nonzero exact ready binding.
 }
+
+// The exact query and request IDs are nonzero and connection-local. Each page
+// uses a fresh request ID; retransmitting that request uses the same ID.
+// Catalog tags are disjoint from the standalone resource messages.
+message ControlCatalogRequest {
+  uint64 query = 10;
+  uint64 request = 11;
+  string room = 12;
+  bytes cursor = 13; // Empty for page one, opaque continuation otherwise.
+}
+
+message ControlCatalogResult {
+  uint64 query = 10;
+  uint64 request = 11;
+  oneof outcome {
+    ControlCatalogPage page = 14;
+    Failure failure = 15; // Coverage or cut could not be established.
+  }
+}
+
+message ControlCatalogPage {
+  string room = 1;
+  uint64 view_revision = 2; // Nonzero and shared by every page of this cut.
+  repeated ControlCatalogRecord records = 3;
+  oneof progress {
+    bytes next_cursor = 4; // Nonempty. Partial coverage is not completion.
+    Complete complete = 5;
+  }
+  message Complete {}
+}
+
+// Complete presence and publication rows, never serialized fragments. Each
+// track names its participant and room even when presence is on another page.
+message ControlCatalogRecord {
+  oneof value {
+    Participant participant = 1;
+    Track track = 2;
+  }
+}
