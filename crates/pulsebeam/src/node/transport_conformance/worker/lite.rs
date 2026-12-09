@@ -668,26 +668,32 @@ async fn verify_byte_record(
     let limit = Duration::from_secs(4);
     sender.enqueue(bytes.clone(), at.into(), (at + limit).into())?;
     timeout(limit, async {
+        let mut next_fragment = at;
+        let mut sent = 0;
+        let mut received = 0;
         loop {
             let now = Instant::now();
-            for _ in 0..4 {
+            // Qualify delivery without filling the live best-effort Fabric lane
+            // in one producer burst. The deterministic RTC test covers pressure.
+            if now >= next_fragment {
                 match sender.poll_send(&mut tx.session.rtc, now.into())? {
-                    SendStep::Admitted {
-                        end_of_record: false,
-                    } => (),
-                    SendStep::Admitted {
-                        end_of_record: true,
+                    SendStep::Admitted { .. } => {
+                        sent += 1;
+                        next_fragment = now + Duration::from_millis(8);
                     }
-                    | SendStep::Idle
-                    | SendStep::Blocked => break,
+                    SendStep::Idle | SendStep::Blocked => (),
                     SendStep::Expired => anyhow::bail!("Lite sender expired the record"),
                 }
             }
             tx.drive(now, |_, _, _| None::<()>)?;
             let failure = rx.drive(now, |_, event, _| {
-                receiver
-                    .push_event(receive_lifetime.scope, now.into(), &event)
-                    .err()
+                match receiver.push_event(receive_lifetime.scope, now.into(), &event) {
+                    Ok(accepted) => {
+                        received += usize::from(accepted);
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
             })?;
             if let Some(error) = failure {
                 return Err(error.into());
@@ -711,8 +717,11 @@ async fn verify_byte_record(
                             return Ok(sender);
                         }
                     }
-                    ReceiveStep::Gap(_) | ReceiveStep::RecordExpired(_) => {
-                        anyhow::bail!("Lite receive lost part of the record")
+                    ReceiveStep::Gap(range) => {
+                        anyhow::bail!("Lite record had a sequence gap {range:?}; admitted {sent}, received {received}")
+                    }
+                    ReceiveStep::RecordExpired(record) => {
+                        anyhow::bail!("Lite record {record} expired; admitted {sent}, received {received}")
                     }
                 }
             }
