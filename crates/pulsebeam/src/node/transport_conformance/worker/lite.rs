@@ -375,12 +375,9 @@ impl Peer {
 
     fn connect_control(&mut self) -> Result<()> {
         // This witness uses one verified project, room, and subject per peer.
-        self.control.connect(
-            self.generation,
-            datagram::MAX_CONTROL_BYTES,
-            NonZeroU64::new(1),
-            self.control_time(Instant::now()),
-        )?;
+        let elapsed = self.control_time(Instant::now());
+        self.bindings
+            .attach_control(&mut self.control, NonZeroU64::new(1), elapsed)?;
         Ok(())
     }
 

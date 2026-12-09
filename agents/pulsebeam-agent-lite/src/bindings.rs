@@ -13,9 +13,13 @@ use std::{
 use pulsebeam_agent_core::lite_control::{
     self, BindingChange, LiteControl, MAX_RESOURCES, Preparation, Update,
 };
+use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
     native_lite::{Direction, ExtensionForm, InvalidProfile, PayloadFormat},
-    state::{ControlLive, ControlResult, LiteRtpInstance, control_result::Outcome},
+    state::{
+        ControlLive, ControlResult, LiteRtpInstance, control_result::Outcome,
+        datagram::MAX_CONTROL_BYTES,
+    },
 };
 use pulsebeam_rtc::{
     BoundedRtp, Event, MediaScope, RtcConnection, RtpBinding, RtpConfigurationError,
@@ -145,6 +149,28 @@ impl Bindings {
         (&mut self.session.rtc, &mut self.session.control)
     }
 
+    /// Connect the desired state only after the real protected control envelope is usable.
+    pub fn attach_control(
+        &self,
+        control: &mut LiteControl,
+        catalog_scope: Option<NonZeroU64>,
+        elapsed: Duration,
+    ) -> Result<(), Error> {
+        const MAX_PAYLOAD: &[u8] = &[0; MAX_CONTROL_BYTES];
+        let generation = self.generation.get();
+        self.check_generation(generation)?;
+        self.session
+            .control
+            .check_payload(
+                &self.session.rtc,
+                &MAX_PAYLOAD.into(),
+                MAX_UDP_PAYLOAD_BYTES.into(),
+            )
+            .map_err(Error::ControlWrite)?;
+        control.connect(generation, MAX_CONTROL_BYTES, catalog_scope, elapsed)?;
+        Ok(())
+    }
+
     /// Offer one bounded turn of control. On backpressure the core's retry
     /// schedule owns the next offer; the carrier keeps no second send queue.
     pub fn offer_control(
@@ -162,7 +188,12 @@ impl Bindings {
             };
             self.check_generation(message.generation)?;
             let (rtc, stream) = self.transport_mut();
-            match stream.write_payload(rtc, at, &message.payload.into(), usize::MAX) {
+            match stream.write_payload(
+                rtc,
+                at,
+                &message.payload.into(),
+                MAX_UDP_PAYLOAD_BYTES.into(),
+            ) {
                 Ok(()) => (),
                 Err(WriteError::WouldBlock) => break,
                 Err(error) => return Err(Error::ControlWrite(error)),

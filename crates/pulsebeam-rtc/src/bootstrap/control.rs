@@ -41,6 +41,22 @@ impl UdpRtpControlStream {
         }
     }
 
+    /// Check the negotiated control binding and its RTX envelope without
+    /// consuming a sequence number or reserving queue space.
+    pub fn check_payload(
+        &self,
+        connection: &RtcConnection,
+        payload: &Bytes,
+        max_wire_bytes: usize,
+    ) -> Result<(), WriteError> {
+        connection.check_rtp_layout(
+            CONTROL_MID,
+            self.send_primary,
+            &self.packet(self.clock_origin, payload),
+            Self::policy(max_wire_bytes),
+        )
+    }
+
     /// Admit one datagram to RTC, not a socket send. `max_wire_bytes` is an
     /// additional protected UDP payload ceiling (`usize::MAX` for only the
     /// selected path's limit). RTC accounts for the generated MID and RTX.
@@ -55,6 +71,20 @@ impl UdpRtpControlStream {
         payload: &Bytes,
         max_wire_bytes: usize,
     ) -> Result<(), WriteError> {
+        connection
+            .write_rtp_bounded(
+                at,
+                CONTROL_MID,
+                Some(self.send_primary),
+                self.packet(at, payload),
+                Self::policy(max_wire_bytes),
+            )
+            .map_err(|rejected| rejected.reason)?;
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        Ok(())
+    }
+
+    fn packet(&self, at: Instant, payload: &Bytes) -> RtpWrite {
         let elapsed = at.saturating_duration_since(self.clock_origin);
         let ticks = elapsed
             .as_nanos()
@@ -65,29 +95,23 @@ impl UdpRtpControlStream {
             reason = "RTP timestamps wrap at 32 bits"
         )]
         let timestamp = self.initial_timestamp.wrapping_add(ticks as u32);
-        connection
-            .write_rtp_bounded(
-                at,
-                CONTROL_MID,
-                Some(self.send_primary),
-                RtpWrite {
-                    sequence: self.next_sequence,
-                    timestamp,
-                    marker: true,
-                    payload: payload.clone(),
-                    extensions: Vec::new(),
-                },
-                BoundedRtp {
-                    max_wire_bytes,
-                    max_primary_wire_bytes: None,
-                    clock: None,
-                    scope: None,
-                    replace_queued: false,
-                },
-            )
-            .map_err(|rejected| rejected.reason)?;
-        self.next_sequence = self.next_sequence.saturating_add(1);
-        Ok(())
+        RtpWrite {
+            sequence: self.next_sequence,
+            timestamp,
+            marker: true,
+            payload: payload.clone(),
+            extensions: Vec::new(),
+        }
+    }
+
+    const fn policy(max_wire_bytes: usize) -> BoundedRtp {
+        BoundedRtp {
+            max_wire_bytes,
+            max_primary_wire_bytes: None,
+            clock: None,
+            scope: None,
+            replace_queued: false,
+        }
     }
 
     /// Borrow an authenticated control datagram from this connection's event.

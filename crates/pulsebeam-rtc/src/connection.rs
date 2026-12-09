@@ -732,6 +732,17 @@ impl RtcConnection {
             .map_err(|(reason, packet)| RejectedRtp { reason, packet })
     }
 
+    pub(crate) fn check_rtp_layout(
+        &self,
+        mid: &str,
+        primary: u32,
+        packet: &RtpWrite,
+        policy: crate::BoundedRtp,
+    ) -> Result<(), WriteError> {
+        self.bounded_rtp_layout(mid, Some(primary), packet, policy, None)
+            .map(|_| ())
+    }
+
     fn bounded_rtp_layout(
         &self,
         mid: &str,

@@ -55,6 +55,10 @@ fn control_stream_preserves_payload_and_numbering_through_bounded_srtp() {
         send.write_payload(&mut client, now, &payload, CAP),
         Err(WriteError::InvalidState),
     );
+    assert_eq!(
+        send.check_payload(&client, &payload, CAP),
+        Err(WriteError::InvalidState)
+    );
     let mut connected = 0;
     for _ in 0..100 {
         now += Duration::from_millis(10);
@@ -69,6 +73,11 @@ fn control_stream_preserves_payload_and_numbering_through_bounded_srtp() {
     }
     assert_eq!(connected, 2);
     // With a one-byte narrower budget, the primary fits but the RTX OSN does not.
+    assert_eq!(
+        send.check_payload(&client, &payload, CAP - 1),
+        Err(WriteError::RtpTooLarge)
+    );
+    assert_eq!(send.check_payload(&client, &payload, CAP), Ok(()));
     assert_eq!(
         send.write_payload(&mut client, now, &payload, CAP - 1),
         Err(WriteError::RtpTooLarge),
