@@ -58,7 +58,7 @@ struct Samples {
     wan_live_data: HashMap<(IpAddr, IpAddr), (u64, u64, u32)>,
     wan_data_loss: Option<WanDataLoss>,
     shard_data: Option<ShardDataTrace>,
-    wan_data_sends: HashMap<String, pulsebeam_link::BindingCutoff>,
+    wan_data_sends: HashMap<String, [Option<pulsebeam_link::BindingCutoff>; 2]>,
     /// Direction of each origin's last forwarded-layer change: `true` for an upgrade.
     last_quality_direction: HashMap<ParticipantId, bool>,
     /// Every downstream estimate as `(elapsed, estimate_bps, desired_bps)`, keyed by the
@@ -179,17 +179,28 @@ struct WanDataLoss {
     report: WanDataLossReport,
 }
 
-pub(crate) fn record_wan_data_send(publication: String, cutoff: pulsebeam_link::BindingCutoff) {
+#[derive(Clone, Copy)]
+pub enum WanDataWriter {
+    Publisher,
+    Relay,
+}
+
+pub(crate) fn record_wan_data_send(
+    publication: String,
+    writer: WanDataWriter,
+    cutoff: pulsebeam_link::BindingCutoff,
+) {
     SAMPLES.with_borrow_mut(|samples| {
-        samples.wan_data_sends.insert(publication, cutoff);
+        samples.wan_data_sends.entry(publication).or_default()[writer as usize] = Some(cutoff);
     });
 }
 
-pub fn wan_data_send_ready(publication: &str) -> bool {
+pub fn wan_data_send_ready(publication: &str, writer: WanDataWriter) -> bool {
     SAMPLES.with_borrow(|samples| {
         samples
             .wan_data_sends
             .get(publication)
+            .and_then(|writers| writers[writer as usize].as_ref())
             .is_some_and(pulsebeam_link::BindingCutoff::is_live)
     })
 }

@@ -2015,7 +2015,11 @@ impl ShardExecution {
                         .install_publisher_send(source, route, lifetime, now);
                 #[cfg(feature = "sim")]
                 if installed && let Some((publication, cutoff)) = wan_data {
-                    crate::sim_metrics::record_wan_data_send(publication, cutoff);
+                    crate::sim_metrics::record_wan_data_send(
+                        publication,
+                        crate::sim_metrics::WanDataWriter::Publisher,
+                        cutoff,
+                    );
                 }
                 installed
             }

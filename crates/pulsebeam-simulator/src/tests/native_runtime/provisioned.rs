@@ -2033,20 +2033,17 @@ async fn prove_payload(
             Some(DataRepair::Handoff { relay }) => relay,
             _ => publisher_ip,
         };
+        use pulsebeam::sim_metrics::{WanDataWriter, wan_data_send_ready};
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !pulsebeam::sim_metrics::wan_data_send_ready(&pub_id) {
+            while !wan_data_send_ready(&pub_id, WanDataWriter::Publisher)
+                || matches!(data_repair, Some(DataRepair::Handoff { .. }))
+                    && !wan_data_send_ready(&pub_id, WanDataWriter::Relay)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("Reliable publisher WAN route never became ready: {pub_id}")
-        })?;
-        if let Some(DataRepair::Handoff { .. }) = data_repair {
-            // Viewer installation precedes the relay applying the downstream ACK.
-            // Give the provisioned control loop a round trip before sending Ordered bytes.
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        .map_err(|_| anyhow::anyhow!("Ordered WAN senders never became ready: {pub_id}"))?;
         let before = pulsebeam::sim_metrics::wan_live_data(live_sender, viewer_ip).0;
         publication.send(initial_payload.to_vec(), None).await?;
         let received = tokio::time::timeout(Duration::from_secs(3), feed.next())

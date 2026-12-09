@@ -272,6 +272,14 @@ impl Entry {
             },
             Phase::Shard(route, receipt) => match receipt.try_recv() {
                 Ok(true) => {
+                    #[cfg(feature = "sim")]
+                    if self.ack.window.profile() == pulsebeam_core::fabric::Profile::Data {
+                        crate::sim_metrics::record_wan_data_send(
+                            self.ack.publication.to_string(),
+                            crate::sim_metrics::WanDataWriter::Relay,
+                            self.cutoff.clone(),
+                        );
+                    }
                     self.phase = Phase::Active(route.clone());
                     true
                 }
