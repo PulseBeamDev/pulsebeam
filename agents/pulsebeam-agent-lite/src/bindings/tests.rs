@@ -222,9 +222,15 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     ));
     assert!(!bindings.session().rtc.rtp_ssrc_reserved(401));
     assert!(control.poll(NOW).unwrap().is_none());
+    assert!(matches!(
+        bindings.prepare_allocated(target, "alice", || Some(0), at, config),
+        Err(Error::Ssrc)
+    ));
+    let mut entropy = [0, 10, 11, 12, 13, 401, 401, 402].into_iter();
     let prepared = bindings
-        .prepare(GEN, id, instance(401), at, config)
+        .prepare_allocated(target, "alice", || entropy.next(), at, config)
         .unwrap();
+    let mid = format!("{id:x}");
     let rtp = bindings
         .session()
         .rtc
@@ -232,9 +238,10 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
         .unwrap()
         .outbound
         .into_iter()
-        .find(|b| b.mid == "bytes")
+        .find(|b| b.mid == mid)
         .unwrap();
     assert!(!rtp.encodings[0].active);
+    assert!(bindings.live_target(target.target()).is_none());
     assert!(bindings.live(id).is_none());
     assert!(matches!(
         bindings.enqueue_record(id, vec![1], at, expires),
@@ -246,6 +253,8 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     ));
     assert!(control.poll(NOW).unwrap().is_none());
     let (preparation, actual) = prepared.into_parts();
+    assert_eq!(actual.primary, 401);
+    assert_eq!(actual.repair, Some(402));
     control
         .binding_prepared(&preparation, actual.clone(), NOW)
         .unwrap();
@@ -264,7 +273,8 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     ));
     assert!(bindings.live(id).is_none());
     assert!(observe(&mut bindings, &mut control, &result, at));
-    let live = bindings.live(id).unwrap();
+    let (admitted_id, live) = bindings.live_target(preparation.target()).unwrap();
+    assert_eq!(admitted_id, id);
     assert_eq!(live.preparation.profile_id(), 4);
     assert_eq!(live.instance, &actual);
     assert_eq!(live.rtp.codec.payload_type, PT);
@@ -301,8 +311,9 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
             .unwrap()
             .outbound
             .iter()
-            .any(|b| b.mid == "bytes")
+            .any(|b| b.mid == mid)
     );
+    assert!(bindings.live_target(preparation.target()).is_none());
     assert!(!bindings.observe_result(GEN, &result, at).unwrap());
     assert!(matches!(bindings.apply(change), Err(Error::Preparation)));
     assert!(matches!(

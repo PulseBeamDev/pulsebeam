@@ -61,7 +61,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let mut tx = Peer::join(&http, endpoint, SOURCE, true).await?;
     let mut rx = Peer::join(&http, endpoint, SINK, false).await?;
     let voice_source = tx
-        .install("voice", 42, AdapterConfig::MediaSender, |desired| {
+        .install("voice", AdapterConfig::MediaSender, |desired| {
             desired.publications.push(PublicationIntent {
                 slot: "voice".into(),
                 kind: MediaKind::Audio,
@@ -73,7 +73,6 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let byte_source = tx
         .install(
             "bytes",
-            44,
             AdapterConfig::ByteSender(byte_record::SendConfig {
                 first_sequence: 1,
                 max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
@@ -94,7 +93,6 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let voice_sink = rx
         .install(
             "listen",
-            43,
             AdapterConfig::MediaReceiver(voice_receive),
             |desired| {
                 desired.audio.selected.push(TrackSelector {
@@ -108,7 +106,6 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let byte_sink = rx
         .install(
             "records",
-            45,
             AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
                 mode: TopicMode::Lossy,
                 reorder_delay: Duration::from_millis(60),
@@ -146,8 +143,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
 
-    tx.restrict_publication(&http, &voice_source.instance.mid)
-        .await?;
+    tx.restrict_publication(&http, &voice_source.name).await?;
     let revoked = tx.await_result(byte_source.resource, 1).await?;
     ensure!(
         matches!(revoked.outcome, Some(Outcome::Gone(failure)) if failure.code() == wire::FailureCode::PermissionDenied)
@@ -170,15 +166,15 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
 
     for installed in [voice_source, byte_source] {
         let resource = installed.resource;
-        let mode = (installed.instance.mid == "bytes").then_some(wire::DataDelivery::Lossy.into());
+        let mode = (installed.name == "bytes").then_some(wire::DataDelivery::Lossy.into());
         let changes = tx.change_desired(|desired| {
             desired
                 .publications
-                .retain(|item| item.track_id != installed.instance.mid);
+                .retain(|item| item.track_id != installed.name);
             desired
                 .topics
                 .publishers
-                .retain(|item| item.topic != installed.instance.mid);
+                .retain(|item| item.topic != installed.name);
         })?;
         ensure!(
             changes
@@ -202,7 +198,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
                     resource,
                     revision: 3,
                     action: Some(Action::Publication(wire::ControlPublication {
-                        name: installed.instance.mid.clone(),
+                        name: installed.name.clone(),
                         profile_id: installed.profile,
                         settings: Some(wire::ResourceSettings {
                             enabled: Some(true),
@@ -224,6 +220,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
 }
 
 struct Installed {
+    name: String,
     resource: u64,
     profile: u32,
     instance: wire::LiteRtpInstance,
@@ -590,8 +587,7 @@ impl Peer {
 
     async fn install(
         &mut self,
-        mid: &str,
-        primary: u32,
+        name: &str,
         config: AdapterConfig,
         change: impl FnOnce(&mut DesiredState),
     ) -> Result<Installed> {
@@ -604,29 +600,20 @@ impl Peer {
         let BindingChange::Prepare(preparation) = &change else {
             anyhow::bail!("expected cold preparation: {change:?}");
         };
+        let preparation = preparation.clone();
         let resource = preparation.resource();
         let profile = preparation.profile_id();
-        let repair = self
-            .bindings()?
-            .session()
-            .profiles
-            .table()
-            .get(profile, preparation.direction())
-            .context("missing agreed profile")?
-            .rtx_payload_type
-            .is_some();
+        let cname = self.carrier(self.active()?)?.connection.as_str().to_owned();
         self.bindings_mut()?.apply(change)?;
         let at = Instant::now();
-        let instance = wire::LiteRtpInstance {
-            mid: mid.into(),
-            primary,
-            repair: repair.then_some(primary + 100),
-            cname: "witness".into(),
-        };
-        let generation = self.generation()?;
-        let prepared =
-            self.bindings_mut()?
-                .prepare(generation, resource, instance, at.into(), config)?;
+        let mut rng = pulsebeam_runtime::rand::os_rng();
+        let prepared = self.bindings_mut()?.prepare_allocated(
+            &preparation,
+            &cname,
+            || Some(rng.next_u32()),
+            at.into(),
+            config,
+        )?;
         ensure!(self.bindings()?.live(resource).is_none());
         let (target, instance) = prepared.into_parts();
         self.control
@@ -638,6 +625,7 @@ impl Peer {
             .with_context(|| format!("cold Lite instance did not admit: {result:?}"))?;
         ensure!(live.admission.binding_id == resource);
         Ok(Installed {
+            name: name.into(),
             resource,
             profile,
             instance,

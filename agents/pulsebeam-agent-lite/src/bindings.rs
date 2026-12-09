@@ -11,7 +11,7 @@ use std::{
 };
 
 use pulsebeam_agent_core::{
-    jitter,
+    LiteResource, jitter,
     lite_control::{self, BindingChange, LiteControl, MAX_RESOURCES, Preparation, Update},
 };
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
@@ -95,6 +95,8 @@ pub enum Error {
     Preparation,
     #[error("Native Lite binding capacity exhausted")]
     Capacity,
+    #[error("could not allocate a fresh Lite SSRC")]
+    Ssrc,
     #[error(transparent)]
     Profile(#[from] InvalidProfile),
     #[error(transparent)]
@@ -292,6 +294,53 @@ impl Bindings {
     /// sequence and clock where applicable. Report the returned facts to
     /// LiteControl with `binding_prepared`. If it rejects the completion,
     /// retire this resource locally before driving the connection again.
+    /// Allocate on the actual RTC registry, including identities of retired
+    /// and control encodings. The host supplies entropy and its per-attempt CNAME.
+    pub fn prepare_allocated(
+        &mut self,
+        preparation: &Preparation,
+        cname: &str,
+        mut next_ssrc: impl FnMut() -> Option<u32>,
+        clock_origin: Instant,
+        config: AdapterConfig,
+    ) -> Result<Prepared, Error> {
+        let generation = preparation.generation();
+        let resource = preparation.resource();
+        self.check_generation(generation)?;
+        if !matches!(self.slots.get(&resource), Some(Slot::Pending(pending)) if pending == preparation)
+        {
+            return Err(Error::Preparation);
+        }
+        let profile = self
+            .session
+            .profiles
+            .table()
+            .get(preparation.profile_id(), preparation.direction())
+            .ok_or(InvalidProfile)?;
+        let mut fresh = |exclude| {
+            for _ in 0..16 {
+                let ssrc = next_ssrc().ok_or(Error::Ssrc)?;
+                if ssrc != 0 && ssrc != exclude && !self.session.rtc.rtp_ssrc_reserved(ssrc) {
+                    return Ok(ssrc);
+                }
+            }
+            Err(Error::Ssrc)
+        };
+        let primary = fresh(0)?;
+        let repair = profile
+            .rtx_payload_type
+            .map(|_| fresh(primary))
+            .transpose()?;
+        let instance = LiteRtpInstance {
+            // This is a monotonic physical lifetime, not a logical SDK slot.
+            mid: format!("{resource:x}"),
+            primary,
+            repair,
+            cname: cname.into(),
+        };
+        self.prepare(generation, resource, instance, clock_origin, config)
+    }
+
     pub fn prepare(
         &mut self,
         generation: u64,
@@ -434,6 +483,14 @@ impl Bindings {
 
     pub fn live(&self, resource: u64) -> Option<LiveBinding<'_>> {
         self.slots.get(&resource)?.live()
+    }
+
+    /// Find the currently admitted instance, never an outstanding preparation.
+    pub fn live_target(&self, target: &LiteResource) -> Option<(u64, LiveBinding<'_>)> {
+        self.slots.iter().find_map(|(&resource, slot)| {
+            let live = slot.live()?;
+            (live.preparation.target() == target).then_some((resource, live))
+        })
     }
 
     /// Correlate a normalized inbound primary, using the generation of the
