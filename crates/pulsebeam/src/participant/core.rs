@@ -1253,23 +1253,44 @@ impl Connection {
     ) -> bool {
         if grant.connection() != self.connection_id
             || !grant.is_live()
+            || source.profile() != emission.profile()
             || !self.fabric_io_authorized()
         {
             return false;
         }
         let publication = grant.publication();
         let receiver = grant.target().receiver;
-        let output = if receiver.is_some() {
-            self.direct_native_rtp_output(&grant, emission.profile())
+        use super::direct_rtp::{Output, Selector};
+        let output = if emission.profile() == pulsebeam_core::fabric::Profile::Data {
+            if selected_encoding.is_some() {
+                return false;
+            }
+            let Some(writer) = self.direct_native_data_output(&grant) else {
+                return false;
+            };
+            Output::Data(writer)
         } else {
-            self.whep_rtp_output(publication, emission.profile())
+            let endpoint = if receiver.is_some() {
+                self.direct_native_rtp_output(&grant, emission.profile())
+            } else {
+                self.whep_rtp_output(publication, emission.profile())
+            };
+            let Some((mid, primary)) = endpoint else {
+                return false;
+            };
+            if !self.bind_rtp_output(mid, primary, emission, selected_encoding.is_some(), true) {
+                return false;
+            }
+            Output::Media {
+                mid,
+                selected: selected_encoding.map(Selector::new),
+                dependency_descriptors: emission.carries_video_dd()
+                    && self
+                        .transport
+                        .fabric_rtp_extension_id(mid, primary, pulsebeam_core::dd::URI)
+                        .is_some(),
+            }
         };
-        let Some((mid, primary)) = output else {
-            return false;
-        };
-        if !self.bind_rtp_output(mid, primary, emission, selected_encoding.is_some(), true) {
-            return false;
-        }
         if let Some(authority) = self
             .direct_rtp
             .as_ref()
@@ -1286,6 +1307,9 @@ impl Connection {
                 return true;
             }
             self.revoke_direct_rtp(&authority);
+            if matches!(output, Output::Data(_)) {
+                return false;
+            }
         }
         if self.direct_rtp.is_none() {
             let Some(wake) = wakes.register(self.connection_id) else {
@@ -1301,15 +1325,9 @@ impl Connection {
             return false;
         };
         inbox.install(super::direct_rtp::Binding {
-            mid,
             authority,
+            output,
             reported: false,
-            selected: selected_encoding.map(super::direct_rtp::Selector::new),
-            dependency_descriptors: emission.carries_video_dd()
-                && self
-                    .transport
-                    .fabric_rtp_extension_id(mid, primary, pulsebeam_core::dd::URI)
-                    .is_some(),
         });
         true
     }
@@ -1335,15 +1353,30 @@ impl Connection {
     }
 
     fn revoke_direct_rtp(&mut self, authority: &crate::fabric::Match) {
-        if let Some((scope, mid)) = self
+        if let Some((scope, output)) = self
             .direct_rtp
             .as_mut()
             .and_then(|inbox| inbox.revoke(authority.id()))
         {
-            let active = self.direct_selected_active(mid, scope).then_some(mid);
-            self.retire_fabric_rtp_scope(scope, active);
+            match output {
+                super::direct_rtp::Output::Media { mid, .. } => {
+                    let active = self.direct_selected_active(mid, scope).then_some(mid);
+                    self.retire_fabric_rtp_scope(scope, active);
+                }
+                super::direct_rtp::Output::Data(writer) => {
+                    self.fence_direct_data_writer(authority, writer);
+                }
+            }
             self.update_direct_native_receiver(authority, false);
         }
+    }
+
+    pub(super) fn write_direct_rtp_data(
+        &mut self,
+        writer: pulsebeam_rtc::RtpDataChannel,
+        image: &crate::route::fabric::local::OwnedPacket,
+    ) {
+        self.transport.write_rtp_data(writer, image);
     }
 
     pub(crate) fn direct_rtp_authorizes(&self, scope: pulsebeam_rtc::MediaScope) -> bool {

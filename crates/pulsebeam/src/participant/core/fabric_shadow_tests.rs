@@ -950,7 +950,107 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
             .unwrap();
         assert_eq!(foreign.channel(), local.channel());
         assert_ne!(foreign, local);
+        // Use the live logical receiver's installed SCTP writer with a direct
+        // Fabric match. Arbitrary payload bytes must not enter legacy DATA decoding.
+        use crate::route::fabric::{
+            local::Emission,
+            subscriber::{Interests, Target},
+        };
+        use pulsebeam_core::fabric::{FabricPacket, Header};
+        use pulsebeam_runtime::rt::{EndpointWakes, ManagedService};
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Waker},
+        };
+        let (fabric, driver) = crate::fabric::channel();
+        let mut service = ManagedService::without_socket(driver);
+        let mut turn = || {
+            assert!(
+                pin!(&mut service)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        };
+        let source = fabric.publisher(id, Profile::Data, None, None).unwrap();
+        let mut interests = Interests::default();
+        let target = Target {
+            connection: shard.receiver().connection_id,
+            receiver: Some(reference),
+        };
+        let mut change = interests.replace(id, &[target].into());
+        let grant = change.opened.pop().unwrap();
+        let wakes = EndpointWakes::new(std::num::NonZeroUsize::MIN);
+        assert!(shard.receiver().install_direct_rtp(
+            &fabric,
+            &source.source(),
+            Emission::data(false),
+            None,
+            grant.clone(),
+            &wakes,
+        ));
+        assert_eq!(shard.receiver().take_direct_install_reports().count(), 0);
+        turn();
+        let report = shard
+            .receiver()
+            .take_direct_install_reports()
+            .next()
+            .unwrap();
+        assert_eq!(report.state, crate::fabric::InstallState::Installed);
+        let payload: &[u8] = b"opaque";
+        let packet = |sequence, at| crate::fabric::Packet {
+            image: FabricPacket::new(
+                Header {
+                    profile: Profile::Data,
+                    sequence,
+                    timestamp: 10,
+                    marker: true,
+                },
+                &[],
+                Box::from(payload),
+            )
+            .unwrap()
+            .into(),
+            position: sequence.into(),
+            arrival: at,
+            sender_ntp: None,
+        };
+        source.publish(packet(65_577, Instant::now()));
+        turn();
+        shard.receiver().drain_direct_rtp(Instant::now());
+        subscriber.data_received.clear();
+        for _ in 0..16 {
+            subscriber.step(shard.receiver(), None);
+        }
+        let message = subscriber
+            .data_received
+            .iter()
+            .find(|message| message.id == subscriber_channel)
+            .unwrap();
+        let wire = pulsebeam_rtc::BareRtp::new(
+            2,
+            pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
+            pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
+        )
+        .unwrap();
+        let received = wire.parse(&message.data).unwrap();
+        assert_eq!(
+            (
+                received.sequence(),
+                received.timestamp(),
+                received.marker(),
+                received.payload()
+            ),
+            (41, 10, true, payload)
+        );
+        subscriber.data_received.clear();
+        source.publish(packet(65_578, Instant::now()));
+        turn();
+        assert_eq!(interests.replace(id, &Default::default()).closed.len(), 1);
+        shard.receiver().drain_direct_rtp(Instant::now());
+        assert!(!report.authority.is_live());
         let retire = subscriber_control.retirement_command(reference).unwrap();
+        shard.receiver().retire_closed_direct_rtp(&grant);
         subscriber_control.command(retire);
         let (owner, mut sink) = shard.receiver_with_sink();
         owner.begin_native_control_turn(subscriber.clock.monotonic, &mut sink);
@@ -980,6 +1080,12 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
                 .contains_key(&reference)
         );
         assert!(shard.receiver().disconnect_reason.is_none());
+        assert!(
+            !subscriber
+                .data_received
+                .iter()
+                .any(|message| message.id == subscriber_channel)
+        );
     }
 }
 

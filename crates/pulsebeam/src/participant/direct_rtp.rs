@@ -29,11 +29,27 @@ pub(super) struct Inbox {
 }
 
 pub(super) struct Binding {
-    pub(super) mid: Mid,
     pub(super) authority: Match,
-    pub(super) dependency_descriptors: bool,
-    pub(super) selected: Option<Selector>,
+    pub(super) output: Output,
     pub(super) reported: bool,
+}
+
+pub(super) enum Output {
+    Media {
+        mid: Mid,
+        dependency_descriptors: bool,
+        selected: Option<Selector>,
+    },
+    Data(pulsebeam_rtc::RtpDataChannel),
+}
+
+impl Output {
+    fn encoding(&self) -> Option<crate::route::fabric::RtpSourceEncoding> {
+        match self {
+            Self::Media { selected, .. } => selected.as_ref().map(|selector| selector.encoding),
+            Self::Data(_) => None,
+        }
+    }
 }
 
 impl Inbox {
@@ -68,7 +84,7 @@ impl Inbox {
             let grant = binding.authority.grant();
             grant.publication() == publication
                 && grant.target().receiver == receiver
-                && binding.selected.as_ref().map(|selector| selector.encoding) == encoding
+                && binding.output.encoding() == encoding
         })
     }
 
@@ -90,12 +106,12 @@ impl Inbox {
         })
     }
 
-    pub(super) fn revoke(&mut self, id: NonZeroU64) -> Option<(MediaScope, Mid)> {
+    pub(super) fn revoke(&mut self, id: NonZeroU64) -> Option<(MediaScope, Output)> {
         let binding = self.bindings.remove(&id)?;
         binding.authority.revoke();
         self.held.take_if(|held| held.authority.id() == id);
         self.picture.take_if(|picture| picture.authority == id);
-        Some((scope(id), binding.mid))
+        Some((scope(id), binding.output))
     }
 
     pub(super) fn authority(&self, scope: MediaScope) -> Option<&Match> {
@@ -127,11 +143,30 @@ impl Inbox {
             {
                 continue;
             }
-            if binding.selected.is_some() {
-                selected::deliver(owner, binding, &mut self.picture, delivery, now, unix_now);
+            let (mid, dependency_descriptors, selected) = match &mut binding.output {
+                Output::Media {
+                    mid,
+                    dependency_descriptors,
+                    selected,
+                } => (*mid, *dependency_descriptors, selected),
+                Output::Data(writer) => {
+                    owner.write_direct_rtp_data(*writer, &delivery.packet.image);
+                    continue;
+                }
+            };
+            if let Some(selector) = selected {
+                selected::deliver(
+                    owner,
+                    (mid, &binding.authority),
+                    selector,
+                    &mut self.picture,
+                    delivery,
+                    now,
+                    unix_now,
+                );
                 continue;
             }
-            let dd = if binding.dependency_descriptors {
+            let dd = if dependency_descriptors {
                 if delivery
                     .dd
                     .as_ref()
@@ -167,7 +202,7 @@ impl Inbox {
             };
             if matches!(
                 owner.queue_bound_fabric_rtp(
-                    binding.mid,
+                    mid,
                     scope(delivery.authority.id()),
                     (position, &image, output),
                     None,

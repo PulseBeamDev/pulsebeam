@@ -14,7 +14,7 @@ use crate::{
     rtp::fabric_egress::OutputEvidence,
 };
 
-use super::{Binding, scope};
+use super::{Match, Mid, scope};
 
 pub(in crate::participant) struct Selector {
     pub(super) encoding: RtpSourceEncoding,
@@ -142,19 +142,15 @@ impl Picture {
 
 pub(super) fn deliver(
     owner: &mut Connection,
-    binding: &mut Binding,
+    (mid, authority): (Mid, &Match),
+    selector: &mut Selector,
     picture: &mut Option<Picture>,
     delivery: Delivery,
     now: Instant,
     unix_now: u64,
 ) {
-    let Some(selector) = &mut binding.selected else {
-        return;
-    };
-    let authority = &binding.authority;
     let scope = scope(authority.id());
     let publication = authority.grant().publication();
-    let mid = binding.mid;
     let encoding = selector.encoding;
     let desired = owner
         .direct_selected_target(mid, publication, encoding)

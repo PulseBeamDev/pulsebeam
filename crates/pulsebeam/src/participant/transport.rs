@@ -787,6 +787,29 @@ impl RtcDriver {
         )
     }
 
+    pub(super) fn write_rtp_data(
+        &mut self,
+        binding: pulsebeam_rtc::RtpDataChannel,
+        packet: &crate::route::fabric::local::OwnedPacket,
+    ) {
+        let header = packet.header();
+        let [lo, hi, ..] = header.sequence.to_le_bytes();
+        if self
+            .rtc
+            .send_rtp_data(
+                self.rtc_clock.into(),
+                binding,
+                u16::from_le_bytes([lo, hi]),
+                header.timestamp,
+                header.marker,
+                packet.payload(),
+            )
+            .is_ok()
+        {
+            self.rtc_needs_drain = true;
+        }
+    }
+
     pub(crate) fn cancel_data_channel_installation(
         &mut self,
         installation: pulsebeam_rtc::DataChannelInstallation,

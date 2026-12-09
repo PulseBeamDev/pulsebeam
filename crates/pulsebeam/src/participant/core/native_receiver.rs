@@ -1003,6 +1003,62 @@ impl Connection {
         (rtp.fabric_profile == Some(profile)).then(|| (rtp.mid(), rtp.ssrc().into()))
     }
 
+    pub(super) fn direct_native_data_output(
+        &self,
+        grant: &crate::route::fabric::subscriber::Subscriber,
+    ) -> Option<pulsebeam_rtc::RtpDataChannel> {
+        let reference = grant.target().receiver?;
+        let receiver = self.native_receivers.receivers.get(&reference)?;
+        if self.native_callback_fenced(reference)
+            || receiver.source != grant.publication()
+            || !receiver.installed()
+            || !receiver.enabled
+            || receiver.failed
+            || receiver.retiring
+        {
+            return None;
+        }
+        self.transport
+            .bind_rtp_data(receiver.installation?, receiver.fabric.as_ref()?.parameters)
+    }
+
+    pub(super) fn fence_direct_data_writer(
+        &mut self,
+        authority: &crate::fabric::Match,
+        writer: pulsebeam_rtc::RtpDataChannel,
+    ) {
+        let Some(reference) = authority.grant().target().receiver else {
+            return;
+        };
+        let installation = writer.installation();
+        if self
+            .transport
+            .cancel_data_channel_installation(installation)
+            .is_err()
+        {
+            self.disconnect(DisconnectReason::SignalingOutput);
+            return;
+        }
+        if matches!(
+            self.transport.data_channel_installation(installation),
+            Some(pulsebeam_rtc::DataChannelInstallationState::Closed)
+        ) {
+            self.native_receivers
+                .resetting_writers
+                .insert(installation, reference);
+        }
+        if self
+            .native_receivers
+            .receivers
+            .get(&reference)
+            .is_some_and(|receiver| {
+                !receiver.retiring && receiver.installation == Some(installation)
+            })
+        {
+            self.native_resource_ended(reference);
+        }
+    }
+
     pub(super) fn update_direct_native_receiver(
         &mut self,
         authority: &crate::fabric::Match,
@@ -1012,12 +1068,16 @@ impl Connection {
         let Some(reference) = grant.target().receiver else {
             return;
         };
-        if installed
-            && self
-                .direct_native_rtp_output(grant, authority.profile())
-                .is_none()
-        {
-            return;
+        if installed {
+            let ready = if authority.profile() == pulsebeam_core::fabric::Profile::Data {
+                self.direct_native_data_output(grant).is_some()
+            } else {
+                self.direct_native_rtp_output(grant, authority.profile())
+                    .is_some()
+            };
+            if !ready {
+                return;
+            }
         }
         let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
             return;
