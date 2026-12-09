@@ -817,9 +817,17 @@ impl Association {
             let (id, delivery) = match &queued.event {
                 DataChannelEvent::Opened { channel, .. }
                 | DataChannelEvent::Message { channel, .. } => (*channel, Delivery::OpenChannel),
+                DataChannelEvent::ResetComplete {
+                    installation: Some(_),
+                    ..
+                }
+                | DataChannelEvent::ResetFailed {
+                    installation: Some(_),
+                    ..
+                } => return Some(Event::DataChannel(queued.event)),
                 DataChannelEvent::Closed { channel }
-                | DataChannelEvent::ResetComplete { channel }
-                | DataChannelEvent::ResetFailed { channel } => (*channel, Delivery::Terminal),
+                | DataChannelEvent::ResetComplete { channel, .. }
+                | DataChannelEvent::ResetFailed { channel, .. } => (*channel, Delivery::Terminal),
                 DataChannelEvent::InstallationFailed { .. } => {
                     return Some(Event::DataChannel(queued.event));
                 }
@@ -1452,12 +1460,23 @@ impl Association {
 
     fn push_reset_outcome(&mut self, stream: StreamId, success: bool) {
         let channel = DataChannelId::from_value(stream.0);
+        let installation = self.channel(stream).map(|active| DataChannelInstallation {
+            context: self.context,
+            channel,
+            lifetime: active.lifetime,
+        });
         let event = if success {
-            DataChannelEvent::ResetComplete { channel }
+            DataChannelEvent::ResetComplete {
+                channel,
+                installation,
+            }
         } else {
-            DataChannelEvent::ResetFailed { channel }
+            DataChannelEvent::ResetFailed {
+                channel,
+                installation,
+            }
         };
-        if self.channels.contains_key(&stream) {
+        if installation.is_some() {
             self.push_event(event, 0);
         } else if let Some(reset) = self.resetting.get_mut(&stream)
             && reset.notification_reserved
@@ -1767,8 +1786,8 @@ impl Association {
         let (DataChannelEvent::Opened { channel, .. }
         | DataChannelEvent::Message { channel, .. }
         | DataChannelEvent::Closed { channel }
-        | DataChannelEvent::ResetComplete { channel }
-        | DataChannelEvent::ResetFailed { channel }) = &event
+        | DataChannelEvent::ResetComplete { channel, .. }
+        | DataChannelEvent::ResetFailed { channel, .. }) = &event
         else {
             return false;
         };
@@ -2990,6 +3009,11 @@ mod tests {
             matches!(right.poll_event(now), Some(Event::DataChannel(DataChannelEvent::Opened { channel, .. })) if channel == id)
         );
         let old_lifetime = left.channel(stream).unwrap().lifetime;
+        let installation = DataChannelInstallation {
+            context: left.context,
+            channel: id,
+            lifetime: old_lifetime,
+        };
         right
             .send(now, id, DataMessage::Binary(Bytes::from_static(b"old")))
             .unwrap();
@@ -3013,9 +3037,19 @@ mod tests {
         left.close_channel(now, id).unwrap();
         assert_eq!(left.test_reset_runtime_bytes(), RESET_BYTES);
         assert_eq!(left.queued_inbound_payload_bytes, queued);
+        assert!(
+            !left
+                .events
+                .iter()
+                .any(|event| { matches!(event.event, DataChannelEvent::ResetComplete { .. }) })
+        );
         assert_eq!(
-            left.send(now, id, DataMessage::Binary(Bytes::from_static(b"blocked")))
-                .map_err(|(error, _)| error),
+            left.send_installed(
+                now,
+                installation,
+                DataMessage::Binary(Bytes::from_static(b"blocked"))
+            )
+            .map_err(|(error, _)| error),
             Err(WriteError::InvalidState)
         );
         assert_eq!(
@@ -3057,7 +3091,7 @@ mod tests {
             matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::Closed { channel }) if *channel == id)
         );
         assert!(
-            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::ResetComplete { channel }) if *channel == id)
+            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::ResetComplete { channel, installation: Some(token) }) if *channel == id && *token == installation)
         );
         assert!(events.next().is_none());
         assert!(
@@ -3070,7 +3104,7 @@ mod tests {
             right_events.push(event);
         }
         assert!(right_events.iter().any(|event| matches!(event,
-            Event::DataChannel(DataChannelEvent::ResetComplete { channel }) if *channel == id
+            Event::DataChannel(DataChannelEvent::ResetComplete { channel, .. }) if *channel == id
         )));
 
         // Until dequeue, the old events still own slots and the Opened config.
@@ -3100,11 +3134,15 @@ mod tests {
             left_events.push(event);
         }
         assert_eq!(opened_channel(&left_events), Some(id));
-        assert_eq!(
-            left_events.len(),
-            1,
-            "old queued completion must not reach the replacement"
-        );
+        assert!(matches!(
+            left_events.as_slice(),
+            [
+                Event::DataChannel(DataChannelEvent::ResetComplete { installation: Some(token), .. }),
+                Event::DataChannel(DataChannelEvent::Opened { .. }),
+            ] if *token == installation
+        ));
+        left.cancel_installation(now, installation).unwrap();
+        assert!(left.channel(stream).unwrap().state == ChannelState::Open);
         assert_eq!(left.config_runtime_bytes, config_bytes);
         assert_eq!(left.queued_inbound_payload_bytes, 0);
         right
@@ -3154,7 +3192,7 @@ mod tests {
             &mut right_events,
         );
         assert!(!left.resetting.contains_key(&StreamId(unknown.value())));
-        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::ResetComplete { channel }) if *channel == unknown)));
+        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::ResetComplete { channel, installation: None }) if *channel == unknown)));
         assert!(left.channels[&stream].state == ChannelState::Open);
         assert_eq!(left.test_reset_runtime_bytes(), RESET_BYTES);
     }
@@ -3290,7 +3328,7 @@ mod tests {
             cutoffs.push(event);
         }
         assert!(cutoffs.iter().all(|event| !matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, .. }) if channel.value() == 2)));
-        assert!(cutoffs.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::ResetComplete { channel }) if channel.value() == 2)));
+        assert!(cutoffs.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::ResetComplete { channel, .. }) if channel.value() == 2)));
         assert!(cutoffs.iter().all(|event| !matches!(event, Event::DataChannel(DataChannelEvent::Closed { channel }) if channel.value() == 6)));
         assert_eq!(
             right.config_runtime_bytes,
@@ -3342,7 +3380,7 @@ mod tests {
         while let Some(event) = left.poll_event(now) {
             failed.push(event);
         }
-        assert_eq!(failed.iter().filter(|event| matches!(event, Event::DataChannel(DataChannelEvent::ResetFailed { channel }) if channel.value() == unknown.0)).count(), 1);
+        assert_eq!(failed.iter().filter(|event| matches!(event, Event::DataChannel(DataChannelEvent::ResetFailed { channel, installation: None }) if channel.value() == unknown.0)).count(), 1);
         left.fail_reset(unknown);
         assert!(left.poll_event(now).is_none());
         assert!(left.resetting[&unknown].failed);

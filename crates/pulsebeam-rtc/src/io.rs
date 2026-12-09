@@ -138,11 +138,17 @@ pub enum DataChannelEvent {
     /// Local delivery is fenced. This alone does not permit stream-ID reuse.
     Closed { channel: DataChannelId },
     /// Both reset directions completed and the native receive queue was drained.
-    /// The stream ID is reusable; callers still fence callbacks already handed
-    /// out for the old application/channel-object lifetime.
-    ResetComplete { channel: DataChannelId },
+    /// The token, when present, names the retired installation even if its SID
+    /// already belongs to a successor. Unknown-stream resets carry no token.
+    ResetComplete {
+        channel: DataChannelId,
+        installation: Option<crate::DataChannelInstallation>,
+    },
     /// Reset failed. The stream remains unavailable until association teardown.
-    ResetFailed { channel: DataChannelId },
+    ResetFailed {
+        channel: DataChannelId,
+        installation: Option<crate::DataChannelInstallation>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
