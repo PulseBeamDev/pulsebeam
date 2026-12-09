@@ -4095,6 +4095,22 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
         path.drive_fabric();
         let pending = admit(&mut pair, &mut path).expect("RTC ticket for scoped writer cutoff");
         path.prove_scoped_tcp_cutoff(pending);
+        publish_direct_video(
+            &mut tx,
+            &mut path,
+            tx_mid,
+            tx_pt,
+            102,
+            Some(&[0xc0, 0, 12, 0x80, 0, 0x3b, 0x40, 0]),
+        )
+        .await;
+        path.drive_fabric();
+        let successor = admit(&mut pair, &mut path).expect("the successor still admits media");
+        submit_direct_video(&mut pair, &mut path, successor);
+        assert_eq!(
+            pair.received.last().unwrap().payload.as_ref(),
+            [0xff, 0x00, 102]
+        );
     }
 }
 

@@ -2660,8 +2660,12 @@ impl ShardExecution {
         let track = self.runtime.track_handle(change.publication);
         let mut revoke = Vec::new();
         for grant in &change.revoke {
+            if grant.publication() != change.publication {
+                continue;
+            }
             let connection = grant.connection();
-            if let Some(cutoff) = change.cutoff
+            if !grant.is_live()
+                && let Some(cutoff) = change.cutoff
                 && let Some(frame) = self.writes.frame_ticket_mut(connection)
                 && frame
                     .grant
