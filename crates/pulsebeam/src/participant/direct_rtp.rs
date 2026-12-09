@@ -181,13 +181,7 @@ impl Inbox {
             } else {
                 None
             };
-            let Some(image) = delivery
-                .packet
-                .image
-                .arrival_view(delivery.packet.image.remaining_hops())
-            else {
-                continue;
-            };
+            let image = delivery.packet.image.as_view();
             let position = delivery.packet.position;
             let output = OutputEvidence {
                 mode: Mode::Whole,

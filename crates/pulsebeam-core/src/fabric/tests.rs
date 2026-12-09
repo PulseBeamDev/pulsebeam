@@ -8,7 +8,7 @@ use ExtensionKind::*;
 use Profile::*;
 
 #[test]
-fn source_content_ignores_hop_budget_but_not_timestamp() {
+fn source_content_includes_timestamp() {
     let header = Header {
         profile: H264,
         marker: true,
@@ -16,12 +16,6 @@ fn source_content_ignores_hop_budget_but_not_timestamp() {
         timestamp: 99,
     };
     let packet = FabricPacket::new(header, &[], [42]).unwrap();
-    assert!(
-        packet
-            .arrival_view(0)
-            .unwrap()
-            .same_content(&packet.arrival_view(6).unwrap())
-    );
     let conflict = FabricPacket::new(
         Header {
             timestamp: 100,
@@ -121,7 +115,7 @@ fn projections_preserve_every_legal_extension_subset() {
                     .unwrap();
                     let len = window.write(position, &decoded, &mut rtp).unwrap();
                     assert_eq!(rtp[0], if mask == 0 { 0x80 } else { 0x90 });
-                    assert_eq!(rtp[1], if header.marker { 0xe6 } else { 0x66 });
+                    assert_eq!(rtp[1], profile as u8 | (u8::from(header.marker) << 7));
                     if mask != 0 {
                         let rtp_profile = if two { [0x10, 0] } else { [0xbe, 0xde] };
                         let words = metadata.div_ceil(4);
@@ -140,7 +134,6 @@ fn projections_preserve_every_legal_extension_subset() {
                     let (received, image) = window.decode(&rtp[..len]).unwrap();
                     assert_eq!(received, position);
                     assert!(image.same_content(&decoded));
-                    assert_eq!(image.remaining_hops(), 6);
                 }
             }
         }
@@ -184,7 +177,7 @@ fn both_decoders_reject_duplicate_or_descending_ids_in_both_forms() {
         assert_eq!(agreement.decode(&native), Err(WireError::ExtensionLayout));
 
         let words = block.len().div_ceil(4);
-        let mut rtp = vec![0x90, 0x66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut rtp = vec![0x90, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         rtp.extend(if two { [0x10, 0] } else { [0xbe, 0xde] });
         rtp.extend(u16::try_from(words).unwrap().to_be_bytes());
         rtp.extend_from_slice(block);

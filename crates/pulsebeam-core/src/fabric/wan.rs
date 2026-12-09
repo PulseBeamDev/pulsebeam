@@ -1,10 +1,10 @@
 //! PRODUCTION WIRE CONTRACT — EDIT WITH EXTREME CARE. Changes can break deployed clients, mixed-version nodes, and production traffic. Require compatibility review and wire-vector tests.
 //!
-//! Fabric WAN RTP timing revision 1, using the [RFC #275 §9.1][rfc] layout.
+//! Fabric WAN RTP timing revision 1, based on [RFC #275 §9.1][rfc].
 //! The authenticated route
 //! selects the profile, SSRC, aligned 32,768-position window and allowed RTP
-//! extensions. The header has V=2, P=0, CC=0, optional X, M, PT=96+H, low
-//! sequence bits, timestamp and SSRC. Fields are big-endian. An RFC 8285 block
+//! extensions. The header has V=2, P=0, CC=0, optional X, M, fixed profile PT,
+//! low sequence bits, timestamp and SSRC. Fields are big-endian. An RFC 8285 block
 //! uses ascending IDs 2–9 and minimum zero padding. An explicitly selected
 //! VP9 forward projection or protected H264 base leg may append a hop-only
 //! omission run at ID 10. It
@@ -19,8 +19,8 @@
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 
 use super::{
-    BorrowedPacket, ExtensionKind, FabricPacket, Form, Header, MAX_HOPS, MAX_WAN_RTP_BYTES,
-    Profile, WireError, check_wan_size, wan_size,
+    BorrowedPacket, ExtensionKind, FabricPacket, Form, Header, MAX_WAN_RTP_BYTES, Profile,
+    WireError, check_wan_size, wan_size,
 };
 
 mod window_bits;
@@ -30,7 +30,8 @@ use window_bits::low32;
 
 pub const TIMING_REVISION: u8 = 1;
 pub const WINDOW_TUPLE_BYTES: usize = 17;
-const HOP_PT: u8 = 96;
+pub const WINDOW_REVISION: u8 = 2;
+const RTX_PT_OFFSET: u8 = 8;
 const GCM_TAG_BYTES: usize = 16;
 const OMISSION_ID: u8 = 10;
 
@@ -83,7 +84,7 @@ impl Window {
     pub fn from_tuple(tuple: [u8; WINDOW_TUPLE_BYTES], emission: u16) -> Result<Self, WireError> {
         let [
             3,
-            1,
+            WINDOW_REVISION,
             TIMING_REVISION,
             profile,
             a,
@@ -161,7 +162,7 @@ impl Window {
         let [i, j, k, l] = self.ssrc.get().to_be_bytes();
         [
             3,
-            1,
+            WINDOW_REVISION,
             TIMING_REVISION,
             profile,
             a,
@@ -212,6 +213,12 @@ impl Window {
 
     pub const fn profile(self) -> Profile {
         self.profile
+    }
+
+    /// The immutable primary PT and its RFC 4588 RTX mapping.
+    pub const fn payload_types(self) -> [u8; 2] {
+        let primary = self.profile as u8;
+        [primary, primary + RTX_PT_OFFSET]
     }
 
     pub const fn emission(self) -> u16 {
@@ -271,12 +278,8 @@ impl Window {
             return Err(WireError::RouteKey);
         }
         let position = self.position(u16::from_be_bytes([*a, *b]))?;
-        let hops = (pt & 0x7f)
-            .checked_sub(HOP_PT)
-            .filter(|hops| *hops <= MAX_HOPS)
-            .ok_or(WireError::PayloadType)?;
-        if hops == MAX_HOPS {
-            return Err(WireError::NetworkHop);
+        if pt & 0x7f != self.payload_types()[0] {
+            return Err(WireError::PayloadType);
         }
         let (form, optional, omission, payload) = if *first == 0x90 {
             let [a, b, c, d, rest @ ..] = body else {
@@ -307,7 +310,6 @@ impl Window {
                     sequence: low32(position),
                     timestamp: u32::from_be_bytes([*c, *d, *e, *f]),
                 },
-                hops,
                 form,
                 optional,
                 payload,
@@ -318,8 +320,7 @@ impl Window {
         ))
     }
 
-    /// Write a new hop. Retries on that hop use the same image and do not
-    /// decrement again. SRTP index ownership is separate from this codec.
+    /// Serialize a primary RTP image. SRTP index ownership is separate.
     pub fn write<P: AsRef<[u8]>, E: AsRef<[u8]>>(
         self,
         position: u64,
@@ -385,7 +386,6 @@ impl Window {
         {
             return Err(WireError::Window);
         }
-        let hops = packet.hops.checked_sub(1).ok_or(WireError::HopExhausted)?;
         let optional = packet.optional.as_ref();
         for ext in packet.extensions() {
             self.check_extension(ext.kind as u8, ext.value)?;
@@ -411,7 +411,7 @@ impl Window {
         let [_, _, a, b] = header.sequence.to_be_bytes();
         let [c, d, e, f] = header.timestamp.to_be_bytes();
         let [i, j, k, l] = self.ssrc.get().to_be_bytes();
-        let pt = HOP_PT.saturating_add(hops) | (u8::from(header.marker) << 7);
+        let pt = self.payload_types()[0] | (u8::from(header.marker) << 7);
         let (base, block) = rtp
             .split_at_mut_checked(12)
             .ok_or(WireError::OutputTooSmall)?;

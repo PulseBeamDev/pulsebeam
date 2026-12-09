@@ -2810,16 +2810,15 @@ impl ShardRuntime {
             return Err(Rejection::Binding);
         }
         let sequence = publication.sequence;
-        let original = bound
+        bound
             .fanout
             .endpoint_data(sequence)
             .ok_or(Rejection::Stale)?;
-        let hops = original.remaining_hops();
         let ordered = publication.reliable.map(|admission| admission.unit);
         let mut report = bound
             .fanout
             .offer_retained_data(now, publication.arrival, sequence)?;
-        Self::forward_publisher_branches(bound, now, sequence, hops, ordered, &mut report);
+        Self::forward_publisher_branches(bound, now, sequence, ordered, &mut report);
         Ok(report)
     }
 
@@ -2917,7 +2916,7 @@ impl ShardRuntime {
             .any(|hop| now < hop.route.tx.expires() && hop.route.tx.is_live());
         let clock = &mut bound.publisher_clock;
         let mut assigned = None;
-        let Some((sequence, hops, mut report)) =
+        let Some((sequence, mut report)) =
             bound
                 .fanout
                 .offer_endpoint_media(now, input, peer_repair, |arrival, timestamp| {
@@ -2961,7 +2960,7 @@ impl ShardRuntime {
                 sender_ntp,
             });
         }
-        Self::forward_publisher_branches(bound, now, sequence, hops, None, &mut report);
+        Self::forward_publisher_branches(bound, now, sequence, None, &mut report);
         Ok(report)
     }
 
@@ -3000,9 +2999,8 @@ impl ShardRuntime {
         } else {
             None
         };
-        let hops = packet.remaining_hops();
         let mut report = bound.fanout.offer(now, arrival, sequence, packet)?;
-        Self::forward_publisher_branches(bound, now, sequence, hops, ordered, &mut report);
+        Self::forward_publisher_branches(bound, now, sequence, ordered, &mut report);
         Ok(report)
     }
 
@@ -3052,10 +3050,7 @@ impl ShardRuntime {
         ) else {
             return;
         };
-        let Some(frozen) = bound
-            .fanout
-            .transit(packet.position, packet.image.remaining_hops())
-        else {
+        let Some(frozen) = bound.fanout.transit(packet.position) else {
             return;
         };
         for hop in publisher_sends {
@@ -3074,7 +3069,6 @@ impl ShardRuntime {
         bound: &mut FabricSource,
         now: pulsebeam_runtime::time::Instant,
         sequence: u64,
-        hops: u8,
         ordered: Option<crate::route::fabric::local::DataExpectation>,
         report: &mut Offers,
     ) {
@@ -3088,7 +3082,7 @@ impl ShardRuntime {
             return;
         };
         if (!destinations.is_empty() || !publisher_sends.is_empty())
-            && let Some(frozen) = bound.fanout.transit(sequence, hops)
+            && let Some(frozen) = bound.fanout.transit(sequence)
         {
             for destination in destinations {
                 if ordered.is_some_and(|unit| {

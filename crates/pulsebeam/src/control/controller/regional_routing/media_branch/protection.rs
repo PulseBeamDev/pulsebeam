@@ -1,9 +1,11 @@
 use std::{collections::BTreeSet, num::NonZeroU64};
 
-use pulsebeam_core::fabric::MAX_HOPS;
 use serde::{Deserialize, Serialize};
 
-use crate::cluster::declarations::Role;
+use crate::{
+    cluster::declarations::Role,
+    control::controller::peer_ownership::relay::wan_source::MAX_WAN_LEGS,
+};
 
 use super::{Member, RegionTree};
 
@@ -23,7 +25,7 @@ impl ProtectionPath {
     ) -> Option<Self> {
         let nodes: BTreeSet<_> = path.iter().map(|hop| hop.node).collect();
         (path.len() >= 2
-            && path.len() <= usize::from(MAX_HOPS).saturating_add(1)
+            && path.len() <= usize::from(MAX_WAN_LEGS).saturating_add(1)
             && nodes.len() == path.len())
         .then_some(Self { path, wire_bps })
     }
@@ -60,7 +62,7 @@ impl ProtectionPath {
                 .strip_prefix(traversed)
                 .and_then(|rest| rest.first())
                 != Some(&local)
-            || self.path.len() > usize::from(MAX_HOPS).saturating_add(1)
+            || self.path.len() > usize::from(MAX_WAN_LEGS).saturating_add(1)
         {
             return false;
         }

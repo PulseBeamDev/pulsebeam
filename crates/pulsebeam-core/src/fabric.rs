@@ -13,7 +13,6 @@ pub const MAX_WAN_RTP_BYTES: usize = MAX_UDP_PAYLOAD_BYTES as usize - 16;
 
 const RTP_BASE_BYTES: usize = 12;
 const EXTENSION_PREFIX_BYTES: usize = 4;
-pub const MAX_HOPS: u8 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -172,12 +171,8 @@ pub enum WireError {
     ExtensionProfile,
     #[error("invalid Fabric extension value")]
     ExtensionValue,
-    #[error("a network image must have consumed at least one hop")]
-    NetworkHop,
     #[error("packet position or envelope does not match the installed WAN window")]
     Window,
-    #[error("no remaining network hops")]
-    HopExhausted,
     #[error("output buffer too small for Fabric image")]
     OutputTooSmall,
 }
@@ -189,7 +184,6 @@ pub enum WireError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FabricPacket<P, E = Box<[u8]>> {
     header: Header,
-    hops: u8,
     form: Form,
     optional: E,
     payload: P,
@@ -201,7 +195,6 @@ impl FabricPacket<&[u8]> {
     fn copy_payload(self) -> FabricPacket<Box<[u8]>> {
         FabricPacket {
             header: self.header,
-            hops: self.hops,
             form: self.form,
             optional: self.optional,
             payload: self.payload.into(),
@@ -262,7 +255,6 @@ impl<P: AsRef<[u8]>> FabricPacket<P> {
         }
         Ok(Self {
             header,
-            hops: MAX_HOPS,
             form,
             optional: optional.into_boxed_slice(),
             payload,
@@ -283,7 +275,6 @@ impl<'a> BorrowedPacket<'a> {
     pub fn into_owned(self) -> FabricPacket<Box<[u8]>> {
         FabricPacket {
             header: self.header,
-            hops: self.hops,
             form: self.form,
             optional: self.optional.into(),
             payload: self.payload.into(),
@@ -298,11 +289,7 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
         self.header
     }
 
-    pub const fn remaining_hops(&self) -> u8 {
-        self.hops
-    }
-
-    /// Compare source facts independently of hop budget and extension packing.
+    /// Compare source facts independently of extension packing.
     pub fn same_content(&self, other: &Self) -> bool {
         self.header.profile == other.header.profile
             && self.header.marker == other.header.marker
@@ -318,21 +305,15 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
             }
     }
 
-    /// Borrow the immutable packet body with a hop count retained from the
-    /// actual admitted arrival, rather than from the stored identity copy.
-    pub fn arrival_view(&self, hops: u8) -> Option<FabricPacket<&[u8], &[u8]>> {
-        if hops > MAX_HOPS {
-            return None;
-        }
-        Some(FabricPacket {
+    pub fn as_view(&self) -> BorrowedPacket<'_> {
+        FabricPacket {
             header: self.header,
-            hops,
             form: self.form,
             optional: self.optional.as_ref(),
             payload: self.payload(),
             source_protected_bytes: self.source_protected_bytes,
             wan_received_bytes: self.wan_received_bytes,
-        })
+        }
     }
 
     /// Set a packet's position in a new binding without changing its body.

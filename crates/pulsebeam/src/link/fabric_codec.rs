@@ -80,7 +80,6 @@ impl pulsebeam_link::wan::Codec<OwnedPacket> for FabricWanCodec {
 
 fn to_codec_error(error: WireError) -> CodecError {
     match error {
-        WireError::HopExhausted => CodecError::Unsupported,
         WireError::Oversize | WireError::OutputTooSmall => CodecError::TooLarge,
         _ => CodecError::Malformed,
     }

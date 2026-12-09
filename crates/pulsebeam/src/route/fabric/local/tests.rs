@@ -596,18 +596,6 @@ fn exact_media_cache_is_bounded_by_full_position_ingress_and_first_arrival() {
             .is_none()
     );
 
-    let exhausted = packet(0x20000, &[0x65])
-        .arrival_view(0)
-        .unwrap()
-        .into_owned();
-    fanout
-        .offer_bound_network(duplicate, duplicate, position + 1, parent, exhausted, None)
-        .unwrap();
-    assert!(
-        fanout
-            .cached_peer_media(position + 1, Some(parent), duplicate)
-            .is_none()
-    );
     assert_eq!(
         fanout.offer_bound_network(
             duplicate,
@@ -868,7 +856,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
         if let Some((branch, destination)) = spectator
             && !live_first
         {
-            assert!(fanout.transit(0, 6).is_none());
+            assert!(fanout.transit(0).is_none());
             assert!(fanout.take(now, branch, destination).is_none());
         }
         if saturated {
@@ -1689,7 +1677,7 @@ fn network_registry_must_support_the_full_emission_even_when_hints_are_absent() 
 }
 
 #[test]
-fn network_wrap_and_differing_hop_counts_share_one_local_admission() {
+fn network_wrap_and_duplicate_parents_preserve_exact_ingress() {
     let mut fanout = SourceFanout::new(emission());
     let destination = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
     let branch = fanout.install_branch(destination, emission()).unwrap();
@@ -1700,13 +1688,7 @@ fn network_wrap_and_differing_hop_counts_share_one_local_admission() {
     let alternate = NonZeroU64::new(2).unwrap();
     assert_eq!(
         fanout
-            .offer_network(
-                now,
-                now,
-                anchor,
-                original,
-                first.arrival_view(0).unwrap().into_owned()
-            )
+            .offer_network(now, now, anchor, original, first.clone())
             .unwrap()
             .1
             .enqueued,
@@ -1720,17 +1702,8 @@ fn network_wrap_and_differing_hop_counts_share_one_local_admission() {
             .duplicates,
         1
     );
-    // A duplicate on a successor can't lend its parent or its hop budget to
-    // the image retained from the original ingress.
     assert!(fanout.network_transit(anchor, alternate).is_none());
-    assert_eq!(
-        fanout
-            .network_transit(anchor, original)
-            .unwrap()
-            .packet
-            .remaining_hops(),
-        0
-    );
+    assert!(fanout.network_transit(anchor, original).is_some());
     assert_eq!(
         fanout
             .offer_network(now, now, anchor, alternate, packet(0, b"next"))
@@ -1819,7 +1792,7 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     fanout.take(now, left, slow).unwrap();
     let retry_at = now.checked_add(Duration::from_millis(1)).unwrap();
     let report = offer(&mut fanout, retry_at, count, b"retry").unwrap();
-    let transit = fanout.transit(count.into(), 0).unwrap();
+    let transit = fanout.transit(count.into()).unwrap();
     assert_eq!(transit.work.sequence(), u64::from(count));
     assert_eq!(transit.work.arrival(), now);
     let expiry = now.checked_add(MAX_AGE).unwrap();
@@ -1938,7 +1911,7 @@ fn protection_requires_qualified_h264_base_packets() {
         (102, packet(102, b"no DD"), BasePacket::Unknown),
     ] {
         fanout.offer(now, now, position, image).unwrap();
-        assert_eq!(fanout.transit(position, 1).unwrap().h264_base, qualifies);
+        assert_eq!(fanout.transit(position).unwrap().h264_base, qualifies);
     }
 }
 
@@ -2326,11 +2299,11 @@ fn wan_projection_flushes_unproved_or_oversized_runs() {
             vec![1; length].into_boxed_slice(),
         )
         .unwrap();
-        let work = LiveWork::new(position, position, now, packet.remaining_hops()).unwrap();
+        let work = LiveWork::new(position, position, now).unwrap();
         let transit = Transit {
             interests_through: None,
             work,
-            packet: packet.arrival_view(packet.remaining_hops()).unwrap(),
+            packet: packet.as_view(),
             projection: excluded.then_some(proof),
             h264_base: BasePacket::Unknown,
             ready_at: None,
@@ -3039,20 +3012,4 @@ fn exact_content_conflict_cancels_all_queued_work() {
         fanout.offer(now, now, 2, packet(2, b"new")),
         Err(Rejection::Fenced)
     );
-}
-
-#[test]
-fn local_zero_hop_retains_the_actual_arrival_budget() {
-    let mut fanout = SourceFanout::new(emission());
-    let receiver = SlotMap::with_key().insert(());
-    let now = Instant::now();
-    let original = packet(1, b"opaque");
-    fanout.offer(now, now, 1, original.clone()).unwrap();
-    let branch = fanout.install_branch(receiver, emission()).unwrap();
-    let attempt = original.arrival_view(0).unwrap().into_owned();
-    assert_eq!(attempt.remaining_hops(), 0);
-    assert_eq!(fanout.offer(now, now, 1, attempt).unwrap().enqueued, 1);
-    let received = fanout.take(now, branch, receiver).unwrap();
-    assert_eq!(received.remaining_hops(), 0);
-    assert_eq!(received.payload(), original.payload());
 }

@@ -120,7 +120,7 @@ mod tests {
         let json = serde_json::to_value(WireWanLiveRouteAck::from(ack)).unwrap();
         assert_eq!(
             json["window"],
-            serde_json::json!([3, 1, 1, 2, 0, 0, 0, 0, 0, 1, 128, 0, 3, 5, 6, 7, 8])
+            serde_json::json!([3, 2, 1, 2, 0, 0, 0, 0, 0, 1, 128, 0, 3, 5, 6, 7, 8])
         );
         assert_eq!(json["extensions"], 4);
         assert_eq!(json["sequence_anchor"], 0x17fff);

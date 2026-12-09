@@ -162,9 +162,7 @@ impl Active {
             });
             let (packet, omitted) = image.packet;
             tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, ?omitted, "protected relay authenticated");
-            if let Some(output) = &self.output
-                && packet.remaining_hops() != 0
-            {
+            if let Some(output) = &self.output {
                 if let Some(expires) = now.checked_add(MAX_REPAIR_LIFETIME) {
                     while self
                         .cache

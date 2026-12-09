@@ -619,17 +619,15 @@ pub(crate) struct LiveWork {
     sequence: u64,
     arrival: Instant,
     expires_at: Instant,
-    hops: u8,
 }
 
 impl LiveWork {
-    fn new(high: u64, sequence: u64, arrival: Instant, hops: u8) -> Option<Self> {
+    fn new(high: u64, sequence: u64, arrival: Instant) -> Option<Self> {
         Some(Self {
             high,
             sequence,
             arrival,
             expires_at: arrival.checked_add(MAX_AGE)?,
-            hops,
         })
     }
 
@@ -695,7 +693,6 @@ struct Queued {
     output_position: u64,
     queued_at: Instant,
     repair_only: Option<RepairRequest>,
-    hops: u8,
     ingress: Option<NonZeroU64>,
     selection: pulsebeam_core::dd::output::Mode,
     entry: bool,
@@ -956,10 +953,7 @@ impl SourceFanout {
         let frozen = self.fates.get(&sequence)?;
         let arrival = frozen.live_arrival?;
         let expires = arrival.checked_add(super::network_repair::MAX_REPAIR_LIFETIME)?;
-        (now >= arrival
-            && now < expires
-            && frozen.live_ingress == ingress
-            && frozen.packet.remaining_hops() != 0)
+        (now >= arrival && now < expires && frozen.live_ingress == ingress)
             .then_some((frozen.packet.as_ref(), expires))
     }
 
@@ -979,7 +973,7 @@ impl SourceFanout {
             if now < arrival || now.saturating_duration_since(arrival) >= reliable::LIFETIME {
                 return None;
             }
-            if frozen.packet.remaining_hops() == 0 || frozen.live_ingress != ingress {
+            if frozen.live_ingress != ingress {
                 return None;
             }
             let identity = wire_identity(frozen.packet.payload()).ok()?;
@@ -1246,14 +1240,13 @@ impl SourceFanout {
         ) {
             return RepairQueue::Unavailable;
         }
-        let hops = frozen.packet.remaining_hops();
         if self
             .repair_until(expectations, now, target, request)
             .is_none()
         {
             return RepairQueue::Unavailable;
         }
-        self.enqueue_known_repair(now, target, request, sequence, hops, None)
+        self.enqueue_known_repair(now, target, request, sequence, None)
     }
 
     pub(crate) fn enqueue_network_repair(
@@ -1336,7 +1329,6 @@ impl SourceFanout {
         if sequence < oldest {
             return RepairQueue::Unavailable;
         }
-        let hops = packet.remaining_hops();
         if let Some(original) = self.fates.get(&sequence) {
             if !original.packet.same_content(&packet) {
                 return RepairQueue::Unavailable;
@@ -1361,7 +1353,7 @@ impl SourceFanout {
             );
         }
         self.high = Some(high);
-        self.enqueue_known_repair(now, target, request, sequence, hops, ingress)
+        self.enqueue_known_repair(now, target, request, sequence, ingress)
     }
 
     fn enqueue_known_repair(
@@ -1370,7 +1362,6 @@ impl SourceFanout {
         target: RepairTarget,
         request: RepairRequest,
         sequence: u64,
-        hops: u8,
         ingress: Option<NonZeroU64>,
     ) -> RepairQueue {
         let Some(high) = self.high else {
@@ -1402,7 +1393,6 @@ impl SourceFanout {
                     output_position: sequence,
                     queued_at: now,
                     repair_only: Some(request),
-                    hops,
                     ingress,
                     selection: pulsebeam_core::dd::output::Mode::Whole,
                     entry: false,
@@ -1443,8 +1433,8 @@ impl SourceFanout {
             let branch = self.branches.get_mut(&handle)?;
             branch.discard_stale(now, &self.fates, &permits);
             let front = branch.inbox.front()?;
-            let (sequence, repair_only, hops, ingress) =
-                (front.sequence, front.repair_only, front.hops, front.ingress);
+            let (sequence, repair_only, ingress) =
+                (front.sequence, front.repair_only, front.ingress);
             let claim = branch.repairs.as_ref().and_then(|repairs| {
                 let request = repairs.queued(now, sequence)?;
                 Some((
@@ -1465,7 +1455,7 @@ impl SourceFanout {
                 branch.discard_front();
                 continue;
             }
-            let packet = self.fates.get(&sequence)?.packet.arrival_view(hops)?;
+            let packet = self.fates.get(&sequence)?.packet.as_view();
             if let Some(current) = current_incarnation
                 && !pulsebeam_proto::data_record::wire_identity(packet.payload()).is_ok_and(
                     |identity| {
@@ -1651,7 +1641,7 @@ impl SourceFanout {
         input: &crate::rtp::fabric_ingress::MediaIngress,
         peer_repair: bool,
         assign_timestamp: impl FnOnce(Instant, u32) -> u32,
-    ) -> Result<Option<(u64, u8, Offers)>, Rejection> {
+    ) -> Result<Option<(u64, Offers)>, Rejection> {
         if self.fenced {
             return Err(Rejection::Fenced);
         }
@@ -1719,13 +1709,7 @@ impl SourceFanout {
             Some(input.ready_at),
         )?;
         report.admitted_endpoint = admitted_endpoint;
-        let hops = self
-            .fates
-            .get(&sequence)
-            .ok_or(Rejection::Stale)?
-            .packet
-            .remaining_hops();
-        Ok(Some((sequence, hops, report)))
+        Ok(Some((sequence, report)))
     }
 
     fn fence(&mut self) {
@@ -1855,11 +1839,10 @@ impl SourceFanout {
             .as_ref()
             .or_else(|| original.map(|frozen| frozen.packet.as_ref()))
             .ok_or(Rejection::Stale)?;
-        let hops = image.remaining_hops();
         let arrival = original
             .and_then(|frozen| frozen.live_arrival)
             .unwrap_or(arrival);
-        let work = LiveWork::new(high, sequence, arrival, hops).ok_or(Rejection::Stale)?;
+        let work = LiveWork::new(high, sequence, arrival).ok_or(Rejection::Stale)?;
         // Stock AV1 needs ordered DD even on whole-stream branches. A protected
         // H264 branch also needs ordered output to compact authenticated gaps
         // without changing any RTP positions it has already committed.
@@ -2079,8 +2062,7 @@ impl SourceFanout {
             {
                 report.dd_structure = Some(facts);
             }
-            let Some(work) = LiveWork::new(high, position, arrival, frozen.packet.remaining_hops())
-            else {
+            let Some(work) = LiveWork::new(high, position, arrival) else {
                 continue;
             };
             for branch in self.branches.values_mut() {
@@ -2206,8 +2188,8 @@ impl SourceFanout {
         Some((image.packet.clone(), image.live_arrival?, image.sender_ntp))
     }
 
-    pub(crate) fn transit(&self, sequence: u64, hops: u8) -> Option<Transit<'_>> {
-        self.transit_image(sequence, self.fates.get(&sequence)?, hops)
+    pub(crate) fn transit(&self, sequence: u64) -> Option<Transit<'_>> {
+        self.transit_image(sequence, self.fates.get(&sequence)?)
     }
 
     pub(crate) fn network_transit(
@@ -2219,20 +2201,15 @@ impl SourceFanout {
         if frozen.live_ingress != Some(ingress) {
             return None;
         }
-        self.transit_image(sequence, frozen, frozen.packet.remaining_hops())
+        self.transit_image(sequence, frozen)
     }
 
-    fn transit_image<'a>(
-        &self,
-        sequence: u64,
-        frozen: &'a Frozen,
-        hops: u8,
-    ) -> Option<Transit<'a>> {
+    fn transit_image<'a>(&self, sequence: u64, frozen: &'a Frozen) -> Option<Transit<'a>> {
         Some(Transit {
             interests_through: frozen.interests_through,
             sender_ntp: frozen.sender_ntp,
-            work: LiveWork::new(self.high?, sequence, frozen.live_arrival?, hops)?,
-            packet: frozen.packet.arrival_view(hops)?,
+            work: LiveWork::new(self.high?, sequence, frozen.live_arrival?)?,
+            packet: frozen.packet.as_view(),
             projection: frozen.projection,
             h264_base: frozen.h264_base,
             ready_at: frozen.ready_at,
@@ -2283,9 +2260,7 @@ impl SourceFanout {
         let Some(frozen) = self.fates.get(&queued.sequence) else {
             return Ok(None);
         };
-        let Some(packet) = frozen.packet.arrival_view(queued.hops) else {
-            return Ok(None);
-        };
+        let packet = frozen.packet.as_view();
         let qualify = |queued: &Queued, packet: &PacketView<'_>| {
             let frame = queued.frame?;
             let evidence = self.evidence.as_ref()?;
@@ -2329,7 +2304,7 @@ impl SourceFanout {
                 for next in branch.inbox.iter().skip(1) {
                     let bound_marker = (|| {
                         let frozen = self.fates.get(&next.sequence)?;
-                        let packet = frozen.packet.arrival_view(next.hops)?;
+                        let packet = frozen.packet.as_view();
                         if !permits(next.ingress)
                             || !frozen.live(now)
                             || next.repair_only.is_some()
@@ -2522,7 +2497,7 @@ impl Branch {
         if !self.is_live() {
             return;
         }
-        let LiveWork { sequence, hops, .. } = work;
+        let sequence = work.sequence();
         let inbox = &mut self.inbox;
         let mut filtered = None;
         let frame = evidence.and_then(|(q, status)| match status {
@@ -2542,7 +2517,6 @@ impl Branch {
                     output_position,
                     queued_at: Instant::now(),
                     repair_only: None,
-                    hops,
                     ingress,
                     selection: pulsebeam_core::dd::output::Mode::Whole,
                     entry: kind == Enqueue::Enter,

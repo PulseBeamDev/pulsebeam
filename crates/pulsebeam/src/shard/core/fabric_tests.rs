@@ -3023,7 +3023,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     });
     producer.apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination { binding });
     let first = packet(1);
-    let value = first.arrival_view(0).unwrap();
+    let value = first.as_view();
     let offer = ShardOffer {
         binding,
         interests_through: 1,
@@ -3103,7 +3103,6 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     assert_eq!(
         execution.admit_fabric(original, receiver, now, |_, _, packet, _| {
             assert!(packet.same_content(&value));
-            assert_eq!(packet.remaining_hops(), 0);
             Ok::<_, ()>(())
         }),
         Ok(Some(()))
@@ -3151,9 +3150,8 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
                 assert_eq!(
                     execution.admit_fabric(original, receiver, retry_at, |_, seq, image, _| {
                         assert_eq!(seq, 2);
-                        assert!(image.same_content(&large.arrival_view(7).unwrap()));
+                        assert!(image.same_content(&large.as_view()));
                         assert_eq!(image.header(), large.header());
-                        assert_eq!(image.remaining_hops(), large.remaining_hops());
                         Ok::<_, ()>(())
                     }),
                     Ok(Some(()))
@@ -3748,7 +3746,6 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
         execution.admit_fabric(successor, receiver, now, |_, sequence, packet, _| {
             assert_eq!(sequence, 2);
             assert_eq!(packet.payload(), b"opaque");
-            assert_eq!(packet.remaining_hops(), 7);
             Ok::<_, ()>(())
         }),
         Ok(Some(()))

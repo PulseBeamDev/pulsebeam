@@ -4,7 +4,7 @@
 //! routing or hop budget. Successful parsing is not source admission.
 
 use super::{
-    BorrowedPacket, Extension, ExtensionKind, FabricPacket, Form, Header, MAJOR, MAX_HOPS, Profile,
+    BorrowedPacket, Extension, ExtensionKind, FabricPacket, Form, Header, MAJOR, Profile,
     REGISTRY_REVISION, WireError,
 };
 
@@ -198,7 +198,6 @@ impl Agreement {
                 sequence: u32::from_be_bytes([*a, *b, *c, *d]),
                 timestamp: u32::from_be_bytes([*e, *f, *g, *h]),
             },
-            hops: MAX_HOPS,
             form,
             optional,
             payload,

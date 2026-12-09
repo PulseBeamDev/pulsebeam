@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use pulsebeam_clock::domain::{Projection, Provenance, Quality};
 use pulsebeam_core::{
     fabric::{
-        MAJOR, MAX_HOPS, Profile, REGISTRY_REVISION,
+        MAJOR, Profile, REGISTRY_REVISION,
         wan::{WINDOW_SPAN, Window},
     },
     identity::NodeId,
@@ -139,20 +139,20 @@ impl WanTimingPoint {
     }
 }
 
-const MAX_WAN_LEGS: usize = MAX_HOPS as usize;
+pub(in crate::control) const MAX_WAN_LEGS: u8 = 7;
 
 /// Ordered emitting nodes for an exact WAN route. The final allowed leg
 /// can terminate at its receiver but cannot be re-exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::control) struct Lineage {
-    nodes: [NodeId; MAX_WAN_LEGS],
+    nodes: [NodeId; MAX_WAN_LEGS as usize],
     len: usize,
 }
 
 impl Lineage {
     pub(in crate::control) fn root(node: NodeId) -> Self {
         Self {
-            nodes: [node; MAX_WAN_LEGS],
+            nodes: [node; MAX_WAN_LEGS as usize],
             len: 1,
         }
     }

@@ -376,7 +376,7 @@ fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
         0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
     ];
     const RTP: [u8; 42] = [
-        0x90, 0xe6, 0, 0, 0, 0x70, 0, 42, 5, 6, 7, 10, 0xbe, 0xde, 0, 1, 0x22, 0xc0, 0, 0, 0x50,
+        0x90, 0xe3, 0, 0, 0, 0x70, 0, 42, 5, 6, 7, 10, 0xbe, 0xde, 0, 1, 0x22, 0xc0, 0, 0, 0x50,
         0x44, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
     ];
     let now = Instant::now();
@@ -390,7 +390,7 @@ fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
     assert_eq!(first.sequence, 0);
     assert_eq!(first.packet.payload(), BARE);
     assert_eq!(project(first.packet, None), Err(Error::Projection));
-    let mut tuple = [3, 1, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5, 6, 7, 10];
+    let mut tuple = [3, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5, 6, 7, 10];
     for (ssrc_end, repair) in [
         (10, None),
         (
@@ -410,7 +410,7 @@ fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
         assert_eq!(wire, expected);
         let (position, received) = window.decode(&wire).unwrap();
         assert_eq!(position, 0);
-        assert!(received.same_content(&first.packet.arrival_view(6).unwrap()));
+        assert!(received.same_content(&first.packet.as_view()));
         assert_eq!(
             project_sctp_record(&received, None, repair),
             Err(Error::Projection)
@@ -697,7 +697,6 @@ fn original_only_positions_survive_live_window_without_becoming_live() {
     let original = source.admit(&R4, now, 7).unwrap();
     let position = original.sequence;
     let bytes = original.packet.payload().as_ptr();
-    let hops = original.packet.remaining_hops();
     assert!(source.fanout.live_sequence_anchor(now).is_none());
     let retry = source.admit(&R4, now, 9).unwrap();
     assert_eq!(retry.sequence, position);
@@ -708,7 +707,7 @@ fn original_only_positions_survive_live_window_without_becoming_live() {
     let fresh = source.admit(&fresh, now, 10).unwrap().sequence;
     source.fanout.offer_retained_data(now, now, fresh).unwrap();
     assert_eq!(source.fanout.live_sequence_anchor(now), Some(fresh));
-    assert!(source.fanout.transit(position, hops).is_none());
+    assert!(source.fanout.transit(position).is_none());
     assert_eq!(
         source
             .fanout

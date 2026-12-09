@@ -789,7 +789,7 @@ mod tests {
         assert!(!decoded[0].admits_provisioned_receive(sender, origin.node));
         assert!(!decoded[0].admits_provisioned_receive(origin.node, receiver));
         assert!(!source.admits_provisioned_receive(sender, receiver));
-        let too_long = (0..pulsebeam_core::fabric::MAX_HOPS)
+        let too_long = (0..relay::wan_source::MAX_WAN_LEGS)
             .try_fold(relay::wan_source::Lineage::root(sender), |path, _| {
                 path.extend(pulsebeam_core::identity::NodeId::new())
             });

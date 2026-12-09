@@ -2026,7 +2026,7 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
     let frames: Vec<_> = std::iter::from_fn(|| mailbox.take_frame()).collect();
     assert_eq!(frames.len(), 3);
     let window =
-        Window::from_tuple([3, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8], 0).unwrap();
+        Window::from_tuple([3, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8], 0).unwrap();
     let mut large_positions = Vec::new();
     for frame in frames {
         let ShardFrame::Fabric(offer) = frame.packet else {
@@ -2040,17 +2040,15 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
         };
         large_positions.push(offer.sequence);
         assert_eq!(offer.packet.payload(), expected);
-        assert_eq!(offer.packet.remaining_hops(), 7);
         let mut image = [0; 1162];
         assert_eq!(
             window.write(offer.sequence, &offer.packet, &mut image),
             Ok(1162)
         );
-        assert_eq!(image[0..2], [0x80, 0xe6]);
+        assert_eq!(image[0..2], [0x80, 0xe1]);
         let (position, decoded) = window.decode(&image).unwrap();
         assert_eq!(position, offer.sequence);
-        assert!(decoded.same_content(&offer.packet.arrival_view(7).unwrap()));
-        assert_eq!(decoded.remaining_hops(), 6);
+        assert!(decoded.same_content(&offer.packet.as_view()));
     }
     assert_eq!(large_positions, [100, 101]);
 
@@ -3673,9 +3671,7 @@ fn prove_filtered_dd_switch(
             let mut context = SourceContext::default();
             let qualified = context.observe(0, Some(descriptors[0])).unwrap().unwrap();
             let replacement = packet(0, 180_000, false, descriptors[0], payloads[0]);
-            let image = replacement
-                .arrival_view(replacement.remaining_hops())
-                .unwrap();
+            let image = replacement.as_view();
             let scope = pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MAX);
             let previous = leg.projected_epoch().unwrap();
             leg.set_wire_budget(32);
@@ -5288,7 +5284,6 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         }
         let expected_payload = payload(sequence);
         assert_eq!(offer.packet.payload(), expected_payload);
-        assert_eq!(offer.packet.remaining_hops(), 7);
         let now = publisher.clock.monotonic;
         let mut wire = [0; MAX_PACKET_BYTES];
         let len = shard

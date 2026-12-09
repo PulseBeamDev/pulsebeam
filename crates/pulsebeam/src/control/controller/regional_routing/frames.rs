@@ -165,16 +165,17 @@ impl Frame<'_> {
 
 #[cfg(test)]
 mod tests {
-    use pulsebeam_core::fabric::MAX_HOPS;
+    use crate::control::controller::peer_ownership::relay::wan_source::MAX_WAN_LEGS;
 
     use super::*;
 
     #[test]
     fn branch_path_frames_bound_the_emitters_and_preserve_the_exact_label() {
         let label = NonZeroU32::new(7).unwrap();
-        let full = (2..=MAX_HOPS).fold(Lineage::root(NodeId::from_bytes([1; 16])), |path, node| {
-            path.extend(NodeId::from_bytes([node; 16])).unwrap()
-        });
+        let full = (2..=MAX_WAN_LEGS)
+            .fold(Lineage::root(NodeId::from_bytes([1; 16])), |path, node| {
+                path.extend(NodeId::from_bytes([node; 16])).unwrap()
+            });
         let encoded = Frame::BranchPath(label, full).encode().unwrap();
         assert!(
             matches!(Frame::decode(&encoded), Some(Frame::BranchPath(decoded, path)) if decoded == label && path == full)
@@ -184,7 +185,7 @@ mod tests {
             assert!(Frame::decode(&encoded[..length]).is_none());
         }
         let mut overlong = encoded.to_vec();
-        overlong.extend_from_slice(&[MAX_HOPS + 1; 16]);
+        overlong.extend_from_slice(&[MAX_WAN_LEGS + 1; 16]);
         assert!(Frame::decode(&overlong).is_none());
         let mut cycle = encoded.to_vec();
         let second_node = header + 16;

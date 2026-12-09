@@ -21,7 +21,7 @@ pub(crate) fn offer_live_network(
 ) -> Option<super::LiveOffer> {
     let sequence = transit.work.sequence();
     let deadline = expires_at.min(transit.work.expires_at());
-    if deadline <= now || transit.packet.remaining_hops() == 0 || !tx.covers(sequence) {
+    if deadline <= now || !tx.covers(sequence) {
         return None;
     }
     Some(transit.work.enqueue(now, admissions, || {
@@ -71,7 +71,7 @@ impl BaseProjection {
         }
         let omitted = self.observe(position, transit.h264_base);
         tracing::trace!(target: "pulsebeam_protection", position, timestamp = transit.packet.header().timestamp, packet = ?transit.h264_base, ?omitted, "protected publisher classification");
-        if transit.h264_base != BasePacket::Base || transit.packet.remaining_hops() == 0 {
+        if transit.h264_base != BasePacket::Base {
             return;
         }
         let deadline = tx.expires().min(transit.work.expires_at());
@@ -183,7 +183,6 @@ impl SendProjection {
         if fresh
             && let Some(proof) = exclusion
             && deadline > now
-            && transit.packet.remaining_hops() > 0
             && self.pending.len() < usize::from(OmissionRun::MAX)
         {
             self.pending.push(PendingExclusion {
@@ -198,7 +197,6 @@ impl SendProjection {
                 .ok()
                 .and_then(OmissionRun::new)
             && deadline > now
-            && transit.packet.remaining_hops() != 0
             && tx.accommodates_omission(position, &transit.packet, run)
         {
             let result = transit.work.enqueue(now, admissions, || {
@@ -474,9 +472,6 @@ impl LiveRelays {
         frozen: Transit<'_>,
         report: &mut Offers,
     ) {
-        if frozen.packet.remaining_hops() == 0 {
-            return;
-        }
         for branch in &mut self.branches {
             let Some(path) = branch.paths.iter().find(|path| path.input == input) else {
                 continue;
@@ -650,12 +645,7 @@ mod tests {
             };
         let offer = |relays: &mut LiveRelays, input, fanout: &SourceFanout, position| {
             let mut report = Offers::default();
-            relays.offer(
-                now,
-                input,
-                fanout.transit(position, 2).unwrap(),
-                &mut report,
-            );
+            relays.offer(now, input, fanout.transit(position).unwrap(), &mut report);
             report
         };
         let requested =

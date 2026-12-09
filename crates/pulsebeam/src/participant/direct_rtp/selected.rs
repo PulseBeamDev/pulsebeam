@@ -206,9 +206,7 @@ pub(super) fn deliver(
             return;
         };
         let packet = &delivery.packet;
-        let Some(image) = packet.image.arrival_view(packet.image.remaining_hops()) else {
-            return;
-        };
+        let image = packet.image.as_view();
         let Some(position) = packet.position.checked_sub(active.omitted) else {
             return;
         };
@@ -265,7 +263,7 @@ pub(super) fn deliver(
                 let delivery = entry.packets.get(index)?;
                 let packet = &delivery.packet;
                 let dd = proved_dd(delivery)?;
-                let image = packet.image.arrival_view(packet.image.remaining_hops())?;
+                let image = packet.image.as_view();
                 Some((
                     packet.position,
                     image,

@@ -693,9 +693,6 @@ impl WanHost {
         let [0x80 | 0x90, pt, hi, lo, t0, t1, t2, t3, a, b, c, d, ..] = bytes.as_ref() else {
             return Some(bytes);
         };
-        if !(96..=103).contains(&(pt & 0x7f)) {
-            return Some(bytes);
-        }
         let Some(label) = NonZeroU32::new(u32::from_be_bytes([*a, *b, *c, *d])) else {
             return Some(bytes);
         };
@@ -708,6 +705,9 @@ impl WanHost {
             return Some(bytes);
         };
         let window = route.descriptor();
+        if pt & 0x7f != window.payload_types()[0] {
+            return Some(bytes);
+        }
         let Ok(position) = window.position(u16::from_be_bytes([*hi, *lo])) else {
             return Some(bytes);
         };

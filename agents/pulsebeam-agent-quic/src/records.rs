@@ -440,7 +440,7 @@ mod tests {
             Record::decode(decoded.payload(), Some(clock)).unwrap(),
             record
         );
-        assert!(decoded.same_content(&packet.arrival_view(packet.remaining_hops()).unwrap()));
+        assert!(decoded.same_content(&packet.as_view()));
     }
 
     #[test]

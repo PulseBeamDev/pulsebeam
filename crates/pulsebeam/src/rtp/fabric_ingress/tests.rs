@@ -133,7 +133,7 @@ fn quic_ingress_uses_the_negotiated_profile_not_the_session_payload_type() {
             timestamp: 100,
         };
         let packet = FabricPacket::new(header, &[], [0xf8]).unwrap();
-        let view = packet.arrival_view(packet.remaining_hops()).unwrap();
+        let view = packet.as_view();
         let ingress = adapter.prepare_packet(arrival, &view).unwrap();
         assert!(matches!(
             ingress.position,
@@ -164,7 +164,7 @@ fn quic_ingress_uses_the_negotiated_profile_not_the_session_payload_type() {
             [0xf8],
         )
         .unwrap();
-        let view = wrong.arrival_view(wrong.remaining_hops()).unwrap();
+        let view = wrong.as_view();
         assert!(matches!(
             adapter.prepare_packet(arrival, &view),
             Err(DropReason::Binding)
@@ -571,7 +571,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
                 extension_width: None,
             }),
         };
-    let (position, hops, report) = fanout
+    let (position, report) = fanout
         .offer_endpoint_media(
             now,
             &input(now, u16::MAX, Some(b"original"), 100),
@@ -585,14 +585,9 @@ fn prove_endpoint_identity(peer_repair: bool) {
         .unwrap();
     assert_eq!(position, u64::from(u16::MAX));
     assert_eq!(report.enqueued, 1);
-    let first = fanout
-        .transit(position, hops)
-        .unwrap()
-        .packet
-        .payload()
-        .as_ptr();
+    let first = fanout.transit(position).unwrap().packet.payload().as_ptr();
     let retry = now.checked_add(Duration::from_millis(1)).unwrap();
-    let (_, _, report) = fanout
+    let (_, report) = fanout
         .offer_endpoint_media(
             retry,
             &input(retry, u16::MAX, Some(b"original"), 110),
@@ -602,7 +597,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(report.duplicates, 1);
-    let transit = fanout.transit(position, hops).unwrap();
+    let transit = fanout.transit(position).unwrap();
     assert_eq!(transit.work.arrival(), now);
     assert_eq!(transit.packet.header().timestamp, 0x7123_4567);
     assert_eq!(transit.packet.payload().as_ptr(), first);
@@ -629,7 +624,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
         assert!(fanout.cached_peer_media(position, None, expiry).is_none());
         assert!(fanout.take(later, branch, destination).is_none());
     } else {
-        assert!(fanout.transit(position, hops).is_none());
+        assert!(fanout.transit(position).is_none());
         assert!(fanout.take(retry, branch, destination).is_none());
     }
     assert_eq!(
@@ -641,7 +636,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
         ),
         Err(Rejection::Stale)
     );
-    let (position, _, _) = fanout
+    let (position, _) = fanout
         .offer_endpoint_media(
             retry,
             &input(retry, 4, Some(b"new"), 120),
@@ -663,6 +658,6 @@ fn prove_endpoint_identity(peer_repair: bool) {
         ),
         Err(Rejection::Conflict)
     );
-    assert!(fanout.transit(position, hops).is_none());
+    assert!(fanout.transit(position).is_none());
     assert!(fanout.take(retry, branch, destination).is_none());
 }
