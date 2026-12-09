@@ -31,11 +31,12 @@ mod network_tests;
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
-pub use connection::{AcceptedConnection, RtcConnection};
+pub use connection::{AcceptedConnection, RtcConnection, RtpDataChannel};
 pub use id::DataChannelId;
 pub use io::*;
 pub use negotiation::ValidatedOffer;
 pub use packet::RtpPacket as ParsedRtpPacket;
+pub use pulsebeam_core::rtp_wire::BareRtp;
 pub use rtp::{
     AuthenticatedRtp, BoundedRtp, MediaScope, RtpClockAnchor, RtpExtension, RtpExtensionForm,
     RtpHeader, RtpPacket, RtpReceiveBinding, RtpReceiveCodec, RtpReceiveExtension, RtpWrite,

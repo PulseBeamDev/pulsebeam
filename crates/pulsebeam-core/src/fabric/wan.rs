@@ -299,7 +299,7 @@ impl Window {
         } else {
             (Form::One, &[][..], None, body)
         };
-        self.profile.validate_payload(payload.len())?;
+        Profile::validate_payload(payload.len())?;
         let protected = bytes.len().saturating_add(GCM_TAG_BYTES);
         let wan_received_bytes = u16::try_from(protected).ok().and_then(NonZeroU16::new);
         Ok((

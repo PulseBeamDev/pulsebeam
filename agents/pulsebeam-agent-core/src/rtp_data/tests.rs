@@ -1,4 +1,5 @@
 use super::*;
+use pulsebeam_core::packet::RtpPacket;
 
 const NOW: Duration = Duration::ZERO;
 const HOLD: Duration = Duration::from_millis(10);
@@ -8,13 +9,13 @@ fn receiver(stream: ByteStream) -> Receiver {
 }
 
 fn fragments(stream: ByteStream, first: u16, record: u64, data: &[u8]) -> Vec<Vec<u8>> {
-    let mut payload = vec![0; stream.payload_bytes];
+    let mut payload = vec![0; stream.0.payload_budget()];
     stream
         .fragments(record, data)
         .unwrap()
         .enumerate()
         .map(|(index, fragment)| {
-            let mut out = Vec::with_capacity(RTP_HEADER_BYTES + stream.payload_bytes);
+            let mut out = Vec::with_capacity(stream.0.wire_budget());
             assert!(stream.encode(
                 first.wrapping_add(u16::try_from(index).unwrap()),
                 44,

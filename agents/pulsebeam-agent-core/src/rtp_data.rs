@@ -4,10 +4,7 @@
 
 use std::{num::NonZeroUsize, ops::Range, time::Duration};
 
-use pulsebeam_core::{
-    packet::RtpPacket,
-    rtp_wire::{RTP_HEADER_BYTES, RtpExtensionForm, RtpHeader},
-};
+use pulsebeam_core::rtp_wire::{BareRtp, BareRtpError};
 
 use crate::{
     byte_record::{self, Assembler, Assembly, Fragment, Fragments},
@@ -17,28 +14,19 @@ use crate::{
 /// An extension-free byte-record stream. The budget is RTP plaintext, after
 /// any carrier protection and additional negotiated repair overhead.
 #[derive(Clone, Copy)]
-pub struct ByteStream {
-    ssrc: u32,
-    payload_type: u8,
-    payload_bytes: usize,
-}
+pub struct ByteStream(BareRtp);
 
 impl ByteStream {
     pub fn new(ssrc: u32, payload_type: u8, plaintext_bytes: u16) -> Option<Self> {
-        let payload_bytes = usize::from(plaintext_bytes).checked_sub(RTP_HEADER_BYTES)?;
-        (ssrc != 0
-            && payload_type <= 127
-            && !(64..=95).contains(&payload_type)
-            && payload_bytes > byte_record::HEADER_BYTES)
-            .then_some(Self {
-                ssrc,
-                payload_type,
-                payload_bytes,
-            })
+        Self::from_rtp(BareRtp::new(ssrc, payload_type, plaintext_bytes)?)
+    }
+
+    pub fn from_rtp(wire: BareRtp) -> Option<Self> {
+        (wire.payload_budget() > byte_record::HEADER_BYTES).then_some(Self(wire))
     }
 
     pub fn fragments(self, record: u64, bytes: &[u8]) -> Option<Fragments<'_>> {
-        Fragments::new(record, bytes, self.payload_bytes)
+        Fragments::new(record, bytes, self.0.payload_budget())
     }
 
     /// The pacing owner supplies the primary sequence and a single sampling
@@ -51,30 +39,15 @@ impl ByteStream {
         payload: &mut [u8],
         packet: &mut Vec<u8>,
     ) -> bool {
-        let capacity = self.payload_bytes.min(payload.len());
-        let Some(payload) = payload.get_mut(..capacity) else {
+        let capacity = self.0.payload_budget().min(payload.len());
+        let Some(payload) = payload
+            .get_mut(..capacity)
+            .and_then(|buffer| fragment.write(buffer).and_then(|len| buffer.get(..len)))
+        else {
             return false;
         };
-        let Some(len) = fragment.write(payload) else {
-            return false;
-        };
-        let Some(payload) = payload.get(..len) else {
-            return false;
-        };
-        RtpHeader {
-            sequence,
-            timestamp,
-            ssrc: self.ssrc,
-            payload_type: self.payload_type,
-            marker: fragment.marker(),
-        }
-        .write_packet(
-            RtpExtensionForm::OneByte,
-            std::iter::empty(),
-            payload,
-            false,
-            packet,
-        )
+        self.0
+            .write(sequence, timestamp, fragment.marker(), payload, packet)
     }
 }
 
@@ -125,17 +98,10 @@ impl Receiver {
         arrived_at: Duration,
         primary: &[u8],
     ) -> Result<(), Refused> {
-        if primary.len() > RTP_HEADER_BYTES.saturating_add(self.stream.payload_bytes) {
-            return Err(Refused::Wire);
-        }
-        let packet = RtpPacket::parse(primary).map_err(|_| Refused::Wire)?;
-        if packet.ssrc() != self.stream.ssrc
-            || packet.payload_type() != self.stream.payload_type
-            || packet.extension_profile().is_some()
-            || packet.first_csrc().is_some()
-        {
-            return Err(Refused::Binding);
-        }
+        let packet = self.stream.0.parse(primary).map_err(|error| match error {
+            BareRtpError::Wire => Refused::Wire,
+            BareRtpError::Scope => Refused::Binding,
+        })?;
         let payload = packet.payload();
         let retained_bytes = NonZeroUsize::new(payload.len()).ok_or(Refused::Wire)?;
         let input = Input {

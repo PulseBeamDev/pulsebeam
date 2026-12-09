@@ -209,14 +209,8 @@ impl Pair {
         self.step_with_sink(connection, observer, &mut MockParticipantSink::new());
     }
 
-    fn step_with_sink(
-        &mut self,
-        connection: &mut Connection,
-        mut observer: Option<&mut super::super::transport::AuthenticatedIngressObserver<'_>>,
-        sink: &mut impl ParticipantSink,
-    ) {
+    fn drive_peer(&mut self, mut ingress: impl FnMut(&[u8])) {
         let now = self.clock.monotonic;
-        connection.advance_rtc_clock(now, now);
         self.peer
             .handle_input(str0m::Input::Timeout(now.into()))
             .unwrap();
@@ -232,21 +226,7 @@ impl Pair {
                     {
                         continue;
                     }
-                    let len = packet.contents.len();
-                    connection.transport.enqueue_ingress(
-                        net::RecvPacketBatch {
-                            src: self.remote,
-                            dst: self.local,
-                            len,
-                            stride: len,
-                            buf: packet.contents.to_vec(),
-                            transport: net::Transport::Udp(net::UdpMode::Scalar),
-                            received_at: self.clock,
-                            ecn: None,
-                            offset: 0,
-                        },
-                        ShardId::new(0),
-                    );
+                    ingress(&packet.contents);
                 }
                 str0m::Output::Timeout(_) => break,
                 str0m::Output::Event(str0m::Event::RtpPacket(packet)) => self.received.push(packet),
@@ -259,6 +239,34 @@ impl Pair {
                 _ => {}
             }
         }
+    }
+
+    fn step_with_sink(
+        &mut self,
+        connection: &mut Connection,
+        mut observer: Option<&mut super::super::transport::AuthenticatedIngressObserver<'_>>,
+        sink: &mut impl ParticipantSink,
+    ) {
+        let now = self.clock.monotonic;
+        connection.advance_rtc_clock(now, now);
+        let (local, remote, clock) = (self.local, self.remote, self.clock);
+        self.drive_peer(|bytes| {
+            let len = bytes.len();
+            connection.transport.enqueue_ingress(
+                net::RecvPacketBatch {
+                    src: remote,
+                    dst: local,
+                    len,
+                    stride: len,
+                    buf: bytes.to_vec(),
+                    transport: net::Transport::Udp(net::UdpMode::Scalar),
+                    received_at: clock,
+                    ecn: None,
+                    offset: 0,
+                },
+                ShardId::new(0),
+            );
+        });
         for _ in 0..64 {
             let ingress = connection.transport.receive_pending(now);
             for _ in 0..64 {
@@ -294,6 +302,8 @@ impl Pair {
         self.clock.monotonic = now.checked_add(Duration::from_millis(1)).unwrap();
     }
 }
+
+mod data_rtp;
 
 fn media_pair(
     kind: str0m::media::MediaKind,

@@ -1,0 +1,303 @@
+use std::{
+    future::Future,
+    num::NonZeroUsize,
+    pin::pin,
+    task::{Context, Waker},
+};
+
+use pulsebeam_core::{
+    fabric::{FabricPacket, Header, Profile},
+    identity::PublicationId,
+};
+use pulsebeam_rtc::{
+    BareRtp, DataChannelConfig, DataChannelId, DataChannelInstallation, DataChannelPriority,
+    DataReliability, NetworkInput, Output, RtcConnection, RtpDataChannel, Transmit, WriteError,
+};
+use pulsebeam_runtime::rt::ManagedService;
+
+use super::*;
+use crate::fabric;
+use crate::route::fabric::subscriber::Subscriber as Grant;
+
+struct Endpoint {
+    pair: Pair,
+    rtc: RtcConnection,
+    installation: DataChannelInstallation,
+    peer_channel: str0m::channel::ChannelId,
+}
+
+impl Endpoint {
+    fn new(direction: str0m::media::Direction, wire: BareRtp) -> Self {
+        let sid = NonZeroU16::new(2).unwrap();
+        let (pair, config, _, _, _, peer_channel) =
+            endpoint_pair(str0m::media::MediaKind::Audio, direction, false, Some(sid));
+        let mut rtc = config.rtc.connection;
+        let installation = rtc
+            .install_bounded_data_channel(
+                pair.clock.monotonic.into(),
+                DataChannelConfig {
+                    id: Some(DataChannelId::from_value(sid.get())),
+                    label: "fabric-test".into(),
+                    protocol: "pulsebeam.data.v1".into(),
+                    ordered: false,
+                    reliability: DataReliability::MaxRetransmits(0),
+                    priority: DataChannelPriority::MEDIUM,
+                    negotiated: true,
+                },
+                NonZeroUsize::new(wire.wire_budget()).unwrap(),
+            )
+            .unwrap();
+        assert!(rtc.bind_rtp_data_channel(installation, wire).is_none());
+        Self {
+            pair,
+            rtc,
+            installation,
+            peer_channel: peer_channel.unwrap(),
+        }
+    }
+
+    fn at(&self) -> std::time::Instant {
+        self.pair.clock.monotonic.into()
+    }
+
+    fn deliver(&mut self, transmit: Transmit) {
+        let now = self.at();
+        assert!(
+            matches!(transmit.target, pulsebeam_rtc::TransmitTarget::Udp { local, remote, .. }
+            if local == self.pair.local && remote == self.pair.remote)
+        );
+        let datagram = Receive::new(
+            Protocol::Udp,
+            self.pair.local,
+            self.pair.remote,
+            &transmit.payload,
+        )
+        .unwrap();
+        self.pair
+            .peer
+            .handle_input(str0m::Input::Receive(now, datagram))
+            .unwrap();
+    }
+
+    fn step(&mut self, mut event: impl FnMut(&RtcConnection, Event)) {
+        let now = self.at();
+        let (local, remote) = (self.pair.local, self.pair.remote);
+        self.pair.drive_peer(|datagram| {
+            self.rtc
+                .receive(
+                    now,
+                    now,
+                    NetworkInput::Udp {
+                        local,
+                        remote,
+                        ecn: None,
+                        payload: datagram.to_vec().into(),
+                    },
+                )
+                .unwrap();
+        });
+        for _ in 0..64 {
+            match self.rtc.poll(now) {
+                Output::Transmit(packet) => self.deliver(packet),
+                Output::Event(value) => event(&self.rtc, value),
+                Output::Idle { .. } => break,
+                output => panic!("unexpected DATA transport output: {output:?}"),
+            }
+        }
+        self.pair.clock.monotonic += Duration::from_millis(1);
+    }
+
+    fn connect(&mut self, wire: BareRtp) -> RtpDataChannel {
+        for _ in 0..2000 {
+            self.step(|_, _| {});
+            if self.pair.peer.channel(self.peer_channel).is_some()
+                && let Some(binding) = self.rtc.bind_rtp_data_channel(self.installation, wire)
+            {
+                return binding;
+            }
+        }
+        panic!("negotiated SCTP DATA channel never opened");
+    }
+
+    fn inject(&mut self, wire: BareRtp, sequence: u16, bytes: &[u8]) {
+        let mut packet = Vec::with_capacity(wire.wire_budget());
+        assert!(wire.write(sequence, 7, true, bytes, &mut packet));
+        self.pair
+            .peer
+            .channel(self.peer_channel)
+            .unwrap()
+            .write(true, &packet)
+            .unwrap();
+    }
+}
+
+#[test]
+fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
+    use str0m::media::Direction;
+    let input = BareRtp::new(66, 102, 1150).unwrap();
+    let output = BareRtp::new(77, 103, 1150).unwrap();
+    let mut tx = Endpoint::new(Direction::SendOnly, input);
+    let mut rx = Endpoint::new(Direction::RecvOnly, output);
+    let incoming = tx.connect(input);
+    let outgoing = rx.connect(output);
+    let (control, driver) = fabric::channel();
+    let mut fabric = ManagedService::without_socket(driver);
+    let turn = |service: &mut ManagedService<fabric::Driver>| {
+        assert!(
+            pin!(service)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    };
+    let connection = entity::ConnectionId::new();
+    let publication = PublicationKey::Data(PublicationId::mint());
+    let publisher = control
+        .publisher(publication, Profile::Data, None, None)
+        .unwrap();
+    let (sink, mut subscriber) = control.subscriber(connection, None);
+    let authority = control
+        .try_install(
+            &publisher.source(),
+            &sink,
+            Grant::new(connection, publication),
+        )
+        .unwrap();
+    assert_eq!(authority.install_state(), fabric::InstallState::Pending);
+    turn(&mut fabric);
+    assert_eq!(authority.install_state(), fabric::InstallState::Installed);
+
+    let capture = |rtc: &RtcConnection, event| {
+        let Event::DataChannel(DataChannelEvent::Message { channel, message }) = event else {
+            return;
+        };
+        let Some(rtp) = rtc.read_rtp_data(incoming, channel, &message) else {
+            return;
+        };
+        publisher.publish(fabric::Packet {
+            image: FabricPacket::new(
+                Header {
+                    profile: Profile::Data,
+                    sequence: rtp.sequence().into(),
+                    marker: rtp.marker(),
+                    timestamp: rtp.timestamp(),
+                },
+                &[],
+                Box::<[u8]>::from(rtp.payload()),
+            )
+            .unwrap()
+            .into(),
+            position: rtp.sequence().into(),
+            arrival: Instant::now(),
+            sender_ntp: None,
+        });
+    };
+    tx.inject(BareRtp::new(67, 102, 1150).unwrap(), 1, b"wrong-ssrc");
+    tx.inject(BareRtp::new(66, 103, 1150).unwrap(), 2, b"wrong-pt");
+    for _ in 0..16 {
+        tx.step(capture);
+    }
+    turn(&mut fabric);
+    assert!(subscriber.try_receive().is_none());
+
+    // Short bytes are not byte-record headers. Fabric and both carrier edges
+    // must forward the payload without using the application record format.
+    for (sequence, bytes) in [(40, b"xyz".as_slice()), (41, &[0xc0; 1138][..])] {
+        tx.inject(input, sequence, bytes);
+        let delivery = (0..128)
+            .find_map(|_| {
+                tx.step(capture);
+                turn(&mut fabric);
+                subscriber.try_receive()
+            })
+            .expect("authenticated primary reached its exact Fabric match");
+        assert_eq!(delivery.authority.id(), authority.id());
+        assert!(delivery.authority.is_live());
+        let image = &delivery.packet.image;
+        assert_eq!(image.payload(), bytes);
+        let at = rx.at();
+        rx.rtc
+            .send_rtp_data(
+                at,
+                outgoing,
+                sequence,
+                image.header().timestamp,
+                image.header().marker,
+                image.payload(),
+            )
+            .unwrap();
+        for _ in 0..128 {
+            rx.step(|_, _| {});
+            if !rx.pair.data_received.is_empty() {
+                break;
+            }
+        }
+        let [message] = rx.pair.data_received.as_slice() else {
+            panic!("exactly one channel message");
+        };
+        assert_eq!(message.id, rx.peer_channel);
+        let decoded = output.parse(&message.data).unwrap();
+        assert_eq!(
+            (decoded.sequence(), decoded.timestamp(), decoded.marker()),
+            (sequence, 7, true)
+        );
+        assert_eq!(decoded.payload(), bytes);
+        rx.pair.data_received.clear();
+    }
+
+    tx.inject(input, 42, b"prefetched");
+    let held = (0..128)
+        .find_map(|_| {
+            tx.step(capture);
+            turn(&mut fabric);
+            subscriber.try_receive()
+        })
+        .unwrap();
+    authority.revoke();
+    assert!(!held.authority.is_live());
+    let at = rx.at();
+    rx.rtc
+        .cancel_data_channel_installation(at, outgoing.installation())
+        .unwrap();
+    assert_eq!(
+        rx.rtc
+            .send_rtp_data(at, outgoing, 42, 7, true, held.packet.image.payload()),
+        Err(WriteError::InvalidState)
+    );
+    let mut withheld = Vec::new();
+    for _ in 0..64 {
+        match rx.rtc.poll(at) {
+            Output::Transmit(packet) => withheld.push(packet),
+            Output::Event(Event::DataChannel(DataChannelEvent::ResetComplete { .. })) => {
+                panic!("cutoff without a peer reset")
+            }
+            Output::Event(_) => {}
+            Output::Idle { .. } => break,
+            output => panic!("unexpected DATA cutoff output: {output:?}"),
+        }
+    }
+    assert!(!withheld.is_empty());
+    for packet in withheld {
+        rx.deliver(packet);
+    }
+    let mut settled = false;
+    for _ in 0..1000 {
+        rx.step(|_, event| {
+            if let Event::DataChannel(DataChannelEvent::ResetComplete { installation, .. }) = event
+            {
+                assert_eq!(installation, Some(outgoing.installation()));
+                settled = true;
+            }
+        });
+        if settled {
+            break;
+        }
+    }
+    assert!(settled, "wait for the exact installed SCTP writer");
+    assert!(rx.pair.data_received.is_empty());
+    tx.inject(input, 43, b"after-revoke");
+    for _ in 0..16 {
+        tx.step(capture);
+    }
+    turn(&mut fabric);
+    assert!(subscriber.try_receive().is_none());
+}

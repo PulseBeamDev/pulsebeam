@@ -162,7 +162,7 @@ impl Agreement {
         let (optional, payload) = body
             .split_at_checked(usize::from(u16::from_be_bytes([*i, *j])))
             .ok_or(WireError::ExtensionLayout)?;
-        profile.validate_payload(payload.len())?;
+        Profile::validate_payload(payload.len())?;
         let mut rest = optional;
         let mut last = 1;
         let mut needs_two = false;

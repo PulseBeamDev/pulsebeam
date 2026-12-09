@@ -1,6 +1,85 @@
 //! Bounded RTP serialization using destination wire parameters.
 
+use crate::packet::RtpPacket;
+
 pub const RTP_HEADER_BYTES: usize = 12;
+
+/// Primary RTP for an installed profile without extensions or mixer sources.
+/// The carrier supplies the plaintext datagram budget and owns authentication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BareRtp {
+    ssrc: u32,
+    payload_type: u8,
+    wire_bytes: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BareRtpError {
+    Wire,
+    Scope,
+}
+
+impl BareRtp {
+    pub fn new(ssrc: u32, payload_type: u8, wire_bytes: u16) -> Option<Self> {
+        (ssrc != 0
+            && payload_type <= 127
+            && !(64..=95).contains(&payload_type)
+            && usize::from(wire_bytes) >= RTP_HEADER_BYTES)
+            .then_some(Self {
+                ssrc,
+                payload_type,
+                wire_bytes,
+            })
+    }
+
+    pub fn wire_budget(self) -> usize {
+        usize::from(self.wire_bytes)
+    }
+
+    pub fn payload_budget(self) -> usize {
+        self.wire_budget().saturating_sub(RTP_HEADER_BYTES)
+    }
+
+    pub fn parse(self, bytes: &[u8]) -> Result<RtpPacket<'_>, BareRtpError> {
+        if bytes.len() > self.wire_budget() {
+            return Err(BareRtpError::Wire);
+        }
+        let packet = RtpPacket::parse(bytes).map_err(|_| BareRtpError::Wire)?;
+        if packet.ssrc() != self.ssrc
+            || packet.payload_type() != self.payload_type
+            || packet.extension_profile().is_some()
+            || packet.first_csrc().is_some()
+        {
+            return Err(BareRtpError::Scope);
+        }
+        Ok(packet)
+    }
+
+    pub fn write(
+        self,
+        sequence: u16,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+        packet: &mut Vec<u8>,
+    ) -> bool {
+        payload.len() <= self.payload_budget()
+            && RtpHeader {
+                sequence,
+                timestamp,
+                ssrc: self.ssrc,
+                payload_type: self.payload_type,
+                marker,
+            }
+            .write_packet(
+                RtpExtensionForm::OneByte,
+                std::iter::empty(),
+                payload,
+                false,
+                packet,
+            )
+    }
+}
 
 /// Negotiated RFC 8285 wire policy for one RTP leg.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

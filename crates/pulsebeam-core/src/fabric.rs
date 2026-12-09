@@ -14,8 +14,6 @@ pub const MAX_WAN_RTP_BYTES: usize = MAX_UDP_PAYLOAD_BYTES as usize - 16;
 const RTP_BASE_BYTES: usize = 12;
 const EXTENSION_PREFIX_BYTES: usize = 4;
 pub const MAX_HOPS: u8 = 7;
-const DATA_RECORD_MIN: usize = 22;
-const DATA_RECORD_MAX: usize = 1_058;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -52,12 +50,8 @@ impl Profile {
         matches!(self, Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9)
     }
 
-    fn validate_payload(self, len: usize) -> Result<(), WireError> {
-        let valid = match self {
-            Self::Data => (DATA_RECORD_MIN..=DATA_RECORD_MAX).contains(&len),
-            _ => len != 0,
-        };
-        valid.then_some(()).ok_or(WireError::PayloadLength)
+    fn validate_payload(len: usize) -> Result<(), WireError> {
+        (len != 0).then_some(()).ok_or(WireError::PayloadLength)
     }
 }
 
@@ -257,7 +251,7 @@ impl<P: AsRef<[u8]>> FabricPacket<P> {
             len.saturating_add(form.element_bytes(ext.value.len()))
         });
         let payload_len = payload.as_ref().len();
-        header.profile.validate_payload(payload_len)?;
+        Profile::validate_payload(payload_len)?;
         let mut optional = Vec::with_capacity(optional_len);
         for ext in sorted {
             let len = u8::try_from(ext.value.len()).map_err(|_| WireError::ExtensionValue)?;
