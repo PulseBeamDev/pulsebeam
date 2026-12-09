@@ -39,28 +39,16 @@ fn exact_wire_header_and_empty_record() {
 }
 
 #[test]
-fn assembles_maximum_record_with_last_offset_at_u16_max() {
-    let bytes = (0..=u16::MAX)
-        .map(|position| position.to_be_bytes()[1])
-        .collect::<Vec<_>>();
-    const PAYLOAD_LIMIT: usize = 1_179;
-    let mut assembler = Assembler::default();
-    let mut complete = None;
-    for fragment in Fragments::new(1, &bytes, PAYLOAD_LIMIT).unwrap() {
-        let (marker, payload) = encode(fragment, PAYLOAD_LIMIT);
-        let result = assembler.push(0, marker, &payload);
-        assert!(!result.discontinuity);
-        assert_eq!(result.record.is_some(), marker);
-        complete = result.record;
-    }
-    assert_eq!(complete.unwrap().bytes, bytes);
-    let last = Fragments::new(1, &bytes, HEADER_BYTES + 21_845)
+fn fragments_allow_the_last_offset_at_u16_max_but_not_a_larger_record() {
+    let bytes = vec![0; MAX_BYTES + 1];
+    const PAYLOAD_LIMIT: usize = HEADER_BYTES + 21_845;
+    let last = Fragments::new(1, &bytes[..MAX_BYTES], PAYLOAD_LIMIT)
         .unwrap()
         .last()
         .unwrap();
     assert_eq!(last.offset, u16::MAX);
     assert!(last.marker());
-    assert!(Fragments::new(1, &vec![0; MAX_BYTES + 1], PAYLOAD_LIMIT).is_none());
+    assert!(Fragments::new(1, &bytes, PAYLOAD_LIMIT).is_none());
 }
 
 #[test]

@@ -32,6 +32,7 @@ pub mod client_sdp;
 pub mod ffi;
 pub mod jitter;
 pub mod observer;
+pub mod rtp_data;
 
 pub use ffi::UniFfiTag;
 

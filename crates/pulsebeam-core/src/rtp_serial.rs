@@ -13,7 +13,8 @@ pub fn extend_u32(raw: u32, anchor: u64) -> Result<u64, ExtensionError> {
     extend(u64::from(raw), anchor, 1 << 32)
 }
 
-pub(crate) fn extend_u16(raw: u16, anchor: u64) -> Result<u64, ExtensionError> {
+/// Extend a 16-bit RTP sequence to the position nearest the anchor.
+pub fn extend_u16(raw: u16, anchor: u64) -> Result<u64, ExtensionError> {
     extend(u64::from(raw), anchor, 1 << 16)
 }
 

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pulsebeam_core::rtp_serial::{ExtensionError, extend_u32};
+use pulsebeam_core::rtp_serial::{ExtensionError, extend_u16, extend_u32};
 
 /// Monotonic coordinates supplied by the packet's host. Wasm uses elapsed
 /// durations; hosts with native receive timestamps can keep their instants.
@@ -28,7 +28,14 @@ impl ArrivalTime for Instant {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SequenceSpace {
+    Rtp,
+    Canonical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
+    sequence_space: SequenceSpace,
     delay: Duration,
     reorder: u32,
     capacity: Usage,
@@ -39,16 +46,39 @@ impl Limits {
     /// distance must be smaller than half the canonical sequence space.
     pub fn new(delay: Duration, reorder: u32, packets: usize, bytes: usize) -> Option<Self> {
         (reorder < (1 << 31) && packets != 0 && bytes != 0).then_some(Self {
+            sequence_space: SequenceSpace::Canonical,
             delay,
             reorder,
             capacity: Usage { packets, bytes },
         })
+    }
+
+    pub fn for_rtp(delay: Duration, reorder: u16, packets: usize, bytes: usize) -> Option<Self> {
+        if reorder >= (1 << 15) {
+            return None;
+        }
+        let mut limits = Self::new(delay, reorder.into(), packets, bytes)?;
+        limits.sequence_space = SequenceSpace::Rtp;
+        Some(limits)
+    }
+
+    fn extend_sequence(self, raw: u32, anchor: Option<u64>) -> Result<u64, ExtensionError> {
+        match self.sequence_space {
+            SequenceSpace::Rtp => {
+                let raw = u16::try_from(raw).map_err(|_| ExtensionError::Overflow)?;
+                anchor.map_or_else(|| Ok(u64::from(raw)), |next| extend_u16(raw, next))
+            }
+            SequenceSpace::Canonical => {
+                anchor.map_or_else(|| Ok(u64::from(raw)), |next| extend_u32(raw, next))
+            }
+        }
     }
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            sequence_space: SequenceSpace::Canonical,
             delay: Duration::from_millis(60),
             reorder: 64,
             capacity: Usage {
@@ -257,11 +287,8 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
             return Err(Rejected::Sequence(ExtensionError::Overflow));
         }
         let sequence = self
-            .next
-            .map_or_else(
-                || Ok(u64::from(input.sequence)),
-                |next| extend_u32(input.sequence, next),
-            )
+            .limits
+            .extend_sequence(input.sequence, self.next)
             .map_err(Rejected::Sequence)?;
         if self.next.is_some_and(|next| sequence < next)
             || self

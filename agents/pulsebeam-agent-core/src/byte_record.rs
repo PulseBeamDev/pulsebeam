@@ -1,7 +1,7 @@
 //! Byte-record RTP payloads. RTP ordering and loss settlement precede assembly.
 
 pub const MAX_BYTES: usize = 65_536;
-const HEADER_BYTES: usize = 10;
+pub(crate) const HEADER_BYTES: usize = 10;
 
 pub struct Fragments<'a> {
     sequence: u64,
@@ -111,6 +111,10 @@ pub struct Assembler {
 }
 
 impl Assembler {
+    pub(crate) fn discard_partial(&mut self) {
+        self.partial = None;
+    }
+
     pub fn push(&mut self, timestamp: u32, marker: bool, payload: &[u8]) -> Assembly {
         let Some(fragment) = Fragment::read(marker, payload) else {
             self.partial = None;
