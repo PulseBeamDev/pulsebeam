@@ -6,12 +6,13 @@
 
 use std::{
     collections::BTreeMap,
-    num::{NonZeroU64, NonZeroU128},
+    num::{NonZeroU64, NonZeroU128, NonZeroUsize},
     time::{Duration, Instant},
 };
 
-use pulsebeam_agent_core::lite_control::{
-    self, BindingChange, LiteControl, MAX_RESOURCES, Preparation, Update,
+use pulsebeam_agent_core::{
+    jitter,
+    lite_control::{self, BindingChange, LiteControl, MAX_RESOURCES, Preparation, Update},
 };
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
@@ -23,7 +24,7 @@ use pulsebeam_proto::{
 };
 use pulsebeam_rtc::{
     BoundedRtp, Event, MediaScope, RtcConnection, RtpBinding, RtpConfigurationError,
-    RtpConfigurationPatch, RtpWrite, UdpRtpControlStream, WriteError,
+    RtpConfigurationPatch, RtpPacket, RtpWrite, UdpRtpControlStream, WriteError,
 };
 use pulsebeam_udp::UdpSocket;
 use thiserror::Error;
@@ -44,9 +45,22 @@ pub enum AdapterConfig {
     ByteSender(byte_record::SendConfig),
     /// The negotiated receive mode comes from the preparation, not the limits.
     ByteReceiver(byte_record::ReceiveConfig),
-    /// Install the exact RTC binding. The host owns the media codec leaf.
-    Media,
+    /// The host supplies encoded packets; RTC paces and protects them.
+    MediaSender,
+    /// Order exact primary packets before the host's codec leaf sees them.
+    MediaReceiver(MediaReceiveConfig),
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct MediaReceiveConfig(jitter::Limits);
+
+impl MediaReceiveConfig {
+    pub fn new(delay: Duration, reorder: u16, packets: usize, bytes: usize) -> Option<Self> {
+        jitter::Limits::for_rtp(delay, reorder, packets, bytes).map(Self)
+    }
+}
+
+pub type MediaReceiveStep = jitter::Output<MediaScope, RtpPacket, Instant>;
 
 /// Evidence of an actual local install, not permission to use the binding.
 #[derive(Debug)]
@@ -93,7 +107,7 @@ pub enum Error {
     Send(#[from] byte_record::SendError),
     #[error(transparent)]
     Receive(#[from] byte_record::ReceiveError),
-    #[error("ByteRecord receive time went backwards")]
+    #[error("RTP receive time went backwards")]
     ReceiveTime,
     #[error(transparent)]
     Control(#[from] lite_control::Error),
@@ -123,7 +137,8 @@ struct Admission {
 enum Adapter {
     ByteSender(byte_record::Sender),
     ByteReceiver(byte_record::Receiver),
-    Media,
+    MediaSender,
+    MediaReceiver(Box<jitter::Buffer<MediaScope, RtpPacket, Instant>>),
 }
 
 impl Bindings {
@@ -311,32 +326,41 @@ impl Bindings {
             clock_origin,
         };
         let rtc = &mut self.session.rtc;
-        let adapter =
-            match (config, &profile.format, direction) {
-                (
-                    AdapterConfig::ByteSender(config),
-                    PayloadFormat::ByteRecord { .. },
-                    Direction::ClientToEdge,
-                ) => Adapter::ByteSender(
-                    profiles
-                        .install_byte_record_sender(rtc, profile_id, &instance, lifetime, config)?,
-                ),
-                (
-                    AdapterConfig::ByteReceiver(mut config),
-                    PayloadFormat::ByteRecord { .. },
-                    Direction::EdgeToClient,
-                ) => {
-                    config.mode = preparation.receive_mode().ok_or(InvalidProfile)?;
-                    Adapter::ByteReceiver(profiles.install_byte_record_receiver(
+        let adapter = match (config, &profile.format, direction) {
+            (
+                AdapterConfig::ByteSender(config),
+                PayloadFormat::ByteRecord { .. },
+                Direction::ClientToEdge,
+            ) => Adapter::ByteSender(
+                profiles
+                    .install_byte_record_sender(rtc, profile_id, &instance, lifetime, config)?,
+            ),
+            (
+                AdapterConfig::ByteReceiver(mut config),
+                PayloadFormat::ByteRecord { .. },
+                Direction::EdgeToClient,
+            ) => {
+                config.mode = preparation.receive_mode().ok_or(InvalidProfile)?;
+                Adapter::ByteReceiver(
+                    profiles.install_byte_record_receiver(
                         rtc, profile_id, &instance, lifetime, config,
-                    )?)
-                }
-                (AdapterConfig::Media, PayloadFormat::Media { .. }, _) => {
-                    install_media(rtc, direction, &instance, &rtp)?;
-                    Adapter::Media
-                }
-                _ => return Err(InvalidProfile.into()),
-            };
+                    )?,
+                )
+            }
+            (AdapterConfig::MediaSender, PayloadFormat::Media { .. }, Direction::ClientToEdge) => {
+                install_media(rtc, direction, &instance, &rtp)?;
+                Adapter::MediaSender
+            }
+            (
+                AdapterConfig::MediaReceiver(config),
+                PayloadFormat::Media { .. },
+                Direction::EdgeToClient,
+            ) => {
+                install_media(rtc, direction, &instance, &rtp)?;
+                Adapter::MediaReceiver(Box::new(jitter::Buffer::new(scope, config.0)))
+            }
+            _ => return Err(InvalidProfile.into()),
+        };
         if let Err(error) = rtc.set_rtp_encoding_active(instance.primary, false) {
             // No transport work has happened since install. A failed pause is
             // not a successful preparation, even if cleanup also fails.
@@ -502,7 +526,75 @@ impl Bindings {
         match &installed.adapter {
             Adapter::ByteSender(sender) => sender.deadline(),
             Adapter::ByteReceiver(receiver) => receiver.deadline(),
-            Adapter::Media => None,
+            Adapter::MediaSender | Adapter::MediaReceiver(_) => None,
+        }
+    }
+
+    /// Push one authenticated primary (possibly normalized RTX) on its exact
+    /// admitted lifetime. Old identities cannot consume the new buffer.
+    pub fn push_media_event(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        event: &Event,
+    ) -> Result<Option<u64>, Error> {
+        let Event::Rtp { packet, .. } = event else {
+            return Ok(None);
+        };
+        let Some((resource, live)) = self.incoming(generation, event) else {
+            return Ok(None);
+        };
+        let source = live.scope;
+        let Some(Adapter::MediaReceiver(buffer)) =
+            self.slots.get_mut(&resource).and_then(Slot::live_adapter)
+        else {
+            return Ok(None);
+        };
+        let bytes = packet
+            .extensions
+            .iter()
+            .fold(packet.payload.len(), |size, extension| {
+                size.saturating_add(extension.value.len())
+            });
+        let input = jitter::Input {
+            source,
+            sequence: u32::from(packet.header.sequence),
+            timestamp: packet.header.timestamp,
+            arrived_at: packet.arrival,
+            retained_bytes: NonZeroUsize::new(bytes.max(1)).ok_or(Error::NotLive)?,
+            packet: packet.clone(),
+        };
+        match buffer.push(now, input) {
+            jitter::Push::Queued | jitter::Push::Evicted(_) => Ok(Some(resource)),
+            jitter::Push::Rejected {
+                reason: jitter::Rejected::Clock,
+                ..
+            } => Err(Error::ReceiveTime),
+            jitter::Push::Rejected { .. } => Ok(None),
+        }
+    }
+
+    pub fn poll_media_receive(
+        &mut self,
+        resource: u64,
+        now: Instant,
+    ) -> Result<Option<MediaReceiveStep>, Error> {
+        let Some(Adapter::MediaReceiver(buffer)) =
+            self.slots.get_mut(&resource).and_then(Slot::live_adapter)
+        else {
+            return Err(Error::NotLive);
+        };
+        buffer.poll(now).map_err(|_| Error::ReceiveTime)
+    }
+
+    pub fn media_receive_deadline(&self, resource: u64) -> Option<Instant> {
+        let Slot::Installed(installed) = self.slots.get(&resource)? else {
+            return None;
+        };
+        installed.live.as_ref()?;
+        match &installed.adapter {
+            Adapter::MediaReceiver(buffer) => buffer.deadline(),
+            _ => None,
         }
     }
 
@@ -519,7 +611,7 @@ impl Bindings {
             return Err(WriteError::InvalidState);
         };
         if installed.live.is_none()
-            || !matches!(installed.adapter, Adapter::Media)
+            || !matches!(installed.adapter, Adapter::MediaSender)
             || installed.preparation.direction() != Direction::ClientToEdge
         {
             return Err(WriteError::InvalidState);
@@ -664,7 +756,7 @@ fn retire_adapter(
     match adapter {
         Adapter::ByteSender(mut sender) => sender.retire(rtc),
         Adapter::ByteReceiver(mut receiver) => receiver.retire(rtc),
-        Adapter::Media => rtc.update_rtp(RtpConfigurationPatch {
+        Adapter::MediaSender | Adapter::MediaReceiver(_) => rtc.update_rtp(RtpConfigurationPatch {
             remove_encodings: [primary].into(),
             ..Default::default()
         }),

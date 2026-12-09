@@ -17,7 +17,7 @@ use pulsebeam_agent_core::{
 };
 use pulsebeam_agent_lite::{
     ClientAttempt,
-    bindings::{AdapterConfig, Bindings},
+    bindings::{AdapterConfig, Bindings, MediaReceiveConfig, MediaReceiveStep},
     byte_record, udp,
 };
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
@@ -61,7 +61,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let mut tx = Peer::join(&http, endpoint, SOURCE, true).await?;
     let mut rx = Peer::join(&http, endpoint, SINK, false).await?;
     let voice_source = tx
-        .install("voice", 42, AdapterConfig::Media, |desired| {
+        .install("voice", 42, AdapterConfig::MediaSender, |desired| {
             desired.publications.push(PublicationIntent {
                 slot: "voice".into(),
                 kind: MediaKind::Audio,
@@ -89,14 +89,21 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
 
+    let voice_receive = MediaReceiveConfig::new(Duration::from_millis(60), 32, 32, 32_000)
+        .context("Lite audio jitter budget")?;
     let voice_sink = rx
-        .install("listen", 43, AdapterConfig::Media, |desired| {
-            desired.audio.selected.push(TrackSelector {
-                room: ROOM.into(),
-                participant_id: SOURCE.into(),
-                track_id: "voice".into(),
-            });
-        })
+        .install(
+            "listen",
+            43,
+            AdapterConfig::MediaReceiver(voice_receive),
+            |desired| {
+                desired.audio.selected.push(TrackSelector {
+                    room: ROOM.into(),
+                    participant_id: SOURCE.into(),
+                    track_id: "voice".into(),
+                });
+            },
+        )
         .await?;
     let byte_sink = rx
         .install(
@@ -930,13 +937,18 @@ async fn verify_opus(
                 next = now + Duration::from_millis(20);
             }
             tx.drive(now, |_, _, _, _| None::<()>)?;
-            if let Some(packet) = rx.drive(now, |bindings, _, event, _| {
-                let (resource, _) = bindings.incoming(generation, &event)?;
-                match event {
-                    Event::Rtp { packet, .. } if resource == sink.resource => Some(packet),
-                    _ => None,
-                }
+            let mut receiver_clock = now.into();
+            if let Some(error) = rx.drive(now, |bindings, at, event, _| {
+                receiver_clock = at;
+                bindings.push_media_event(generation, at, &event).err()
             })? {
+                return Err(error.into());
+            }
+            if let Some(MediaReceiveStep::Packet { input, .. }) = rx
+                .bindings_mut()?
+                .poll_media_receive(sink.resource, receiver_clock)?
+            {
+                let packet = input.packet;
                 ensure!(packet.header.ssrc == sink.instance.primary && packet.payload == payload);
                 return Ok(());
             }
