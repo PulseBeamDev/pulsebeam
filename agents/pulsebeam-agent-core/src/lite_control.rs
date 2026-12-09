@@ -157,6 +157,10 @@ impl LiteControl {
         Ok(())
     }
 
+    pub fn is_connected(&self, generation: u64) -> bool {
+        self.generation == generation && self.budget.is_some()
+    }
+
     /// Ignore delayed closure of any predecessor binding.
     pub fn disconnect(&mut self, generation: u64) {
         if generation == self.generation {

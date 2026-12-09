@@ -7,10 +7,12 @@
 use std::{
     collections::BTreeMap,
     num::{NonZeroU64, NonZeroU128},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use pulsebeam_agent_core::lite_control::{BindingChange, MAX_RESOURCES, Preparation};
+use pulsebeam_agent_core::lite_control::{
+    self, BindingChange, LiteControl, MAX_RESOURCES, Preparation, Update,
+};
 use pulsebeam_proto::{
     native_lite::{Direction, ExtensionForm, InvalidProfile, PayloadFormat},
     state::{ControlLive, ControlResult, LiteRtpInstance, control_result::Outcome},
@@ -89,6 +91,10 @@ pub enum Error {
     Receive(#[from] byte_record::ReceiveError),
     #[error("ByteRecord receive time went backwards")]
     ReceiveTime,
+    #[error(transparent)]
+    Control(#[from] lite_control::Error),
+    #[error("could not offer protected Lite control: {0:?}")]
+    ControlWrite(WriteError),
 }
 
 enum Slot {
@@ -137,6 +143,56 @@ impl Bindings {
     /// polling RTC directly, check `authorizes` before a scoped handoff.
     pub fn transport_mut(&mut self) -> (&mut RtcConnection, &mut UdpRtpControlStream) {
         (&mut self.session.rtc, &mut self.session.control)
+    }
+
+    /// Offer one bounded turn of control. On backpressure the core's retry
+    /// schedule owns the next offer; the carrier keeps no second send queue.
+    pub fn offer_control(
+        &mut self,
+        control: &mut LiteControl,
+        at: Instant,
+        elapsed: Duration,
+    ) -> Result<(), Error> {
+        if self.closed || !control.is_connected(self.generation.get()) {
+            return Ok(());
+        }
+        for _ in 0..4 {
+            let Some(message) = control.poll(elapsed)? else {
+                break;
+            };
+            self.check_generation(message.generation)?;
+            let (rtc, stream) = self.transport_mut();
+            match stream.write_payload(rtc, at, &message.payload.into(), usize::MAX) {
+                Ok(()) => (),
+                Err(WriteError::WouldBlock) => break,
+                Err(error) => return Err(Error::ControlWrite(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Ingest protected control, applying its exact local effect before the
+    /// host can observe readiness or cutoff in the returned update.
+    pub fn receive_control(
+        &mut self,
+        control: &mut LiteControl,
+        event: &Event,
+        at: Instant,
+        elapsed: Duration,
+    ) -> Result<Option<Update>, Error> {
+        let generation = self.generation.get();
+        if self.closed {
+            return Ok(None);
+        }
+        let update = self
+            .session
+            .control
+            .receive_payload(event)
+            .and_then(|payload| control.receive(generation, payload, elapsed));
+        if let Some(Update::Resource(result)) = &update {
+            self.observe_result(generation, result, at)?;
+        }
+        Ok(update)
     }
 
     /// Consume changes in the order returned by LiteControl, before offering

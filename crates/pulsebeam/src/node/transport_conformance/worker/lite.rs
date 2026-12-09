@@ -24,7 +24,7 @@ use pulsebeam_proto::{
     },
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
-use pulsebeam_rtc::{BoundedRtp, ConnectionEntropy, Event, RtpWrite, WriteError};
+use pulsebeam_rtc::{BoundedRtp, ConnectionEntropy, Event, RtpWrite};
 use pulsebeam_runtime::{
     rand::RngCore,
     time::{Instant, sleep, timeout},
@@ -633,18 +633,8 @@ impl Peer {
         mut observe: impl FnMut(&mut Bindings, std::time::Instant, Event, Option<Update>) -> Option<T>,
     ) -> Result<Option<T>> {
         let control_time = self.control_time(now);
-        for _ in 0..4 {
-            let Some(message) = self.control.poll(control_time)? else {
-                break;
-            };
-            ensure!(message.generation == self.generation);
-            let (rtc, control) = self.bindings.transport_mut();
-            match control.write_payload(rtc, now.into(), &message.payload.into(), usize::MAX) {
-                Ok(()) => (),
-                Err(WriteError::WouldBlock) => break,
-                Err(error) => anyhow::bail!("offer Lite control: {error:?}"),
-            }
-        }
+        self.bindings
+            .offer_control(&mut self.control, now.into(), control_time)?;
         let at = udp::receive(
             &mut self.socket,
             self.bindings.transport_mut().0,
@@ -655,17 +645,12 @@ impl Peer {
             match self.bindings.poll_udp(&mut self.socket, at)? {
                 udp::Step::Progress => (),
                 udp::Step::Event(event) => {
-                    let update = self
-                        .bindings
-                        .session()
-                        .control
-                        .receive_payload(&event)
-                        .and_then(|payload| {
-                            self.control.receive(self.generation, payload, control_time)
-                        });
-                    if let Some(Update::Resource(result)) = &update {
-                        self.bindings.observe_result(self.generation, result, at)?;
-                    }
+                    let update = self.bindings.receive_control(
+                        &mut self.control,
+                        &event,
+                        at,
+                        control_time,
+                    )?;
                     if let Some(result) = observe(&mut self.bindings, at, event, update) {
                         return Ok(Some(result));
                     }

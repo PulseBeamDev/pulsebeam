@@ -113,6 +113,24 @@ fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
     )
 }
 
+#[test]
+fn superseded_binding_cannot_consume_successor_control_due_now() {
+    let at = Instant::now();
+    let (mut predecessor, _, mut control) = setup(at);
+    control
+        .connect(GEN + 1, BUDGET, NonZeroU64::new(1), NOW)
+        .unwrap();
+    control.request_ownership(GEN + 1, NOW).unwrap();
+
+    predecessor.offer_control(&mut control, at, NOW).unwrap();
+
+    let message = control
+        .poll(NOW)
+        .unwrap()
+        .expect("successor control stayed due");
+    assert_eq!(message.generation, GEN + 1);
+}
+
 fn reconcile(bindings: &Bindings, agent: &Agent, control: &mut LiteControl) -> BindingChange {
     let [change]: [BindingChange; 1] = agent
         .reconcile_lite(
