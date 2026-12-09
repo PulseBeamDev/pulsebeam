@@ -627,36 +627,20 @@ impl Peer {
     fn drive<T>(
         &mut self,
         now: Instant,
-        mut observe: impl FnMut(&mut Bindings, std::time::Instant, Event, Option<Update>) -> Option<T>,
+        observe: impl FnMut(&mut Bindings, std::time::Instant, Event, Option<Update>) -> Option<T>,
     ) -> Result<Option<T>> {
-        let control_time = self.control_time(now);
-        self.bindings
-            .offer_control(&mut self.control, now.into(), control_time)?;
-        let at = udp::receive(
+        match udp::drive(
             &mut self.socket,
-            self.bindings.transport_mut().0,
+            &mut self.bindings,
+            &mut self.control,
             now.into(),
-        )?;
-        let control_time = self.control_time(at.into());
-        for _ in 0..32 {
-            match self.bindings.poll_udp(&mut self.socket, at)? {
-                udp::Step::Progress => (),
-                udp::Step::Event(event) => {
-                    let update = self.bindings.receive_control(
-                        &mut self.control,
-                        &event,
-                        at,
-                        control_time,
-                    )?;
-                    if let Some(result) = observe(&mut self.bindings, at, event, update) {
-                        return Ok(Some(result));
-                    }
-                }
-                udp::Step::Idle(_) => break,
-                udp::Step::Closed(reason) => anyhow::bail!("Lite RTC closed: {reason:?}"),
-            }
+            self.clock_origin.into(),
+            observe,
+        )? {
+            udp::Turn::Observed(result) => Ok(Some(result)),
+            udp::Turn::Yield | udp::Turn::Idle(_) => Ok(None),
+            udp::Turn::Closed(reason) => anyhow::bail!("Lite RTC closed: {reason:?}"),
         }
-        Ok(None)
     }
 }
 

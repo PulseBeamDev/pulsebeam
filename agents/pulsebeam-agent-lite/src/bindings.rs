@@ -171,6 +171,13 @@ impl Bindings {
         Ok(())
     }
 
+    pub(crate) fn control_deadline(&self, control: &LiteControl) -> Option<Duration> {
+        if self.closed || !control.is_connected(self.generation.get()) {
+            return None;
+        }
+        control.next_deadline()
+    }
+
     /// Offer one bounded turn of control. On backpressure the core's retry
     /// schedule owns the next offer; the carrier keeps no second send queue.
     pub fn offer_control(
@@ -530,7 +537,7 @@ impl Bindings {
     }
 
     /// Perform one output step; the host owns the turn budget and wakeups.
-    pub fn poll_udp(
+    pub(crate) fn poll_udp(
         &mut self,
         socket: &mut UdpSocket,
         at: Instant,

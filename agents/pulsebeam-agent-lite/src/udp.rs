@@ -8,11 +8,14 @@ pub use host::{bind_candidates, bind_host};
 
 use std::{io, time::Instant};
 
+use pulsebeam_agent_core::lite_control::{LiteControl, Update};
 use pulsebeam_rtc::{
     CloseReason, EcnCodepoint, Event, MediaScope, NetworkInput, Output, ReceiveError,
     RtcConnection, Transmit, TransmitTarget,
 };
 use pulsebeam_udp::{Ecn, SendStop, UdpSocket};
+
+use crate::bindings::{self, Bindings};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -26,9 +29,55 @@ pub enum Error {
     Handoff,
     #[error("unexpected Lite RTC output")]
     Output,
+    #[error(transparent)]
+    Bindings(#[from] bindings::Error),
 }
 
-pub enum Step {
+pub enum Turn<T> {
+    Observed(T),
+    Yield,
+    Idle(Option<Instant>),
+    Closed(CloseReason),
+}
+
+/// Offer due control, receive one bounded socket batch, and drain one RTC
+/// turn. The socket owner waits for readability or the next deadline after
+/// `Idle` and schedules another turn after `Yield`. Observers can end a turn
+/// early once their transition has been reached.
+pub fn drive<T>(
+    socket: &mut UdpSocket,
+    bindings: &mut Bindings,
+    control: &mut LiteControl,
+    now: Instant,
+    clock_origin: Instant,
+    mut observe: impl FnMut(&mut Bindings, Instant, Event, Option<Update>) -> Option<T>,
+) -> Result<Turn<T>, Error> {
+    let elapsed = |at: Instant| at.saturating_duration_since(clock_origin);
+    bindings.offer_control(control, now, elapsed(now))?;
+    let at = receive(socket, bindings.transport_mut().0, now)?;
+    for _ in 0..32 {
+        match bindings.poll_udp(socket, at)? {
+            Step::Progress => (),
+            Step::Event(event) => {
+                let update = bindings.receive_control(control, &event, at, elapsed(at))?;
+                if let Some(observed) = observe(bindings, at, event, update) {
+                    return Ok(Turn::Observed(observed));
+                }
+            }
+            Step::Idle(next) => {
+                let control_wake = bindings
+                    .control_deadline(control)
+                    .and_then(|due| clock_origin.checked_add(due));
+                let next = [next, control_wake].into_iter().flatten().min();
+                return Ok(Turn::Idle(next));
+            }
+            Step::Closed(reason) => return Ok(Turn::Closed(reason)),
+        }
+    }
+    Ok(Turn::Yield)
+}
+
+pub(crate) enum Step {
     Progress,
     Event(Event),
     Idle(Option<Instant>),
@@ -37,7 +86,7 @@ pub enum Step {
 
 /// Ingest one bounded socket batch. Use the returned execution time in
 /// subsequent polls, since a receive timestamp can be newer than `at`.
-pub fn receive(
+fn receive(
     socket: &mut UdpSocket,
     rtc: &mut RtcConnection,
     mut at: Instant,
@@ -73,7 +122,7 @@ pub fn receive(
 
 /// One RTC output. The host bounds the number of steps per turn. A rejected or
 /// blocked UDP offer is never queued a second time outside RTC.
-pub fn poll(
+pub(crate) fn poll(
     socket: &mut UdpSocket,
     rtc: &mut RtcConnection,
     at: Instant,

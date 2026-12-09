@@ -123,6 +123,7 @@ fn superseded_binding_cannot_consume_successor_control_due_now() {
     control.request_ownership(GEN + 1, NOW).unwrap();
 
     predecessor.offer_control(&mut control, at, NOW).unwrap();
+    assert_eq!(predecessor.control_deadline(&control), None);
 
     let message = control
         .poll(NOW)
