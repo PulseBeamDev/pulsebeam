@@ -77,7 +77,6 @@ pub struct NegotiatedResources {
     media: Vec<NegotiatedMedia>,
     pub(crate) local_ufrag: String,
     pub(crate) signaling_channel: Option<SignalingChannel>,
-    pub(crate) native_rtp_capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
     pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
 }
 
@@ -88,7 +87,6 @@ impl NegotiatedResources {
             media: Vec::new(),
             local_ufrag: "test".to_owned(),
             signaling_channel: None,
-            native_rtp_capabilities: None,
             native_handoff: None,
         }
     }
@@ -338,7 +336,6 @@ impl Negotiator {
             media,
             local_ufrag,
             signaling_channel: None,
-            native_rtp_capabilities: None,
             native_handoff: None,
         })
     }

@@ -4250,7 +4250,7 @@ impl ControllerActor {
             self.core.release_transport(address, now);
             return Err(NegotiatorError::InvalidResources.into());
         }
-        if let Some(capabilities) = control_capabilities {
+        if control_capabilities.is_some() {
             if let Err(error) = rtc
                 .connection
                 .update_rtp(pulsebeam_rtc::RtpConfigurationPatch::default())
@@ -4267,7 +4267,6 @@ impl ControllerActor {
                     _ => NegotiatorError::InvalidResources.into(),
                 });
             }
-            resources.native_rtp_capabilities = Some(capabilities);
             let signaling = crate::participant::signaling::native_signaling_config();
             resources.signaling_channel = Some(
                 crate::participant::signaling::SignalingChannel::compile(&signaling),
@@ -4285,7 +4284,7 @@ impl ControllerActor {
         let connection_id = state.connection_id;
         let authorization = state.authorization.clone();
         let profile = state.profile;
-        let native = if let Some(capabilities) = resources.native_rtp_capabilities.take() {
+        let native = if let Some(capabilities) = control_capabilities {
             let (control, endpoint) =
                 super::native::handoff::pair(connection_id, self.native_ready_tx.clone());
             resources.native_handoff = Some(endpoint);
