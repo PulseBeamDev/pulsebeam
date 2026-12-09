@@ -63,6 +63,9 @@ impl NackSchedule {
             return;
         }
         for position in highest.saturating_add(1).max(floor)..position {
+            if self.holes.len() == Self::WINDOW {
+                self.holes.pop_front();
+            }
             self.holes.push_back(Hole {
                 position,
                 due,
