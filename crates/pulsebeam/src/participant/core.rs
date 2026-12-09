@@ -1265,7 +1265,7 @@ impl Connection {
             if selected_encoding.is_some() {
                 return false;
             }
-            let Some(writer) = self.direct_native_data_output(&grant) else {
+            let Some(writer) = self.direct_native_data_output(&grant, source) else {
                 return false;
             };
             Output::Data(writer)

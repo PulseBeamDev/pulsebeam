@@ -173,7 +173,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let connection = entity::ConnectionId::new();
     let publication = PublicationKey::Data(PublicationId::mint());
     let publisher = control
-        .publisher(publication, Profile::Data, None, None)
+        .data_publisher(publication, std::num::NonZeroU64::MIN, None)
         .unwrap();
     let (sink, mut subscriber) = control.subscriber(connection, None);
     let authority = control

@@ -1035,6 +1035,7 @@ impl Connection {
     pub(super) fn direct_native_data_output(
         &self,
         grant: &crate::route::fabric::subscriber::Subscriber,
+        source: &crate::fabric::Source,
     ) -> Option<pulsebeam_rtc::RtpDataChannel> {
         let reference = grant.target().receiver?;
         let receiver = self.native_receivers.receivers.get(&reference)?;
@@ -1044,14 +1045,8 @@ impl Connection {
             || !receiver.opened
             || receiver.failed
             || receiver.retiring
+            || source.data_incarnation() != Some(fabric.endpoint.source)
         {
-            return None;
-        }
-        let source = self
-            .native_receivers
-            .sources
-            .get(receiver.source.as_bytes())?;
-        if source.retired || source.track.fabric_data_source() != Some(fabric.endpoint.source) {
             return None;
         }
         if let Some((work, policy)) = &receiver.preparation {
@@ -1097,6 +1092,11 @@ impl Connection {
                 .remove(&(deadline, reference));
         }
         let execution = receiver.execution(true, true);
+        let source = *receiver.source.as_bytes();
+        self.native_receivers
+            .source_refs
+            .remove(&(source, reference));
+        self.native_receivers.queue_unused_source(source);
         self.record_native_receiver_binding(reference);
         self.record_native_preparation(work, Ok(ResourceExecution::Receiver(execution)), now);
         true
@@ -1150,7 +1150,9 @@ impl Connection {
         };
         if installed {
             if authority.profile() == pulsebeam_core::fabric::Profile::Data {
-                if self.direct_native_data_output(grant).is_none()
+                if self
+                    .direct_native_data_output(grant, authority.source())
+                    .is_none()
                     || self.settle_direct_data_receiver(reference, authority)
                 {
                     return;

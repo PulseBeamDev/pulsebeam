@@ -1042,6 +1042,20 @@ fn exercise_direct_data_match(
     let mut change = interests.replace(id, &[target].into());
     let grant = change.opened.pop().unwrap();
     let wakes = EndpointWakes::new(std::num::NonZeroUsize::MIN);
+    let wrong_incarnation = if track.fabric_data_source() == Some(NonZeroU64::MIN) {
+        NonZeroU64::MAX
+    } else {
+        NonZeroU64::MIN
+    };
+    let wrong = fabric.data_publisher(id, wrong_incarnation, None).unwrap();
+    assert!(!shard.receiver().install_direct_rtp(
+        &fabric,
+        &wrong.source(),
+        Emission::data(false),
+        None,
+        grant.clone(),
+        &wakes,
+    ));
     assert!(shard.receiver().install_direct_rtp(
         &fabric,
         &source,
@@ -1078,6 +1092,11 @@ fn exercise_direct_data_match(
         Some(wire::logical_subscription_state::Execution::Installed(_))
     ));
     assert!(shard.receiver().fabric_data.is_empty());
+    let (owner, mut sink) = shard.receiver_with_sink();
+    for _ in 0..2 {
+        owner.advance_native_source(&mut sink);
+    }
+    assert!(!owner.native_receivers.contains_source(id));
     let payload: &[u8] = b"opaque";
     send(shard, u16::MAX, payload);
     turn();

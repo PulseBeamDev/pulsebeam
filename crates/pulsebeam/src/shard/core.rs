@@ -3281,16 +3281,12 @@ impl ShardExecution {
             if let Some(fabric) = self.runtime.fabric.clone() {
                 let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
                 let expiry = self.registry.resolve_mut(publisher)?.authorization_expiry();
+                let incarnation = self.runtime.fabric_incarnation(source)?;
                 direct = Some((
-                    fabric.publisher(
-                        publication,
-                        pulsebeam_core::fabric::Profile::Data,
-                        expiry,
-                        None,
-                    )?,
+                    fabric.data_publisher(publication, incarnation, expiry)?,
                     source,
                 ));
-                return self.runtime.fabric_incarnation(source);
+                return Some(incarnation);
             }
             let clock = clock
                 .as_ref()

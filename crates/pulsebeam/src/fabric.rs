@@ -144,14 +144,36 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    #[allow(
-        clippy::disallowed_types,
-        reason = "allocates the exact source identity"
-    )]
     pub(crate) fn publisher(
         &self,
         publication: PublicationKey,
         profile: Profile,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        refresh: Option<RefreshSignal>,
+    ) -> Option<Publisher> {
+        if profile == Profile::Data {
+            return None;
+        }
+        self.create_publisher(publication, SourceFormat::Rtp(profile), expiry, refresh)
+    }
+
+    pub(crate) fn data_publisher(
+        &self,
+        publication: PublicationKey,
+        incarnation: NonZeroU64,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> Option<Publisher> {
+        self.create_publisher(publication, SourceFormat::Data(incarnation), expiry, None)
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "allocates the exact source identity"
+    )]
+    fn create_publisher(
+        &self,
+        publication: PublicationKey,
+        format: SourceFormat,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
@@ -163,7 +185,7 @@ impl Control {
             source: Source(Arc::new(Origin {
                 key: fabric.allocate()?,
                 publication,
-                profile,
+                format,
                 expiry,
                 refresh,
                 gate: Gate::new(fabric.clone()),
@@ -248,10 +270,15 @@ pub(crate) struct Source(Arc<Origin>);
 struct Origin {
     key: SourceKey,
     publication: PublicationKey,
-    profile: Profile,
+    format: SourceFormat,
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     refresh: Option<RefreshSignal>,
     gate: Gate,
+}
+
+enum SourceFormat {
+    Rtp(Profile),
+    Data(NonZeroU64),
 }
 
 impl std::fmt::Debug for Source {
@@ -262,7 +289,17 @@ impl std::fmt::Debug for Source {
 
 impl Source {
     pub(crate) fn profile(&self) -> Profile {
-        self.0.profile
+        match self.0.format {
+            SourceFormat::Rtp(profile) => profile,
+            SourceFormat::Data(_) => Profile::Data,
+        }
+    }
+
+    pub(crate) fn data_incarnation(&self) -> Option<NonZeroU64> {
+        match self.0.format {
+            SourceFormat::Rtp(_) => None,
+            SourceFormat::Data(incarnation) => Some(incarnation),
+        }
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -467,6 +504,10 @@ impl Match {
 
     pub(crate) fn profile(&self) -> Profile {
         self.0.source.profile()
+    }
+
+    pub(crate) fn source(&self) -> &Source {
+        &self.0.source
     }
 
     pub(crate) fn grant(&self) -> &Grant {
@@ -744,7 +785,7 @@ impl Driver {
         )]
         let sequence = packet.position as u32;
         if !source.is_live()
-            || header.profile != source.0.profile
+            || header.profile != source.profile()
             || header.sequence != sequence
             || now
                 .checked_duration_since(packet.arrival)
