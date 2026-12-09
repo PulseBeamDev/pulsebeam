@@ -251,7 +251,7 @@ fn valid_result(result: &ControlResult) -> bool {
                 valid_publication_id(&live.publication_id) && live.binding_id != 0
             }
             Some(Outcome::Retired(_)) => true,
-            Some(Outcome::Failure(failure)) => valid_failure(failure),
+            Some(Outcome::Failure(failure) | Outcome::Gone(failure)) => valid_failure(failure),
             None => false,
         }
 }
@@ -335,6 +335,7 @@ mod tests {
     ];
     const RETIRED: &[u8] = &[0x08, 9, 0x10, 4, 0x30, 2, 0x42, 0];
     const FAILED: &[u8] = &[0x08, 9, 0x10, 4, 0x30, 3, 0x4a, 2, 0x08, 2];
+    const GONE: &[u8] = &[0x08, 9, 0x10, 4, 0x30, 4, 0xaa, 0x01, 2, 0x08, 2];
 
     fn settings(enabled: bool, receive: Option<Receive>) -> ResourceSettings {
         ResourceSettings {
@@ -387,14 +388,15 @@ mod tests {
             publication_id: "id".into(),
             binding_id: 11,
         });
-        let failed = Outcome::Failure(Failure {
+        let denied = Failure {
             code: FailureCode::PermissionDenied.into(),
             diagnostic: "".into(),
-        });
+        };
         for (literal, revision, version, outcome) in [
             (LIVE, 2, 1, live),
             (RETIRED, 4, 2, Outcome::Retired(control_result::Retired {})),
-            (FAILED, 4, 3, failed),
+            (FAILED, 4, 3, Outcome::Failure(denied.clone())),
+            (GONE, 4, 4, Outcome::Gone(denied)),
         ] {
             let result = ControlResult {
                 resource: 9,

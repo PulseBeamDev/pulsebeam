@@ -396,7 +396,7 @@ impl LiteControl {
                 || result.version <= image.version
                 || image.retry.attempts == 0
                 || match result.outcome {
-                    Some(Outcome::Live(_)) => resource.retiring,
+                    Some(Outcome::Live(_) | Outcome::Gone(_)) => resource.retiring,
                     Some(Outcome::Retired(_)) => !resource.retiring,
                     _ => false,
                 }

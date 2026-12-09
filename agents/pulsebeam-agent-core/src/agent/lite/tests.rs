@@ -261,14 +261,20 @@ fn settings_wait_for_exact_live_binding_and_revocation_fences_it() {
     };
     assert_eq!(publish.binding_id, Some(17));
     assert_eq!(publish.settings.unwrap().enabled, Some(false));
-    let gone = answer(
-        2,
-        2,
-        wire::control_result::Outcome::Failure(wire::Failure {
-            code: wire::FailureCode::ResourceGone.into(),
-            diagnostic: String::new(),
-        }),
+    let denied = wire::Failure {
+        code: wire::FailureCode::PermissionDenied.into(),
+        diagnostic: String::new(),
+    };
+    use wire::control_result::Outcome;
+    let refused = answer(2, 2, Outcome::Failure(denied.clone()));
+    assert!(control.receive(1, &refused, NOW).is_some());
+    assert!(
+        agent
+            .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+            .unwrap()
+            .is_empty()
     );
+    let gone = answer(2, 3, Outcome::Gone(denied));
     assert!(control.receive(1, &gone, NOW).is_some());
     assert_eq!(
         agent

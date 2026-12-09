@@ -5,7 +5,7 @@ use crate::participant::policy::ResourceObservation;
 use crate::track::TrackMeta;
 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
 
-fn permissions(
+pub(super) fn permissions(
     action: Action,
     participant: Option<&str>,
     label: Option<&str>,
@@ -30,7 +30,7 @@ fn permissions(
     }
 }
 
-fn settle_sweep(model: &mut NativeSession) -> Vec<ExecutionCommand> {
+pub(super) fn settle_sweep(model: &mut NativeSession) -> Vec<ExecutionCommand> {
     let mut commands = Vec::new();
     for _ in 0..32 {
         if !model.revocation_pending() {

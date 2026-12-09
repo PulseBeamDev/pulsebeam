@@ -28,8 +28,9 @@ impl ControlEntry {
 
     pub(super) fn collect(&mut self, row: &Row) {
         self.version = self.version.max(row.version);
-        self.consumed |= row.owned.as_ref().is_some_and(|owned| owned.retired);
-        if self.rejection.is_none() {
+        let retired = row.owned.as_ref().is_some_and(|owned| owned.retired);
+        self.consumed |= retired;
+        if retired || self.rejection.is_none() {
             self.rejection = terminal_failure(row, self.revision());
         }
     }
@@ -206,15 +207,20 @@ impl NativeSession {
         }
         let outcome = if matches!(entry.intent.action, Some(Action::Retire(_))) {
             Outcome::Retired(wire::control_result::Retired {})
+        } else if let Some(retired) = row.filter(|_| owned.is_some_and(|owned| owned.retired)) {
+            Outcome::Gone(failure(
+                terminal_failure(retired, entry.revision())
+                    .unwrap_or(wire::FailureCode::ResourceGone),
+            ))
+        } else if entry.consumed {
+            Outcome::Gone(failure(
+                entry.rejection.unwrap_or(wire::FailureCode::ResourceGone),
+            ))
         } else if let Some(code) = entry.rejection {
             Outcome::Failure(failure(code))
-        } else if let Some(row) = row {
-            if owned.is_some_and(|owned| owned.retired) {
-                Outcome::Failure(failure(
-                    terminal_failure(row, entry.revision())
-                        .unwrap_or(wire::FailureCode::ResourceGone),
-                ))
-            } else if row.value.evaluated_revision != entry.revision() {
+        } else {
+            let row = row?;
+            if row.value.evaluated_revision != entry.revision() {
                 return None;
             } else if let Some(error) = &row.value.rejection {
                 Outcome::Failure(error.clone())
@@ -239,10 +245,6 @@ impl NativeSession {
                     _ => return None,
                 }
             }
-        } else if entry.consumed {
-            Outcome::Failure(failure(wire::FailureCode::ResourceGone))
-        } else {
-            return None;
         };
         Some(wire::ControlResult {
             resource,

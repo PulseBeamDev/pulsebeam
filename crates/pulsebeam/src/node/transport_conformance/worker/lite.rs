@@ -110,7 +110,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
             })
             .await?;
         ensure!(
-            matches!(gone.outcome, Some(Outcome::Failure(failure)) if failure.code() == wire::FailureCode::ResourceGone)
+            matches!(gone.outcome, Some(Outcome::Gone(failure)) if failure.code() == wire::FailureCode::ResourceGone)
         );
     }
     rx.leave(&http).await?;

@@ -978,7 +978,8 @@ message ControlResult {
   oneof outcome {
     ControlLive live = 7;
     Retired retired = 8;
-    Failure failure = 9;
+    Failure failure = 9; // Operation refused; does not retire a previous binding.
+    Failure gone = 21; // Terminal lifetime loss after any physical cutoff.
   }
 
   message Retired {}

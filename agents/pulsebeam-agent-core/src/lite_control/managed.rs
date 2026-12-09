@@ -2,7 +2,7 @@ use super::{Error, LiteControl};
 use crate::{LiteResource, LiteTarget, TopicMode};
 use pulsebeam_proto::{
     native_lite::Direction,
-    state::{ControlResult, FailureCode, LiteRtpInstance, control_result::Outcome},
+    state::{ControlResult, LiteRtpInstance, control_result::Outcome},
 };
 use std::{collections::BTreeMap, time::Duration};
 
@@ -75,8 +75,10 @@ impl Managed {
                 }
                 self.binding_id = Some(binding.binding_id);
             }
-            Some(Outcome::Failure(failure))
-                if self.binding_id.is_none() || failure.code() == FailureCode::ResourceGone =>
+            outcome
+                if matches!(outcome, Some(Outcome::Gone(_)))
+                    || self.binding_id.is_none()
+                        && matches!(outcome, Some(Outcome::Failure(_))) =>
             {
                 self.fence_pending |= !self.fenced;
                 self.fenced = true;

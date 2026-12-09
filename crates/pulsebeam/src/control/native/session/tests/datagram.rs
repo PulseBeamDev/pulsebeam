@@ -197,7 +197,7 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
     assert_eq!(ended.revision, 12);
     assert!(ended.version > version);
     assert!(
-        matches!(ended.outcome, Some(Outcome::Failure(error)) if error.code() == wire::FailureCode::ResourceGone)
+        matches!(ended.outcome, Some(Outcome::Gone(error)) if error.code() == wire::FailureCode::ResourceGone)
     );
 }
 
@@ -247,7 +247,7 @@ fn supersession_and_retirement_fence_delayed_execution_facts() {
     assert!(matches!(result.outcome, Some(Outcome::Retired(_))));
     assert!(
         matches!(reoffer(&mut model, present(7, 16, "camera", true)), (None, Some(result))
-        if matches!(result.outcome.as_ref(), Some(Outcome::Failure(error)) if error.code() == wire::FailureCode::ResourceGone))
+        if matches!(result.outcome.as_ref(), Some(Outcome::Gone(error)) if error.code() == wire::FailureCode::ResourceGone))
     );
     assert!(model.take_preparation().unwrap().is_none());
     assert_eq!(model.execution_sequence, sequence);
@@ -276,7 +276,7 @@ fn retirement_before_install_remembers_the_lifetime_without_an_execution_row() {
     ));
     assert!(
         matches!(reoffer(&mut model, present(u64::MAX, 3, "late", true)), (None, Some(result))
-        if matches!(result.outcome.as_ref(), Some(Outcome::Failure(error)) if error.code() == wire::FailureCode::ResourceGone))
+        if matches!(result.outcome.as_ref(), Some(Outcome::Gone(error)) if error.code() == wire::FailureCode::ResourceGone))
     );
     assert!(model.take_preparation().unwrap().is_none());
     assert!(model.publications.is_empty());
@@ -310,6 +310,51 @@ fn typed_resolution_failure_fences_superseded_preparation_without_touching_the_b
     complete_publication(&mut model, corrected, "camera", true);
     let ready = model.control_result(4, NOW).unwrap();
     assert!(matches!(ready.outcome, Some(Outcome::Live(live)) if live.binding_id == 710));
+}
+
+#[test]
+fn revocation_supersedes_a_refused_edit_only_after_cutoff() {
+    use super::permissions::{permissions, settle_sweep};
+    use pulsebeam_core::auth::grants::Action as GrantAction;
+
+    let mut model = session();
+    assert!(settle_sweep(&mut model).is_empty());
+    apply(&mut model, present(4, 1, "camera", true), 710);
+    let work = model.take_preparation().unwrap().unwrap();
+    complete_publication(&mut model, work, "camera", true);
+    let edit = present(4, 2, "camera", false);
+    let (_, refused) = model
+        .apply_control_intent(edit.clone(), None, NOW, |_, _| {
+            Err(wire::FailureCode::Incompatible)
+        })
+        .unwrap();
+    let refused = refused.unwrap();
+    assert!(matches!(refused.outcome, Some(Outcome::Failure(_))));
+    assert_eq!(reoffer(&mut model, edit.clone()).1, Some(refused.clone()));
+
+    model
+        .authorization(
+            10_000,
+            2,
+            permissions(GrantAction::Publish, None, Some("other")),
+        )
+        .unwrap();
+    let mut commands = settle_sweep(&mut model);
+    assert_eq!(commands.len(), 1);
+    assert!(
+        matches!(commands.pop().unwrap().into_action(), ExecutionAction::Retire(scope) if scope.binding == 4)
+    );
+    assert!(reoffer(&mut model, edit.clone()).1.is_none());
+    model
+        .observe_resource(ResourceObservation::Released { binding: 4 })
+        .unwrap();
+    assert!(!model.rows.contains_key(&Key::Owned(4)));
+    let gone = reoffer(&mut model, edit).1.unwrap();
+    assert_eq!(gone.revision, refused.revision);
+    assert!(gone.version > refused.version);
+    assert!(
+        matches!(gone.outcome, Some(Outcome::Gone(cause)) if cause.code() == wire::FailureCode::PermissionDenied)
+    );
 }
 
 #[test]

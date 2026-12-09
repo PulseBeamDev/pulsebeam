@@ -264,12 +264,7 @@ fn exact_revision_version_and_retirement_fence_reordered_results() {
             .receive(1, &result(id, 3, 7, live()), at(4))
             .is_some()
     );
-    let rejected = result(
-        id,
-        3,
-        8,
-        Outcome::Failure(failure(FailureCode::ResourceGone)),
-    );
+    let rejected = result(id, 3, 8, Outcome::Gone(failure(FailureCode::ResourceGone)));
     assert!(control.receive(1, &rejected, at(5)).is_some());
     assert!(
         control
