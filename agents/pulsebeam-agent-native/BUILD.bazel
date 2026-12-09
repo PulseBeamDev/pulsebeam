@@ -68,7 +68,20 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases() | {"//agents/pulsebeam-agent-core:pulsebeam-agent-core": "agent_core"},
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys", "//agents/pulsebeam-agent-core:pulsebeam-agent-core", "//crates/pulsebeam-core:pulsebeam-core-http"],
+    deps = all_crate_deps(normal = True) + [
+        "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys",
+        "//agents/pulsebeam-agent-core:pulsebeam-agent-core",
+        "//crates/pulsebeam-core:pulsebeam-core-http",
+    ] + select({
+        "@platforms//os:linux": [
+            "//agents/pulsebeam-agent-lite",
+            "//crates/pulsebeam-proto:pulsebeam-proto-json",
+            "//crates/pulsebeam-rtc",
+            "//crates/pulsebeam-runtime",
+            "//crates/pulsebeam-udp",
+        ],
+        "//conditions:default": [],
+    }),
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -80,6 +93,17 @@ rust_test(
     deps = all_crate_deps(normal_dev = True),
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     
+)
+
+rust_test(
+    name = "lite_lifecycle_test",
+    crate = ":pulsebeam-agent-native-transport",
+    crate_features = ["transport-conformance"],
+    lint_config = ":lints",
+    args = ["native_actor::lite::tests::"],
+    deps = ["@crates//:serde_json"],
+    size = "small",
+    target_compatible_with = ["@platforms//os:linux"],
 )
 
 rust_shared_library(
@@ -342,5 +366,5 @@ test_suite(
     tests = [":unit_tests", ":generated_api_contract"],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-agent-native"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-native", ":pulsebeam-agent-native-sim", ":pulsebeam-agent-native-transport", ":unit_tests", ":native_library", ":native_static", ":bindgen"])
+rustfmt_test(name = "format", targets = [":pulsebeam-agent-native", ":pulsebeam-agent-native-transport"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-native", ":pulsebeam-agent-native-sim", ":pulsebeam-agent-native-transport", ":unit_tests", ":lite_lifecycle_test", ":native_library", ":native_static", ":bindgen"])

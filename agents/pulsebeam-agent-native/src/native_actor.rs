@@ -38,6 +38,8 @@ mod publication;
 use publication::{InputTarget, PublicationInput, PublicationLease, RegisteredInput};
 pub use publication::{Pipe, Publication, PublicationUpdates};
 pub(crate) mod frames;
+#[cfg(all(feature = "transport-conformance", target_os = "linux"))]
+mod lite;
 mod subscription;
 pub use subscription::Subscription;
 use subscription::{ObservationIo, SubscriptionLease};
@@ -582,8 +584,21 @@ impl Agent {
         R: rtc::SessionRuntime,
         F: FnMut() -> Result<(R, O), Error>,
     {
+        Self::parts_with_core(config, host, runtime, agent_core::Agent::new)
+    }
+
+    fn parts_with_core<R, F, O>(
+        config: Config,
+        host: Host,
+        runtime: F,
+        core: fn(agent_core::AgentConfig) -> Result<agent_core::Agent, agent_core::AgentError>,
+    ) -> Result<(Self, Actor<R, F, O>), Error>
+    where
+        R: rtc::SessionRuntime,
+        F: FnMut() -> Result<(R, O), Error>,
+    {
         config.media.validate()?;
-        let core = agent_core::Agent::new(config.session.clone())?;
+        let core = core(config.session.clone())?;
         let (commands, command_rx) = mpsc::channel(COMMANDS);
         let (media, media_rx) = mpsc::channel(MEDIA_COMMANDS);
         let (snapshot_tx, snapshot) = watch::channel(core.snapshot().clone());
@@ -614,6 +629,8 @@ impl Agent {
             clock_origin: Instant::now(),
             next_clock_probe: Duration::ZERO,
             peer: None,
+            #[cfg(all(feature = "transport-conformance", target_os = "linux"))]
+            lite: None,
             bootstrap_av1_receiver: true,
             peer_owner: None,
             runtime,
@@ -1070,6 +1087,8 @@ where
     // A generation is destroyed before the factory closure (which may own the
     // controlled world's affine services). There is no closed-peer history.
     peer: Option<NativePeer<R>>,
+    #[cfg(all(feature = "transport-conformance", target_os = "linux"))]
+    lite: Option<lite::Executor>,
     bootstrap_av1_receiver: bool,
     peer_owner: Option<O>,
     runtime: F,
@@ -1138,6 +1157,8 @@ where
             self.prepare_producers();
             self.progress_publication_inputs();
             let more = self.progress_peer();
+            #[cfg(all(feature = "transport-conformance", target_os = "linux"))]
+            let more = self.progress_lite() || more;
             self.drain_effects();
             self.progress_observations();
             self.progress_data_reads();
@@ -1151,13 +1172,31 @@ where
                 break;
             }
             let timer = self.timers.values().copied().min();
+            let transport_ready = std::future::poll_fn(|cx| match self.peer.as_mut() {
+                Some(peer) => peer.poll_ready(cx),
+                None => std::task::Poll::Pending,
+            });
+            #[cfg(all(feature = "transport-conformance", target_os = "linux"))]
+            let transport_ready = async {
+                if let Some(lite) = self.lite.as_mut() {
+                    lite.wait().await
+                } else {
+                    transport_ready.await;
+                    None
+                }
+            };
             tokio::select! {
                 _ = tokio::task::yield_now(), if more || woke => {},
                 _ = self.abort.wait() => break,
                 _ = self.close.wait(), if !self.terminal_requested => {},
                 _ = self.leases_changed.notified() => {},
                 _ = self.core.changed.notified() => {},
-                _ = std::future::poll_fn(|cx| match self.peer.as_mut() { Some(peer) => peer.poll_ready(cx), None => std::task::Poll::Pending }) => {},
+                _wake = transport_ready => {
+                    #[cfg(all(feature = "transport-conformance", target_os = "linux"))]
+                    if let Some(event) = _wake {
+                        self.accept(HostEvent::Lite(event));
+                    }
+                },
                 command = self.commands.recv(), if !self.terminal_requested => match command { Some(command) => self.command(command), None => break },
                 submission = self.media.recv(), if !self.terminal_requested => if let Some(submission) = submission {
                     self.submit_media(submission);
@@ -1741,7 +1780,14 @@ where
                 Effect::PublicationInput(control) => self.input_control(control),
                 Effect::MediaObservation(control) => self.observation_control(control),
                 Effect::Quic(_) => tracing::error!("native RTC host received a QUIC effect"),
-                Effect::Lite(_) => tracing::error!("native RTC host received a Lite effect"),
+                Effect::Lite(_effect) => {
+                    #[cfg(all(feature = "transport-conformance", target_os = "linux"))]
+                    if self.lite.is_some() {
+                        self.lite_effect(_effect);
+                        continue;
+                    }
+                    tracing::error!("native RTC host received a Lite effect");
+                }
                 Effect::Rtc(effect) => match effect {
                     RtcEffect::CreateOffer {
                         generation,
@@ -2415,6 +2461,8 @@ where
         }
         self.timers.clear();
         self.core_wakes.clear();
+        #[cfg(all(feature = "transport-conformance", target_os = "linux"))]
+        drop(self.lite.take());
         self.retire_peer();
         for waiter in self.close_waiters.drain(..) {
             let _ = waiter.send(Err(Error::Closed));
