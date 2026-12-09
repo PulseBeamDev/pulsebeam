@@ -414,6 +414,67 @@ impl<'a> RtcpPacket<'a> {
     pub const fn padding(&self) -> u8 {
         self.padding
     }
+
+    pub fn nack(&self) -> Result<Option<GenericNack<'a>>, PacketError> {
+        if self.packet_type != 205 || self.count != 1 {
+            return Ok(None);
+        }
+        let [a, b, c, d, e, f, g, h, entries @ ..] = self.body() else {
+            return Err(PacketError::TooShort);
+        };
+        if entries.is_empty() || !entries.len().is_multiple_of(4) {
+            return Err(PacketError::InvalidLength);
+        }
+        Ok(Some(GenericNack {
+            sender_ssrc: u32::from_be_bytes([*a, *b, *c, *d]),
+            media_ssrc: u32::from_be_bytes([*e, *f, *g, *h]),
+            entries,
+        }))
+    }
+}
+
+/// Generic RTP feedback (RFC 4585), scoped by the media SSRC of this hop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GenericNack<'a> {
+    sender_ssrc: u32,
+    media_ssrc: u32,
+    entries: &'a [u8],
+}
+
+impl<'a> GenericNack<'a> {
+    pub const fn sender_ssrc(&self) -> u32 {
+        self.sender_ssrc
+    }
+
+    pub const fn media_ssrc(&self) -> u32 {
+        self.media_ssrc
+    }
+
+    pub fn pairs(&self) -> impl Iterator<Item = (u16, u16)> + 'a {
+        self.entries
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|[a, b, c, d]| (u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d])))
+    }
+
+    pub fn sequences(&self) -> impl Iterator<Item = u16> + 'a {
+        self.pairs().flat_map(|(id, lost)| {
+            std::iter::once(id).chain(
+                (0..16_u16)
+                    .filter(move |&bit| lost & (1 << bit) != 0)
+                    .map(move |bit| id.wrapping_add(bit.saturating_add(1))),
+            )
+        })
+    }
+
+    pub fn encode(sender_ssrc: u32, media_ssrc: u32, id: u16, lost: u16) -> [u8; 16] {
+        let [a, b, c, d] = sender_ssrc.to_be_bytes();
+        let [e, f, g, h] = media_ssrc.to_be_bytes();
+        let [i, j] = id.to_be_bytes();
+        let [k, l] = lost.to_be_bytes();
+        [0x81, 205, 0, 3, a, b, c, d, e, f, g, h, i, j, k, l]
+    }
 }
 
 pub struct RtcpCompound<'a> {
@@ -574,6 +635,15 @@ mod tests {
             candidate.extend([0; 4].repeat(usize::from(count)));
             assert!(RtpPacket::parse(&candidate).is_ok());
         }
+    }
+
+    #[test]
+    fn generic_nack_keeps_hop_scope_and_expands_a_wrapped_mask() {
+        let wire = GenericNack::encode(9, 7, u16::MAX, 0b101);
+        let packet = RtcpPacket::parse(&wire).unwrap();
+        let nack = packet.nack().unwrap().unwrap();
+        assert_eq!((nack.sender_ssrc(), nack.media_ssrc()), (9, 7));
+        assert_eq!(nack.sequences().collect::<Vec<_>>(), [u16::MAX, 0, 2]);
     }
 
     #[test]

@@ -253,22 +253,14 @@ pub(crate) fn parse(
             }
             (205, 1) => {
                 let nack = packet.nack()?.ok_or(PacketError::InvalidValue)?;
-                for (packet_id, lost) in nack.pairs() {
-                    repair.push(RepairRequest {
-                        media_ssrc: nack.media_ssrc(),
-                        sequence: packet_id,
-                    });
-                    for bit in 0_u16..16 {
-                        if lost & (1 << bit) != 0 {
-                            repair.push(RepairRequest {
-                                media_ssrc: nack.media_ssrc(),
-                                sequence: packet_id.wrapping_add(bit.saturating_add(1)),
-                            });
-                        }
-                    }
-                    if repair.len() > MAX_FEEDBACK_STATUSES {
+                for sequence in nack.sequences() {
+                    if repair.len() >= MAX_FEEDBACK_STATUSES {
                         return Err(PacketError::TooManyItems);
                     }
+                    repair.push(RepairRequest {
+                        media_ssrc: nack.media_ssrc(),
+                        sequence,
+                    });
                 }
             }
             (206, 1) => {
@@ -497,31 +489,6 @@ impl<'a> Feedback<'a> {
     }
     pub fn fci(&self) -> &'a [u8] {
         self.fci
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Nack<'a> {
-    feedback: Feedback<'a>,
-}
-impl<'a> Nack<'a> {
-    fn parse(packet: RtcpPacket<'a>) -> Result<Self, PacketError> {
-        let feedback = Feedback::parse(packet, 8)?;
-        if feedback.fci().is_empty() || !feedback.fci().len().is_multiple_of(4) {
-            return Err(PacketError::InvalidLength);
-        }
-        Ok(Self { feedback })
-    }
-    pub fn media_ssrc(&self) -> u32 {
-        self.feedback.media_ssrc()
-    }
-    pub fn pairs(&self) -> impl Iterator<Item = (u16, u16)> + 'a {
-        self.feedback
-            .fci()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter_map(|bytes| Some((u16_at(bytes, 0).ok()?, u16_at(bytes, 2).ok()?)))
     }
 }
 
@@ -1136,7 +1103,6 @@ pub(crate) trait RtcpPacketExt<'a> {
     fn receiver_report(&self) -> Result<Option<ReceiverReport<'a>>, PacketError>;
     fn sdes(&self) -> Result<Option<Sdes<'a>>, PacketError>;
     fn bye(&self) -> Result<Option<Bye<'a>>, PacketError>;
-    fn nack(&self) -> Result<Option<Nack<'a>>, PacketError>;
     fn pli(&self) -> Result<Option<Pli<'a>>, PacketError>;
     fn fir(&self) -> Result<Option<Fir<'a>>, PacketError>;
     fn twcc(&self) -> Result<Option<Twcc<'a>>, PacketError>;
@@ -1161,11 +1127,6 @@ impl<'a> RtcpPacketExt<'a> for RtcpPacket<'a> {
     fn bye(&self) -> Result<Option<Bye<'a>>, PacketError> {
         (self.packet_type() == 203)
             .then(|| Bye::parse(*self))
-            .transpose()
-    }
-    fn nack(&self) -> Result<Option<Nack<'a>>, PacketError> {
-        (self.packet_type() == 205 && self.count() == 1)
-            .then(|| Nack::parse(*self))
             .transpose()
     }
     fn pli(&self) -> Result<Option<Pli<'a>>, PacketError> {

@@ -202,12 +202,15 @@ impl ReceiveStream {
             if missing.attempts >= 5 {
                 self.missing.remove(index);
             }
-            let mut packet = vec![0x81, 205, 0, 3];
-            packet.extend_from_slice(&receiver_ssrc.to_be_bytes());
-            packet.extend_from_slice(&source_ssrc.to_be_bytes());
-            packet.extend_from_slice(&sequence.to_be_bytes());
-            packet.extend_from_slice(&0_u16.to_be_bytes());
-            return Some(packet);
+            return Some(
+                pulsebeam_core::packet::GenericNack::encode(
+                    receiver_ssrc,
+                    source_ssrc,
+                    sequence,
+                    0,
+                )
+                .to_vec(),
+            );
         }
         let report = self.take_report(now)?;
         let mut packet = vec![0x81, 201, 0, 7];
