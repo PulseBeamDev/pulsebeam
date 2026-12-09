@@ -2839,8 +2839,8 @@ impl ShardExecution {
             return None;
         }
         if (whip
-            || profile == Profile::Opus
-            || matches!(profile, Profile::Vp9 | Profile::Av1) && emission.selects_dd_encoding())
+            || matches!(profile, Profile::Opus | Profile::H264 | Profile::Av1)
+            || profile == Profile::Vp9 && emission.selects_dd_encoding())
             && let Some(owner) = self.registry.resolve_mut(publisher)
         {
             let channel = profile

@@ -172,13 +172,14 @@ fn execution_bytes(spec_bytes: usize, encodings: usize) -> usize {
 
 impl RtpPublication {
     fn whole_source_fabric_profile(&self) -> Option<pulsebeam_core::fabric::Profile> {
-        use pulsebeam_core::fabric::Profile;
         let description = self.binding.description();
         let [_] = description.encodings.as_slice() else {
             return None;
         };
-        let profile = crate::control::rtp::fabric_profile(&description.codec.parameters)?;
-        (profile != Profile::H264 || !self.fabric_dd_video).then_some(profile)
+        if self.fabric_dd_video {
+            return None;
+        }
+        crate::control::rtp::fabric_profile(&description.codec.parameters)
     }
 }
 

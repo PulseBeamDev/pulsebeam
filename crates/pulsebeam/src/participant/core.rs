@@ -1218,21 +1218,19 @@ impl Connection {
         if requires_dd {
             leg = leg.with_required_dd_evidence(u16::from_be_bytes([a, b]));
         }
-        if requires_dd && !direct {
+        if requires_dd && (!direct || profile == pulsebeam_core::fabric::Profile::H264) {
             let Some(pair) = self.ready_fabric_receiver_fid(mid, primary) else {
                 return false;
             };
             leg = leg.with_answer_fid(pair);
-        } else if direct && emission.carries_video_dd() && !requires_dd {
-            leg = leg.with_dependency_descriptors(u16::from_be_bytes([a, b]));
-        } else if !direct && profile == pulsebeam_core::fabric::Profile::Av1 {
-            // The legacy whole-source leg can omit MID on its negotiated FID.
+        } else if !requires_dd && profile == pulsebeam_core::fabric::Profile::Av1 {
             let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) else {
                 return false;
             };
-            leg = leg
-                .with_answer_fid(pair)
-                .with_dependency_descriptors(u16::from_be_bytes([a, b]));
+            leg = leg.with_answer_fid(pair);
+        }
+        if !requires_dd && (direct || profile == pulsebeam_core::fabric::Profile::Av1) {
+            leg = leg.with_dependency_descriptors(u16::from_be_bytes([a, b]));
         }
         self.attach_fabric_rtp_output(
             leg,
@@ -2504,7 +2502,11 @@ impl Connection {
                 );
             }
             Direction::SendOnly => {
-                self.try_add_downstream_slot(resource.media_index, media.mid, media.kind);
+                // Native's answer can reserve the RTP sender, but only an owned
+                // receiver installs its downstream slot.
+                if self.native_handoff.is_none() {
+                    self.try_add_downstream_slot(resource.media_index, media.mid, media.kind);
+                }
             }
             _ => self.disconnect(DisconnectReason::InvalidMediaDirection),
         }

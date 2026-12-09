@@ -238,7 +238,14 @@ fn is_direct_rtp(
                         .as_ref()
                         .is_some_and(|format| matches!(format.known_codec(), Some(Codec::Opus(_))))
             }
-            Track::Video(video) => origin.native_rtc && video.uses_spatial_dd(),
+            Track::Video(video) => {
+                origin.native_rtc
+                    && (video.uses_spatial_dd()
+                        || video.format.as_ref().is_some_and(|format| {
+                            format.mime_type.eq_ignore_ascii_case("video/av1")
+                                || matches!(format.known_codec(), Some(Codec::H264(_)))
+                        }))
+            }
             Track::Data(_) => false,
         };
     }
@@ -1987,9 +1994,11 @@ impl TrackLifecycle {
                     let selected_encoding = (target.receiver.is_some()
                         && matches!(
                             source.emission.profile(),
-                            pulsebeam_core::fabric::Profile::Vp9
+                            pulsebeam_core::fabric::Profile::H264
+                                | pulsebeam_core::fabric::Profile::Vp9
                                 | pulsebeam_core::fabric::Profile::Av1
                         )
+                        && matches!(&desired.track, Track::Video(video) if video.guarantees_video_dd)
                         && source.emission.selects_dd_encoding())
                     .then_some(source.encoding);
                     if one_encoding || selected_encoding.is_some() {
@@ -3061,13 +3070,33 @@ mod tests {
     fn direct_rtc_installs_an_exact_grant_without_a_remote_view() {
         use pulsebeam_core::fabric::Profile;
         for profile in [Profile::Opus, Profile::H264, Profile::Vp8, Profile::Vp9] {
-            assert_direct_rtp_match(profile, SignalingProtocol::Whip, SignalingProtocol::Whep);
+            assert_direct_rtp_match(
+                profile,
+                SignalingProtocol::Whip,
+                SignalingProtocol::Whep,
+                false,
+            );
         }
-        for source in [SignalingProtocol::Whip, SignalingProtocol::State] {
-            assert_direct_rtp_match(Profile::Opus, source, SignalingProtocol::State);
-        }
-        for profile in [Profile::Vp9, Profile::Av1] {
-            assert_direct_rtp_match(profile, SignalingProtocol::State, SignalingProtocol::State);
+        assert_direct_rtp_match(
+            Profile::Opus,
+            SignalingProtocol::Whip,
+            SignalingProtocol::State,
+            false,
+        );
+        for (profile, selected) in [
+            (Profile::Opus, false),
+            (Profile::H264, false),
+            (Profile::H264, true),
+            (Profile::Av1, false),
+            (Profile::Vp9, true),
+            (Profile::Av1, true),
+        ] {
+            assert_direct_rtp_match(
+                profile,
+                SignalingProtocol::State,
+                SignalingProtocol::State,
+                selected,
+            );
         }
     }
 
@@ -3075,6 +3104,7 @@ mod tests {
         profile: pulsebeam_core::fabric::Profile,
         sender_profile: SignalingProtocol,
         receiver_profile: SignalingProtocol,
+        selected: bool,
     ) {
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let mut registry = RoomRegistry::new();
@@ -3123,7 +3153,6 @@ mod tests {
                 Instant::now(),
             ).unwrap(),
         );
-        let selected = native && matches!(profile, Profile::Vp9 | Profile::Av1);
         let (kind, extensions) = match profile {
             Profile::Opus => (TrackKind::Audio, &[][..]),
             Profile::H264 | Profile::Av1 => {
@@ -3206,7 +3235,7 @@ mod tests {
             payload_type: 96_u8.into(),
         };
         let mut emission = Emission::new(profile, extensions).unwrap();
-        if profile == Profile::Av1 {
+        if selected && profile == Profile::Av1 {
             emission = emission.with_required_av1_dd().unwrap();
         }
         let changes = lifecycle

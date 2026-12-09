@@ -533,8 +533,10 @@ impl DirectRtpFixture {
             publication,
             source,
             emission,
-            selected_encoding: (matches!(emission.profile(), Profile::Av1 | Profile::Vp9)
-                && emission.selects_dd_encoding())
+            selected_encoding: (matches!(
+                emission.profile(),
+                Profile::H264 | Profile::Av1 | Profile::Vp9
+            ) && emission.selects_dd_encoding())
             .then_some(encoding),
         }
     }
@@ -564,10 +566,10 @@ impl DirectRtpFixture {
             self.execution
                 .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
                     shard: self.execution.shard_id,
+                    selected_encoding: grant.target().receiver.and(self.selected_encoding),
                     grant,
                     source: self.source.clone(),
                     emission: self.emission,
-                    selected_encoding: self.selected_encoding,
                 });
         }
         assert!(

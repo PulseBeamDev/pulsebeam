@@ -130,7 +130,10 @@ pub(crate) fn receiver(
         return Err(wire::FailureCode::Incompatible);
     }
     let selected = matches!(source, Track::Video(video) if video.guarantees_video_dd)
-        && matches!(binding.codec.parameters.name.as_str(), "vp9" | "av1");
+        && matches!(
+            binding.codec.parameters.name.as_str(),
+            "h264" | "vp9" | "av1"
+        );
     if selected
         && (encoding.repair.is_none()
             || !binding
