@@ -3,7 +3,6 @@ use std::{net::IpAddr, rc::Rc, time::Duration};
 use anyhow::Context;
 use pulsebeam_proto::{
     data_endpoint::FABRIC_PACKET,
-    data_record::{Header, Record},
     state::{self as wire, codec, validation},
 };
 use pulsebeam_rtc_simulation::{
@@ -714,46 +713,25 @@ fn subscription(source: &Published, enabled: bool) -> wire::ResourceSpec {
     }
 }
 
-fn data_record(sequence: u64, payload: u8) -> Vec<u8> {
-    let bytes = [payload];
-    let record = Record::new(
-        Header {
-            unit_seq: sequence,
-            unit_len: 1,
-            index: 0,
-            count: 1,
-            capture: None,
-        },
-        &bytes,
-        None,
-    )
-    .unwrap();
-    let mut output = vec![0; record.encoded_len()];
-    record.write(&mut output).unwrap();
-    output
+fn payload_scope() -> pulsebeam_core::rtp_wire::BareRtp {
+    use pulsebeam_proto::data_endpoint::{SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES};
+    pulsebeam_core::rtp_wire::BareRtp::new(3, SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES)
+        .unwrap()
 }
 
-fn message(sequence: u64, payload: u8) -> Vec<u8> {
-    use pulsebeam_core::fabric::{FabricPacket, Header, Profile, packet::MAX_PACKET_BYTES};
-    let packet = FabricPacket::new(
-        Header {
-            profile: Profile::Data,
-            marker: true,
-            sequence: u32::try_from(sequence).unwrap(),
-            timestamp: 0,
-        },
-        &[],
-        data_record(sequence, payload),
-    )
-    .unwrap();
-    let mut image = vec![0; MAX_PACKET_BYTES];
-    let length = agreement().write(&packet, &mut image).unwrap();
-    image.truncate(length);
+fn message(sequence: u16, payload: u8) -> Vec<u8> {
+    let scope = payload_scope();
+    let mut image = Vec::with_capacity(scope.wire_budget());
+    assert!(scope.write(sequence, 0, true, &[payload], &mut image));
     image
 }
 
-fn agreement() -> pulsebeam_core::fabric::packet::Agreement {
-    pulsebeam_core::fabric::packet::Agreement::native_data(false)
+fn assert_payload(wire: &[u8], sequence: u16, payload: u8) {
+    let packet = payload_scope().parse(wire).unwrap();
+    assert_eq!(
+        (packet.sequence(), packet.payload()),
+        (sequence, [payload].as_slice())
+    );
 }
 
 async fn install_receiver(
@@ -873,13 +851,7 @@ async fn run_receiver(
     peer.desire(1, 1, Some(spec.clone()));
     let first_binding = install_receiver(&mut peer, &first, 1, 2, 1).await?;
     tx.send(PeerStep::Ready).await?;
-    assert_eq!(
-        agreement()
-            .decode(&peer.payload(0).await?)
-            .unwrap()
-            .payload(),
-        data_record(1, 43)
-    );
+    assert_payload(&peer.payload(0).await?, 1, 43);
 
     let disabled = subscription(&first, false);
     peer.desire(1, 3, Some(disabled.clone()));
@@ -900,13 +872,7 @@ async fn run_receiver(
         first_binding.data_v1.unwrap().branch
     );
     tx.send(PeerStep::Ready).await?;
-    assert_eq!(
-        agreement()
-            .decode(&peer.payload(1).await?)
-            .unwrap()
-            .payload(),
-        data_record(2, 44)
-    );
+    assert_payload(&peer.payload(1).await?, 2, 44);
     tx.send(PeerStep::Delivered).await?;
 
     peer.logical_when(4, |state| {
@@ -926,13 +892,7 @@ async fn run_receiver(
         resumed.data_v1.unwrap().branch
     );
     tx.send(PeerStep::Ready).await?;
-    assert_eq!(
-        agreement()
-            .decode(&peer.payload(2).await?)
-            .unwrap()
-            .payload(),
-        data_record(0, 46)
-    );
+    assert_payload(&peer.payload(2).await?, 0, 46);
     tx.send(PeerStep::Delivered).await?;
     peer.logical_when(4, |state| {
         state.source.is_none() && state.execution.is_none()

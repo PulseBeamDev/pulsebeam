@@ -40,6 +40,7 @@ struct PendingDataSend {
     join_revision: u64,
     receipt: Option<DataSendReceipt>,
     timer: TimerId,
+    deadline: Duration,
 }
 pub(crate) const MAX_ORPHANED_CREATES: usize = 32;
 
@@ -556,6 +557,12 @@ impl Agent {
         bytes: usize,
         options: Option<&crate::ffi::DataSendOptions>,
     ) -> Result<DataSendReceipt, AgentError> {
+        let options = if self.quic {
+            options
+        } else {
+            native::rtp::reject_metadata(options.is_some_and(native::rtp::has_metadata))?;
+            None
+        };
         let owner = crate::TrackOwner(owner);
         let ticket = self.resources.begin_data_send(owner, bytes, options)?;
         Ok(DataSendReceipt {
@@ -627,6 +634,9 @@ impl Agent {
     ) -> Result<OperationId, AgentError> {
         self.data_now = self.data_now.max(now);
         let options = options.unwrap_or_default();
+        if !self.quic {
+            native::rtp::reject_metadata(native::rtp::has_metadata(&options))?;
+        }
         if let Some(failure) = &self.snapshot.terminal_failure {
             return Err(AgentError::OperationFailed(failure.into()));
         }
@@ -664,6 +674,7 @@ impl Agent {
                     join_revision: self.snapshot.join_revision,
                     receipt,
                     timer,
+                    deadline: self.data_now.saturating_add(DATA_ADMISSION_WINDOW),
                 },
             );
             self.effects.push_back(Effect::Timer(TimerEffect::Schedule {
@@ -671,7 +682,7 @@ impl Agent {
                 after: DATA_ADMISSION_WINDOW,
             }));
         } else {
-            self.admit_data_v1(send, &publisher, payload, options)?;
+            self.enqueue_data(send, &publisher, payload, options)?;
             self.notifications
                 .push_back(Notification::DataSendFinished { send, error: None });
         }
@@ -737,11 +748,8 @@ impl Agent {
                 capture_clock,
                 record_dd,
             } => {
-                if record_dd && !self.quic {
-                    return Err(AgentError::OperationFailed(crate::ffi::ErrorInfo {
-                        code: crate::ffi::ErrorCode::Unsupported,
-                        message: "DATA_V1 record descriptors require native QUIC".into(),
-                    }));
+                if !self.quic {
+                    native::rtp::reject_metadata(record_dd || capture_clock.is_some())?;
                 }
                 self.resources.validate_data_publication_claim(&spec)?;
                 let mut owned = self.resources.registrations();
@@ -1031,15 +1039,13 @@ impl Agent {
     }
 
     pub fn next_effect(&mut self) -> Option<Effect> {
-        self.effects
-            .pop_front()
-            .or_else(|| self.next_data_v1_effect())
+        self.effects.pop_front().or_else(|| self.next_data_effect())
     }
 
-    fn data_v1_sender(
+    fn data_sender(
         &mut self,
         publisher: &crate::TopicPublisher,
-    ) -> Option<&mut crate::data_v1::SendChannel> {
+    ) -> Option<&mut native::PayloadSender> {
         let resource = crate::native_state::Resource::Publication {
             kind: pulsebeam_proto::state::TrackKind::Data,
             track_id: publisher.topic.clone(),
@@ -1068,10 +1074,10 @@ impl Agent {
         } else {
             None
         };
-        physical.data_v1_publisher(active.generation, channel, live, prepared, control)
+        physical.data_publisher(active.generation, channel, live, prepared, control)
     }
 
-    fn admit_data_v1(
+    fn enqueue_data(
         &mut self,
         send: OperationId,
         publisher: &crate::TopicPublisher,
@@ -1086,14 +1092,32 @@ impl Agent {
             .as_ref()
             .map(|active| active.generation)
             .ok_or_else(unavailable)?;
-        let sender = self.data_v1_sender(publisher).ok_or_else(unavailable)?;
-        let unit_seq = sender
-            .admit(payload, options, now)
-            .map_err(|error| match error {
-                Error::Capacity => TopicError::SendQueueFull(publisher.topic.clone()),
-                Error::Exhausted => TopicError::SequenceExhausted(publisher.topic.clone()),
-                _ => unavailable(),
-            })?;
+        let map_error = |error| match error {
+            Error::Capacity => TopicError::SendQueueFull(publisher.topic.clone()),
+            Error::Exhausted => TopicError::SequenceExhausted(publisher.topic.clone()),
+            _ => unavailable(),
+        };
+        let sender = match self.data_sender(publisher).ok_or_else(unavailable)? {
+            native::PayloadSender::Rtp(sender) => {
+                use crate::rtp_data::SendRefused;
+                let actual = payload.len();
+                return sender.enqueue(payload, now).map_err(|error| {
+                    match error {
+                        SendRefused::Busy => TopicError::SendQueueFull(publisher.topic.clone()),
+                        SendRefused::Exhausted => {
+                            TopicError::SequenceExhausted(publisher.topic.clone())
+                        }
+                        SendRefused::TooLarge => TopicError::PayloadTooLarge {
+                            actual,
+                            maximum: crate::MAX_TOPIC_PAYLOAD_BYTES,
+                        },
+                    }
+                    .into()
+                });
+            }
+            native::PayloadSender::Quic(sender) => sender,
+        };
+        let unit_seq = sender.admit(payload, options, now).map_err(map_error)?;
         if let Some(source) = sender.reliable_source() {
             self.notifications.push_back(Notification::ReliableData {
                 track_id: publisher.topic.clone(),
@@ -1120,8 +1144,10 @@ impl Agent {
                 })
             } else if entry.join_revision != self.snapshot.join_revision {
                 Some(DataSendFailure::TransportReplaced)
-            } else if self.data_v1_sender(&entry.value.publisher).is_some() {
-                self.admit_data_v1(
+            } else if !self.quic && self.data_now >= entry.deadline {
+                Some(DataSendFailure::TimedOut)
+            } else if self.data_sender(&entry.value.publisher).is_some() {
+                self.enqueue_data(
                     send,
                     &entry.value.publisher,
                     entry.value.payload,
@@ -1178,50 +1204,56 @@ impl Agent {
             .push_back(Notification::DataSendFinished { send, error });
     }
 
-    fn next_data_v1_effect(&mut self) -> Option<Effect> {
+    fn next_data_effect(&mut self) -> Option<Effect> {
+        use native::PayloadSender;
         let active = self.active.as_mut()?;
         for physical in active.payloads.values_mut() {
             let current = !active.signaling_terminal
                 && active
                     .state
                     .eligible(&physical.resource)
-                    .is_some_and(|live| {
-                        physical.current_data_v1_publisher(active.generation, live)
-                    })
+                    .is_some_and(|live| physical.current_data_publisher(active.generation, live))
                 && matches!(&physical.registration, crate::TopicChannel::Publisher(publisher) if self.desired.topics.publishers.contains(publisher));
-            let Some(sender) = &mut physical.data_v1_sender else {
-                continue;
-            };
             if !current {
                 continue;
             }
-            if sender.deadline().is_some()
-                && let Ok(Some(effect)) = sender.next_effect(self.ids.operation(), self.data_now)
-            {
-                let effect = match physical.data_v1 {
-                    pulsebeam_proto::state::DataV1Binding::Quic(parameters) => {
-                        let binding =
-                            core::num::NonZeroU16::new(u16::try_from(parameters.binding_id).ok()?)?;
-                        let crate::DataChannelEffect::Send {
-                            operation,
-                            generation,
-                            channel,
-                            payload,
-                            ..
-                        } = effect;
-                        Effect::Quic(crate::QuicEffect::SendData(crate::QuicDataSend {
-                            generation,
-                            channel,
-                            binding,
-                            record_dd: parameters.record_dd,
-                            operation,
-                            payload,
-                        }))
-                    }
-                    pulsebeam_proto::state::DataV1Binding::Sctp(_) => Effect::DataChannel(effect),
-                };
+            let effect = match (&mut physical.sender, physical.data_v1) {
+                (Some(PayloadSender::Rtp(sender)), _) if sender.deadline().is_some() => sender
+                    .next_effect(self.ids.operation(), self.data_now)
+                    .map(Effect::DataChannel),
+                (
+                    Some(PayloadSender::Quic(sender)),
+                    pulsebeam_proto::state::DataV1Binding::Quic(parameters),
+                ) if sender.deadline().is_some() => {
+                    let binding =
+                        core::num::NonZeroU16::new(u16::try_from(parameters.binding_id).ok()?)?;
+                    sender
+                        .next_effect(self.ids.operation(), self.data_now)
+                        .ok()
+                        .flatten()
+                        .map(|effect| {
+                            let DataChannelEffect::Send {
+                                operation,
+                                generation,
+                                channel,
+                                payload,
+                                ..
+                            } = effect;
+                            Effect::Quic(crate::QuicEffect::SendData(crate::QuicDataSend {
+                                generation,
+                                channel,
+                                binding,
+                                record_dd: parameters.record_dd,
+                                operation,
+                                payload,
+                            }))
+                        })
+                }
+                _ => None,
+            };
+            if effect.is_some() {
                 self.schedule_data_expiry();
-                return Some(effect);
+                return effect;
             }
         }
         None
@@ -1415,14 +1447,14 @@ impl Agent {
             for physical in active
                 .payloads
                 .values_mut()
-                .filter(|physical| physical.data_v1_sender.is_some())
+                .filter(|physical| physical.sender.is_some())
             {
                 let current = !active.signaling_terminal
                     && active
                         .state
                         .eligible(&physical.resource)
                         .is_some_and(|live| {
-                            physical.current_data_v1_publisher(active.generation, live)
+                            physical.current_data_publisher(active.generation, live)
                         })
                     && matches!(&physical.registration, crate::TopicChannel::Publisher(publisher) if self.desired.topics.publishers.contains(publisher));
                 physical.settle_data_sender(
@@ -2061,6 +2093,9 @@ impl Agent {
         self.cancel_media(generation);
         if let Some(active) = self.active.as_mut() {
             active.signaling_terminal = true;
+            for physical in active.payloads.values_mut() {
+                physical.rtp_receiver = None;
+            }
         }
         self.pending_signal = None;
         self.cancel_signal_retry();
@@ -2450,7 +2485,11 @@ impl Agent {
                         .as_ref()
                         .and_then(|receiver| receiver.assembly_deadline()),
                     physical
-                        .data_v1_sender
+                        .rtp_receiver
+                        .as_ref()
+                        .and_then(|receiver| receiver.deadline()),
+                    physical
+                        .sender
                         .as_ref()
                         .and_then(|sender| sender.wake_deadline(self.data_now)),
                 ]
@@ -2484,12 +2523,25 @@ impl Agent {
                 {
                     self.data_expiry = None;
                     self.data_now = self.data_now.max(deadline);
+                    let mut rtp_due = Vec::new();
                     if let Some(active) = &mut self.active {
-                        for physical in active.payloads.values_mut() {
+                        for (&channel, physical) in &mut active.payloads {
                             if let Some(receiver) = &mut physical.data_v1_receiver {
                                 receiver.expire(self.data_now);
                             }
+                            if physical.state == native::PayloadState::Active
+                                && physical
+                                    .rtp_receiver
+                                    .as_ref()
+                                    .and_then(|receiver| receiver.deadline())
+                                    .is_some_and(|ready| ready <= self.data_now)
+                            {
+                                rtp_due.push(channel);
+                            }
                         }
+                    }
+                    for channel in rtp_due {
+                        self.progress_rtp_receiver(channel, None);
                     }
                     if self.pending_signal.is_none()
                         && self
@@ -2559,8 +2611,12 @@ impl Agent {
                 .filter(|session| session.generation == *generation)
             && let Some(physical) = active.payloads.get_mut(channel)
         {
-            if let Some(sender) = &mut physical.data_v1_sender {
-                sender.handle(&event, self.data_now);
+            match &mut physical.sender {
+                Some(native::PayloadSender::Quic(sender)) => {
+                    sender.handle(&event, self.data_now);
+                }
+                Some(native::PayloadSender::Rtp(sender)) => sender.settle(&event, self.data_now),
+                None => (),
             }
             return Ok(());
         }
@@ -2633,6 +2689,7 @@ impl Agent {
                                 .get_mut(&channel)
                                 .filter(|physical| physical.state == native::PayloadState::Active)
                         {
+                            physical.clear_receiver();
                             physical.state = native::PayloadState::Closing;
                             if let Some(offer) = physical.offer {
                                 active.state.report_logical_receiver(&physical.resource, offer,
@@ -2720,14 +2777,14 @@ impl Agent {
                 {
                     active.data_preparations.remove(&channel);
                     if let Some(physical) = active.payloads.get_mut(&channel) {
-                        physical.data_v1_receiver = None;
+                        physical.clear_receiver();
                         physical.settle_data_sender(
                             generation,
                             self.data_now,
                             true,
                             &mut self.notifications,
                         );
-                        physical.data_v1_sender = None;
+                        physical.sender = None;
                         if physical.state == native::PayloadState::Active {
                             physical.restart = !active.state.retaining(&physical.resource);
                         }
@@ -2822,6 +2879,13 @@ impl Agent {
                 }
                 if active.signaling_channel != channel {
                     if let Some(physical) = active.payloads.get_mut(&channel) {
+                        if matches!(
+                            physical.data_v1,
+                            pulsebeam_proto::state::DataV1Binding::Sctp(_)
+                        ) {
+                            self.progress_rtp_receiver(channel, Some(&payload));
+                            return Ok(());
+                        }
                         if physical.state == native::PayloadState::Active
                             && let Some(receiver) = &mut physical.data_v1_receiver
                             && let crate::TopicChannel::Subscriber(subscriber) =

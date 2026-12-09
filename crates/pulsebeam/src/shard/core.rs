@@ -1953,10 +1953,11 @@ impl ShardExecution {
         publisher: crate::route::fabric::DataPublisher,
     ) -> Option<u64> {
         let (participant, source) = self.data_publisher_source(publisher)?;
-        let installation = self
-            .registry
-            .resolve_mut(participant)?
-            .fabric_data_input_installation(source)?;
+        let owner = self.registry.resolve_mut(participant)?;
+        if let Some(anchor) = owner.direct_data_anchor(source) {
+            return Some(anchor);
+        }
+        let installation = owner.fabric_data_input_installation(source)?;
         self.runtime
             .data_publisher(source, participant, installation)?
             .0
@@ -3214,8 +3215,12 @@ impl ShardExecution {
                         connection_id: owner.connection_id,
                         handle: receiver,
                     });
-            let completed =
-                owner.complete_native_fabric_receiver(work, branch.is_some(), &mut sink);
+            let completed = owner.complete_native_fabric_receiver(
+                work,
+                branch.is_some(),
+                self.runtime.fabric.is_some(),
+                &mut sink,
+            );
             self.registry.wake_rtc(receiver);
             completed
         } else {
@@ -3269,6 +3274,7 @@ impl ShardExecution {
             .and_then(|owner| owner.prepared_native_fabric_publisher(work, publication))
             .map(|(prepared, clock)| (prepared, clock.cloned()));
         let mut reserved = false;
+        let mut direct = None;
         let source = prepared.and_then(|(prepared, clock)| {
             if self.runtime.track_handle(publication).is_some() {
                 return None;
@@ -3277,6 +3283,20 @@ impl ShardExecution {
                 .runtime
                 .install_track(publication, None, Some(publisher), None);
             reserved = true;
+            if let Some(fabric) = self.runtime.fabric.clone() {
+                let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
+                let expiry = self.registry.resolve_mut(publisher)?.authorization_expiry();
+                direct = Some((
+                    fabric.publisher(
+                        publication,
+                        pulsebeam_core::fabric::Profile::Data,
+                        expiry,
+                        None,
+                    )?,
+                    source,
+                ));
+                return self.runtime.fabric_incarnation(source);
+            }
             let clock = clock
                 .as_ref()
                 .map(|clock| pulsebeam_proto::data_record::Clock {
@@ -3294,8 +3314,26 @@ impl ShardExecution {
                         connection_id: owner.connection_id,
                         handle: publisher,
                     });
-            let completed =
-                owner.complete_native_fabric_publisher(work, publication, source, &mut sink);
+            let completed = owner.complete_native_fabric_publisher(
+                work,
+                publication,
+                source,
+                direct,
+                &mut sink,
+            );
+            if completed
+                && let Some((meta, incarnation, encoding, source)) =
+                    owner.native_data_direct_source(work.reference)
+            {
+                self.pipeline
+                    .defer_shard_event(ShardEvent::LocalFabricRtpSourceReady {
+                        meta,
+                        encoding,
+                        incarnation,
+                        emission: Emission::DATA,
+                        direct: Some(source),
+                    });
+            }
             self.registry.wake_rtc(publisher);
             completed
         } else {
@@ -4460,6 +4498,22 @@ impl ShardExecution {
                             }
                             Err(_) => (),
                         }
+                    }
+                    continue;
+                }
+                QueuedPublication::DirectDataRelay {
+                    publisher,
+                    source,
+                    packet,
+                } => {
+                    if self.fabric_publisher_authorized(publisher, source)
+                        && self
+                            .registry
+                            .resolve_mut(publisher)
+                            .is_some_and(|owner| owner.direct_data_anchor(source).is_some())
+                    {
+                        self.runtime
+                            .relay_direct_data(source, publisher, &packet, now);
                     }
                     continue;
                 }

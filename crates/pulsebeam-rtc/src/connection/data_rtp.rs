@@ -1,8 +1,6 @@
 use bytes::Bytes;
-use pulsebeam_core::{
-    packet::RtpPacket,
-    rtp_wire::{BareRtp, RTP_HEADER_BYTES},
-};
+pub use pulsebeam_core::packet::RtpPacket as RtpDataPacket;
+use pulsebeam_core::rtp_wire::{BareRtp, RTP_HEADER_BYTES};
 use std::time::Instant;
 
 use crate::{DataChannelInstallation, DataMessage, RtcConnection, WriteError};
@@ -37,7 +35,7 @@ impl RtcConnection {
         binding: RtpDataChannel,
         installation: DataChannelInstallation,
         message: &'a DataMessage,
-    ) -> Option<RtpPacket<'a>> {
+    ) -> Option<RtpDataPacket<'a>> {
         if installation != binding.installation
             || !self.supports_unordered_data(binding.installation, binding.wire.wire_budget())
         {

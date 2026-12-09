@@ -68,7 +68,30 @@ impl Channel {
         })
     }
 
-    fn matches(self, generation: Generation, id: ChannelId) -> bool {
+    pub(crate) fn matches_binding(self, binding: Binding<Generation>) -> bool {
+        self.binding == binding
+    }
+
+    pub(crate) fn rtp_stream(self) -> Option<crate::rtp_data::ByteStream> {
+        let scope = self.binding.format.sctp_rtp()?;
+        crate::rtp_data::ByteStream::new(
+            scope.ssrc.get(),
+            scope.payload_type,
+            scope.plaintext_bytes,
+        )
+    }
+
+    pub(crate) fn send(self, operation: OperationId, payload: Vec<u8>) -> DataChannelEffect {
+        DataChannelEffect::Send {
+            operation,
+            generation: self.binding.channel.association,
+            channel: self.id,
+            binary: true,
+            payload,
+        }
+    }
+
+    pub(crate) fn matches(self, generation: Generation, id: ChannelId) -> bool {
         self.binding.channel.association == generation && self.id == id
     }
 }
@@ -252,13 +275,7 @@ impl SendChannel {
             return Ok(None);
         };
         self.pending = Some((operation, kind));
-        Ok(Some(DataChannelEffect::Send {
-            operation,
-            generation: self.channel.binding.channel.association,
-            channel: self.channel.id,
-            binary: true,
-            payload,
-        }))
+        Ok(Some(self.channel.send(operation, payload)))
     }
 
     pub fn deadline(&self) -> Option<Duration> {

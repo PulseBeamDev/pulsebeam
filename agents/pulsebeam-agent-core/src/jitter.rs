@@ -275,6 +275,24 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         displaced.map_or(Push::Queued, Push::Evicted)
     }
 
+    /// Drop buffered work before a newly queued boundary. A Latest consumer
+    /// does not need to settle gaps in records superseded by this boundary.
+    pub(crate) fn supersede_before(&mut self, raw: u32) {
+        let Ok(sequence) = self.limits.extend_sequence(raw, self.next) else {
+            return;
+        };
+        if !self.queue.contains_key(&sequence) {
+            return;
+        }
+        while let Some((&first, _)) = self.queue.first_key_value() {
+            if first >= sequence {
+                break;
+            }
+            self.remove(first);
+        }
+        self.next = Some(sequence);
+    }
+
     fn classify(&mut self, now: T, input: &Input<S, P, T>) -> Result<(u64, T), Rejected> {
         if self.source != input.source {
             return Err(Rejected::Retired);
@@ -350,7 +368,7 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         Ok(None)
     }
 
-    fn advance_clock(&mut self, now: T) -> Result<(), ClockWentBackwards> {
+    pub(crate) fn advance_clock(&mut self, now: T) -> Result<(), ClockWentBackwards> {
         if self.clock.is_some_and(|last| now < last) {
             return Err(ClockWentBackwards);
         }

@@ -454,13 +454,14 @@ impl WirePeer {
             "Native demand changed source"
         );
         assert_opus_gcm(&self.peer, &media.mid)?;
-        let route = if cross_shard {
-            "fabric_rtp_opus_shard_enqueued"
-        } else {
-            "fabric_rtp_opus_local_enqueued"
+        let legacy_enqueues = || {
+            [
+                "fabric_rtp_opus_shard_enqueued",
+                "fabric_rtp_opus_local_enqueued",
+            ]
+            .map(pulsebeam::sim_metrics::routing_counter)
         };
-        let enqueued = || pulsebeam::sim_metrics::routing_counter(route);
-        let before = enqueued();
+        let before = legacy_enqueues();
         let udp = self._host.observe_udp_rtp(server);
         // Opus code 3 padding fills the qualified endpoint layout with one 20 ms frame.
         const UDP_PAYLOAD_CAP: usize = 1_232;
@@ -471,8 +472,8 @@ impl WirePeer {
         let peaks = udp.peaks();
         drop(udp);
         anyhow::ensure!(
-            enqueued() > before,
-            "Native Opus did not use the expected Fabric path: {route}"
+            legacy_enqueues() == before,
+            "Native Opus used a compiled local route instead of its exact match"
         );
         anyhow::ensure!(
             [peaks.sent, peaks.received]

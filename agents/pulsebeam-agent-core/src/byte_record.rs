@@ -24,6 +24,14 @@ impl<'a> Fragments<'a> {
             done: false,
         })
     }
+
+    pub(crate) fn at(mut self, offset: usize) -> Option<Fragment<'a>> {
+        if offset != 0 && offset >= self.bytes.len() {
+            return None;
+        }
+        self.offset = offset;
+        self.next()
+    }
 }
 
 impl<'a> Iterator for Fragments<'a> {
@@ -71,7 +79,11 @@ impl<'a> Fragment<'a> {
         Some(len)
     }
 
-    fn read(marker: bool, payload: &'a [u8]) -> Option<Self> {
+    pub(crate) fn end(&self) -> usize {
+        usize::from(self.offset).saturating_add(self.bytes.len())
+    }
+
+    pub(crate) fn read(marker: bool, payload: &'a [u8]) -> Option<Self> {
         let (sequence, rest) = payload.split_first_chunk::<8>()?;
         let (offset, bytes) = rest.split_first_chunk::<2>()?;
         let offset = u16::from_be_bytes(*offset);
@@ -85,6 +97,10 @@ impl<'a> Fragment<'a> {
             bytes,
             marker,
         })
+    }
+
+    pub(crate) fn starts_record(&self) -> bool {
+        self.offset == 0
     }
 }
 
@@ -111,6 +127,10 @@ pub struct Assembler {
 }
 
 impl Assembler {
+    pub(crate) fn partial_sequence(&self) -> Option<u64> {
+        self.partial.as_ref().map(|record| record.sequence)
+    }
+
     pub(crate) fn discard_partial(&mut self) {
         self.partial = None;
     }
@@ -124,6 +144,12 @@ impl Assembler {
             };
         };
         let mut result = Assembly::default();
+        if self
+            .last_started
+            .is_some_and(|last| fragment.sequence < last)
+        {
+            return result;
+        }
         let previous = self.partial.take();
         let mut record = if fragment.offset == 0 {
             result.discontinuity = previous.is_some();

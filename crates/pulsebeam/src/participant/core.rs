@@ -1376,7 +1376,9 @@ impl Connection {
         writer: pulsebeam_rtc::RtpDataChannel,
         image: &crate::route::fabric::local::OwnedPacket,
     ) {
-        self.transport.write_rtp_data(writer, image);
+        let _ = self
+            .transport
+            .write_rtp_data(writer, image.header(), image.payload());
     }
 
     pub(crate) fn direct_rtp_authorizes(&self, scope: pulsebeam_rtc::MediaScope) -> bool {
@@ -1589,6 +1591,15 @@ impl Connection {
         {
             return Err(data_fabric::WriteError::Binding);
         }
+        if let Some(writer) = self.peer_rtp_writer(installation) {
+            if repair.is_some() {
+                return Err(data_fabric::WriteError::Binding);
+            }
+            return self
+                .transport
+                .write_rtp_data(writer, packet.header(), packet.payload())
+                .map_err(data_fabric::WriteError::Sctp);
+        }
         if repair.is_some()
             && self
                 .reliable_subscriber_installation(installation)
@@ -1657,7 +1668,9 @@ impl Connection {
     }
 
     pub(crate) fn fabric_data_source_authorized(&self, source: FabricSourceHandle) -> bool {
-        self.fabric_data_input_installation(source).is_some()
+        self.fabric_io_authorized()
+            && (self.direct_data_anchor(source).is_some()
+                || self.fabric_data_input_installation(source).is_some())
     }
 
     pub(crate) fn fabric_data_input_installation(
@@ -2419,7 +2432,9 @@ impl Connection {
                 installation,
                 message,
             }) => {
-                if self.receive_fabric_data(installation, &message, now, events) {
+                if self.receive_direct_data(installation, &message, events)
+                    || self.receive_fabric_data(installation, &message, now, events)
+                {
                     return;
                 }
                 if Some(channel) == self.native_channel_id() {

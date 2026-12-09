@@ -6,7 +6,7 @@ mod admission;
 pub use admission::DataSendFailure;
 
 pub const MAX_TOPIC_CHANNELS: usize = 64;
-pub const MAX_TOPIC_PAYLOAD_BYTES: usize = pulsebeam_proto::data_record::MAX_UNIT_BYTES;
+pub const MAX_TOPIC_PAYLOAD_BYTES: usize = crate::byte_record::MAX_BYTES;
 pub const TOPIC_SEND_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

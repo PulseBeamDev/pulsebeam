@@ -706,18 +706,23 @@ async fn witness(
                 },
             )?;
         }
-        let max_a = [0x5a; pulsebeam_proto::data_record::FRAGMENT_BYTES];
-        let max_b = [0xa5; pulsebeam_proto::data_record::FRAGMENT_BYTES];
+        let size = if matches!(candidate, DataWitness::ReliableUdp { .. }) {
+            pulsebeam_agent_native::agent_core::byte_record::MAX_BYTES
+        } else {
+            pulsebeam_proto::data_record::FRAGMENT_BYTES
+        };
+        let max_a = vec![0x5a; size];
+        let max_b = vec![0xa5; size];
         pulsebeam_runtime::try_join!(
-            data_a.sender.send(max_a.to_vec()),
-            data_b.sender.send(max_b.to_vec()),
+            data_a.sender.send(max_a.clone()),
+            data_b.sender.send(max_b.clone()),
         )
-        .context("send maximum-fragment DATA on the selected pair")?;
+        .context("send DATA boundary payload on the selected pair")?;
         pulsebeam_runtime::try_join!(
             received(&data_b.receiver, sender_a, &max_a),
             received(&data_a.receiver, sender_b, &max_b)
         )
-        .context("receive maximum-fragment DATA on both families")?;
+        .context("receive DATA boundary payload on both families")?;
         if let Some((leg_a, leg_b)) = &lossy {
             pulsebeam_runtime::try_join!(
                 leg_a.sender.send(max_a.to_vec()),
@@ -739,7 +744,8 @@ async fn witness(
             tracing::info!(
                 cross_shard = candidate.crosses_shards(),
                 ?mode,
-                "EXERCISED capped maximum-fragment DATA on the selected pair"
+                bytes = size,
+                "EXERCISED DATA boundary payload on the selected pair"
             );
         }
         pulsebeam_runtime::try_join!(

@@ -28,6 +28,7 @@ pub(super) struct Receiver {
     transport: ReceiveTransport,
     fabric: Option<Box<crate::control::native::FabricDataReceiver>>,
     fabric_bound: bool,
+    relay_rtp: Option<pulsebeam_rtc::RtpDataChannel>,
     reliable_owner: Option<u64>,
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
@@ -46,7 +47,10 @@ pub(super) struct Receiver {
 
 impl Receiver {
     fn installed(&self) -> bool {
-        self.opened && (self.fabric.is_none() || self.fabric_bound)
+        self.opened
+            && (self.fabric.is_none()
+                || self.fabric_bound
+                || self.direct.values().any(crate::fabric::Match::is_live))
     }
 
     fn execution(
@@ -447,7 +451,7 @@ impl Connection {
         let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
             return true;
         };
-        if receiver.fabric.is_some() && !receiver.fabric_bound {
+        if receiver.fabric.is_some() && !receiver.installed() {
             if receiver.opened
                 && bound
                 && handle.is_some()
@@ -672,6 +676,7 @@ impl Connection {
                 transport,
                 fabric,
                 fabric_bound: false,
+                relay_rtp: None,
                 reliable_owner: None,
                 opened,
                 installation,
@@ -865,6 +870,7 @@ impl Connection {
         &mut self,
         work: Preparation,
         bound: bool,
+        opaque: bool,
         events: &mut impl ParticipantSink,
     ) -> bool {
         if self.prepared_native_fabric_receiver(work).is_none() {
@@ -875,7 +881,16 @@ impl Connection {
             return false;
         };
         let room = receiver.source_room;
-        if !bound {
+        if bound && opaque {
+            receiver.relay_rtp = receiver
+                .installation
+                .zip(receiver.fabric.as_ref())
+                .and_then(|(installation, fabric)| {
+                    self.transport
+                        .bind_rtp_data(installation, fabric.parameters)
+                });
+        }
+        if !bound || (opaque && receiver.relay_rtp.is_none()) {
             events.unsubscribe_owned(reference, room);
             self.fail_native_receiver(reference, ExecutionFailureKind::Conflict);
             return false;
@@ -901,13 +916,14 @@ impl Connection {
             self.fail_native_receiver(reference, ExecutionFailureKind::Conflict);
             return false;
         };
-        if receiver
-            .fabric
-            .as_ref()
-            .and_then(|fabric| fabric.parameters.format())
-            .is_some_and(|format| {
-                format.delivery() == pulsebeam_proto::data_endpoint::Delivery::Reliable
-            })
+        if !opaque
+            && receiver
+                .fabric
+                .as_ref()
+                .and_then(|fabric| fabric.parameters.format())
+                .is_some_and(|format| {
+                    format.delivery() == pulsebeam_proto::data_endpoint::Delivery::Reliable
+                })
         {
             let owned = work.owned();
             receiver.reliable_owner = Some(owned);
@@ -916,6 +932,19 @@ impl Connection {
                 .insert(owned, reference);
         }
         true
+    }
+
+    pub(super) fn peer_rtp_writer(
+        &self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+    ) -> Option<pulsebeam_rtc::RtpDataChannel> {
+        let reference = self
+            .native_receivers
+            .channels
+            .get(&installation.channel())?;
+        let receiver = self.native_receivers.receivers.get(reference)?;
+        (receiver.installation == Some(installation)).then_some(())?;
+        receiver.relay_rtp
     }
 
     pub(crate) fn reliable_subscriber_installation(
@@ -1009,17 +1038,68 @@ impl Connection {
     ) -> Option<pulsebeam_rtc::RtpDataChannel> {
         let reference = grant.target().receiver?;
         let receiver = self.native_receivers.receivers.get(&reference)?;
+        let fabric = receiver.fabric.as_ref()?;
         if self.native_callback_fenced(reference)
             || receiver.source != grant.publication()
-            || !receiver.installed()
-            || !receiver.enabled
+            || !receiver.opened
             || receiver.failed
             || receiver.retiring
         {
             return None;
         }
+        let source = self
+            .native_receivers
+            .sources
+            .get(receiver.source.as_bytes())?;
+        if source.retired || source.track.fabric_data_source() != Some(fabric.endpoint.source) {
+            return None;
+        }
+        if let Some((work, policy)) = &receiver.preparation {
+            if !policy.enabled {
+                return None;
+            }
+            self.native_preparation_time(*work)?;
+        } else if !receiver.enabled {
+            return None;
+        }
         self.transport
-            .bind_rtp_data(receiver.installation?, receiver.fabric.as_ref()?.parameters)
+            .bind_rtp_data(receiver.installation?, fabric.parameters)
+    }
+
+    fn settle_direct_data_receiver(
+        &mut self,
+        reference: u64,
+        authority: &crate::fabric::Match,
+    ) -> bool {
+        let Some((work, _)) = self
+            .native_receivers
+            .receivers
+            .get(&reference)
+            .and_then(|receiver| receiver.preparation.as_ref())
+        else {
+            return false;
+        };
+        let Some(work) = self.current_native_preparation(*work) else {
+            return true;
+        };
+        let Some(now) = self.finish_native_preparation(work) else {
+            return true;
+        };
+        let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
+            return true;
+        };
+        receiver.direct.insert(authority.id(), authority.clone());
+        receiver.enabled = true;
+        receiver.preparation = None;
+        if let Some(deadline) = receiver.deadline.take() {
+            self.native_receivers
+                .deadlines
+                .remove(&(deadline, reference));
+        }
+        let execution = receiver.execution(true, true);
+        self.record_native_receiver_binding(reference);
+        self.record_native_preparation(work, Ok(ResourceExecution::Receiver(execution)), now);
+        true
     }
 
     pub(super) fn fence_direct_data_writer(
@@ -1069,13 +1149,16 @@ impl Connection {
             return;
         };
         if installed {
-            let ready = if authority.profile() == pulsebeam_core::fabric::Profile::Data {
-                self.direct_native_data_output(grant).is_some()
-            } else {
-                self.direct_native_rtp_output(grant, authority.profile())
-                    .is_some()
-            };
-            if !ready {
+            if authority.profile() == pulsebeam_core::fabric::Profile::Data {
+                if self.direct_native_data_output(grant).is_none()
+                    || self.settle_direct_data_receiver(reference, authority)
+                {
+                    return;
+                }
+            } else if self
+                .direct_native_rtp_output(grant, authority.profile())
+                .is_none()
+            {
                 return;
             }
         }

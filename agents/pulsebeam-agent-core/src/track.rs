@@ -483,20 +483,14 @@ struct DataReceiver {
 }
 
 impl DataReceiver {
-    fn push(&mut self, event: DataEvent) {
+    fn push(&mut self, participant: &str, publication: &str, mode: TopicMode, event: DataEvent) {
         if self.failure.is_some() {
             return;
         }
-        let DataEvent::Message {
-            participant_id: participant,
-            publication_id: publication,
-            delivery,
-            ..
-        } = &event
-        else {
+        if let DataEvent::SourceFailed { error, .. } = event {
+            self.fail(TrackResourceError::ReceiveFailed(error));
             return;
-        };
-        let mode = (*delivery).into();
+        }
         if self.source.as_ref().map(|(id, _)| id.as_str()) != Some(publication) {
             if let Some((previous, previous_mode)) = self.source.take() {
                 if previous_mode == TopicMode::Ordered {
@@ -512,12 +506,12 @@ impl DataReceiver {
                 };
                 self.queue.clear();
                 self.discontinuity = Some(DataEvent::Discontinuity {
-                    participant_id: participant.clone(),
+                    participant_id: participant.into(),
                     previous_publication_id,
-                    publication_id: publication.clone(),
+                    publication_id: publication.into(),
                 });
             }
-            self.source = Some((publication.clone(), mode));
+            self.source = Some((publication.into(), mode));
         }
         if !self.queue.push(mode, event) {
             if mode == TopicMode::Ordered {
@@ -2040,7 +2034,7 @@ impl TrackResources {
         subscriber: &TopicSubscriber,
         publication_id: &str,
         unit: crate::data_v1::AssembledUnit,
-        mut set_contains_source: impl FnMut(TrackOwner) -> bool,
+        set_contains_source: impl FnMut(TrackOwner) -> bool,
     ) -> Vec<u64> {
         let event = DataEvent::Message {
             participant_id: subscriber.participant_id.clone(),
@@ -2053,6 +2047,16 @@ impl TrackResources {
             fragment_descriptors: (!unit.fragment_descriptors.is_empty())
                 .then_some(unit.fragment_descriptors),
         };
+        self.receive_data_event(subscriber, publication_id, event, set_contains_source)
+    }
+
+    pub(crate) fn receive_data_event(
+        &mut self,
+        subscriber: &TopicSubscriber,
+        publication_id: &str,
+        event: DataEvent,
+        mut set_contains_source: impl FnMut(TrackOwner) -> bool,
+    ) -> Vec<u64> {
         let mut ready: Vec<_> = self
             .receivers
             .iter_mut()
@@ -2066,7 +2070,12 @@ impl TrackResources {
                     )
             })
             .map(|(owner, receiver)| {
-                receiver.push(event.clone());
+                receiver.push(
+                    &subscriber.participant_id,
+                    publication_id,
+                    subscriber.mode,
+                    event.clone(),
+                );
                 owner.id()
             })
             .collect();
@@ -2081,7 +2090,11 @@ impl TrackResources {
                     if !set_contains_source(owner) {
                         return Ok(false);
                     }
-                    reader.push(&source, publication_id, subscriber.mode, event.clone())
+                    if let DataEvent::SourceFailed { error, .. } = &event {
+                        reader.fail_source(&source, publication_id, error.clone())
+                    } else {
+                        reader.push(&source, publication_id, subscriber.mode, event.clone())
+                    }
                 })
                 .into_iter()
                 .map(TrackOwner::id),
@@ -2107,16 +2120,21 @@ impl TrackResources {
                         && subscriber.topic == message.topic
                         && subscriber.mode == message.mode =>
                 {
-                    receiver.push(DataEvent::Message {
-                        participant_id: message.participant_id.clone(),
-                        track_id: message.topic.clone(),
-                        publication_id: message.publication_id.clone(),
-                        delivery: message.mode.into(),
-                        sequence: message.sequence,
-                        data: message.payload.clone(),
-                        captured_at: None,
-                        fragment_descriptors: None,
-                    });
+                    receiver.push(
+                        &message.participant_id,
+                        &message.publication_id,
+                        message.mode,
+                        DataEvent::Message {
+                            participant_id: message.participant_id.clone(),
+                            track_id: message.topic.clone(),
+                            publication_id: message.publication_id.clone(),
+                            delivery: message.mode.into(),
+                            sequence: message.sequence,
+                            data: message.payload.clone(),
+                            captured_at: None,
+                            fragment_descriptors: None,
+                        },
+                    );
                 }
                 TopicNotification::RecoveryGap { subscriber, .. }
                     if receiver.intent.matches(

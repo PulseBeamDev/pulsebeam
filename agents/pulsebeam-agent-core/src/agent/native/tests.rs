@@ -1224,7 +1224,7 @@ fn active_control_declares_only_prepared_payloads_and_retries_the_exact_serializ
         )],
     );
     assert!(agent.desired.topics.publishers.is_empty());
-    assert!(agent.next_data_v1_effect().is_none());
+    assert!(agent.next_data_effect().is_none());
     assert!(agent.snapshot.terminal_failure.is_none());
     assert!(agent.next_effect_after_turn().is_none());
     agent

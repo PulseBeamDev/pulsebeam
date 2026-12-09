@@ -813,6 +813,10 @@ pub(crate) struct FabricRtpFixture {
 }
 
 impl FabricRtpFixture {
+    pub(crate) fn set_fabric(&mut self, fabric: crate::fabric::Control) {
+        self.execution.runtime.fabric = Some(fabric);
+    }
+
     pub(crate) fn new(
         publisher: ConnectionConfig,
         receiver: ConnectionConfig,

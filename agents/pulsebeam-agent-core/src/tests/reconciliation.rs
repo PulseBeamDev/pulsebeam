@@ -303,11 +303,12 @@ fn registration_churn_does_not_reduce_admitted_units() {
         track_id: "state".into(),
         delivery: TopicMode::Lossy,
     };
-    agent.send_data(spec, vec![7; 1025]).unwrap();
+    agent.send_data(spec, vec![7; 1037]).unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
-    let first = decode_data_payload(&bytes);
-    assert_eq!(first.bytes(), vec![7; 1024]);
+    let (_, first, offset, bytes) = decode_data_payload(&bytes);
+    assert_eq!(offset, 0);
+    assert_eq!(bytes, [7; 1036]);
     for (revision, publishers) in [
         (2, Vec::new()),
         (3, vec![publisher("state", TopicMode::Lossy)]),
@@ -327,10 +328,10 @@ fn registration_churn_does_not_reduce_admitted_units() {
     acknowledge_send(&mut agent, generation, channel, operation);
     let (operation, next, bytes) = next_data_record(&mut agent);
     assert_eq!(next, channel);
-    let second = decode_data_payload(&bytes);
-    assert_eq!(second.bytes(), [7]);
-    assert_eq!(second.header().unit_seq, first.header().unit_seq);
-    assert_eq!(second.header().index, 1);
+    let (_, second, offset, bytes) = decode_data_payload(&bytes);
+    assert_eq!(bytes, [7]);
+    assert_eq!(second, first);
+    assert_eq!(offset, 1036);
     acknowledge_send(&mut agent, generation, channel, operation);
     assert!(
         agent

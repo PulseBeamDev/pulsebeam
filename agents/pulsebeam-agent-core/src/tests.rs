@@ -130,11 +130,37 @@ fn encode_data_packet(record: pulsebeam_proto::data_record::Record<'_, '_>) -> V
     bytes
 }
 
-fn decode_data_payload(bytes: &[u8]) -> pulsebeam_proto::data_record::Record<'_, 'static> {
-    let packet = pulsebeam_core::fabric::packet::Agreement::native_data(true)
-        .decode(bytes)
-        .unwrap();
-    pulsebeam_proto::data_record::Record::decode(packet.into_payload(), None).unwrap()
+fn decode_data_payload(bytes: &[u8]) -> (pulsebeam_core::packet::RtpPacket<'_>, u64, u16, &[u8]) {
+    let packet = pulsebeam_core::packet::RtpPacket::parse(bytes).unwrap();
+    let (record, rest) = packet.payload().split_first_chunk::<8>().unwrap();
+    let (offset, bytes) = rest.split_first_chunk::<2>().unwrap();
+    (
+        packet,
+        u64::from_be_bytes(*record),
+        u16::from_be_bytes(*offset),
+        bytes,
+    )
+}
+
+fn browser_packet(
+    (ssrc, pt): (u32, u8),
+    sequence: u16,
+    record: u64,
+    offset: u16,
+    marker: bool,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let wire = pulsebeam_core::rtp_wire::BareRtp::new(ssrc, pt, 1058).unwrap();
+    let mut payload = record.to_be_bytes().to_vec();
+    payload.extend_from_slice(&offset.to_be_bytes());
+    payload.extend_from_slice(bytes);
+    let mut packet = Vec::with_capacity(1058);
+    assert!(wire.write(sequence, 0, marker, &payload, &mut packet));
+    packet
+}
+
+fn browser_scope(channel: ChannelId) -> (u32, u8) {
+    (u32::try_from(channel.get()).unwrap(), 110)
 }
 
 #[test]
@@ -723,20 +749,14 @@ fn data_record_input(
     unit_seq: u64,
     bytes: &[u8],
 ) {
-    use pulsebeam_proto::data_record::{Header, Record};
-    let record = Record::new(
-        Header {
-            unit_seq,
-            index: 0,
-            count: 1,
-            unit_len: u32::try_from(bytes.len()).unwrap(),
-            capture: None,
-        },
+    let payload = browser_packet(
+        browser_scope(channel),
+        u16::try_from(unit_seq).unwrap(),
+        unit_seq,
+        0,
+        true,
         bytes,
-        None,
-    )
-    .unwrap();
-    let payload = encode_data_packet(record);
+    );
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
@@ -794,7 +814,7 @@ fn assert_data_read(
 
 fn data_timer(effect: &Effect) -> bool {
     matches!(effect, Effect::Timer(TimerEffect::Cancel { .. }))
-        || matches!(effect, Effect::Timer(TimerEffect::Schedule { after, .. }) if *after == Duration::from_secs(2))
+        || matches!(effect, Effect::Timer(TimerEffect::Schedule { after, .. }) if [Duration::from_secs(2), Duration::from_millis(60)].contains(after))
 }
 
 fn next_without_data_timer(agent: &mut Agent) -> Effect {
@@ -1180,8 +1200,7 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
             .unwrap();
         let (_, output, payload) = next_data_record(&mut agent);
         assert_eq!(output, accepted.channel);
-        let record = decode_data_payload(&payload);
-        assert_eq!(record.bytes(), b"still accepted");
+        assert_eq!(decode_data_payload(&payload).3, b"still accepted");
     }
 }
 
@@ -6401,7 +6420,7 @@ fn explicit_disconnect_fences_admitted_data_records() {
         track_id: "state".into(),
         delivery: TopicMode::Latest,
     };
-    agent.send_data(declaration, vec![42; 1025]).unwrap();
+    agent.send_data(declaration, vec![42; 1037]).unwrap();
     let (operation, channel, _) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
     agent.command(AgentCommand::Disconnect).unwrap();

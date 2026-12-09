@@ -122,6 +122,11 @@ pub(crate) trait ParticipantSink {
         bytes: &[u8],
         now: pulsebeam_runtime::time::Instant,
     ) -> Result<(), super::data_fabric::Error>;
+    fn relay_direct_data(
+        &mut self,
+        source: crate::shard::router::FabricSourceHandle,
+        packet: &crate::fabric::Packet,
+    );
     fn settle_fabric_original_unavailable(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
@@ -268,6 +273,13 @@ pub mod test_utils {
             _now: pulsebeam_runtime::time::Instant,
         ) -> Result<(), super::super::data_fabric::Error> {
             panic!("Fabric DATA requires the shard publication sink");
+        }
+
+        fn relay_direct_data(
+            &mut self,
+            _source: crate::shard::router::FabricSourceHandle,
+            _packet: &crate::fabric::Packet,
+        ) {
         }
 
         fn settle_fabric_original_unavailable(

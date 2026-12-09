@@ -13,7 +13,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 mod data_rtp;
-pub use data_rtp::RtpDataChannel;
+pub use data_rtp::{RtpDataChannel, RtpDataPacket};
 
 use crate::{
     AcceptError, AuthenticatedRtp, CloseReason, ConnectionConfig, ConnectionEntropy,

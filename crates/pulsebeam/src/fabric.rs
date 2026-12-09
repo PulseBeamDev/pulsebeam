@@ -335,6 +335,7 @@ impl RefreshInbox {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Packet {
     pub image: SharedImage,
     pub position: u64,

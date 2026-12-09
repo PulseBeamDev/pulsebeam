@@ -545,65 +545,42 @@ pub(crate) fn prepare_channel(
 }
 
 #[test]
-fn reliable_receiver_uses_active_native_signaling_for_expectations_and_receipts() {
+fn ordered_browser_receiver_ignores_legacy_frames_and_settles_an_observed_gap() {
     use pulsebeam_proto::{
         data_control::{
-            self, BranchUnit, Expectation, SourceUnit, SubscriberControl, SubscriberObservation,
-            subscriber_control, subscriber_observation,
+            self, BranchUnit, Expectation, SourceUnit, SubscriberObservation,
+            subscriber_observation,
         },
         data_record::{Header, Record},
     };
-    let selector = TrackSelector {
-        room: "room".into(),
-        participant_id: "remote-app-user".into(),
-        track_id: "cursor".into(),
-    };
-    let topics = crate::TopicRegistrations {
-        subscribers: vec![crate::TopicSubscriber {
-            room: selector.room.clone(),
-            participant_id: selector.participant_id.clone(),
-            topic: selector.track_id.clone(),
-            mode: TopicMode::Ordered,
-        }],
-        ..Default::default()
-    };
+    let subscriber = subscriber("cursor", TopicMode::Ordered);
     let offer = state::DataV1ReceiverOffer {
         source: 11,
         branch: 7,
         capture_clock: None,
     };
     let endpoint = offer.endpoint().unwrap();
-    let (mut agent, generation, control) = connected_with_data_offer(topics, Some(offer));
+    let (mut agent, generation, control) = connected_with_data_offer(
+        TopicRegistrations {
+            subscribers: vec![subscriber.clone()],
+            ..Default::default()
+        },
+        Some(offer),
+    );
     agent.enable_reliable_data_fixture();
-    let ResourceResult::Owned { owner } = agent
-        .resource(ResourceCommand::ReceiveData {
-            spec: TrackSpec::Data {
-                track_id: selector.track_id.clone(),
-                delivery: TopicMode::Ordered,
-            },
-            source: selector,
+    let owner = receive_data_owner(&mut agent, &subscriber);
+    let prepared =
+        prepare_subscription(&mut agent, generation, control, REMOTE_SOURCE, &subscriber);
+    let channel = prepared.channel;
+    let message = |channel, payload| {
+        HostEvent::DataChannel(DataChannelEvent::Message {
+            generation,
+            channel,
+            binary: true,
+            payload,
         })
-        .unwrap()
-    else {
-        panic!("data owner")
     };
-    let prepared = prepare_data(&mut agent, generation, control);
-    assert!(!prepared.requested_channel.ordered);
-    assert_eq!(
-        prepared.requested_channel.reliability,
-        DataChannelReliability::MaxRetransmits(0)
-    );
-    observe(
-        &mut agent,
-        generation,
-        control,
-        vec![confirmed(
-            state::resource_key::Key::Owned(prepared.reference),
-            prepared.revision,
-            state::confirmed_state::Value::LogicalSubscription(Box::new(prepared.logical.unwrap())),
-        )],
-    );
-    let record = Record::new(
+    let legacy = Record::new(
         Header {
             unit_seq: 2,
             index: 0,
@@ -615,18 +592,9 @@ fn reliable_receiver_uses_active_native_signaling_for_expectations_and_receipts(
         None,
     )
     .unwrap();
-    let bytes = encode_data_packet(record);
-    let message = |channel, payload| {
-        HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel,
-            binary: true,
-            payload,
-        })
-    };
-    agent.handle(message(prepared.channel, bytes)).unwrap();
-    let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
-    assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
+    agent
+        .handle(message(channel, encode_data_packet(legacy)))
+        .unwrap();
 
     let expectation = Expectation {
         unit: Some(BranchUnit {
@@ -638,108 +606,153 @@ fn reliable_receiver_uses_active_native_signaling_for_expectations_and_receipts(
         }),
         fragment_count: 1,
     };
-    let control_frame = |record| {
-        codec::encode_data_control(&state::NativeDataControl {
-            endpoint: Some(state::native_data_control::Endpoint::Subscriber(
-                state::OwnedDataControl {
-                    owned: prepared.reference,
-                    record: data_control::encode(
-                        endpoint,
-                        &SubscriberObservation {
-                            record: Some(record),
-                        },
-                    )
-                    .unwrap(),
-                },
-            )),
-        })
-        .unwrap()
+    let old_control = codec::encode_data_control(&state::NativeDataControl {
+        endpoint: Some(state::native_data_control::Endpoint::Subscriber(
+            state::OwnedDataControl {
+                owned: prepared.reference,
+                record: data_control::encode(
+                    endpoint,
+                    &SubscriberObservation {
+                        record: Some(subscriber_observation::Record::Expectation(expectation)),
+                    },
+                )
+                .unwrap(),
+            },
+        )),
+    })
+    .unwrap();
+    agent.handle(message(control, old_control)).unwrap();
+    let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner });
+    assert_eq!(
+        read(&mut agent).unwrap(),
+        ResourceResult::Event { event: None }
+    );
+    assert!(agent.next_effect_after_turn().is_none());
+
+    let packet = |rtp, record, marker, data| {
+        message(
+            channel,
+            browser_packet(browser_scope(channel), rtp, record, 0, marker, data),
+        )
     };
+    agent.handle(packet(20, 2, true, b"A")).unwrap();
+    assert_eq!(
+        read(&mut agent).unwrap(),
+        ResourceResult::Event {
+            event: Some(DataEvent::Message {
+                participant_id: subscriber.participant_id,
+                track_id: subscriber.topic,
+                publication_id: REMOTE_SOURCE.into(),
+                delivery: crate::ffi::DataDelivery::Reliable,
+                sequence: 2,
+                data: b"A".to_vec(),
+                captured_at: None,
+                fragment_descriptors: None,
+            }),
+        }
+    );
+    agent.handle(packet(21, 3, false, b"B")).unwrap();
+    agent.handle(packet(23, 4, true, b"C")).unwrap();
+    let mut gap_timer = None;
+    while let Some(effect) = agent.next_effect_after_turn() {
+        match effect {
+            Effect::Timer(TimerEffect::Schedule { timer, after })
+                if after == Duration::from_millis(60) =>
+            {
+                gap_timer = Some(timer);
+            }
+            _ if data_timer(&effect) => (),
+            other => panic!("unexpected browser data effect {other:?}"),
+        }
+    }
+    assert_eq!(
+        read(&mut agent).unwrap(),
+        ResourceResult::Event { event: None }
+    );
     agent
-        .handle(message(
-            control,
-            control_frame(subscriber_observation::Record::Expectation(expectation)),
-        ))
+        .handle_at(
+            HostEvent::Timer(TimerEvent::Fired {
+                timer: gap_timer.unwrap(),
+            }),
+            Duration::from_millis(60),
+        )
+        .unwrap();
+    assert!(matches!(
+        read(&mut agent),
+        Err(AgentError::InvalidResource(TrackResourceError::ReceiveFailed(error)))
+            if error.code == crate::ffi::ErrorCode::ContinuityLost,
+    ));
+    assert_only_data_timers(&mut agent);
+}
+
+#[test]
+fn lossy_browser_record_expires_with_no_more_input_and_late_tail_cannot_complete_it() {
+    let subscriber = subscriber("cursor", TopicMode::Lossy);
+    let (mut agent, generation, control) = connected(TopicRegistrations {
+        subscribers: vec![subscriber.clone()],
+        ..Default::default()
+    });
+    let owner = receive_data_owner(&mut agent, &subscriber);
+    let channel =
+        prepare_subscription(&mut agent, generation, control, REMOTE_SOURCE, &subscriber).channel;
+    let packet = |rtp, record, offset, marker, bytes| {
+        HostEvent::DataChannel(DataChannelEvent::Message {
+            generation,
+            channel,
+            binary: true,
+            payload: browser_packet(browser_scope(channel), rtp, record, offset, marker, bytes),
+        })
+    };
+    let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
+    let now = Duration::from_secs(5);
+    agent.handle_at(packet(20, 4, 0, false, b"a"), now).unwrap();
+    let Effect::Timer(TimerEffect::Schedule { timer, after }) = next_effect(&mut agent) else {
+        panic!("assembly expiry")
+    };
+    assert_eq!(after, Duration::from_secs(2));
+    assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
+    let expired = now.saturating_add(after);
+    agent
+        .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), expired)
+        .unwrap();
+    assert_eq!(
+        read(&mut agent),
+        ResourceResult::Event {
+            event: Some(DataEvent::Gap {
+                participant_id: subscriber.participant_id.clone(),
+                publication_id: REMOTE_SOURCE.into(),
+                from: 4,
+                to: 5,
+            })
+        }
+    );
+    agent
+        .handle_at(packet(21, 4, 1, true, b"b"), expired)
+        .unwrap();
+    assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
+    agent
+        .handle_at(packet(22, 5, 0, true, b"c"), expired)
         .unwrap();
     assert_eq!(
         read(&mut agent),
         ResourceResult::Event {
             event: Some(DataEvent::Message {
-                participant_id: "remote-app-user".into(),
-                track_id: "cursor".into(),
+                participant_id: subscriber.participant_id,
+                track_id: subscriber.topic,
                 publication_id: REMOTE_SOURCE.into(),
-                delivery: crate::ffi::DataDelivery::Reliable,
-                sequence: 2,
-                data: b"x".to_vec(),
+                delivery: crate::ffi::DataDelivery::Unreliable,
+                sequence: 5,
+                data: b"c".to_vec(),
                 captured_at: None,
                 fragment_descriptors: None,
             })
         }
     );
-    let next_control = |agent: &mut Agent| {
-        for _ in 0..8 {
-            match next_effect(agent) {
-                Effect::DataChannel(DataChannelEffect::Send {
-                    operation,
-                    channel,
-                    payload,
-                    ..
-                }) => {
-                    assert_eq!(channel, control);
-                    let codec::NativeFrame::Data(frame) =
-                        codec::decode_client_frame(&payload).unwrap()
-                    else {
-                        panic!("DATA control")
-                    };
-                    let Some(state::native_data_control::Endpoint::Subscriber(frame)) =
-                        frame.endpoint
-                    else {
-                        panic!("subscriber control")
-                    };
-                    assert_eq!(frame.owned, prepared.reference);
-                    return (
-                        operation,
-                        data_control::decode::<SubscriberControl>(endpoint, &frame.record)
-                            .unwrap()
-                            .record
-                            .unwrap(),
-                    );
-                }
-                Effect::Timer(TimerEffect::Schedule { timer, after })
-                    if after == Duration::ZERO =>
-                {
-                    agent
-                        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-                        .unwrap();
-                }
-                Effect::Timer(_) => {}
-                other => panic!("unexpected effect {other:?}"),
-            }
-        }
-        panic!("Reliable receiver did not send control")
-    };
-    let (operation, propagated) = next_control(&mut agent);
-    assert!(
-        matches!(propagated, subscriber_control::Record::ExpectationOutcome(outcome) if outcome.expectation == Some(expectation) && outcome.outcome == data_control::ControlOutcome::Confirmed as i32)
-    );
-    acknowledge_send(&mut agent, generation, control, operation);
-    let (operation, received) = next_control(&mut agent);
-    assert_eq!(
-        received,
-        subscriber_control::Record::AssemblyReceipt(expectation)
-    );
-    agent
-        .handle(message(
-            control,
-            control_frame(subscriber_observation::Record::ReceiptAck(expectation)),
-        ))
-        .unwrap();
-    acknowledge_send(&mut agent, generation, control, operation);
-    assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
+    assert_only_data_timers(&mut agent);
 }
 
 #[test]
-fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() {
+fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
     let selector = TrackSelector {
         room: "room".into(),
         participant_id: "remote-app-user".into(),
@@ -754,21 +767,10 @@ fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() 
         }],
         ..Default::default()
     };
-    let stamp = crate::ffi::CaptureTimestamp {
-        clock: crate::ffi::CaptureClock {
-            id: "capture-source".into(),
-            epoch: u64::MAX,
-        },
-        nanos: i64::MIN,
-        uncertainty_ns: Some(u32::MAX),
-    };
     let offer = state::DataV1ReceiverOffer {
         source: u64::MAX,
         branch: 3,
-        capture_clock: Some(state::DataV1CaptureClock {
-            id: stamp.clock.id.clone(),
-            epoch: stamp.clock.epoch,
-        }),
+        capture_clock: None,
     };
     let (mut agent, generation, control) = connected_with_data_offer(topics, Some(offer.clone()));
     let ResourceResult::Owned { owner } = agent
@@ -837,44 +839,21 @@ fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() 
         generation,
         control,
         vec![install(transport(state::SctpDataV1Parameters {
-            channel_incarnation: parameters.channel_incarnation + 1,
+            rtp_ssrc: parameters.rtp_ssrc.wrapping_add(1),
             ..parameters
         }))],
     );
-    let message = |index, count, data: &[u8], unit_seq| {
-        use pulsebeam_proto::data_record::{Capture, Clock, Header, Record};
-        let clock = Clock {
-            id: &stamp.clock.id,
-            epoch: stamp.clock.epoch,
-        };
-        let record = Record::new(
-            Header {
-                unit_seq,
-                index,
-                count,
-                unit_len: if count == 2 { 1025 } else { 1 },
-                capture: Some(Capture {
-                    clock,
-                    nanos: stamp.nanos,
-                    uncertainty_ns: stamp.uncertainty_ns,
-                }),
-            },
-            data,
-            Some(clock),
-        )
-        .unwrap();
-        let payload = encode_data_packet(record);
+    let message = |scope, sequence, record, offset, marker, bytes| {
         HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
             channel,
-            payload,
+            payload: browser_packet(scope, sequence, record, offset, marker, bytes),
             binary: true,
         })
     };
     let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
-    agent
-        .handle_at(message(0, 1, b"x", 0), Duration::from_secs(1))
-        .unwrap();
+    let scope = (parameters.rtp_ssrc, 110);
+    agent.handle(message(scope, 0, 0, 0, true, b"x")).unwrap();
     assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
     observe(
         &mut agent,
@@ -882,15 +861,19 @@ fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() 
         control,
         vec![install(transport(parameters))],
     );
+    for wrong in [(scope.0.wrapping_add(1), scope.1), (scope.0, 111)] {
+        agent.handle(message(wrong, 0, 0, 0, true, b"x")).unwrap();
+        assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
+    }
+    // A cold tail does not establish a record. The new record skips a hole
+    // in its superseded predecessor without waiting for a timer.
     agent
-        .handle_at(message(1, 2, b"A", 1), Duration::from_secs(2))
+        .handle(message(scope, 1, 1, 1036, true, b"A"))
         .unwrap();
     assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
+    agent.handle(message(scope, 3, 2, 0, true, b"B")).unwrap();
     agent
-        .handle_at(message(0, 1, b"B", 2), Duration::from_secs(3))
-        .unwrap();
-    agent
-        .handle_at(message(0, 2, &[0; 1024], 1), Duration::from_secs(3))
+        .handle(message(scope, 2, 1, 0, false, &[0; 1036]))
         .unwrap();
     assert_eq!(
         read(&mut agent),
@@ -902,19 +885,20 @@ fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() 
                 delivery: crate::ffi::DataDelivery::Latest,
                 sequence: 2,
                 data: b"B".to_vec(),
-                captured_at: Some(stamp),
+                captured_at: None,
                 fragment_descriptors: None,
             })
         }
     );
     assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
+    assert_only_data_timers(&mut agent);
 }
 
 #[test]
-fn negotiated_publisher_admits_only_on_the_installed_lease_and_emits_records() {
+fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     let publisher = TopicPublisher {
         topic: "cursor".into(),
-        mode: TopicMode::Latest,
+        mode: TopicMode::Ordered,
     };
     let spec = TrackSpec::Data {
         track_id: publisher.topic.clone(),
@@ -925,7 +909,13 @@ fn negotiated_publisher_admits_only_on_the_installed_lease_and_emits_records() {
         ..Default::default()
     };
     let (mut agent, generation, control) = connected_with_data_offer(topics, None);
+    agent.enable_reliable_data_fixture();
     let prepared = prepare_data(&mut agent, generation, control);
+    assert!(!prepared.requested_channel.ordered);
+    assert_eq!(
+        prepared.requested_channel.reliability,
+        DataChannelReliability::MaxRetransmits(0)
+    );
     assert!(matches!(
         agent.send_data(spec.clone(), vec![1]),
         Err(AgentError::InvalidTopic(TopicError::PublisherUnavailable(
@@ -945,267 +935,187 @@ fn negotiated_publisher_admits_only_on_the_installed_lease_and_emits_records() {
             .as_deref(),
         Some(SOURCE)
     );
-    let send = agent.send_data(spec, vec![255; 1025]).unwrap();
-    assert!(
-        drain_notifications(&mut agent)
-            .contains(&Notification::DataSendFinished { send, error: None })
-    );
-    assert!(matches!(
-        next_effect(&mut agent),
-        Effect::Timer(TimerEffect::Schedule { after, .. }) if after == Duration::from_secs(2)
-    ));
-    for (index, length) in [(0, 1024), (1, 1)] {
-        let effect = next_effect(&mut agent);
-        let Effect::DataChannel(DataChannelEffect::Send {
-            operation,
-            channel,
-            binary,
-            payload,
-            ..
-        }) = effect
-        else {
-            panic!("expected binary DATA record {index}, got {effect:?}");
-        };
-        assert!(binary);
-        assert_eq!(channel, prepared.channel);
-        let record = decode_data_payload(&payload);
-        assert_eq!(record.header().index, index);
-        assert_eq!(record.header().unit_seq, 0);
-        assert_eq!(record.bytes(), vec![255; length]);
-        assert!(agent.next_effect().is_none());
-        acknowledge_send(&mut agent, generation, prepared.channel, operation);
-    }
-    assert!(matches!(
-        agent.next_effect(),
-        Some(Effect::Timer(TimerEffect::Cancel { .. }))
-    ));
-    assert!(agent.next_effect().is_none());
-}
-
-#[test]
-fn reliable_publisher_uses_active_signaling_for_admission_repair_and_delivery() {
-    use crate::ffi::{ReliableDelivery, ReliablePublishEvent};
-    use core::num::NonZeroU64;
-    use pulsebeam_proto::data_control::{
-        self, BranchUnit, ControlOutcome, DeliveryOutcome, Expectation, OriginalDemand,
-        PublisherBinding, PublisherObservation, SourceUnit, publisher_observation::Record,
-    };
-    let publisher = TopicPublisher {
-        topic: "cursor".into(),
-        mode: TopicMode::Ordered,
-    };
-    let spec = TrackSpec::Data {
-        track_id: publisher.topic.clone(),
-        delivery: publisher.mode,
-    };
-    let (mut agent, generation, signaling) = connected_with_data_offer(
-        crate::TopicRegistrations {
-            publishers: vec![publisher],
+    let subscriber = subscriber("cursor", TopicMode::Ordered);
+    let (mut sink, sink_generation, sink_control) = connected_with_data_offer(
+        TopicRegistrations {
+            subscribers: vec![subscriber.clone()],
             ..Default::default()
         },
-        None,
-    );
-    agent.enable_reliable_data_fixture();
-    let prepared = prepare_data(&mut agent, generation, signaling);
-    assert_eq!(agent.snapshot().topics.publishers[0].publication_id, None);
-    confirm_publication(&mut agent, generation, signaling, &prepared, SOURCE);
-    assert_eq!(
-        agent.snapshot().topics.publishers[0].channel,
-        Some(prepared.channel)
-    );
-    assert_eq!(
-        agent.snapshot().topics.publishers[0]
-            .publication_id
-            .as_deref(),
-        Some(SOURCE)
-    );
-    let notify = |event| Notification::ReliableData {
-        track_id: "cursor".into(),
-        generation,
-        source: 3,
-        event,
-    };
-    let sent = agent.send_data(spec.clone(), b"message".to_vec()).unwrap();
-    assert!(drain_notifications(&mut agent).contains(&notify(
-        ReliablePublishEvent::LocallyAdmitted {
-            send: sent.get(),
-            unit_seq: 0
-        }
-    )));
-
-    fn next_record(agent: &mut Agent, channel: ChannelId) -> (OperationId, Vec<u8>) {
-        loop {
-            match next_effect(agent) {
-                Effect::DataChannel(DataChannelEffect::Send {
-                    operation,
-                    channel: actual,
-                    payload,
-                    ..
-                }) if actual == channel => return (operation, payload),
-                Effect::Timer(_) => {}
-                effect => panic!("unexpected {effect:?}"),
-            }
-        }
-    }
-    let (operation, original) = next_record(&mut agent, prepared.channel);
-    acknowledge_send(&mut agent, generation, prepared.channel, operation);
-    let retry = loop {
-        match next_effect(&mut agent) {
-            Effect::Timer(TimerEffect::Schedule { timer, after })
-                if after == Duration::from_millis(100) =>
-            {
-                break timer;
-            }
-            Effect::Timer(_) => {}
-            effect => panic!("unexpected {effect:?}"),
-        }
-    };
-    agent
-        .handle(HostEvent::Timer(TimerEvent::Fired { timer: retry }))
-        .unwrap();
-    let (operation, retry) = next_record(&mut agent, prepared.channel);
-    assert_eq!(retry, original);
-    acknowledge_send(&mut agent, generation, prepared.channel, operation);
-
-    let endpoint = PublisherBinding {
-        source: NonZeroU64::new(3).unwrap(),
-    };
-    let report = |agent: &mut Agent, channel, record| {
-        let payload = codec::encode_data_control(&state::NativeDataControl {
-            endpoint: Some(state::native_data_control::Endpoint::Publisher(
-                state::OwnedDataControl {
-                    owned: prepared.reference,
-                    record: data_control::encode(
-                        endpoint,
-                        &PublisherObservation {
-                            record: Some(record),
-                        },
-                    )
-                    .unwrap(),
-                },
-            )),
-        })
-        .unwrap();
-        agent
-            .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-                generation,
-                channel,
-                binary: true,
-                payload,
-            }))
-            .unwrap();
-    };
-    let unit = SourceUnit {
-        unit_seq: Some(0),
-        source_incarnation: 3,
-    };
-    let ack = notify(ReliablePublishEvent::SourceAdmitted { unit_seq: 0 });
-    report(&mut agent, prepared.channel, Record::Admission(unit));
-    assert!(!drain_notifications(&mut agent).contains(&ack));
-    report(&mut agent, signaling, Record::Admission(unit));
-    assert!(drain_notifications(&mut agent).contains(&ack));
-    report(&mut agent, signaling, Record::Admission(unit));
-    assert!(!drain_notifications(&mut agent).contains(&ack));
-    let delivery = DeliveryOutcome {
-        expectation: Some(Expectation {
-            unit: Some(BranchUnit {
-                source: Some(unit),
-                branch_incarnation: 7,
-            }),
-            fragment_count: 1,
-        }),
-        outcome: ControlOutcome::Confirmed as i32,
-    };
-    report(&mut agent, signaling, Record::Delivery(delivery));
-    assert!(
-        drain_notifications(&mut agent).contains(&notify(ReliablePublishEvent::Delivery {
-            unit_seq: 0,
+        Some(state::DataV1ReceiverOffer {
+            source: 3,
             branch: 7,
-            outcome: ReliableDelivery::Confirmed
-        }))
-    );
-
-    let demand = OriginalDemand {
-        unit: Some(unit),
-        fragment_index: Some(0),
-        request_id: 1,
-    };
-    report(
-        &mut agent,
-        prepared.channel,
-        Record::RequestOriginal(demand),
-    );
-    while let Some(effect) = agent.next_effect_after_turn() {
-        assert!(
-            matches!(effect, Effect::Timer(_)),
-            "wrong-channel request produced {effect:?}"
-        );
-    }
-    report(&mut agent, signaling, Record::RequestOriginal(demand));
-    report(&mut agent, signaling, Record::RequestOriginal(demand));
-    let (operation, repair) = next_record(&mut agent, prepared.channel);
-    assert_eq!(repair, original);
-    report(&mut agent, signaling, Record::RequestOriginal(demand));
-    acknowledge_send(&mut agent, generation, prepared.channel, operation);
-
-    let missing = OriginalDemand {
-        fragment_index: Some(1),
-        request_id: 2,
-        ..demand
-    };
-    report(&mut agent, signaling, Record::RequestOriginal(missing));
-    let (operation, response) = next_record(&mut agent, signaling);
-    let codec::NativeFrame::Data(response) = codec::decode_client_frame(&response).unwrap() else {
-        panic!("expected protected repair response")
-    };
-    let Some(state::native_data_control::Endpoint::Publisher(response)) = response.endpoint else {
-        panic!("expected publisher response")
-    };
-    assert_eq!(response.owned, prepared.reference);
-    assert_eq!(
-        data_control::decode::<data_control::PublisherControl>(endpoint, &response.record).unwrap(),
-        data_control::PublisherControl {
-            record: Some(data_control::publisher_control::Record::Unavailable(
-                data_control::OriginalUnavailable {
-                    demand: Some(missing)
-                }
-            )),
-        }
-    );
-    acknowledge_send(&mut agent, generation, signaling, operation);
-    while let Some(effect) = agent.next_effect_after_turn() {
-        assert!(
-            matches!(effect, Effect::Timer(_)),
-            "duplicate request sent again: {effect:?}"
-        );
-    }
-
-    agent.send_data(spec, b"unconfirmed".to_vec()).unwrap();
-    let _ = next_record(&mut agent, prepared.channel);
-    let close = || {
-        HostEvent::DataChannel(DataChannelEvent::Closed {
-            generation,
-            channel: prepared.channel,
-            reset_complete: true,
-        })
-    };
-    let unknown = notify(ReliablePublishEvent::AdmissionUnknown { unit_seq: 1 });
-    agent.handle(close()).unwrap();
-    assert!(drain_notifications(&mut agent).contains(&unknown));
-    agent.handle(close()).unwrap();
-    report(
-        &mut agent,
-        signaling,
-        Record::Admission(SourceUnit {
-            unit_seq: Some(1),
-            ..unit
+            capture_clock: None,
         }),
     );
+    sink.enable_reliable_data_fixture();
+    let owner = receive_data_owner(&mut sink, &subscriber);
+    let receiving = prepare_subscription(
+        &mut sink,
+        sink_generation,
+        sink_control,
+        REMOTE_SOURCE,
+        &subscriber,
+    );
+    let state::logical_subscription_state::Execution::Installed(binding) =
+        receiving.logical.unwrap().execution.unwrap()
+    else {
+        panic!("receiver binding")
+    };
+    let state::track_binding::Transport::SctpDataV1(receive_parameters) =
+        binding.transport.unwrap()
+    else {
+        panic!("receiver RTP scope")
+    };
+    let scope = receive_parameters.rtp_scope().unwrap();
+    let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
+
+    let bytes: Vec<u8> = (0..=u8::MAX)
+        .cycle()
+        .take(MAX_TOPIC_PAYLOAD_BYTES)
+        .collect();
+    let now = Duration::from_secs(1);
+    let send = agent
+        .send_data_at(spec.clone(), bytes.clone(), now)
+        .unwrap();
+    let notices = drain_notifications(&mut agent);
+    assert!(notices.contains(&Notification::DataSendFinished { send, error: None }));
     assert!(
-        !drain_notifications(&mut agent)
+        !notices
             .iter()
             .any(|note| matches!(note, Notification::ReliableData { .. }))
     );
+    let mut incoming = Vec::new();
+    let chunks = bytes.chunks(1036);
+    let count = chunks.len();
+    for (index, chunk) in chunks.enumerate() {
+        let (operation, channel, payload) = next_data_record(&mut agent);
+        assert_eq!(channel, prepared.channel);
+        let (packet, record, offset, fragment) = decode_data_payload(&payload);
+        assert_eq!(
+            (packet.ssrc(), packet.payload_type()),
+            browser_scope(channel)
+        );
+        assert_eq!(usize::from(packet.sequence()), index);
+        assert_eq!(packet.timestamp(), 90_000);
+        assert_eq!(record, 0);
+        assert_eq!(usize::from(offset), index.saturating_mul(1036));
+        assert_eq!(packet.marker(), index.saturating_add(1) == count);
+        assert_eq!(fragment, chunk);
+        assert_eq!(payload.len(), chunk.len().saturating_add(22));
+        assert!(payload.len() <= 1058);
+        incoming.push(payload);
+        assert_only_data_timers(&mut agent);
+        acknowledge_send(&mut agent, generation, channel, operation);
+    }
+    assert_only_data_timers(&mut agent);
+    incoming.swap(1, 2);
+    let receive = |sink: &mut Agent, mut payload: Vec<u8>| {
+        // Simulate only the relay's per-leg SSRC projection.
+        payload
+            .get_mut(8..12)
+            .unwrap()
+            .copy_from_slice(&scope.ssrc.get().to_be_bytes());
+        sink.handle_at(
+            HostEvent::DataChannel(DataChannelEvent::Message {
+                generation: sink_generation,
+                channel: receiving.channel,
+                binary: true,
+                payload,
+            }),
+            now,
+        )
+        .unwrap();
+    };
+    for packet in incoming {
+        receive(&mut sink, packet);
+    }
+    let event = |sequence, data| ResourceResult::Event {
+        event: Some(DataEvent::Message {
+            participant_id: subscriber.participant_id.clone(),
+            track_id: subscriber.topic.clone(),
+            publication_id: REMOTE_SOURCE.into(),
+            delivery: crate::ffi::DataDelivery::Reliable,
+            sequence,
+            data,
+            captured_at: None,
+            fragment_descriptors: None,
+        }),
+    };
+    assert_eq!(read(&mut sink), event(0, bytes));
+
+    agent.send_data_at(spec, vec![], now).unwrap();
+    let (operation, channel, payload) = next_data_record(&mut agent);
+    let (packet, record, offset, bytes) = decode_data_payload(&payload);
+    assert_eq!((packet.timestamp(), record, offset), (90_000, 1, 0));
+    assert!(bytes.is_empty() && packet.marker());
+    acknowledge_send(&mut agent, generation, channel, operation);
+    receive(&mut sink, payload);
+    assert_eq!(read(&mut sink), event(1, vec![]));
+    assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
+    assert_only_data_timers(&mut agent);
+    assert_only_data_timers(&mut sink);
+}
+
+#[test]
+fn browser_send_rejects_legacy_metadata_at_the_sdk_boundary() {
+    use crate::ffi::{CaptureClock, CaptureTimestamp, DataSendOptions, ErrorCode};
+    let (mut agent, _, _, _) = connected_publisher(TopicMode::Latest);
+    let spec = TrackSpec::Data {
+        track_id: "state".into(),
+        delivery: TopicMode::Latest,
+    };
+    let clock = CaptureClock {
+        id: "capture".into(),
+        epoch: 1,
+    };
+    let unsupported = |error| matches!(error, AgentError::OperationFailed(info) if info.code == ErrorCode::Unsupported);
+    for (capture_clock, record_dd) in [(Some(clock.clone()), false), (None, true)] {
+        assert!(unsupported(
+            agent
+                .resource(ResourceCommand::DeclareDataPublication {
+                    spec: spec.clone(),
+                    capture_clock,
+                    record_dd,
+                })
+                .unwrap_err()
+        ));
+    }
+    let ResourceResult::Owned { owner } = agent
+        .resource(ResourceCommand::DeclareDataPublication {
+            spec: spec.clone(),
+            capture_clock: None,
+            record_dd: false,
+        })
+        .unwrap()
+    else {
+        panic!("data owner")
+    };
+    for options in [
+        DataSendOptions {
+            captured_at: Some(CaptureTimestamp {
+                clock,
+                nanos: 0,
+                uncertainty_ns: None,
+            }),
+            fragment_descriptors: None,
+        },
+        DataSendOptions {
+            captured_at: None,
+            fragment_descriptors: Some(Vec::new()),
+        },
+    ] {
+        assert!(unsupported(
+            agent
+                .begin_owned_data_send(owner, 1, Some(&options))
+                .unwrap_err()
+        ));
+        assert!(unsupported(
+            agent
+                .send_data_with_options_at(spec.clone(), vec![1], Some(options), Duration::ZERO)
+                .unwrap_err()
+        ));
+    }
+    assert!(agent.next_effect_after_turn().is_none());
 }
 
 fn fabric_installed(

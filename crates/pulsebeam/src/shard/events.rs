@@ -97,6 +97,11 @@ pub(super) enum QueuedPublication {
         publisher: ParticipantHandle,
         publication: FabricDataPosition,
     },
+    DirectDataRelay {
+        publisher: ParticipantHandle,
+        source: crate::shard::router::FabricSourceHandle,
+        packet: crate::fabric::Packet,
+    },
     FabricMedia {
         publisher: ParticipantHandle,
         source: crate::shard::router::FabricSourceHandle,
@@ -203,6 +208,11 @@ impl EventPipeline {
 
     pub fn push_shard_event(&mut self, ev: ShardEvent) {
         self.shard_events.push_back(ev);
+    }
+
+    pub(super) fn defer_shard_event(&mut self, event: ShardEvent) {
+        self.participant_events
+            .push_back(ParticipantEvent::Control(event));
     }
 
     pub(super) fn pop_publication(&mut self) -> Option<QueuedPublication> {
@@ -418,6 +428,25 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             publication,
         });
         Ok(())
+    }
+
+    fn relay_direct_data(
+        &mut self,
+        source: super::router::FabricSourceHandle,
+        packet: &crate::fabric::Packet,
+    ) {
+        if self
+            .runtime
+            .as_deref()
+            .is_some_and(|runtime| runtime.has_data_relay(source, self.key))
+        {
+            self.pipeline
+                .push_packet(QueuedPublication::DirectDataRelay {
+                    publisher: self.key,
+                    source,
+                    packet: packet.clone(),
+                });
+        }
     }
 
     fn settle_fabric_original_unavailable(

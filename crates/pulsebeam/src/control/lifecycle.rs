@@ -246,7 +246,7 @@ fn is_direct_rtp(
                                 || matches!(format.known_codec(), Some(Codec::H264(_)))
                         }))
             }
-            Track::Data(_) => false,
+            Track::Data(data) => origin.native_rtc && data.fabric_source.is_some(),
         };
     }
     origin.profile == SignalingProtocol::Whip
@@ -491,7 +491,11 @@ impl TrackLifecycle {
         let compatible = match track.kind() {
             TrackKind::Audio => emission.profile() == Profile::Opus,
             TrackKind::Video => emission.profile().is_video(),
-            TrackKind::Data => false,
+            TrackKind::Data => {
+                emission.profile() == Profile::Data
+                    && track.fabric_data_source() == Some(incarnation)
+                    && source.direct.is_some()
+            }
         };
         if track.meta().connection_id != meta.connection_id
             || self.ingress.contains_key(&identity)
@@ -2018,6 +2022,7 @@ impl TrackLifecycle {
         }
         let rtp = sources
             .iter()
+            .filter(|source| source.emission.profile() != pulsebeam_core::fabric::Profile::Data)
             .map(|source| (source.incarnation, Some(source.encoding), source.emission));
         for shard in desired.candidate_remote_shards() {
             let destination = self

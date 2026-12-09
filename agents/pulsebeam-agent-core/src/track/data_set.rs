@@ -144,6 +144,21 @@ impl DataSetQueue {
         Ok(ready)
     }
 
+    pub(super) fn fail_source(
+        &mut self,
+        source: &TrackSelector,
+        publication: &str,
+        error: ErrorInfo,
+    ) -> Result<bool, ErrorInfo> {
+        self.fail(
+            Publication {
+                source: source.clone(),
+                id: publication.into(),
+            },
+            error,
+        )
+    }
+
     fn fail(&mut self, key: Publication, error: ErrorInfo) -> Result<bool, ErrorInfo> {
         if self.failed.contains(&key) {
             return Ok(false);

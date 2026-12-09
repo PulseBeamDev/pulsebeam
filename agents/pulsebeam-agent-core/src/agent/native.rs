@@ -1,5 +1,6 @@
 use super::*;
 
+pub(super) mod rtp;
 mod source_failure;
 #[cfg(test)]
 mod tests;
@@ -56,7 +57,9 @@ fn native_capture_epoch(active: &Session, owned: u64) -> Option<u64> {
         .payloads
         .get(active.payload_resources.get(resource)?)?;
     let live = active.state.eligible(resource)?;
-    if !physical.current_data_v1_publisher(active.generation, live) {
+    if !matches!(physical.sender, Some(PayloadSender::Quic(_)))
+        || !physical.current_data_publisher(active.generation, live)
+    {
         return None;
     }
     let state::track::Kind::Data(track) = live.track.as_ref()?.kind.as_ref()? else {
@@ -71,6 +74,7 @@ fn current_reliable_source<'a>(
     physical: &PayloadChannel,
 ) -> Option<&'a state::Track> {
     if physical.state != PayloadState::Active
+        || !matches!(physical.data_v1, state::DataV1Binding::Quic(_))
         || physical.data_v1.delivery() != state::DataV1Delivery::Reliable as i32
     {
         return None;
@@ -91,11 +95,41 @@ pub(super) struct PayloadChannel {
     pub offer: Option<Offer>,
     pub(super) data_v1: state::DataV1Binding,
     pub(super) data_v1_receiver: Option<Box<crate::data_v1::ReceiveChannel>>,
-    pub(super) data_v1_sender: Option<Box<crate::data_v1::SendChannel>>,
+    pub(super) rtp_receiver: Option<Box<rtp::Receiver>>,
+    pub(super) sender: Option<PayloadSender>,
+}
+
+pub(super) enum PayloadSender {
+    Rtp(Box<rtp::Sender>),
+    Quic(Box<crate::data_v1::SendChannel>),
+}
+
+impl PayloadSender {
+    fn matches_binding(
+        &self,
+        binding: pulsebeam_proto::data_endpoint::Binding<Generation>,
+    ) -> bool {
+        match self {
+            Self::Rtp(sender) => sender.channel.matches_binding(binding),
+            Self::Quic(sender) => sender.matches_binding(binding),
+        }
+    }
+
+    pub(super) fn wake_deadline(&self, now: Duration) -> Option<Duration> {
+        match self {
+            Self::Rtp(sender) => sender.deadline(),
+            Self::Quic(sender) => sender.wake_deadline(now),
+        }
+    }
 }
 
 impl PayloadChannel {
-    fn install_data_v1_receiver(
+    pub(super) fn clear_receiver(&mut self) {
+        self.data_v1_receiver = None;
+        self.rtp_receiver = None;
+    }
+
+    fn install_data_receiver(
         &mut self,
         generation: Generation,
         channel_id: ChannelId,
@@ -104,21 +138,22 @@ impl PayloadChannel {
         control: Option<(u64, ChannelId)>,
     ) {
         use core::num::NonZeroU64;
-        use pulsebeam_proto::data_endpoint::{Binding, Endpoint};
+        use pulsebeam_proto::data_endpoint::{Binding, Delivery, Endpoint};
 
         if !installed_payload(self, logical) {
-            self.data_v1_receiver = None;
+            self.clear_receiver();
             return;
         }
-        if self.data_v1_receiver.is_some() {
+        if self.data_v1_receiver.is_some() || self.rtp_receiver.is_some() {
             return;
         }
-        let receiver = || {
+        let confirmed = || {
             let parameters = self.data_v1;
             let offer = logical.data_v1.as_ref()?;
-            let accepted = match logical.execution.as_ref()? {
-                state::logical_subscription_state::Execution::Installed(binding) => binding,
-                state::logical_subscription_state::Execution::Failure(_) => return None,
+            let state::logical_subscription_state::Execution::Installed(accepted) =
+                logical.execution.as_ref()?
+            else {
+                return None;
             };
             let binding = Binding {
                 channel: parameters.payload_channel(generation)?,
@@ -128,6 +163,16 @@ impl PayloadChannel {
             let channel =
                 crate::data_v1::Channel::from_confirmed(channel_id, binding, prepared, accepted)
                     .ok()?;
+            Some((binding, channel, offer))
+        };
+        let Some((binding, channel, offer)) = confirmed() else {
+            return;
+        };
+        if matches!(self.data_v1, state::DataV1Binding::Sctp(_)) {
+            self.rtp_receiver = rtp::Receiver::new(channel).map(Box::new);
+            return;
+        }
+        let receiver = || {
             let clock = offer
                 .capture_clock
                 .as_ref()
@@ -135,7 +180,7 @@ impl PayloadChannel {
                     id: clock.id.clone(),
                     epoch: clock.epoch,
                 });
-            if binding.format.delivery() == pulsebeam_proto::data_endpoint::Delivery::Reliable {
+            if binding.format.delivery() == Delivery::Reliable {
                 let (owned, signaling) = control?;
                 crate::data_v1::ReceiveChannel::new_reliable(
                     channel,
@@ -151,40 +196,49 @@ impl PayloadChannel {
         self.data_v1_receiver = receiver().map(Box::new);
     }
 
-    pub(super) fn data_v1_publisher(
+    pub(super) fn data_publisher(
         &mut self,
         generation: Generation,
         channel_id: ChannelId,
         live: &state::LiveResource,
         prepared: Option<&crate::PreparedDataChannel>,
         control: Option<(core::num::NonZeroU64, ChannelId)>,
-    ) -> Option<&mut crate::data_v1::SendChannel> {
+    ) -> Option<&mut PayloadSender> {
         use pulsebeam_proto::data_endpoint::Delivery;
         let (binding, channel) =
             self.prepared_publisher(generation, channel_id, live, prepared, control.is_some())?;
-        if self.data_v1_sender.is_none() {
-            let state::track::Kind::Data(track) = live.track.as_ref()?.kind.as_ref()? else {
-                return None;
-            };
-            let clock = track
-                .capture_clock
-                .as_ref()
-                .map(|clock| crate::ffi::CaptureClock {
-                    id: clock.id.clone(),
-                    epoch: clock.epoch,
-                });
-            let sender = if binding.format.delivery() == Delivery::Reliable {
-                let (owned, signaling) = control?;
-                crate::data_v1::SendChannel::new_reliable(channel, clock, 0, owned, signaling)
-            } else {
-                crate::data_v1::SendChannel::new(channel, clock, 0)
-            }
-            .ok()?;
-            self.data_v1_sender = Some(Box::new(sender));
+        if self.sender.is_none() {
+            self.sender = Some(match self.data_v1 {
+                state::DataV1Binding::Sctp(_) => {
+                    PayloadSender::Rtp(Box::new(rtp::Sender::new(channel)?))
+                }
+                state::DataV1Binding::Quic(_) => {
+                    let state::track::Kind::Data(track) = live.track.as_ref()?.kind.as_ref()?
+                    else {
+                        return None;
+                    };
+                    let clock =
+                        track
+                            .capture_clock
+                            .as_ref()
+                            .map(|clock| crate::ffi::CaptureClock {
+                                id: clock.id.clone(),
+                                epoch: clock.epoch,
+                            });
+                    let sender = if binding.format.delivery() == Delivery::Reliable {
+                        let (owned, signaling) = control?;
+                        crate::data_v1::SendChannel::new_reliable(
+                            channel, clock, 0, owned, signaling,
+                        )
+                    } else {
+                        crate::data_v1::SendChannel::new(channel, clock, 0)
+                    }
+                    .ok()?;
+                    PayloadSender::Quic(Box::new(sender))
+                }
+            });
         }
-        self.data_v1_sender
-            .as_deref_mut()
-            .filter(|sender| sender.matches_binding(binding))
+        self.sender.as_mut()
     }
 
     pub(super) fn prepared_publisher(
@@ -199,10 +253,11 @@ impl PayloadChannel {
         crate::data_v1::Channel,
     )> {
         let (binding, accepted) = self.publisher_binding(generation, live)?;
-        if (binding.format.delivery() == pulsebeam_proto::data_endpoint::Delivery::Reliable
+        if (binding.format.sctp_rtp().is_none()
+            && binding.format.delivery() == pulsebeam_proto::data_endpoint::Delivery::Reliable
             && !has_control)
             || self
-                .data_v1_sender
+                .sender
                 .as_ref()
                 .is_some_and(|sender| !sender.matches_binding(binding))
         {
@@ -213,14 +268,14 @@ impl PayloadChannel {
         Some((binding, prepared))
     }
 
-    pub(super) fn current_data_v1_publisher(
+    pub(super) fn current_data_publisher(
         &self,
         generation: Generation,
         live: &state::LiveResource,
     ) -> bool {
         self.publisher_binding(generation, live)
             .is_some_and(|(binding, _)| {
-                self.data_v1_sender
+                self.sender
                     .as_ref()
                     .is_some_and(|sender| sender.matches_binding(binding))
             })
@@ -233,9 +288,17 @@ impl PayloadChannel {
         retiring: bool,
         notifications: &mut VecDeque<Notification>,
     ) {
-        let (Some(sender), crate::TopicChannel::Publisher(publisher)) =
-            (&mut self.data_v1_sender, &self.registration)
-        else {
+        let Some(sender) = &mut self.sender else {
+            return;
+        };
+        let sender = match sender {
+            PayloadSender::Rtp(sender) => {
+                sender.expire(now, retiring);
+                return;
+            }
+            PayloadSender::Quic(sender) => sender,
+        };
+        let crate::TopicChannel::Publisher(publisher) = &self.registration else {
             return;
         };
         sender.expire(now);
@@ -1017,7 +1080,8 @@ fn payload(
                 offer,
                 data_v1: parameters,
                 data_v1_receiver: None,
-                data_v1_sender: None,
+                rtp_receiver: None,
+                sender: None,
             },
         );
         session.payload_resources.insert(resource.clone(), channel);
@@ -1540,7 +1604,7 @@ pub(super) fn reconcile(
                 session.payload_resources.remove(&resource);
                 match physical.state {
                     PayloadState::Active => {
-                        physical.data_v1_receiver = None;
+                        physical.clear_receiver();
                         physical.state = PayloadState::Closing;
                         effects.push_back(Effect::Rtc(RtcEffect::CloseDataChannel {
                             generation: session.generation,
@@ -1861,7 +1925,7 @@ pub(super) fn logical_payload_ready(session: &Session, resource: &Resource) -> b
         .is_some_and(|(offer, logical)| {
             physical.offer == Some(offer)
                 && installed_payload(physical, logical)
-                && physical.data_v1_receiver.is_some()
+                && (physical.data_v1_receiver.is_some() || physical.rtp_receiver.is_some())
         })
 }
 
@@ -2592,6 +2656,53 @@ impl Agent {
         self.request_reconciliation();
     }
 
+    pub(super) fn progress_rtp_receiver(&mut self, channel: ChannelId, packet: Option<&[u8]>) {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| !active.signaling_terminal)
+        else {
+            return;
+        };
+        let Some(physical) = active.payloads.get_mut(&channel) else {
+            return;
+        };
+        let Some(source) = active
+            .state
+            .logical_offer(&physical.resource)
+            .filter(|(offer, logical)| {
+                physical.offer == Some(*offer) && installed_payload(physical, logical)
+            })
+            .and_then(|(_, logical)| logical.source.as_ref())
+        else {
+            physical.rtp_receiver = None;
+            return;
+        };
+        let (Some(receiver), crate::TopicChannel::Subscriber(subscriber)) =
+            (&mut physical.rtp_receiver, &physical.registration)
+        else {
+            return;
+        };
+        if let Some(packet) = packet {
+            receiver.push(subscriber.mode, self.data_now, packet);
+        }
+        receiver.drain(subscriber, &source.publication_id, self.data_now, |event| {
+            let owners = self.resources.receive_data_event(
+                subscriber,
+                &source.publication_id,
+                event,
+                |owner| {
+                    self.selectors
+                        .contains_data_match(owner, &active.state, subscriber)
+                },
+            );
+            if !owners.is_empty() {
+                self.notifications
+                    .push_back(Notification::DataReady { owners });
+            }
+        });
+    }
+
     fn apply_reliable_data_control(
         &mut self,
         control: state::NativeDataControl,
@@ -2624,12 +2735,12 @@ impl Agent {
             if !active
                 .state
                 .eligible(&physical.resource)
-                .is_some_and(|live| physical.current_data_v1_publisher(generation, live))
+                .is_some_and(|live| physical.current_data_publisher(generation, live))
             {
                 return Ok(());
             }
-            let (Some(sender), crate::TopicChannel::Publisher(registration)) =
-                (&mut physical.data_v1_sender, &physical.registration)
+            let (Some(PayloadSender::Quic(sender)), crate::TopicChannel::Publisher(registration)) =
+                (&mut physical.sender, &physical.registration)
             else {
                 return Ok(());
             };
@@ -2837,7 +2948,10 @@ impl Agent {
         let batch = match decoded {
             state::codec::NativeFrame::State(batch) => batch,
             state::codec::NativeFrame::Data(control) => {
-                return self.apply_reliable_data_control(control);
+                if self.quic {
+                    return self.apply_reliable_data_control(control);
+                }
+                return Ok(());
             }
         };
         let changes = self
@@ -3140,7 +3254,7 @@ impl Agent {
                                     .data_preparations
                                     .get(&channel)
                                     .and_then(|result| result.as_ref().ok());
-                                physical.install_data_v1_receiver(
+                                physical.install_data_receiver(
                                     active.generation,
                                     channel,
                                     logical,
@@ -3157,7 +3271,7 @@ impl Agent {
                             let Some(physical) = active.payloads.get_mut(&channel) else {
                                 continue;
                             };
-                            physical.data_v1_receiver = None;
+                            physical.clear_receiver();
                             if physical.state == PayloadState::Active {
                                 physical.state = PayloadState::Closing;
                                 self.effects

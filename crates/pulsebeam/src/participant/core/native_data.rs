@@ -86,6 +86,53 @@ struct FabricPublisher {
     capture_clock: Option<wire::DataV1CaptureClock>,
     candidate: Option<PublicationKey>,
     source: Option<NonZeroU64>,
+    direct: Option<DirectDataSource>,
+}
+
+struct DirectDataSource {
+    publisher: crate::fabric::Publisher,
+    binding: pulsebeam_rtc::RtpDataChannel,
+    relay: FabricSourceHandle,
+    high: Option<u64>,
+}
+
+impl DirectDataSource {
+    fn publish(
+        &mut self,
+        packet: pulsebeam_rtc::RtpDataPacket<'_>,
+        at: Instant,
+        events: &mut impl ParticipantSink,
+    ) {
+        use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
+        let Some(position) = self.high.map_or_else(
+            || Some(u64::from(packet.sequence())),
+            |high| pulsebeam_core::rtp_serial::extend_u16(packet.sequence(), high).ok(),
+        ) else {
+            return;
+        };
+        let [a, b, c, d, ..] = position.to_le_bytes();
+        let Ok(image) = FabricPacket::new(
+            Header {
+                profile: Profile::Data,
+                sequence: u32::from_le_bytes([a, b, c, d]),
+                marker: packet.marker(),
+                timestamp: packet.timestamp(),
+            },
+            &[],
+            Box::<[u8]>::from(packet.payload()),
+        ) else {
+            return;
+        };
+        self.high = Some(self.high.map_or(position, |high| high.max(position)));
+        let packet = crate::fabric::Packet {
+            image: image.into(),
+            position,
+            arrival: at,
+            sender_ntp: None,
+        };
+        events.relay_direct_data(self.relay, &packet);
+        self.publisher.publish(packet);
+    }
 }
 
 struct DataPublication {
@@ -134,6 +181,14 @@ impl NativeData {
                         .as_ref()
                         .is_some_and(|fabric| fabric.candidate.is_some() && fabric.source.is_none())
             })
+    }
+
+    #[cfg(test)]
+    pub(super) fn publication_installation(
+        &self,
+        reference: u64,
+    ) -> Option<pulsebeam_rtc::DataChannelInstallation> {
+        Some(self.publications.get(&reference)?.installation)
     }
 
     pub(super) fn publication_channel(&self, owned: u64) -> Option<crate::media::ChannelId> {
@@ -457,6 +512,7 @@ impl Connection {
             capture_clock,
             candidate: None,
             source: None,
+            direct: None,
         });
         if let Some(existing) = self.native_data.publications.get_mut(&work.reference) {
             if existing.channel != channel || !existing.opened {
@@ -632,6 +688,7 @@ impl Connection {
         work: Preparation,
         id: PublicationKey,
         source: Option<NonZeroU64>,
+        direct: Option<(crate::fabric::Publisher, FabricSourceHandle)>,
         events: &mut impl ParticipantSink,
     ) -> bool {
         if !self
@@ -661,6 +718,21 @@ impl Connection {
         let Some(fabric) = &mut publication.fabric else {
             return false;
         };
+        if let Some((publisher, relay)) = direct {
+            let Some(binding) = self
+                .transport
+                .bind_rtp_data(publication.installation, fabric.parameters)
+            else {
+                self.fail_native_data(work.reference, ExecutionFailureKind::Conflict);
+                return false;
+            };
+            fabric.direct = Some(DirectDataSource {
+                publisher,
+                binding,
+                relay,
+                high: None,
+            });
+        }
         fabric.source = Some(source);
         let enabled = publication.enabled;
         let channel = publication.channel;
@@ -668,6 +740,84 @@ impl Connection {
             self.retire_fabric_data(channel, events);
             self.drop_unpublished_native_data(work);
             return false;
+        }
+        true
+    }
+
+    pub(crate) fn native_data_direct_source(
+        &self,
+        reference: u64,
+    ) -> Option<(
+        track::TrackMeta,
+        NonZeroU64,
+        crate::route::fabric::RtpSourceEncoding,
+        crate::fabric::Source,
+    )> {
+        let publication = self.native_data.publications.get(&reference)?;
+        let fabric = publication.fabric.as_ref()?;
+        let scope = fabric.parameters.rtp_scope()?;
+        Some((
+            publication.admitted()?.meta.clone(),
+            fabric.source?,
+            crate::route::fabric::RtpSourceEncoding {
+                primary: scope.ssrc.get().into(),
+                rid: None,
+                payload_type: scope.payload_type.into(),
+            },
+            fabric.direct.as_ref()?.publisher.source(),
+        ))
+    }
+
+    pub(crate) fn direct_data_anchor(&self, relay: FabricSourceHandle) -> Option<u64> {
+        self.native_data
+            .publications
+            .iter()
+            .find_map(|(&reference, publication)| {
+                let fabric = publication.fabric.as_ref()?;
+                let source = fabric.direct.as_ref()?;
+                (source.relay == relay
+                    && !publication.retiring
+                    && !self.native_callback_fenced(reference)
+                    && self
+                        .transport
+                        .bind_rtp_data(publication.installation, fabric.parameters)
+                        .is_some())
+                .then_some(source.high.unwrap_or(0))
+            })
+    }
+
+    pub(super) fn receive_direct_data(
+        &mut self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+        message: &DataMessage,
+        events: &mut impl ParticipantSink,
+    ) -> bool {
+        let Some(&reference) = self.native_data.channels.get(&installation.channel()) else {
+            return false;
+        };
+        let authorized = self.fabric_io_authorized() && !self.native_callback_fenced(reference);
+        let Some(publication) = self.native_data.publications.get_mut(&reference) else {
+            return false;
+        };
+        let enabled = authorized
+            && publication.enabled
+            && publication.admitted().is_some()
+            && !publication.retiring;
+        let Some(source) = publication
+            .fabric
+            .as_mut()
+            .and_then(|fabric| fabric.direct.as_mut())
+        else {
+            return false;
+        };
+        if !enabled {
+            return true;
+        }
+        if let Some(packet) = self
+            .transport
+            .read_rtp_data(source.binding, installation, message)
+        {
+            source.publish(packet, Instant::now(), events);
         }
         true
     }
@@ -827,6 +977,9 @@ impl Connection {
         }
         if let Some(admitted) = publication.admitted() {
             let meta = admitted.meta.clone();
+            if let Some(fabric) = &mut publication.fabric {
+                fabric.direct = None;
+            }
             publication.enabled = false;
             publication.deadline = None;
             publication.retiring = true;
@@ -865,6 +1018,9 @@ impl Connection {
     pub(super) fn fence_native_data(&mut self, reference: u64) {
         if let Some(publication) = self.native_data.publications.get_mut(&reference) {
             publication.enabled = false;
+            if let Some(fabric) = &mut publication.fabric {
+                fabric.direct = None;
+            }
         }
     }
 

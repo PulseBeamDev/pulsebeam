@@ -3009,6 +3009,70 @@ impl ShardRuntime {
         Ok(report)
     }
 
+    pub(super) fn has_data_relay(
+        &self,
+        source: FabricSourceHandle,
+        publisher: ParticipantHandle,
+    ) -> bool {
+        self.fabric_sources.get(&source).is_some_and(|bound| {
+            matches!(&bound.ingress,
+            FabricIngress::Publisher { participant, publisher_sends, .. }
+                if *participant == publisher && !publisher_sends.is_empty())
+        })
+    }
+
+    pub(super) fn relay_direct_data(
+        &mut self,
+        source: FabricSourceHandle,
+        publisher: ParticipantHandle,
+        packet: &crate::fabric::Packet,
+        now: pulsebeam_runtime::time::Instant,
+    ) {
+        let Some(bound) = self.fabric_sources.get_mut(&source) else {
+            return;
+        };
+        let FabricIngress::Publisher {
+            participant,
+            publisher_sends,
+            ..
+        } = &mut bound.ingress
+        else {
+            return;
+        };
+        if *participant != publisher
+            || bound.fanout.emission().profile() != pulsebeam_core::fabric::Profile::Data
+        {
+            return;
+        }
+        if publisher_sends.is_empty() {
+            return;
+        }
+        let Ok(mut report) = bound.fanout.offer(
+            now,
+            packet.arrival,
+            packet.position,
+            (*packet.image).clone(),
+        ) else {
+            return;
+        };
+        let Some(frozen) = bound
+            .fanout
+            .transit(packet.position, packet.image.remaining_hops())
+        else {
+            return;
+        };
+        for hop in publisher_sends {
+            hop.projection.offer(
+                now,
+                &hop.route.tx,
+                &mut hop.admissions,
+                hop.demand.live(now),
+                &frozen,
+                &mut report,
+            );
+        }
+    }
+
     fn forward_publisher_branches(
         bound: &mut FabricSource,
         now: pulsebeam_runtime::time::Instant,

@@ -1595,8 +1595,7 @@ impl SourceFanout {
     /// Accept an owned canonical attempt from the installed source. The
     /// extended source sequence comes from the source owner, not the wire PT
     /// or the destination. A retry cannot refresh the first copy's lifetime.
-    #[cfg(test)]
-    pub fn offer(
+    pub(crate) fn offer(
         &mut self,
         now: Instant,
         arrival: Instant,

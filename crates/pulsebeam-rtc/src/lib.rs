@@ -31,7 +31,7 @@ mod network_tests;
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
-pub use connection::{AcceptedConnection, RtcConnection, RtpDataChannel};
+pub use connection::{AcceptedConnection, RtcConnection, RtpDataChannel, RtpDataPacket};
 pub use id::DataChannelId;
 pub use io::*;
 pub use negotiation::ValidatedOffer;

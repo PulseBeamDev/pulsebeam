@@ -162,14 +162,16 @@ fn older_success_cannot_clear_a_newer_owned_queue_failure() {
 }
 
 #[test]
-fn data_v1_send_settles_local_admission_without_promising_host_acceptance() {
+fn browser_send_settles_locally_without_promising_host_acceptance() {
     let (mut agent, generation, _, publication) =
         native_connection::connected_publisher(TopicMode::Latest);
-    let send = agent.send_data(spec(TopicMode::Latest), vec![]).unwrap();
+    let send = agent
+        .send_data(spec(TopicMode::Latest), vec![5; 1037])
+        .unwrap();
     assert_eq!(finished(&mut agent), vec![(send, None)]);
     let (operation, channel, payload) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
-    assert!(decode_data_payload(&payload).bytes().is_empty());
+    assert!(!decode_data_payload(&payload).0.marker());
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
             operation,
@@ -180,6 +182,42 @@ fn data_v1_send_settles_local_admission_without_promising_host_acceptance() {
         .unwrap();
     acknowledge_send(&mut agent, generation, channel, operation);
     assert!(finished(&mut agent).is_empty());
+    assert_only_data_timers(&mut agent);
+}
+
+#[test]
+fn expired_browser_send_does_not_resume_after_a_late_host_settlement() {
+    let (mut agent, generation, _, publication) =
+        native_connection::connected_publisher(TopicMode::Lossy);
+    let spec = spec(TopicMode::Lossy);
+    let now = Duration::from_secs(7);
+    agent
+        .send_data_at(spec.clone(), vec![5; 1037], now)
+        .unwrap();
+    let (operation, channel, payload) = next_data_record(&mut agent);
+    assert_eq!(channel, publication.channel);
+    assert!(!decode_data_payload(&payload).0.marker());
+    let settled = HostEvent::DataChannel(DataChannelEvent::Sent {
+        operation,
+        generation,
+        channel,
+    });
+    // An expired packet still owns the pending host operation. Merely advancing
+    // the caller clock cannot permit a second in-flight host send.
+    let late = now.saturating_add(Duration::from_secs(2));
+    assert!(matches!(
+        agent.send_data_at(spec.clone(), vec![], late),
+        Err(AgentError::InvalidTopic(TopicError::SendQueueFull(_)))
+    ));
+    agent.handle_at(settled, late).unwrap();
+    assert_only_data_timers(&mut agent);
+    agent.send_data_at(spec, b"fresh".to_vec(), late).unwrap();
+    let (_, _, payload) = next_data_record(&mut agent);
+    let (packet, record, offset, bytes) = decode_data_payload(&payload);
+    assert_eq!(
+        (packet.sequence(), record, offset, bytes),
+        (1, 1, 0, b"fresh".as_slice())
+    );
 }
 
 #[test]
@@ -250,7 +288,7 @@ fn owned_send_requires_authoritative_installation_not_discovery() {
     let ticket = agent.send_data(spec(TopicMode::Lossy), vec![255]).unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
-    assert_eq!(decode_data_payload(&bytes).bytes(), [255]);
+    assert_eq!(decode_data_payload(&bytes).3, [255]);
     acknowledge_send(&mut agent, generation, channel, operation);
     assert_eq!(finished(&mut agent), vec![(ticket, None)]);
 }
@@ -360,7 +398,7 @@ fn send_queued_during_join_enters_only_the_verified_data_v1_binding() {
     );
     let (_, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
-    assert_eq!(decode_data_payload(&bytes).bytes(), [0, 255]);
+    assert_eq!(decode_data_payload(&bytes).3, [0, 255]);
 }
 
 #[test]
@@ -368,7 +406,7 @@ fn owned_source_end_fences_pending_data_records() {
     let (mut agent, generation, signal, publication) =
         native_connection::connected_publisher(TopicMode::Lossy);
     let send = agent
-        .send_data(spec(TopicMode::Lossy), vec![1; 1025])
+        .send_data(spec(TopicMode::Lossy), vec![1; 1037])
         .unwrap();
     let (old_operation, channel, _) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
