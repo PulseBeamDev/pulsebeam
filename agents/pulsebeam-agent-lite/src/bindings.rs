@@ -25,7 +25,7 @@ use thiserror::Error;
 use crate::{ClientSession, byte_record, udp};
 
 pub struct Bindings {
-    session: ClientSession,
+    session: Box<ClientSession>,
     generation: NonZeroU64,
     closed: bool,
     last_resource: u64,
@@ -117,7 +117,7 @@ enum Adapter {
 }
 
 impl Bindings {
-    pub fn new(generation: NonZeroU64, session: ClientSession) -> Self {
+    pub fn new(generation: NonZeroU64, session: Box<ClientSession>) -> Self {
         Self {
             session,
             generation,

@@ -107,7 +107,7 @@ fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
         .connect(GEN, BUDGET, NonZeroU64::new(1), NOW)
         .unwrap();
     (
-        Bindings::new(NonZeroU64::new(GEN).unwrap(), session),
+        Bindings::new(NonZeroU64::new(GEN).unwrap(), Box::new(session)),
         agent,
         control,
     )

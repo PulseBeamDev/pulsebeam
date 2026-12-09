@@ -6,23 +6,25 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use pulsebeam_agent_core::{
-    HttpHeader, HttpMethod, HttpRequest, HttpResponse,
+    Agent, AgentCommand, DesiredState, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
+    MediaKind, PublicationIntent, TopicMode, TopicPublisher, TopicSubscriber, TrackSelector,
     byte_record::MAX_BYTES,
-    lite_control::{LiteControl, SuccessorProof, Update},
+    lite_control::{BindingChange, LiteControl, SuccessorProof, Update},
     lite_http::{AuthenticatedOwnership, CreateAttempt, Created, MAX_ANSWER_BYTES, Session},
 };
-use pulsebeam_agent_lite::{ClientAttempt, ClientSession, byte_record, udp};
+use pulsebeam_agent_lite::{
+    ClientAttempt,
+    bindings::{AdapterConfig, Bindings},
+    byte_record, udp,
+};
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
     native_lite::{
-        ByteRecordCapability, Create, Direction, DirectionCapabilities, DirectionalCapabilities,
-        ExtensionForm, PayloadFormat,
+        ByteRecordCapability, Create, DirectionCapabilities, DirectionalCapabilities, ExtensionForm,
     },
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
-use pulsebeam_rtc::{
-    ConnectionEntropy, Event, MediaScope, RtpConfigurationPatch, RtpWrite, WriteError,
-};
+use pulsebeam_rtc::{BoundedRtp, ConnectionEntropy, Event, RtpWrite, WriteError};
 use pulsebeam_runtime::{
     rand::RngCore,
     time::{Instant, sleep, timeout},
@@ -31,30 +33,93 @@ use pulsebeam_runtime::{
 use super::{DATA, ROOM, config};
 
 struct Peer {
-    session: Box<ClientSession>,
+    bindings: Bindings,
     socket: pulsebeam_udp::UdpSocket,
     admission: Session,
+    agent: Agent,
+    desired: DesiredState,
+    participant: String,
     token: String,
     control: LiteControl,
     generation: u64,
     clock_origin: Instant,
-    write_scope: Option<MediaScope>,
 }
 
 pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
+    const SOURCE: &str = "lite-source";
+    const SINK: &str = "lite-sink";
     let http = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_der(certificate)?)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
         .build()?;
-    let mut tx = Peer::join(&http, endpoint, "lite-opus-source", true, None).await?;
-    let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false, None).await?;
-    tx.connect_control(1)?;
-    rx.connect_control(1)?;
-    let voice = Box::pin(attach_and_forward(&mut tx, &mut rx, false)).await?;
-    let record = Box::pin(attach_and_forward(&mut tx, &mut rx, true)).await?;
-    rx.catalog_contains(&voice.publication, &record.publication)
+    let mut tx = Peer::join(&http, endpoint, SOURCE, true, None).await?;
+    let mut rx = Peer::join(&http, endpoint, SINK, false, None).await?;
+    let voice_source = tx
+        .install("voice", 42, AdapterConfig::Media, |desired| {
+            desired.publications.push(PublicationIntent {
+                slot: "voice".into(),
+                kind: MediaKind::Audio,
+                track_id: "voice".into(),
+                active: true,
+            });
+        })
         .await?;
+    let byte_source = tx
+        .install(
+            "bytes",
+            44,
+            AdapterConfig::ByteSender(byte_record::SendConfig {
+                first_sequence: 1,
+                max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
+            }),
+            |desired| {
+                desired.topics.publishers.push(TopicPublisher {
+                    topic: "bytes".into(),
+                    mode: TopicMode::Lossy,
+                });
+            },
+        )
+        .await?;
+    rx.catalog_contains(&voice_source.publication, &byte_source.publication)
+        .await?;
+
+    let voice_sink = rx
+        .install("listen", 43, AdapterConfig::Media, |desired| {
+            desired.audio.selected.push(TrackSelector {
+                room: ROOM.into(),
+                participant_id: SOURCE.into(),
+                track_id: "voice".into(),
+            });
+        })
+        .await?;
+    let byte_sink = rx
+        .install(
+            "records",
+            45,
+            AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
+                mode: TopicMode::Lossy,
+                reorder_delay: Duration::from_millis(60),
+                reorder_distance: 64,
+                buffered_packets: 64,
+                buffered_bytes: 80_000,
+                assembly_lifetime: Duration::from_secs(2),
+            }),
+            |desired| {
+                desired.topics.subscribers.push(TopicSubscriber {
+                    room: ROOM.into(),
+                    participant_id: SOURCE.into(),
+                    topic: "bytes".into(),
+                    mode: TopicMode::Lossy,
+                });
+            },
+        )
+        .await?;
+    ensure!(voice_sink.publication == voice_source.publication);
+    ensure!(byte_sink.publication == byte_source.publication);
+    verify_opus(&mut tx, &mut rx, &voice_source, &voice_sink).await?;
+    verify_byte_record(&mut tx, &mut rx, byte_source.resource, byte_sink.resource).await?;
+
     let receipt = rx.query_ownership().await?;
     let mut predecessor = rx;
     let clock_origin = predecessor.clock_origin;
@@ -68,45 +133,70 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let mut rx = Peer::join(
         &http,
         endpoint,
-        "lite-opus-sink",
+        SINK,
         false,
         Some((&predecessor.admission, receipt)),
     )
     .await?;
-    // Admission replaces the still-live predecessor; no DELETE precedes POST.
+    // Admission replaced the still-live predecessor; no DELETE preceded POST.
+    predecessor.bindings.disconnect()?;
     drop(predecessor);
     rx.control = control;
     rx.clock_origin = clock_origin;
-    rx.connect_control(2)?;
+    rx.connect_control()?;
     ensure!(
         rx.control
             .catalog(ROOM)
             .is_some_and(|view| view.stale && view.collecting.is_none())
     );
-    rx.catalog_contains(&voice.publication, &record.publication)
+    rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
-    for mut installed in [voice, record] {
-        if let Some(sender) = &mut installed.sender {
-            tx.write_scope = None;
-            sender.retire(&mut tx.session.rtc)?;
-        }
-        let resource = installed.intent.resource;
-        tx.control
-            .retire_resource(resource, 2, tx.control_time(Instant::now()))?;
+
+    for installed in [voice_source, byte_source] {
+        let resource = installed.resource;
+        let mode = (installed.instance.mid == "bytes").then_some(wire::DataDelivery::Lossy.into());
+        let changes = tx.change_desired(|desired| {
+            desired
+                .publications
+                .retain(|item| item.track_id != installed.instance.mid);
+            desired
+                .topics
+                .publishers
+                .retain(|item| item.topic != installed.instance.mid);
+        })?;
+        ensure!(
+            changes
+                == [BindingChange::Retire {
+                    generation: tx.generation,
+                    resource
+                }]
+        );
+        tx.bindings
+            .apply(changes.into_iter().next().context("missing retirement")?)?;
+        ensure!(tx.bindings.live(resource).is_none());
         let retired = tx.await_result(resource, 2).await?;
         ensure!(
             matches!(retired.outcome, Some(Outcome::Retired(_)))
                 && retired.version > installed.version,
             "missing exact authoritative cutoff: {retired:?}"
         );
-        // An out-of-date sender cannot escape the edge's retained retirement fence.
         let gone = tx
             .replay_retired(wire::LiteMediaIntent {
                 intent: Some(wire::ControlIntent {
+                    resource,
                     revision: 3,
-                    ..installed.intent
+                    action: Some(Action::Publication(wire::ControlPublication {
+                        name: installed.instance.mid.clone(),
+                        profile_id: installed.profile,
+                        settings: Some(wire::ResourceSettings {
+                            enabled: Some(true),
+                            receive: None,
+                        }),
+                        binding_id: None,
+                        data_delivery: mode,
+                    })),
                 }),
-                instance: Some(installed.source),
+                instance: Some(installed.instance),
             })
             .await?;
         ensure!(
@@ -118,100 +208,11 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
 }
 
 struct Installed {
-    intent: wire::ControlIntent,
-    source: wire::LiteRtpInstance,
+    resource: u64,
+    profile: u32,
+    instance: wire::LiteRtpInstance,
     publication: String,
     version: u64,
-    sender: Option<byte_record::Sender>,
-}
-
-async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> Result<Installed> {
-    let (name, sink_name, source_ssrc, sink_ssrc) = if byte_record {
-        ("bytes", "records", 44, 45)
-    } else {
-        ("voice", "listen", 42, 43)
-    };
-    let resource = tx.control.open_resource()?;
-    let profile = tx.profile(Direction::ClientToEdge, byte_record)?;
-    let source = instance(name, source_ssrc, byte_record);
-    if !byte_record {
-        tx.install(Direction::ClientToEdge, profile, &source)?;
-    }
-    let intent = wire::ControlIntent {
-        resource,
-        revision: 1,
-        action: Some(Action::Publication(wire::ControlPublication {
-            data_delivery: byte_record.then(|| wire::DataDelivery::Lossy.into()),
-            name: name.into(),
-            profile_id: profile,
-            settings: Some(settings()),
-            binding_id: None,
-        })),
-    };
-    let live = tx.exchange(&intent, &source).await?;
-    let Some(Outcome::Live(publication)) = live.outcome else {
-        anyhow::bail!("cold Lite publication did not install: {live:?}");
-    };
-    ensure!(publication.binding_id == resource && publication.publication_id.starts_with("pub_"));
-
-    let receive_profile = rx.profile(Direction::EdgeToClient, byte_record)?;
-    let sink = instance(sink_name, sink_ssrc, byte_record);
-    if !byte_record {
-        rx.install(Direction::EdgeToClient, receive_profile, &sink)?;
-    }
-    let subscription = rx.control.open_resource()?;
-    let subscribe = wire::ControlIntent {
-        resource: subscription,
-        revision: 1,
-        action: Some(Action::Subscription(wire::ControlSubscription {
-            room: ROOM.into(),
-            publication_id: publication.publication_id.clone(),
-            profile_id: receive_profile,
-            settings: Some(wire::ResourceSettings {
-                receive: (!byte_record).then_some(wire::resource_settings::Receive::Audio(
-                    wire::AudioReceiveOptions {},
-                )),
-                ..settings()
-            }),
-            binding_id: None,
-        })),
-    };
-    let subscribed = rx.exchange(&subscribe, &sink).await?;
-    ensure!(
-        matches!(&subscribed.outcome, Some(Outcome::Live(target)) if target.binding_id == subscription && target.publication_id == publication.publication_id),
-        "cold Lite subscription did not install: {subscribed:?}"
-    );
-    let sender = if byte_record {
-        Some(verify_byte_record(tx, rx, profile, &source, receive_profile, &sink).await?)
-    } else {
-        verify_opus(tx, rx, &source, &sink)
-            .await
-            .context("cold Lite voice did not reach the exact receiver binding")?;
-        None
-    };
-    Ok(Installed {
-        intent,
-        source,
-        publication: publication.publication_id,
-        version: live.version,
-        sender,
-    })
-}
-
-fn instance(mid: &str, primary: u32, repair: bool) -> wire::LiteRtpInstance {
-    wire::LiteRtpInstance {
-        mid: mid.into(),
-        primary,
-        repair: repair.then_some(primary + 100),
-        cname: "witness".into(),
-    }
-}
-
-fn settings() -> wire::ResourceSettings {
-    wire::ResourceSettings {
-        enabled: Some(true),
-        receive: None,
-    }
 }
 
 impl Peer {
@@ -265,7 +266,9 @@ impl Peer {
             capabilities: capabilities.clone(),
             successor_receipt: None,
         };
-        let token = config(endpoint, name)?.session.token;
+        let client = config(endpoint, name)?.session;
+        let token = client.token.clone();
+        let generation = if successor.is_some() { 2 } else { 1 };
         let key = uuid::Uuid::new_v4().to_string();
         let admission_attempt = match successor {
             Some((predecessor, proof)) => predecessor.successor(
@@ -294,17 +297,30 @@ impl Peer {
                 "idempotent Lite replay changed the image"
             );
         }
-        let session =
-            Box::new(attempt.establish(bootstrap, &capabilities, Instant::now().into())?);
-        let mut peer = Self {
+        let participant = bootstrap.participant_id.clone();
+        let at = Instant::now();
+        let session = Box::new(attempt.establish(bootstrap, &capabilities, at.into())?);
+        let bindings = Bindings::new(
+            NonZeroU64::new(generation).context("zero generation")?,
             session,
+        );
+        let mut agent = Agent::with_request_namespace(client, uuid::Uuid::new_v4().into_bytes())?;
+        agent.command(AgentCommand::Join(ROOM.into()))?;
+        let mut peer = Self {
+            bindings,
             socket,
             admission,
+            agent,
+            desired: DesiredState {
+                connected: true,
+                revision: 1,
+                ..Default::default()
+            },
+            participant,
             token,
             control: LiteControl::default(),
-            generation: 0,
-            clock_origin: Instant::now(),
-            write_scope: None,
+            generation,
+            clock_origin: at,
         };
         timeout(Duration::from_secs(4), async {
             loop {
@@ -321,18 +337,20 @@ impl Peer {
         })
         .await
         .context("Lite secure path did not connect")??;
+        if generation == 1 {
+            peer.connect_control()?;
+        }
         Ok(peer)
     }
 
-    fn connect_control(&mut self, generation: u64) -> Result<()> {
+    fn connect_control(&mut self) -> Result<()> {
         // This witness uses one verified project, room, and subject per peer.
         self.control.connect(
-            generation,
+            self.generation,
             datagram::MAX_CONTROL_BYTES,
             NonZeroU64::new(1),
             self.control_time(Instant::now()),
         )?;
-        self.generation = generation;
         Ok(())
     }
 
@@ -346,47 +364,82 @@ impl Peer {
         Ok(())
     }
 
-    fn profile(&self, direction: Direction, byte_record: bool) -> Result<u32> {
-        self.session
+    fn change_desired(
+        &mut self,
+        change: impl FnOnce(&mut DesiredState),
+    ) -> Result<Vec<BindingChange>> {
+        self.desired.revision += 1;
+        change(&mut self.desired);
+        self.agent
+            .command(AgentCommand::ReplaceDesired(self.desired.clone()))?;
+        let now = self.control_time(Instant::now());
+        Ok(self.agent.reconcile_lite(
+            &mut self.control,
+            self.generation,
+            ROOM,
+            &self.participant,
+            self.bindings.session().profiles.table(),
+            now,
+        )?)
+    }
+
+    async fn install(
+        &mut self,
+        mid: &str,
+        primary: u32,
+        config: AdapterConfig,
+        change: impl FnOnce(&mut DesiredState),
+    ) -> Result<Installed> {
+        let mut changes = self.change_desired(change)?;
+        ensure!(
+            changes.len() == 1,
+            "expected one cold preparation: {changes:?}"
+        );
+        let change = changes.pop().context("missing cold preparation")?;
+        let BindingChange::Prepare(preparation) = &change else {
+            anyhow::bail!("expected cold preparation: {change:?}");
+        };
+        let resource = preparation.resource();
+        let profile = preparation.profile_id();
+        let repair = self
+            .bindings
+            .session()
             .profiles
             .table()
-            .for_direction(direction)
-            .find(|profile| {
-                matches!(profile.format, PayloadFormat::ByteRecord { .. }) == byte_record
-            })
-            .map(|profile| profile.id)
-            .context("no agreed witness profile")
+            .get(profile, preparation.direction())
+            .context("missing agreed profile")?
+            .rtx_payload_type
+            .is_some();
+        self.bindings.apply(change)?;
+        let at = Instant::now();
+        let instance = wire::LiteRtpInstance {
+            mid: mid.into(),
+            primary,
+            repair: repair.then_some(primary + 100),
+            cname: "witness".into(),
+        };
+        let prepared =
+            self.bindings
+                .prepare(self.generation, resource, instance, at.into(), config)?;
+        ensure!(self.bindings.live(resource).is_none());
+        let (target, instance) = prepared.into_parts();
+        self.control
+            .binding_prepared(&target, instance.clone(), self.control_time(at))?;
+        let result = self.await_result(resource, 1).await?;
+        let live = self
+            .bindings
+            .live(resource)
+            .with_context(|| format!("cold Lite instance did not admit: {result:?}"))?;
+        ensure!(live.admission.binding_id == resource);
+        Ok(Installed {
+            resource,
+            profile,
+            instance,
+            publication: live.admission.publication_id.clone(),
+            version: result.version,
+        })
     }
 
-    fn install(
-        &mut self,
-        direction: Direction,
-        id: u32,
-        instance: &wire::LiteRtpInstance,
-    ) -> Result<()> {
-        let binding = self.session.profiles.binding(direction, id, instance)?;
-        let mut patch = RtpConfigurationPatch::default();
-        match direction {
-            Direction::ClientToEdge => patch.outbound.push(binding),
-            Direction::EdgeToClient => patch.inbound.push(binding),
-        }
-        self.session.rtc.update_rtp(patch)?;
-        Ok(())
-    }
-
-    async fn exchange(
-        &mut self,
-        intent: &wire::ControlIntent,
-        instance: &wire::LiteRtpInstance,
-    ) -> Result<wire::ControlResult> {
-        self.control.submit(
-            self.generation,
-            intent.clone(),
-            Some(instance.clone()),
-            self.control_time(Instant::now()),
-        )?;
-        self.await_result(intent.resource, intent.revision).await
-    }
     async fn query_ownership(&mut self) -> Result<SuccessorProof> {
         self.control
             .request_ownership(self.generation, self.control_time(Instant::now()))?;
@@ -485,7 +538,7 @@ impl Peer {
             let mut retry = Instant::now();
             loop {
                 let now = Instant::now();
-                let ClientSession { control, rtc, .. } = &mut *self.session;
+                let (rtc, control) = self.bindings.transport_mut();
                 if now >= retry
                     && control
                         .write_payload(rtc, now.into(), &bytes, usize::MAX)
@@ -493,8 +546,8 @@ impl Peer {
                 {
                     retry = now + Duration::from_millis(25);
                 }
-                if let Some(result) = self.drive(now, |session, _, event, _| {
-                    decode(session.control.receive_payload(&event)?)
+                if let Some(result) = self.drive(now, |bindings, _, event, _| {
+                    decode(bindings.session().control.receive_payload(&event)?)
                 })? {
                     return Ok(result);
                 }
@@ -507,7 +560,7 @@ impl Peer {
     fn drive<T>(
         &mut self,
         now: Instant,
-        mut observe: impl FnMut(&ClientSession, std::time::Instant, Event, Option<Update>) -> Option<T>,
+        mut observe: impl FnMut(&mut Bindings, std::time::Instant, Event, Option<Update>) -> Option<T>,
     ) -> Result<Option<T>> {
         let control_time = self.control_time(now);
         for _ in 0..4 {
@@ -515,29 +568,35 @@ impl Peer {
                 break;
             };
             ensure!(message.generation == self.generation);
-            let ClientSession { control, rtc, .. } = &mut *self.session;
+            let (rtc, control) = self.bindings.transport_mut();
             match control.write_payload(rtc, now.into(), &message.payload.into(), usize::MAX) {
                 Ok(()) => (),
                 Err(WriteError::WouldBlock) => break,
                 Err(error) => anyhow::bail!("offer Lite control: {error:?}"),
             }
         }
-        let at = udp::receive(&mut self.socket, &mut self.session.rtc, now.into())?;
+        let at = udp::receive(
+            &mut self.socket,
+            self.bindings.transport_mut().0,
+            now.into(),
+        )?;
         let control_time = self.control_time(at.into());
         for _ in 0..32 {
-            match udp::poll(&mut self.socket, &mut self.session.rtc, at, |scope| {
-                self.write_scope == Some(scope)
-            })? {
+            match self.bindings.poll_udp(&mut self.socket, at)? {
                 udp::Step::Progress => (),
                 udp::Step::Event(event) => {
                     let update = self
-                        .session
+                        .bindings
+                        .session()
                         .control
                         .receive_payload(&event)
                         .and_then(|payload| {
                             self.control.receive(self.generation, payload, control_time)
                         });
-                    if let Some(result) = observe(&self.session, at, event, update) {
+                    if let Some(Update::Resource(result)) = &update {
+                        self.bindings.observe_result(self.generation, result, at)?;
+                    }
+                    if let Some(result) = observe(&mut self.bindings, at, event, update) {
                         return Ok(Some(result));
                     }
                 }
@@ -582,58 +641,18 @@ async fn execute(client: &reqwest::Client, request: &HttpRequest) -> Result<Http
     Ok(reply)
 }
 
-async fn verify_byte_record(
-    tx: &mut Peer,
-    rx: &mut Peer,
-    send_profile: u32,
-    source: &wire::LiteRtpInstance,
-    receive_profile: u32,
-    sink: &wire::LiteRtpInstance,
-) -> Result<byte_record::Sender> {
-    use byte_record::{Lifetime, ReceiveConfig, ReceiveStep, SendConfig, SendStep, TopicMode};
+async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64) -> Result<()> {
+    use byte_record::{ReceiveStep, SendStep};
 
     let at = Instant::now();
-    let lifetime = |instance: &wire::LiteRtpInstance| -> Result<Lifetime> {
-        Ok(Lifetime {
-            scope: MediaScope::new(
-                std::num::NonZeroU128::new(instance.primary.into()).context("zero witness SSRC")?,
-            ),
-            clock_origin: at.into(),
-        })
-    };
-    let send_lifetime = lifetime(source)?;
-    let mut sender = tx.session.profiles.install_byte_record_sender(
-        &mut tx.session.rtc,
-        send_profile,
-        source,
-        send_lifetime,
-        SendConfig {
-            first_sequence: 1,
-            max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
-        },
-    )?;
-    tx.write_scope = Some(send_lifetime.scope);
-    let receive_lifetime = lifetime(sink)?;
-    let mut receiver = rx.session.profiles.install_byte_record_receiver(
-        &mut rx.session.rtc,
-        receive_profile,
-        sink,
-        receive_lifetime,
-        ReceiveConfig {
-            mode: TopicMode::Lossy,
-            reorder_delay: Duration::from_millis(60),
-            reorder_distance: 64,
-            buffered_packets: 64,
-            buffered_bytes: 80_000,
-            assembly_lifetime: Duration::from_secs(2),
-        },
-    )?;
     let bytes: Vec<_> = (0_u32..)
         .flat_map(u32::to_be_bytes)
         .take(MAX_BYTES)
         .collect();
     let limit = Duration::from_secs(4);
-    sender.enqueue(bytes.clone(), at.into(), (at + limit).into())?;
+    tx.bindings
+        .enqueue_record(source, bytes.clone(), at.into(), (at + limit).into())?;
+    let generation = rx.generation;
     timeout(limit, async {
         let mut next_fragment = at;
         let mut sent = 0;
@@ -643,7 +662,7 @@ async fn verify_byte_record(
             // Qualify delivery without filling the live best-effort Fabric lane
             // in one producer burst. The deterministic RTC test covers pressure.
             if now >= next_fragment {
-                match sender.poll_send(&mut tx.session.rtc, now.into())? {
+                match tx.bindings.poll_record_send(source, now.into())? {
                     SendStep::Admitted { .. } => {
                         sent += 1;
                         next_fragment = now + Duration::from_millis(8);
@@ -654,36 +673,26 @@ async fn verify_byte_record(
             }
             tx.drive(now, |_, _, _, _| None::<()>)?;
             let mut receiver_clock = now.into();
-            let failure = rx.drive(now, |_, at, event, _| {
+            if let Some(error) = rx.drive(now, |bindings, at, event, _| {
                 receiver_clock = at;
-                match receiver.push_event(receive_lifetime.scope, at, &event) {
-                    Ok(accepted) => {
-                        received += usize::from(accepted);
+                match bindings.push_record_event(generation, at, &event) {
+                    Ok(resource) => {
+                        received += usize::from(resource == Some(sink));
                         None
                     }
                     Err(error) => Some(error),
                 }
-            })?;
-            if let Some(error) = failure {
+            })? {
                 return Err(error.into());
             }
             loop {
-                match receiver
-                    .poll(receiver_clock)
-                    .map_err(|_| anyhow!("Lite receiver clock went backwards"))?
-                {
+                match rx.bindings.poll_record_receive(sink, receiver_clock)? {
                     ReceiveStep::Pending => break,
                     ReceiveStep::Packet(assembly) => {
-                        ensure!(
-                            !assembly.discontinuity,
-                            "Lite record assembly was discontinuous"
-                        );
+                        ensure!(!assembly.discontinuity, "Lite record assembly was discontinuous");
                         if let Some(record) = assembly.record {
-                            ensure!(
-                                record.bytes == bytes,
-                                "Lite assembled different ByteRecord bytes"
-                            );
-                            return Ok(sender);
+                            ensure!(record.bytes == bytes, "Lite assembled different ByteRecord bytes");
+                            return Ok(());
                         }
                     }
                     ReceiveStep::Gap(range) => {
@@ -704,19 +713,20 @@ async fn verify_byte_record(
 async fn verify_opus(
     tx: &mut Peer,
     rx: &mut Peer,
-    source: &wire::LiteRtpInstance,
-    sink: &wire::LiteRtpInstance,
+    source: &Installed,
+    sink: &Installed,
 ) -> Result<()> {
     let payload = bytes::Bytes::from_static(DATA);
+    let generation = rx.generation;
     timeout(Duration::from_secs(4), async {
         let mut sequence = 1_u16;
         let mut next = Instant::now();
         loop {
             let now = Instant::now();
             if now >= next {
-                tx.session.rtc.write_rtp(
+                tx.bindings.write_media(
+                    source.resource,
                     now.into(),
-                    &source.mid,
                     RtpWrite {
                         sequence: u64::from(sequence),
                         timestamp: u32::from(sequence) * 960,
@@ -724,21 +734,31 @@ async fn verify_opus(
                         payload: payload.clone(),
                         extensions: Vec::new(),
                     },
+                    BoundedRtp {
+                        max_wire_bytes: MAX_UDP_PAYLOAD_BYTES.into(),
+                        max_primary_wire_bytes: None,
+                        clock: None,
+                        scope: None,
+                        replace_queued: false,
+                    },
                 )?;
                 sequence = sequence.checked_add(1).context("Lite witness sequence")?;
                 next = now + Duration::from_millis(20);
             }
             tx.drive(now, |_, _, _, _| None::<()>)?;
-            if let Some(packet) = rx.drive(now, |_, _, event, _| match event {
-                Event::Rtp { mid, packet, .. } if mid.as_ref() == sink.mid => Some(packet),
-                _ => None,
+            if let Some(packet) = rx.drive(now, |bindings, _, event, _| {
+                let (resource, _) = bindings.incoming(generation, &event)?;
+                match event {
+                    Event::Rtp { packet, .. } if resource == sink.resource => Some(packet),
+                    _ => None,
+                }
             })? {
-                ensure!(packet.header.ssrc == sink.primary && packet.payload == payload);
+                ensure!(packet.header.ssrc == sink.instance.primary && packet.payload == payload);
                 return Ok(());
             }
             sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .context("receiver did not observe RTP")?
+    .context("cold Lite voice did not reach the exact receiver binding")?
 }
