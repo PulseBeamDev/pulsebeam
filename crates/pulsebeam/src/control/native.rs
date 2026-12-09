@@ -511,12 +511,14 @@ pub(crate) fn publication(
                 .as_ref()
                 .and_then(|codec| codec.format.clone());
             let fabric_dd_video = kind == TrackKind::Video
-                && binding.description().codec.parameters.name == "h264"
-                && (parameters.encodings.len() > 1
-                    || parameters.encodings.iter().any(|encoding| {
-                        encoding.scalability_mode.as_deref()
-                            == Some(wire::RtpScalabilityMode::L1t3.as_str())
-                    }));
+                && parameters.encodings.iter().any(|encoding| {
+                    let mode = encoding.scalability_mode.as_deref();
+                    match binding.description().codec.parameters.name.as_str() {
+                        "h264" => mode == Some(wire::RtpScalabilityMode::L1t3.as_str()),
+                        "vp9" | "av1" => policy::spatial_dd_mode(mode),
+                        _ => false,
+                    }
+                });
             Publication::Rtp(Box::new(RtpPublication {
                 track_id,
                 kind,

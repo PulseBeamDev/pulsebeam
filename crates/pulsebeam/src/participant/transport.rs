@@ -1110,6 +1110,23 @@ impl RtcDriver {
         Ok(())
     }
 
+    pub(super) fn queue_fabric_rtp_entry<'p>(
+        &mut self,
+        leg: &mut crate::rtp::fabric_egress::SenderLeg,
+        scope: pulsebeam_rtc::MediaScope,
+        source: crate::rtp::fabric_egress::SourceMetadata,
+        packets: impl ExactSizeIterator<Item = crate::rtp::fabric_egress::EntryPacket<'p>>,
+    ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
+        if leg.changes_epoch(scope) && !self.udp_packets.is_empty() {
+            return Err(crate::rtp::fabric_egress::AdmissionError::Rtc(
+                pulsebeam_rtc::WriteError::WouldBlock,
+            ));
+        }
+        leg.admit_entry(&mut self.rtc, self.rtc_clock.into(), scope, source, packets)?;
+        self.rtc_needs_drain = true;
+        Ok(())
+    }
+
     pub(crate) fn retire_encoding(&mut self, ssrc: u32) {
         self.encodings.remove(&ssrc.into());
     }

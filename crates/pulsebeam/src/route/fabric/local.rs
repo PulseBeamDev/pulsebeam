@@ -314,7 +314,8 @@ impl DecodeTargetSample {
             *self = Self::Unknown { through };
             return;
         };
-        let structure = (emission.profile() == Profile::Vp9 && qualified.descriptor.end_of_frame)
+        let structure = (matches!(emission.profile(), Profile::Vp9 | Profile::Av1)
+            && qualified.descriptor.end_of_frame)
             .then(|| source?.context.structure_for(qualified))
             .flatten();
         let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
@@ -550,7 +551,7 @@ fn dd_structure(
         return None;
     }
     let facts = StreamFacts::from_structure(structure);
-    if emission.profile() == Profile::Vp9 {
+    if matches!(emission.profile(), Profile::Vp9 | Profile::Av1) {
         let count = usize::from(structure.decode_target_count);
         let heights = facts.decode_target_heights?;
         if !(2..=MAX_LADDER_TARGETS).contains(&count)

@@ -38,7 +38,7 @@ pub(crate) fn publication(
         publication_declaration(spec).ok_or(wire::FailureCode::Unsupported)?;
     let track_id = TrackId::new(label).map_err(|_| wire::FailureCode::InvalidConfiguration)?;
     let binding = publication_binding(parameters, kind, capabilities)?;
-    // A layered H.264 encoding must signal its dependencies explicitly.
+    // Layered RTC publication requires negotiated dependency metadata.
     let dependency_descriptor = parameters.header_extensions.iter().any(|extension| {
         extension.uri
             == wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor.as_str()
@@ -46,19 +46,23 @@ pub(crate) fn publication(
     use pulsebeam_core::fabric::Profile;
     let profile =
         fabric_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
-    if profile == Profile::Vp9
-        || binding.encodings.len() != 1
+    if binding.encodings.len() != 1
         || kind == wire::TrackKind::Audio
             && binding
                 .encodings
                 .first()
                 .is_some_and(|encoding| encoding.rid.is_some())
         || parameters.encodings.iter().any(|encoding| {
-            encoding.scalability_mode.as_deref().is_some_and(|mode| {
+            let mode = encoding.scalability_mode.as_deref();
+            if profile == Profile::Vp9 {
+                return !dependency_descriptor || !spatial_dd_mode(mode);
+            }
+            mode.is_some_and(|mode| {
                 mode != wire::RtpScalabilityMode::L1t1.as_str()
-                    && (mode != wire::RtpScalabilityMode::L1t3.as_str()
-                        || binding.codec.parameters.name != "h264"
-                        || !dependency_descriptor)
+                    && !(dependency_descriptor
+                        && (profile == Profile::H264
+                            && mode == wire::RtpScalabilityMode::L1t3.as_str()
+                            || profile == Profile::Av1 && spatial_dd_mode(Some(mode))))
             })
         })
     {
@@ -72,6 +76,10 @@ pub(crate) fn publication(
         kind,
         compiler.compile(binding).map_err(failure_code)?,
     ))
+}
+
+pub(crate) fn spatial_dd_mode(mode: Option<&str>) -> bool {
+    mode.is_some_and(|mode| super::spatial_dd_modes().any(|spatial| mode == spatial.as_str()))
 }
 
 pub(crate) fn receiver(
@@ -121,8 +129,9 @@ pub(crate) fn receiver(
     if source_format.is_none_or(|source| !wire::validation::formats_equivalent(source, format)) {
         return Err(wire::FailureCode::Incompatible);
     }
-    if binding.codec.parameters.name == "vp9"
-        && matches!(source, Track::Video(video) if video.guarantees_video_dd)
+    let selected = matches!(source, Track::Video(video) if video.guarantees_video_dd)
+        && matches!(binding.codec.parameters.name.as_str(), "vp9" | "av1");
+    if selected
         && (encoding.repair.is_none()
             || !binding
                 .extensions
@@ -134,11 +143,12 @@ pub(crate) fn receiver(
     let video = receiver_settings(binding.kind, spec)?;
     if binding.codec.parameters.name == "av1"
         && (!is_stock_av1(&binding.codec.parameters)
-            || video.as_ref().is_some_and(|options| {
-                options.height_ceiling.is_some()
-                    || options.minimum_height != 0
-                    || options.minimum_fps != 0
-            }))
+            || !selected
+                && video.as_ref().is_some_and(|options| {
+                    options.height_ceiling.is_some()
+                        || options.minimum_height != 0
+                        || options.minimum_fps != 0
+                }))
     {
         return Err(wire::FailureCode::Unsupported);
     }
@@ -149,6 +159,7 @@ pub(crate) fn receiver(
         RtpBindingCompiler::new(transport_capabilities(capabilities).map_err(failure_code)?)
             .map_err(failure_code)?;
     Ok(ReceiverRtpConfiguration {
+        require_answer_fid: !selected && binding.codec.parameters.name == "av1",
         binding: compiler.compile(binding).map_err(failure_code)?,
         mid,
         rid,

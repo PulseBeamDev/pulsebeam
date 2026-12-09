@@ -13,14 +13,18 @@ use crate::{
     fabric::{Delivery, InstallReport, InstallState, Match, Sink, Subscriber},
     media::Mid,
     route::fabric::local::MAX_AGE,
-    rtp::fabric_egress::{AdmissionError, CandidatePacket, OutputEvidence},
+    rtp::fabric_egress::{AdmissionError, OutputEvidence},
 };
+
+mod selected;
+pub(super) use selected::Selector;
 
 pub(super) struct Inbox {
     pub(super) sink: Sink,
     subscriber: Subscriber,
     bindings: BTreeMap<NonZeroU64, Binding>,
     held: Option<Delivery>,
+    picture: Option<selected::Picture>,
     wake: Waker,
 }
 
@@ -28,6 +32,7 @@ pub(super) struct Binding {
     pub(super) mid: Mid,
     pub(super) authority: Match,
     pub(super) dependency_descriptors: bool,
+    pub(super) selected: Option<Selector>,
     pub(super) reported: bool,
 }
 
@@ -38,18 +43,32 @@ impl Inbox {
             subscriber,
             bindings: BTreeMap::new(),
             held: None,
+            picture: None,
             wake,
         }
+    }
+
+    pub(super) fn grant_match(
+        &self,
+        grant: &crate::route::fabric::subscriber::Subscriber,
+    ) -> Option<Match> {
+        self.bindings
+            .values()
+            .find(|binding| binding.authority.grant().same_grant(grant))
+            .map(|binding| binding.authority.clone())
     }
 
     pub(super) fn binding(
         &self,
         publication: PublicationKey,
         receiver: Option<u64>,
+        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
     ) -> Option<&Binding> {
         self.bindings.values().find(|binding| {
             let grant = binding.authority.grant();
-            grant.publication() == publication && grant.target().receiver == receiver
+            grant.publication() == publication
+                && grant.target().receiver == receiver
+                && binding.selected.as_ref().map(|selector| selector.encoding) == encoding
         })
     }
 
@@ -75,6 +94,7 @@ impl Inbox {
         let binding = self.bindings.remove(&id)?;
         binding.authority.revoke();
         self.held.take_if(|held| held.authority.id() == id);
+        self.picture.take_if(|picture| picture.authority == id);
         Some((scope(id), binding.mid))
     }
 
@@ -88,24 +108,27 @@ impl Inbox {
         &mut self,
         now: Instant,
         unix_now: u64,
-        mut write: impl FnMut(
-            Mid,
-            &Match,
-            MediaScope,
-            CandidatePacket<'_, '_>,
-        ) -> Result<(), AdmissionError>,
+        owner: &mut super::Connection,
     ) -> Option<Instant> {
+        self.picture.take_if(|picture| now >= picture.expires);
         for _ in 0..8 {
             let Some(delivery) = self.held.take().or_else(|| self.subscriber.try_receive()) else {
                 break;
             };
-            let Some(binding) = self.bindings.get(&delivery.authority.id()) else {
+            let Some(binding) = self.bindings.get_mut(&delivery.authority.id()) else {
                 continue;
             };
             let Some(expires) = delivery.packet.arrival.checked_add(MAX_AGE) else {
                 continue;
             };
-            if now >= expires || !delivery.authority.is_live_at(unix_now) {
+            if now >= expires
+                || !delivery.authority.is_live_at(unix_now)
+                || !owner.direct_native_rtp_active(&delivery.authority)
+            {
+                continue;
+            }
+            if binding.selected.is_some() {
+                selected::deliver(owner, binding, &mut self.picture, delivery, now, unix_now);
                 continue;
             }
             let dd = if binding.dependency_descriptors {
@@ -143,16 +166,21 @@ impl Inbox {
                 sender_ntp: delivery.packet.sender_ntp,
             };
             if matches!(
-                write(
+                owner.queue_bound_fabric_rtp(
                     binding.mid,
-                    &delivery.authority,
                     scope(delivery.authority.id()),
-                    (position, &image, output)
+                    (position, &image, output),
+                    None,
+                    now,
                 ),
                 Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock))
             ) {
                 self.held = Some(delivery);
-                return Some(expires);
+                return Some(
+                    self.picture
+                        .as_ref()
+                        .map_or(expires, |picture| expires.min(picture.expires)),
+                );
             }
         }
         let mut ready = std::pin::pin!(self.subscriber.readable());
@@ -163,7 +191,7 @@ impl Inbox {
         ) {
             self.wake.wake_by_ref();
         }
-        None
+        self.picture.as_ref().map(|picture| picture.expires)
     }
 }
 

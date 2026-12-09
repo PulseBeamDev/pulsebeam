@@ -261,6 +261,10 @@ impl std::fmt::Debug for Source {
 }
 
 impl Source {
+    pub(crate) fn profile(&self) -> Profile {
+        self.0.profile
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         self.0.gate.is_live()
     }
@@ -458,6 +462,10 @@ impl Match {
     )]
     pub(crate) fn covers(&self, source: &Source, grant: &Grant) -> bool {
         Arc::ptr_eq(&self.0.source.0, &source.0) && self.0.grant.same_grant(grant)
+    }
+
+    pub(crate) fn profile(&self) -> Profile {
+        self.0.source.profile()
     }
 
     pub(crate) fn grant(&self) -> &Grant {

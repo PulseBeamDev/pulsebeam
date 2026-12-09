@@ -9,6 +9,7 @@ pub(super) struct RtpReceiver {
     pub(super) kind: MediaKind,
     pub(super) fabric_profile: Option<pulsebeam_core::fabric::Profile>,
     pending: Option<CompiledRtpBinding>,
+    require_answer_fid: bool,
     mid: Mid,
     rid: Option<crate::media::Rid>,
     ssrc: Ssrc,
@@ -32,6 +33,7 @@ impl RtpReceiver {
             video_options: configuration.video,
             kind: configuration.kind,
             pending: Some(configuration.binding),
+            require_answer_fid: configuration.require_answer_fid,
             mid: configuration.mid,
             rid: configuration.rid,
             ssrc: configuration.primary,
@@ -68,7 +70,7 @@ impl RtpReceiver {
             .pending
             .take()
             .ok_or(RtpConfigurationError::ConnectionState)?;
-        if self.fabric_profile == Some(pulsebeam_core::fabric::Profile::Av1) {
+        if self.require_answer_fid {
             let [encoding] = binding.description().encodings.as_slice() else {
                 return Err(RtpConfigurationError::Unsupported);
             };

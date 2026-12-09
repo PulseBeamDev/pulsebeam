@@ -205,6 +205,7 @@ pub(crate) enum ShardUpdateOp {
         grant: crate::route::fabric::subscriber::Subscriber,
         source: crate::fabric::Source,
         emission: crate::route::fabric::local::Emission,
+        selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
     },
     InstallShardFabricSource {
         binding: crate::route::fabric::ShardBinding,

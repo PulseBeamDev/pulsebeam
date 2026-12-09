@@ -772,10 +772,10 @@ struct WanLadderLease {
 impl VideoTrack {
     pub(crate) fn uses_spatial_dd(&self) -> bool {
         self.guarantees_video_dd
-            && self
-                .format
-                .as_ref()
-                .is_some_and(|format| format.mime_type.eq_ignore_ascii_case("video/vp9"))
+            && self.format.as_ref().is_some_and(|format| {
+                format.mime_type.eq_ignore_ascii_case("video/vp9")
+                    || format.mime_type.eq_ignore_ascii_case("video/av1")
+            })
     }
 
     #[cfg(any(test, feature = "sim"))]

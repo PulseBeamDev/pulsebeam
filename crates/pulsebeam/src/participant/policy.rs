@@ -125,6 +125,7 @@ pub(crate) struct ReceiverExecution {
 
 pub(crate) struct ReceiverRtpConfiguration {
     pub binding: CompiledRtpBinding,
+    pub require_answer_fid: bool,
     pub mid: Mid,
     pub rid: Option<Rid>,
     pub primary: Ssrc,

@@ -230,8 +230,17 @@ fn is_direct_rtp(
 
     let Some(origin) = origin else { return false };
     if receiver.native_rtc {
-        return (origin.native_rtc || origin.profile == SignalingProtocol::Whip)
-            && matches!(track, Track::Audio(audio) if audio.format.as_ref().is_some_and(|format| matches!(format.known_codec(), Some(Codec::Opus(_)))));
+        return match track {
+            Track::Audio(audio) => {
+                (origin.native_rtc || origin.profile == SignalingProtocol::Whip)
+                    && audio
+                        .format
+                        .as_ref()
+                        .is_some_and(|format| matches!(format.known_codec(), Some(Codec::Opus(_))))
+            }
+            Track::Video(video) => origin.native_rtc && video.uses_spatial_dd(),
+            Track::Data(_) => false,
+        };
     }
     origin.profile == SignalingProtocol::Whip
         && receiver.profile == SignalingProtocol::Whep
@@ -1951,14 +1960,8 @@ impl TrackLifecycle {
             .get(&identity)
             .cloned()
             .unwrap_or_default();
-        let direct = match sources.as_slice() {
-            [source] if desired.origin.is_some() => source
-                .direct
-                .as_ref()
-                .map(|capability| (source, capability)),
-            _ => None,
-        };
-        if let Some((source, capability)) = direct {
+        if desired.origin.is_some() {
+            let one_encoding = sources.len() == 1;
             let whep = desired.bindings.iter().filter_map(|subscriber| {
                 let location = desired.locations.get(subscriber)?;
                 (location.profile == SignalingProtocol::Whep && desired.direct_rtp(*location))
@@ -1973,16 +1976,34 @@ impl TrackLifecycle {
                     Some((target, location.shard))
                 });
             for (target, shard) in whep.chain(native) {
-                if let Some(grant) = self.fabric_subscribers.get(identity.publication_id, target) {
-                    stager.update(
-                        shard,
-                        ShardUpdateOp::InstallDirectRtp {
+                let Some(grant) = self.fabric_subscribers.get(identity.publication_id, target)
+                else {
+                    continue;
+                };
+                for source in &sources {
+                    let Some(capability) = &source.direct else {
+                        continue;
+                    };
+                    let selected_encoding = (target.receiver.is_some()
+                        && matches!(
+                            source.emission.profile(),
+                            pulsebeam_core::fabric::Profile::Vp9
+                                | pulsebeam_core::fabric::Profile::Av1
+                        )
+                        && source.emission.selects_dd_encoding())
+                    .then_some(source.encoding);
+                    if one_encoding || selected_encoding.is_some() {
+                        stager.update(
                             shard,
-                            grant,
-                            source: capability.clone(),
-                            emission: source.emission,
-                        },
-                    );
+                            ShardUpdateOp::InstallDirectRtp {
+                                shard,
+                                grant: grant.clone(),
+                                source: capability.clone(),
+                                emission: source.emission,
+                                selected_encoding,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -3045,6 +3066,9 @@ mod tests {
         for source in [SignalingProtocol::Whip, SignalingProtocol::State] {
             assert_direct_rtp_match(Profile::Opus, source, SignalingProtocol::State);
         }
+        for profile in [Profile::Vp9, Profile::Av1] {
+            assert_direct_rtp_match(profile, SignalingProtocol::State, SignalingProtocol::State);
+        }
     }
 
     fn assert_direct_rtp_match(
@@ -3099,9 +3123,15 @@ mod tests {
                 Instant::now(),
             ).unwrap(),
         );
+        let selected = native && matches!(profile, Profile::Vp9 | Profile::Av1);
         let (kind, extensions) = match profile {
             Profile::Opus => (TrackKind::Audio, &[][..]),
-            Profile::H264 => (TrackKind::Video, &[ExtensionKind::DependencyDescriptor][..]),
+            Profile::H264 | Profile::Av1 => {
+                (TrackKind::Video, &[ExtensionKind::DependencyDescriptor][..])
+            }
+            Profile::Vp9 if selected => {
+                (TrackKind::Video, &[ExtensionKind::DependencyDescriptor][..])
+            }
             Profile::Vp8 | Profile::Vp9 => (TrackKind::Video, &[][..]),
             _ => unreachable!(),
         };
@@ -3121,18 +3151,24 @@ mod tests {
             use pulsebeam_proto::state::{
                 CodecFormat, H264Parameters, Vp8Parameters, Vp9Parameters, codec_format::Codec,
             };
-            let codec = match profile {
-                Profile::H264 => Codec::H264(H264Parameters {
+            video.format = Some(match profile {
+                Profile::H264 => CodecFormat::from(Codec::H264(H264Parameters {
                     profile_level_id: Some(0x42e01f),
                     level_asymmetry_allowed: Some(true),
-                }),
-                Profile::Vp8 => Codec::Vp8(Vp8Parameters {}),
-                Profile::Vp9 => Codec::Vp9(Vp9Parameters {
+                })),
+                Profile::Vp8 => CodecFormat::from(Codec::Vp8(Vp8Parameters {})),
+                Profile::Vp9 => CodecFormat::from(Codec::Vp9(Vp9Parameters {
                     profile_id: Some(0),
-                }),
+                })),
+                Profile::Av1 => crate::control::rtp::capabilities()
+                    .codecs
+                    .into_iter()
+                    .filter_map(|cap| cap.format)
+                    .find(|format| format.mime_type == "video/av1")
+                    .unwrap(),
                 _ => unreachable!(),
-            };
-            video.format = Some(CodecFormat::from(codec));
+            });
+            video.guarantees_video_dd = selected;
             Track::Video(video)
         } else {
             crate::control::native::fixture::audio_track(meta.clone())
@@ -3164,17 +3200,22 @@ mod tests {
         );
         let (fabric, _service) = crate::fabric::channel();
         let publisher = fabric.publisher(publication, profile, None, None).unwrap();
+        let encoding = RtpSourceEncoding {
+            primary: 1_u32.into(),
+            rid: None,
+            payload_type: 96_u8.into(),
+        };
+        let mut emission = Emission::new(profile, extensions).unwrap();
+        if profile == Profile::Av1 {
+            emission = emission.with_required_av1_dd().unwrap();
+        }
         let changes = lifecycle
             .set_local_rtp_source_ready(
                 &meta,
                 LocalRtpSource {
-                    encoding: RtpSourceEncoding {
-                        primary: 1_u32.into(),
-                        rid: None,
-                        payload_type: 96_u8.into(),
-                    },
+                    encoding,
                     incarnation: std::num::NonZeroU64::MIN,
-                    emission: Emission::new(profile, extensions).unwrap(),
+                    emission,
                     direct: Some(publisher.source()),
                 },
                 &registry,
@@ -3186,9 +3227,17 @@ mod tests {
             .iter()
             .filter_map(|operation| match operation {
                 TrackLifecycleOperation::Update {
-                    op: ShardUpdateOp::InstallDirectRtp { grant, .. },
+                    op:
+                        ShardUpdateOp::InstallDirectRtp {
+                            grant,
+                            selected_encoding,
+                            ..
+                        },
                     ..
-                } => Some(grant.clone()),
+                } => {
+                    assert_eq!(*selected_encoding, selected.then_some(encoding));
+                    Some(grant.clone())
+                }
                 TrackLifecycleOperation::Update {
                     op:
                         ShardUpdateOp::InstallShardFabricSource { .. }

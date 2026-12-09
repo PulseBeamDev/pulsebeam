@@ -465,6 +465,7 @@ pub(crate) struct DirectRtpFixture {
     publication: PublicationKey,
     source: crate::fabric::Source,
     emission: Emission,
+    selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
 }
 
 impl DirectRtpFixture {
@@ -503,21 +504,22 @@ impl DirectRtpFixture {
                 publication_id: publication
             }
         ));
-        let (source, emission) = loop {
+        let (source, emission, encoding) = loop {
             match origin
                 .execution
                 .pipeline
                 .pop_shard_event()
-                .expect("applied WHIP receive binding must expose the source")
+                .expect("applied RTC receive binding must expose the source")
             {
                 ShardEvent::LocalFabricRtpSourceReady {
                     meta,
+                    encoding,
                     emission,
                     direct,
                     ..
                 } => {
                     assert_eq!(meta.id, publication);
-                    break (direct.unwrap(), emission);
+                    break (direct.unwrap(), emission, encoding);
                 }
                 _ => continue,
             }
@@ -531,6 +533,9 @@ impl DirectRtpFixture {
             publication,
             source,
             emission,
+            selected_encoding: (matches!(emission.profile(), Profile::Av1 | Profile::Vp9)
+                && emission.selects_dd_encoding())
+            .then_some(encoding),
         }
     }
 
@@ -562,6 +567,7 @@ impl DirectRtpFixture {
                     grant,
                     source: self.source.clone(),
                     emission: self.emission,
+                    selected_encoding: self.selected_encoding,
                 });
         }
         assert!(

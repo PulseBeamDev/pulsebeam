@@ -53,12 +53,14 @@ pub struct Mapping<'a> {
     pub attributes: Option<&'a str>,
 }
 
+#[derive(Clone)]
 struct Hint {
     id: u8,
     kind: ExtensionKind,
     uri: Box<str>,
 }
 
+#[derive(Clone)]
 pub struct EndpointHints {
     profile: Profile,
     form: ExtensionForm,
@@ -87,11 +89,11 @@ struct WriteLayout<'a> {
     replace_queued: bool,
     dd: Option<&'a [u8]>,
     marker: bool,
-    answer_fid: Option<[u32; 2]>,
 }
 
 /// RTP projection for one negotiated sender. The scope labels projection history;
 /// eligibility and selection are checked by the caller before admission.
+#[derive(Clone)]
 pub struct SenderLeg {
     output: OutputLeg,
     hints: EndpointHints,
@@ -116,6 +118,7 @@ pub struct OutputEvidence {
 }
 
 pub(crate) type CandidatePacket<'a, 'p> = (u64, &'a PacketView<'p>, OutputEvidence);
+pub(crate) type EntryPacket<'p> = (u64, PacketView<'p>, OutputEvidence);
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum AdmissionError {
@@ -170,7 +173,101 @@ impl SenderLeg {
         at: std::time::Instant,
         scope: MediaScope,
         source: SourceMetadata,
+        packet: CandidatePacket<'_, '_>,
+    ) -> Result<(), AdmissionError> {
+        let OutputLeg { mid, primary, .. } = self.output;
+        let answer_fid = self.answer_fid;
+        #[cfg(feature = "sim")]
+        let av1 = packet.1.header().profile == Profile::Av1;
+        self.project_write(rtc, at, scope, source, packet, |rtc, write, policy| {
+            #[cfg(feature = "sim")]
+            let av1_dd = av1
+                && write
+                    .extensions
+                    .iter()
+                    .any(|ext| ext.uri.as_ref() == pulsebeam_core::dd::URI);
+            match answer_fid {
+                Some(pair) => {
+                    rtc.write_fabric_rtp_bounded(at, mid.as_str(), primary, write, policy, pair)
+                }
+                None => rtc.write_rtp_bounded(at, mid.as_str(), primary, write, policy),
+            }
+            .map_err(|rejected| rejected.reason)?;
+            #[cfg(feature = "sim")]
+            if av1_dd {
+                crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn admit_entry<'p>(
+        &mut self,
+        rtc: &mut pulsebeam_rtc::RtcConnection,
+        at: std::time::Instant,
+        scope: MediaScope,
+        source: SourceMetadata,
+        packets: impl ExactSizeIterator<Item = EntryPacket<'p>>,
+    ) -> Result<(), AdmissionError> {
+        if !self.strict_dd
+            || packets.len() == 0
+            || packets.len() > pulsebeam_rtc::RtcConnection::MAX_RTP_ADMISSION_BATCH
+        {
+            return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidRtp));
+        }
+        let mut staged = self.clone();
+        let mut writes = Vec::with_capacity(packets.len());
+        #[cfg(feature = "sim")]
+        let av1 = if self.hints.profile == Profile::Av1 {
+            packets.len()
+        } else {
+            0
+        };
+        for (position, image, evidence) in packets {
+            staged.project_write(
+                rtc,
+                at,
+                scope,
+                source,
+                (position, &image, evidence),
+                |_, write, policy| {
+                    writes.push((write, policy));
+                    Ok(())
+                },
+            )?;
+        }
+        rtc.write_fabric_rtp_batch(
+            at,
+            self.output.mid.as_str(),
+            self.output.primary,
+            writes,
+            self.answer_fid,
+        )
+        .map_err(AdmissionError::Rtc)?;
+        *self = staged;
+        #[cfg(feature = "sim")]
+        for _ in 0..av1 {
+            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one carrier write with its projection context"
+    )]
+    fn project_write(
+        &mut self,
+        rtc: &mut pulsebeam_rtc::RtcConnection,
+        at: std::time::Instant,
+        scope: MediaScope,
+        source: SourceMetadata,
         (_, packet, evidence): CandidatePacket<'_, '_>,
+        mut offer_write: impl FnMut(
+            &mut pulsebeam_rtc::RtcConnection,
+            pulsebeam_rtc::RtpWrite,
+            pulsebeam_rtc::BoundedRtp,
+        ) -> Result<(), pulsebeam_rtc::WriteError>,
     ) -> Result<(), AdmissionError> {
         let OutputLeg { mid, primary, .. } = self.output;
         let replace_queued = self.changes_epoch(scope);
@@ -217,26 +314,20 @@ impl SenderLeg {
             ));
         }
         let mut enqueue = |dd: Option<&[u8]>| {
-            self.hints.queue_rtp(
+            let (write, policy) = self.hints.materialize_rtp(
                 rtc,
-                at,
                 WriteLayout {
                     leg,
                     scope: scope.with_provenance(evidence.ingress),
                     replace_queued,
                     dd,
                     marker: evidence.marker,
-                    answer_fid: self.answer_fid,
                 },
                 source,
                 output,
                 packet,
             )?;
-            #[cfg(feature = "sim")]
-            if dd.is_some() && packet.header().profile == Profile::Av1 {
-                crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
-            }
-            Ok(())
+            offer_write(rtc, write, policy)
         };
         if let Some(mapper) = &mut self.dd {
             let reset = evidence
@@ -435,22 +526,21 @@ impl EndpointHints {
         clippy::disallowed_types,
         reason = "copy into the destination's RTC-owned immutable storage; Bytes never cross a shard handoff"
     )]
-    fn queue_rtp<P: AsRef<[u8]>, E: AsRef<[u8]>>(
+    fn materialize_rtp<P: AsRef<[u8]>, E: AsRef<[u8]>>(
         &self,
-        rtc: &mut pulsebeam_rtc::RtcConnection,
-        at: std::time::Instant,
+        rtc: &pulsebeam_rtc::RtcConnection,
         WriteLayout {
             leg,
             scope,
             replace_queued,
             dd,
             marker,
-            answer_fid,
         }: WriteLayout<'_>,
         source: SourceMetadata,
         output: timeline::Projected,
         packet: &FabricPacket<P, E>,
-    ) -> Result<(), pulsebeam_rtc::WriteError> {
+    ) -> Result<(pulsebeam_rtc::RtpWrite, pulsebeam_rtc::BoundedRtp), pulsebeam_rtc::WriteError>
+    {
         use pulsebeam_rtc::{
             BoundedRtp, RtpClockAnchor, RtpExtension, RtpExtensionForm, RtpWrite, WriteError,
         };
@@ -518,11 +608,7 @@ impl EndpointHints {
             scope: Some(scope),
             replace_queued,
         };
-        match answer_fid {
-            Some(pair) => rtc.write_fabric_rtp_bounded(at, mid, leg.primary, write, policy, pair),
-            None => rtc.write_rtp_bounded(at, mid, leg.primary, write, policy),
-        }
-        .map_err(|rejected| rejected.reason)
+        Ok((write, policy))
     }
 
     /// Compute only per-leg optional values. Output forms and appbits are

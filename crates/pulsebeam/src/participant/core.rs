@@ -1154,7 +1154,7 @@ impl Connection {
         primary: u32,
         emission: crate::route::fabric::local::Emission,
         requires_dd: bool,
-        optional_dd: bool,
+        direct: bool,
     ) -> bool {
         use crate::rtp::fabric_egress::{
             CaptureClock, EndpointHints, Mapping, OutputLeg, Vad, timeline,
@@ -1218,15 +1218,15 @@ impl Connection {
         if requires_dd {
             leg = leg.with_required_dd_evidence(u16::from_be_bytes([a, b]));
         }
-        if requires_dd {
+        if requires_dd && !direct {
             let Some(pair) = self.ready_fabric_receiver_fid(mid, primary) else {
                 return false;
             };
             leg = leg.with_answer_fid(pair);
-        } else if optional_dd && !mappings.is_empty() {
+        } else if direct && emission.carries_video_dd() && !requires_dd {
             leg = leg.with_dependency_descriptors(u16::from_be_bytes([a, b]));
-        } else if profile == pulsebeam_core::fabric::Profile::Av1 {
-            // Native joins this branch only after the receiver reports its applied binding.
+        } else if !direct && profile == pulsebeam_core::fabric::Profile::Av1 {
+            // The legacy whole-source leg can omit MID on its negotiated FID.
             let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) else {
                 return false;
             };
@@ -1249,6 +1249,7 @@ impl Connection {
         control: &crate::fabric::Control,
         source: &crate::fabric::Source,
         emission: crate::route::fabric::local::Emission,
+        selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         grant: crate::route::fabric::subscriber::Subscriber,
         wakes: &pulsebeam_runtime::rt::EndpointWakes<crate::entity::ConnectionId>,
     ) -> bool {
@@ -1268,13 +1269,13 @@ impl Connection {
         let Some((mid, primary)) = output else {
             return false;
         };
-        if !self.bind_rtp_output(mid, primary, emission, false, emission.carries_video_dd()) {
+        if !self.bind_rtp_output(mid, primary, emission, selected_encoding.is_some(), true) {
             return false;
         }
         if let Some(authority) = self
             .direct_rtp
             .as_ref()
-            .and_then(|inbox| inbox.binding(publication, receiver))
+            .and_then(|inbox| inbox.binding(publication, receiver, selected_encoding))
             .map(|binding| binding.authority.clone())
         {
             use crate::fabric::InstallState;
@@ -1305,6 +1306,7 @@ impl Connection {
             mid,
             authority,
             reported: false,
+            selected: selected_encoding.map(super::direct_rtp::Selector::new),
             dependency_descriptors: emission.carries_video_dd()
                 && self
                     .transport
@@ -1317,7 +1319,7 @@ impl Connection {
     pub(crate) fn has_direct_whep_rtp(&self, publication: PublicationKey) -> bool {
         self.direct_rtp
             .as_ref()
-            .and_then(|inbox| inbox.binding(publication, None))
+            .and_then(|inbox| inbox.binding(publication, None, None))
             .is_some()
     }
 
@@ -1325,12 +1327,10 @@ impl Connection {
         &mut self,
         grant: &crate::route::fabric::subscriber::Subscriber,
     ) {
-        if let Some(authority) = self
+        while let Some(authority) = self
             .direct_rtp
             .as_ref()
-            .and_then(|inbox| inbox.binding(grant.publication(), grant.target().receiver))
-            .filter(|binding| binding.authority.grant().same_grant(grant))
-            .map(|binding| binding.authority.clone())
+            .and_then(|inbox| inbox.grant_match(grant))
         {
             self.revoke_direct_rtp(&authority);
         }
@@ -1342,7 +1342,8 @@ impl Connection {
             .as_mut()
             .and_then(|inbox| inbox.revoke(authority.id()))
         {
-            self.retire_fabric_rtp_scope(scope, Some(mid));
+            let active = self.direct_selected_active(mid, scope).then_some(mid);
+            self.retire_fabric_rtp_scope(scope, active);
             self.update_direct_native_receiver(authority, false);
         }
     }
@@ -1375,23 +1376,78 @@ impl Connection {
 
     pub(crate) fn drain_direct_rtp(&mut self, now: Instant) -> Option<Instant> {
         let mut inbox = self.direct_rtp.take()?;
-        let deadline = self
-            .fabric_io_authorized()
-            .then(|| {
-                inbox.drain(
-                    now,
-                    native_data::unix_now(),
-                    |mid, authority, scope, packet| {
-                        if !self.direct_native_rtp_active(authority) {
-                            return Ok(());
-                        }
-                        self.queue_bound_fabric_rtp(mid, scope, packet, None, now)
-                    },
-                )
-            })
-            .flatten();
+        let deadline = if self.fabric_io_authorized() {
+            inbox.drain(now, native_data::unix_now(), self)
+        } else {
+            None
+        };
         self.direct_rtp = Some(inbox);
         deadline
+    }
+
+    pub(super) fn direct_selected_target(
+        &self,
+        mid: Mid,
+        publication: PublicationKey,
+        encoding: crate::route::fabric::RtpSourceEncoding,
+    ) -> Option<u8> {
+        let (source, target) = self.downstream.video.selected_source(mid, publication)?;
+        (source.matches(encoding.primary, encoding.rid)
+            && self.direct_selected_allows(mid, publication, encoding, target, false))
+        .then_some(target)
+    }
+
+    pub(super) fn direct_selected_active(
+        &self,
+        mid: Mid,
+        scope: pulsebeam_rtc::MediaScope,
+    ) -> bool {
+        self.media_egress
+            .get(&mid)
+            .is_some_and(|output| output.leg.projected_epoch() == Some(scope))
+    }
+
+    pub(super) fn direct_selected_allows(
+        &self,
+        mid: Mid,
+        publication: PublicationKey,
+        encoding: crate::route::fabric::RtpSourceEncoding,
+        target: u8,
+        active: bool,
+    ) -> bool {
+        self.downstream.video.allows_source_encoding(
+            mid,
+            (publication, Some(encoding), target),
+            true,
+            active,
+        )
+    }
+
+    pub(super) fn queue_direct_video_entry<'p>(
+        &mut self,
+        mid: Mid,
+        scope: pulsebeam_rtc::MediaScope,
+        packets: impl ExactSizeIterator<Item = crate::rtp::fabric_egress::EntryPacket<'p>>,
+        now: Instant,
+    ) -> Result<(), AdmissionError> {
+        self.advance_rtc_clock(now, now);
+        let output = self.media_egress.get_mut(&mid).ok_or(AdmissionError::Rtc(
+            pulsebeam_rtc::WriteError::UnknownStream,
+        ))?;
+        self.transport
+            .queue_fabric_rtp_entry(&mut output.leg, scope, output.source, packets)
+    }
+
+    pub(super) fn note_direct_video_entry(
+        &mut self,
+        mid: Mid,
+        publication: PublicationKey,
+        encoding: crate::route::fabric::RtpSourceEncoding,
+        target: u8,
+    ) {
+        self.downstream
+            .video
+            .note_source_admission(mid, publication, Some(encoding), target);
     }
 
     pub(crate) fn queue_bound_fabric_rtp(

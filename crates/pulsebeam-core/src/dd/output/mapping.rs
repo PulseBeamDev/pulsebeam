@@ -36,12 +36,14 @@ pub enum Rejected {
     Admission,
 }
 
+#[derive(Clone)]
 struct Epoch<S> {
     source: S,
     input: u64,
     output: u64,
 }
 
+#[derive(Clone)]
 struct Mapping {
     first: u64,
     structure_sequence: u64,
@@ -81,6 +83,7 @@ impl<S> Prepared<S> {
 
 /// DD wire state for one receiving SSRC. The caller owns RTP indexes and path
 /// preflight; it must accept the encoded bytes into that same transaction.
+#[derive(Clone)]
 pub struct OutputMapper<S> {
     epoch: Option<Epoch<S>>,
     mapping: Option<Mapping>,

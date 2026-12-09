@@ -262,7 +262,8 @@ impl MediaEgress {
     pub(super) fn reserve_media(
         &mut self,
         key: u64,
-        media: &RtpWrite,
+        packet_count: usize,
+        extension_bytes: usize,
         packet_bytes: usize,
     ) -> bool {
         let Some(sender) = self.senders.get(&key) else {
@@ -276,21 +277,17 @@ impl MediaEgress {
         };
         let Some(mut total) = self
             .runtime_bytes
-            .checked_add(extension_bytes(media))
+            .checked_add(extension_bytes)
             .filter(|bytes| *bytes <= self.max_runtime_bytes)
         else {
             return false;
         };
         let mut queue = None;
-        if sender.queue.len() == sender.queue.capacity() {
-            let Some(capacity) = sender
-                .queue
-                .capacity()
-                .checked_mul(2)
-                .map(|capacity| capacity.max(1))
-            else {
-                return false;
-            };
+        let Some(required) = sender.queue.len().checked_add(packet_count) else {
+            return false;
+        };
+        if required > sender.queue.capacity() {
+            let capacity = sender.queue.capacity().saturating_mul(2).max(required);
             let old = queue_bytes(&sender.queue);
             let Some(minimum) = capacity
                 .checked_mul(size_of::<QueuedMedia>())

@@ -31,7 +31,7 @@ pub(super) struct Receiver {
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
     handle: Option<TrackHandle>,
-    direct: Option<crate::fabric::Match>,
+    direct: BTreeMap<std::num::NonZeroU64, crate::fabric::Match>,
     enabled: bool,
     failed: bool,
     pub(super) opened: bool,
@@ -209,10 +209,7 @@ impl NativeReceivers {
             && !receiver.failed
             && receiver.installed()
             && !receiver.retiring
-            && (receiver
-                .direct
-                .as_ref()
-                .is_some_and(crate::fabric::Match::is_live)
+            && (receiver.direct.values().any(crate::fabric::Match::is_live)
                 || self
                     .sources
                     .get(receiver.source.as_bytes())
@@ -663,7 +660,7 @@ impl Connection {
                 source,
                 source_room,
                 handle: None,
-                direct: None,
+                direct: BTreeMap::new(),
                 enabled: false,
                 failed: false,
                 transport,
@@ -1010,7 +1007,7 @@ impl Connection {
         };
         if installed
             && self
-                .direct_native_rtp_output(grant, pulsebeam_core::fabric::Profile::Opus)
+                .direct_native_rtp_output(grant, authority.profile())
                 .is_none()
         {
             return;
@@ -1018,15 +1015,15 @@ impl Connection {
         let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
             return;
         };
+        let was_ready = receiver.direct.values().any(crate::fabric::Match::is_live);
         if installed {
-            receiver.direct = Some(authority.clone());
-        } else if receiver
-            .direct
-            .as_ref()
-            .is_some_and(|current| current.id() == authority.id())
+            receiver.direct.insert(authority.id(), authority.clone());
+            if was_ready {
+                return;
+            }
+        } else if receiver.direct.remove(&authority.id()).is_none()
+            || receiver.direct.values().any(crate::fabric::Match::is_live)
         {
-            receiver.direct = None;
-        } else {
             return;
         }
         let Some(receiver) = self
@@ -1051,7 +1048,10 @@ impl Connection {
         );
     }
 
-    pub(super) fn direct_native_rtp_active(&self, authority: &crate::fabric::Match) -> bool {
+    pub(in crate::participant) fn direct_native_rtp_active(
+        &self,
+        authority: &crate::fabric::Match,
+    ) -> bool {
         let Some(reference) = authority.grant().target().receiver else {
             return true;
         };
@@ -1061,10 +1061,7 @@ impl Connection {
                 .receivers
                 .get(&reference)
                 .is_some_and(|receiver| {
-                    receiver
-                        .direct
-                        .as_ref()
-                        .is_some_and(|current| current.id() == authority.id())
+                    receiver.direct.contains_key(&authority.id())
                         && self.native_receivers.receiver_ready(receiver)
                 })
     }
@@ -1077,7 +1074,7 @@ impl Connection {
         let ReceiveTransport::Rtp(rtp) = &receiver.transport else {
             return None;
         };
-        if *rtp.ssrc() != primary || !self.native_receivers.receiver_ready(receiver) {
+        if *rtp.ssrc() != primary || !receiver.installed() || receiver.retiring {
             return None;
         }
         // The client selects this exact FID in its Native receive binding.
@@ -1207,10 +1204,7 @@ impl Connection {
         let ready = enabled
             && !receiver.failed
             && (source.bound && handle.is_some()
-                || receiver
-                    .direct
-                    .as_ref()
-                    .is_some_and(crate::fabric::Match::is_live));
+                || receiver.direct.values().any(crate::fabric::Match::is_live));
         let execution = receiver.execution(enabled, ready);
         let Some(now) = self.finish_native_preparation(work) else {
             return;

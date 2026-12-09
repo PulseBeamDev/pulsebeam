@@ -54,6 +54,7 @@ impl Retention {
     }
 }
 
+#[derive(Clone)]
 struct Lease {
     interval: TemplateInterval,
     structure: Box<TemplateDependencyStructure>,
@@ -70,7 +71,7 @@ pub(super) struct Reservation {
 /// Owns the disjoint live template intervals in a receiver's six-bit space.
 /// Each admission must cover the full reorder and repair lifetime of the
 /// work it publishes, not just the lifetime of the current mapping.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TemplateIntervals {
     live: Vec<Lease>,
 }

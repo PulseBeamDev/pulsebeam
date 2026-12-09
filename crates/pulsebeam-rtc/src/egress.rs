@@ -153,6 +153,15 @@ impl MediaLayout {
     }
 }
 
+#[derive(Default)]
+struct MediaCost {
+    packets: usize,
+    payload: usize,
+    transport: usize,
+    extensions: usize,
+    workspace: usize,
+}
+
 struct QueuedMedia {
     enqueued_at: Duration,
     media: RtpWrite,
@@ -502,114 +511,171 @@ impl MediaEgress {
         policy: crate::BoundedRtp,
         media_layout: MediaLayout,
     ) -> Result<(), (WriteError, RtpWrite)> {
-        let crate::BoundedRtp {
-            clock,
-            scope,
-            replace_queued,
-            ..
-        } = policy;
+        let mut cost = MediaCost::default();
         let result = (|| {
-            if replace_queued && self.pending.is_some() {
-                return Err(WriteError::WouldBlock);
-            }
-            let index = self
-                .active_sender(mid, ssrc)
-                .ok_or(WriteError::UnknownStream)?;
-            if media.sequence >= (1_u64 << 48) {
-                return Err(WriteError::IndexExhausted);
-            }
-            let state = self.senders.get(&index).ok_or(WriteError::UnknownStream)?;
-            if media.extensions.iter().enumerate().any(|(i, value)| {
-                value.value.len() > usize::from(u8::MAX)
-                    || media
-                        .extensions
-                        .iter()
-                        .take(i)
-                        .any(|other| other.uri == value.uri)
-                    || !state
-                        .facts
-                        .forwarded_extensions
-                        .iter()
-                        .any(|(_, uri)| uri.as_ref() == value.uri.as_ref())
-                        && !(state.facts.dependency_extension_id.is_some()
-                            && crate::negotiation::DEPENDENCY_URIS.contains(&value.uri.as_ref()))
-                        && !(state.facts.playout_extension_id.is_some()
-                            && value.uri.as_ref()
-                                == "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
-                            && value.value.len() == 3)
-            }) {
-                return Err(WriteError::InvalidRtp);
-            }
-            let layout = layout::PacketLayout::original(state, &media, media_layout.emit_mid)
-                .ok_or(WriteError::InvalidRtp)?;
-            if layout.bytes > usize::from(u16::MAX) {
-                return Err(WriteError::InvalidRtp);
-            }
-            let payload_bytes = media.payload.len();
-            let transport_estimate = payload_bytes
-                .saturating_add(RTP_TRANSPORT_ALLOWANCE)
-                .saturating_add(
-                    media
-                        .extensions
-                        .iter()
-                        .map(|value| value.value.len().saturating_add(2))
-                        .sum::<usize>(),
-                );
-            if transport_estimate > usize::from(u16::MAX) {
-                return Err(WriteError::InvalidRtp);
-            }
-            self.offered_bytes = self.offered_bytes.saturating_add(payload_bytes as u64);
-            if payload_bytes
-                > self
-                    .max_payload_bytes
-                    .saturating_sub(self.queued_payload_bytes)
-                || transport_estimate
-                    > MAX_PACED_TRANSPORT_BYTES.saturating_sub(self.queued_transport_bytes)
-            {
-                return Err(WriteError::WouldBlock);
-            }
-            if !self.reserve_media(index, &media, layout.bytes) {
-                return Err(WriteError::WouldBlock);
-            }
-            self.queued_payload_bytes = self.queued_payload_bytes.saturating_add(payload_bytes);
-            self.queued_transport_bytes = self
-                .queued_transport_bytes
-                .saturating_add(transport_estimate);
-            self.queued_packets = self.queued_packets.saturating_add(1);
-            let state = self
-                .senders
-                .get_mut(&index)
-                .ok_or(WriteError::UnknownStream)?;
-            state.queued_payload_bytes = state.queued_payload_bytes.saturating_add(payload_bytes);
-            Ok((index, payload_bytes, transport_estimate))
+            let index = self.admission_sender(mid, ssrc, policy.replace_queued)?;
+            let transport = self.measure_media(index, &media, media_layout, &mut cost)?;
+            self.fund_media(index, &cost)?;
+            Ok((index, transport))
         })();
-        match result {
-            Ok((index, payload_bytes, transport_estimate)) => {
-                if replace_queued {
-                    while self.pop_head(index).is_some() {}
-                }
-                let enqueued_at = self.queue_time_at(at);
-                self.queue_enqueued_time_sum = self
-                    .queue_enqueued_time_sum
-                    .saturating_add(enqueued_at.as_nanos());
-                let Some(state) = self.senders.get_mut(&index) else {
-                    return Err((WriteError::UnknownStream, media));
-                };
-                self.eligible.entry(index).or_insert(transport_estimate);
-                state.queue.push_back(QueuedMedia {
-                    enqueued_at,
-                    media,
-                    layout: media_layout,
-                    clock,
-                    scope,
-                    payload_bytes,
-                    transport_estimate,
-                });
-                self.refresh_pacer_queue(at);
-                Ok(())
-            }
-            Err(error) => Err((error, media)),
+        let (index, transport) = match result {
+            Ok(admitted) => admitted,
+            Err(error) => return Err((error, media)),
+        };
+        self.commit_media(
+            at,
+            index,
+            policy.replace_queued,
+            std::iter::once((media, policy, media_layout, transport)),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn admit_batch(
+        &mut self,
+        at: Instant,
+        mid: &str,
+        primary: Option<u32>,
+        mut writes: Vec<(RtpWrite, crate::BoundedRtp, MediaLayout, usize)>,
+    ) -> Result<(), WriteError> {
+        let replace = writes
+            .first()
+            .ok_or(WriteError::InvalidRtp)?
+            .1
+            .replace_queued;
+        let index = self.admission_sender(mid, primary, replace)?;
+        let mut cost = MediaCost::default();
+        for (packet, _, layout, transport) in &mut writes {
+            *transport = self.measure_media(index, packet, *layout, &mut cost)?;
         }
+        self.fund_media(index, &cost)?;
+        self.commit_media(at, index, replace, writes);
+        Ok(())
+    }
+
+    fn admission_sender(
+        &self,
+        mid: &str,
+        primary: Option<u32>,
+        replace: bool,
+    ) -> Result<u64, WriteError> {
+        if replace && self.pending.is_some() {
+            return Err(WriteError::WouldBlock);
+        }
+        self.active_sender(mid, primary)
+            .ok_or(WriteError::UnknownStream)
+    }
+
+    fn measure_media(
+        &self,
+        index: u64,
+        media: &RtpWrite,
+        media_layout: MediaLayout,
+        cost: &mut MediaCost,
+    ) -> Result<usize, WriteError> {
+        if media.sequence >= (1_u64 << 48) {
+            return Err(WriteError::IndexExhausted);
+        }
+        let state = self.senders.get(&index).ok_or(WriteError::UnknownStream)?;
+        if media.extensions.iter().enumerate().any(|(i, value)| {
+            value.value.len() > usize::from(u8::MAX)
+                || media
+                    .extensions
+                    .iter()
+                    .take(i)
+                    .any(|other| other.uri == value.uri)
+                || !state
+                    .facts
+                    .forwarded_extensions
+                    .iter()
+                    .any(|(_, uri)| uri.as_ref() == value.uri.as_ref())
+                    && !(state.facts.dependency_extension_id.is_some()
+                        && crate::negotiation::DEPENDENCY_URIS.contains(&value.uri.as_ref()))
+                    && !(state.facts.playout_extension_id.is_some()
+                        && value.uri.as_ref()
+                            == "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+                        && value.value.len() == 3)
+        }) {
+            return Err(WriteError::InvalidRtp);
+        }
+        let layout = layout::PacketLayout::original(state, media, media_layout.emit_mid)
+            .ok_or(WriteError::InvalidRtp)?;
+        let payload = media.payload.len();
+        let transport = payload
+            .saturating_add(RTP_TRANSPORT_ALLOWANCE)
+            .saturating_add(
+                media
+                    .extensions
+                    .iter()
+                    .map(|value| value.value.len().saturating_add(2))
+                    .sum::<usize>(),
+            );
+        if layout.bytes > usize::from(u16::MAX) || transport > usize::from(u16::MAX) {
+            return Err(WriteError::InvalidRtp);
+        }
+        cost.packets += 1;
+        cost.payload = cost.payload.saturating_add(payload);
+        cost.transport = cost.transport.saturating_add(transport);
+        cost.extensions = cost
+            .extensions
+            .saturating_add(runtime::extension_bytes(media));
+        cost.workspace = cost.workspace.max(layout.bytes);
+        Ok(transport)
+    }
+
+    fn fund_media(&mut self, index: u64, cost: &MediaCost) -> Result<(), WriteError> {
+        self.offered_bytes = self.offered_bytes.saturating_add(cost.payload as u64);
+        // Keep the incumbent funded until all newcomer writes fit together.
+        if cost.payload
+            > self
+                .max_payload_bytes
+                .saturating_sub(self.queued_payload_bytes)
+            || cost.transport
+                > MAX_PACED_TRANSPORT_BYTES.saturating_sub(self.queued_transport_bytes)
+            || !self.reserve_media(index, cost.packets, cost.extensions, cost.workspace)
+        {
+            return Err(WriteError::WouldBlock);
+        }
+        Ok(())
+    }
+
+    fn commit_media(
+        &mut self,
+        at: Instant,
+        index: u64,
+        replace: bool,
+        writes: impl IntoIterator<Item = (RtpWrite, crate::BoundedRtp, MediaLayout, usize)>,
+    ) {
+        if replace {
+            while self.pop_head(index).is_some() {}
+        }
+        let enqueued_at = self.queue_time_at(at);
+        #[allow(
+            clippy::expect_used,
+            reason = "fund_media reserved this sender synchronously"
+        )]
+        let state = self.senders.get_mut(&index).expect("reserved sender");
+        for (media, policy, layout, transport_estimate) in writes {
+            let payload_bytes = media.payload.len();
+            self.queued_payload_bytes += payload_bytes;
+            self.queued_transport_bytes += transport_estimate;
+            self.queued_packets += 1;
+            state.queued_payload_bytes += payload_bytes;
+            self.queue_enqueued_time_sum = self
+                .queue_enqueued_time_sum
+                .saturating_add(enqueued_at.as_nanos());
+            self.eligible.entry(index).or_insert(transport_estimate);
+            state.queue.push_back(QueuedMedia {
+                enqueued_at,
+                media,
+                layout,
+                clock: policy.clock,
+                scope: policy.scope,
+                payload_bytes,
+                transport_estimate,
+            });
+        }
+        self.refresh_pacer_queue(at);
     }
 
     pub(crate) fn set_desired_bitrate(&mut self, bitrate: Option<MediaPayloadBitrate>) {
@@ -2903,6 +2969,69 @@ mod tests {
             start,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn unfunded_replacement_batch_leaves_the_incumbent_queued() {
+        use std::num::NonZeroU128;
+        let start = Instant::now();
+        let mut egress = audio_egress(start);
+        let old = crate::MediaScope::new(NonZeroU128::MIN);
+        let next = crate::MediaScope::new(NonZeroU128::new(2).unwrap());
+        let write = |sequence, bytes, scope, replace_queued| {
+            (
+                RtpWrite {
+                    sequence,
+                    timestamp: 0,
+                    marker: false,
+                    payload: vec![0; bytes].into(),
+                    extensions: Vec::new(),
+                },
+                crate::BoundedRtp {
+                    max_wire_bytes: usize::MAX,
+                    max_primary_wire_bytes: None,
+                    clock: None,
+                    scope: Some(scope),
+                    replace_queued,
+                },
+                MediaLayout::STANDARD,
+                0,
+            )
+        };
+        let (packet, policy, layout, _) = write(1, 256, old, false);
+        egress
+            .admit_with_policy(start, "audio", None, packet, policy, layout)
+            .unwrap();
+        let before = egress.runtime_bytes;
+        assert_eq!(
+            egress.admit_batch(
+                start,
+                "audio",
+                None,
+                vec![write(2, 256, next, true), write(3, 768, next, false)]
+            ),
+            Err(WriteError::WouldBlock)
+        );
+        assert_eq!(egress.runtime_bytes, before);
+        let queue = &egress.senders[&1].queue;
+        assert_eq!(queue.len(), 1);
+        assert_eq!((queue[0].media.sequence, queue[0].scope), (1, Some(old)));
+        egress
+            .admit_batch(
+                start,
+                "audio",
+                None,
+                vec![write(2, 256, next, true), write(3, 256, next, false)],
+            )
+            .unwrap();
+        let queue = &egress.senders[&1].queue;
+        assert_eq!(
+            queue
+                .iter()
+                .map(|packet| (packet.media.sequence, packet.scope))
+                .collect::<Vec<_>>(),
+            [(2, Some(next)), (3, Some(next))]
+        );
     }
 
     #[test]

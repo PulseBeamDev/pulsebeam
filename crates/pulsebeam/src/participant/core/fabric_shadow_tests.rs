@@ -366,12 +366,26 @@ fn endpoint_pair_at(
         .enable_h264(kind == str0m::media::MediaKind::Video && video_profile.is_none())
         .enable_vp8(video_profile == Some(Profile::Vp8))
         .enable_vp9(video_profile == Some(Profile::Vp9))
-        .enable_av1(video_profile == Some(Profile::Av1))
+        .enable_av1(video_profile == Some(Profile::Av1) && !native)
         .set_rtp_mode(rtp_mode);
     if video_profile == Some(Profile::H264) {
         config
             .codec_config()
             .add_h264(96.into(), Some(97.into()), true, 0x42e01f);
+    }
+    if native && video_profile == Some(Profile::Av1) {
+        use str0m::{
+            format::{Codec, FormatParams},
+            media::Frequency,
+        };
+        config.codec_config().add_config(
+            45.into(),
+            Some(46.into()),
+            Codec::Av1,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams::parse_line("level-idx=5;profile=0;tier=0"),
+        );
     }
     let capabilities = video_profile
         .filter(|profile| *profile != Profile::H264)
@@ -407,7 +421,9 @@ fn endpoint_pair_at(
             }
         });
     if kind == str0m::media::MediaKind::Video
-        && (direction == str0m::media::Direction::RecvOnly || video_profile == Some(Profile::H264))
+        && (direction == str0m::media::Direction::RecvOnly
+            || video_profile == Some(Profile::H264)
+            || native && matches!(video_profile, Some(Profile::Vp9 | Profile::Av1)))
     {
         use pulsebeam_core::dd;
         config = config.set_extension(
@@ -445,6 +461,14 @@ fn endpoint_pair_at(
         })
     });
     let (offer, pending) = changes.apply().unwrap();
+    let capabilities = if native && matches!(video_profile, Some(Profile::Vp9 | Profile::Av1)) {
+        Some(
+            crate::control::rtp::transport_capabilities(&crate::control::rtp::capabilities())
+                .unwrap(),
+        )
+    } else {
+        capabilities
+    };
     let (mut accepted, answer, mut resources) =
         crate::control::Negotiator::new(vec![LocalCandidate::Udp(local)])
             .create_answer(
@@ -3845,6 +3869,18 @@ fn write_direct_video(
     sequence: u32,
     raw: Option<&[u8]>,
 ) {
+    write_direct_fragment(tx, mid, pt, sequence, (sequence * 900, true), raw, 3);
+}
+
+fn write_direct_fragment(
+    tx: &mut Pair,
+    mid: str0m::media::Mid,
+    pt: u8,
+    sequence: u32,
+    (timestamp, marker): (u32, bool),
+    raw: Option<&[u8]>,
+    payload_bytes: usize,
+) {
     let mut ext = str0m::rtp::ExtensionValues::default();
     if let Some(raw) = raw {
         ext.user_values
@@ -3852,6 +3888,8 @@ fn write_direct_video(
                 raw.iter().copied().collect(),
             ));
     }
+    let mut payload = vec![0xff, 0x00, sequence.to_le_bytes()[0]];
+    payload.resize(payload_bytes, 0x45);
     tx.peer
         .direct_api()
         .stream_tx_by_mid(mid, None)
@@ -3860,11 +3898,11 @@ fn write_direct_video(
             str0m::rtp::RtpWrite::new(
                 pt.into(),
                 u64::from(sequence).into(),
-                sequence * 900,
+                timestamp,
                 tx.clock.monotonic.into(),
-                [0xff, 0x00, sequence.to_le_bytes()[0]].to_vec(),
+                payload,
             )
-            .marker(true)
+            .marker(marker)
             .ext_vals(ext),
         );
 }
@@ -3878,6 +3916,14 @@ async fn publish_direct_video(
     raw: Option<&[u8]>,
 ) {
     write_direct_video(tx, mid, pt, sequence, raw);
+    flush_direct_video(tx, path, sequence).await;
+}
+
+async fn flush_direct_video(
+    tx: &mut Pair,
+    path: &mut crate::shard::core::DirectRtpFixture,
+    sequence: u32,
+) {
     for _ in 0..20 {
         let (sender, mut sink) = path.origin.with_sink();
         tx.step_with_sink(sender, None, &mut sink);
@@ -4076,6 +4122,329 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         assert_eq!(actual, if sequence == 101 { &[] } else { ssrcs });
         if sequence == 100 {
             path.set_receivers(&[Some(2)]);
+        }
+    }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn native_selected_video_requires_a_complete_entry_on_the_exact_match() {
+    use crate::participant::core::native_data::tests::frame_for;
+    use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
+    use pulsebeam_core::{
+        dd::{
+            DecodeTargetIndication::{NotPresent, Switch},
+            DependencyDescriptor, DependencyDescriptorReader, DependencyDescriptorWriter,
+            FrameDependencyTemplate, RawDependencyDescriptor, RenderResolution,
+            TemplateDependencyStructure,
+        },
+        fabric::Profile,
+    };
+    use pulsebeam_proto::state as wire;
+    use str0m::media::{Direction, MediaKind};
+
+    for (profile, mime) in [(Profile::Vp9, "video/vp9"), (Profile::Av1, "video/av1")] {
+        let pair = |direction| {
+            endpoint_pair_at(
+                MediaKind::Video,
+                direction,
+                true,
+                None,
+                true,
+                Some(profile),
+                [
+                    "127.0.0.1:6000".parse().unwrap(),
+                    "127.0.0.1:5000".parse().unwrap(),
+                ],
+            )
+            .0
+        };
+        let (mut tx, mut sender, _, _, tx_pt, _) = pair(Direction::SendOnly);
+        let (mut rx, mut receiver, _, _, rx_pt, _) = pair(Direction::RecvOnly);
+        let caps = crate::control::rtp::capabilities();
+        let format = caps
+            .codecs
+            .iter()
+            .filter_map(|cap| cap.format.as_ref())
+            .find(|format| format.mime_type == mime)
+            .unwrap();
+        let configure = |config: &mut ConnectionConfig, now| {
+            crate::control::rtp::initialize(&mut config.rtc.connection, &caps).unwrap();
+            fabric_native_control_with_capabilities(
+                config,
+                native_data::unix_now(),
+                now,
+                Some(caps.clone()),
+            )
+        };
+        let mut tx_control = configure(&mut sender, tx.clock.monotonic);
+        let mut rx_control = configure(&mut receiver, rx.clock.monotonic);
+        let mut origin = DirectRtpOrigin::new(sender);
+        tx.connect(origin.with_sink().0);
+        let tx_mid = str0m::media::Mid::from("seltx");
+        let tx_ssrc = 905;
+        tx.peer.direct_api().declare_media(tx_mid, MediaKind::Video);
+        tx.peer
+            .direct_api()
+            .declare_stream_tx(tx_ssrc.into(), None, tx_mid, None);
+        let mid = Mid::from("selected");
+        let rx_mid = str0m::media::Mid::from(mid.as_str());
+        let (rx_ssrc, repair) = (907, 908);
+        rx.peer.direct_api().declare_media(rx_mid, MediaKind::Video);
+        rx.peer
+            .direct_api()
+            .expect_stream_rx(rx_ssrc.into(), Some(repair.into()), rx_mid, None);
+        let rx_rtx = receiver.rtc.session.senders[0]
+            .codec
+            .retransmission_payload_type
+            .unwrap();
+        let binding = |mid: String, ssrc, receiving: bool| wire::TrackBinding {
+            transport: Some(wire::track_binding::Transport::Rtp(wire::RtpParameters {
+                extmap_allow_mixed: Some(true),
+                mid,
+                codec: Some(wire::RtpCodecParameters {
+                    payload_type: Some(u32::from(if receiving { rx_pt } else { tx_pt })),
+                    rtx_payload_type: receiving.then_some(u32::from(rx_rtx)),
+                    format: Some(format.clone()),
+                    feedback: if receiving {
+                        vec![
+                            wire::RtcpFeedback::TransportCc.as_str().into(),
+                            wire::RtcpFeedback::Nack.as_str().into(),
+                        ]
+                    } else {
+                        vec![wire::RtcpFeedback::TransportCc.as_str().into()]
+                    },
+                }),
+                encodings: vec![wire::RtpEncodingParameters {
+                    ssrc: Some(ssrc),
+                    rtx_ssrc: receiving.then_some(repair),
+                    scalability_mode: (!receiving)
+                        .then(|| wire::RtpScalabilityMode::L2t1.as_str().into()),
+                    ..Default::default()
+                }],
+                rtcp: Some(wire::RtcpParameters {
+                    cname: "selected-rtc".into(),
+                    reduced_size: false,
+                }),
+                header_extensions: [
+                    (4, wire::RtpHeaderExtensionType::RtpHeaderExtensionMid),
+                    (
+                        3,
+                        wire::RtpHeaderExtensionType::RtpHeaderExtensionTransportCcDraft01,
+                    ),
+                    (
+                        13,
+                        wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor,
+                    ),
+                ]
+                .into_iter()
+                .map(|(id, ext)| wire::RtpHeaderExtensionParameters {
+                    id,
+                    uri: ext.as_str().into(),
+                })
+                .collect(),
+            })),
+        };
+        let settings = Some(wire::ResourceSettings {
+            enabled: Some(true),
+            receive: None,
+        });
+        let desired = |spec| frame_for(1, 1, wire::desired_state::Value::Present(Box::new(spec)));
+        tx_control
+            .apply_input(&desired(wire::ResourceSpec {
+                settings,
+                declaration: Some(wire::resource_spec::Declaration::Publication(
+                    wire::PublicationSpec {
+                        track_id: "selected".into(),
+                        kind: Some(wire::publication_spec::Kind::Video(
+                            wire::VideoPublication {
+                                binding: Some(binding(tx_mid.to_string(), tx_ssrc, false)),
+                            },
+                        )),
+                    },
+                )),
+            }))
+            .unwrap();
+        tx_control.service(|_| None).unwrap();
+        {
+            let (owner, mut sink) = origin.with_sink();
+            owner.begin_native_control_turn(tx.clock.monotonic, &mut sink);
+        }
+        let source = origin.take_publication().expect("Native video publication");
+        let publication = source.id();
+        assert!(source.as_video().unwrap().guarantees_video_dd);
+        let mut path = DirectRtpFixture::new(origin, receiver, publication);
+        path.origin
+            .with_sink()
+            .0
+            .native_rtp_demand(publication, true);
+        rx.connect(path.receiver());
+        rx_control
+            .observe_participant(wire::Participant {
+                participant_id: source.meta().origin.as_str().into(),
+                room_id: source.meta().room.room.as_str().into(),
+            })
+            .unwrap();
+        rx_control.observe_candidate(&source).unwrap();
+        let receiver_spec = wire::ResourceSpec {
+            settings: Some(wire::ResourceSettings {
+                enabled: Some(true),
+                receive: Some(wire::resource_settings::Receive::Video(
+                    wire::VideoReceiveOptions {
+                        max_height: Some(180),
+                        ..Default::default()
+                    },
+                )),
+            }),
+            declaration: Some(wire::resource_spec::Declaration::Subscription(
+                wire::SubscriptionSpec {
+                    publication_id: publication.as_str(),
+                    kind: wire::TrackKind::Video as i32,
+                    source_room: source.meta().room.room.as_str().into(),
+                    binding: Some(binding(mid.as_str().into(), rx_ssrc, true)),
+                },
+            )),
+        };
+        rx_control.apply_input(&desired(receiver_spec)).unwrap();
+        rx_control.service(|_| Some(&source)).unwrap();
+        let mut sink = MockParticipantSink::new();
+        path.receiver()
+            .begin_native_control_turn(rx.clock.monotonic, &mut sink);
+        assert_eq!(sink.owned_subscriptions, [(1, publication, true)]);
+        path.set_receivers(&[Some(1)]);
+        path.drive_fabric();
+        assert_eq!(
+            path.receiver()
+                .take_direct_install_reports()
+                .next()
+                .unwrap()
+                .state,
+            crate::fabric::InstallState::Installed
+        );
+
+        let base = FrameDependencyTemplate {
+            dtis: [Switch, Switch].into_iter().collect(),
+            ..Default::default()
+        };
+        let high = FrameDependencyTemplate {
+            spatial_id: 1,
+            dtis: [NotPresent, Switch].into_iter().collect(),
+            frame_diffs: [1].into_iter().collect(),
+            ..Default::default()
+        };
+        let structure = TemplateDependencyStructure {
+            decode_target_count: 2,
+            templates: [base.clone(), high.clone()].into_iter().collect(),
+            resolutions: [(320, 180), (640, 360)]
+                .map(|(width, height)| RenderResolution { width, height })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let mut writer = DependencyDescriptorWriter::new();
+        // Warm the real allocator over its measured DD window before accepting a picture.
+        for picture in 0..21_u32 {
+            let refused = picture < 19;
+            let cutoff = picture == 20;
+            let first = 100 + picture * 3;
+            tx.clock.monotonic += Duration::from_millis(90);
+            path.receiver()
+                .media_egress
+                .get_mut(&mid)
+                .unwrap()
+                .leg
+                .set_wire_budget(if refused { 128 } else { 1200 });
+            for (index, (template, start, end, marker)) in [
+                (base.clone(), true, false, false),
+                (base.clone(), false, true, false),
+                (high.clone(), true, true, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let seq = first + u32::try_from(index).unwrap();
+                let dd = DependencyDescriptor {
+                    start_of_frame: start,
+                    end_of_frame: end,
+                    template_id: u8::from(marker),
+                    frame_number: u16::try_from(first).unwrap() + u16::from(marker),
+                    attached_structure: (index == 0).then(|| Box::new(structure.clone())),
+                    frame_dependencies: template,
+                    ..Default::default()
+                };
+                let mut raw = [0; pulsebeam_core::dd::MAX_DD_LEN];
+                let len = writer.write(&dd, &mut raw).unwrap();
+                write_direct_fragment(
+                    &mut tx,
+                    tx_mid,
+                    tx_pt,
+                    seq,
+                    (first * 900, marker),
+                    Some(&raw[..len]),
+                    if refused && index == 1 { 160 } else { 3 },
+                );
+                flush_direct_video(&mut tx, &mut path, seq).await;
+                path.drive_fabric();
+                rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
+                let (owner, mut sink) = path.origin.with_sink();
+                owner.poll_slow(tx.clock.monotonic, &mut sink);
+                path.receiver()
+                    .update_downstream_allocations(rx.clock.monotonic);
+                if picture >= 18 {
+                    assert_eq!(
+                        path.receiver().direct_selected_target(
+                            mid,
+                            publication,
+                            crate::route::fabric::RtpSourceEncoding {
+                                primary: tx_ssrc.into(),
+                                payload_type: tx_pt.into(),
+                                rid: None
+                            }
+                        ),
+                        Some(0)
+                    );
+                }
+                path.receiver().drain_direct_rtp(rx.clock.monotonic);
+                if refused || !cutoff && index < 2 {
+                    assert_eq!(
+                        path.receiver().media_egress[&mid].leg.projected_epoch(),
+                        None
+                    );
+                    assert!(path.handoff().is_none());
+                }
+            }
+            if refused {
+                continue;
+            }
+            let mut descriptors = DependencyDescriptorReader::new();
+            for fragment in 0..2 {
+                let handoff = (0..24)
+                    .find_map(|_| {
+                        rx.step(path.receiver(), None);
+                        path.handoff()
+                    })
+                    .expect("complete selected picture reached RTC");
+                if cutoff {
+                    path.prove_scoped_tcp_cutoff(handoff, Some(1));
+                    break;
+                }
+                submit_direct_video(&mut rx, &mut path, handoff);
+                let packet = rx.received.pop().unwrap();
+                assert_eq!(
+                    packet.payload.as_ref(),
+                    [0xff, 0, first.to_le_bytes()[0] + fragment]
+                );
+                assert_eq!(packet.header.marker, fragment == 1);
+                let raw = packet
+                    .header
+                    .ext_vals
+                    .user_values
+                    .get::<RawDependencyDescriptor>()
+                    .unwrap();
+                let dd = descriptors.read(&raw.0).unwrap();
+                assert_eq!(dd.start_of_frame, fragment == 0);
+                assert_eq!(dd.end_of_frame, fragment == 1);
+                assert_eq!(descriptors.active_decode_targets(), 1);
+            }
         }
     }
 }

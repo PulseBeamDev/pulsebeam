@@ -2391,6 +2391,7 @@ impl ShardExecution {
                 grant,
                 source,
                 emission,
+                selected_encoding,
                 ..
             } => {
                 let Some(fabric) = self.runtime.fabric.as_ref() else {
@@ -2404,6 +2405,7 @@ impl ShardExecution {
                         fabric,
                         source,
                         *emission,
+                        *selected_encoding,
                         grant.clone(),
                         &self.fabric_wakes,
                     )
@@ -2813,12 +2815,14 @@ impl ShardExecution {
             .registry
             .resolve_mut(publisher)
             .is_some_and(|owner| owner.is_whip());
-        let refresh =
-            if matches!(profile, Profile::H264 | Profile::Av1) || (whip && profile.is_video()) {
-                std::num::NonZeroU32::new(primary)
-            } else {
-                None
-            };
+        let refresh = if emission.selects_dd_encoding()
+            || matches!(profile, Profile::H264 | Profile::Av1)
+            || (whip && profile.is_video())
+        {
+            std::num::NonZeroU32::new(primary)
+        } else {
+            None
+        };
         if !self.fabric_io_authorized(publisher) {
             return None;
         }
@@ -2834,7 +2838,9 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        if (whip || profile == Profile::Opus)
+        if (whip
+            || profile == Profile::Opus
+            || matches!(profile, Profile::Vp9 | Profile::Av1) && emission.selects_dd_encoding())
             && let Some(owner) = self.registry.resolve_mut(publisher)
         {
             let channel = profile

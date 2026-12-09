@@ -117,7 +117,9 @@ pub(crate) fn capabilities() -> wire::RtpCapabilities {
                     wire::RtcpFeedback::NackPli.as_str().into(),
                 ],
                 rtx_supported: true,
-                scalability_modes: vec![],
+                scalability_modes: spatial_dd_modes()
+                    .map(|mode| mode.as_str().into())
+                    .collect(),
             },
         ],
         header_extensions: vec![
@@ -182,8 +184,16 @@ fn stock_av1_capability(packet_feedback: &str) -> wire::RtpCodecCapability {
             packet_feedback.into(),
         ],
         rtx_supported: true,
-        scalability_modes: vec![wire::RtpScalabilityMode::L1t1.as_str().into()],
+        scalability_modes: std::iter::once(wire::RtpScalabilityMode::L1t1)
+            .chain(spatial_dd_modes())
+            .map(|mode| mode.as_str().into())
+            .collect(),
     }
+}
+
+fn spatial_dd_modes() -> std::array::IntoIter<wire::RtpScalabilityMode, 2> {
+    use wire::RtpScalabilityMode::{L2t1, L3t1};
+    [L2t1, L3t1].into_iter()
 }
 
 fn av1_rfc8888_capabilities() -> wire::RtpCapabilities {

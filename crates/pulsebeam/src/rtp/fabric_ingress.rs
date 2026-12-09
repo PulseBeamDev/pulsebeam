@@ -164,8 +164,14 @@ impl RtpIngressShadow {
         } else {
             ExtensionForm::OneByte
         };
+        let profile = match binding.primary_codec.name.as_ref() {
+            "h264" => Profile::H264,
+            "vp9" => Profile::Vp9,
+            "av1" => Profile::Av1,
+            _ => return None,
+        };
         let mut ingress = Self::bind_whole(
-            Profile::H264,
+            profile,
             binding,
             form,
             &[ExtensionKind::DependencyDescriptor],
@@ -325,7 +331,12 @@ impl RtpIngressShadow {
 
     pub(crate) fn emission(&self) -> Option<crate::route::fabric::local::Emission> {
         let extensions: ArrayVec<_, 8> = self.selected.iter().map(|(_, kind)| *kind).collect();
-        crate::route::fabric::local::Emission::new(self.profile, &extensions)
+        let emission = crate::route::fabric::local::Emission::new(self.profile, &extensions)?;
+        if self.profile == Profile::Av1 && self.requires_descriptor {
+            emission.with_required_av1_dd()
+        } else {
+            Some(emission)
+        }
     }
 
     pub(crate) fn source_encoding(&self) -> Option<crate::route::fabric::RtpSourceEncoding> {

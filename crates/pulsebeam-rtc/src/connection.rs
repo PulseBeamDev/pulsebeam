@@ -614,6 +614,50 @@ impl RtcConnection {
         self.write_rtp_bounded_with_fid(at, mid, primary, packet, policy, fid)
     }
 
+    pub const MAX_RTP_ADMISSION_BATCH: usize = 64;
+
+    /// Admit one sender's ordered RTP writes together, or leave its queue unchanged.
+    /// The first write can replace the old queue; the batch must share one scope
+    /// owner. A successful admission does not guarantee contiguous transmission.
+    pub fn write_fabric_rtp_batch(
+        &mut self,
+        at: Instant,
+        mid: &str,
+        primary: Option<u32>,
+        packets: Vec<(RtpWrite, crate::BoundedRtp)>,
+        pair: Option<[u32; 2]>,
+    ) -> Result<(), WriteError> {
+        let at = self.time.observe(at);
+        let owner = packets
+            .first()
+            .and_then(|(_, policy)| policy.scope)
+            .ok_or(WriteError::InvalidRtp)?
+            .owner();
+        if packets.len() > Self::MAX_RTP_ADMISSION_BATCH {
+            return Err(WriteError::InvalidRtp);
+        }
+        let answer_budget = pair
+            .filter(|_| self.transport.direct_udp_rtp_epoch().is_some())
+            .map(|pair| AnswerFidBudget {
+                pair,
+                source_primary_plaintext_bytes: None,
+            });
+        let mut writes = Vec::with_capacity(packets.len());
+        let mut previous = None;
+        for (packet, policy) in packets {
+            if policy.scope.is_none_or(|scope| scope.owner() != owner)
+                || previous
+                    .is_some_and(|sequence| policy.replace_queued || packet.sequence <= sequence)
+            {
+                return Err(WriteError::InvalidRtp);
+            }
+            let layout = self.bounded_rtp_layout(mid, primary, &packet, policy, answer_budget)?;
+            previous = Some(packet.sequence);
+            writes.push((packet, policy, layout, 0));
+        }
+        self.egress.admit_batch(at, mid, primary, writes)
+    }
+
     /// Preserve negotiated extensions while allowing MID omission for an exact
     /// FID already known to the receiver on direct UDP. The caller must supply
     /// the matched protected primary size and the pair from the receive binding.
@@ -663,10 +707,27 @@ impl RtcConnection {
         answer_budget: Option<AnswerFidBudget>,
     ) -> Result<(), RejectedRtp> {
         let at = self.time.observe(at);
+        let layout = match self.bounded_rtp_layout(mid, primary, &packet, policy, answer_budget) {
+            Ok(layout) => layout,
+            Err(reason) => return Err(RejectedRtp { reason, packet }),
+        };
+        self.egress
+            .admit_with_policy(at, mid, primary, packet, policy, layout)
+            .map_err(|(reason, packet)| RejectedRtp { reason, packet })
+    }
+
+    fn bounded_rtp_layout(
+        &self,
+        mid: &str,
+        primary: Option<u32>,
+        packet: &RtpWrite,
+        policy: crate::BoundedRtp,
+        answer_budget: Option<AnswerFidBudget>,
+    ) -> Result<MediaLayout, WriteError> {
         let check_size = |emit_mid| {
             let (original, repair) = self
                 .egress
-                .plaintext_rtp_sizes(mid, primary, &packet, emit_mid)?;
+                .plaintext_rtp_sizes(mid, primary, packet, emit_mid)?;
             if answer_budget
                 .and_then(|budget| budget.source_primary_plaintext_bytes)
                 .is_some_and(|limit| original > limit)
@@ -693,52 +754,43 @@ impl RtcConnection {
             }
             Ok(())
         };
-        let layout = (|| {
-            self.check_writable()?;
-            if self.transport.state() != TransportState::Connected {
+        self.check_writable()?;
+        if self.transport.state() != TransportState::Connected {
+            return Err(WriteError::InvalidState);
+        }
+        let path = if let Some(budget) = answer_budget {
+            if self.egress.fid(
+                mid,
+                primary,
+                budget.source_primary_plaintext_bytes.is_some(),
+            ) != Some(budget.pair)
+                || self.egress.progress(mid, primary).is_none()
+            {
                 return Err(WriteError::InvalidState);
             }
-            let path = if let Some(budget) = answer_budget {
-                if self.egress.fid(
-                    mid,
-                    primary,
-                    budget.source_primary_plaintext_bytes.is_some(),
-                ) != Some(budget.pair)
-                    || self.egress.progress(mid, primary).is_none()
-                {
-                    return Err(WriteError::InvalidState);
-                }
-                Some(
-                    self.transport
-                        .direct_udp_rtp_epoch()
-                        .ok_or(WriteError::InvalidState)?,
-                )
-            } else if policy.scope.is_some() {
-                Some(
-                    self.transport
-                        .authenticated_rtp_epoch()
-                        .ok_or(WriteError::InvalidState)?,
-                )
-            } else {
-                None
-            };
-            let emit_mid = match check_size(true) {
-                Ok(()) => true,
-                Err(WriteError::RtpTooLarge) if answer_budget.is_some() => {
-                    check_size(false)?;
-                    false
-                }
-                Err(reason) => return Err(reason),
-            };
-            Ok(MediaLayout { emit_mid, path })
-        })();
-        let layout = match layout {
-            Ok(layout) => layout,
-            Err(reason) => return Err(RejectedRtp { reason, packet }),
+            Some(
+                self.transport
+                    .direct_udp_rtp_epoch()
+                    .ok_or(WriteError::InvalidState)?,
+            )
+        } else if policy.scope.is_some() {
+            Some(
+                self.transport
+                    .authenticated_rtp_epoch()
+                    .ok_or(WriteError::InvalidState)?,
+            )
+        } else {
+            None
         };
-        self.egress
-            .admit_with_policy(at, mid, primary, packet, policy, layout)
-            .map_err(|(reason, packet)| RejectedRtp { reason, packet })
+        let emit_mid = match check_size(true) {
+            Ok(()) => true,
+            Err(WriteError::RtpTooLarge) if answer_budget.is_some() => {
+                check_size(false)?;
+                false
+            }
+            Err(reason) => return Err(reason),
+        };
+        Ok(MediaLayout { emit_mid, path })
     }
 
     fn check_writable(&self) -> Result<(), WriteError> {
@@ -2008,6 +2060,92 @@ mod tests {
         let fresh = fixture.receive_video_wire_packet();
         assert_eq!((fresh.ssrc, fresh.sequence_number), (primary, 2_000));
         assert!(fresh.ext_vals.mid.is_none() && fresh.wire_bytes <= 1_216);
+    }
+
+    #[test]
+    fn scoped_batch_tail_refusal_preserves_the_incumbent() {
+        let mut fixture = PeerFixture::connected_with_media_limit(150);
+        let mid = fixture.sender_mid.clone();
+        let incumbent = crate::BoundedRtp {
+            max_wire_bytes: 1_216,
+            max_primary_wire_bytes: None,
+            clock: None,
+            scope: Some(crate::MediaScope::new(std::num::NonZeroU128::MIN)),
+            replace_queued: false,
+        };
+        let successor = crate::BoundedRtp {
+            scope: Some(crate::MediaScope::new(std::num::NonZeroU128::MAX)),
+            ..incumbent
+        };
+        let replacement = |tail| {
+            vec![
+                (
+                    sample(200, 50, 48_000),
+                    crate::BoundedRtp {
+                        replace_queued: true,
+                        ..successor
+                    },
+                ),
+                (sample(201, tail, 48_000), successor),
+            ]
+        };
+        fixture
+            .connection
+            .write_rtp_bounded(fixture.at(), &mid, None, sample(100, 40, 48_000), incumbent)
+            .unwrap();
+        let incumbent_bytes = fixture.connection.stats().connection.queued_media_bytes;
+        for (tail, error) in [
+            (1_216, WriteError::RtpTooLarge),
+            (61, WriteError::WouldBlock),
+        ] {
+            assert_eq!(
+                fixture.connection.write_fabric_rtp_batch(
+                    fixture.at(),
+                    &mid,
+                    None,
+                    replacement(tail),
+                    None
+                ),
+                Err(error)
+            );
+            assert_eq!(
+                fixture.connection.stats().connection.queued_media_bytes,
+                incumbent_bytes
+            );
+        }
+        fixture.drive_for(Duration::from_millis(250));
+        assert_eq!(
+            fixture
+                .connection
+                .rtp_egress_progress(&mid, None)
+                .unwrap()
+                .0,
+            Some(100)
+        );
+        assert_eq!(fixture.connection.stats().senders[0].transmitted_packets, 1);
+
+        fixture
+            .connection
+            .write_rtp_bounded(fixture.at(), &mid, None, sample(101, 40, 48_000), incumbent)
+            .unwrap();
+        fixture
+            .connection
+            .write_fabric_rtp_batch(fixture.at(), &mid, None, replacement(60), None)
+            .unwrap();
+        assert_eq!(
+            fixture.connection.stats().connection.queued_media_bytes,
+            110 + 2 * (incumbent_bytes - 40)
+        );
+        fixture.drive_for(Duration::from_millis(250));
+        assert_eq!(
+            fixture
+                .connection
+                .rtp_egress_progress(&mid, None)
+                .unwrap()
+                .0,
+            Some(201)
+        );
+        assert_eq!(fixture.connection.stats().senders[0].transmitted_packets, 3);
     }
 
     #[test]

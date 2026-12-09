@@ -646,13 +646,21 @@ impl VideoAllocator {
         mid: Mid,
         track: TrackHandle,
     ) -> Option<(crate::track::SourceEncoding, u8)> {
+        let source = self.tracks.get(track)?.id();
+        self.selected_source(mid, source)
+    }
+
+    pub(crate) fn selected_source(
+        &self,
+        mid: Mid,
+        publication: PublicationKey,
+    ) -> Option<(crate::track::SourceEncoding, u8)> {
         let slot = self
             .slots
             .values()
             .find(|slot| slot.mid == mid && !slot.paused)?;
         let selected = slot.target()?;
-        (self.track_handles.get(&selected.meta.id) == Some(&track))
-            .then_some((selected.encoding, slot.fabric_target))
+        (selected.meta.id == publication).then_some((selected.encoding, slot.fabric_target))
     }
 
     pub(crate) fn wan_allowed_targets(&self, track: TrackHandle, now: Instant) -> Option<u32> {
@@ -666,6 +674,18 @@ impl VideoAllocator {
         selected: bool,
         active: bool,
     ) -> bool {
+        self.tracks.get(track).is_some_and(|source| {
+            self.allows_source_encoding(mid, (source.id(), encoding, target), selected, active)
+        })
+    }
+
+    pub(crate) fn allows_source_encoding(
+        &self,
+        mid: Mid,
+        (source, encoding, target): (PublicationKey, Option<RtpSourceEncoding>, u8),
+        selected: bool,
+        active: bool,
+    ) -> bool {
         let Some((_, slot)) = self
             .slots
             .iter()
@@ -676,9 +696,9 @@ impl VideoAllocator {
         if slot.fabric_gate == FabricGate::AwaitAllocation {
             return false;
         }
-        let matches = |(publication, source): StreamId| {
-            self.track_handles.get(&publication) == Some(&track)
-                && encoding.is_none_or(|encoding| source.matches(encoding.primary, encoding.rid))
+        let matches = |(publication, layer): StreamId| {
+            publication == source
+                && encoding.is_none_or(|encoding| layer.matches(encoding.primary, encoding.rid))
         };
         (selected
             && target == slot.fabric_target
@@ -698,6 +718,18 @@ impl VideoAllocator {
         (track, encoding): (TrackHandle, Option<RtpSourceEncoding>),
         target: u8,
     ) {
+        if let Some(source) = self.tracks.get(track) {
+            self.note_source_admission(mid, source.id(), encoding, target);
+        }
+    }
+
+    pub(crate) fn note_source_admission(
+        &mut self,
+        mid: Mid,
+        source: PublicationKey,
+        encoding: Option<RtpSourceEncoding>,
+        target: u8,
+    ) {
         let Some((_, slot)) = self
             .slots
             .iter_mut()
@@ -706,7 +738,7 @@ impl VideoAllocator {
             return;
         };
         let Some(layer) = slot.target().filter(|layer| {
-            self.track_handles.get(&layer.meta.id) == Some(&track)
+            layer.meta.id == source
                 && encoding
                     .is_none_or(|encoding| layer.encoding.matches(encoding.primary, encoding.rid))
         }) else {
