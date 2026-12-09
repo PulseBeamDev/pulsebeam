@@ -71,7 +71,8 @@ fn binding(mid: &str, primary: u32) -> RtpBinding {
 #[test]
 fn typed_udp_bootstrap_nominates_and_repairs_protected_rtp() {
     use crate::{
-        Event, NetworkInput, Output, TransmitKind, TransmitTarget, UdpRtpBootstrap, UdpRtpRole,
+        CONTROL_MID, Event, NetworkInput, Output, RtpWrite, TransmitKind, TransmitTarget,
+        UdpRtpBootstrap, UdpRtpControl, UdpRtpRole,
     };
     use std::time::Duration;
 
@@ -90,24 +91,54 @@ fn typed_udp_bootstrap_nominates_and_repairs_protected_rtp() {
     let b_params = b.parameters().clone();
     let capabilities = ccfb_capabilities();
     let start = Instant::now();
+    let control = UdpRtpControl {
+        client: [10, 11],
+        edge: [12, 13],
+        payload_type: 110,
+        repair_payload_type: 111,
+        mid_extension_id: 1,
+    };
     let mut client = a
-        .connect(b_params, UdpRtpRole::Client, capabilities.clone(), start)
+        .connect_with_control(
+            b_params,
+            UdpRtpRole::Client,
+            capabilities.clone(),
+            control,
+            start,
+        )
         .unwrap();
     let mut edge = b
-        .connect(a_params, UdpRtpRole::Edge, capabilities.clone(), start)
+        .connect_with_control(
+            a_params,
+            UdpRtpRole::Edge,
+            capabilities.clone(),
+            control,
+            start,
+        )
         .unwrap();
+    assert_eq!(
+        edge.update_rtp(RtpConfigurationPatch {
+            remove_encodings: [control.client[0]].into(),
+            ..Default::default()
+        }),
+        Err(RtpConfigurationError::Invalid)
+    );
+    assert_eq!(
+        edge.set_rtp_encoding_active(control.edge[0], false),
+        Err(RtpConfigurationError::Invalid)
+    );
     let mut video = binding("video", 100);
     video.codec.parameters = capabilities.codecs[0].parameters.clone();
     video.extensions.retain(|ext| ext.uri != TWCC_EXTENSION);
     client
-        .configure_rtp(RtpConfiguration {
-            inbound: Vec::new(),
+        .update_rtp(RtpConfigurationPatch {
             outbound: vec![video.clone()],
+            ..Default::default()
         })
         .unwrap();
-    edge.configure_rtp(RtpConfiguration {
+    edge.update_rtp(RtpConfigurationPatch {
         inbound: vec![video],
-        outbound: Vec::new(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -121,11 +152,14 @@ fn typed_udp_bootstrap_nominates_and_repairs_protected_rtp() {
     let mut originals = 0_u8;
     let mut repaired = false;
     let mut received = Vec::new();
+    let control_payloads: [&[u8]; 2] = [&[0x08, 0x01], &[0x08, 0x02]];
+    let mut control_sent = [false; 2];
+    let mut control_received = [false; 2];
     for tick in 0..1_000_u64 {
         let now = start
             .checked_add(Duration::from_millis(tick.saturating_mul(10)))
             .unwrap();
-        for outbound in [true, false] {
+        for (direction, outbound) in [true, false].into_iter().enumerate() {
             let (from, to) = if outbound {
                 (&mut client, &mut edge)
             } else {
@@ -159,22 +193,48 @@ fn typed_udp_bootstrap_nominates_and_repairs_protected_rtp() {
                         )
                         .unwrap();
                     }
+                    Output::Event(Event::Rtp { mid, packet, .. })
+                        if mid.as_ref() == CONTROL_MID =>
+                    {
+                        assert_eq!(
+                            packet.header.ssrc,
+                            [control.edge[0], control.client[0]][direction]
+                        );
+                        assert_eq!(packet.header.payload_type, control.payload_type);
+                        assert_eq!(packet.payload.as_ref(), control_payloads[direction]);
+                        control_received[direction] = true;
+                    }
                     Output::Event(Event::Rtp { mid, packet, .. }) => {
                         assert!(!outbound);
                         assert_eq!(mid.as_ref(), "video");
                         assert_eq!(packet.header.ssrc, 100);
                         assert!(packet.payload.iter().all(|&byte| byte == 0x55));
                         received.push(packet.payload.len());
-                        if received.len() == 3 {
-                            assert!(repaired);
-                            assert_eq!(received, [20, 22, 21]);
-                            return;
-                        }
                     }
                     Output::Event(Event::DataChannel(_)) => panic!("typed connection started SCTP"),
                     Output::Event(_) => (),
                     Output::Idle { .. } => break,
                     output => panic!("unexpected typed connection output: {output:?}"),
+                }
+            }
+        }
+        if received.len() == 3 && control_received == [true; 2] {
+            assert!(repaired);
+            assert_eq!(received, [20, 22, 21]);
+            return;
+        }
+        for (direction, writer) in [&mut edge, &mut client].into_iter().enumerate() {
+            if !control_sent[direction] {
+                let packet = RtpWrite {
+                    sequence: 1,
+                    timestamp: 90_000,
+                    marker: true,
+                    payload: control_payloads[direction].to_vec().into(),
+                    extensions: Vec::new(),
+                };
+                match writer.write_rtp(now, CONTROL_MID, packet) {
+                    Ok(()) => control_sent[direction] = true,
+                    Err(error) => assert_eq!(error.reason, crate::WriteError::InvalidState),
                 }
             }
         }

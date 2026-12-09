@@ -168,6 +168,7 @@ impl NegotiatedSessionFacts {
                                 crate::CodecProfile::Vp9 { .. } => "vp9",
                                 crate::CodecProfile::H264 { .. } => "h264",
                                 crate::CodecProfile::Av1 { .. } => "av1",
+                                crate::CodecProfile::Control => crate::rtp_config::CONTROL_CODEC,
                             }
                             .into(),
                             clock_rate: codec.clock_rate,

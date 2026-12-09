@@ -4039,16 +4039,17 @@ impl ControllerActor {
     > {
         use pulsebeam_core::auth::grants::{Action, TrackKind};
         use pulsebeam_rtc::MediaKind;
-        let kind_for = |kind| match kind {
-            MediaKind::Audio => TrackKind::Audio,
-            MediaKind::Video => TrackKind::Video,
-        };
         if !sources.iter().all(|(kind, source)| {
+            let kind = match kind {
+                MediaKind::Audio => TrackKind::Audio,
+                MediaKind::Video => TrackKind::Video,
+                MediaKind::Control => return false,
+            };
             lease.permissions().allows_at_room(
                 Action::Subscribe,
                 source.room.as_str(),
                 Some(source.participant.as_str()),
-                Some(kind_for(kind)),
+                Some(kind),
                 Some(source.track.as_str()),
             )
         }) {
@@ -4063,6 +4064,7 @@ impl ControllerActor {
             let track_kind = match kind {
                 MediaKind::Audio => crate::entity::TrackKind::Audio,
                 MediaKind::Video => crate::entity::TrackKind::Video,
+                MediaKind::Control => return Err(NegotiatorError::InvalidResources.into()),
             };
             let publication = self
                 .lifecycle

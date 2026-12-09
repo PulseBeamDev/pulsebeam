@@ -5,9 +5,12 @@ use str0m::crypto::{Fingerprint, dtls::DtlsCert};
 
 use crate::{
     AcceptError, ConnectionConfig, ConnectionEntropy, ConnectionLimits, LocalCandidate,
-    LocalIceCredentials, RtcConnection, RtpCapabilities,
+    LocalIceCredentials, MediaKind, PacketFeedbackKind, RtcConnection, RtcpParameters, RtpBinding,
+    RtpCapabilities, RtpCodec, RtpCodecCapability, RtpCodecParameters, RtpConfigurationPatch,
+    RtpEncoding, RtpExtensionMapping,
     connection::EntropyConsumer,
     negotiation,
+    rtp_config::{CONTROL_CODEC, MID_EXTENSION},
     transport::{self, DtlsRole, TransportConfig},
 };
 
@@ -25,6 +28,48 @@ pub enum UdpRtpRole {
     Client,
     /// Controlled ICE-Lite, passive DTLS.
     Edge,
+}
+
+pub const CONTROL_MID: &str = "control";
+
+/// The agreed bidirectional control binding. Both ends install the same facts
+/// with opposite directions. Each pair is primary SSRC followed by RTX SSRC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UdpRtpControl {
+    pub client: [u32; 2],
+    pub edge: [u32; 2],
+    pub payload_type: u8,
+    pub repair_payload_type: u8,
+    pub mid_extension_id: u8,
+}
+
+impl UdpRtpControl {
+    fn binding(self, [primary, repair]: [u32; 2], parameters: RtpCodecParameters) -> RtpBinding {
+        RtpBinding {
+            mid: CONTROL_MID.to_owned(),
+            kind: MediaKind::Control,
+            extmap_allow_mixed: None,
+            codec: RtpCodec {
+                payload_type: self.payload_type,
+                parameters,
+                repair_payload_type: Some(self.repair_payload_type),
+            },
+            rtcp: RtcpParameters {
+                cname: format!("control-{primary}"),
+                reduced_size: false,
+            },
+            extensions: vec![RtpExtensionMapping {
+                id: self.mid_extension_id,
+                uri: MID_EXTENSION.to_owned(),
+            }],
+            encodings: vec![RtpEncoding {
+                primary,
+                repair: Some(repair),
+                rid: None,
+                active: true,
+            }],
+        }
+    }
 }
 
 /// One ICE/DTLS attempt. Exchange its transport facts over authenticated
@@ -69,6 +114,61 @@ impl UdpRtpBootstrap {
 
     pub const fn parameters(&self) -> &UdpRtpParameters {
         &self.parameters
+    }
+
+    /// Start typed RTP with the control binding installed before any packet I/O.
+    pub fn connect_with_control(
+        self,
+        peer: UdpRtpParameters,
+        role: UdpRtpRole,
+        mut capabilities: RtpCapabilities,
+        control: UdpRtpControl,
+        at: Instant,
+    ) -> Result<RtcConnection, AcceptError> {
+        if capabilities.feedback != PacketFeedbackKind::Rfc8888
+            || !(96..=127).contains(&control.payload_type)
+            || !(96..=127).contains(&control.repair_payload_type)
+            || control.payload_type == control.repair_payload_type
+            || control.mid_extension_id == 0
+        {
+            return Err(AcceptError::InvalidConfiguration);
+        }
+        let [client_primary, client_repair] = control.client;
+        let [edge_primary, edge_repair] = control.edge;
+        let mut ssrcs = [client_primary, client_repair, edge_primary, edge_repair];
+        ssrcs.sort_unstable();
+        if ssrcs.first() == Some(&0)
+            || ssrcs
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if a == b))
+        {
+            return Err(AcceptError::InvalidConfiguration);
+        }
+        let parameters = RtpCodecParameters {
+            name: CONTROL_CODEC.to_owned(),
+            clock_rate: 90_000,
+            channels: None,
+            fmtp: Default::default(),
+            feedback: ["ack ccfb".to_owned(), "nack".to_owned()].into(),
+        };
+        capabilities.codecs.push(RtpCodecCapability {
+            parameters: parameters.clone(),
+            repair: true,
+        });
+        capabilities.extensions.insert(MID_EXTENSION.to_owned());
+        let (rx, tx) = match role {
+            UdpRtpRole::Client => (control.edge, control.client),
+            UdpRtpRole::Edge => (control.client, control.edge),
+        };
+        let mut connection = self.connect(peer, role, capabilities, at)?;
+        connection
+            .update_rtp(RtpConfigurationPatch {
+                inbound: vec![control.binding(rx, parameters.clone())],
+                outbound: vec![control.binding(tx, parameters)],
+                ..Default::default()
+            })
+            .map_err(|_| AcceptError::InvalidConfiguration)?;
+        Ok(connection)
     }
 
     pub fn connect(

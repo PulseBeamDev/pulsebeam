@@ -9,6 +9,7 @@ use usage::{Usage, UsageChanges};
 
 use crate::{MediaKind, PacketFeedbackKind};
 
+pub(crate) const CONTROL_CODEC: &str = "pulsebeam-control";
 pub const MID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 pub const RID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 pub const REPAIRED_RID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
@@ -27,9 +28,15 @@ pub struct RtpCodecParameters {
 impl RtpCodecParameters {
     /// Format facts after validating the clock, channels and codec parameters.
     pub fn profile(&self) -> Option<crate::CodecProfile> {
-        use crate::CodecProfile;
         validate_codec(self).ok()?;
-        if self.name.eq_ignore_ascii_case("opus") {
+        self.validated_profile()
+    }
+
+    fn validated_profile(&self) -> Option<crate::CodecProfile> {
+        use crate::CodecProfile;
+        if self.name.eq_ignore_ascii_case(CONTROL_CODEC) {
+            Some(CodecProfile::Control)
+        } else if self.name.eq_ignore_ascii_case("opus") {
             Some(CodecProfile::Opus)
         } else if self.name.eq_ignore_ascii_case("vp8") {
             Some(CodecProfile::Vp8)
@@ -670,6 +677,16 @@ impl RtpConfigurationState {
     ) -> Result<RtpConfigurationUpdate, RtpConfigurationError> {
         use RtpConfigurationError as Error;
         let caps = self.capabilities.as_ref().ok_or(Error::CapabilityState)?;
+        if self.initialized
+            && changes.iter().any(|(key, record)| {
+                [self.records.get(key), record.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|record| record.binding.kind == MediaKind::Control)
+            })
+        {
+            return Err(Error::Invalid);
+        }
         let removed = changes.keys().filter_map(|key| self.records.get(key));
         let removed_bytes = removed
             .clone()
@@ -945,6 +962,9 @@ impl RtpConfigurationState {
         if encoding.active == active {
             return Ok(None);
         }
+        if record.binding.kind == MediaKind::Control {
+            return Err(Error::Invalid);
+        }
         let was_active = record
             .binding
             .encodings
@@ -1123,6 +1143,14 @@ fn validate_binding(
         return Err(Error::Invalid);
     }
     validate_codec(&binding.codec.parameters)?;
+    let profile = binding
+        .codec
+        .parameters
+        .validated_profile()
+        .ok_or(Error::Unsupported)?;
+    if profile.kind() != binding.kind {
+        return Err(Error::Invalid);
+    }
     if !caps.codecs.iter().any(|supported| {
         let admitted = &supported.parameters;
         let requested = &binding.codec.parameters;
@@ -1131,11 +1159,6 @@ fn validate_binding(
             && (binding.codec.repair_payload_type.is_none() || supported.repair)
     }) {
         return Err(Error::Unsupported);
-    }
-    if binding.codec.parameters.name.eq_ignore_ascii_case("opus")
-        != (binding.kind == MediaKind::Audio)
-    {
-        return Err(Error::Invalid);
     }
     for (payload, repair) in [
         (Some(binding.codec.payload_type), false),
@@ -1256,6 +1279,13 @@ fn validate_codec(codec: &RtpCodecParameters) -> Result<(), RtpConfigurationErro
         return Err(RtpConfigurationError::Invalid);
     }
     let supported = match name.as_str() {
+        CONTROL_CODEC => {
+            codec.clock_rate == 90_000
+                && codec.channels.is_none()
+                && codec.fmtp.is_empty()
+                && !codec.feedback.contains("nack pli")
+                && !codec.feedback.contains("ccm fir")
+        }
         "opus" => codec.clock_rate == 48000 && codec.channels == Some(2),
         "vp8" => codec.clock_rate == 90000 && codec.channels.is_none() && codec.fmtp.is_empty(),
         "vp9" => {

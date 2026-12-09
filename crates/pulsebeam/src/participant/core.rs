@@ -703,6 +703,7 @@ impl Connection {
                         });
                 }
                 MediaKind::Video => self.downstream.video.bind_sdp_slot(media.mid, publication),
+                MediaKind::Control => (),
             }
         }
     }
@@ -2584,6 +2585,7 @@ impl Connection {
         let kind = match sender.kind {
             MediaKind::Audio => TrackKind::Audio,
             MediaKind::Video => TrackKind::Video,
+            MediaKind::Control => return false,
         };
         if !self
             .upstream
@@ -2596,22 +2598,19 @@ impl Connection {
                     track_id: sender.track_id,
                 };
                 let format = sender.codec.and_then(crate::control::sdp::codec_format);
-                match sender.kind {
-                    MediaKind::Audio => {
-                        let mut track = track::new_audio(mid, meta);
-                        if let Track::Audio(audio) = &mut track.1 {
-                            audio.format = format;
-                        }
-                        track
+                if kind == TrackKind::Audio {
+                    let mut track = track::new_audio(mid, meta);
+                    if let Track::Audio(audio) = &mut track.1 {
+                        audio.format = format;
                     }
-                    MediaKind::Video => {
-                        let mut track =
-                            track::new_video(mid, meta, self.transport.incoming_layers(mid));
-                        if let Track::Video(video) = &mut track.1 {
-                            video.format = format;
-                        }
-                        track
+                    track
+                } else {
+                    let mut track =
+                        track::new_video(mid, meta, self.transport.incoming_layers(mid));
+                    if let Track::Video(video) = &mut track.1 {
+                        video.format = format;
                     }
+                    track
                 }
             })
         {

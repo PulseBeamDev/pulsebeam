@@ -7,6 +7,18 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub const MAX_UDP_CANDIDATES: usize = 16;
 
+/// HTTPS answer facts for the agreed control RTP profile. The role pairs
+/// contain the primary and repair SSRC, in that order.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlBinding {
+    pub client: [u32; 2],
+    pub edge: [u32; 2],
+    pub payload_type: u8,
+    pub repair_payload_type: u8,
+    pub mid_extension_id: u8,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssociationRole {

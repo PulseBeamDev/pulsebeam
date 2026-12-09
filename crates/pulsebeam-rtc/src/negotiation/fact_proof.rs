@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, reason = "proof assertions and bounded fixtures")]
 
 use super::*;
-use crate::{CodecInfo, CodecProfile, MediaKind, UnknownExtensionPolicy};
+use crate::{CodecInfo, CodecProfile, UnknownExtensionPolicy};
 
 const SEND: u8 = 1;
 const RECEIVE: u8 = 2;
@@ -40,6 +40,21 @@ enum Layout {
     Distinct,
     PrimaryPtAlias,
     MidIdMismatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MediaKind {
+    Audio,
+    Video,
+}
+
+impl MediaKind {
+    const fn rtc(self) -> crate::MediaKind {
+        match self {
+            Self::Audio => crate::MediaKind::Audio,
+            Self::Video => crate::MediaKind::Video,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -372,7 +387,7 @@ fn check_bundle(bundle: [Section; 2], layout: Layout, policy: UnknownExtensionPo
             let sender = senders.next().unwrap();
             assert_eq!(
                 (sender.receiver_index, sender.mid.as_ref(), sender.kind),
-                (index, mid, section.kind)
+                (index, mid, section.kind.rtc())
             );
             assert_eq!(Some(sender.codec), codec);
             assert_eq!(sender.id, SenderId::new(identities).unwrap());
@@ -392,7 +407,7 @@ fn check_bundle(bundle: [Section; 2], layout: Layout, policy: UnknownExtensionPo
             let inbound = receivers.next().unwrap();
             assert_eq!(
                 (inbound.sender_index, inbound.mid.as_ref(), inbound.kind),
-                (index, mid, section.kind)
+                (index, mid, section.kind.rtc())
             );
             assert!(inbound.codecs.iter().copied().eq(codec));
             assert_eq!(

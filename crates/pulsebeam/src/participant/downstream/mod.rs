@@ -242,6 +242,7 @@ impl Downstream {
             MediaKind::Audio => {
                 self.audio.add_slot(slot);
             }
+            MediaKind::Control => return,
         }
         self.dirty_allocation = true;
     }
@@ -250,6 +251,7 @@ impl Downstream {
         match kind {
             MediaKind::Video => self.video.has_slot(mid),
             MediaKind::Audio => self.audio.has_slot(mid),
+            MediaKind::Control => false,
         }
     }
 
@@ -257,6 +259,7 @@ impl Downstream {
         match kind {
             MediaKind::Video => self.video.receiver_index(mid),
             MediaKind::Audio => self.audio.receiver_index(mid),
+            MediaKind::Control => None,
         }
     }
 

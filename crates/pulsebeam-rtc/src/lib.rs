@@ -32,7 +32,7 @@ mod network_tests;
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
-pub use bootstrap::{UdpRtpBootstrap, UdpRtpParameters, UdpRtpRole};
+pub use bootstrap::{CONTROL_MID, UdpRtpBootstrap, UdpRtpControl, UdpRtpParameters, UdpRtpRole};
 pub use connection::{AcceptedConnection, RtcConnection, RtpDataChannel, RtpDataPacket};
 pub use id::DataChannelId;
 pub use io::*;

@@ -316,7 +316,7 @@ impl Connection {
                     Some(MediaKind::Video) => {
                         crate::participant::downstream::DownstreamVideo::owned_slot_bytes()
                     }
-                    None => 0,
+                    Some(MediaKind::Control) | None => 0,
                 }
                 .saturating_mul(12),
             )

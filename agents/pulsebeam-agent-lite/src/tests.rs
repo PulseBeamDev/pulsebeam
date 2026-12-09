@@ -61,19 +61,78 @@ fn connect_consumes_edge_facts_and_requires_rfc8888() {
         limits: Default::default(),
     };
     let at = Instant::now();
+    let control = ControlBinding {
+        client: [10, 11],
+        edge: [12, 13],
+        payload_type: 114,
+        repair_payload_type: 115,
+        mid_extension_id: 1,
+    };
     let client = attempt();
     let reflected = serde_json::from_value(serde_json::to_value(client.offer()).unwrap()).unwrap();
     assert!(matches!(
-        client.connect(reflected, capabilities(PacketFeedbackKind::Rfc8888), at),
+        client.connect(
+            reflected,
+            control,
+            capabilities(PacketFeedbackKind::Rfc8888),
+            at
+        ),
         Err(BootstrapError::UnexpectedRole)
     ));
 
     let edge = || serde_json::from_value(edge_facts()).unwrap();
     assert!(matches!(
-        attempt().connect(edge(), capabilities(PacketFeedbackKind::TransportWide), at),
+        attempt().connect(
+            edge(),
+            control,
+            capabilities(PacketFeedbackKind::TransportWide),
+            at
+        ),
         Err(BootstrapError::UnsupportedFeedback)
     ));
-    let _: RtcConnection = attempt()
-        .connect(edge(), capabilities(PacketFeedbackKind::Rfc8888), at)
+    for invalid in [
+        ControlBinding {
+            mid_extension_id: 0,
+            ..control
+        },
+        ControlBinding {
+            client: [0, 11],
+            ..control
+        },
+        ControlBinding {
+            edge: [12, 10],
+            ..control
+        },
+        ControlBinding {
+            repair_payload_type: 114,
+            ..control
+        },
+        ControlBinding {
+            payload_type: 65,
+            ..control
+        },
+    ] {
+        assert!(
+            attempt()
+                .connect(
+                    edge(),
+                    invalid,
+                    capabilities(PacketFeedbackKind::Rfc8888),
+                    at
+                )
+                .is_err()
+        );
+    }
+    let rtc = attempt()
+        .connect(
+            edge(),
+            control,
+            capabilities(PacketFeedbackKind::Rfc8888),
+            at,
+        )
         .unwrap();
+    let config = rtc.rtp_configuration().unwrap();
+    assert_eq!(config.outbound[0].encodings[0].primary, control.client[0]);
+    assert_eq!(config.inbound[0].encodings[0].primary, control.edge[0]);
+    assert_eq!(config.inbound[0].codec.payload_type, control.payload_type);
 }

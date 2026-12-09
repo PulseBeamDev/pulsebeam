@@ -6,10 +6,12 @@
 
 use std::{net::SocketAddr, time::Instant};
 
-use pulsebeam_proto::native_lite::{AssociationRole, InvalidAssociationFacts, UdpAssociation};
+use pulsebeam_proto::native_lite::{
+    AssociationRole, ControlBinding, InvalidAssociationFacts, UdpAssociation,
+};
 use pulsebeam_rtc::{
     AcceptError, ConnectionEntropy, ConnectionLimits, LocalIceCredentials, PacketFeedbackKind,
-    RtcConnection, RtpCapabilities, UdpRtpBootstrap, UdpRtpParameters, UdpRtpRole,
+    RtcConnection, RtpCapabilities, UdpRtpBootstrap, UdpRtpControl, UdpRtpParameters, UdpRtpRole,
 };
 
 /// One client attempt, with fresh ICE credentials and DTLS identity. For a
@@ -45,11 +47,11 @@ impl ClientAttempt {
     }
 
     /// Consume the attempt and start full controlling ICE and active DTLS-SRTP.
-    /// Capabilities come from the caller's agreed RTP configuration, not from
-    /// the transport facts. This creates no media or control binding.
+    /// Install control from the HTTPS answer; media slots are allocated later.
     pub fn connect(
         self,
         answer: UdpAssociation,
+        control: ControlBinding,
         capabilities: RtpCapabilities,
         at: Instant,
     ) -> Result<RtcConnection, BootstrapError> {
@@ -65,9 +67,19 @@ impl ClientAttempt {
             candidates,
             fingerprint,
         };
-        Ok(self
-            .bootstrap
-            .connect(peer, UdpRtpRole::Client, capabilities, at)?)
+        Ok(self.bootstrap.connect_with_control(
+            peer,
+            UdpRtpRole::Client,
+            capabilities,
+            UdpRtpControl {
+                client: control.client,
+                edge: control.edge,
+                payload_type: control.payload_type,
+                repair_payload_type: control.repair_payload_type,
+                mid_extension_id: control.mid_extension_id,
+            },
+            at,
+        )?)
     }
 }
 
