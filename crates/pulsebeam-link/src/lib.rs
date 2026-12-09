@@ -35,6 +35,9 @@ mod lifecycle {
 use lifecycle::{Fence, Ordering, Shared};
 
 const QUEUE_CAPACITY: NonZeroUsize = const { NonZeroUsize::new(1024).unwrap() };
+// Local ports reserve one entry for Receiver::readable's prefetch.
+const LOCAL_RING_SIZE: NonZeroUsize =
+    const { NonZeroUsize::new(QUEUE_CAPACITY.get().saturating_sub(1)).unwrap() };
 const MAX_BINDINGS: usize = 65_536;
 const MAX_PORTS: usize = 256;
 
@@ -252,7 +255,7 @@ impl<P> LinkControl<P> {
             slot,
             generation,
         };
-        let (sender, receiver) = pulsebeam_queue::bounded(QUEUE_CAPACITY);
+        let (sender, receiver) = pulsebeam_queue::bounded(LOCAL_RING_SIZE);
         self.ports.insert(slot, sender);
         Ok((
             port,

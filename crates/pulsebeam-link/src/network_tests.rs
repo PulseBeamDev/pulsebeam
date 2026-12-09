@@ -632,7 +632,8 @@ fn one_authenticated_wire_copy_fans_out_and_feedback_ignores_local_overload_case
             .kind,
         SendErrorKind::TooLarge
     );
-    for _ in 0..1024 {
+    let capacity = LOCAL_RING_SIZE.get();
+    for _ in 0..capacity {
         local.try_send(Packet::Local, LinkTime(u64::MAX)).unwrap();
     }
     tx.try_send(Packet::Wire(Arc::from([1u8, 2, 3])), LinkTime(u64::MAX))
@@ -650,7 +651,7 @@ fn one_authenticated_wire_copy_fans_out_and_feedback_ignores_local_overload_case
     assert_eq!(batch[0].received_at.wall, Some(SystemTime::UNIX_EPOCH));
     assert!(matches!(&batch[0].packet, Packet::Wire(bytes) if bytes.as_ref() == [1, 2, 3]));
     batch.clear();
-    assert_eq!(rx1.try_recv_batch(&mut batch, 1024), 1024);
+    assert_eq!(rx1.try_recv_batch(&mut batch, capacity), capacity);
 }
 
 #[test]

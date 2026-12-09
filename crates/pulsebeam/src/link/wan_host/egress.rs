@@ -33,7 +33,7 @@ pub(super) fn media_channels() -> (MediaSenders, MediaInbox, BudgetReader) {
         (protected, protected_rx),
         (live, live_rx),
         (repair, repair_rx),
-    ] = Class::ALL.map(|class| pulsebeam_queue::bounded(class.capacity()));
+    ] = Class::ALL.map(|class| pulsebeam_queue::bounded(class.inbox_ring_size()));
     let (budget, watch) = pulsebeam_runtime::sync::watch::channel(None);
     (
         Lanes([audio, protected, live, repair]),

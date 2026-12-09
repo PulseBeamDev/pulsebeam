@@ -28,12 +28,17 @@ impl Class {
         }
     }
 
-    pub(super) const fn capacity(self) -> NonZeroUsize {
+    // One entry in the lane's inbox budget belongs to the receiver prefetch.
+    pub(super) const fn inbox_ring_size(self) -> NonZeroUsize {
         match self {
-            Self::Audio => const { NonZeroUsize::new(48).unwrap() },
-            Self::Protected | Self::Live => const { NonZeroUsize::new(128).unwrap() },
-            Self::Repair => const { NonZeroUsize::new(16).unwrap() },
+            Self::Audio => const { NonZeroUsize::new(47).unwrap() },
+            Self::Protected | Self::Live => const { NonZeroUsize::new(127).unwrap() },
+            Self::Repair => const { NonZeroUsize::new(15).unwrap() },
         }
+    }
+
+    const fn capacity(self) -> usize {
+        self.inbox_ring_size().get().saturating_add(1)
     }
 }
 
@@ -113,7 +118,7 @@ impl<T> Default for Lane<T> {
 impl<T> Schedule<T> {
     pub(super) fn push(&mut self, class: Class, key: NonZeroU32, bytes: usize, item: T) -> bool {
         let lane = &mut self.lanes[class];
-        if lane.packets >= class.capacity().get() || !(1..=QUANTUM).contains(&bytes) {
+        if lane.packets >= class.capacity() || !(1..=QUANTUM).contains(&bytes) {
             return false;
         }
         let flow = lane.flows.entry(key).or_default();

@@ -83,7 +83,9 @@ fn saturation_returns_ownership_and_expiry_does_not_escape_work_budget() {
     let (mut links, ticks) = fixture();
     let (port, mut rx) = links.create_port().unwrap();
     let (_, tx) = bind(&mut links, port, 1);
-    for value in 0..QUEUE_CAPACITY.get() {
+    tx.try_send(0, LinkTime::from_nanos(10)).unwrap();
+    assert!(future::block_on(rx.readable()));
+    for value in 1..QUEUE_CAPACITY.get() {
         tx.try_send(value, LinkTime::from_nanos(10)).unwrap();
     }
     let error = tx
