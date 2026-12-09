@@ -1,7 +1,8 @@
 use super::*;
 use pulsebeam_proto::state::{
     ControlCatalogPage, ControlCatalogRecord, ControlCatalogRequest, ControlCatalogResult,
-    ControlLive, ControlPublication, Failure, FailureCode, Participant, ResourceSettings, Track,
+    ControlLive, ControlOwnershipResult, ControlPublication, Failure, FailureCode, Participant,
+    ResourceSettings, Track,
     control_catalog_page::{Complete, Progress},
     control_catalog_record::Value,
     control_catalog_result::Outcome as CatalogOutcome,
@@ -22,6 +23,49 @@ fn connected() -> LiteControl {
         .connect(1, BUDGET, NonZeroU64::new(1), at(0))
         .unwrap();
     control
+}
+
+#[test]
+fn ownership_retries_exact_request_and_fences_predecessor() {
+    let mut control = connected();
+    let reply = |request, successor| {
+        datagram::encode_ownership_result(&ControlOwnershipResult { request, successor }, BUDGET)
+            .unwrap()
+    };
+    let proof = SuccessorReceipt {
+        proof: vec![1, 9, 5],
+        expires_at_unix_seconds: 15,
+    };
+    let first = reply(1, Some(proof.clone()));
+    control.request_ownership(1, at(0)).unwrap();
+    assert!(control.receive(1, &first, at(0)).is_none());
+    let sent = offer(&mut control, 0);
+    let query = datagram::decode_ownership_request(&sent.payload, BUDGET).unwrap();
+    assert_eq!(query.request, 1);
+    control.request_ownership(1, at(100)).unwrap();
+    assert!(control.poll(at(100)).unwrap().is_none());
+    assert_eq!(sent.payload, offer(&mut control, 150).payload);
+    assert!(control.receive(1, &reply(2, None), at(150)).is_none());
+    let Some(Update::Ownership(Some(accepted))) = control.receive(1, &first, at(151)) else {
+        panic!("did not accept the exact proof");
+    };
+    assert_eq!(format!("{accepted:?}"), "SuccessorProof([REDACTED])");
+    assert_eq!(accepted.into_receipt(), proof);
+    assert!(control.receive(1, &first, at(152)).is_none());
+    control
+        .connect(2, BUDGET, NonZeroU64::new(1), at(153))
+        .unwrap();
+    assert_eq!(
+        control.request_ownership(1, at(154)),
+        Err(Error::Generation)
+    );
+    control.request_ownership(2, at(154)).unwrap();
+    assert_eq!(offer(&mut control, 154).generation, 2);
+    assert!(control.receive(1, &first, at(155)).is_none());
+    assert!(matches!(
+        control.receive(2, &reply(1, None), at(155)),
+        Some(Update::Ownership(None))
+    ));
 }
 
 fn intent(resource: u64, revision: u64) -> ControlIntent {

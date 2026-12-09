@@ -44,16 +44,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
     tx.connect_control(1)?;
     rx.connect_control(1)?;
-    let budget = datagram::MAX_CONTROL_BYTES;
-    let proof_query = wire::ControlOwnershipRequest { request: 1 };
-    let bytes = datagram::encode_ownership_request(&proof_query, budget)
-        .map_err(|error| anyhow!("encode Lite ownership query: {error:?}"))?;
-    tx.exchange_datagram(bytes, |payload| {
-        let result = datagram::decode_ownership_result(payload, budget).ok()?;
-        (result.request == proof_query.request).then_some(())
-    })
-    .await
-    .context("Lite ownership query did not answer")?;
+    tx.query_ownership().await?;
     let voice = Box::pin(attach_and_forward(&mut tx, &mut rx, false)).await?;
     let record = Box::pin(attach_and_forward(&mut tx, &mut rx, true)).await?;
     rx.catalog_contains(&voice.publication, &record.publication)
@@ -388,27 +379,39 @@ impl Peer {
         )?;
         self.await_result(intent.resource, intent.revision).await
     }
+    async fn query_ownership(&mut self) -> Result<()> {
+        self.control
+            .request_ownership(self.generation, self.control_time(Instant::now()))?;
+        self.await_update(|update| matches!(update, Update::Ownership(_)).then_some(()))
+            .await
+            .context("Lite ownership query did not answer")
+    }
 
     async fn await_result(&mut self, resource: u64, revision: u64) -> Result<wire::ControlResult> {
+        self.await_update(|update| match update {
+            Update::Resource(result)
+                if result.resource == resource && result.revision == revision =>
+            {
+                Some(result)
+            }
+            _ => None,
+        })
+        .await
+        .with_context(|| format!("timed out awaiting Lite resource {resource} revision {revision}"))
+    }
+
+    async fn await_update<T>(&mut self, mut observe: impl FnMut(Update) -> Option<T>) -> Result<T> {
         timeout(Duration::from_secs(4), async {
             loop {
-                if let Some(result) = self.drive(Instant::now(), |_, _, update| match update {
-                    Some(Update::Resource(result))
-                        if result.resource == resource && result.revision == revision =>
-                    {
-                        Some(result)
-                    }
-                    _ => None,
-                })? {
+                if let Some(result) =
+                    self.drive(Instant::now(), |_, _, update| update.and_then(&mut observe))?
+                {
                     return Ok(result);
                 }
                 sleep(Duration::from_millis(1)).await;
             }
         })
-        .await
-        .with_context(|| {
-            format!("timed out awaiting Lite resource {resource} revision {revision}")
-        })?
+        .await?
     }
 
     async fn replay_retired(

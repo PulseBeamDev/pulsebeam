@@ -4,17 +4,19 @@
 //! increasing generation, and supplies monotonic times on one clock. Offer each
 //! polled payload promptly on that generation only. Do not retain a second send
 //! queue of SDK control payloads: the current image is retried here if an offer
-//! is lost or refused. Ownership proofs and the HTTPS lifecycle are host-owned.
+//! is lost or refused. The host owns use and expiry of any returned HTTPS
+//! successor proof.
 
 mod catalog;
 
-use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64, time::Duration};
 
 use catalog::Query;
 pub use catalog::{CatalogProblem, CatalogSnapshot, CatalogView};
 use pulsebeam_proto::state::{
-    ControlIntent, ControlResult, LiteMediaIntent, LiteRtpInstance, control_intent::Action,
-    control_result::Outcome, datagram, validation::is_application_name,
+    ControlIntent, ControlOwnershipRequest, ControlResult, LiteMediaIntent, LiteRtpInstance,
+    SuccessorReceipt, control_intent::Action, control_result::Outcome, datagram,
+    validation::is_application_name,
 };
 
 /// Simultaneously active, reserved, or retiring resource lifetimes.
@@ -69,6 +71,21 @@ pub enum Update {
         room: String,
         problem: Option<CatalogProblem>,
     },
+    Ownership(Option<SuccessorProof>),
+}
+
+pub struct SuccessorProof(SuccessorReceipt);
+
+impl SuccessorProof {
+    pub fn into_receipt(self) -> SuccessorReceipt {
+        self.0
+    }
+}
+
+impl fmt::Debug for SuccessorProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SuccessorProof([REDACTED])")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +97,14 @@ pub struct LiteControl {
     catalog_scope: Option<NonZeroU64>,
     catalog_serial: u64,
     queries: BTreeMap<String, Query>,
+    ownership_serial: u64,
+    ownership: Option<OwnershipQuery>,
+}
+
+#[derive(Debug)]
+struct OwnershipQuery {
+    request: u64,
+    retry: Retry,
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +142,7 @@ impl LiteControl {
         self.generation = generation;
         self.budget = Some(max_rtp_payload.min(datagram::MAX_CONTROL_BYTES));
         self.catalog_serial = 0;
+        self.ownership_serial = 0;
         self.reset_catalog(catalog_scope, now);
         Ok(())
     }
@@ -130,6 +156,7 @@ impl LiteControl {
 
     fn detach(&mut self) {
         self.budget = None;
+        self.ownership = None;
         self.resources.retain(|_, resource| {
             resource.sent = None;
             !resource.retiring
@@ -280,6 +307,23 @@ impl LiteControl {
         self.queries.get(room).map(Query::snapshot)
     }
 
+    /// Request the proof for this exact installed association. Coalesce
+    /// refreshes while a request is outstanding; retries keep the exact ID.
+    pub fn request_ownership(&mut self, generation: u64, now: Duration) -> Result<(), Error> {
+        let budget = self.budget_for(generation).ok_or(Error::Generation)?;
+        if self.ownership.is_none() {
+            let request = next_serial(&mut self.ownership_serial)?;
+            let bytes =
+                datagram::encode_ownership_request(&ControlOwnershipRequest { request }, budget)
+                    .map_err(Error::Codec)?;
+            self.ownership = Some(OwnershipQuery {
+                request,
+                retry: Retry::new(bytes, now),
+            });
+        }
+        Ok(())
+    }
+
     /// Current earliest deadline, not a timer identity. Re-read after every
     /// mutation or poll; unrelated outstanding resource work does not gate it.
     pub fn next_deadline(&self) -> Option<Duration> {
@@ -309,6 +353,12 @@ impl LiteControl {
                 };
                 query.poll(&room, now, budget, &mut self.catalog_serial)?
             }
+            Target::Ownership => {
+                let Some(query) = &mut self.ownership else {
+                    return Ok(None);
+                };
+                query.retry.offer(now, RESOURCE_RECHECK)
+            }
         };
         Ok(Some(Transmission {
             generation: self.generation,
@@ -317,10 +367,18 @@ impl LiteControl {
     }
 
     /// Feed one payload only from the exact authenticated control binding.
-    /// `None` includes duplicates, old generations, and other message families
-    /// (such as ownership proofs). Invalid payloads do not mutate state.
+    /// `None` includes duplicates, old generations, and other message families.
+    /// Invalid payloads do not mutate state.
     pub fn receive(&mut self, generation: u64, payload: &[u8], now: Duration) -> Option<Update> {
         let budget = self.budget_for(generation)?;
+        if let Ok(result) = datagram::decode_ownership_result(payload, budget) {
+            let query = self.ownership.as_ref()?;
+            if query.request != result.request || query.retry.attempts == 0 {
+                return None;
+            }
+            self.ownership = None;
+            return Some(Update::Ownership(result.successor.map(SuccessorProof)));
+        }
         if let Ok(result) = datagram::decode_result(payload, budget) {
             let resource = self.resources.get_mut(&result.resource)?;
             let image = resource.sent.as_mut()?;
@@ -372,6 +430,11 @@ impl LiteControl {
                     .iter()
                     .filter_map(|(room, query)| Some((query.deadline()?, Target::Catalog(room)))),
             )
+            .chain(
+                self.ownership
+                    .as_ref()
+                    .and_then(|query| Some((query.retry.deadline?, Target::Ownership))),
+            )
             .min_by_key(|(at, _)| *at)
     }
 }
@@ -380,6 +443,7 @@ impl LiteControl {
 enum Target<'a> {
     Resource(u64),
     Catalog(&'a str),
+    Ownership,
 }
 
 impl Resource {
