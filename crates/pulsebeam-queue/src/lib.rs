@@ -47,19 +47,21 @@ impl<T> Sender<T> {
 /// driven concurrently. All receive operations require exclusive access.
 pub struct Receiver<T> {
     inner: tachyonix::Receiver<T>,
+    prefetched: Option<T>,
 }
 
 impl<T> Receiver<T> {
-    /// Returns the next value, Empty, or Closed after all producers are gone and
-    /// accepted values have drained.
+    /// Returns the next value, Empty, or Closed after closure and draining.
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        self.inner.try_recv()
+        self.prefetched
+            .take()
+            .map_or_else(|| self.inner.try_recv(), Ok)
     }
 
     /// Appends at most max values to out, returning the number appended.
     ///
     /// max == 0 does nothing. Reserve output storage beforehand to avoid caller
-    /// allocations. There is no internal batch or spillover buffer.
+    /// allocations. The queue allocates no storage for batching.
     pub fn try_recv_batch(&mut self, out: &mut Vec<T>, max: usize) -> usize {
         let mut received = 0;
         while received < max {
@@ -72,29 +74,44 @@ impl<T> Receiver<T> {
         received
     }
 
-    /// Waits for data without consuming it or freeing capacity.
+    /// Waits for data, moving at most one item from the ring into the receiver.
     ///
-    /// Safe to cancel and restart in select loops. Returns false only once
-    /// closed and drained, and remains immediately true while data is pending.
+    /// Prefetch frees a ring entry but preserves FIFO order. Safe to cancel and
+    /// restart in select loops: the prefetched item stays with the receiver and
+    /// keeps readiness true until received. Returns false only once closed and
+    /// drained.
     pub async fn readable(&mut self) -> bool {
-        self.inner.readable().await
+        if self.prefetched.is_none() {
+            self.prefetched = self.inner.recv().await.ok();
+        }
+        self.prefetched.is_some()
     }
 
     /// Receives the next value, or None once closed and drained.
     ///
     /// Cancelling a pending receive does not consume a value.
     pub async fn recv(&mut self) -> Option<T> {
-        self.inner.recv().await.ok()
+        match self.prefetched.take() {
+            Some(value) => Some(value),
+            None => self.inner.recv().await.ok(),
+        }
     }
 }
 
-/// Constructs a strictly bounded queue. No payload is copied or silently
-/// dropped. Capacity includes all accepted, not-yet-received values.
+/// Constructs a queue with `ring_size` entries and one receiver prefetch slot.
+/// Budget `ring_size + 1` accepted values, plus any value held by the caller
+/// after receiving.
 ///
-/// Like the backend, capacities larger than usize::MAX / 2 + 1 panic.
-pub fn bounded<T>(capacity: NonZeroUsize) -> (Sender<T>, Receiver<T>) {
-    let (sender, receiver) = tachyonix::channel(capacity.get());
-    (Sender { inner: sender }, Receiver { inner: receiver })
+/// Like the backend, ring sizes larger than `usize::MAX / 2 + 1` panic.
+pub fn bounded<T>(ring_size: NonZeroUsize) -> (Sender<T>, Receiver<T>) {
+    let (sender, receiver) = tachyonix::channel(ring_size.get());
+    (
+        Sender { inner: sender },
+        Receiver {
+            inner: receiver,
+            prefetched: None,
+        },
+    )
 }
 
 #[cfg(test)]

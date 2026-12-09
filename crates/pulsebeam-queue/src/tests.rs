@@ -27,32 +27,38 @@ impl Wake for WakeCount {
 }
 
 #[test]
-fn exact_capacity_readiness_ownership_batch_and_drain() {
-    // Non-power-of-two capacities exercise ring wrap as well as capacity one.
-    for capacity in [1, 2, 3, 1024] {
-        let (tx, mut rx) = bounded(NonZeroUsize::new(capacity).unwrap());
+fn ring_and_prefetch_capacity_preserve_fifo_through_batch_and_closure() {
+    // Non-power-of-two ring sizes exercise ring wrap as well as capacity one.
+    for ring_size in [1, 2, 3, 1024] {
+        let (tx, mut rx) = bounded(NonZeroUsize::new(ring_size).unwrap());
         for round in 0..3 {
-            for value in 0..capacity {
+            for value in 0..ring_size {
                 tx.try_send(Box::new(value)).unwrap();
             }
+            let extra = Box::new(ring_size);
+            let address = &*extra as *const usize;
+            let Err(TrySendError::Full(extra)) = tx.try_send(extra) else {
+                panic!("ring must be full before prefetch");
+            };
+            assert_eq!(address, &*extra as *const usize);
+            assert!(block_on(rx.readable()));
+            tx.try_send(extra).unwrap();
             for _ in 0..3 {
                 assert!(block_on(rx.readable()));
-                let rejected = Box::new(capacity);
-                let address = &*rejected as *const usize;
-                let Err(TrySendError::Full(rejected)) = tx.try_send(rejected) else {
-                    panic!("readiness must not free capacity");
-                };
-                assert_eq!(address, &*rejected as *const usize);
+                assert_eq!(
+                    tx.try_send(Box::new(ring_size + 1)),
+                    Err(TrySendError::Full(Box::new(ring_size + 1)))
+                );
             }
             let mut values = vec![Box::new(usize::MAX)];
             assert_eq!(rx.try_recv_batch(&mut values, 0), 0);
             assert_eq!(values.len(), 1);
             assert_eq!(rx.try_recv_batch(&mut values, 1), 1);
-            assert_eq!(rx.try_recv_batch(&mut values, capacity), capacity - 1);
+            assert_eq!(rx.try_recv_batch(&mut values, ring_size), ring_size);
             assert_eq!(
                 values,
                 std::iter::once(usize::MAX)
-                    .chain(0..capacity)
+                    .chain(0..=ring_size)
                     .map(Box::new)
                     .collect::<Vec<_>>()
             );
@@ -63,9 +69,15 @@ fn exact_capacity_readiness_ownership_batch_and_drain() {
         let clone = tx.clone();
         drop(tx);
         clone.try_send(Box::new(42)).unwrap();
+        assert!(block_on(rx.readable()));
+        clone.try_send(Box::new(43)).unwrap();
         drop(clone);
         assert!(block_on(rx.readable()));
         assert_eq!(rx.try_recv(), Ok(Box::new(42)));
+        assert!(block_on(rx.readable()));
+        // The ring is now empty and closed, but the slot still holds 43.
+        assert!(block_on(rx.readable()));
+        assert_eq!(rx.try_recv(), Ok(Box::new(43)));
         assert!(!block_on(rx.readable()));
         assert_eq!(block_on(rx.recv()), None);
         assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
@@ -103,15 +115,15 @@ fn cancelled_waits_replace_wakers_without_consuming_or_reordering() {
             Poll::Ready(true)
         );
     }
-    // Cancellation after readiness still cannot consume or release a slot.
-    assert_eq!(tx.try_send(8), Err(TrySendError::Full(8)));
+    // The completed readiness future left its item with the receiver, not in
+    // the ring or in the future. A later async receive must take it first.
+    tx.try_send(8).unwrap();
     assert_eq!(block_on(rx.recv()), Some(7));
+    assert_eq!(rx.try_recv(), Ok(8));
     {
         let mut receive = pin!(rx.recv());
         assert_eq!(block_on(poll_once(&mut receive)), None);
     }
-    tx.try_send(8).unwrap();
-    assert_eq!(rx.try_recv(), Ok(8));
     {
         let mut ready = pin!(rx.readable());
         assert!(
@@ -161,12 +173,13 @@ fn control_send_cancellation_space_and_receiver_drop() {
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
-    drop(rx.try_recv().unwrap());
+    assert!(block_on(rx.readable()));
     assert!(wakes.0.load(Ordering::Relaxed) > 0);
     assert!(matches!(
         send.as_mut().poll(&mut Context::from_waker(&waker)),
         Poll::Ready(Ok(()))
     ));
+    assert!(rx.try_recv().is_ok());
     assert!(rx.try_recv().is_ok());
     drop(send);
 
@@ -223,17 +236,18 @@ fn simultaneous_producers_keep_fifo_through_pauses_and_receiver_migration() {
         }
         drop(tx);
         barrier.wait();
-        // The same receiver is driven sequentially on two real workers, then
-        // returned to this worker. Tiny capacity repeatedly stalls producers.
+        // Transfer a receiver with a prefetched head at each worker boundary.
+        // Tiny capacity repeatedly stalls producers.
+        assert!(block_on(rx.readable()));
         let mut next = [0; PRODUCERS];
         for _ in 0..2 {
             (rx, next) = scope
                 .spawn(move || {
                     for _ in 0..ITEMS {
-                        assert!(block_on(rx.readable()));
                         let (producer, sequence) = rx.try_recv().unwrap();
                         assert_eq!(sequence, next[producer]);
                         next[producer] += 1;
+                        assert!(block_on(rx.readable()));
                     }
                     (rx, next)
                 })
