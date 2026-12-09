@@ -446,7 +446,21 @@ impl Drop for DataExecutor {
 
 impl DataExecutor {
     pub async fn new(config: ExecutionConfig, shutdown: CancellationToken) -> io::Result<Self> {
-        let shards = config.shard_count()?;
+        Self::with_additional_services(config, shutdown, 0).await
+    }
+
+    /// Reserve room for data services in addition to the configured socket
+    /// owners, including their possible co-residence on one worker.
+    pub async fn with_additional_services(
+        config: ExecutionConfig,
+        shutdown: CancellationToken,
+        additional_services: usize,
+    ) -> io::Result<Self> {
+        let service_capacity = config
+            .shard_count()?
+            .checked_add(additional_services)
+            .filter(|&count| count <= Semaphore::MAX_PERMITS)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "excess data services"))?;
         #[cfg(feature = "sim")]
         if !config.is_current_runtime() {
             return Err(io::Error::other(
@@ -474,7 +488,7 @@ impl DataExecutor {
         let cores = core_affinity::get_core_ids().unwrap_or_default();
         for index in 0..count {
             let (commands, incoming) = mpsc::channel(CONTROL_CAPACITY);
-            let slots = std::sync::Arc::new(Semaphore::new(shards));
+            let slots = std::sync::Arc::new(Semaphore::new(service_capacity));
             let (ready, started) = oneshot::channel();
             let stop = executor.shutdown.clone();
             let events = events.clone();

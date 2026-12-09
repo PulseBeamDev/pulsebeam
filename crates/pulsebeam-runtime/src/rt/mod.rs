@@ -4,6 +4,7 @@ mod config;
 mod endpoint_inbox;
 mod endpoint_retirement;
 mod endpoint_schedule;
+mod endpoint_wake;
 mod executor;
 mod managed;
 /// Affine service ownership across native worker handoffs.
@@ -23,6 +24,7 @@ pub use config::{ExecutionConfig, Profile};
 pub use endpoint_inbox::EndpointInbox;
 pub use endpoint_retirement::EndpointWrites;
 pub use endpoint_schedule::EndpointSchedule;
+pub use endpoint_wake::EndpointWakes;
 pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, ServiceSnapshot, WorkerSnapshot,
 };
