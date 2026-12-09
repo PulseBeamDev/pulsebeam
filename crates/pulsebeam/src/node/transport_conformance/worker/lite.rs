@@ -33,6 +33,16 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .build()?;
     let mut tx = Peer::join(&http, endpoint, "lite-opus-source", true).await?;
     let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
+    let budget = datagram::MAX_CONTROL_BYTES;
+    let proof_query = wire::ControlOwnershipRequest { request: 1 };
+    let bytes = datagram::encode_ownership_request(&proof_query, budget)
+        .map_err(|error| anyhow!("encode Lite ownership query: {error:?}"))?;
+    tx.exchange_datagram(bytes, |payload| {
+        let result = datagram::decode_ownership_result(payload, budget).ok()?;
+        (result.request == proof_query.request).then_some(())
+    })
+    .await
+    .context("Lite ownership query did not answer")?;
     let profile = tx.profile(Direction::ClientToEdge)?;
     let source = instance("voice", 42);
     tx.install(Direction::ClientToEdge, profile, &source)?;
@@ -259,8 +269,27 @@ impl Peer {
             ),
             None => datagram::encode_intent(intent, budget),
         }
-        .map_err(|error| anyhow!("encode Lite intent: {error:?}"))?
-        .into();
+        .map_err(|error| anyhow!("encode Lite intent: {error:?}"))?;
+        self.exchange_datagram(bytes, |payload| {
+            let result = datagram::decode_result(payload, budget).ok()?;
+            ((result.resource, result.revision) == (intent.resource, intent.revision))
+                .then_some(result)
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "timed out awaiting Lite resource {} revision {}",
+                intent.resource, intent.revision
+            )
+        })
+    }
+
+    async fn exchange_datagram<T>(
+        &mut self,
+        bytes: Vec<u8>,
+        mut decode: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Result<T> {
+        let bytes = bytes.into();
         timeout(Duration::from_secs(4), async {
             let mut retry = Instant::now();
             loop {
@@ -274,23 +303,14 @@ impl Peer {
                     retry = now + Duration::from_millis(25);
                 }
                 if let Some(result) = self.drive(now, |session, event| {
-                    let payload = session.control.receive_payload(&event)?;
-                    let result = datagram::decode_result(payload, budget).ok()?;
-                    ((result.resource, result.revision) == (intent.resource, intent.revision))
-                        .then_some(result)
+                    decode(session.control.receive_payload(&event)?)
                 })? {
                     return Ok(result);
                 }
                 sleep(Duration::from_millis(1)).await;
             }
         })
-        .await
-        .with_context(|| {
-            format!(
-                "timed out awaiting Lite resource {} revision {}",
-                intent.resource, intent.revision
-            )
-        })?
+        .await?
     }
 
     fn drive<T>(
