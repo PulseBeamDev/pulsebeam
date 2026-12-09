@@ -1,0 +1,311 @@
+use std::num::NonZeroU64;
+
+use super::*;
+use crate::control::native::ExecutionCompletion;
+use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackId, TrackKind};
+use crate::participant::policy::{PublicationExecution, ResourceObservation};
+use crate::track::{DataLane, TrackMeta};
+use wire::{control_intent::Action, control_result::Outcome};
+
+const NOW: u64 = 100;
+
+fn present(resource: u64, revision: u64, name: &str, enabled: bool) -> wire::ControlIntent {
+    wire::ControlIntent {
+        resource,
+        revision,
+        action: Some(Action::Publication(wire::ControlPublication {
+            name: name.into(),
+            profile_id: 1,
+            settings: publication(name, enabled).settings,
+            binding_id: None,
+        })),
+    }
+}
+
+fn retire(resource: u64, revision: u64) -> wire::ControlIntent {
+    wire::ControlIntent {
+        resource,
+        revision,
+        action: Some(Action::Retire(wire::control_intent::Retire {})),
+    }
+}
+
+fn apply(
+    model: &mut NativeSession,
+    intent: wire::ControlIntent,
+    binding: u64,
+) -> Option<wire::ControlResult> {
+    let (command, result) = model
+        .apply_control_intent(intent, NOW, |intent, attached| {
+            let Some(Action::Publication(value)) = &intent.action else {
+                panic!("publication fixture");
+            };
+            let id = NonZeroU64::new(binding).unwrap();
+            assert!(attached.is_none_or(|existing| existing == id));
+            Ok((
+                publication(
+                    &value.name,
+                    value.settings.as_ref().unwrap().enabled.unwrap(),
+                ),
+                id,
+            ))
+        })
+        .unwrap();
+    assert!(command.is_none());
+    result
+}
+
+fn reoffer(
+    model: &mut NativeSession,
+    intent: wire::ControlIntent,
+) -> (Option<ExecutionCommand>, Option<wire::ControlResult>) {
+    model
+        .apply_control_intent(intent, NOW, |_, _| {
+            panic!("replay, retirement or consumed lifetime")
+        })
+        .unwrap()
+}
+
+fn complete_publication(
+    model: &mut NativeSession,
+    work: Preparation,
+    label: &str,
+    enabled: bool,
+) -> String {
+    let room = RoomId::new("room").unwrap();
+    let origin = ParticipantId::new("owner").unwrap();
+    let connection = ConnectionId::new();
+    let id = connection.fixture_publication(TrackKind::Data, label);
+    let track = Track::native_data_publication(
+        TrackMeta {
+            room: crate::entity::ProjectRoomKey::fixture(room),
+            id,
+            origin,
+            connection_id: connection,
+            track_id: Some(TrackId::new(label).unwrap()),
+        },
+        DataLane::Ordered,
+        NonZeroU64::new(work.reference),
+        None,
+        false,
+    );
+    model
+        .observe_completion(ExecutionCompletion {
+            work,
+            result: Ok(ResourceExecution::Publication(Box::new(
+                PublicationExecution {
+                    data_v1_source: enabled.then(|| track.fabric_data_source()).flatten(),
+                    track,
+                    enabled,
+                    active: enabled,
+                },
+            ))),
+            released: false,
+            unix_now: NOW,
+        })
+        .unwrap();
+    id.as_str()
+}
+
+#[test]
+fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
+    let mut model = session();
+    let a = present(1, 12, "first", true);
+    const SECOND: u64 = u64::MAX;
+    let b = present(SECOND, 12, "second", true);
+    assert_eq!(apply(&mut model, a.clone(), 501), None);
+    let held = model.take_preparation().unwrap().unwrap();
+    // Hold the first ready-to-submit command. It must not gate resource 2.
+    let command = model.compile_execution(&held, None, |_| None).unwrap();
+    assert_eq!(apply(&mut model, b.clone(), 502), None);
+    for rejected in [
+        present(1, 11, "first", true),
+        present(SECOND, 11, "second", true),
+        present(1, 12, "first", false),
+    ] {
+        assert!(matches!(
+            model.apply_control_intent(rejected, NOW, |_, _| panic!("must not resolve")),
+            Err(InputError::Revision)
+        ));
+    }
+    assert!(model.command_current(&command, NOW).unwrap());
+    let independent = model.take_preparation().unwrap().unwrap();
+    assert_eq!((independent.reference, independent.revision), (SECOND, 12));
+    assert!(model.control_result(1, NOW).is_none());
+    let b_publication = complete_publication(&mut model, independent, "second", true);
+    let b_result = model.control_result(SECOND, NOW).unwrap();
+    assert_eq!(b_result.resource, SECOND);
+    assert!(
+        drain(&mut model)
+            .iter()
+            .flat_map(|batch| &batch.records)
+            .all(|row| {
+                !matches!(
+                    row.key.as_ref().and_then(|key| key.key.as_ref()),
+                    Some(wire::resource_key::Key::Owned(_))
+                )
+            })
+    );
+    assert_eq!(
+        b_result.outcome,
+        Some(Outcome::Live(wire::ControlLive {
+            publication_id: b_publication,
+            binding_id: 502,
+        }))
+    );
+
+    // The handler may have lost that result. The exact replay neither resolves
+    // a slot nor enqueues an execution command and returns the same version.
+    let version = model.version;
+    let retained = model.retained_bytes;
+    let (command, replay) = reoffer(&mut model, b.clone());
+    assert!(command.is_none());
+    assert_eq!(replay, Some(b_result));
+    assert_eq!(model.retained_bytes, retained);
+    assert_eq!(model.version, version);
+    assert!(model.take_preparation().unwrap().is_none());
+    assert!(reoffer(&mut model, a).1.is_none());
+
+    // The same retry also reconciles a lost unsolicited end observation,
+    // but only after confirmed cutoff.
+    assert!(
+        model
+            .observe_resource(ResourceObservation::Ended { binding: SECOND })
+            .unwrap()
+            .is_some()
+    );
+    assert!(reoffer(&mut model, b.clone()).1.is_none());
+    model
+        .observe_resource(ResourceObservation::Released { binding: SECOND })
+        .unwrap();
+    let ended = reoffer(&mut model, b).1.unwrap();
+    assert_eq!(ended.revision, 12);
+    assert!(ended.version > version);
+    assert!(
+        matches!(ended.outcome, Some(Outcome::Failure(error)) if error.code() == wire::FailureCode::ResourceGone)
+    );
+}
+
+#[test]
+fn supersession_and_retirement_fence_delayed_execution_facts() {
+    let mut model = session();
+    apply(&mut model, present(7, 12, "camera", true), 900);
+    let old = model.take_preparation().unwrap().unwrap();
+    let command = model.compile_execution(&old, None, |_| None).unwrap();
+    assert!(model.command_current(&command, NOW).unwrap());
+    assert_eq!(
+        apply(&mut model, present(7, 13, "camera", false), 900),
+        None
+    );
+    assert!(model.preparation_spec(&old).is_none());
+    // The old command had already been admitted. Its success cannot confirm the
+    // replacement, and still releases the preparation lane for that resource.
+    complete_publication(&mut model, old, "camera", true);
+    assert!(model.control_result(7, NOW).is_none());
+    let newer = model.take_preparation().unwrap().unwrap();
+    assert_eq!((newer.reference, newer.revision), (7, 13));
+    assert!(model.preparation_spec(&newer).is_some());
+
+    let retirement = retire(7, 14);
+    let (command, pending) = reoffer(&mut model, retirement.clone());
+    assert!(
+        matches!(command.unwrap().into_action(), ExecutionAction::Retire(scope)
+        if scope.binding == 7 && scope.sequence > newer.scope().sequence)
+    );
+    assert!(pending.is_none());
+    let sequence = model.execution_sequence;
+    assert!(matches!(reoffer(&mut model, retirement), (None, None)));
+    let latest = retire(7, 15);
+    assert!(matches!(reoffer(&mut model, latest.clone()), (None, None)));
+    assert_eq!(model.execution_sequence, sequence);
+    complete_publication(&mut model, newer, "camera", false);
+    assert!(model.control_result(7, NOW).is_none());
+    assert!(model.take_preparation().unwrap().is_none());
+    model
+        .observe_resource(ResourceObservation::Released { binding: 7 })
+        .unwrap();
+    assert!(!model.rows.contains_key(&Key::Owned(7)));
+    let (command, result) = reoffer(&mut model, latest);
+    assert!(command.is_none());
+    let result = result.unwrap();
+    assert_eq!(result.revision, 15);
+    assert!(matches!(result.outcome, Some(Outcome::Retired(_))));
+    assert!(
+        matches!(reoffer(&mut model, present(7, 16, "camera", true)), (None, Some(result))
+        if matches!(result.outcome.as_ref(), Some(Outcome::Failure(error)) if error.code() == wire::FailureCode::ResourceGone))
+    );
+    assert!(model.take_preparation().unwrap().is_none());
+    assert_eq!(model.execution_sequence, sequence);
+}
+
+#[test]
+fn retirement_before_install_remembers_the_lifetime_without_an_execution_row() {
+    let mut model = session();
+    let retire = retire(u64::MAX, 2);
+    let (command, result) = reoffer(&mut model, retire.clone());
+    assert!(command.is_none());
+    assert!(matches!(
+        result.as_ref().unwrap().outcome,
+        Some(Outcome::Retired(_))
+    ));
+    assert!(!model.rows.contains_key(&Key::Owned(u64::MAX)));
+    assert_eq!(reoffer(&mut model, retire).1, result);
+    assert!(matches!(
+        model.apply_control_intent(present(u64::MAX, 1, "late", true), NOW, |_, _| panic!(
+            "stale"
+        )),
+        Err(InputError::Revision)
+    ));
+    assert!(
+        matches!(reoffer(&mut model, present(u64::MAX, 3, "late", true)), (None, Some(result))
+        if matches!(result.outcome.as_ref(), Some(Outcome::Failure(error)) if error.code() == wire::FailureCode::ResourceGone))
+    );
+    assert!(model.take_preparation().unwrap().is_none());
+    assert!(model.publications.is_empty());
+    assert_eq!(model.execution_sequence, 0);
+}
+
+#[test]
+fn typed_resolution_failure_fences_superseded_preparation_without_touching_the_binding() {
+    let mut model = session();
+    apply(&mut model, present(4, 1, "camera", true), 710);
+    let old = model.take_preparation().unwrap().unwrap();
+    let command = model.compile_execution(&old, None, |_| None).unwrap();
+    let bad = present(4, 2, "camera", false);
+    let (cutoff, result) = model
+        .apply_control_intent(bad.clone(), NOW, |_, binding| {
+            assert_eq!(binding.unwrap().get(), 710);
+            Err(wire::FailureCode::Incompatible)
+        })
+        .unwrap();
+    assert!(cutoff.is_none());
+    assert!(
+        matches!(result.as_ref().unwrap().outcome, Some(Outcome::Failure(ref error))
+        if error.code() == wire::FailureCode::Incompatible)
+    );
+    assert!(!model.command_current(&command, NOW).unwrap());
+    assert!(model.take_preparation().unwrap().is_none());
+    assert_eq!(reoffer(&mut model, bad).1, result);
+    assert!(apply(&mut model, present(4, 3, "camera", true), 710).is_none());
+    let corrected = model.take_preparation().unwrap().unwrap();
+    assert_eq!(corrected.revision, 3);
+    complete_publication(&mut model, corrected, "camera", true);
+    let ready = model.control_result(4, NOW).unwrap();
+    assert!(matches!(ready.outcome, Some(Outcome::Live(live)) if live.binding_id == 710));
+}
+
+#[test]
+fn full_history_rejects_unseen_lifetimes_without_forgetting_retirements() {
+    let mut model = session();
+    let known = retire(7, 9);
+    let ready = reoffer(&mut model, known.clone()).1;
+    model.charge(model.retained_bytes, STATE_BYTES).unwrap();
+    assert!(matches!(
+        model.apply_control_intent(retire(8, 1), NOW, |_, _| panic!("retirement")),
+        Err(InputError::Capacity)
+    ));
+    assert_eq!(reoffer(&mut model, known).1, ready);
+    assert!(!model.control_intents.contains_key(&8));
+    assert!(model.publications.is_empty());
+    assert_eq!(model.execution_sequence, 0);
+}

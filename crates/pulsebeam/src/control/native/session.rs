@@ -197,6 +197,7 @@ struct Row {
 }
 
 mod catalog;
+mod datagram;
 mod discovery;
 mod incident;
 mod logical;
@@ -223,7 +224,7 @@ struct SelectedRow {
     next_selector_offset: Option<usize>,
 }
 
-// Finite local retained-control work, not a stream-count or identity-history ceiling.
+// Shared storage budget for retained control work and standalone lifetime history.
 const STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PUBLICATIONS: usize = 64;
 const SELECT_WORK: usize = 32;
@@ -253,6 +254,7 @@ pub(crate) struct NativeSession {
     order: BTreeMap<u64, Key>,
     publications: BTreeMap<(i32, String), u64>,
     dirty: BTreeMap<u64, Key>,
+    control_intents: BTreeMap<u64, datagram::ControlEntry>,
     preparations: VecDeque<u64>,
     logical_bindings: BTreeMap<u64, u64>,
     logical_retirements: VecDeque<u64>,
@@ -324,13 +326,19 @@ impl NativeSession {
     }
 
     fn put(&mut self, key: Key, value: wire::ConfirmedState) -> Result<(), OutputError> {
-        let (record, _) = Self::state_record(&key, &value, u64::MAX, 0)?;
-        self.encode_batch(&wire::ServerStateBatch {
-            records: vec![record],
-            initial_complete: false,
-            ..Default::default()
-        })
-        .map_err(OutputError::Encode)?;
+        // A standalone resource ID is independent of its revision. Its row is
+        // internal execution state, never a legacy ClientStateBatch lifetime.
+        let standalone =
+            matches!(key, Key::Owned(reference) if self.control_intents.contains_key(&reference));
+        if !standalone {
+            let (record, _) = Self::state_record(&key, &value, u64::MAX, 0)?;
+            self.encode_batch(&wire::ServerStateBatch {
+                records: vec![record],
+                initial_complete: false,
+                ..Default::default()
+            })
+            .map_err(OutputError::Encode)?;
+        }
         if self.rows.get(&key).is_some_and(|row| row.value == value) {
             return Ok(());
         }
@@ -362,8 +370,8 @@ impl NativeSession {
                 row.unavailable = false;
                 self.unavailable = self.unavailable.saturating_sub(1);
             }
-            row.dirty = true;
-            if row.ticket.is_none() {
+            row.dirty = !standalone;
+            if row.dirty && row.ticket.is_none() {
                 row.ticket = Some(version);
                 self.dirty.insert(version, key);
             }
@@ -381,16 +389,18 @@ impl NativeSession {
                 owned: None,
                 ordinal: self.ordinal,
                 version,
-                dirty: true,
-                ticket: Some(version),
+                dirty: !standalone,
+                ticket: (!standalone).then_some(version),
                 unavailable: false,
-                represented: false,
+                represented: standalone,
                 selector_offset: 0,
                 discovered_tracks: 0,
                 self_context: false,
             },
         );
-        self.dirty.insert(version, key);
+        if !standalone {
+            self.dirty.insert(version, key);
+        }
         Ok(())
     }
 
@@ -567,6 +577,15 @@ impl NativeSession {
                 }
             }
             ResourceObservation::Ended { binding } => {
+                if self.control_revision(binding).is_some()
+                    && self
+                        .rows
+                        .get(&Key::Owned(binding))
+                        .and_then(|row| row.owned.as_ref())
+                        .is_some_and(|owned| owned.retired)
+                {
+                    return Ok(None);
+                }
                 self.source_ended(binding)?;
                 return self.retirement_command(binding).map(Some);
             }
@@ -869,7 +888,7 @@ impl NativeSession {
                 continue;
             }
             let target = record.desired.ok_or(InputError::Revision)?;
-            if self.apply_desired(reference, target)? {
+            if self.apply_desired(reference, target, DesiredInput::Batch)? {
                 effects.cutoffs.push(reference);
             }
         }
@@ -880,6 +899,7 @@ impl NativeSession {
         &mut self,
         reference: u64,
         target: wire::DesiredState,
+        input: DesiredInput,
     ) -> Result<bool, InputError> {
         let key = Key::Owned(reference);
         if matches!(target.value, Some(wire::desired_state::Value::Absent(true))) {
@@ -934,15 +954,20 @@ impl NativeSession {
         let Some(wire::desired_state::Value::Present(spec)) = target.value.as_ref() else {
             return Err(InputError::Revision);
         };
-        if self.rows.get(&key).is_some_and(|row| {
-            row.owned.as_ref().is_some_and(|owned| {
-                !owned.retired && row.value.evaluated_revision < owned.target.revision
+        if input == DesiredInput::Batch
+            && self.rows.get(&key).is_some_and(|row| {
+                row.owned.as_ref().is_some_and(|owned| {
+                    !owned.retired && row.value.evaluated_revision < owned.target.revision
+                })
             })
-        }) {
+        {
             return Err(InputError::Revision);
         }
         let existing = self.rows.get(&key).and_then(|row| row.owned.as_ref());
-        if reference < target.revision && existing.is_none_or(|owned| owned.retired) {
+        if input == DesiredInput::Batch
+            && reference < target.revision
+            && existing.is_none_or(|owned| owned.retired)
+        {
             self.put(
                 key,
                 absence(
@@ -964,10 +989,11 @@ impl NativeSession {
                 !validation::declarations_equivalent(&owned.declaration, spec)
             });
         if invalid {
-            self.reject(
+            self.reject_desired(
                 reference,
                 target,
-                failure(wire::FailureCode::InvalidConfiguration),
+                input,
+                wire::FailureCode::InvalidConfiguration,
             )?;
             return Ok(false);
         }
@@ -990,10 +1016,11 @@ impl NativeSession {
                     return Ok(true);
                 }
             } else {
-                self.reject(
+                self.reject_desired(
                     reference,
                     target,
-                    failure(wire::FailureCode::PermissionDenied),
+                    input,
+                    wire::FailureCode::PermissionDenied,
                 )?;
             }
             return Ok(false);
@@ -1005,10 +1032,11 @@ impl NativeSession {
                 .get(&label)
                 .is_some_and(|owner| *owner != reference)
         {
-            self.reject(
+            self.reject_desired(
                 reference,
                 target,
-                failure(wire::FailureCode::InvalidConfiguration),
+                input,
+                wire::FailureCode::InvalidConfiguration,
             )?;
             return Ok(false);
         }
@@ -1018,10 +1046,11 @@ impl NativeSession {
                 && is_new
                 && self.publications.len() >= MAX_PUBLICATIONS)
         {
-            self.reject(
+            self.reject_desired(
                 reference,
                 target,
-                failure(wire::FailureCode::CapacityExceeded),
+                input,
+                wire::FailureCode::CapacityExceeded,
             )?;
             return Ok(false);
         }
@@ -1254,12 +1283,19 @@ impl NativeSession {
             .map_err(|_| InputError::Capacity)
     }
 
-    fn reject(
+    fn reject_desired(
         &mut self,
         reference: u64,
         target: wire::DesiredState,
-        rejection: wire::Failure,
+        input: DesiredInput,
+        code: wire::FailureCode,
     ) -> Result<(), InputError> {
+        if input == DesiredInput::Datagram {
+            // Keep any earlier owned execution available for cutoff or a corrected
+            // intent. Only the new proposal, not that execution, was rejected.
+            return self.reject_control(reference, code);
+        }
+        let rejection = failure(code);
         let key = Key::Owned(reference);
         let previous = self
             .rows
@@ -1307,8 +1343,10 @@ impl NativeSession {
     }
 
     fn queue_preparation(&mut self, reference: u64) {
+        let revision = self.control_revision(reference);
         if let Some(row) = self.rows.get_mut(&Key::Owned(reference))
             && let Some(owned) = &mut row.owned
+            && revision.is_none_or(|revision| owned.target.revision == revision)
             && !owned.retired
             && owned.active.is_none()
             && !owned.queued
@@ -1394,6 +1432,10 @@ impl NativeSession {
                     )
                 } else {
                     if row.value.evaluated_revision >= owned.target.revision
+                        || self
+                            .control_intents
+                            .get(&reference)
+                            .is_some_and(|entry| entry.revision() != owned.target.revision)
                         || !matches!(
                             owned.target.value,
                             Some(wire::desired_state::Value::Present(_))
@@ -1566,6 +1608,9 @@ impl NativeSession {
             || owned.retired
             || owned.active != Some(work.stamp())
             || owned.target.revision != work.revision
+            || self
+                .control_revision(work.owned())
+                .is_some_and(|revision| revision != work.revision)
             || self.grant_revision != work.grant_revision
         {
             return None;
@@ -2049,6 +2094,9 @@ impl NativeSession {
         self.release_receiver_source(work.owned())?;
         self.release_receiver_failure(work.owned())?;
         self.release_label(work.owned());
+        if self.control_revision(work.owned()).is_some() {
+            self.collect(&Key::Owned(work.owned()));
+        }
         Ok(true)
     }
 
@@ -2297,8 +2345,12 @@ impl NativeSession {
         } else {
             absence(owned.target.revision, wire::AbsenceReason::Removed, None)
         };
-        self.put(Key::Owned(reference), value)?;
+        let key = Key::Owned(reference);
+        self.put(key.clone(), value)?;
         self.release_label(reference);
+        if self.control_revision(reference).is_some() {
+            self.collect(&key);
+        }
         Ok(())
     }
 
@@ -2641,6 +2693,10 @@ impl NativeSession {
     }
 
     fn collect(&mut self, key: &Key) {
+        let control = match key {
+            Key::Owned(reference) => self.control_intents.get_mut(reference),
+            _ => None,
+        };
         let remove = self.rows.get(key).is_some_and(|row| {
             !row.dirty
                 && row.discovered_tracks == 0
@@ -2656,6 +2712,9 @@ impl NativeSession {
                 })
         });
         if remove && let Some(row) = self.rows.remove(key) {
+            if let Some(entry) = control {
+                entry.collect(&row);
+            }
             self.order.remove(&row.ordinal);
             if let Some(ticket) = row.ticket {
                 self.dirty.remove(&ticket);
@@ -2679,6 +2738,12 @@ impl NativeSession {
             self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesiredInput {
+    Batch,
+    Datagram,
 }
 
 fn progress_deadline(at: pulsebeam_runtime::time::Instant) -> pulsebeam_runtime::time::Instant {

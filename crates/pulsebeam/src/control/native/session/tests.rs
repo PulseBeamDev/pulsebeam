@@ -1,6 +1,7 @@
 use super::*;
 
 mod catalog_watch;
+mod datagram;
 mod discovery;
 mod permissions;
 
