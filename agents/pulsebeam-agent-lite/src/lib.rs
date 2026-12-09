@@ -11,7 +11,8 @@ use pulsebeam_proto::native_lite::{
 };
 use pulsebeam_rtc::{
     AcceptError, ConnectionEntropy, ConnectionLimits, LocalIceCredentials, PacketFeedbackKind,
-    RtcConnection, RtpCapabilities, UdpRtpBootstrap, UdpRtpControl, UdpRtpParameters, UdpRtpRole,
+    RtcConnection, RtpCapabilities, UdpRtpBootstrap, UdpRtpControl, UdpRtpControlStream,
+    UdpRtpParameters, UdpRtpRole,
 };
 
 /// One client attempt, with fresh ICE credentials and DTLS identity. For a
@@ -54,7 +55,7 @@ impl ClientAttempt {
         control: ControlBinding,
         capabilities: RtpCapabilities,
         at: Instant,
-    ) -> Result<RtcConnection, BootstrapError> {
+    ) -> Result<(RtcConnection, UdpRtpControlStream), BootstrapError> {
         if answer.role() != AssociationRole::Edge {
             return Err(BootstrapError::UnexpectedRole);
         }

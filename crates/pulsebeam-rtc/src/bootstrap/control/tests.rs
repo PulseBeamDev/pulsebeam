@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use super::*;
 use crate::{
-    ConnectionLimits, MID_EXTENSION, NetworkInput, Output, PacketFeedbackKind, RtpCapabilities,
-    TransmitKind, TransmitTarget, UdpRtpBootstrap,
+    ConnectionEntropy, ConnectionLimits, MID_EXTENSION, NetworkInput, Output, PacketFeedbackKind,
+    RtpCapabilities, TransmitKind, TransmitTarget, UdpRtpBootstrap,
 };
 
 const CAP: usize = 1_200;
@@ -40,15 +40,12 @@ fn control_stream_preserves_payload_and_numbering_through_bounded_srtp() {
         limits: Default::default(),
     };
     let mut now = Instant::now();
-    let mut client = client
+    let (mut client, mut send) = client
         .connect_with_control(client_peer, UdpRtpRole::Client, caps(), CONTROL, now)
         .unwrap();
-    let mut edge = edge
+    let (mut edge, recv) = edge
         .connect_with_control(edge_peer, UdpRtpRole::Edge, caps(), CONTROL, now)
         .unwrap();
-    let entropy = |seed| ConnectionEntropy::new([seed; 32]);
-    let mut send = UdpRtpControlStream::new(CONTROL, UdpRtpRole::Client, now, entropy(3));
-    let recv = UdpRtpControlStream::new(CONTROL, UdpRtpRole::Edge, now, entropy(4));
     send.next_sequence = u64::from(u16::MAX);
 
     // Two-byte MID layout: base header + extension header + MID (padded) + AEAD tag.

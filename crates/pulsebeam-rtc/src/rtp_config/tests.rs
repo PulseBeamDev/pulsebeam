@@ -98,7 +98,7 @@ fn typed_udp_bootstrap_nominates_and_repairs_protected_rtp() {
         repair_payload_type: 111,
         mid_extension_id: 1,
     };
-    let mut client = a
+    let (mut client, _) = a
         .connect_with_control(
             b_params,
             UdpRtpRole::Client,
@@ -107,7 +107,7 @@ fn typed_udp_bootstrap_nominates_and_repairs_protected_rtp() {
             start,
         )
         .unwrap();
-    let mut edge = b
+    let (mut edge, _) = b
         .connect_with_control(
             a_params,
             UdpRtpRole::Edge,

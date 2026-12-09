@@ -8,10 +8,7 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use super::{CONTROL_CLOCK_RATE, CONTROL_MID, UdpRtpControl, UdpRtpRole};
-use crate::{
-    BoundedRtp, ConnectionEntropy, Event, RtcConnection, RtpWrite, WriteError,
-    connection::EntropyConsumer,
-};
+use crate::{BoundedRtp, Event, RtcConnection, RtpWrite, WriteError};
 
 /// Payload carrier for the immutable binding installed by
 /// [`super::UdpRtpBootstrap::connect_with_control`]. Keep one stream for the
@@ -26,16 +23,13 @@ pub struct UdpRtpControlStream {
 }
 
 impl UdpRtpControlStream {
-    /// Use the binding and role passed to bootstrap, and fresh local entropy.
-    /// `at` and subsequent writes use the connection's monotonic clock.
-    pub fn new(
+    pub(super) fn new(
         control: UdpRtpControl,
         role: UdpRtpRole,
         at: Instant,
-        entropy: ConnectionEntropy,
+        [a, b, c, d, e, f]: [u8; 6],
     ) -> Self {
         let ([receive_primary, _], [send_primary, _]) = control.receive_and_send(role);
-        let [a, b, c, d, e, f] = EntropyConsumer::new(entropy).take(b"udp rtp control clock");
         Self {
             receive_primary,
             send_primary,

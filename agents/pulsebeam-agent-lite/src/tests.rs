@@ -123,7 +123,7 @@ fn connect_consumes_edge_facts_and_requires_rfc8888() {
                 .is_err()
         );
     }
-    let rtc = attempt()
+    let (rtc, _) = attempt()
         .connect(
             edge(),
             control,

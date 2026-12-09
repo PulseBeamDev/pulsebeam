@@ -128,15 +128,15 @@ impl UdpRtpBootstrap {
         &self.parameters
     }
 
-    /// Start typed RTP with the control binding installed before any packet I/O.
+    /// Start typed RTP and return its already installed control stream.
     pub fn connect_with_control(
-        self,
+        mut self,
         peer: UdpRtpParameters,
         role: UdpRtpRole,
         mut capabilities: RtpCapabilities,
         control: UdpRtpControl,
         at: Instant,
-    ) -> Result<RtcConnection, AcceptError> {
+    ) -> Result<(RtcConnection, UdpRtpControlStream), AcceptError> {
         if capabilities.feedback != PacketFeedbackKind::Rfc8888
             || !(96..=127).contains(&control.payload_type)
             || !(96..=127).contains(&control.repair_payload_type)
@@ -169,6 +169,12 @@ impl UdpRtpBootstrap {
         });
         capabilities.extensions.insert(MID_EXTENSION.to_owned());
         let (rx, tx) = control.receive_and_send(role);
+        let stream = UdpRtpControlStream::new(
+            control,
+            role,
+            at,
+            self.entropy.take(b"udp rtp control clock"),
+        );
         let mut connection = self.connect(peer, role, capabilities, at)?;
         connection
             .update_rtp(RtpConfigurationPatch {
@@ -177,7 +183,7 @@ impl UdpRtpBootstrap {
                 ..Default::default()
             })
             .map_err(|_| AcceptError::InvalidConfiguration)?;
-        Ok(connection)
+        Ok((connection, stream))
     }
 
     pub fn connect(
