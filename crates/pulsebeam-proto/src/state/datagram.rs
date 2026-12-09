@@ -14,7 +14,7 @@ use crate::catalog::MAX_CATALOG_CURSOR_BYTES;
 
 use super::{
     ControlCatalogRequest, ControlCatalogResult, ControlIntent, ControlResult, Failure,
-    FailureCode, ResourceSettings, control_catalog_page, control_catalog_record,
+    FailureCode, LiteMediaIntent, ResourceSettings, control_catalog_page, control_catalog_record,
     control_catalog_result, control_intent, control_result, resource_settings,
     validation::{is_application_name, validate_participant, validate_track},
 };
@@ -43,6 +43,20 @@ pub fn encode_result(result: &ControlResult, max_rtp_payload: usize) -> Result<V
 
 pub fn decode_result(payload: &[u8], max_rtp_payload: usize) -> Result<ControlResult, Error> {
     decode(payload, max_rtp_payload, valid_result)
+}
+
+pub fn encode_lite_media_intent(
+    request: &LiteMediaIntent,
+    max_rtp_payload: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(request, max_rtp_payload, valid_lite_media_intent)
+}
+
+pub fn decode_lite_media_intent(
+    payload: &[u8],
+    max_rtp_payload: usize,
+) -> Result<LiteMediaIntent, Error> {
+    decode(payload, max_rtp_payload, valid_lite_media_intent)
 }
 
 pub fn encode_catalog_request(
@@ -140,6 +154,23 @@ fn valid_intent(intent: &ControlIntent) -> bool {
             Some(Action::Retire(_)) => true,
             None => false,
         }
+}
+
+fn valid_lite_media_intent(request: &LiteMediaIntent) -> bool {
+    request.intent.as_ref().is_some_and(|intent| {
+        valid_intent(intent) && !matches!(intent.action, Some(control_intent::Action::Retire(_)))
+    }) && request.instance.as_ref().is_some_and(|instance| {
+        is_application_name(&instance.mid)
+            && instance.primary != 0
+            && instance
+                .repair
+                .is_none_or(|ssrc| ssrc != 0 && ssrc != instance.primary)
+            && (1..=64).contains(&instance.cname.len())
+            && !instance
+                .cname
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+    })
 }
 
 fn valid_subscription_settings(settings: &ResourceSettings) -> bool {
@@ -516,6 +547,35 @@ mod tests {
                 Err(Error::Structure)
             );
         }
+    }
+
+    #[test]
+    fn lite_attachment_is_one_cold_intent_and_carries_no_profile_mapping() {
+        let mut cold = LiteMediaIntent {
+            intent: Some(decode_intent(PUBLISH, MAX_CONTROL_BYTES).unwrap()),
+            instance: Some(crate::state::LiteRtpInstance {
+                mid: "track".into(),
+                primary: 42,
+                repair: Some(43),
+                cname: "endpoint".into(),
+            }),
+        };
+        let encoded = encode_lite_media_intent(&cold, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_lite_media_intent(&encoded, encoded.len()).unwrap(),
+            cold
+        );
+        assert_eq!(
+            decode_lite_media_intent(&encoded, encoded.len() - 1),
+            Err(Error::FrameSize)
+        );
+        assert!(decode_intent(&encoded, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_lite_media_intent(PUBLISH, MAX_CONTROL_BYTES).is_err());
+        cold.instance.as_mut().unwrap().repair = Some(42);
+        assert_eq!(
+            encode_lite_media_intent(&cold, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
     }
 
     #[test]
