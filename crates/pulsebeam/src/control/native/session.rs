@@ -294,6 +294,10 @@ impl NativeSession {
         }
     }
 
+    pub(in crate::control) fn uses_rtc(&self) -> bool {
+        self.binding_profile == validation::BindingProfile::Rtc
+    }
+
     fn encode_batch(&self, batch: &wire::ServerStateBatch) -> Result<Vec<u8>, codec::EncodeError> {
         match self.binding_profile {
             validation::BindingProfile::Rtc => codec::encode_server(batch),

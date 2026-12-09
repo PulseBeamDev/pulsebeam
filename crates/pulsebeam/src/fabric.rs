@@ -536,10 +536,12 @@ impl Match {
         clippy::disallowed_types,
         reason = "the retained gate is the sink identity"
     )]
-    fn sink_key(&self) -> usize {
-        // Private index only. Pending and installed matches retain the gate,
-        // so another sink cannot reuse this index while it can be matched.
-        Arc::as_ptr(&self.0.sink) as usize
+    fn sink_key(&self) -> SinkKey {
+        // Pending and installed matches retain the gate so its index can't be reused.
+        (
+            Arc::as_ptr(&self.0.sink) as usize,
+            self.0.grant.target().receiver,
+        )
     }
 }
 
@@ -589,6 +591,8 @@ impl LifecycleSender {
     }
 }
 
+type SinkKey = (usize, Option<u64>);
+
 enum Change {
     Install {
         authority: Match,
@@ -597,7 +601,7 @@ enum Change {
     RetireSource(SourceKey),
     RetireMatch {
         source: SourceKey,
-        sink: usize,
+        sink: SinkKey,
         id: NonZeroU64,
     },
     Sweep,
@@ -611,7 +615,7 @@ struct Installed {
 struct Publication {
     source: Source,
     history: History,
-    matches: BTreeMap<usize, Installed>,
+    matches: BTreeMap<SinkKey, Installed>,
 }
 
 impl Publication {

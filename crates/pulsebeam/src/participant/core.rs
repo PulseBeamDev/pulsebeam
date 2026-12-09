@@ -402,6 +402,12 @@ impl Connection {
                 };
                 self.remove_track_candidate(key, publication_id);
             }
+            ParticipantEffect::NativeSourceRemoved {
+                publication_id,
+                reason,
+            } => {
+                self.native_source_removed(publication_id, reason);
+            }
             ParticipantEffect::TrackSubscribed { publication_id } => {
                 let Some(key) = track_handle else {
                     debug_assert!(false, "a track effect must resolve to a local handle");
@@ -1230,7 +1236,7 @@ impl Connection {
         )
     }
 
-    pub(crate) fn install_direct_whep_rtp(
+    pub(crate) fn install_direct_rtp(
         &mut self,
         control: &crate::fabric::Control,
         source: &crate::fabric::Source,
@@ -1245,28 +1251,35 @@ impl Connection {
             return false;
         }
         let publication = grant.publication();
-        let Some((mid, primary)) = self.whep_rtp_output(publication, emission.profile()) else {
+        let receiver = grant.target().receiver;
+        let output = if receiver.is_some() {
+            self.direct_native_rtp_output(&grant, emission.profile())
+        } else {
+            self.whep_rtp_output(publication, emission.profile())
+        };
+        let Some((mid, primary)) = output else {
             return false;
         };
         if !self.bind_rtp_output(mid, primary, emission, false, emission.carries_video_dd()) {
             return false;
         }
-        if self
+        if let Some(authority) = self
             .direct_rtp
             .as_ref()
-            .and_then(|inbox| inbox.binding(publication))
-            .is_some_and(|binding| {
-                use crate::fabric::InstallState;
-                binding.authority.covers(source, &grant)
-                    && matches!(
-                        binding.authority.install_state(),
-                        InstallState::Installed | InstallState::Pending
-                    )
-            })
+            .and_then(|inbox| inbox.binding(publication, receiver))
+            .map(|binding| binding.authority.clone())
         {
-            return true;
+            use crate::fabric::InstallState;
+            if authority.covers(source, &grant)
+                && matches!(
+                    authority.install_state(),
+                    InstallState::Installed | InstallState::Pending
+                )
+            {
+                return true;
+            }
+            self.revoke_direct_rtp(&authority);
         }
-        self.revoke_direct_rtp(publication);
         if self.direct_rtp.is_none() {
             let Some(wake) = wakes.register(self.connection_id) else {
                 return false;
@@ -1281,7 +1294,6 @@ impl Connection {
             return false;
         };
         inbox.install(super::direct_rtp::Binding {
-            publication,
             mid,
             authority,
             reported: false,
@@ -1294,10 +1306,10 @@ impl Connection {
         true
     }
 
-    pub(crate) fn has_direct_rtp(&self, publication: PublicationKey) -> bool {
+    pub(crate) fn has_direct_whep_rtp(&self, publication: PublicationKey) -> bool {
         self.direct_rtp
             .as_ref()
-            .and_then(|inbox| inbox.binding(publication))
+            .and_then(|inbox| inbox.binding(publication, None))
             .is_some()
     }
 
@@ -1305,24 +1317,25 @@ impl Connection {
         &mut self,
         grant: &crate::route::fabric::subscriber::Subscriber,
     ) {
-        let publication = grant.publication();
-        if self
+        if let Some(authority) = self
             .direct_rtp
             .as_ref()
-            .and_then(|inbox| inbox.binding(publication))
-            .is_some_and(|binding| binding.authority.grant().same_grant(grant))
+            .and_then(|inbox| inbox.binding(grant.publication(), grant.target().receiver))
+            .filter(|binding| binding.authority.grant().same_grant(grant))
+            .map(|binding| binding.authority.clone())
         {
-            self.revoke_direct_rtp(publication);
+            self.revoke_direct_rtp(&authority);
         }
     }
 
-    fn revoke_direct_rtp(&mut self, publication: PublicationKey) {
+    fn revoke_direct_rtp(&mut self, authority: &crate::fabric::Match) {
         if let Some((scope, mid)) = self
             .direct_rtp
             .as_mut()
-            .and_then(|inbox| inbox.revoke(publication))
+            .and_then(|inbox| inbox.revoke(authority.id()))
         {
             self.retire_fabric_rtp_scope(scope, Some(mid));
+            self.update_direct_native_receiver(authority, false);
         }
     }
 
@@ -1332,15 +1345,24 @@ impl Connection {
                 .direct_rtp
                 .as_ref()
                 .and_then(|inbox| inbox.authority(scope))
-                .is_some_and(|authority| authority.is_live_at(native_data::unix_now()))
+                .is_some_and(|authority| {
+                    authority.is_live_at(native_data::unix_now())
+                        && self.direct_native_rtp_active(authority)
+                })
     }
 
     pub(crate) fn take_direct_install_reports(
         &mut self,
-    ) -> impl Iterator<Item = crate::fabric::InstallReport> + '_ {
-        self.direct_rtp
+    ) -> impl Iterator<Item = crate::fabric::InstallReport> + use<> {
+        let reports: Vec<_> = self
+            .direct_rtp
             .iter_mut()
             .flat_map(super::direct_rtp::Inbox::take_install_reports)
+            .collect();
+        for report in &reports {
+            self.update_direct_native_receiver(&report.authority, report.authority.is_live());
+        }
+        reports.into_iter()
     }
 
     pub(crate) fn drain_direct_rtp(&mut self, now: Instant) -> Option<Instant> {
@@ -1348,9 +1370,16 @@ impl Connection {
         let deadline = self
             .fabric_io_authorized()
             .then(|| {
-                inbox.drain(now, native_data::unix_now(), |mid, scope, packet| {
-                    self.queue_bound_fabric_rtp(mid, scope, packet, None, now)
-                })
+                inbox.drain(
+                    now,
+                    native_data::unix_now(),
+                    |mid, authority, scope, packet| {
+                        if !self.direct_native_rtp_active(authority) {
+                            return Ok(());
+                        }
+                        self.queue_bound_fabric_rtp(mid, scope, packet, None, now)
+                    },
+                )
             })
             .flatten();
         self.direct_rtp = Some(inbox);

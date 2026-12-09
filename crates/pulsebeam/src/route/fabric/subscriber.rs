@@ -14,8 +14,23 @@ use crate::entity::{ConnectionId, PublicationKey};
 )]
 pub(crate) struct Subscriber(std::sync::Arc<Interest>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Target {
+    pub(crate) connection: ConnectionId,
+    pub(crate) receiver: Option<u64>,
+}
+
+impl From<ConnectionId> for Target {
+    fn from(connection: ConnectionId) -> Self {
+        Self {
+            connection,
+            receiver: None,
+        }
+    }
+}
+
 struct Interest {
-    connection: ConnectionId,
+    target: Target,
     publication: PublicationKey,
     #[allow(
         clippy::disallowed_types,
@@ -27,27 +42,36 @@ struct Interest {
 impl std::fmt::Debug for Interest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Interest")
-            .field(&self.connection)
+            .field(&self.target)
             .field(&self.publication)
             .finish()
     }
 }
 
 impl Subscriber {
+    #[cfg(any(test, feature = "transport-conformance"))]
+    pub(crate) fn new(connection: ConnectionId, publication: PublicationKey) -> Self {
+        Self::for_target(connection.into(), publication)
+    }
+
     #[allow(
         clippy::disallowed_types,
         reason = "allocates one immutable identity and one independent cutoff bit on subscribe"
     )]
-    pub(crate) fn new(connection: ConnectionId, publication: PublicationKey) -> Self {
+    fn for_target(target: Target, publication: PublicationKey) -> Self {
         Self(std::sync::Arc::new(Interest {
-            connection,
+            target,
             publication,
             closed: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
+    pub(crate) fn target(&self) -> Target {
+        self.0.target
+    }
+
     pub(crate) fn connection(&self) -> ConnectionId {
-        self.0.connection
+        self.target().connection
     }
 
     #[allow(
@@ -73,7 +97,7 @@ impl Subscriber {
 
 #[derive(Default)]
 pub(crate) struct Interests {
-    active: HashMap<PublicationKey, BTreeMap<ConnectionId, Subscriber>>,
+    active: HashMap<PublicationKey, BTreeMap<Target, Subscriber>>,
 }
 
 pub(crate) struct Change {
@@ -82,18 +106,14 @@ pub(crate) struct Change {
 }
 
 impl Interests {
-    pub(crate) fn get(
-        &self,
-        publication: PublicationKey,
-        connection: ConnectionId,
-    ) -> Option<Subscriber> {
-        self.active.get(&publication)?.get(&connection).cloned()
+    pub(crate) fn get(&self, publication: PublicationKey, target: Target) -> Option<Subscriber> {
+        self.active.get(&publication)?.get(&target).cloned()
     }
 
     pub(crate) fn replace(
         &mut self,
         publication: PublicationKey,
-        authorized: &BTreeSet<ConnectionId>,
+        authorized: &BTreeSet<Target>,
     ) -> Change {
         let previous = self.active.entry(publication).or_default();
         let closed = previous
@@ -105,10 +125,10 @@ impl Interests {
             .collect();
         let opened = authorized
             .iter()
-            .filter_map(|&connection| match previous.entry(connection) {
+            .filter_map(|&target| match previous.entry(target) {
                 Entry::Occupied(_) => None,
                 Entry::Vacant(entry) => {
-                    let subscriber = Subscriber::new(connection, publication);
+                    let subscriber = Subscriber::for_target(target, publication);
                     entry.insert(subscriber.clone());
                     Some(subscriber)
                 }

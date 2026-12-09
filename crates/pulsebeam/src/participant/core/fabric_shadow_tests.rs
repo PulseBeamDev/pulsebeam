@@ -1140,13 +1140,22 @@ fn fabric_native_control(
     now: u64,
     rtc_now: Instant,
 ) -> crate::control::native::fixture::NativeControl {
+    fabric_native_control_with_capabilities(config, now, rtc_now, None)
+}
+
+fn fabric_native_control_with_capabilities(
+    config: &mut ConnectionConfig,
+    now: u64,
+    rtc_now: Instant,
+    capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
+) -> crate::control::native::fixture::NativeControl {
     use crate::control::native::fixture::NativeControl;
     let expiry = now.checked_add(60).unwrap();
     let (mut control, handoff) = NativeControl::new(
         config.participant_id,
         config.connection_id,
         config.scope.room.unwrap(),
-        None,
+        capabilities,
         expiry,
     );
     config.authorization_expiry =
@@ -3773,7 +3782,8 @@ fn direct_whip_video(profile: pulsebeam_core::fabric::Profile) -> DirectVideo {
             tx.step_with_sink(sender, None, &mut sink);
             origin.take_publication()
         })
-        .expect("authenticated RTC source announcement");
+        .expect("authenticated RTC source announcement")
+        .id();
     let mut path = DirectRtpFixture::new(origin, receiver, publication);
     rx.connect(path.receiver());
     DirectVideo {
@@ -3851,6 +3861,182 @@ fn submit_direct_video(
             .unwrap();
     });
     pair.step(path.receiver(), None);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
+    use crate::control::native::fixture::audio_receiver;
+    use crate::participant::core::native_data::tests::frame_for;
+    use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
+    use pulsebeam_proto::state as wire;
+    use pulsebeam_rtc::{DataChannelEvent, DataMessage};
+    use str0m::media::{Direction, MediaKind};
+
+    let (mut tx, mut sender, _, tx_mid, tx_pt, _) =
+        endpoint_pair(MediaKind::Audio, Direction::SendOnly, true, None);
+    sender
+        .resources
+        .name_whip_tracks(&sender.rtc.session, &Default::default())
+        .unwrap();
+    sender.authorization_expiry =
+        Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(4_102_444_800));
+    let mut origin = DirectRtpOrigin::new(sender);
+    tx.connect(origin.with_sink().0);
+    write_direct_video(&mut tx, tx_mid, tx_pt, 96, None);
+    let source = (0..40)
+        .find_map(|_| {
+            let (sender, mut sink) = origin.with_sink();
+            tx.step_with_sink(sender, None, &mut sink);
+            origin.take_publication()
+        })
+        .expect("authenticated WHIP Opus publication");
+    assert!(
+        source.meta().track_id.is_some(),
+        "WHIP source must expose a Native track name"
+    );
+    let publication = source.id();
+    let (mut rx, mut config, _, _, _, _) =
+        endpoint_pair_with_control(MediaKind::Audio, Direction::RecvOnly, true, None, true);
+    let crate::track::Track::Audio(audio) = &source else {
+        panic!("WHIP Opus source")
+    };
+    let mut capabilities = crate::control::rtp::capabilities();
+    capabilities.codecs[0].format.clone_from(&audio.format);
+    crate::control::rtp::initialize(&mut config.rtc.connection, &capabilities).unwrap();
+    let mut control = fabric_native_control_with_capabilities(
+        &mut config,
+        native_data::unix_now(),
+        rx.clock.monotonic,
+        Some(capabilities),
+    );
+    control
+        .observe_participant(wire::Participant {
+            participant_id: source.meta().origin.as_str().into(),
+            room_id: source.meta().room.room.as_str().into(),
+        })
+        .unwrap();
+    control.observe_candidate(&source).unwrap();
+    let mut path = DirectRtpFixture::new(origin, config, publication);
+    rx.connect(path.receiver());
+    let channel = crate::media::ChannelId::from_value(0);
+    for _ in 0..40 {
+        if path.receiver().native_channel_id() == Some(channel) {
+            break;
+        }
+        rx.step(path.receiver(), None);
+    }
+    assert_eq!(path.receiver().native_channel_id(), Some(channel));
+    let now = rx.clock.monotonic;
+    let mut sink = MockParticipantSink::new();
+    for (reference, mid, ssrc) in [(1, "audio", 7), (2, "second", 8)] {
+        let mut spec = audio_receiver(publication, source.meta().room.room.as_str());
+        let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
+            &mut spec.declaration
+        else {
+            panic!("receiver fixture")
+        };
+        let Some(wire::track_binding::Transport::Rtp(rtp)) =
+            &mut subscription.binding.as_mut().unwrap().transport
+        else {
+            panic!("RTP fixture")
+        };
+        rtp.mid = mid.into();
+        rtp.codec.as_mut().unwrap().format.clone_from(&audio.format);
+        rtp.encodings[0].ssrc = Some(ssrc);
+        let bytes = frame_for(
+            reference,
+            reference,
+            wire::desired_state::Value::Present(Box::new(spec)),
+        );
+        path.receiver().handle_event(
+            now,
+            Event::DataChannel(DataChannelEvent::Message {
+                channel,
+                message: DataMessage::Binary(bytes.into()),
+            }),
+            &mut sink,
+        );
+        control.service(|_| Some(&source)).unwrap();
+        path.receiver().begin_native_control_turn(now, &mut sink);
+        let mut api = rx.peer.direct_api();
+        let peer_mid = str0m::media::Mid::from(mid);
+        api.declare_media(peer_mid, MediaKind::Audio);
+        api.expect_stream_rx(ssrc.into(), None, peer_mid, None);
+    }
+    assert_eq!(
+        sink.owned_subscriptions,
+        [(1, publication, true), (2, publication, true)]
+    );
+    let execution = |value| match value {
+        wire::confirmed_state::Value::Owned(live) => Some(live.execution),
+        _ => None,
+    };
+    assert_eq!(
+        fabric_confirmation(&mut control, path.receiver(), Some(&source), execution),
+        Some(wire::ExecutionStatus::WaitingForSource as i32)
+    );
+    path.set_receivers(&[Some(1), Some(2)]);
+    assert!(
+        path.receiver()
+            .take_direct_install_reports()
+            .next()
+            .is_none()
+    );
+    path.drive_fabric();
+    let installed: Vec<_> = path
+        .receiver()
+        .take_direct_install_reports()
+        .map(|report| {
+            assert_eq!(report.state, crate::fabric::InstallState::Installed);
+            report.authority.grant().target().receiver
+        })
+        .collect();
+    assert_eq!(installed, [Some(1), Some(2)]);
+    assert_eq!(
+        fabric_confirmation(&mut control, path.receiver(), Some(&source), execution),
+        Some(wire::ExecutionStatus::Installed as i32)
+    );
+
+    for sequence in [100, 101, 102] {
+        publish_direct_video(&mut tx, &mut path, tx_mid, tx_pt, sequence, None).await;
+        path.drive_fabric();
+        rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
+        path.receiver().drain_direct_rtp(rx.clock.monotonic);
+        let ssrcs = if sequence == 100 {
+            &[7, 8][..]
+        } else {
+            &[8][..]
+        };
+        for _ in ssrcs {
+            let admitted = (0..16)
+                .find_map(|_| {
+                    rx.step(path.receiver(), None);
+                    path.handoff()
+                })
+                .expect("exact Native RTC handoff");
+            if sequence == 101 {
+                path.prove_scoped_tcp_cutoff(admitted, Some(2));
+            } else {
+                submit_direct_video(&mut rx, &mut path, admitted);
+            }
+        }
+        let mut actual: Vec<_> = rx
+            .received
+            .drain(..)
+            .map(|packet| {
+                assert_eq!(
+                    packet.payload.as_ref(),
+                    [0xff, 0x00, sequence.to_le_bytes()[0]]
+                );
+                *packet.header.ssrc
+            })
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, if sequence == 101 { &[] } else { ssrcs });
+        if sequence == 100 {
+            path.set_receivers(&[Some(2)]);
+        }
+    }
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -4094,7 +4280,7 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
         .await;
         path.drive_fabric();
         let pending = admit(&mut pair, &mut path).expect("RTC ticket for scoped writer cutoff");
-        path.prove_scoped_tcp_cutoff(pending);
+        path.prove_scoped_tcp_cutoff(pending, None);
         publish_direct_video(
             &mut tx,
             &mut path,

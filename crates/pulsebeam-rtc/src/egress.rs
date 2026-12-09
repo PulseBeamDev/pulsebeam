@@ -398,13 +398,8 @@ impl MediaEgress {
         primary: Option<u32>,
         answer_only: bool,
     ) -> Option<[u32; 2]> {
-        let key = match primary {
-            Some(primary) => *self.by_ssrc.get(&primary)?,
-            None => self.active_sender(mid, None)?,
-        };
-        let sender = self.senders.get(&key)?;
-        (sender.facts.mid.as_ref() == mid
-            && (!answer_only || sender.declared_in_answer)
+        let sender = self.sender_description(mid, primary)?;
+        ((!answer_only || sender.declared_in_answer)
             && sender.facts.kind == MediaKind::Video
             && sender.facts.retransmission_payload_type.is_some()
             && sender.rid.is_none()
@@ -412,18 +407,29 @@ impl MediaEgress {
             .then_some([sender.ssrc, sender.rtx_ssrc])
     }
 
+    fn sender_description(&self, mid: &str, primary: Option<u32>) -> Option<&Sender> {
+        // A specific installed sender has a wire description even while paused.
+        // Without a primary, only an unambiguous active sender identifies a binding.
+        let key = match primary {
+            Some(primary) => *self.by_ssrc.get(&primary)?,
+            None => self.active_sender(mid, None)?,
+        };
+        let sender = self.senders.get(&key)?;
+        (sender.facts.mid.as_ref() == mid && primary.is_none_or(|ssrc| sender.ssrc == ssrc))
+            .then_some(sender)
+    }
+
     pub(crate) fn extension_form(
         &self,
         mid: &str,
-        ssrc: Option<u32>,
+        primary: Option<u32>,
     ) -> Option<crate::RtpExtensionForm> {
-        self.senders
-            .get(&self.active_sender(mid, ssrc)?)
+        self.sender_description(mid, primary)
             .map(sender_extension_form)
     }
 
     pub(crate) fn extension_id(&self, mid: &str, primary: Option<u32>, uri: &str) -> Option<u8> {
-        media_extension_id(self.senders.get(&self.active_sender(mid, primary)?)?, uri)
+        media_extension_id(self.sender_description(mid, primary)?, uri)
     }
 
     pub(crate) fn progress(
@@ -431,7 +437,7 @@ impl MediaEgress {
         mid: &str,
         primary: Option<u32>,
     ) -> Option<(Option<u64>, Option<u64>)> {
-        let sender = self.senders.get(&self.active_sender(mid, primary)?)?;
+        let sender = self.sender_description(mid, primary)?;
         Some((sender.highest_sequence, sender.highest_sender_report))
     }
 

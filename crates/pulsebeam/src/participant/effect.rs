@@ -15,6 +15,10 @@ pub enum ParticipantEffect {
         publication_id: crate::entity::PublicationKey,
         reason: TrackRemoval,
     },
+    NativeSourceRemoved {
+        publication_id: crate::entity::PublicationKey,
+        reason: TrackRemoval,
+    },
     TrackSubscribed {
         publication_id: crate::entity::PublicationKey,
     },
@@ -33,6 +37,7 @@ impl ParticipantEffect {
     pub(crate) fn publication_id(&self) -> Option<crate::entity::PublicationKey> {
         match self {
             Self::TrackCandidateAdded { track } => Some(track.id()),
+            Self::NativeSourceRemoved { .. } => None,
             Self::TrackCandidateRemoved { publication_id, .. }
             | Self::TrackSubscribed { publication_id }
             | Self::TrackUnsubscribed { publication_id }

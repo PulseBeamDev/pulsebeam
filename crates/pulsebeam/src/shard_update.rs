@@ -65,6 +65,7 @@ impl CompiledRoute {
 pub(crate) struct TrackPlan {
     pub remote: Vec<NodeRouteAddress>,
     pub wan_transit: bool,
+    pub direct_demand: bool,
     pub reverse_route: Option<NodeRouteAddress>,
     pub compiled_remote: Vec<CompiledRoute>,
     pub compiled_reverse: Option<CompiledRoute>,
@@ -79,6 +80,7 @@ impl TrackPlan {
         Self {
             remote,
             wan_transit: false,
+            direct_demand: false,
             reverse_route,
             compiled_remote: Vec::new(),
             compiled_reverse: None,

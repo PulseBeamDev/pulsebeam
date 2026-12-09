@@ -523,6 +523,7 @@ struct TrackRuntime {
 pub(crate) struct InstalledTrackPlan {
     pub remote: Vec<crate::shard_update::CompiledRoute>,
     pub wan_transit: bool,
+    pub direct_demand: bool,
     pub reverse_route: Option<crate::shard_update::CompiledRoute>,
 }
 

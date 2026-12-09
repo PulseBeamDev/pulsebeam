@@ -25,6 +25,7 @@ pub struct ParticipantMeta {
     pub transport: Option<NodeTransportAddress>,
     pub connection_id: ConnectionId,
     pub profile: SignalingProtocol,
+    pub(super) native_rtc: bool,
     pub authorization: Option<super::controller::AuthorizationLease>,
     pub materialized: bool,
     pub(super) claim: Option<ClaimRank>,
@@ -132,6 +133,7 @@ impl RoomRegistry {
                 transport,
                 connection_id,
                 profile: SignalingProtocol::State,
+                native_rtc: false,
                 authorization: None,
                 materialized: false,
                 claim: Some(ClaimRank::root(connection_id)),
@@ -330,6 +332,7 @@ impl RoomRegistry {
                 transport: Some(transport),
                 connection_id,
                 profile,
+                native_rtc: false,
                 authorization: None,
                 materialized: true,
                 claim: Some(claim),
@@ -374,11 +377,18 @@ impl RoomRegistry {
             transport: Some(transport),
             connection_id,
             profile,
+            native_rtc: false,
             authorization: None,
             materialized: true,
             claim: None,
         });
         Ok(())
+    }
+
+    pub(super) fn mark_native_rtc(&mut self, connection: ConnectionId) {
+        if let Some(meta) = self.connections.get_mut(&connection) {
+            meta.native_rtc = true;
+        }
     }
 
     fn install_joined(

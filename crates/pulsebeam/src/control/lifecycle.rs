@@ -21,7 +21,7 @@ use crate::{
     participant::ParticipantEffect,
     route::{
         NodeRouteAddress,
-        fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
+        fabric::{RtpSourceEncoding, ShardDataReady, local::Emission, subscriber::Target},
     },
     shard_update::{
         FabricInterests, ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate,
@@ -56,6 +56,7 @@ struct BoundParticipantLocation {
     participant: ParticipantId,
     connection: ConnectionId,
     profile: SignalingProtocol,
+    native_rtc: bool,
 }
 
 impl BoundParticipantLocation {
@@ -77,6 +78,7 @@ impl BoundParticipantLocation {
             participant,
             connection: meta.connection_id,
             profile: meta.profile,
+            native_rtc: meta.native_rtc,
         })
     }
 
@@ -219,15 +221,20 @@ struct DesiredTrackState {
     locations: HashMap<Subscriber, BoundParticipantLocation>,
 }
 
-fn is_direct_whep(
+fn is_direct_rtp(
     track: &Track,
-    origin: Option<SignalingProtocol>,
-    receiver: SignalingProtocol,
+    origin: Option<BoundParticipantLocation>,
+    receiver: BoundParticipantLocation,
 ) -> bool {
     use pulsebeam_proto::state::codec_format::Codec;
 
-    origin == Some(SignalingProtocol::Whip)
-        && receiver == SignalingProtocol::Whep
+    let Some(origin) = origin else { return false };
+    if receiver.native_rtc {
+        return (origin.native_rtc || origin.profile == SignalingProtocol::Whip)
+            && matches!(track, Track::Audio(audio) if audio.format.as_ref().is_some_and(|format| matches!(format.known_codec(), Some(Codec::Opus(_)))));
+    }
+    origin.profile == SignalingProtocol::Whip
+        && receiver.profile == SignalingProtocol::Whep
         && match track {
             Track::Audio(_) => true,
             Track::Video(video) => video.format.as_ref().is_some_and(|format| {
@@ -241,19 +248,15 @@ fn is_direct_whep(
 }
 
 impl DesiredTrackState {
-    fn direct_whep(&self, receiver: BoundParticipantLocation) -> bool {
-        is_direct_whep(
-            &self.track,
-            self.origin.map(|origin| origin.profile),
-            receiver.profile,
-        )
+    fn direct_rtp(&self, receiver: BoundParticipantLocation) -> bool {
+        is_direct_rtp(&self.track, self.origin, receiver)
     }
     fn candidate_remote_shards(&self) -> Vec<ShardId> {
         let mut shards = self
             .candidates
             .iter()
             .filter_map(|participant| self.locations.get(participant))
-            .filter(|location| !self.direct_whep(**location))
+            .filter(|location| !self.direct_rtp(**location))
             .map(|location| location.shard)
             .chain(self.transit)
             .filter(|shard| self.origin.is_none_or(|origin| *shard != origin.shard))
@@ -269,7 +272,7 @@ impl DesiredTrackState {
             .bindings
             .iter()
             .filter_map(|participant| self.locations.get(participant))
-            .filter(|location| !self.direct_whep(**location))
+            .filter(|location| !self.direct_rtp(**location))
             .map(|location| location.shard)
             .chain(self.transit)
             .filter(|shard| self.origin.is_none_or(|origin| *shard != origin.shard))
@@ -287,6 +290,7 @@ struct RuntimePlan {
     publication_id: PublicationKey,
     remote: Vec<NodeRouteAddress>,
     wan_transit: bool,
+    direct_demand: bool,
     reverse: Option<NodeRouteAddress>,
 }
 
@@ -443,7 +447,7 @@ impl TrackLifecycle {
         grant.is_live()
             && self
                 .fabric_subscribers
-                .get(grant.publication(), grant.connection())
+                .get(grant.publication(), grant.target())
                 .is_some_and(|current| current.same_grant(grant))
     }
 
@@ -1445,11 +1449,7 @@ impl TrackLifecycle {
         for participant in candidates {
             let location = BoundParticipantLocation::for_subscriber(registry, *participant)
                 .expect("retained candidate must remain bound in its admitted room");
-            if is_direct_whep(
-                track,
-                origin_location.map(|origin| origin.profile),
-                location.profile,
-            ) {
+            if is_direct_rtp(track, origin_location, location) {
                 continue;
             }
             candidate_shards.insert(location.shard);
@@ -1729,16 +1729,19 @@ impl TrackLifecycle {
         desired: Option<&DesiredTrackState>,
         stager: &mut TrackLifecycleStager,
     ) {
-        let current = desired
-            .into_iter()
-            .flat_map(|desired| {
-                desired
-                    .bindings
-                    .iter()
-                    .filter_map(|id| desired.locations.get(id))
-            })
-            .map(|location| location.connection)
-            .collect();
+        let mut current = std::collections::BTreeSet::new();
+        if let Some(desired) = desired {
+            for location in desired
+                .bindings
+                .iter()
+                .filter_map(|id| desired.locations.get(id))
+            {
+                if !location.native_rtc || !desired.direct_rtp(*location) {
+                    current.insert(location.connection.into());
+                }
+            }
+            current.extend(self.direct_native_targets(identity, desired));
+        }
         let publication = identity.publication_id;
         let change = self.fabric_subscribers.replace(publication, &current);
         let mut changes = BTreeMap::new();
@@ -1758,17 +1761,12 @@ impl TrackLifecycle {
             }
         }
         for subscriber in change.opened {
-            if let Some((_, meta)) = registry.get_connection(subscriber.connection())
-                && !desired.is_some_and(|desired| {
-                    is_direct_whep(
-                        &desired.track,
-                        desired.origin.map(|origin| origin.profile),
-                        meta.profile,
-                    )
-                })
+            if let Some((participant, meta)) = registry.get_connection(subscriber.connection())
+                && let Some(location) = BoundParticipantLocation::new(participant, meta)
+                && !desired.is_some_and(|desired| desired.direct_rtp(location))
             {
                 changes
-                    .entry(meta.shard_id)
+                    .entry(location.shard)
                     .or_insert_with(delta)
                     .subscribe
                     .push(subscriber);
@@ -1779,6 +1777,26 @@ impl TrackLifecycle {
                 .operations
                 .push(TrackLifecycleOperation::Interests { shard, change });
         }
+    }
+
+    fn direct_native_targets<'a>(
+        &'a self,
+        identity: TrackAncestry,
+        desired: &'a DesiredTrackState,
+    ) -> impl Iterator<Item = Target> + 'a {
+        self.topology
+            .enabled_receivers(identity.room_id, identity.publication_id)
+            .filter(move |(connection, _)| {
+                let subscriber = Subscriber::Connection(*connection);
+                desired.bindings.contains(&subscriber)
+                    && desired.locations.get(&subscriber).is_some_and(|location| {
+                        location.native_rtc && desired.direct_rtp(*location)
+                    })
+            })
+            .map(|(connection, reference)| Target {
+                connection,
+                receiver: Some(reference),
+            })
     }
 
     fn reconcile_remote_residency(
@@ -1889,6 +1907,10 @@ impl TrackLifecycle {
                 publication_id: placement.placement.publication_id,
                 remote,
                 wan_transit: false,
+                direct_demand: self
+                    .direct_native_targets(identity, desired)
+                    .next()
+                    .is_some(),
                 reverse: desired.track.reverse(),
             },
         );
@@ -1937,20 +1959,25 @@ impl TrackLifecycle {
             _ => None,
         };
         if let Some((source, capability)) = direct {
-            for location in desired
-                .bindings
-                .iter()
-                .filter_map(|id| desired.locations.get(id))
-            {
-                if desired.direct_whep(*location)
-                    && let Some(grant) = self
-                        .fabric_subscribers
-                        .get(identity.publication_id, location.connection)
-                {
+            let whep = desired.bindings.iter().filter_map(|subscriber| {
+                let location = desired.locations.get(subscriber)?;
+                (location.profile == SignalingProtocol::Whep && desired.direct_rtp(*location))
+                    .then_some((location.connection.into(), location.shard))
+            });
+            let native = self
+                .direct_native_targets(identity, desired)
+                .filter_map(|target| {
+                    let location = desired
+                        .locations
+                        .get(&Subscriber::Connection(target.connection))?;
+                    Some((target, location.shard))
+                });
+            for (target, shard) in whep.chain(native) {
+                if let Some(grant) = self.fabric_subscribers.get(identity.publication_id, target) {
                     stager.update(
-                        location.shard,
+                        shard,
                         ShardUpdateOp::InstallDirectRtp {
-                            shard: location.shard,
+                            shard,
                             grant,
                             source: capability.clone(),
                             emission: source.emission,
@@ -1978,6 +2005,7 @@ impl TrackLifecycle {
                     publication_id: destination.placement.publication_id,
                     remote: Vec::new(),
                     wan_transit: desired.transit == Some(shard),
+                    direct_demand: false,
                     reverse: desired.track.reverse(),
                 },
             );
@@ -2027,6 +2055,7 @@ impl TrackLifecycle {
         stager.update(runtime.shard, ShardUpdateOp::Placeholder);
         let mut plan = TrackPlan::new(runtime.remote, runtime.reverse);
         plan.wan_transit = runtime.wan_transit;
+        plan.direct_demand = runtime.direct_demand;
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }
 
@@ -2073,30 +2102,38 @@ impl TrackLifecycle {
         }) else {
             return;
         };
-        let origin = (!self.ingress.contains_key(&identity))
-            .then(|| {
-                BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
-            })
-            .flatten();
-        if self.topology.track(identity).is_some_and(|track| {
-            is_direct_whep(track, origin.map(|origin| origin.profile), location.profile)
-        }) {
-            return;
-        }
-        let participant = location.participant;
-        let requires_placement = matches!(
-            effect,
-            ParticipantEffect::TrackCandidateAdded { .. }
-                | ParticipantEffect::TrackSubscribed { .. }
-        );
-        if !self.placements.contains_key(&(identity, location.shard)) {
-            if requires_placement {
-                debug_assert!(
-                    false,
-                    "a live lifecycle participant must have a track placement: identity={identity:?} participant={participant:?} shard={:?} effect={effect:?}",
-                    location.shard,
+        let direct = self.topology.track(identity).is_some_and(|track| {
+            let origin = (!self.ingress.contains_key(&identity))
+                .then(|| registry.get_incarnation(identity.publisher, track.meta().connection_id))
+                .flatten()
+                .and_then(|meta| BoundParticipantLocation::new(identity.publisher, meta));
+            is_direct_rtp(track, origin, location)
+        });
+        if direct || !self.placements.contains_key(&(identity, location.shard)) {
+            if location.native_rtc
+                && let ParticipantEffect::TrackCandidateRemoved {
+                    publication_id,
+                    reason,
+                } = effect
+            {
+                stager.participant(
+                    location,
+                    ParticipantEffect::NativeSourceRemoved {
+                        publication_id,
+                        reason,
+                    },
                 );
+                return;
             }
+            debug_assert!(
+                direct
+                    || !matches!(
+                        effect,
+                        ParticipantEffect::TrackCandidateAdded { .. }
+                            | ParticipantEffect::TrackSubscribed { .. }
+                    ),
+                "a live lifecycle participant must have a track placement: identity={identity:?} location={location:?} effect={effect:?}"
+            );
             return;
         }
 
@@ -2395,7 +2432,8 @@ mod tests {
     fn effect_kind(effect: &ParticipantEffect) -> EffectKind {
         match effect {
             ParticipantEffect::TrackCandidateAdded { .. } => EffectKind::CandidateAdded,
-            ParticipantEffect::TrackCandidateRemoved { .. } => EffectKind::CandidateRemoved,
+            ParticipantEffect::TrackCandidateRemoved { .. }
+            | ParticipantEffect::NativeSourceRemoved { .. } => EffectKind::CandidateRemoved,
             ParticipantEffect::TrackSubscribed { .. } => EffectKind::Subscribed,
             ParticipantEffect::TrackUnsubscribed { .. } => EffectKind::Unsubscribed,
             ParticipantEffect::TrackPublished { .. } => EffectKind::Published,
@@ -2999,14 +3037,21 @@ mod tests {
     }
 
     #[test]
-    fn whip_to_whep_installs_an_exact_grant_without_a_remote_view() {
+    fn direct_rtc_installs_an_exact_grant_without_a_remote_view() {
         use pulsebeam_core::fabric::Profile;
         for profile in [Profile::Opus, Profile::H264, Profile::Vp8, Profile::Vp9] {
-            assert_direct_whip_match(profile);
+            assert_direct_rtp_match(profile, SignalingProtocol::Whip, SignalingProtocol::Whep);
+        }
+        for source in [SignalingProtocol::Whip, SignalingProtocol::State] {
+            assert_direct_rtp_match(Profile::Opus, source, SignalingProtocol::State);
         }
     }
 
-    fn assert_direct_whip_match(profile: pulsebeam_core::fabric::Profile) {
+    fn assert_direct_rtp_match(
+        profile: pulsebeam_core::fabric::Profile,
+        sender_profile: SignalingProtocol,
+        receiver_profile: SignalingProtocol,
+    ) {
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let mut registry = RoomRegistry::new();
         let mut lifecycle = TrackLifecycle::new(2);
@@ -3029,8 +3074,15 @@ mod tests {
                 .unwrap();
             connection
         };
-        let publisher = join(1, 0, SignalingProtocol::Whip);
-        let receiver = join(2, 1, SignalingProtocol::Whep);
+        let publisher = join(1, 0, sender_profile);
+        let receiver = join(2, 1, receiver_profile);
+        if sender_profile == SignalingProtocol::State {
+            registry.mark_native_rtc(publisher);
+        }
+        let native = receiver_profile == SignalingProtocol::State;
+        if native {
+            registry.mark_native_rtc(receiver);
+        }
         let joined_room = room(1);
         registry.update_authorization(
             &participant(2), receiver,
@@ -3083,7 +3135,7 @@ mod tests {
             video.format = Some(CodecFormat::from(codec));
             Track::Video(video)
         } else {
-            Track::audio(meta.clone(), None)
+            crate::control::native::fixture::audio_track(meta.clone())
         };
         let identity = TrackAncestry::from_track(&source);
         let now = Instant::now();
@@ -3153,9 +3205,38 @@ mod tests {
         assert!(installs.next().is_none());
         assert_eq!(grant.connection(), receiver);
         assert_eq!(grant.publication(), publication);
+        assert_eq!(grant.target().receiver, native.then_some(1));
         assert!(grant.is_live());
+        assert!(changes.operations.iter().any(|operation| matches!(operation,
+            TrackLifecycleOperation::Plans { shard, plans } if *shard == ShardId::new(0)
+                && plans.iter().any(|update| update.plan.as_ref().is_some_and(|plan| plan.direct_demand == native && plan.remote.is_empty()))
+        )));
         lifecycle.unsubscribe_owned(room(1), Subscriber::Connection(receiver), 1, &registry, now);
         assert!(!grant.is_live());
+        if native {
+            lifecycle.set_owned_subscription(
+                receiver,
+                super::super::topology::OwnedSubscription {
+                    subscriber: participant(2),
+                    source_room: room(1),
+                    reference: 2,
+                    track: publication,
+                    enabled: false,
+                },
+                &registry,
+                now,
+            );
+            let ended = lifecycle
+                .unpublish(endpoint(1, 1), publication, &registry, now)
+                .unwrap();
+            assert!(ended.operations.iter().any(|operation| matches!(operation,
+                TrackLifecycleOperation::ParticipantEffect {
+                    connection,
+                    effect: ParticipantEffect::NativeSourceRemoved { publication_id, reason: crate::participant::effect::TrackRemoval::SourceEnded },
+                    ..
+                } if *connection == receiver && *publication_id == publication
+            )));
+        }
     }
 
     #[test]

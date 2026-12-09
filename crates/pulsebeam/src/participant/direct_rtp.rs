@@ -25,7 +25,6 @@ pub(super) struct Inbox {
 }
 
 pub(super) struct Binding {
-    pub(super) publication: PublicationKey,
     pub(super) mid: Mid,
     pub(super) authority: Match,
     pub(super) dependency_descriptors: bool,
@@ -43,10 +42,15 @@ impl Inbox {
         }
     }
 
-    pub(super) fn binding(&self, publication: PublicationKey) -> Option<&Binding> {
-        self.bindings
-            .values()
-            .find(|binding| binding.publication == publication)
+    pub(super) fn binding(
+        &self,
+        publication: PublicationKey,
+        receiver: Option<u64>,
+    ) -> Option<&Binding> {
+        self.bindings.values().find(|binding| {
+            let grant = binding.authority.grant();
+            grant.publication() == publication && grant.target().receiver == receiver
+        })
     }
 
     pub(super) fn install(&mut self, binding: Binding) {
@@ -67,8 +71,7 @@ impl Inbox {
         })
     }
 
-    pub(super) fn revoke(&mut self, publication: PublicationKey) -> Option<(MediaScope, Mid)> {
-        let id = self.binding(publication)?.authority.id();
+    pub(super) fn revoke(&mut self, id: NonZeroU64) -> Option<(MediaScope, Mid)> {
         let binding = self.bindings.remove(&id)?;
         binding.authority.revoke();
         self.held.take_if(|held| held.authority.id() == id);
@@ -85,7 +88,12 @@ impl Inbox {
         &mut self,
         now: Instant,
         unix_now: u64,
-        mut write: impl FnMut(Mid, MediaScope, CandidatePacket<'_, '_>) -> Result<(), AdmissionError>,
+        mut write: impl FnMut(
+            Mid,
+            &Match,
+            MediaScope,
+            CandidatePacket<'_, '_>,
+        ) -> Result<(), AdmissionError>,
     ) -> Option<Instant> {
         for _ in 0..8 {
             let Some(delivery) = self.held.take().or_else(|| self.subscriber.try_receive()) else {
@@ -137,6 +145,7 @@ impl Inbox {
             if matches!(
                 write(
                     binding.mid,
+                    &delivery.authority,
                     scope(delivery.authority.id()),
                     (position, &image, output)
                 ),

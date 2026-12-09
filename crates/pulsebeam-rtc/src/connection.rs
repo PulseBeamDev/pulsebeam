@@ -418,8 +418,8 @@ impl RtcConnection {
         self.ingress.sdp_receive_binding(primary)
     }
 
-    /// Wire form used by the active sender. Without a primary SSRC the MID
-    /// must resolve to exactly one active encoding, as with `write_rtp`.
+    /// Wire form for the installed primary, including while paused. Without a
+    /// primary SSRC the MID must resolve to exactly one active encoding.
     pub fn rtp_egress_extension_form(
         &self,
         mid: &str,
@@ -436,7 +436,7 @@ impl RtcConnection {
     }
 
     /// Highest committed primary index and extended Sender Report timestamp
-    /// for the active sender. Queued and cancelled transmissions do not count.
+    /// for the installed primary. Queued and cancelled transmissions do not count.
     pub fn rtp_egress_progress(
         &self,
         mid: &str,
@@ -445,7 +445,7 @@ impl RtcConnection {
         self.egress.progress(mid, primary)
     }
 
-    /// The active output ID for a caller-supplied semantic media extension.
+    /// The installed output ID for a caller-supplied semantic media extension.
     pub fn rtp_egress_extension_id(
         &self,
         mid: &str,

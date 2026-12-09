@@ -1517,7 +1517,14 @@ impl ShardExecution {
         let frames: Vec<_> = self
             .writes
             .flow_frames()
-            .filter(|(_, _, frame)| frame.cutoff == Some(cutoff))
+            .filter(|(_, _, frame)| {
+                frame.cutoff == Some(cutoff)
+                    || frame.grant.as_ref().is_some_and(|grant| {
+                        !grant.is_live()
+                            && grant.connection() == cutoff.connection
+                            && grant.target().receiver == Some(cutoff.reference)
+                    })
+            })
             .map(|(connection, flow, frame)| (connection, *flow, frame.clone()))
             .collect();
         if frames.is_empty() {
@@ -1776,7 +1783,7 @@ impl ShardExecution {
             || self
                 .runtime
                 .fabric_plan(track)
-                .is_some_and(|plan| !plan.remote.is_empty())
+                .is_some_and(|plan| plan.direct_demand || !plan.remote.is_empty())
     }
 
     fn has_publisher_interest(&self, track: crate::keys::TrackHandle, now: Instant) -> bool {
@@ -2393,7 +2400,7 @@ impl ShardExecution {
                     return;
                 };
                 if self.registry.resolve_mut(receiver).is_some_and(|owner| {
-                    owner.install_direct_whep_rtp(
+                    owner.install_direct_rtp(
                         fabric,
                         source,
                         *emission,
@@ -2627,6 +2634,7 @@ impl ShardExecution {
                     Some(crate::shard::router::InstalledTrackPlan {
                         remote: plan.compiled_remote.clone(),
                         wan_transit: plan.wan_transit,
+                        direct_demand: plan.direct_demand,
                         reverse_route: plan
                             .compiled_network_reverse
                             .as_ref()
@@ -2773,7 +2781,7 @@ impl ShardExecution {
         if let Some(profile) = whole_profile
             && let Some((mid, primary)) = receiver.whep_rtp_output(publication, profile)
         {
-            if receiver.has_direct_rtp(publication)
+            if receiver.has_direct_whep_rtp(publication)
                 || self
                     .runtime
                     .fabric_source_for_track(track)
@@ -2826,7 +2834,9 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        if whip && let Some(owner) = self.registry.resolve_mut(publisher) {
+        if (whip || profile == Profile::Opus)
+            && let Some(owner) = self.registry.resolve_mut(publisher)
+        {
             let channel = profile
                 .is_video()
                 .then(|| {

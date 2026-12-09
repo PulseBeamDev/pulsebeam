@@ -5,7 +5,6 @@ use crate::control::native::{
     ReceiveTransport as ReceivePlan, ReceiverPolicy, ReceiverPreparation, ResourceExecution,
 };
 use crate::participant::policy::{ExecutionFailureContext, ExecutionFailureKind};
-use slotmap::Key as _;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound::{Excluded, Included},
@@ -18,7 +17,6 @@ pub(super) struct NativeReceivers {
     reliable_owners: BTreeMap<u64, u64>,
     sources: BTreeMap<[u8; 16], Source>,
     source_refs: BTreeSet<([u8; 16], u64)>,
-    received: BTreeSet<(u64, u64)>,
     source_work: VecDeque<[u8; 16]>,
     pub(super) channels: BTreeMap<crate::media::ChannelId, u64>,
     mids: BTreeMap<Mid, u64>,
@@ -33,6 +31,7 @@ pub(super) struct Receiver {
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
     handle: Option<TrackHandle>,
+    direct: Option<crate::fabric::Match>,
     enabled: bool,
     failed: bool,
     pub(super) opened: bool,
@@ -201,15 +200,19 @@ impl NativeReceivers {
             && !receiver.failed
             && receiver.installed()
             && !receiver.retiring
-            && self
-                .sources
-                .get(receiver.source.as_bytes())
-                .is_some_and(|source| {
-                    !source.retired
-                        && source.bound
-                        && source.handle.is_some()
-                        && source.handle == receiver.handle
-                })
+            && (receiver
+                .direct
+                .as_ref()
+                .is_some_and(crate::fabric::Match::is_live)
+                || self
+                    .sources
+                    .get(receiver.source.as_bytes())
+                    .is_some_and(|source| {
+                        !source.retired
+                            && source.bound
+                            && source.handle.is_some()
+                            && source.handle == receiver.handle
+                    }))
     }
 
     fn queue_source(&mut self, id: [u8; 16]) {
@@ -256,9 +259,6 @@ impl NativeReceivers {
                     self.mids.remove(&rtp.mid());
                 }
             }
-        }
-        if let Some(handle) = receiver.handle {
-            self.received.remove(&(handle.data().as_ffi(), reference));
         }
         self.source_refs
             .remove(&(*receiver.source.as_bytes(), reference));
@@ -446,19 +446,7 @@ impl Connection {
             }
             return true;
         }
-        if let Some(previous) = receiver.handle {
-            self.native_receivers
-                .received
-                .remove(&(previous.data().as_ffi(), reference));
-        }
         receiver.handle = handle;
-        if let Some(handle) = handle
-            && receiver.fabric.is_none()
-        {
-            self.native_receivers
-                .received
-                .insert((handle.data().as_ffi(), reference));
-        }
         let Some(receiver) = self.native_receivers.receivers.get(&reference) else {
             return true;
         };
@@ -666,6 +654,7 @@ impl Connection {
                 source,
                 source_room,
                 handle: None,
+                direct: None,
                 enabled: false,
                 failed: false,
                 transport,
@@ -974,6 +963,103 @@ impl Connection {
         ))
     }
 
+    pub(super) fn direct_native_rtp_output(
+        &self,
+        grant: &crate::route::fabric::subscriber::Subscriber,
+        profile: pulsebeam_core::fabric::Profile,
+    ) -> Option<(Mid, u32)> {
+        let reference = grant.target().receiver?;
+        let receiver = self.native_receivers.receivers.get(&reference)?;
+        if self.native_callback_fenced(reference)
+            || receiver.source != grant.publication()
+            || !receiver.opened
+            || !receiver.enabled
+            || receiver.failed
+            || receiver.retiring
+            || self
+                .native_receivers
+                .sources
+                .get(receiver.source.as_bytes())?
+                .retired
+        {
+            return None;
+        }
+        let ReceiveTransport::Rtp(rtp) = &receiver.transport else {
+            return None;
+        };
+        (rtp.fabric_profile == Some(profile)).then(|| (rtp.mid(), rtp.ssrc().into()))
+    }
+
+    pub(super) fn update_direct_native_receiver(
+        &mut self,
+        authority: &crate::fabric::Match,
+        installed: bool,
+    ) {
+        let grant = authority.grant();
+        let Some(reference) = grant.target().receiver else {
+            return;
+        };
+        if installed
+            && self
+                .direct_native_rtp_output(grant, pulsebeam_core::fabric::Profile::Opus)
+                .is_none()
+        {
+            return;
+        }
+        let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
+            return;
+        };
+        if installed {
+            receiver.direct = Some(authority.clone());
+        } else if receiver
+            .direct
+            .as_ref()
+            .is_some_and(|current| current.id() == authority.id())
+        {
+            receiver.direct = None;
+        } else {
+            return;
+        }
+        let Some(receiver) = self
+            .native_receivers
+            .receivers
+            .get(&reference)
+            .filter(|receiver| !receiver.retiring)
+        else {
+            return;
+        };
+        let ready = self.native_receivers.receiver_ready(receiver);
+        let execution = receiver.execution(receiver.enabled, ready);
+        if self.apply_native_receiver_gate(reference, ready).is_err() {
+            self.disconnect(DisconnectReason::SignalingOutput);
+            return;
+        }
+        self.record_native_resource_observation(
+            crate::participant::policy::ResourceObservation::Receiver {
+                binding: reference,
+                execution,
+            },
+        );
+    }
+
+    pub(super) fn direct_native_rtp_active(&self, authority: &crate::fabric::Match) -> bool {
+        let Some(reference) = authority.grant().target().receiver else {
+            return true;
+        };
+        !self.native_callback_fenced(reference)
+            && self
+                .native_receivers
+                .receivers
+                .get(&reference)
+                .is_some_and(|receiver| {
+                    receiver
+                        .direct
+                        .as_ref()
+                        .is_some_and(|current| current.id() == authority.id())
+                        && self.native_receivers.receiver_ready(receiver)
+                })
+    }
+
     pub(super) fn ready_fabric_receiver_fid(&self, mid: Mid, primary: u32) -> Option<[u32; 2]> {
         let receiver = self
             .native_receivers
@@ -1104,7 +1190,13 @@ impl Connection {
         };
         let enabled = policy.enabled;
         let handle = source.handle;
-        let ready = enabled && !receiver.failed && source.bound && handle.is_some();
+        let ready = enabled
+            && !receiver.failed
+            && (source.bound && handle.is_some()
+                || receiver
+                    .direct
+                    .as_ref()
+                    .is_some_and(crate::fabric::Match::is_live));
         let execution = receiver.execution(enabled, ready);
         let Some(now) = self.finish_native_preparation(work) else {
             return;
@@ -1141,19 +1233,7 @@ impl Connection {
                 self.downstream.dirty_allocation = true;
             }
         }
-        if let Some(previous) = receiver.handle {
-            self.native_receivers
-                .received
-                .remove(&(previous.data().as_ffi(), reference));
-        }
         receiver.handle = handle;
-        if let Some(handle) = handle
-            && receiver.fabric.is_none()
-        {
-            self.native_receivers
-                .received
-                .insert((handle.data().as_ffi(), reference));
-        }
         events.set_owned_subscription(
             reference,
             receiver.source_room,
@@ -1341,23 +1421,15 @@ impl Connection {
         packet: &crate::rtp::RtpPacket,
         cache: Option<&crate::rtp::cache::TrackStreamCache>,
     ) {
-        if self.native_receivers.received.is_empty()
-            || self.disconnect_reason.is_some()
+        if self.disconnect_reason.is_some()
             || self
                 .authorization_expiry
                 .is_none_or(|expiry| expiry.is_expired_at(unix_now()))
         {
             return;
         }
-        let key = handle.data().as_ffi();
         let receivers = &mut self.native_receivers;
-        for (_, reference) in receivers
-            .received
-            .range((Included((key, 0)), Included((key, u64::MAX))))
-        {
-            let Some(receiver) = receivers.receivers.get_mut(reference) else {
-                continue;
-            };
+        for receiver in receivers.receivers.values_mut() {
             let ready = receiver.enabled
                 && !receiver.failed
                 && receiver.opened

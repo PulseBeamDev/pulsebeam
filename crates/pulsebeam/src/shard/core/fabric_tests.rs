@@ -421,13 +421,13 @@ impl DirectRtpOrigin {
         FabricRtpFixture::participant_with_sink(&mut self.execution, self.handle)
     }
 
-    pub(crate) fn take_publication(&mut self) -> Option<PublicationKey> {
+    pub(crate) fn take_publication(&mut self) -> Option<crate::track::Track> {
         while let Some(event) = self.execution.pipeline.pop_participant_event() {
             if let crate::shard::events::ParticipantEvent::Control(ShardEvent::TrackPublished(
                 track,
             )) = event
             {
-                return Some(track.id());
+                return Some(track);
             }
         }
         None
@@ -535,20 +535,35 @@ impl DirectRtpFixture {
     }
 
     pub(crate) fn install(&mut self) {
-        let receiver = self.receiver().connection_id;
-        let grant = self
-            .grants
-            .replace(self.publication, &[receiver].into())
-            .opened
-            .pop()
-            .unwrap();
-        self.execution
-            .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
-                shard: self.execution.shard_id,
-                grant,
-                source: self.source.clone(),
-                emission: self.emission,
-            });
+        self.set_receivers(&[None]);
+    }
+
+    pub(crate) fn set_receivers(&mut self, references: &[Option<u64>]) {
+        use crate::route::fabric::subscriber::Target;
+        let connection = self.receiver().connection_id;
+        let targets = references
+            .iter()
+            .map(|&receiver| Target {
+                connection,
+                receiver,
+            })
+            .collect();
+        let change = self.grants.replace(self.publication, &targets);
+        self.execution.apply_fabric_interests(&FabricInterests {
+            publication: self.publication,
+            revoke: change.closed,
+            cutoff: None,
+            subscribe: Vec::new(),
+        });
+        for grant in change.opened {
+            self.execution
+                .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
+                    shard: self.execution.shard_id,
+                    grant,
+                    source: self.source.clone(),
+                    emission: self.emission,
+                });
+        }
         assert!(
             self.execution
                 .runtime
@@ -640,13 +655,23 @@ impl DirectRtpFixture {
         });
     }
 
-    pub(crate) fn prove_scoped_tcp_cutoff(&mut self, handoff: Handoff) {
+    pub(crate) fn prove_scoped_tcp_cutoff(&mut self, handoff: Handoff, receiver: Option<u64>) {
+        use crate::route::fabric::subscriber::Target;
         use crate::shard_update::{PacketCutoff, new_shard_update};
         use pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty;
 
         assert!(self.authorizes(handoff));
         let connection = self.receiver().connection_id;
-        let exact = self.grants.get(self.publication, connection).unwrap();
+        let exact = self
+            .grants
+            .get(
+                self.publication,
+                Target {
+                    connection,
+                    receiver,
+                },
+            )
+            .unwrap();
         let execution = &mut self.execution;
         let shard = execution.shard_id;
         let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
@@ -678,8 +703,10 @@ impl DirectRtpFixture {
         assert!(revoked.closed[0].same_grant(&exact));
         let key = PacketCutoff {
             connection,
-            reference: 1,
+            reference: receiver.unwrap_or(1),
         };
+        // Native disable can close its grant without requesting a physical receipt.
+        let mark_revocation = receiver.is_none().then_some(key);
         let (mut updates, rx) = new_shard_update(shard);
         let mut application = crate::shard::updates::ShardUpdateApplication::new(shard, rx);
         updates.stage_interests(
@@ -687,7 +714,7 @@ impl DirectRtpFixture {
             FabricInterests {
                 publication: self.publication,
                 revoke: revoked.closed,
-                cutoff: Some(key),
+                cutoff: mark_revocation,
                 subscribe: Vec::new(),
             },
         );
@@ -701,7 +728,7 @@ impl DirectRtpFixture {
         assert!(!other_stop.is_cancelled());
         assert!(matches!(retired.try_recv(), Err(Empty)));
 
-        self.install();
+        self.set_receivers(&[receiver]);
         self.drive_fabric();
         let exact_successor = self
             .receiver()
@@ -715,7 +742,7 @@ impl DirectRtpFixture {
             FabricInterests {
                 publication: self.publication,
                 revoke: vec![exact],
-                cutoff: Some(key),
+                cutoff: mark_revocation,
                 subscribe: Vec::new(),
             },
         );
@@ -724,7 +751,7 @@ impl DirectRtpFixture {
             2,
             PacketCutoff {
                 connection,
-                reference: 2,
+                reference: if key.reference == 1 { 2 } else { 1 },
             },
         );
         updates.publish();
@@ -741,8 +768,6 @@ impl DirectRtpFixture {
         assert!(repeated.try_recv().is_ok());
         assert!(!other_stop.is_cancelled());
         assert!(exact_successor.is_live());
-        let publication = self.publication;
-        assert!(self.receiver().has_direct_rtp(publication));
     }
 
     pub(crate) fn handoff(&mut self) -> Option<Handoff> {
@@ -3566,7 +3591,7 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
         revoke: Vec::new(),
         cutoff: None,
         subscribe: interests
-            .replace(publication_id, &[receiver_id].into())
+            .replace(publication_id, &[receiver_id.into()].into())
             .opened,
     };
     execution.apply_fabric_interests(&subscribe);

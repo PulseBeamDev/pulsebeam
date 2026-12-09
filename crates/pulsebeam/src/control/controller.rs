@@ -2915,8 +2915,8 @@ impl ControllerActor {
             affected.resize(self.updates.len(), Fence::None);
         }
         self.publish_staged();
-        let ordered = publication
-            .is_none()
+        let receiver_cutoff = publication.is_none();
+        let ordered = receiver_cutoff
             .then(|| {
                 self.lifecycle
                     .withdraw_ordered_receiver(connection_id, reference)
@@ -2954,6 +2954,13 @@ impl ControllerActor {
         let repeat = outcomes.is_empty() && ordered.is_none();
         if repeat {
             affected.fill(Fence::Packet);
+        } else if receiver_cutoff
+            && let Some((_, owner)) = self.core.registry.get_connection(connection_id)
+            && owner.native_rtc
+            && let Some(touched) = affected.get_mut(owner.shard_id.index())
+        {
+            // A disabled receiver can still have its exact TCP writer draining.
+            *touched = Fence::Packet;
         }
         for mut outcome in outcomes {
             for op in &mut outcome.operations {
@@ -4433,6 +4440,9 @@ impl ControllerActor {
             );
         }
         if let Some(mut native) = pending.native.take() {
+            if native.model.uses_rtc() {
+                self.core.registry.mark_native_rtc(pending.connection_id());
+            }
             native
                 .model
                 .identify(pending.scope.project, pending.connection_id());

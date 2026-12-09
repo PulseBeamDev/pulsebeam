@@ -438,6 +438,15 @@ impl TrackTopology {
         room: ProjectRoomKey,
         publication: PublicationKey,
     ) -> impl Iterator<Item = ConnectionId> + '_ {
+        self.enabled_receivers(room, publication)
+            .map(|(connection, _)| connection)
+    }
+
+    pub(super) fn enabled_receivers(
+        &self,
+        room: ProjectRoomKey,
+        publication: PublicationKey,
+    ) -> impl Iterator<Item = (ConnectionId, u64)> + '_ {
         self.rooms.get(&room).into_iter().flat_map(move |room| {
             room.by_track
                 .get(&publication)
@@ -447,10 +456,9 @@ impl TrackTopology {
                     let subscription = room.subscriptions.get(id)?;
                     match subscription.subscriber {
                         Subscriber::Connection(connection)
-                            if subscription.owned_ref.is_some()
-                                && subscription.selection == SelectionPolicy::All =>
+                            if subscription.selection == SelectionPolicy::All =>
                         {
-                            Some(connection)
+                            Some((connection, subscription.owned_ref?))
                         }
                         _ => None,
                     }
