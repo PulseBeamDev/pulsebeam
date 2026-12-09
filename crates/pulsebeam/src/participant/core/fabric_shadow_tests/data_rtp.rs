@@ -167,10 +167,20 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     assert_eq!(authority.install_state(), fabric::InstallState::Installed);
 
     let capture = |rtc: &RtcConnection, event| {
-        let Event::DataChannel(DataChannelEvent::Message { channel, message }) = event else {
+        let Event::DataChannel(DataChannelEvent::Message {
+            installation,
+            message,
+            ..
+        }) = event
+        else {
             return;
         };
-        let Some(rtp) = rtc.read_rtp_data(incoming, channel, &message) else {
+        assert_eq!(installation.channel(), outgoing.installation().channel());
+        assert!(
+            rtc.read_rtp_data(incoming, outgoing.installation(), &message)
+                .is_none()
+        );
+        let Some(rtp) = rtc.read_rtp_data(incoming, installation, &message) else {
             return;
         };
         publisher.publish(fabric::Packet {

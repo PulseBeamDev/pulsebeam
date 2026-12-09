@@ -221,7 +221,8 @@ impl Connection {
             .publications
             .into_values()
         {
-            self.transport
+            let _ = self
+                .transport
                 .cancel_data_channel_installation(publication.installation);
         }
     }
@@ -762,7 +763,8 @@ impl Connection {
             .is_some_and(|publication| publication.admitted().is_none())
             && let Some(publication) = self.native_data.remove(reference)
         {
-            self.transport
+            let _ = self
+                .transport
                 .cancel_data_channel_installation(publication.installation);
             self.defer_native_preparation(work);
         }
@@ -776,7 +778,8 @@ impl Connection {
         let Some(publication) = self.native_data.remove(reference) else {
             return;
         };
-        self.transport
+        let _ = self
+            .transport
             .cancel_data_channel_installation(publication.installation);
         let release_in_completion = publication
             .preparation
@@ -816,7 +819,8 @@ impl Connection {
         if self.fabric_data.contains_key(&publication.channel) {
             self.retire_fabric_data(publication.channel, events);
         } else {
-            self.transport
+            let _ = self
+                .transport
                 .cancel_data_channel_installation(publication.installation);
         }
         if let Some(work) = publication.preparation.take() {

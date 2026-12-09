@@ -2723,9 +2723,9 @@ impl PeerEvent {
             Self::ConnectionData(DataChannelEvent::Opened { channel, .. }) => {
                 Some(FixtureDataEvent::ConnectionOpened(channel))
             }
-            Self::ConnectionData(DataChannelEvent::Message { channel, message }) => {
-                Some(FixtureDataEvent::ConnectionMessage { channel, message })
-            }
+            Self::ConnectionData(DataChannelEvent::Message {
+                channel, message, ..
+            }) => Some(FixtureDataEvent::ConnectionMessage { channel, message }),
             Self::ConnectionData(DataChannelEvent::Closed { channel }) => {
                 Some(FixtureDataEvent::ConnectionClosed(channel))
             }

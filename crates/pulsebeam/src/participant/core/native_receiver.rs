@@ -19,6 +19,7 @@ pub(super) struct NativeReceivers {
     source_refs: BTreeSet<([u8; 16], u64)>,
     source_work: VecDeque<[u8; 16]>,
     pub(super) channels: BTreeMap<crate::media::ChannelId, u64>,
+    resetting_writers: HashMap<pulsebeam_rtc::DataChannelInstallation, u64>,
     mids: BTreeMap<Mid, u64>,
     pub(super) deadlines: BTreeSet<(Instant, u64)>,
 }
@@ -37,6 +38,7 @@ pub(super) struct Receiver {
     pub(super) opened: bool,
     pub(super) installation: Option<pulsebeam_rtc::DataChannelInstallation>,
     pub(super) retiring: bool,
+    routes_retired: bool,
     preparation: Option<(Preparation, ReceiverPolicy)>,
     storage_sequence: u64,
     deadline: Option<Instant>,
@@ -296,6 +298,10 @@ impl Connection {
             .saturating_add(
                 std::mem::size_of::<Receiver>()
                     .saturating_add(std::mem::size_of::<rtp::RtpReceiver>())
+                    .saturating_add(std::mem::size_of::<(
+                        pulsebeam_rtc::DataChannelInstallation,
+                        u64,
+                    )>())
                     .saturating_mul(12),
             )
             .saturating_add(
@@ -670,6 +676,7 @@ impl Connection {
                 opened,
                 installation,
                 retiring: false,
+                routes_retired: false,
                 preparation: Some((work, policy)),
                 storage_sequence: work.scope().sequence,
                 deadline,
@@ -1301,12 +1308,15 @@ impl Connection {
             .into_values()
         {
             if !receiver.retiring {
-                self.close_native_receiver_transport(&receiver);
+                let _ = self.close_native_receiver_transport(&receiver);
             }
         }
     }
 
-    fn close_native_receiver_transport(&mut self, receiver: &Receiver) {
+    fn close_native_receiver_transport(
+        &mut self,
+        receiver: &Receiver,
+    ) -> Result<Option<pulsebeam_rtc::DataChannelInstallation>, pulsebeam_rtc::WriteError> {
         match &receiver.transport {
             ReceiveTransport::Sctp { .. } => {
                 if let Some(installation) = receiver.installation {
@@ -1319,7 +1329,13 @@ impl Connection {
                         self.fabric_data.remove(&channel);
                     }
                     self.transport
-                        .cancel_data_channel_installation(installation);
+                        .cancel_data_channel_installation(installation)?;
+                    if matches!(
+                        self.transport.data_channel_installation(installation),
+                        Some(pulsebeam_rtc::DataChannelInstallationState::Closed)
+                    ) {
+                        return Ok(Some(installation));
+                    }
                 }
             }
             ReceiveTransport::Rtp(rtp) => {
@@ -1338,6 +1354,7 @@ impl Connection {
                 }
             }
         }
+        Ok(None)
     }
 
     pub(super) fn fail_native_receiver(&mut self, reference: u64, code: ExecutionFailureKind) {
@@ -1345,7 +1362,7 @@ impl Connection {
             return;
         };
         self.record_native_receiver_binding(reference);
-        self.close_native_receiver_transport(&receiver);
+        let _ = self.close_native_receiver_transport(&receiver);
         let release_in_completion = receiver
             .preparation
             .as_ref()
@@ -1392,7 +1409,15 @@ impl Connection {
         let Some(mut receiver) = self.native_receivers.remove_receiver(reference) else {
             return;
         };
-        self.close_native_receiver_transport(&receiver);
+        match self.close_native_receiver_transport(&receiver) {
+            Ok(Some(installation)) => {
+                self.native_receivers
+                    .resetting_writers
+                    .insert(installation, reference);
+            }
+            Ok(None) => {}
+            Err(_) => self.disconnect(DisconnectReason::SignalingOutput),
+        }
         receiver.enabled = false;
         receiver.retiring = true;
         receiver.handle = None;
@@ -1409,16 +1434,53 @@ impl Connection {
     }
 
     pub(super) fn complete_native_receiver_cutoff(&mut self, reference: u64, success: bool) {
-        if !self
+        let Some(receiver) = self
             .native_receivers
             .receivers
-            .get(&reference)
-            .is_some_and(|receiver| receiver.retiring)
-        {
+            .get_mut(&reference)
+            .filter(|receiver| receiver.retiring)
+        else {
             return;
-        }
+        };
         if !success {
             self.disconnect(DisconnectReason::SignalingOutput);
+            return;
+        }
+        receiver.routes_retired = true;
+        self.release_retired_receiver(reference);
+    }
+
+    pub(super) fn native_receiver_reset(
+        &mut self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+        success: bool,
+    ) {
+        let Some(reference) = self
+            .native_receivers
+            .resetting_writers
+            .remove(&installation)
+        else {
+            return;
+        };
+        if !success {
+            self.disconnect(DisconnectReason::SignalingOutput);
+            return;
+        }
+        self.release_retired_receiver(reference);
+    }
+
+    fn release_retired_receiver(&mut self, reference: u64) {
+        let Some(receiver) = self.native_receivers.receivers.get(&reference) else {
+            return;
+        };
+        if !receiver.routes_retired
+            || self.disconnect_reason.is_some()
+            || receiver.installation.is_some_and(|installation| {
+                self.native_receivers
+                    .resetting_writers
+                    .contains_key(&installation)
+            })
+        {
             return;
         }
         self.native_receivers.remove_receiver(reference);

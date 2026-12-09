@@ -128,6 +128,8 @@ pub enum DataChannelEvent {
     },
     Message {
         channel: DataChannelId,
+        /// Exact owner of this authenticated message, even if retained across a reset.
+        installation: crate::DataChannelInstallation,
         message: DataMessage,
     },
     /// A managed request failed before physical admission. This exact-token fact

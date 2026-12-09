@@ -1249,6 +1249,11 @@ impl Association {
                 if self.push_event(
                     DataChannelEvent::Message {
                         channel: id,
+                        installation: DataChannelInstallation {
+                            context: self.context,
+                            channel: id,
+                            lifetime: channel.lifetime,
+                        },
                         message,
                     },
                     retained_payload_bytes,
@@ -2265,7 +2270,7 @@ mod tests {
         );
         assert!(!left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Opened { channel, .. }) if *channel != zero)));
         let opened = left_events.iter().position(|event| matches!(event, Event::DataChannel(DataChannelEvent::Opened { channel, .. }) if *channel == zero)).unwrap();
-        let message = left_events.iter().position(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes) }) if *channel == zero && bytes.as_ref() == b"first control")).unwrap();
+        let message = left_events.iter().position(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == zero && bytes.as_ref() == b"first control")).unwrap();
         assert!(opened < message);
         left.close_channel(now, zero)
             .expect("reset active declaration");
@@ -2716,7 +2721,7 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes) }) if channel.value() == 2 && bytes.as_ref() == b"healthy")));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if channel.value() == 2 && bytes.as_ref() == b"healthy")));
         left.test_runtime_bytes();
         right.test_runtime_bytes();
     }
@@ -2927,7 +2932,7 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes) }) if *channel == stream && *bytes == legal)));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == stream && *bytes == legal)));
         right_events.clear();
 
         left.send(
@@ -2950,7 +2955,7 @@ mod tests {
         assert!(!right.supports_unordered_data(installation, LIMIT));
         assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Closed { channel }) if *channel == stream)));
         assert!(!right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, .. }) if *channel == stream)));
-        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes) }) if *channel == signal && *bytes == independent)));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == signal && *bytes == independent)));
     }
 
     #[test]
@@ -3158,7 +3163,7 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { message: DataMessage::Binary(bytes), .. }) if bytes.as_ref() == b"new")));
+        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { installation: current, message: DataMessage::Binary(bytes), .. }) if current.channel() == id && *current != installation && bytes.as_ref() == b"new")));
         assert!(left_events.iter().all(|event| !matches!(
             event,
             Event::DataChannel(
@@ -3360,7 +3365,7 @@ mod tests {
         right.test_runtime_bytes();
         for _ in 0..records {
             assert!(
-                matches!(right.poll_event(now), Some(Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes) })) if channel.value() == 6 && bytes.is_empty())
+                matches!(right.poll_event(now), Some(Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. })) if channel.value() == 6 && bytes.is_empty())
             );
         }
         right.test_runtime_bytes();
@@ -3550,6 +3555,7 @@ mod tests {
             Event::DataChannel(DataChannelEvent::Message {
                 channel,
                 message: DataMessage::Text(bytes),
+                ..
             }) if *channel == id && bytes.is_empty()
         )));
         assert_eq!(right_events.iter().filter(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { message: DataMessage::Binary(bytes), .. }) if bytes.as_ref() == [1])).count(), 2);
@@ -3568,7 +3574,7 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes) }) if *channel == id && bytes.as_ref() == [2, 3])));
+        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == id && bytes.as_ref() == [2, 3])));
         assert_eq!(left.socket.state(), SocketState::Connected);
         assert_eq!(right.socket.state(), SocketState::Connected);
     }
@@ -4099,6 +4105,7 @@ mod tests {
         let Some(Event::DataChannel(DataChannelEvent::Message {
             channel,
             message: DataMessage::Binary(held),
+            ..
         })) = right.poll_event(at(now, start))
         else {
             panic!("healthy stream keeps its previously queued message");

@@ -767,11 +767,10 @@ impl RtcDriver {
     pub(crate) fn cancel_data_channel_installation(
         &mut self,
         installation: pulsebeam_rtc::DataChannelInstallation,
-    ) {
-        let _ = self
-            .rtc
-            .cancel_data_channel_installation(self.rtc_clock.into(), installation);
+    ) -> Result<(), pulsebeam_rtc::WriteError> {
         self.rtc_needs_drain = true;
+        self.rtc
+            .cancel_data_channel_installation(self.rtc_clock.into(), installation)
     }
 
     fn prepare_rtp_senders<'a>(

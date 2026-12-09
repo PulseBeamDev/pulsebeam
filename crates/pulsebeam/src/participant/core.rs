@@ -1651,7 +1651,8 @@ impl Connection {
         events: &mut impl ParticipantSink,
     ) {
         if let Some(entry) = self.fabric_data.remove(&cid) {
-            self.transport
+            let _ = self
+                .transport
                 .cancel_data_channel_installation(entry.installation());
             if let FabricDataLease::Input(input) = entry {
                 events.fence_fabric_source(input.source);
@@ -1661,14 +1662,18 @@ impl Connection {
 
     fn receive_fabric_data(
         &mut self,
-        cid: crate::media::ChannelId,
+        installation: pulsebeam_rtc::DataChannelInstallation,
         message: &DataMessage,
         now: Instant,
         events: &mut impl ParticipantSink,
     ) -> bool {
+        let cid = installation.channel();
         let Some(entry) = self.fabric_data.get(&cid) else {
             return false;
         };
+        if entry.installation() != installation {
+            return true;
+        }
         if !self.fabric_io_authorized()
             || !self.transport.supports_fabric_data(entry.installation())
         {
@@ -2340,9 +2345,16 @@ impl Connection {
                 }
                 self.transport.close_native_data(cid);
             }
-            Event::DataChannel(
-                DataChannelEvent::ResetComplete { .. } | DataChannelEvent::ResetFailed { .. },
-            ) => {
+            Event::DataChannel(DataChannelEvent::ResetComplete { installation, .. }) => {
+                if let Some(installation) = installation {
+                    self.native_receiver_reset(installation, true);
+                }
+                self.evaluate_native_preparations(events);
+            }
+            Event::DataChannel(DataChannelEvent::ResetFailed { installation, .. }) => {
+                if let Some(installation) = installation {
+                    self.native_receiver_reset(installation, false);
+                }
                 self.evaluate_native_preparations(events);
             }
             Event::DataChannel(DataChannelEvent::InstallationFailed { installation }) => {
@@ -2370,48 +2382,50 @@ impl Connection {
                 }
             }
             Event::DataChannel(DataChannelEvent::Message {
-                channel: cid,
+                channel,
+                installation,
                 message,
             }) => {
-                if self.receive_fabric_data(cid, &message, now, events) {
+                if self.receive_fabric_data(installation, &message, now, events) {
                     return;
                 }
-                let DataMessage::Binary(bytes) = message else {
-                    if Some(cid) == self.native_channel_id() {
-                        self.disconnect(DisconnectReason::SignalingClosed);
-                    }
-                    return;
-                };
-                if Some(cid) == self.native_channel_id() {
-                    use pulsebeam_proto::state::codec::{
-                        ClockDirection, decode_clock_control_frame,
-                    };
-                    if let Some(control) =
-                        decode_clock_control_frame(&bytes, ClockDirection::ClientToServer)
-                    {
-                        if let Ok(control) = control {
-                            self.receive_native_clock_control(control, now, events);
-                        }
-                        return;
-                    }
-                    if let Some(control) =
-                        pulsebeam_proto::state::codec::decode_data_control_frame(&bytes)
-                    {
-                        if let Ok(control) = control {
-                            self.receive_fabric_control(control, now, events);
-                        }
-                        return;
-                    }
-                    if let Some(handoff) = &self.native_handoff
-                        && !handoff.input(bytes)
-                    {
-                        self.disconnect(DisconnectReason::SignalingInput);
-                    }
+                if Some(channel) == self.native_channel_id() {
+                    self.handle_native_signaling_message(now, message, events);
                 }
             }
             _ => {
                 // tracing::warn!("unhandled event: {e:?}");
             }
+        }
+    }
+
+    fn handle_native_signaling_message(
+        &mut self,
+        now: Instant,
+        message: DataMessage,
+        events: &mut impl ParticipantSink,
+    ) {
+        let DataMessage::Binary(bytes) = message else {
+            self.disconnect(DisconnectReason::SignalingClosed);
+            return;
+        };
+        use pulsebeam_proto::state::codec::{ClockDirection, decode_clock_control_frame};
+        if let Some(control) = decode_clock_control_frame(&bytes, ClockDirection::ClientToServer) {
+            if let Ok(control) = control {
+                self.receive_native_clock_control(control, now, events);
+            }
+            return;
+        }
+        if let Some(control) = pulsebeam_proto::state::codec::decode_data_control_frame(&bytes) {
+            if let Ok(control) = control {
+                self.receive_fabric_control(control, now, events);
+            }
+            return;
+        }
+        if let Some(handoff) = &self.native_handoff
+            && !handoff.input(bytes)
+        {
+            self.disconnect(DisconnectReason::SignalingInput);
         }
     }
 

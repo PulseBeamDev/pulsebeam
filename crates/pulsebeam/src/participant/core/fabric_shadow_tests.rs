@@ -933,6 +933,52 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
         assert!(
             matches!(located.lookup.as_ref(), crate::route::fabric::relay::PeerRepairLookup::Publisher(lookup) if lookup.request == peer_request)
         );
+    } else {
+        let channel = crate::media::ChannelId::from_value(sid.get());
+        let foreign = shard
+            .publisher()
+            .fabric_data
+            .get(&channel)
+            .unwrap()
+            .installation();
+        let reference = shard.receiver().native_receivers.channels[&channel];
+        let local = shard
+            .receiver()
+            .native_receivers
+            .channel_installation(reference)
+            .unwrap();
+        assert_eq!(foreign.channel(), local.channel());
+        assert_ne!(foreign, local);
+        let retire = subscriber_control.retirement_command(reference).unwrap();
+        subscriber_control.command(retire);
+        let (owner, mut sink) = shard.receiver_with_sink();
+        owner.begin_native_control_turn(subscriber.clock.monotonic, &mut sink);
+        owner.complete_native_receiver_cutoff(reference, true);
+        assert!(owner.native_receivers.receivers.contains_key(&reference));
+        owner.handle_event(
+            subscriber.clock.monotonic,
+            Event::DataChannel(DataChannelEvent::ResetComplete {
+                channel,
+                installation: Some(foreign),
+            }),
+            &mut sink,
+        );
+        assert!(owner.native_receivers.receivers.contains_key(&reference));
+        for _ in 0..128 {
+            let (owner, mut sink) = shard.receiver_with_sink();
+            subscriber.step_with_sink(owner, None, &mut sink);
+            if !owner.native_receivers.receivers.contains_key(&reference) {
+                break;
+            }
+        }
+        assert!(
+            !shard
+                .receiver()
+                .native_receivers
+                .receivers
+                .contains_key(&reference)
+        );
+        assert!(shard.receiver().disconnect_reason.is_none());
     }
 }
 
@@ -2673,6 +2719,7 @@ async fn maximum_native_data_packet_crosses_capped_dtls13_udp() {
                 Output::Event(Event::DataChannel(DataChannelEvent::Message {
                     channel: received,
                     message: DataMessage::Binary(payload),
+                    ..
                 })) => {
                     assert_eq!(received, channel);
                     assert_eq!(payload.as_ref(), record);
@@ -3977,7 +4024,6 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     use crate::participant::core::native_data::tests::frame_for;
     use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
     use pulsebeam_proto::state as wire;
-    use pulsebeam_rtc::{DataChannelEvent, DataMessage};
     use str0m::media::{Direction, MediaKind};
 
     let (mut tx, mut sender, _, tx_mid, tx_pt, _) =
@@ -4056,12 +4102,9 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
             reference,
             wire::desired_state::Value::Present(Box::new(spec)),
         );
-        path.receiver().handle_event(
+        path.receiver().handle_native_signaling_message(
             now,
-            Event::DataChannel(DataChannelEvent::Message {
-                channel,
-                message: DataMessage::Binary(bytes.into()),
-            }),
+            DataMessage::Binary(bytes.into()),
             &mut sink,
         );
         control.service(|_| Some(&source)).unwrap();

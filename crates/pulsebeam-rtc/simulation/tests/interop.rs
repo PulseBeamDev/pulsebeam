@@ -249,6 +249,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
                 Output::Event(Event::DataChannel(pulsebeam_rtc::DataChannelEvent::Message {
                     channel,
                     message,
+                    ..
                 })) => {
                     server_data.push(message.clone());
                     connection

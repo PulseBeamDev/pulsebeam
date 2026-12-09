@@ -74,12 +74,9 @@ impl NativeParticipant {
         bytes: &[u8],
         sink: &mut impl ParticipantSink,
     ) {
-        self.endpoint.handle_event(
+        self.endpoint.handle_native_signaling_message(
             Instant::now(),
-            Event::DataChannel(DataChannelEvent::Message {
-                channel: ChannelId::from_value(0),
-                message: DataMessage::Binary(bytes.to_vec().into()),
-            }),
+            DataMessage::Binary(bytes.to_vec().into()),
             sink,
         );
         self.pump(sink);
@@ -754,7 +751,8 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     );
     participant
         .transport
-        .cancel_data_channel_installation(installation);
+        .cancel_data_channel_installation(installation)
+        .unwrap();
     let sequence = participant.native_execution.sequence;
     participant.native_data_closed(channel, &mut sink);
     participant.pump(&mut sink);

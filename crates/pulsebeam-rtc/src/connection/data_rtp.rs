@@ -5,7 +5,7 @@ use pulsebeam_core::{
 };
 use std::time::Instant;
 
-use crate::{DataChannelId, DataChannelInstallation, DataMessage, RtcConnection, WriteError};
+use crate::{DataChannelInstallation, DataMessage, RtcConnection, WriteError};
 
 /// A primary RTP scope on one installed unordered, zero-retransmit channel.
 /// It does not confer publication or subscription authority.
@@ -31,15 +31,14 @@ impl RtcConnection {
             .then_some(RtpDataChannel { installation, wire })
     }
 
-    /// Consume a primary packet from the current authenticated channel callback.
-    /// SCTP filters stale channel generations before exposing the callback.
+    /// Consume a primary packet from an authenticated message for this exact installation.
     pub fn read_rtp_data<'a>(
         &self,
         binding: RtpDataChannel,
-        channel: DataChannelId,
+        installation: DataChannelInstallation,
         message: &'a DataMessage,
     ) -> Option<RtpPacket<'a>> {
-        if channel != binding.installation.channel()
+        if installation != binding.installation
             || !self.supports_unordered_data(binding.installation, binding.wire.wire_budget())
         {
             return None;

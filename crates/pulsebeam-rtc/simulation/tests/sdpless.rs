@@ -323,7 +323,9 @@ impl Pump<'_> {
                         self.received.push((mid.to_string(), packet));
                     }
                     Output::Event(Event::DataChannel(
-                        pulsebeam_rtc::DataChannelEvent::Message { channel, message },
+                        pulsebeam_rtc::DataChannelEvent::Message {
+                            channel, message, ..
+                        },
                     )) => {
                         self.data.push(message.clone());
                         self.connection
