@@ -411,6 +411,167 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
 }
 
 #[test]
+fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
+    use crate::dtls_srtp::wan::{
+        Direction,
+        handoff::{Dropped, Submission},
+    };
+
+    let client_id = LocalIdentity::generate().unwrap();
+    let server_id = LocalIdentity::generate().unwrap();
+    let now = Instant::now();
+    let mut client = session(Role::Client, &client_id, &server_id, now);
+    let mut server = session(Role::Server, &server_id, &client_id, now);
+    let mut wire = Wire::default();
+    client.tick(now, &mut wire.send(false)).unwrap();
+    server.tick(now, &mut wire.send(true)).unwrap();
+    wire.deliver(now, &mut client, &mut server);
+    let spec = WindowSpec {
+        authority: NonZeroU64::MIN,
+        start: 0x18000,
+        ssrc: NonZeroU32::new(0x0506_0708).unwrap(),
+        direction: Direction::Send,
+        purpose: Purpose::Live,
+        expires: now + Duration::from_secs(2),
+    };
+    let rtx_spec = WindowSpec {
+        start: 0,
+        ssrc: NonZeroU32::new(0x0506_0709).unwrap(),
+        purpose: Purpose::Rtx(Rtx {
+            primary: spec.ssrc,
+            primary_pt: 102,
+            repair_pt: 111,
+        }),
+        ..spec
+    };
+    assert!(matches!(
+        client.stage_window(now, binding(true), rtx_spec),
+        Err(Error::Window)
+    ));
+    let install = |session: &mut Session, client: bool, spec| {
+        let ticket = session.stage_window(now, binding(client), spec).unwrap();
+        session.activate_window(now, ticket).unwrap();
+        ticket
+    };
+    let primary_tx = install(&mut client, true, spec);
+    let primary_rx = install(
+        &mut server,
+        false,
+        WindowSpec {
+            direction: Direction::Receive,
+            ..spec
+        },
+    );
+    let repair_tx = install(&mut client, true, rtx_spec);
+    install(
+        &mut server,
+        false,
+        WindowSpec {
+            direction: Direction::Receive,
+            ..rtx_spec
+        },
+    );
+    let original = |sequence| [0x80, 0xe6, 0x80, sequence, 1, 2, 3, 4, 5, 6, 7, 8, sequence];
+    for sequence in [0_u8, 1, 2] {
+        let position = spec.start + u64::from(sequence);
+        let prepared = client
+            .prepare_media(now, primary_tx, position, &original(sequence))
+            .unwrap();
+        assert!(matches!(
+            client.submit_media(now, prepared, &mut |_, bytes| {
+                if sequence != 1 {
+                    let received = server.open_media(now, binding(false), bytes).unwrap();
+                    assert!(!received.repaired);
+                    assert_eq!(received.position, position);
+                }
+                SocketOutcome::Accepted { bytes: bytes.len() }
+            }),
+            Submission::Accepted { .. }
+        ));
+    }
+
+    let at = now + Duration::from_millis(10);
+    let mut nack = Vec::new();
+    let mut capture = |_, bytes: &[u8]| {
+        nack.extend_from_slice(bytes);
+        SocketOutcome::Accepted { bytes: bytes.len() }
+    };
+    assert!(matches!(
+        server.send_nack(at, primary_rx, (0x7fff, 1), &mut capture),
+        Err(Error::Window)
+    ));
+    assert!(
+        server
+            .send_nack(at, primary_rx, (0x8001, 0), &mut capture)
+            .unwrap()
+    );
+    assert_eq!(nack.get(0..2), Some([0x81, 205].as_slice()));
+    let requests = client.receive_feedback(at, binding(true), &nack).unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("one missing position expected");
+    };
+    assert_eq!(
+        *request,
+        RepairRequest {
+            window: primary_tx,
+            position: spec.start + 1
+        }
+    );
+    assert!(client.receive_feedback(at, binding(true), &nack).is_err());
+    assert!(client.history.send.observations().feedback.is_empty());
+    client
+        .receive_feedback(at, binding(true), &feedback_wire(&mut server, at))
+        .unwrap();
+
+    assert!(matches!(
+        client.prepare_rtx(at, repair_tx, *request, 0, &original(2), spec.expires),
+        Err(Error::Window)
+    ));
+    let prepared = client
+        .prepare_rtx(at, repair_tx, *request, 0, &original(1), spec.expires)
+        .unwrap();
+    let mut repair_wire = Vec::new();
+    assert!(matches!(
+        client.submit_media(at, prepared, &mut |_, bytes| {
+            repair_wire.extend_from_slice(bytes);
+            SocketOutcome::Accepted { bytes: bytes.len() }
+        }),
+        Submission::Accepted { .. }
+    ));
+    let repaired = server.open_media(at, binding(false), &repair_wire).unwrap();
+    assert!(repaired.repaired);
+    assert_eq!(repaired.window, primary_rx);
+    assert_eq!(repaired.position, request.position);
+    assert_eq!(repaired.plaintext, original(1));
+
+    let expires = at + Duration::from_millis(1);
+    let expired = client
+        .prepare_rtx(at, repair_tx, *request, 1, &original(1), expires)
+        .unwrap();
+    assert!(matches!(
+        client.submit_media(expires, expired, &mut |_, _| panic!(
+            "expired original emitted RTX"
+        )),
+        Submission::Dropped(Dropped::Stale)
+    ));
+    let held = client
+        .prepare_rtx(expires, repair_tx, *request, 2, &original(1), spec.expires)
+        .unwrap();
+    assert!(client.retire_window(primary_tx));
+    assert!(matches!(
+        client.submit_media(expires, held, &mut |_, _| panic!(
+            "retired primary emitted RTX"
+        )),
+        Submission::Dropped(Dropped::Stale)
+    ));
+    assert!(server.retire_window(primary_rx));
+    assert!(matches!(
+        server.open_media(at, binding(false), &repair_wire),
+        Err(Error::Window)
+    ));
+}
+
+#[test]
 fn retired_repair_keeps_feedback_without_reopening_media() {
     use crate::dtls_srtp::wan::{Direction, handoff::Submission};
     use std::num::NonZeroU32;

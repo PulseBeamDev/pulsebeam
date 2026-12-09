@@ -803,16 +803,10 @@ impl IngressOwner {
                     protection,
                 });
             }
-            let Some(sequence) = packet.payload().get(..2) else {
+            let Some(normalized) = packet.restore_rtx(primary_ssrc, primary_type) else {
                 self.drop();
                 return;
             };
-            let mut normalized = bytes[..packet.payload_range().start].to_vec();
-            normalized[0] &= !0x20;
-            normalized[1] = (normalized[1] & 0x80) | primary_type;
-            normalized[2..4].copy_from_slice(sequence);
-            normalized[8..12].copy_from_slice(&primary_ssrc.to_be_bytes());
-            normalized.extend_from_slice(&packet.payload()[2..]);
             let retained = queued_backing_bytes(
                 &packet,
                 &self.media[&media],

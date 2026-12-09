@@ -184,6 +184,78 @@ impl<'a> RtpPacket<'a> {
         read_u32(self.bytes, 12).ok()
     }
 
+    /// Read the RFC 4588 original sequence prefix after validating the repair binding.
+    pub fn rtx_original_sequence(&self) -> Option<u16> {
+        self.payload()
+            .first_chunk()
+            .copied()
+            .map(u16::from_be_bytes)
+    }
+
+    /// Encode RTX when the bound primary and repair streams share extension
+    /// mappings. Senders with different repair mappings write their own header.
+    pub fn serialize_rtx(
+        &self,
+        repair_ssrc: u32,
+        repair_pt: u8,
+        repair_sequence: u16,
+        wire_budget: usize,
+    ) -> Option<Vec<u8>> {
+        self.rewrite_rtp(
+            repair_ssrc,
+            repair_pt,
+            repair_sequence,
+            &self.sequence().to_be_bytes(),
+            self.payload(),
+            wire_budget,
+        )
+    }
+
+    /// Normalize to the primary RTP header after authenticating and resolving
+    /// the exact repair SSRC/PT. Padding on the RTX image is not primary data.
+    pub fn restore_rtx(&self, primary_ssrc: u32, primary_pt: u8) -> Option<Vec<u8>> {
+        let (sequence, payload) = self.payload().split_first_chunk()?;
+        self.rewrite_rtp(
+            primary_ssrc,
+            primary_pt,
+            u16::from_be_bytes(*sequence),
+            &[],
+            payload,
+            self.bytes.len(),
+        )
+    }
+
+    fn rewrite_rtp(
+        &self,
+        ssrc: u32,
+        payload_type: u8,
+        sequence: u16,
+        prefix: &[u8],
+        payload: &[u8],
+        wire_budget: usize,
+    ) -> Option<Vec<u8>> {
+        let header = self.bytes.get(..self.payload.start)?;
+        let [first, second, _, _, a, b, c, d, _, _, _, _, extra @ ..] = header else {
+            return None;
+        };
+        let bytes = header
+            .len()
+            .checked_add(prefix.len())?
+            .checked_add(payload.len())?;
+        if bytes > wire_budget || payload_type > 127 || (64..=95).contains(&payload_type) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bytes);
+        out.extend([first & !0x20, (second & 0x80) | payload_type]);
+        out.extend(sequence.to_be_bytes());
+        out.extend([*a, *b, *c, *d]);
+        out.extend(ssrc.to_be_bytes());
+        out.extend_from_slice(extra);
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(payload);
+        Some(out)
+    }
+
     /// Includes the two-byte extension profile's appbits, when present.
     pub const fn extension_profile(&self) -> Option<u16> {
         self.extension_profile
@@ -415,6 +487,10 @@ impl<'a> RtcpPacket<'a> {
         self.padding
     }
 
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     pub fn nack(&self) -> Result<Option<GenericNack<'a>>, PacketError> {
         if self.packet_type != 205 || self.count != 1 {
             return Ok(None);
@@ -459,13 +535,15 @@ impl<'a> GenericNack<'a> {
     }
 
     pub fn sequences(&self) -> impl Iterator<Item = u16> + 'a {
-        self.pairs().flat_map(|(id, lost)| {
-            std::iter::once(id).chain(
-                (0..16_u16)
-                    .filter(move |&bit| lost & (1 << bit) != 0)
-                    .map(move |bit| id.wrapping_add(bit.saturating_add(1))),
-            )
-        })
+        self.pairs().flat_map(Self::pair_sequences)
+    }
+
+    pub fn pair_sequences((id, lost): (u16, u16)) -> impl Iterator<Item = u16> {
+        std::iter::once(id).chain(
+            (0..16_u16)
+                .filter(move |&bit| lost & (1 << bit) != 0)
+                .map(move |bit| id.wrapping_add(bit.saturating_add(1))),
+        )
     }
 
     pub fn encode(sender_ssrc: u32, media_ssrc: u32, id: u16, lost: u16) -> [u8; 16] {
@@ -635,6 +713,38 @@ mod tests {
             candidate.extend([0; 4].repeat(usize::from(count)));
             assert!(RtpPacket::parse(&candidate).is_ok());
         }
+    }
+
+    #[test]
+    fn rtx_rewrites_identity_and_keeps_marker_time_and_extensions() {
+        let primary_wire = [
+            0xb0, 0xe0, 0xff, 0xff, 0, 0, 0, 7, 0, 0, 0, 9, 0xbe, 0xde, 0, 1, 0x10, 8, 0, 0, 1, 2,
+            3, 0, 0, 3,
+        ];
+        let primary = RtpPacket::parse(&primary_wire).unwrap();
+        let repair = primary.serialize_rtx(10, 97, 0, 25).unwrap();
+        assert!(primary.serialize_rtx(10, 97, 0, 24).is_none());
+        let repair = RtpPacket::parse(&repair).unwrap();
+        assert_eq!(
+            (repair.ssrc(), repair.payload_type(), repair.sequence()),
+            (10, 97, 0)
+        );
+        assert_eq!(repair.rtx_original_sequence(), Some(u16::MAX));
+        let restored = repair.restore_rtx(9, 96).unwrap();
+        let restored = RtpPacket::parse(&restored).unwrap();
+        assert_eq!(
+            (
+                restored.ssrc(),
+                restored.payload_type(),
+                restored.sequence()
+            ),
+            (9, 96, u16::MAX)
+        );
+        assert_eq!(restored.payload(), primary.payload());
+        assert_eq!(restored.marker(), primary.marker());
+        assert_eq!(restored.timestamp(), primary.timestamp());
+        assert_eq!(restored.extensions().unwrap().next().unwrap().value(), &[8]);
+        assert_eq!(restored.padding_len(), 0);
     }
 
     #[test]

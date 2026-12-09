@@ -480,8 +480,7 @@ where
                 result?;
                 Ok(None)
             }
-            // Fabric RTP uses only PT 96–102, so even with marker set it
-            // cannot overlap the RTCP packet-type range.
+            // RFC 5761 excludes RTP PTs that overlap RTCP with marker set.
             PacketKind::RtpRtcp if matches!(bytes.get(1), Some(192..=223)) => {
                 let result = self.session.receive_feedback(now, binding, bytes);
                 self.sync_control(now);

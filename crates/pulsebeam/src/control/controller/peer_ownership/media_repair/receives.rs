@@ -115,10 +115,7 @@ impl RepairReceives {
                 demand: attempt.demand,
                 window: acknowledged,
             };
-            let Some(demand_bytes) = attempt.demand.encode() else {
-                request.retire(actor);
-                return false;
-            };
+            let demand_bytes = attempt.demand.encode();
             let Some(ready_bytes) = ready.encode(parent) else {
                 request.retire(actor);
                 return false;

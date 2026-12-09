@@ -31,7 +31,6 @@ use window_bits::low32;
 pub const TIMING_REVISION: u8 = 1;
 pub const WINDOW_TUPLE_BYTES: usize = 17;
 const HOP_PT: u8 = 96;
-pub const FEEDBACK_SSRC: u32 = 0x0a0b_0c0d;
 const GCM_TAG_BYTES: usize = 16;
 const OMISSION_ID: u8 = 10;
 
@@ -131,9 +130,6 @@ impl Window {
         ssrc: NonZeroU32,
         emission: u16,
     ) -> Result<Self, WireError> {
-        if ssrc.get() == FEEDBACK_SSRC {
-            return Err(WireError::RouteKey);
-        }
         if Self::start_for(start) != start || !window_bits::valid_policy(forms, emission) {
             return Err(WireError::Window);
         }

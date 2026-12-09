@@ -76,7 +76,7 @@ impl Protector {
         })
     }
 
-    pub fn prepare_feedback(
+    pub(super) fn prepare_rtcp(
         &mut self,
         path: &Path,
         now: Instant,
@@ -84,7 +84,7 @@ impl Protector {
         plaintext: &[u8],
     ) -> Result<Prepared, PrepareError> {
         let lease = current_lease(path, now, expires)?;
-        let payload = self.seal_feedback(plaintext)?;
+        let payload = self.seal_rtcp(plaintext)?;
         Ok(Prepared {
             payload,
             route: None,

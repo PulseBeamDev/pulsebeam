@@ -8,6 +8,8 @@ use std::{
     time::Instant,
 };
 
+use pulsebeam_core::packet::RtpPacket;
+
 use crate::dtls_srtp::wan::{
     Direction, MAX_DATAGRAM_BYTES, RTP_TAG_BYTES,
     handoff::{Dropped, PrepareError, Prepared, Submission},
@@ -22,6 +24,25 @@ use super::{Binding, Error, Lease, Send, Session};
 pub enum Purpose {
     Live,
     Repair { position: u64 },
+    Rtx(Rtx),
+}
+
+/// Negotiated RFC 4588 association to the primary within this direction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rtx {
+    pub primary: NonZeroU32,
+    pub primary_pt: u8,
+    pub repair_pt: u8,
+}
+
+impl Rtx {
+    fn admits(self, ssrc: NonZeroU32) -> bool {
+        self.primary != ssrc
+            && self.primary_pt != self.repair_pt
+            && [self.primary_pt, self.repair_pt]
+                .into_iter()
+                .all(|pt| pt <= 127 && !(64..=95).contains(&pt))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,7 +59,7 @@ impl WindowSpec {
     pub(super) fn admits(self, sequence: u16) -> Option<u64> {
         let position = original_index(self.start, sequence)?;
         match self.purpose {
-            Purpose::Live => Some(position),
+            Purpose::Live | Purpose::Rtx(_) => Some(position),
             Purpose::Repair { position: sought } if sought == position => Some(position),
             Purpose::Repair { .. } => None,
         }
@@ -94,11 +115,19 @@ impl Windows {
     }
 }
 
+/// One position requested inside an authenticated, active send window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RepairRequest {
+    pub window: WindowTicket,
+    pub position: u64,
+}
+
 pub struct Opened {
     pub window: WindowTicket,
     pub expires: Instant,
     pub position: u64,
     pub plaintext: Vec<u8>,
+    pub repaired: bool,
 }
 
 impl Session {
@@ -123,7 +152,8 @@ impl Session {
         if binding != self.binding
             || spec.expires <= now
             || deadline.as_ref().is_some_and(|deadline| {
-                spec.purpose != Purpose::Live || deadline.expires() != spec.expires
+                !matches!(spec.purpose, Purpose::Live | Purpose::Rtx(_))
+                    || deadline.expires() != spec.expires
             })
         {
             return Err(Error::Window);
@@ -137,6 +167,20 @@ impl Session {
         self.prune_windows()?;
         let lease = self.lease(now).ok_or(Error::Window)?;
         let ticket = WindowTicket { lease, spec };
+        if let Purpose::Rtx(binding) = spec.purpose {
+            let (_, expires) = self
+                .rtx_primary(ticket, binding, now)
+                .ok_or(Error::Window)?;
+            if !binding.admits(spec.ssrc)
+                || spec.expires > expires
+                || self.windows.0.values().any(|state| {
+                    state.ticket.spec.direction == spec.direction && state.ticket.spec.ssrc != spec.ssrc
+                        && matches!(state.ticket.spec.purpose, Purpose::Rtx(installed) if installed.primary == binding.primary)
+                })
+            {
+                return Err(Error::Window);
+            }
+        }
         let key = (spec.direction, spec.ssrc);
         if let Some(state) = self.windows.0.get(&key) {
             return if state.ticket == ticket
@@ -168,6 +212,11 @@ impl Session {
     pub fn activate_window(&mut self, now: Instant, ticket: WindowTicket) -> Result<(), Error> {
         self.advance(now)?;
         self.prune_windows()?;
+        if let Purpose::Rtx(binding) = ticket.spec.purpose
+            && self.rtx_primary(ticket, binding, now).is_none()
+        {
+            return Err(Error::Window);
+        }
         let state = self
             .windows
             .0
@@ -205,6 +254,22 @@ impl Session {
         if let Some(protector) = &mut self.protector {
             protector.retire(ticket.spec.direction, ticket.spec.ssrc);
         }
+        if ticket.spec.purpose == Purpose::Live {
+            self.windows.0.retain(|&(direction, ssrc), state| {
+                if direction == ticket.spec.direction
+                    && matches!(state.ticket.spec.purpose, Purpose::Rtx(binding) if binding.primary == ticket.spec.ssrc) {
+                    if direction == Direction::Send {
+                        self.history.retire_send(ssrc);
+                    }
+                    if let Some(protector) = &mut self.protector {
+                        protector.retire(direction, ssrc);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         true
     }
 
@@ -235,7 +300,10 @@ impl Session {
     ) -> Result<Prepared, Error> {
         self.advance(now)?;
         let expires = self.active_deadline(ticket, now).ok_or(Error::Window)?;
-        if ticket.spec.direction != Direction::Send || plaintext.len() > MAX_DATAGRAM_BYTES {
+        if ticket.spec.direction != Direction::Send
+            || matches!(ticket.spec.purpose, Purpose::Rtx(_))
+            || plaintext.len() > MAX_DATAGRAM_BYTES
+        {
             return Err(Error::Window);
         }
         let header = rtp_header(plaintext, 0).map_err(|err| Error::Protection(err.into()))?;
@@ -244,6 +312,61 @@ impl Session {
         {
             return Err(Error::Window);
         }
+        self.prepare_packet(now, expires, plaintext)
+    }
+
+    /// Prepare a cache hit for the exact requested primary. The emission owner
+    /// still owns the retained packet and passes its original expiry.
+    pub fn prepare_rtx(
+        &mut self,
+        now: Instant,
+        repair: WindowTicket,
+        request: RepairRequest,
+        repair_sequence: u16,
+        original: &[u8],
+        expires: Instant,
+    ) -> Result<Prepared, Error> {
+        self.advance(now)?;
+        let Purpose::Rtx(binding) = repair.spec.purpose else {
+            return Err(Error::Window);
+        };
+        if repair.spec.direction != Direction::Send
+            || now >= expires
+            || self
+                .rtx_primary(repair, binding, now)
+                .is_none_or(|(window, _)| window != request.window)
+            || repair.spec.admits(repair_sequence).is_none()
+        {
+            return Err(Error::Window);
+        }
+        let expires = self
+            .active_deadline(repair, now)
+            .ok_or(Error::Window)?
+            .min(expires);
+        let packet = RtpPacket::parse(original).map_err(|_| Error::Window)?;
+        if packet.ssrc() != binding.primary.get()
+            || packet.payload_type() != binding.primary_pt
+            || request.window.spec.admits(packet.sequence()) != Some(request.position)
+        {
+            return Err(Error::Window);
+        }
+        let plaintext = packet
+            .serialize_rtx(
+                repair.spec.ssrc.get(),
+                binding.repair_pt,
+                repair_sequence,
+                MAX_DATAGRAM_BYTES - RTP_TAG_BYTES,
+            )
+            .ok_or(Error::Window)?;
+        self.prepare_packet(now, expires, &plaintext)
+    }
+
+    fn prepare_packet(
+        &mut self,
+        now: Instant,
+        expires: Instant,
+        plaintext: &[u8],
+    ) -> Result<Prepared, Error> {
         let path = self.path.as_ref().ok_or(Error::Window)?;
         self.protector
             .as_mut()
@@ -373,11 +496,33 @@ impl Session {
             .open_rtp(wire)
             .map_err(Error::Protection)?;
         self.history.observe(now, ssrc, position, ecn);
+        if let Purpose::Rtx(binding) = window.spec.purpose {
+            let (primary, _) = self
+                .rtx_primary(window, binding, now)
+                .ok_or(Error::Window)?;
+            let restored = RtpPacket::parse(&plaintext).map_err(|_| Error::Window)?;
+            if restored.payload_type() != binding.repair_pt {
+                return Err(Error::Window);
+            }
+            let sequence = restored.rtx_original_sequence().ok_or(Error::Window)?;
+            let position = primary.spec.admits(sequence).ok_or(Error::Window)?;
+            let plaintext = restored
+                .restore_rtx(primary.spec.ssrc.get(), binding.primary_pt)
+                .ok_or(Error::Window)?;
+            return Ok(Opened {
+                window: primary,
+                expires,
+                position,
+                plaintext,
+                repaired: true,
+            });
+        }
         Ok(Opened {
             window,
             expires,
             position,
             plaintext,
+            repaired: false,
         })
     }
 
@@ -399,17 +544,50 @@ impl Session {
         })
     }
 
-    fn active_deadline(&self, ticket: WindowTicket, now: Instant) -> Option<Instant> {
+    pub(super) fn repair_window(&self, ssrc: NonZeroU32, now: Instant) -> Option<WindowTicket> {
+        let ticket = self.windows.0.get(&(Direction::Send, ssrc))?.ticket;
+        (ticket.spec.purpose == Purpose::Live && self.active_deadline(ticket, now).is_some())
+            .then_some(ticket)
+    }
+
+    fn rtx_primary(
+        &self,
+        repair: WindowTicket,
+        binding: Rtx,
+        now: Instant,
+    ) -> Option<(WindowTicket, Instant)> {
+        let primary = self
+            .windows
+            .0
+            .get(&(repair.spec.direction, binding.primary))?
+            .ticket;
+        if primary.spec.authority != repair.spec.authority
+            || primary.lease != repair.lease
+            || primary.spec.purpose != Purpose::Live
+        {
+            return None;
+        }
+        Some((primary, self.active_deadline(primary, now)?))
+    }
+
+    pub(super) fn active_deadline(&self, ticket: WindowTicket, now: Instant) -> Option<Instant> {
         let state = self
             .windows
             .0
             .get(&(ticket.spec.direction, ticket.spec.ssrc))?;
         let expires = state.expires();
-        (now < expires
-            && self.lease(now) == Some(ticket.lease)
-            && state.phase == WindowPhase::Active
-            && state.ticket == ticket)
-            .then_some(expires)
+        if now >= expires
+            || self.lease(now) != Some(ticket.lease)
+            || state.phase != WindowPhase::Active
+            || state.ticket != ticket
+        {
+            return None;
+        }
+        if let Purpose::Rtx(binding) = ticket.spec.purpose {
+            let (_, parent_expires) = self.rtx_primary(ticket, binding, now)?;
+            return Some(expires.min(parent_expires));
+        }
+        Some(expires)
     }
 
     pub(super) fn prune_windows(&mut self) -> Result<(), Error> {

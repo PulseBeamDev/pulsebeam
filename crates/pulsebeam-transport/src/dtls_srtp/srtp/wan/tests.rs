@@ -10,6 +10,7 @@ use pulsebeam_dtls::Role;
 
 const PROFILE: SrtpProfile = SrtpProfile::AEAD_AES_256_GCM;
 const SSRC: NonZeroU32 = NonZeroU32::new(0x0506_0708).unwrap();
+const REPORTER: NonZeroU32 = NonZeroU32::new(0x0a0b_0c0d).unwrap();
 const UPPER: u64 = 0x18000;
 const LIMITS: Limits = Limits {
     active_windows: 1,
@@ -121,13 +122,19 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
         assert_eq!(rx.open_rtp(&sealed), Ok(clear));
     }
     let feedback = hex("8bcd00050a0b0c0d05060708000100018000000000000000");
-    for sealed in [
-        "8bcd00050a0b0c0d6654a1283aaa057c27650e25c0107d4b16febac27634a999d4ae05db4b1af94980000000",
-        "8bcd00050a0b0c0d5e3b96a5aa4cdc9bd443031fc752a90a492e26fa9088107119928e6bcc49a5b780000001",
+    for (index, sealed) in [
+        (
+            0,
+            "8bcd00050a0b0c0d6654a1283aaa057c27650e25c0107d4b16febac27634a999d4ae05db4b1af94980000000",
+        ),
+        (
+            1,
+            "8bcd00050a0b0c0d5e3b96a5aa4cdc9bd443031fc752a90a492e26fa9088107119928e6bcc49a5b780000001",
+        ),
     ] {
         let sealed = hex(sealed);
-        assert_eq!(tx.seal_feedback(&feedback), Ok(sealed.clone()));
-        assert_eq!(rx.open_feedback(&sealed), Ok(feedback.clone()));
+        assert_eq!(tx.seal_rtcp(&feedback), Ok(sealed.clone()));
+        assert_eq!(rx.open_rtcp(&sealed), Ok((feedback.clone(), index)));
     }
     #[cfg(feature = "datagram")]
     {
@@ -253,7 +260,7 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
         Metric::received(3, 0).unwrap(),
     ];
     assert_eq!(
-        Report::encode(SSRC, 0x8000, 0x12345678, &metrics),
+        Report::encode(REPORTER, SSRC, 0x8000, 0x12345678, &metrics),
         Ok(plaintext.clone())
     );
     let report = Report::parse(&plaintext).unwrap();
@@ -268,7 +275,7 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
             .map(Metric::observation)
             .eq([Some((2, 2)), None, Some((3, 0))])
     );
-    for (offset, byte) in [(7, 0), (15, 0), (19, 1), (23, 1)] {
+    for (offset, byte) in [(15, 0), (19, 1), (23, 1)] {
         let mut malformed = plaintext.clone();
         malformed[offset] = byte;
         assert!(matches!(
@@ -283,8 +290,8 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
             Report::parse(&crossing),
             Err(SrtpError::InvalidPacket)
         ));
-        assert!(Report::encode(SSRC, begin, 0, &metrics[..1]).is_ok());
-        assert!(Report::encode(SSRC, begin, 0, &metrics[..2]).is_err());
+        assert!(Report::encode(REPORTER, SSRC, begin, 0, &metrics[..1]).is_ok());
+        assert!(Report::encode(REPORTER, SSRC, begin, 0, &metrics[..2]).is_err());
     }
 }
 
@@ -293,18 +300,19 @@ fn feedback_is_encrypted_authenticated_and_separately_bounded() {
     use feedback::{MAX_METRICS, Metric, Report};
 
     let (mut tx, mut rx) = peers();
-    let mut plaintext = Report::encode(SSRC, 0x8000, 1, &[Metric::MISSING; MAX_METRICS]).unwrap();
+    let mut plaintext =
+        Report::encode(REPORTER, SSRC, 0x8000, 1, &[Metric::MISSING; MAX_METRICS]).unwrap();
     // SRTCP has a 16-byte tag plus a four-byte index, not the RTP trailer.
     let cap = 1212;
     let index_offset = 1228;
     assert_eq!(plaintext.len(), cap);
-    let sealed = tx.seal_feedback(&plaintext).unwrap();
+    let sealed = tx.seal_rtcp(&plaintext).unwrap();
     assert_eq!(sealed.len(), plaintext.len() + 20);
     assert_eq!(40 + 8 + sealed.len(), 1280);
     let mut oversize = sealed.clone();
     oversize.push(0);
     assert_eq!(
-        rx.open_feedback(&oversize),
+        rx.open_rtcp(&oversize),
         Err(SrtpError::OutputTooLarge.into())
     );
     assert_eq!(sealed[..8], plaintext[..8]);
@@ -312,25 +320,19 @@ fn feedback_is_encrypted_authenticated_and_separately_bounded() {
     assert_eq!(sealed[index_offset] & 0x80, 0x80);
     let mut corrupt = sealed.clone();
     corrupt[index_offset] &= 0x7f;
-    assert_eq!(
-        rx.open_feedback(&corrupt),
-        Err(SrtpError::InvalidPacket.into())
-    );
+    assert_eq!(rx.open_rtcp(&corrupt), Err(SrtpError::InvalidPacket.into()));
     corrupt[index_offset] |= 0x80;
     corrupt[12] ^= 1;
-    assert_eq!(rx.open_feedback(&corrupt), Err(SrtpError::Crypto.into()));
-    assert_eq!(rx.open_feedback(&sealed), Ok(plaintext.clone()));
-    assert_eq!(rx.open_feedback(&sealed), Err(SrtpError::Replay.into()));
+    assert_eq!(rx.open_rtcp(&corrupt), Err(SrtpError::Crypto.into()));
+    assert_eq!(rx.open_rtcp(&sealed), Ok((plaintext.clone(), 0)));
+    assert_eq!(rx.open_rtcp(&sealed), Err(SrtpError::Replay.into()));
     plaintext.resize(cap + 4, 0);
     plaintext[2..4].copy_from_slice(&u16::try_from(cap / 4).unwrap().to_be_bytes());
     assert_eq!(
-        tx.seal_feedback(&plaintext),
+        tx.seal_rtcp(&plaintext),
         Err(SrtpError::OutputTooLarge.into())
     );
-    assert_eq!(
-        tx.install(Direction::Send, NonZeroU32::new(FEEDBACK_SSRC).unwrap(), 0),
-        Err(Error::Binding)
-    );
+    assert!(tx.install(Direction::Send, REPORTER, 0).is_ok());
 }
 
 fn qualify(path: &mut Path, now: Instant) {

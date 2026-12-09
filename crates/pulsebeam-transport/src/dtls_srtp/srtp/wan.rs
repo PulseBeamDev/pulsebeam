@@ -5,6 +5,8 @@
 
 use std::{collections::BTreeMap, num::NonZeroU32};
 
+use pulsebeam_core::packet::RtcpCompound;
+
 pub mod feedback;
 pub mod handoff;
 mod index;
@@ -21,7 +23,6 @@ use super::{
 pub const MAX_DATAGRAM_BYTES: usize = pulsebeam_dtls::FABRIC_WAN_DATAGRAM_BYTES;
 const RTP_TAG_BYTES: usize = 16;
 const RTCP_TRAILER_BYTES: usize = 20;
-const FEEDBACK_SSRC: u32 = 0x0a0b_0c0d;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Direction {
@@ -184,8 +185,10 @@ impl Protector {
             })
     }
 
-    fn seal_feedback(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        feedback::Report::parse(plaintext)?;
+    fn seal_rtcp(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        RtcpCompound::parse(plaintext)
+            .and_then(|mut packets| packets.try_for_each(|packet| packet.map(|_| ())))
+            .map_err(|_| SrtpError::InvalidPacket)?;
         let layout = self
             .crypto
             .rtcp_layout(plaintext.len())?
@@ -198,15 +201,11 @@ impl Protector {
         Ok(output)
     }
 
-    pub fn open_feedback(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error> {
-        let (plaintext, _) = self.unseal_feedback(sealed)?;
-        feedback::Report::parse(&plaintext)?;
-        Ok(plaintext)
-    }
-
-    fn unseal_feedback(&mut self, sealed: &[u8]) -> Result<(Vec<u8>, u32), Error> {
+    fn open_rtcp(&mut self, sealed: &[u8]) -> Result<(Vec<u8>, u32), Error> {
         check_wire_len(sealed.len())?;
-        feedback::header(sealed, sealed.len().saturating_sub(RTCP_TRAILER_BYTES))?;
+        if sealed.len() < 8 + RTCP_TRAILER_BYTES {
+            return Err(SrtpError::InvalidPacket.into());
+        }
         let (_, index) = sealed.split_last_chunk().ok_or(SrtpError::InvalidPacket)?;
         let index = u32::from_be_bytes(*index);
         if index & 0x8000_0000 == 0 {
@@ -231,9 +230,6 @@ struct Window {
 impl Windows {
     fn install(&mut self, ssrc: NonZeroU32, start: u64, limits: Limits) -> Result<(), Error> {
         let upper = window_half(start).ok_or(Error::Binding)?;
-        if ssrc.get() == FEEDBACK_SSRC {
-            return Err(Error::Binding);
-        }
         if self.entries.contains_key(&ssrc.get()) {
             return Err(Error::Binding);
         }
@@ -297,7 +293,7 @@ fn rtp_header(packet: &[u8], trailer: usize) -> Result<RtpHeaderFacts, SrtpError
         return Err(SrtpError::InvalidPacket);
     }
     let header = RtpHeaderFacts::parse(body)?;
-    if !(96..=102).contains(&header.payload_type) {
+    if (64..=95).contains(&header.payload_type) {
         return Err(SrtpError::InvalidPacket);
     }
     Ok(header)

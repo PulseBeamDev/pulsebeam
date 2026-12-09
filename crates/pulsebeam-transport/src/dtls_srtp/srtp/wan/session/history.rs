@@ -1,19 +1,20 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     num::NonZeroU32,
     time::{Duration, Instant},
 };
 
 use pulsebeam_cc::{Controller, EcnMark, EcnValidation, FeedbackSample, Observation, Readiness};
+use pulsebeam_core::packet::{GenericNack, RtcpCompound};
 use pulsebeam_feedback::{
     Ecn, Epoch, FeedbackMode, IndependentReport, PacketId, Receipt, Receiver, ReceiverConfig,
     ReceiverTime, ReportOrder, ReportWindow, SendCommit, SendFeedback, SendIdentity, SendReport,
     SendStatus, Sender, SenderConfig, SpaceId,
 };
 
-use super::{Binding, Error, Lease, Send, Session};
+use super::{Binding, Error, Lease, Purpose, RepairRequest, Send, Session, WindowTicket};
 use crate::dtls_srtp::wan::{
-    Direction,
+    Direction, SrtpError,
     feedback::{MAX_METRICS, Metric, Report},
     handoff::Submission,
     write::ExactWrite,
@@ -25,6 +26,7 @@ const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const BUDGET_FRESHNESS: Duration = Duration::from_millis(500);
 const MAX_EXPIRATIONS: usize = 256;
 const REPORT_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_REQUESTED_PACKETS: usize = 64;
 const TIMESTAMP_HZ: i64 = 65_536;
 const ARRIVAL_HZ: u64 = 1024;
 const ARRIVAL_OVER_RANGE: u16 = 0x1ffe;
@@ -308,6 +310,7 @@ impl History {
     fn encode(
         &self,
         window: ReportWindow,
+        reporter: NonZeroU32,
         ssrc: NonZeroU32,
         now: Duration,
     ) -> Result<Vec<u8>, Error> {
@@ -336,7 +339,7 @@ impl History {
         }
         let begin =
             u16::try_from(window.base.0 & u64::from(u16::MAX)).map_err(|_| Error::Window)?;
-        Report::encode(ssrc, begin, timestamp, &metrics)
+        Report::encode(reporter, ssrc, begin, timestamp, &metrics)
             .map_err(|error| Error::Protection(error.into()))
     }
 
@@ -453,7 +456,7 @@ impl Session {
         now: Instant,
         binding: Binding,
         wire: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<RepairRequest>, Error> {
         if binding != self.binding || self.lease(now).is_none() {
             return Err(Error::Window);
         }
@@ -463,9 +466,49 @@ impl Session {
             .protector
             .as_mut()
             .ok_or(Error::Window)?
-            .unseal_feedback(wire)
+            .open_rtcp(wire)
             .map_err(Error::Protection)?;
-        let report = Report::parse(&plaintext).map_err(|error| Error::Protection(error.into()))?;
+        let invalid = |_| Error::Protection(SrtpError::InvalidPacket.into());
+        let mut reports = Vec::new();
+        let mut repairs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for packet in RtcpCompound::parse(&plaintext).map_err(invalid)? {
+            let packet = packet.map_err(invalid)?;
+            if packet.packet_type() == 205 && packet.count() == 11 {
+                reports.push(
+                    Report::parse(packet.as_bytes())
+                        .map_err(|error| Error::Protection(error.into()))?,
+                );
+            } else if let Some(nack) = packet.nack().map_err(invalid)?
+                && let Some(ssrc) = NonZeroU32::new(nack.media_ssrc())
+                && let Some(window) = self.repair_window(ssrc, now)
+            {
+                for position in nack
+                    .sequences()
+                    .filter_map(|sequence| window.spec().admits(sequence))
+                {
+                    if !seen.insert((ssrc, position)) {
+                        continue;
+                    }
+                    if repairs.len() >= MAX_REQUESTED_PACKETS {
+                        return Err(Error::Capacity);
+                    }
+                    repairs.push(RepairRequest { window, position });
+                }
+            }
+        }
+        for report in reports {
+            self.apply_congestion_report(now, index, report)?;
+        }
+        Ok(repairs)
+    }
+
+    fn apply_congestion_report(
+        &mut self,
+        now: Instant,
+        index: u32,
+        report: Report<'_>,
+    ) -> Result<(), Error> {
         let spec = self
             .feedback_window(Direction::Send, report.ssrc, now)
             .ok_or(Error::Window)?;
@@ -481,6 +524,48 @@ impl Session {
         result
     }
 
+    /// Send feedback for one exact receive ticket. The caller owns hole timing
+    /// and can try a later coalesced NACK while the original hole is useful.
+    pub fn send_nack(
+        &mut self,
+        now: Instant,
+        receive: WindowTicket,
+        pair: (u16, u16),
+        send: &mut Send<'_>,
+    ) -> Result<bool, Error> {
+        self.advance(now)?;
+        let spec = receive.spec();
+        if spec.direction != Direction::Receive || spec.purpose != Purpose::Live {
+            return Err(Error::Window);
+        }
+        let expires = self.active_deadline(receive, now).ok_or(Error::Window)?;
+        if GenericNack::pair_sequences(pair).any(|sequence| spec.admits(sequence).is_none()) {
+            return Err(Error::Window);
+        }
+        let bytes = GenericNack::encode(self.reporter.get(), spec.ssrc.get(), pair.0, pair.1);
+        Ok(self.submit_rtcp(now, expires, &bytes, send))
+    }
+
+    fn submit_rtcp(
+        &mut self,
+        now: Instant,
+        expires: Instant,
+        bytes: &[u8],
+        send: &mut Send<'_>,
+    ) -> bool {
+        let (Some(protector), Some(path)) = (&mut self.protector, &mut self.path) else {
+            return false;
+        };
+        protector
+            .prepare_rtcp(path, now, expires, bytes)
+            .is_ok_and(|prepared| {
+                matches!(
+                    protector.submit(path, now, prepared, send),
+                    Submission::Accepted { .. }
+                )
+            })
+    }
+
     pub(super) fn flush_feedback(&mut self, send: &mut Send<'_>) -> Result<(), Error> {
         let now = self.now;
         let elapsed = self.history.elapsed(now);
@@ -493,19 +578,10 @@ impl Session {
             let _ = self.history.receive.accept(window, window.count, elapsed);
             return Ok(());
         };
-        let bytes = self.history.encode(window, spec.ssrc, elapsed)?;
-        let (Some(protector), Some(path)) = (&mut self.protector, &mut self.path) else {
-            return Ok(());
-        };
-        let accepted = protector
-            .prepare_feedback(path, now, spec.expires, &bytes)
-            .is_ok_and(|prepared| {
-                matches!(
-                    protector.submit(path, now, prepared, send),
-                    Submission::Accepted { .. }
-                )
-            });
-        if accepted {
+        let bytes = self
+            .history
+            .encode(window, self.reporter, spec.ssrc, elapsed)?;
+        if self.submit_rtcp(now, spec.expires, &bytes, send) {
             let _ = self.history.receive.accept(window, window.count, elapsed);
         } else {
             let _ = self

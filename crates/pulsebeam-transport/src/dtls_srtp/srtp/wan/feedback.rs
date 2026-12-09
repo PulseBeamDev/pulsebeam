@@ -1,6 +1,6 @@
 use std::num::NonZeroU32;
 
-use super::{FEEDBACK_SSRC, MAX_DATAGRAM_BYTES, RTCP_TRAILER_BYTES, SEQUENCE_HALF, SrtpError};
+use super::{MAX_DATAGRAM_BYTES, RTCP_TRAILER_BYTES, SEQUENCE_HALF, SrtpError};
 
 const HEADER_BYTES: usize = 16;
 const TIMESTAMP_BYTES: usize = 4;
@@ -48,7 +48,7 @@ impl<'a> Report<'a> {
             NonZeroU32::new(u32::from_be_bytes([a, b, c, d])).ok_or(SrtpError::InvalidPacket)?;
         let begin = u16::from_be_bytes([e, f]);
         let count = usize::from(u16::from_be_bytes([g, h]));
-        let size = size(ssrc, begin, count)?;
+        let size = size(begin, count)?;
         if plaintext.len() != size {
             return Err(SrtpError::InvalidPacket);
         }
@@ -88,19 +88,20 @@ impl<'a> Report<'a> {
     }
 
     pub fn encode(
+        sender_ssrc: NonZeroU32,
         ssrc: NonZeroU32,
         begin: u16,
         timestamp: u32,
         metrics: &[Metric],
     ) -> Result<Vec<u8>, SrtpError> {
-        let size = size(ssrc, begin, metrics.len())?;
+        let size = size(begin, metrics.len())?;
         let words =
             u16::try_from((size / 4).saturating_sub(1)).map_err(|_| SrtpError::OutputTooLarge)?;
         let count = u16::try_from(metrics.len()).map_err(|_| SrtpError::OutputTooLarge)?;
         let mut output = Vec::with_capacity(size);
         output.extend([0x8b, 205]);
         output.extend(words.to_be_bytes());
-        output.extend(FEEDBACK_SSRC.to_be_bytes());
+        output.extend(sender_ssrc.get().to_be_bytes());
         output.extend(ssrc.get().to_be_bytes());
         output.extend(begin.to_be_bytes());
         output.extend(count.to_be_bytes());
@@ -115,12 +116,11 @@ impl<'a> Report<'a> {
     }
 }
 
-fn size(ssrc: NonZeroU32, begin: u16, count: usize) -> Result<usize, SrtpError> {
+fn size(begin: u16, count: usize) -> Result<usize, SrtpError> {
     if count > MAX_METRICS {
         return Err(SrtpError::OutputTooLarge);
     }
     if count == 0
-        || ssrc.get() == FEEDBACK_SSRC
         || usize::from(begin & !SEQUENCE_HALF).saturating_add(count) > usize::from(SEQUENCE_HALF)
     {
         return Err(SrtpError::InvalidPacket);
@@ -130,8 +130,8 @@ fn size(ssrc: NonZeroU32, begin: u16, count: usize) -> Result<usize, SrtpError> 
         .saturating_add(TIMESTAMP_BYTES))
 }
 
-pub(super) fn header(packet: &[u8], plaintext_len: usize) -> Result<(), SrtpError> {
-    let [0x8b, 205, hi, lo, a, b, c, d, ..] = packet else {
+fn header(packet: &[u8], plaintext_len: usize) -> Result<(), SrtpError> {
+    let [0x8b, 205, hi, lo, ..] = packet else {
         return Err(SrtpError::InvalidPacket);
     };
     if plaintext_len > MAX_PLAINTEXT_BYTES {
@@ -142,7 +142,6 @@ pub(super) fn header(packet: &[u8], plaintext_len: usize) -> Result<(), SrtpErro
             .saturating_add(1)
             .saturating_mul(4)
             != plaintext_len
-        || u32::from_be_bytes([*a, *b, *c, *d]) != FEEDBACK_SSRC
     {
         return Err(SrtpError::InvalidPacket);
     }

@@ -9,7 +9,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use pulsebeam_core::fabric::{
     Profile,
-    wan::{FEEDBACK_SSRC, WINDOW_TUPLE_BYTES, Window},
+    wan::{WINDOW_TUPLE_BYTES, Window},
 };
 
 const DEMAND: [u8; 2] = [1, 0x0c];
@@ -32,9 +32,6 @@ pub(in crate::control::controller) struct Demand {
 impl Demand {
     fn prefix(bytes: &[u8]) -> Option<Self> {
         let live = NonZeroU32::new(u32::from_be_bytes(bytes.get(2..6)?.try_into().ok()?))?;
-        if live.get() == FEEDBACK_SSRC {
-            return None;
-        }
         let long = |range: std::ops::Range<usize>| {
             Some(u64::from_be_bytes(bytes.get(range)?.try_into().ok()?))
         };
@@ -63,13 +60,10 @@ impl Demand {
         Self::prefix(bytes)
     }
 
-    pub(super) fn encode(self) -> Option<Box<[u8]>> {
-        if self.live.get() == FEEDBACK_SSRC {
-            return None;
-        }
+    pub(super) fn encode(self) -> Box<[u8]> {
         let mut bytes = Vec::with_capacity(DEMAND_BYTES);
         self.write(&mut bytes, DEMAND);
-        Some(bytes.into_boxed_slice())
+        bytes.into_boxed_slice()
     }
 
     pub(in crate::control::controller) fn send_refresh(
@@ -204,7 +198,7 @@ mod tests {
                 .unwrap(),
         };
         assert_eq!(Demand::decode(&demand_wire), Some(demand));
-        assert_eq!(demand.encode().unwrap().as_ref(), demand_wire);
+        assert_eq!(demand.encode().as_ref(), demand_wire);
         assert_eq!(Ready::read_demand(&ready_wire), Some(demand));
         assert_eq!(Ready::decode(&ready_wire, parent), Some(ready));
         assert_eq!(ready.encode(parent).unwrap().as_ref(), ready_wire);

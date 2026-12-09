@@ -47,7 +47,7 @@ pub(super) fn media_channels() -> (MediaSenders, MediaInbox, BudgetReader) {
 
 fn media_class(window: Window, purpose: Purpose, protected: bool) -> Class {
     match purpose {
-        Purpose::Repair { .. } => Class::Repair,
+        Purpose::Repair { .. } | Purpose::Rtx(_) => Class::Repair,
         Purpose::Live if window.profile() == pulsebeam_core::fabric::Profile::Opus => Class::Audio,
         Purpose::Live if protected => Class::Protected,
         Purpose::Live => Class::Live,
@@ -360,6 +360,7 @@ impl WanTx {
         match self.purpose {
             Purpose::Live => self.window.contains(position),
             Purpose::Repair { position: expected } => position == expected,
+            Purpose::Rtx(_) => false,
         }
     }
 

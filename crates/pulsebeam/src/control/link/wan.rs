@@ -1,9 +1,6 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
-use pulsebeam_core::fabric::{
-    self,
-    wan::{FEEDBACK_SSRC, Window},
-};
+use pulsebeam_core::fabric::{self, wan::Window};
 use pulsebeam_link::{BindError, BindingCutoff, FabricIngress, LinkTx};
 
 use super::*;
@@ -157,10 +154,7 @@ type Local = (BindingId, LinkTx<ShardFrame>);
 
 impl WanPeer {
     fn allocate_label(&mut self) -> Result<NonZeroU32, BindError> {
-        let mut label = self.next_label.checked_add(1).ok_or(BindError::Capacity)?;
-        if label == FEEDBACK_SSRC {
-            label = label.checked_add(1).ok_or(BindError::Capacity)?;
-        }
+        let label = self.next_label.checked_add(1).ok_or(BindError::Capacity)?;
         self.next_label = label;
         NonZeroU32::new(label).ok_or(BindError::Capacity)
     }

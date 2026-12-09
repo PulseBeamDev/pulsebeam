@@ -910,6 +910,7 @@ impl WanHost {
                 };
                 handoff(&repair.tx, repair.ingress, image.into());
             }
+            Purpose::Rtx(_) => (), // The transport resolves RTX into its primary window.
         }
     }
 

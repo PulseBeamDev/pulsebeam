@@ -1,9 +1,6 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
-use pulsebeam_core::{
-    dd::evidence::{ProjectionContext, TargetSet},
-    fabric::wan::FEEDBACK_SSRC,
-};
+use pulsebeam_core::dd::evidence::{ProjectionContext, TargetSet};
 use pulsebeam_link::{LinkTime, PeerControl};
 use pulsebeam_runtime::time::{Duration, Instant};
 
@@ -43,7 +40,7 @@ impl Budget {
         }
         let label = NonZeroU32::new(u32::from_be_bytes(bytes.get(2..6)?.try_into().ok()?))?;
         let ttl_ms = u16::from_be_bytes(bytes.get(26..28)?.try_into().ok()?);
-        if label.get() == FEEDBACK_SSRC || !(1..=BUDGET_TTL_MS).contains(&ttl_ms) {
+        if !(1..=BUDGET_TTL_MS).contains(&ttl_ms) {
             return None;
         }
         Some(Self {
@@ -124,8 +121,7 @@ pub(in crate::control::controller) struct Demand {
 
 impl Demand {
     pub fn encode(self) -> Option<Box<[u8]>> {
-        if self.label.get() == FEEDBACK_SSRC
-            || self.projection.is_some() != (self.ttl_ms != 0)
+        if self.projection.is_some() != (self.ttl_ms != 0)
             || Duration::from_millis(u64::from(self.ttl_ms)) > MAX_LEASE
         {
             return None;
@@ -157,7 +153,7 @@ impl Demand {
         let incarnation = NonZeroU64::new(u64::from_be_bytes(bytes.get(6..14)?.try_into().ok()?))?;
         let generation = NonZeroU64::new(u64::from_be_bytes(bytes.get(14..22)?.try_into().ok()?))?;
         let ttl_ms = u16::from_be_bytes(bytes.get(22..24)?.try_into().ok()?);
-        if label.get() == FEEDBACK_SSRC || Duration::from_millis(u64::from(ttl_ms)) > MAX_LEASE {
+        if Duration::from_millis(u64::from(ttl_ms)) > MAX_LEASE {
             return None;
         }
         let attachment = u64::from_be_bytes(bytes.get(24..32)?.try_into().ok()?);
