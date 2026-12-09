@@ -76,6 +76,12 @@ pub(crate) struct DataHandoff {
 }
 
 pub type OwnedPacket = FabricPacket<Box<[u8]>>;
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "immutable RTP images are shared by Fabric turns without copying the packet body"
+)]
+pub(crate) type SharedImage = std::sync::Arc<OwnedPacket>;
 pub(crate) enum DataWrite {
     Written,
     Rejected,
@@ -583,7 +589,7 @@ enum LiveIngress {
 }
 
 struct Frozen {
-    packet: OwnedPacket,
+    packet: SharedImage,
     capture: Option<pulsebeam_clock::deadline::Timing>,
     sender_ntp: Option<u64>,
     live_arrival: Option<Instant>,
@@ -953,7 +959,7 @@ impl SourceFanout {
             && now < expires
             && frozen.live_ingress == ingress
             && frozen.packet.remaining_hops() != 0)
-            .then_some((&frozen.packet, expires))
+            .then_some((frozen.packet.as_ref(), expires))
     }
 
     pub(crate) fn cached_data_position(
@@ -1000,7 +1006,7 @@ impl SourceFanout {
         }
         let frozen = self.fates.get(&sequence)?;
         Some((
-            &frozen.packet,
+            frozen.packet.as_ref(),
             frozen.live_arrival?.checked_add(reliable::LIFETIME)?,
         ))
     }
@@ -1339,7 +1345,7 @@ impl SourceFanout {
             self.fates.insert(
                 sequence,
                 Frozen {
-                    packet,
+                    packet: packet.into(),
                     capture: None,
                     sender_ntp: None,
                     live_arrival: None,
@@ -1657,7 +1663,11 @@ impl SourceFanout {
                 input.arrival,
                 input.position,
                 media,
-                |sequence| originals.get(&sequence).map(|frozen| &frozen.packet),
+                |sequence| {
+                    originals
+                        .get(&sequence)
+                        .map(|frozen| frozen.packet.as_ref())
+                },
             )
         });
         let admitted = match admitted {
@@ -1730,7 +1740,7 @@ impl SourceFanout {
         self.fates.insert(
             sequence,
             Frozen {
-                packet,
+                packet: packet.into(),
                 capture: None,
                 sender_ntp: None,
                 live_arrival: None,
@@ -1749,7 +1759,7 @@ impl SourceFanout {
         self.fates
             .get(&sequence)
             .filter(|frozen| frozen.endpoint_original)
-            .map(|frozen| &frozen.packet)
+            .map(|frozen| frozen.packet.as_ref())
     }
 
     #[cfg(test)]
@@ -1843,7 +1853,7 @@ impl SourceFanout {
         }
         let image = packet
             .as_ref()
-            .or_else(|| original.map(|frozen| &frozen.packet))
+            .or_else(|| original.map(|frozen| frozen.packet.as_ref()))
             .ok_or(Rejection::Stale)?;
         let hops = image.remaining_hops();
         let arrival = original
@@ -1911,13 +1921,13 @@ impl SourceFanout {
                 if !frozen.endpoint_original
                     && let Some(packet) = packet
                 {
-                    frozen.packet = packet;
+                    frozen.packet = packet.into();
                 }
             } else {
                 self.fates.insert(
                     sequence,
                     Frozen {
-                        packet: packet.ok_or(Rejection::Stale)?,
+                        packet: packet.ok_or(Rejection::Stale)?.into(),
                         capture: None,
                         sender_ntp: None,
                         live_arrival: Some(arrival),
@@ -2186,6 +2196,14 @@ impl SourceFanout {
         let high = self.high?;
         (!self.fenced && self.fates.get(&high).is_some_and(|frozen| frozen.live(now)))
             .then_some(high)
+    }
+
+    pub(crate) fn delivery_image(
+        &self,
+        sequence: u64,
+    ) -> Option<(SharedImage, Instant, Option<u64>)> {
+        let image = self.fates.get(&sequence)?;
+        Some((image.packet.clone(), image.live_arrival?, image.sender_ntp))
     }
 
     pub(crate) fn transit(&self, sequence: u64, hops: u8) -> Option<Transit<'_>> {

@@ -1,0 +1,155 @@
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    task::{Context, Waker},
+};
+
+use pulsebeam_core::dd::output::Mode;
+use pulsebeam_rtc::MediaScope;
+use pulsebeam_runtime::time::Instant;
+
+use crate::{
+    entity::PublicationKey,
+    fabric::{Delivery, Match, Sink, Subscriber},
+    media::Mid,
+    route::fabric::local::MAX_AGE,
+    rtp::fabric_egress::{AdmissionError, CandidatePacket, OutputEvidence},
+};
+
+pub(super) struct Inbox {
+    pub(super) sink: Sink,
+    subscriber: Subscriber,
+    bindings: BTreeMap<NonZeroU64, Binding>,
+    held: Option<Delivery>,
+    wake: Waker,
+}
+
+pub(super) struct Binding {
+    pub(super) publication: PublicationKey,
+    pub(super) mid: Mid,
+    pub(super) authority: Match,
+    pub(super) dependency_descriptors: bool,
+}
+
+impl Inbox {
+    pub(super) fn new(sink: Sink, subscriber: Subscriber, wake: Waker) -> Self {
+        Self {
+            sink,
+            subscriber,
+            bindings: BTreeMap::new(),
+            held: None,
+            wake,
+        }
+    }
+
+    pub(super) fn binding(&self, publication: PublicationKey) -> Option<&Binding> {
+        self.bindings
+            .values()
+            .find(|binding| binding.publication == publication)
+    }
+
+    pub(super) fn install(&mut self, binding: Binding) {
+        self.bindings.insert(binding.authority.id(), binding);
+        self.wake.wake_by_ref();
+    }
+
+    pub(super) fn revoke(&mut self, publication: PublicationKey) -> Option<(MediaScope, Mid)> {
+        let id = self.binding(publication)?.authority.id();
+        let binding = self.bindings.remove(&id)?;
+        binding.authority.revoke();
+        self.held.take_if(|held| held.authority.id() == id);
+        Some((scope(id), binding.mid))
+    }
+
+    pub(super) fn authority(&self, scope: MediaScope) -> Option<&Match> {
+        self.bindings
+            .get(&direct_id(scope)?)
+            .map(|binding| &binding.authority)
+    }
+
+    pub(super) fn drain(
+        &mut self,
+        now: Instant,
+        unix_now: u64,
+        mut write: impl FnMut(Mid, MediaScope, CandidatePacket<'_, '_>) -> Result<(), AdmissionError>,
+    ) -> Option<Instant> {
+        for _ in 0..8 {
+            let Some(delivery) = self.held.take().or_else(|| self.subscriber.try_receive()) else {
+                break;
+            };
+            let Some(binding) = self.bindings.get(&delivery.authority.id()) else {
+                continue;
+            };
+            let Some(expires) = delivery.packet.arrival.checked_add(MAX_AGE) else {
+                continue;
+            };
+            if now >= expires || !delivery.authority.is_live_at(unix_now) {
+                continue;
+            }
+            let dd = if binding.dependency_descriptors {
+                if delivery
+                    .dd
+                    .as_ref()
+                    .is_some_and(|dd| dd.proof.is_contradicted())
+                {
+                    continue;
+                }
+                delivery
+                    .dd
+                    .as_ref()
+                    .map(|dd| (dd.frame, dd.qualified.clone()))
+            } else {
+                None
+            };
+            let Some(image) = delivery
+                .packet
+                .image
+                .arrival_view(delivery.packet.image.remaining_hops())
+            else {
+                continue;
+            };
+            let position = delivery.packet.position;
+            let output = OutputEvidence {
+                mode: Mode::Whole,
+                entry: false,
+                reset_after: None,
+                dd,
+                output_position: position,
+                marker: image.header().marker,
+                ingress: None,
+                capture: None,
+                sender_ntp: delivery.packet.sender_ntp,
+            };
+            if matches!(
+                write(
+                    binding.mid,
+                    scope(delivery.authority.id()),
+                    (position, &image, output)
+                ),
+                Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock))
+            ) {
+                self.held = Some(delivery);
+                return Some(expires);
+            }
+        }
+        let mut ready = std::pin::pin!(self.subscriber.readable());
+        use std::future::Future;
+        if matches!(
+            ready.as_mut().poll(&mut Context::from_waker(&self.wake)),
+            std::task::Poll::Ready(true)
+        ) {
+            self.wake.wake_by_ref();
+        }
+        None
+    }
+}
+
+fn scope(id: NonZeroU64) -> MediaScope {
+    MediaScope::new(std::num::NonZeroU128::from(id))
+}
+
+fn direct_id(scope: MediaScope) -> Option<NonZeroU64> {
+    u64::try_from(scope.owner().get())
+        .ok()
+        .and_then(NonZeroU64::new)
+}

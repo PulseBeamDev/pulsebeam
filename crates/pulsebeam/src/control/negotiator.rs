@@ -143,6 +143,15 @@ impl NegotiatedResources {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn bind_fixture_receiver(&mut self, publication: crate::entity::PublicationKey) {
+        let [media] = self.media.as_mut_slice() else {
+            panic!("fixture needs one receiver");
+        };
+        assert_eq!(media.direction, Direction::SendOnly);
+        media.receive_publication = Some(publication);
+    }
+
     pub(super) fn bind_whep(
         &mut self,
         bindings: &super::sdp::MediaTracks<(

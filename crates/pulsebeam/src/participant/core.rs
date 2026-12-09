@@ -260,6 +260,7 @@ pub struct Connection {
     signaling_profile: SignalingProtocol,
     media_ingress: HashMap<u32, Box<BoundFabricIngress>>,
     media_egress: std::collections::BTreeMap<Mid, FabricRtpOutput>,
+    direct_rtp: Option<super::direct_rtp::Inbox>,
     fenced_fabric_sources: HashSet<FabricSourceHandle>,
     pub(crate) participant_id: entity::ParticipantId,
     pub(crate) connection_id: entity::ConnectionId,
@@ -329,6 +330,7 @@ impl Connection {
             signaling_profile: cfg.profile,
             media_ingress: HashMap::new(),
             media_egress: Default::default(),
+            direct_rtp: None,
             fenced_fabric_sources: HashSet::new(),
             downstream: DownstreamAllocator::new(ctx),
             disconnect_reason: None,
@@ -625,13 +627,21 @@ impl Connection {
         authorized: bool,
         source_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
+        let direct = self
+            .direct_rtp
+            .as_ref()
+            .and_then(|inbox| inbox.authority(handoff.scope))
+            .cloned();
+        let source_expiry =
+            source_expiry.or_else(|| direct.as_ref().and_then(crate::fabric::Match::expiry));
         let expiry = match (self.authorization_expiry, source_expiry) {
             (Some(receiver), Some(source)) if source.unix_seconds() < receiver.unix_seconds() => {
                 Some(source)
             }
             (receiver, source) => receiver.or(source),
         };
-        self.transport.dispatch_handoff(handoff, authorized, expiry)
+        self.transport
+            .dispatch_handoff(handoff, authorized, expiry, direct)
     }
 
     pub(crate) fn authorization_expiry(&self) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
@@ -1077,6 +1087,10 @@ impl Connection {
         self.downstream.video.wan_allowed_targets(track, now)
     }
 
+    pub(crate) fn is_whip(&self) -> bool {
+        self.signaling_profile == SignalingProtocol::Whip
+    }
+
     pub(crate) fn whep_rtp_output(
         &self,
         publication: PublicationKey,
@@ -1115,6 +1129,17 @@ impl Connection {
         primary: u32,
         emission: crate::route::fabric::local::Emission,
         requires_dd: bool,
+    ) -> bool {
+        self.bind_rtp_output(mid, primary, emission, requires_dd, false)
+    }
+
+    fn bind_rtp_output(
+        &mut self,
+        mid: Mid,
+        primary: u32,
+        emission: crate::route::fabric::local::Emission,
+        requires_dd: bool,
+        optional_dd: bool,
     ) -> bool {
         use crate::rtp::fabric_egress::{
             CaptureClock, EndpointHints, Mapping, OutputLeg, Vad, timeline,
@@ -1183,6 +1208,8 @@ impl Connection {
                 return false;
             };
             leg = leg.with_answer_fid(pair);
+        } else if optional_dd && !mappings.is_empty() {
+            leg = leg.with_dependency_descriptors(u16::from_be_bytes([a, b]));
         } else if profile == pulsebeam_core::fabric::Profile::Av1 {
             // Native joins this branch only after the receiver reports its applied binding.
             let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) else {
@@ -1200,6 +1227,120 @@ impl Connection {
                 same_topology: false,
             },
         )
+    }
+
+    pub(crate) fn install_direct_whep_rtp(
+        &mut self,
+        control: &crate::fabric::Control,
+        source: &crate::fabric::Source,
+        emission: crate::route::fabric::local::Emission,
+        grant: crate::route::fabric::subscriber::Subscriber,
+        wakes: &pulsebeam_runtime::rt::EndpointWakes<crate::entity::ConnectionId>,
+    ) -> bool {
+        if grant.connection() != self.connection_id
+            || !grant.is_live()
+            || !self.fabric_io_authorized()
+        {
+            return false;
+        }
+        let publication = grant.publication();
+        let Some((mid, primary)) = self.whep_rtp_output(publication, emission.profile()) else {
+            return false;
+        };
+        if !self.bind_rtp_output(mid, primary, emission, false, emission.carries_video_dd()) {
+            return false;
+        }
+        if self
+            .direct_rtp
+            .as_ref()
+            .and_then(|inbox| inbox.binding(publication))
+            .is_some_and(|binding| {
+                use crate::fabric::InstallState;
+                binding.authority.covers(source, &grant)
+                    && matches!(
+                        binding.authority.install_state(),
+                        InstallState::Installed | InstallState::Pending
+                    )
+            })
+        {
+            return true;
+        }
+        self.revoke_direct_rtp(publication);
+        if self.direct_rtp.is_none() {
+            let Some(wake) = wakes.register(self.connection_id) else {
+                return false;
+            };
+            let (sink, subscriber) = control.subscriber(self.connection_id);
+            self.direct_rtp = Some(super::direct_rtp::Inbox::new(sink, subscriber, wake));
+        }
+        let Some(inbox) = &mut self.direct_rtp else {
+            return false;
+        };
+        let Some(authority) = control.try_install(source, &inbox.sink, grant) else {
+            return false;
+        };
+        inbox.install(super::direct_rtp::Binding {
+            publication,
+            mid,
+            authority,
+            dependency_descriptors: emission.carries_video_dd()
+                && self
+                    .transport
+                    .fabric_rtp_extension_id(mid, primary, pulsebeam_core::dd::URI)
+                    .is_some(),
+        });
+        true
+    }
+
+    pub(crate) fn has_direct_rtp(&self, publication: PublicationKey) -> bool {
+        self.direct_rtp
+            .as_ref()
+            .and_then(|inbox| inbox.binding(publication))
+            .is_some()
+    }
+
+    pub(crate) fn retire_closed_direct_rtp(&mut self, publication: PublicationKey) {
+        if self
+            .direct_rtp
+            .as_ref()
+            .and_then(|inbox| inbox.binding(publication))
+            .is_some_and(|binding| !binding.authority.owners_live())
+        {
+            self.revoke_direct_rtp(publication);
+        }
+    }
+
+    fn revoke_direct_rtp(&mut self, publication: PublicationKey) {
+        if let Some((scope, mid)) = self
+            .direct_rtp
+            .as_mut()
+            .and_then(|inbox| inbox.revoke(publication))
+        {
+            self.retire_fabric_rtp_scope(scope, Some(mid));
+        }
+    }
+
+    pub(crate) fn direct_rtp_authorizes(&self, scope: pulsebeam_rtc::MediaScope) -> bool {
+        self.fabric_io_authorized()
+            && self
+                .direct_rtp
+                .as_ref()
+                .and_then(|inbox| inbox.authority(scope))
+                .is_some_and(|authority| authority.is_live_at(native_data::unix_now()))
+    }
+
+    pub(crate) fn drain_direct_rtp(&mut self, now: Instant) -> Option<Instant> {
+        let mut inbox = self.direct_rtp.take()?;
+        let deadline = self
+            .fabric_io_authorized()
+            .then(|| {
+                inbox.drain(now, native_data::unix_now(), |mid, scope, packet| {
+                    self.queue_bound_fabric_rtp(mid, scope, packet, None, now)
+                })
+            })
+            .flatten();
+        self.direct_rtp = Some(inbox);
+        deadline
     }
 
     pub(crate) fn queue_bound_fabric_rtp(

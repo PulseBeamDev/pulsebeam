@@ -161,6 +161,12 @@ pub(crate) enum ShardUpdateOp {
         address: NodeRouteAddress,
         action: TrackRouteAction,
     },
+    InstallDirectRtp {
+        shard: ShardId,
+        grant: crate::route::fabric::subscriber::Subscriber,
+        source: crate::fabric::Source,
+        emission: crate::route::fabric::local::Emission,
+    },
     InstallShardFabricSource {
         binding: crate::route::fabric::ShardBinding,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
@@ -844,6 +850,7 @@ pub(crate) fn new_shard_update(
 impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
+            Self::InstallDirectRtp { shard: owner, .. } => *owner == shard,
             Self::InstallShardFabricSource { binding, .. } => binding.destination.shard() == shard,
             Self::BindShardFabricDestination { binding } => binding.origin == shard,
             Self::SetShardDataReceiver { ready, .. } => ready.binding.origin == shard,

@@ -234,9 +234,10 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     .try_send_tracked(
                         b"expired",
                         Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0)),
+                        None,
                     )
                     .unwrap();
-                let mut old_receipt = old.try_send_tracked(b"abc", None).unwrap();
+                let mut old_receipt = old.try_send_tracked(b"abc", None, None).unwrap();
                 assert!(old_owner.as_mut().poll(&mut cx).is_pending());
                 assert!(matches!(
                     expired.try_recv(),
@@ -249,7 +250,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     ));
                 }
                 assert_eq!(*old_wire.borrow(), &old_frame[..cut]);
-                let mut queued_receipt = old.try_send_tracked(b"queued", None).unwrap();
+                let mut queued_receipt = old.try_send_tracked(b"queued", None, None).unwrap();
 
                 // Reuse every routing component except the flow incarnation.
                 let (replacement, outgoing) = fixture(address, local, remote, 2);
@@ -272,7 +273,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                         .send(packet, check)
                         .await,
                 ));
-                let mut fresh_receipt = replacement.try_send_tracked(b"new", None).unwrap();
+                let mut fresh_receipt = replacement.try_send_tracked(b"new", None, None).unwrap();
                 assert!(fresh_owner.as_mut().poll(&mut cx).is_pending());
                 assert!(fresh_receipt.try_recv().is_ok());
                 assert_eq!(*fresh_wire.borrow(), b"\0\x03new");

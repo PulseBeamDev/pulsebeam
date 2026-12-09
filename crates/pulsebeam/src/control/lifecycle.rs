@@ -8,6 +8,7 @@ use vstd::prelude::*;
 
 use crate::{
     control::{
+        controller::SignalingProtocol,
         permissions::{ResourcePermissions, SubscriptionSelector},
         registry::RoomRegistry,
         topology::{
@@ -15,7 +16,7 @@ use crate::{
             TrackTopology,
         },
     },
-    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
+    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, TrackKind},
     id::ShardId,
     participant::ParticipantEffect,
     route::{
@@ -54,6 +55,7 @@ struct BoundParticipantLocation {
     shard: ShardId,
     participant: ParticipantId,
     connection: ConnectionId,
+    profile: SignalingProtocol,
 }
 
 impl BoundParticipantLocation {
@@ -74,6 +76,7 @@ impl BoundParticipantLocation {
             shard: meta.shard_id,
             participant,
             connection: meta.connection_id,
+            profile: meta.profile,
         })
     }
 
@@ -216,12 +219,30 @@ struct DesiredTrackState {
     locations: HashMap<Subscriber, BoundParticipantLocation>,
 }
 
+fn is_direct_whep(
+    kind: TrackKind,
+    origin: Option<SignalingProtocol>,
+    receiver: SignalingProtocol,
+) -> bool {
+    kind == TrackKind::Audio
+        && origin == Some(SignalingProtocol::Whip)
+        && receiver == SignalingProtocol::Whep
+}
+
 impl DesiredTrackState {
+    fn direct_whep(&self, receiver: BoundParticipantLocation) -> bool {
+        is_direct_whep(
+            self.track.meta().id.kind(),
+            self.origin.map(|origin| origin.profile),
+            receiver.profile,
+        )
+    }
     fn candidate_remote_shards(&self) -> Vec<ShardId> {
         let mut shards = self
             .candidates
             .iter()
             .filter_map(|participant| self.locations.get(participant))
+            .filter(|location| !self.direct_whep(**location))
             .map(|location| location.shard)
             .chain(self.transit)
             .filter(|shard| self.origin.is_none_or(|origin| *shard != origin.shard))
@@ -237,6 +258,7 @@ impl DesiredTrackState {
             .bindings
             .iter()
             .filter_map(|participant| self.locations.get(participant))
+            .filter(|location| !self.direct_whep(**location))
             .map(|location| location.shard)
             .chain(self.transit)
             .filter(|shard| self.origin.is_none_or(|origin| *shard != origin.shard))
@@ -257,11 +279,12 @@ struct RuntimePlan {
     reverse: Option<NodeRouteAddress>,
 }
 
-#[derive(Clone, Copy)]
-struct LocalRtpSource {
-    encoding: RtpSourceEncoding,
-    incarnation: std::num::NonZeroU64,
-    emission: Emission,
+#[derive(Clone)]
+pub(super) struct LocalRtpSource {
+    pub(super) encoding: RtpSourceEncoding,
+    pub(super) incarnation: std::num::NonZeroU64,
+    pub(super) emission: Emission,
+    pub(super) direct: Option<crate::fabric::Source>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -379,6 +402,7 @@ impl TrackLifecycle {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn set_local_rtp_source(
         &mut self,
         meta: &crate::track::TrackMeta,
@@ -388,6 +412,32 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
+        self.set_local_rtp_source_ready(
+            meta,
+            LocalRtpSource {
+                encoding,
+                incarnation,
+                emission,
+                direct: None,
+            },
+            registry,
+            now,
+        )
+    }
+
+    pub(super) fn set_local_rtp_source_ready(
+        &mut self,
+        meta: &crate::track::TrackMeta,
+        source: LocalRtpSource,
+        registry: &RoomRegistry,
+        now: Instant,
+    ) -> Option<TrackLifecycleOutcome> {
+        let LocalRtpSource {
+            encoding,
+            incarnation,
+            emission,
+            ..
+        } = source;
         use crate::entity::TrackKind;
         use pulsebeam_core::fabric::Profile;
         let identity = TrackAncestry {
@@ -422,13 +472,7 @@ impl TrackLifecycle {
         {
             return None;
         }
-        sources
-            .try_push(LocalRtpSource {
-                encoding,
-                incarnation,
-                emission,
-            })
-            .ok()?;
+        sources.try_push(source).ok()?;
         Some(self.reconcile(identity, registry, now))
     }
 
@@ -1367,9 +1411,8 @@ impl TrackLifecycle {
             room: identity.room_id,
             participant: identity.publisher,
         })));
-        let origin = self
-            .local_origin(identity, registry)
-            .map(|origin| origin.shard);
+        let origin_location = self.local_origin(identity, registry);
+        let origin = origin_location.map(|origin| origin.shard);
         let mut candidate_shards = origin.into_iter().collect::<HashSet<_>>();
         let mut active_shards = HashSet::new();
         if let Some(shard) = self.transit_shard(identity) {
@@ -1380,6 +1423,13 @@ impl TrackLifecycle {
         for participant in candidates {
             let location = BoundParticipantLocation::for_subscriber(registry, *participant)
                 .expect("retained candidate must remain bound in its admitted room");
+            if is_direct_whep(
+                identity.kind(),
+                origin_location.map(|origin| origin.profile),
+                location.profile,
+            ) {
+                continue;
+            }
             candidate_shards.insert(location.shard);
             if bindings.contains(participant) {
                 active_shards.insert(location.shard);
@@ -1685,7 +1735,15 @@ impl TrackLifecycle {
             }
         }
         for subscriber in change.opened {
-            if let Some((_, meta)) = registry.get_connection(subscriber.connection()) {
+            if let Some((_, meta)) = registry.get_connection(subscriber.connection())
+                && !desired.is_some_and(|desired| {
+                    is_direct_whep(
+                        identity.kind(),
+                        desired.origin.map(|origin| origin.profile),
+                        meta.profile,
+                    )
+                })
+            {
                 changes
                     .entry(meta.shard_id)
                     .or_insert_with(delta)
@@ -1848,6 +1906,36 @@ impl TrackLifecycle {
             .get(&identity)
             .cloned()
             .unwrap_or_default();
+        let direct = match sources.as_slice() {
+            [source] if desired.origin.is_some() => source
+                .direct
+                .as_ref()
+                .map(|capability| (source, capability)),
+            _ => None,
+        };
+        if let Some((source, capability)) = direct {
+            for location in desired
+                .bindings
+                .iter()
+                .filter_map(|id| desired.locations.get(id))
+            {
+                if desired.direct_whep(*location)
+                    && let Some(grant) = self
+                        .fabric_subscribers
+                        .get(identity.publication_id, location.connection)
+                {
+                    stager.update(
+                        location.shard,
+                        ShardUpdateOp::InstallDirectRtp {
+                            shard: location.shard,
+                            grant,
+                            source: capability.clone(),
+                            emission: source.emission,
+                        },
+                    );
+                }
+            }
+        }
         let rtp = sources
             .iter()
             .map(|source| (source.incarnation, Some(source.encoding), source.emission));
@@ -1962,6 +2050,18 @@ impl TrackLifecycle {
         }) else {
             return;
         };
+        let origin = (!self.ingress.contains_key(&identity))
+            .then(|| {
+                BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
+            })
+            .flatten();
+        if is_direct_whep(
+            identity.kind(),
+            origin.map(|origin| origin.profile),
+            location.profile,
+        ) {
+            return;
+        }
         let participant = location.participant;
         let requires_placement = matches!(
             effect,
@@ -2875,6 +2975,125 @@ mod tests {
             vec![(remote.placement.publication_id, true)]
         );
         assert_internal_invariants(&lifecycle, &registry);
+    }
+
+    #[test]
+    fn whip_opus_to_whep_installs_an_exact_grant_without_a_remote_view() {
+        use pulsebeam_core::fabric::Profile;
+        let mut registry = RoomRegistry::new();
+        let mut lifecycle = TrackLifecycle::new(2);
+        let mut join = |id, shard, profile| {
+            let connection = ConnectionId::new();
+            let shard = ShardId::new(shard);
+            registry
+                .commit_candidate(
+                    participant(id),
+                    room(1),
+                    shard,
+                    shard.index(),
+                    crate::route::NodeTransportAddress::new(
+                        crate::route::TransportRoute::new(shard, 1),
+                        1,
+                    ),
+                    connection,
+                    profile,
+                )
+                .unwrap();
+            connection
+        };
+        let publisher = join(1, 0, SignalingProtocol::Whip);
+        let receiver = join(2, 1, SignalingProtocol::Whep);
+        let joined_room = room(1);
+        registry.update_authorization(
+            &participant(2), receiver,
+            super::super::controller::AuthorizationLease::from_verified(
+                pulsebeam_core::auth::VerifiedAuthorization {
+                    token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                    grants: serde_json::from_value(serde_json::json!([{"rooms":[joined_room.room.as_str()],"allow":["join","discover","subscribe"]}])).unwrap(),
+                    project_id: joined_room.project,
+                    room_id: Some(joined_room.room),
+                    participant_id: participant(2),
+                    expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100),
+                },
+                std::time::UNIX_EPOCH,
+                Instant::now(),
+            ).unwrap(),
+        );
+        let mut meta = track(TrackKind::Audio, 1, 1, "direct-opus").meta().clone();
+        meta.connection_id = publisher;
+        let publication = meta.id;
+        let source = Track::audio(meta.clone(), None);
+        let identity = TrackAncestry::from_track(&source);
+        let now = Instant::now();
+        lifecycle.publish(source, &registry, now).unwrap();
+        assert_eq!(
+            lifecycle
+                .set_owned_subscription(
+                    receiver,
+                    super::super::topology::OwnedSubscription {
+                        subscriber: participant(2),
+                        source_room: room(1),
+                        reference: 1,
+                        track: publication,
+                        enabled: true,
+                    },
+                    &registry,
+                    now
+                )
+                .len(),
+            1
+        );
+        assert!(
+            !lifecycle
+                .placements
+                .contains_key(&(identity, ShardId::new(1)))
+        );
+        let (fabric, _service) = crate::fabric::channel();
+        let publisher = fabric.publisher(publication, Profile::Opus, None).unwrap();
+        let changes = lifecycle
+            .set_local_rtp_source_ready(
+                &meta,
+                LocalRtpSource {
+                    encoding: RtpSourceEncoding {
+                        primary: 1_u32.into(),
+                        rid: None,
+                        payload_type: 96_u8.into(),
+                    },
+                    incarnation: std::num::NonZeroU64::MIN,
+                    emission: Emission::new(Profile::Opus, &[]).unwrap(),
+                    direct: Some(publisher.source()),
+                },
+                &registry,
+                now,
+            )
+            .unwrap();
+        let mut installs = changes
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                TrackLifecycleOperation::Update {
+                    op: ShardUpdateOp::InstallDirectRtp { grant, .. },
+                    ..
+                } => Some(grant.clone()),
+                TrackLifecycleOperation::Update {
+                    op:
+                        ShardUpdateOp::InstallShardFabricSource { .. }
+                        | ShardUpdateOp::BindShardFabricDestination { .. }
+                        | ShardUpdateOp::InstallRoute {
+                            action: TrackRouteAction::Forward { .. },
+                            ..
+                        },
+                    ..
+                } => panic!("direct Opus must not compile a shard handoff"),
+                _ => None,
+            });
+        let grant = installs.next().unwrap();
+        assert!(installs.next().is_none());
+        assert_eq!(grant.connection(), receiver);
+        assert_eq!(grant.publication(), publication);
+        assert!(grant.is_live());
+        lifecycle.unsubscribe_owned(room(1), Subscriber::Connection(receiver), 1, &registry, now);
+        assert!(!grant.is_live());
     }
 
     #[test]

@@ -277,6 +277,7 @@ pub(crate) enum ShardEvent {
         encoding: crate::route::fabric::RtpSourceEncoding,
         incarnation: std::num::NonZeroU64,
         emission: crate::route::fabric::local::Emission,
+        direct: Option<crate::fabric::Source>,
     },
     ShardDataReceiverReady(crate::route::fabric::ShardDataReady),
     PublisherDataExpectation(crate::route::fabric::PublisherExpectation),
@@ -648,6 +649,10 @@ impl ShardWorker {
                 .unwrap_or_else(Instant::now),
             last_busy: Duration::ZERO,
         }
+    }
+
+    pub(crate) fn enable_fabric(&mut self, fabric: crate::fabric::Control) {
+        self.core.enable_fabric(fabric);
     }
 
     pub(crate) fn enable_quic(

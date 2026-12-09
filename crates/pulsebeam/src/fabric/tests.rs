@@ -6,13 +6,14 @@ use pulsebeam_core::{
 };
 use pulsebeam_runtime::rt::ManagedService;
 
-use crate::entity::ConnectionId;
-
 use super::*;
 
-fn grant() -> Grant {
-    let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "source");
-    Grant::new(ConnectionId::new(), publication)
+fn publication() -> PublicationKey {
+    ConnectionId::new().fixture_publication(TrackKind::Video, "source")
+}
+
+fn grant(source: &Source, sink: &Sink) -> Grant {
+    Grant::new(sink.connection, source.0.publication)
 }
 
 fn packet(position: u32, raw: Option<&[u8]>) -> Packet {
@@ -21,7 +22,7 @@ fn packet(position: u32, raw: Option<&[u8]>) -> Packet {
         value,
     });
     Packet {
-        image: FabricPacket::new(
+        image: pulsebeam_core::fabric::FabricPacket::new(
             Header {
                 profile: Profile::H264,
                 marker: true,
@@ -31,7 +32,8 @@ fn packet(position: u32, raw: Option<&[u8]>) -> Packet {
             dd.as_slice(),
             Box::from([0xff, 0x00, 0x17]),
         )
-        .unwrap(),
+        .unwrap()
+        .into(),
         position: u64::from(position),
         arrival: Instant::now(),
         sender_ntp: None,
@@ -50,12 +52,18 @@ fn turn(service: &mut ManagedService<Driver>) {
 fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
-    let (slow_sink, mut slow) = control.subscriber();
-    let (fast_sink, mut fast) = control.subscriber();
-    let publisher = control.publisher(Profile::H264).unwrap();
+    let (slow_sink, mut slow) = control.subscriber(ConnectionId::new());
+    let (fast_sink, mut fast) = control.subscriber(ConnectionId::new());
+    let publisher = control
+        .publisher(publication(), Profile::H264, None)
+        .unwrap();
     let source = publisher.source();
-    control.try_install(&source, &slow_sink, grant()).unwrap();
-    control.try_install(&source, &fast_sink, grant()).unwrap();
+    control
+        .try_install(&source, &slow_sink, grant(&source, &slow_sink))
+        .unwrap();
+    control
+        .try_install(&source, &fast_sink, grant(&source, &fast_sink))
+        .unwrap();
     publisher.publish(packet(1, None));
     turn(&mut service);
     {
@@ -87,8 +95,10 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     }
     assert!(slow.try_receive().is_none());
 
-    let (late_sink, mut late) = control.subscriber();
-    control.try_install(&source, &late_sink, grant()).unwrap();
+    let (late_sink, mut late) = control.subscriber(ConnectionId::new());
+    control
+        .try_install(&source, &late_sink, grant(&source, &late_sink))
+        .unwrap();
     publisher.publish(packet(last, None));
     turn(&mut service);
     assert!(slow.try_receive().is_none());
@@ -106,10 +116,26 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
 fn duplicate_and_late_revocation_never_fence_the_successor() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
-    let publisher = control.publisher(Profile::H264).unwrap();
+    let publisher = control
+        .publisher(publication(), Profile::H264, None)
+        .unwrap();
     let source = publisher.source();
-    let (sink, mut subscriber) = control.subscriber();
-    let grant = grant();
+    let (sink, mut subscriber) = control.subscriber(ConnectionId::new());
+    assert!(
+        control
+            .try_install(&source, &sink, Grant::new(sink.connection, publication()))
+            .is_none()
+    );
+    assert!(
+        control
+            .try_install(
+                &source,
+                &sink,
+                Grant::new(ConnectionId::new(), source.0.publication)
+            )
+            .is_none()
+    );
+    let grant = grant(&source, &sink);
     let original = control.try_install(&source, &sink, grant.clone()).unwrap();
     let duplicate = control.try_install(&source, &sink, grant.clone()).unwrap();
     assert_eq!(original.install_state(), InstallState::Pending);
@@ -140,7 +166,9 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     assert!(!source.is_live());
     assert!(!replacement.is_live());
     assert!(control.try_install(&source, &sink, grant.clone()).is_none());
-    let successor = control.publisher(Profile::H264).unwrap();
+    let successor = control
+        .publisher(source.0.publication, Profile::H264, None)
+        .unwrap();
     assert_ne!(successor.source().0.key, source.0.key);
     let pending = control
         .try_install(&successor.source(), &sink, grant)
@@ -154,10 +182,12 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
 #[test]
 fn lifecycle_full_refuses_installs_but_retires_the_source() {
     let (control, mut driver) = channel();
-    let publisher = control.publisher(Profile::H264).unwrap();
+    let publisher = control
+        .publisher(publication(), Profile::H264, None)
+        .unwrap();
     let source = publisher.source();
-    let (sink, _subscriber) = control.subscriber();
-    let grant = grant();
+    let (sink, _subscriber) = control.subscriber(ConnectionId::new());
+    let grant = grant(&source, &sink);
     let installed = control.try_install(&source, &sink, grant.clone()).unwrap();
     let install = driver.changes.try_recv().unwrap();
     driver.change(install);
@@ -184,10 +214,16 @@ fn one_delivery_wakes_a_parked_subscriber() {
 
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
-    let publisher = control.publisher(Profile::H264).unwrap();
-    let (sink, mut sub) = control.subscriber();
+    let publisher = control
+        .publisher(publication(), Profile::H264, None)
+        .unwrap();
+    let (sink, mut sub) = control.subscriber(ConnectionId::new());
     control
-        .try_install(&publisher.source(), &sink, grant())
+        .try_install(
+            &publisher.source(),
+            &sink,
+            grant(&publisher.source(), &sink),
+        )
         .unwrap();
     let signal = Arc::new(Signal(AtomicBool::new(false)));
     let waker = Waker::from(signal.clone());
@@ -207,10 +243,16 @@ fn one_delivery_wakes_a_parked_subscriber() {
 fn credible_late_dd_invalidates_held_evidence_without_rewinding() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
-    let publisher = control.publisher(Profile::H264).unwrap();
-    let (sink, mut sub) = control.subscriber();
+    let publisher = control
+        .publisher(publication(), Profile::H264, None)
+        .unwrap();
+    let (sink, mut sub) = control.subscriber(ConnectionId::new());
     control
-        .try_install(&publisher.source(), &sink, grant())
+        .try_install(
+            &publisher.source(),
+            &sink,
+            grant(&publisher.source(), &sink),
+        )
         .unwrap();
     publisher.publish(packet(100, Some(&[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0])));
     turn(&mut service);

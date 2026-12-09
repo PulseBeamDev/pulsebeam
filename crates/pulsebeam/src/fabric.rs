@@ -21,7 +21,7 @@ use std::sync::{
 
 use pulsebeam_core::{
     dd::evidence::{FrameProof, Qualified},
-    fabric::{FabricPacket, Profile},
+    fabric::Profile,
 };
 use pulsebeam_queue::{Receiver, Sender, TrySendError};
 use pulsebeam_runtime::{
@@ -29,9 +29,12 @@ use pulsebeam_runtime::{
     time::Instant,
 };
 
-use crate::route::fabric::{
-    local::{MAX_AGE, MAX_BRANCHES},
-    subscriber::Subscriber as Grant,
+use crate::{
+    entity::{ConnectionId, PublicationKey},
+    route::fabric::{
+        local::{MAX_AGE, MAX_BRANCHES, SharedImage},
+        subscriber::Subscriber as Grant,
+    },
 };
 
 mod history;
@@ -145,7 +148,12 @@ impl Control {
         clippy::disallowed_types,
         reason = "allocates the exact source identity"
     )]
-    pub(crate) fn publisher(&self, profile: Profile) -> Option<Publisher> {
+    pub(crate) fn publisher(
+        &self,
+        publication: PublicationKey,
+        profile: Profile,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> Option<Publisher> {
         let fabric = &self.lifecycle.fabric;
         if fabric.closed.load(Ordering::Acquire) {
             return None;
@@ -153,7 +161,9 @@ impl Control {
         Some(Publisher {
             source: Source(Arc::new(Origin {
                 key: fabric.allocate()?,
+                publication,
                 profile,
+                expiry,
                 gate: Gate::new(fabric.clone()),
             })),
             ingress: self.ingress.clone(),
@@ -162,9 +172,10 @@ impl Control {
     }
 
     #[allow(clippy::disallowed_types, reason = "allocates the exact sink identity")]
-    pub(crate) fn subscriber(&self) -> (Sink, Subscriber) {
+    pub(crate) fn subscriber(&self, connection: ConnectionId) -> (Sink, Subscriber) {
         let (out, inbox) = pulsebeam_queue::bounded(SINK_RING);
         let sink = Sink {
+            connection,
             gate: Arc::new(Gate::new(self.lifecycle.fabric.clone())),
             out,
         };
@@ -192,6 +203,8 @@ impl Control {
         let fabric = &self.lifecycle.fabric;
         if !Arc::ptr_eq(fabric, &source.0.gate.fabric)
             || !Arc::ptr_eq(fabric, &sink.gate.fabric)
+            || source.0.publication != grant.publication()
+            || sink.connection != grant.connection()
             || !source.is_live()
             || !sink.is_live()
             || !grant.is_live()
@@ -226,8 +239,16 @@ pub(crate) struct Source(Arc<Origin>);
 
 struct Origin {
     key: SourceKey,
+    publication: PublicationKey,
     profile: Profile,
+    expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     gate: Gate,
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Source").field(&self.0.key).finish()
+    }
 }
 
 impl Source {
@@ -272,7 +293,7 @@ impl Drop for Publisher {
 }
 
 pub(crate) struct Packet {
-    pub image: FabricPacket<Box<[u8]>>,
+    pub image: SharedImage,
     pub position: u64,
     pub arrival: Instant,
     pub sender_ntp: Option<u64>,
@@ -284,6 +305,7 @@ pub(crate) struct Packet {
     reason = "a stable inbox capability with one consuming owner"
 )]
 pub(crate) struct Sink {
+    connection: ConnectionId,
     gate: Arc<Gate>,
     out: Sender<Delivery>,
 }
@@ -352,7 +374,32 @@ pub(crate) enum InstallState {
     Revoked,
 }
 
+impl std::fmt::Debug for Match {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Match").field(&self.id()).finish()
+    }
+}
+
 impl Match {
+    pub(crate) fn is_live_at(&self, unix_now: u64) -> bool {
+        self.is_live()
+            && !self
+                .expiry()
+                .is_some_and(|expiry| expiry.is_expired_at(unix_now))
+    }
+
+    pub(crate) fn expiry(&self) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
+        self.0.source.0.expiry
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "exact identity check at lifecycle admission"
+    )]
+    pub(crate) fn covers(&self, source: &Source, grant: &Grant) -> bool {
+        Arc::ptr_eq(&self.0.source.0, &source.0) && self.0.grant.same_grant(grant)
+    }
+
     pub(crate) fn id(&self) -> NonZeroU64 {
         self.0.id
     }
@@ -373,8 +420,7 @@ impl Match {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.0.state.load(Ordering::Acquire) == InstallState::Installed as u8
-            && self.lifetimes_live()
+        self.0.state.load(Ordering::Acquire) == InstallState::Installed as u8 && self.owners_live()
     }
 
     pub(crate) fn revoke(&self) {
@@ -393,7 +439,7 @@ impl Match {
         }
     }
 
-    fn lifetimes_live(&self) -> bool {
+    pub(crate) fn owners_live(&self) -> bool {
         self.0.source.is_live() && self.0.sink.is_live() && self.0.grant.is_live()
     }
 
@@ -542,7 +588,7 @@ impl Driver {
         if authority.install_state() != InstallState::Pending {
             return;
         }
-        if !authority.lifetimes_live() {
+        if !authority.owners_live() {
             authority.finish_install(InstallState::Refused);
             return;
         }

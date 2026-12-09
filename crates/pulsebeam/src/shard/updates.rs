@@ -250,7 +250,8 @@ impl ShardUpdateApplication {
 fn is_fabric_binding(op: &ShardUpdateOp) -> bool {
     matches!(
         op,
-        ShardUpdateOp::InstallShardFabricSource { .. }
+        ShardUpdateOp::InstallDirectRtp { .. }
+            | ShardUpdateOp::InstallShardFabricSource { .. }
             | ShardUpdateOp::BindShardFabricDestination { .. }
             | ShardUpdateOp::SetShardDataReceiver { .. }
     )

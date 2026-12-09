@@ -795,7 +795,16 @@ impl NodeBuilder {
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(profile = %shard_runtime.profile, workers = data_threads, shards = shard_count, "starting node runtime");
-        let mut shard_executor = DataExecutor::new(shard_runtime, shutdown.clone()).await?;
+        let mut shard_executor =
+            DataExecutor::with_additional_services(shard_runtime, shutdown.clone(), 1).await?;
+        let (fabric, fabric_driver) = crate::fabric::channel();
+        shard_executor
+            .spawn_on(shard_count, 0, move || {
+                Ok(pulsebeam_runtime::rt::ManagedService::without_socket(
+                    fabric_driver,
+                ))
+            })
+            .await?;
         #[cfg(all(test, feature = "transport-conformance"))]
         if let Some(control) = self.runtime_control
             && let Some(handle) = shard_executor.migration_handle()
@@ -967,6 +976,7 @@ impl NodeBuilder {
                     .context("configuring shard QUIC endpoint")
             }).transpose()?;
             let controller = controller_command_tx.clone();
+            let fabric = fabric.clone();
 
             let launch =
                 move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
@@ -987,6 +997,7 @@ impl NodeBuilder {
                         initial_global_clock,
                         clock_rx,
                     );
+                    shard.enable_fabric(fabric);
                     if let Some(ingress) = quic {
                         shard.enable_quic(ingress, controller);
                     }
@@ -1043,14 +1054,14 @@ impl NodeBuilder {
             controller.set_link_node(node);
         }
         enum SocketHost {
-            Legacy(crate::link::host::Host),
-            Wan(crate::link::wan_host::Service),
+            Legacy(Box<crate::link::host::Host>),
+            Wan(Box<crate::link::wan_host::Service>),
         }
         let mut hosts = Vec::new();
         if let Some(address) = self.link_listen {
             let (host, installs) = crate::link::host::Host::bind(address, clock_origin).await.context("binding Link UDP")?;
             controller.set_link_host(installs, relay_node.unwrap_or_else(crate::log::RelayNode::ephemeral));
-            hosts.push(SocketHost::Legacy(host));
+            hosts.push(SocketHost::Legacy(Box::new(host)));
         }
         let member = |(node, generation)| crate::cluster::mesh::Member { node, generation };
         if let Some(tree) = &self.region_tree {
@@ -1106,7 +1117,7 @@ impl NodeBuilder {
                 let remote = peer.remote.0;
                 let (host, provisioner) = crate::link::wan_host::Service::bind(peer.listen, clock_origin, peer.protected_egress_bps)
                     .await.context("binding enrolled Fabric WAN UDP")?;
-                hosts.push(SocketHost::Wan(host));
+                hosts.push(SocketHost::Wan(Box::new(host)));
                 let credentials = MediaCredentials::new(peer.transport, boot.media.clone(), boot.member.node, peer.remote.0);
                 if scope.is_border() {
                     controller.add_enrolled_border(peer.remote.0, credentials, provisioner)?;
@@ -1178,7 +1189,7 @@ impl NodeBuilder {
             let (host, provisioner) = crate::link::wan_host::Service::bind(
                 peer.listen, clock_origin, peer.protected_egress_bps,
             ).await.context("binding nonfragmenting Fabric WAN UDP")?;
-            hosts.push(SocketHost::Wan(host));
+            hosts.push(SocketHost::Wan(Box::new(host)));
             if scope.is_some_and(|scope| scope.is_border()) {
                 let remote = member(peer.remote);
                 controller.add_regional_border(remote, regional.context("region border requires regional control")?)?;

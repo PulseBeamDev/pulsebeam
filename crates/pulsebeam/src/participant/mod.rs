@@ -1,6 +1,7 @@
 pub(crate) mod batcher;
 mod core;
 pub(crate) mod data_fabric;
+mod direct_rtp;
 pub(crate) mod downstream;
 pub mod effect;
 pub(crate) mod event;

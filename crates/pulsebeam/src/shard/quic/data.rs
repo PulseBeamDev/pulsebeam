@@ -389,6 +389,7 @@ impl Installed {
             encoding,
             incarnation,
             emission,
+            direct: None,
         });
         let execution = PublicationExecution {
             track,

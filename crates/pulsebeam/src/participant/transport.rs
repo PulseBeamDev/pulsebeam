@@ -479,6 +479,7 @@ impl RtcDriver {
         handoff: Handoff,
         authorized: bool,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        direct: Option<crate::fabric::Match>,
     ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
         let scoped = self
             .scoped_media
@@ -502,7 +503,7 @@ impl RtcDriver {
                     .filter(|payload| !payload.is_empty())
                     .and_then(|payload| {
                         self.with_tcp_writer(remote, scoped.tcp_flow, payload, |writer| {
-                            writer.try_send_tracked(payload, expiry)
+                            writer.try_send_tracked(payload, expiry, direct)
                         })
                     })
                 {

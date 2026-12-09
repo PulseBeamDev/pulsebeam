@@ -50,6 +50,14 @@ impl Subscriber {
         self.0.connection
     }
 
+    #[allow(
+        clippy::disallowed_types,
+        reason = "compares the exact control grant, not its public coordinates"
+    )]
+    pub(crate) fn same_grant(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn publication(&self) -> PublicationKey {
         self.0.publication
     }
@@ -74,6 +82,14 @@ pub(crate) struct Change {
 }
 
 impl Interests {
+    pub(crate) fn get(
+        &self,
+        publication: PublicationKey,
+        connection: ConnectionId,
+    ) -> Option<Subscriber> {
+        self.active.get(&publication)?.get(&connection).cloned()
+    }
+
     pub(crate) fn replace(
         &mut self,
         publication: PublicationKey,

@@ -2588,13 +2588,17 @@ impl ControllerActor {
                 encoding,
                 incarnation,
                 emission,
+                direct,
             } => {
                 if self.owns_local_publication(shard, &meta)
-                    && let Some(outcome) = self.lifecycle.set_local_rtp_source(
+                    && let Some(outcome) = self.lifecycle.set_local_rtp_source_ready(
                         &meta,
-                        encoding,
-                        incarnation,
-                        emission,
+                        super::lifecycle::LocalRtpSource {
+                            encoding,
+                            incarnation,
+                            emission,
+                            direct,
+                        },
                         &self.core.registry,
                         pulsebeam_runtime::time::Instant::now(),
                     )

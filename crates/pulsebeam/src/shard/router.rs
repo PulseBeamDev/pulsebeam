@@ -136,6 +136,7 @@ struct FabricSource {
     encoding: Option<crate::route::fabric::RtpSourceEncoding>,
     ingress: FabricIngress,
     fanout: SourceFanout,
+    direct_publisher: Option<crate::fabric::Publisher>,
     reliable_installation: Option<pulsebeam_rtc::DataChannelInstallation>,
     publisher_clock: Option<Box<crate::rtp::publisher_clock::PublisherClock>>,
     publisher_timing: Option<(
@@ -629,6 +630,7 @@ impl SubscriberBindings {
 
 pub(crate) struct ShardRuntime {
     pub(super) subscriber_bindings: SubscriberBindings,
+    pub(super) fabric: Option<crate::fabric::Control>,
     tracks: SlotMap<TrackHandle, TrackRuntime>,
     track_handles: HashMap<crate::entity::PublicationKey, TrackHandle>,
     fabric_sources: IndexMap<FabricSourceHandle, FabricSource>,
@@ -646,6 +648,7 @@ impl ShardRuntime {
             fabric_sources: IndexMap::new(),
             rtp_subscriptions: HashMap::new(),
             subscriber_bindings: SubscriberBindings::default(),
+            fabric: None,
             last_fabric_incarnation: 0,
             shard_id,
             routes: RouteRuntime::new(shard_id),
@@ -751,6 +754,7 @@ impl ShardRuntime {
                     }),
                 },
                 fanout: SourceFanout::new(emission),
+                direct_publisher: None,
                 reliable_installation: None,
                 publisher_clock: None,
                 publisher_timing: None,
@@ -760,6 +764,34 @@ impl ShardRuntime {
         );
         bound.media.insert_fabric(source);
         Some(source)
+    }
+
+    pub(super) fn attach_direct_publisher(
+        &mut self,
+        source: FabricSourceHandle,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> Option<()> {
+        let bound = self.fabric_sources.get_mut(&source)?;
+        if bound.direct_publisher.is_some() {
+            return None;
+        }
+        let publication = self.tracks.get(bound.track)?.id;
+        bound.direct_publisher =
+            self.fabric
+                .as_ref()?
+                .publisher(publication, bound.fanout.emission().profile(), expiry);
+        bound.direct_publisher.as_ref().map(|_| ())
+    }
+
+    pub(super) fn direct_source(
+        &self,
+        source: FabricSourceHandle,
+    ) -> Option<crate::fabric::Source> {
+        self.fabric_sources
+            .get(&source)?
+            .direct_publisher
+            .as_ref()
+            .map(crate::fabric::Publisher::source)
     }
 
     pub(super) fn fabric_incarnation(&self, source: FabricSourceHandle) -> Option<NonZeroU64> {
@@ -928,6 +960,7 @@ impl ShardRuntime {
                     expectations: None,
                 },
                 fanout: SourceFanout::new(emission),
+                direct_publisher: None,
                 reliable_installation: None,
                 publisher_clock: None,
                 publisher_timing: None,
@@ -1125,6 +1158,7 @@ impl ShardRuntime {
                         expected_parents: None,
                     },
                     fanout,
+                    direct_publisher: None,
                     reliable_installation: None,
                     publisher_clock: None,
                     publisher_timing: None,
@@ -2895,6 +2929,17 @@ impl ShardRuntime {
         }
         if let Some(monitor) = bound.spatial_monitor.as_mut() {
             monitor.observe(now, &report);
+        }
+        if report.admitted_endpoint.is_some()
+            && let Some(publisher) = &bound.direct_publisher
+            && let Some((image, arrival, sender_ntp)) = bound.fanout.delivery_image(sequence)
+        {
+            publisher.publish(crate::fabric::Packet {
+                image,
+                position: sequence,
+                arrival,
+                sender_ntp,
+            });
         }
         Self::forward_publisher_branches(bound, now, sequence, hops, None, &mut report);
         Ok(report)

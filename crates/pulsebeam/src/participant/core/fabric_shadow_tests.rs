@@ -3718,6 +3718,120 @@ fn installed_fabric_branch_projects_authenticated_rtp_without_waiting_for_holes(
     }
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
+    use crate::route::fabric::local::Emission;
+    use crate::shard::core::DirectRtpFixture;
+    use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::task::{Context, Wake, Waker};
+    use str0m::media::{Direction, MediaKind};
+
+    struct Signal(AtomicBool);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    for contradict in [false, true] {
+        let (_, sender, _, _, _) = media_pair(MediaKind::Video, Direction::SendOnly, true);
+        let (mut pair, mut receiver, _, _, _) =
+            media_pair(MediaKind::Video, Direction::RecvOnly, true);
+        let publication = sender
+            .connection_id
+            .fixture_publication(entity::TrackKind::Video, "direct");
+        receiver.resources.bind_fixture_receiver(publication);
+        let mut path = DirectRtpFixture::new(sender, receiver, publication, Profile::H264);
+        pair.connect(path.receiver());
+        path.install(Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap());
+        path.drive_fabric();
+
+        let now = pair.clock.monotonic;
+        assert!(path.receiver().drain_direct_rtp(now).is_none());
+        let signal = Arc::new(Signal(AtomicBool::new(false)));
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            path.poll_wake(&mut cx).is_ready(),
+            "settle the install wake"
+        );
+        assert!(path.poll_wake(&mut cx).is_pending(), "receiver is parked");
+
+        let publish = |path: &DirectRtpFixture, sequence, raw: Option<&[u8]>| {
+            let dd = raw.map(|value| Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value,
+            });
+            let image = FabricPacket::new(
+                Header {
+                    profile: Profile::H264,
+                    marker: true,
+                    sequence,
+                    timestamp: sequence * 900,
+                },
+                dd.as_slice(),
+                Box::from([0xff, 0x00, 0x17]),
+            )
+            .unwrap()
+            .into();
+            path.publisher.publish(crate::fabric::Packet {
+                image,
+                position: u64::from(sequence),
+                arrival: Instant::now(),
+                sender_ntp: None,
+            });
+        };
+        const ENTRY: &[u8] = &[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0];
+        const CONFLICT: &[u8] = &[0x80, 0, 10, 0x80, 0, 0x3b, 0x40, 0];
+        publish(&path, 100, Some(ENTRY));
+        path.drive_fabric();
+        assert!(
+            signal.0.load(Ordering::Relaxed),
+            "a single delivery wakes the parked endpoint"
+        );
+        assert!(path.poll_wake(&mut cx).is_ready());
+        // Hold 100 before RTC admission while the driver sees late metadata.
+        publish(&path, 98, Some(&[0xc0, 0, 10][..]));
+        publish(&path, 97, None);
+        if contradict {
+            publish(&path, 99, Some(CONFLICT));
+        }
+        path.drive_fabric();
+        let admit = |pair: &mut Pair, path: &mut DirectRtpFixture| {
+            pair.clock.monotonic = pair.clock.monotonic.max(Instant::now());
+            assert!(
+                path.receiver()
+                    .drain_direct_rtp(pair.clock.monotonic)
+                    .is_none()
+            );
+            for _ in 0..16 {
+                pair.step(path.receiver(), None);
+                if let Some(handoff) = path.handoff() {
+                    return Some(handoff);
+                }
+            }
+            None
+        };
+        let head = admit(&mut pair, &mut path);
+        let admitted = if contradict {
+            assert!(
+                head.is_none(),
+                "late contradiction must stop the held RTP projection"
+            );
+            publish(&path, 101, Some(&[0xc0, 0, 11][..]));
+            path.drive_fabric();
+            admit(&mut pair, &mut path).expect("101 establishes the next admitted output")
+        } else {
+            head.expect("uncertain late metadata must not block 100")
+        };
+        path.revoke_before_udp_submission(admitted);
+    }
+}
+
 fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     use crate::rtp::fabric_egress::{
         CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,

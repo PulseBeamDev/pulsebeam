@@ -115,6 +115,7 @@ pub(crate) struct ShardExecution {
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
     writes: EndpointWrites<ConnectionId, Handoff, Option<EndpointKey>>,
+    fabric_wakes: pulsebeam_runtime::rt::EndpointWakes<ConnectionId>,
     pub(super) runtime: ShardRuntime,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
     publisher_interests: Vec<ActivePublisherInterest>,
@@ -784,16 +785,16 @@ impl ShardCore {
         self.execution.poll_writer_completions(cx)
     }
 
+    pub(super) fn enable_fabric(&mut self, fabric: crate::fabric::Control) {
+        self.execution.runtime.fabric = Some(fabric);
+    }
+
     pub(crate) async fn update_readable(&mut self) -> bool {
         pulsebeam_runtime::select! {
             biased;
             result = self.updates.readable() => result,
             () = std::future::poll_fn(|cx| {
-                if self.execution.poll_writer_completions(cx) {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
+                self.execution.poll_other_inputs(cx)
             }) => true,
         }
     }
@@ -1312,6 +1313,9 @@ impl ShardExecution {
             registry: ParticipantRegistry::new(shard_id, max_gso_segments, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
             writes: EndpointWrites::default(),
+            fabric_wakes: pulsebeam_runtime::rt::EndpointWakes::new(
+                const { std::num::NonZeroUsize::new(super::worker::SHARD_EVENT_CAPACITY).unwrap() },
+            ),
             pending_publisher_lookups: Vec::new(),
             runtime,
             publisher_interests: Vec::new(),
@@ -1394,6 +1398,22 @@ impl ShardExecution {
         }
     }
 
+    fn poll_other_inputs(&mut self, cx: &mut Context<'_>) -> std::task::Poll<()> {
+        if self.poll_writer_completions(cx) {
+            return std::task::Poll::Ready(());
+        }
+        let mut wake = std::pin::pin!(self.fabric_wakes.next());
+        use std::future::Future;
+        if let std::task::Poll::Ready(Some(connection)) = wake.as_mut().poll(cx) {
+            if let Some(handle) = self.registry.resolve_connection(connection) {
+                self.registry.wake_rtc(handle);
+            }
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+
     fn poll_writer_completions(&mut self, cx: &mut Context<'_>) -> bool {
         let unix_now = self.fabric_unix_time();
         let mut settled = Vec::new();
@@ -1449,7 +1469,11 @@ impl ShardExecution {
     ) -> bool {
         use crate::shard::router::FabricOwner;
         let Some(branch) = FabricLocalBranch::from_scope(handoff.scope) else {
-            return false;
+            return registry
+                .resolve_mut(handoff.participant)
+                .is_some_and(|owner| {
+                    owner.direct_rtp_authorizes(handoff.scope) && owner.handoff_pending(handoff.id)
+                });
         };
         let allowed = match runtime.fabric_handoff_owner(branch, handoff.participant) {
             Some(FabricOwner::Local(publisher)) if registry.is_quic_owner(publisher) => runtime
@@ -2256,6 +2280,32 @@ impl ShardExecution {
                 };
                 self.runtime.routes.install_action(*address, action);
             }
+            crate::shard_update::ShardUpdateOp::InstallDirectRtp {
+                grant,
+                source,
+                emission,
+                ..
+            } => {
+                let Some(fabric) = self.runtime.fabric.as_ref() else {
+                    return;
+                };
+                let Some(receiver) = self.registry.resolve_connection(grant.connection()) else {
+                    return;
+                };
+                if self.registry.resolve_mut(receiver).is_some_and(|owner| {
+                    owner.install_direct_whep_rtp(
+                        fabric,
+                        source,
+                        *emission,
+                        grant.clone(),
+                        &self.fabric_wakes,
+                    )
+                }) {
+                    self.registry.wake_rtc(receiver);
+                } else {
+                    tracing::debug!(connection = %grant.connection(), publication = %grant.publication(), "direct RTP binding not ready");
+                }
+            }
             crate::shard_update::ShardUpdateOp::InstallShardFabricSource {
                 binding,
                 encoding,
@@ -2418,13 +2468,14 @@ impl ShardExecution {
                 installed.push((source, encoding, emission, incarnation));
             }
             if installed.len() == expected {
-                for (_, encoding, emission, incarnation) in installed {
+                for (source, encoding, emission, incarnation) in installed {
                     self.pipeline
                         .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
                             meta: meta.clone(),
                             encoding,
                             incarnation,
                             emission,
+                            direct: self.runtime.direct_source(source),
                         });
                 }
                 self.bind_installed_fabric_rtp_receivers(track, meta.id);
@@ -2450,6 +2501,7 @@ impl ShardExecution {
                     encoding,
                     incarnation,
                     emission,
+                    direct: self.runtime.direct_source(source),
                 });
             self.bind_installed_fabric_rtp_receivers(track, publication);
         }
@@ -2505,11 +2557,19 @@ impl ShardExecution {
         change: &crate::shard_update::FabricInterests,
         generation: u64,
     ) -> usize {
+        let revoke: Vec<_> = change
+            .revoke
+            .iter()
+            .filter_map(|id| self.registry.resolve_connection(*id))
+            .collect();
+        for &destination in &revoke {
+            if let Some(owner) = self.registry.resolve_mut(destination) {
+                owner.retire_closed_direct_rtp(change.publication);
+            }
+        }
         let Some(track) = self.runtime.track_handle(change.publication) else {
-            return 0;
+            return revoke.len();
         };
-        let resolve = |connection: &ConnectionId| self.registry.resolve_connection(*connection);
-        let revoke: Vec<_> = change.revoke.iter().filter_map(resolve).collect();
         let subscribe: Vec<_> = change
             .subscribe
             .iter()
@@ -2517,7 +2577,7 @@ impl ShardExecution {
                 subscriber.is_live() && subscriber.publication() == change.publication
             })
             .filter_map(|subscriber| {
-                let handle = resolve(&subscriber.connection())?;
+                let handle = self.registry.resolve_connection(subscriber.connection())?;
                 Some((handle, subscriber.clone()))
             })
             .collect();
@@ -2593,6 +2653,15 @@ impl ShardExecution {
         if let Some(profile) = whole_profile
             && let Some((mid, primary)) = receiver.whep_rtp_output(publication, profile)
         {
+            if receiver.has_direct_rtp(publication)
+                || self
+                    .runtime
+                    .fabric_source_for_track(track)
+                    .and_then(|source| self.runtime.direct_source(source))
+                    .is_some()
+            {
+                return;
+            }
             self.bind_ready_fabric_rtp(destination, track, mid, primary, profile, false);
             return;
         }
@@ -2631,6 +2700,13 @@ impl ShardExecution {
         if !self.attach_fabric_ingress(source, publisher, ingress) {
             self.runtime.retire_fabric_source(source);
             return None;
+        }
+        if emission.profile() == pulsebeam_core::fabric::Profile::Opus
+            && let Some(owner) = self.registry.resolve_mut(publisher)
+            && owner.is_whip()
+        {
+            self.runtime
+                .attach_direct_publisher(source, owner.authorization_expiry());
         }
         Some(source)
     }
@@ -5275,7 +5351,12 @@ impl ShardExecution {
         let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
         sink.data_time = time;
         sink.media_clock = self.global_clock.as_ref();
-        let deadline = participant.poll(now, &mut sink);
+        let direct_deadline = participant.drain_direct_rtp(now);
+        let deadline = participant
+            .poll(now, &mut sink)
+            .into_iter()
+            .chain(direct_deadline)
+            .min();
         self.drain_participant_network(key, udp);
         if let Some(deadline) = deadline
             && !self.writes.frame_pending(who.connection_id)
@@ -5288,7 +5369,7 @@ impl ShardExecution {
 #[cfg(test)]
 mod fabric_tests;
 #[cfg(test)]
-pub(crate) use fabric_tests::FabricRtpFixture;
+pub(crate) use fabric_tests::{DirectRtpFixture, FabricRtpFixture};
 
 #[cfg(test)]
 mod wrong_owner_tests {

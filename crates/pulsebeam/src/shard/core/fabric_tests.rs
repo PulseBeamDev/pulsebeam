@@ -394,6 +394,138 @@ impl FixtureRemoteRtp {
     }
 }
 
+pub(crate) struct DirectRtpFixture {
+    execution: ShardExecution,
+    receiver: ParticipantHandle,
+    driver: pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
+    grants: crate::route::fabric::subscriber::Interests,
+    publication: crate::entity::PublicationKey,
+    pub(crate) publisher: crate::fabric::Publisher,
+}
+
+impl DirectRtpFixture {
+    pub(crate) fn new(
+        sender: ConnectionConfig,
+        receiver: ConnectionConfig,
+        publication: crate::entity::PublicationKey,
+        profile: Profile,
+    ) -> Self {
+        let now = Instant::now();
+        let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
+        let mut origin = ShardExecution::new(ShardId::new(1), 8, 2, anchor);
+        let mut execution = ShardExecution::new(ShardId::new(0), 8, 2, anchor);
+        let sender_id = sender.connection_id;
+        let receiver_id = receiver.connection_id;
+        let address = |shard| NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
+        assert!(origin.add_participant(address(origin.shard_id), sender));
+        assert!(execution.add_participant(address(execution.shard_id), receiver));
+        let sender = origin.registry.resolve_connection(sender_id).unwrap();
+        let receiver = execution.registry.resolve_connection(receiver_id).unwrap();
+        assert_eq!(
+            sender, receiver,
+            "arena-local handles must alias for this witness"
+        );
+        let (control, driver) = crate::fabric::channel();
+        execution.runtime.fabric = Some(control.clone());
+        let publisher = control.publisher(publication, profile, None).unwrap();
+        Self {
+            execution,
+            receiver,
+            driver: pulsebeam_runtime::rt::ManagedService::without_socket(driver),
+            grants: Default::default(),
+            publication,
+            publisher,
+        }
+    }
+
+    pub(crate) fn install(&mut self, emission: Emission) {
+        let receiver = self.receiver().connection_id;
+        let grant = self
+            .grants
+            .replace(self.publication, &[receiver].into())
+            .opened
+            .pop()
+            .unwrap();
+        self.execution
+            .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
+                shard: self.execution.shard_id,
+                grant,
+                source: self.publisher.source(),
+                emission,
+            });
+        assert!(
+            self.execution
+                .runtime
+                .track_handle(self.publication)
+                .is_none()
+        );
+    }
+
+    pub(crate) fn receiver(&mut self) -> &mut crate::participant::Connection {
+        self.execution.registry.resolve_mut(self.receiver).unwrap()
+    }
+
+    pub(crate) fn drive_fabric(&mut self) {
+        use std::future::Future;
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::pin::Pin::new(&mut self.driver).poll(cx).is_pending());
+    }
+
+    pub(crate) fn poll_wake(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        self.execution.poll_other_inputs(cx)
+    }
+
+    pub(crate) fn revoke_before_udp_submission(&mut self, handoff: Handoff) {
+        assert!(self.authorizes(handoff));
+        let execution = &mut self.execution;
+        execution.dispatch_staged_media(self.receiver);
+        let mut egress = ShardNetworkEgress {
+            udp: &mut execution.udp_send_batch,
+        };
+        let owner = execution.registry.resolve_mut(self.receiver).unwrap();
+        owner.drain_network(&mut egress);
+        let change = self.grants.replace(self.publication, &Default::default());
+        assert!(
+            owner.handoff_pending(handoff.id),
+            "the carrier has not observed the revoke yet"
+        );
+        let unix_now = execution.fabric_unix_time();
+        let submission = execution.udp_send_batch.submit(
+            |pending| {
+                ShardExecution::authorize_media_handoff(
+                    &execution.runtime,
+                    &mut execution.registry,
+                    pending,
+                    unix_now,
+                )
+            },
+            |_| panic!("revoked media must not reach socket submission"),
+        );
+        assert_eq!(submission.handoffs.as_slice(), &[(handoff, false)]);
+        execution.resolve_media_submissions(submission.handoffs);
+        execution.apply_fabric_interests(&FabricInterests {
+            publication: self.publication,
+            revoke: change.closed,
+            subscribe: Vec::new(),
+        });
+    }
+
+    pub(crate) fn handoff(&mut self) -> Option<Handoff> {
+        let receiver = self.receiver;
+        self.receiver().staged_handoff(receiver)
+    }
+
+    fn authorizes(&mut self, handoff: Handoff) -> bool {
+        let unix_now = self.execution.fabric_unix_time();
+        ShardExecution::authorize_media_handoff(
+            &self.execution.runtime,
+            &mut self.execution.registry,
+            handoff,
+            unix_now,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FixtureRtpBinding {
     track: crate::keys::TrackHandle,
@@ -3197,7 +3329,9 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
     let subscribe = FabricInterests {
         publication: publication_id,
         revoke: Vec::new(),
-        subscribe: interests.replace(publication_id, &[receiver_id].into()).opened,
+        subscribe: interests
+            .replace(publication_id, &[receiver_id].into())
+            .opened,
     };
     execution.apply_fabric_interests(&subscribe);
     assert!(

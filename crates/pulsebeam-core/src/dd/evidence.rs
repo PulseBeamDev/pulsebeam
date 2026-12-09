@@ -33,7 +33,7 @@ fn parse(
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Qualified {
     pub descriptor: DependencyDescriptor,
     pub active_targets: u32,

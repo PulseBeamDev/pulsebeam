@@ -164,6 +164,7 @@ pub(crate) struct TcpWrite {
     pub payload: Vec<u8>,
     done: Option<oneshot::Sender<()>>,
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    direct: Option<crate::fabric::Match>,
 }
 
 impl TcpFlow {
@@ -176,16 +177,18 @@ impl TcpFlow {
     }
 
     pub(crate) fn try_send(&self, packet: &[u8]) -> bool {
-        self.enqueue(packet, None, None)
+        self.enqueue(packet, None, None, None)
     }
 
     pub(crate) fn try_send_tracked(
         &self,
         packet: &[u8],
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        direct: Option<crate::fabric::Match>,
     ) -> Option<oneshot::Receiver<()>> {
         let (done, receipt) = oneshot::channel();
-        self.enqueue(packet, Some(done), expiry).then_some(receipt)
+        self.enqueue(packet, Some(done), expiry, direct)
+            .then_some(receipt)
     }
 
     fn enqueue(
@@ -193,6 +196,7 @@ impl TcpFlow {
         packet: &[u8],
         done: Option<oneshot::Sender<()>>,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        direct: Option<crate::fabric::Match>,
     ) -> bool {
         if packet.len() > self.max_frame_bytes
             || self.cancel.is_cancelled()
@@ -202,6 +206,7 @@ impl TcpFlow {
                     payload: packet.to_vec(),
                     done,
                     expiry,
+                    direct,
                 })
                 .is_err()
         {
@@ -664,6 +669,7 @@ async fn drive_adopted<W>(
                 payload,
                 mut done,
                 expiry,
+                direct,
             } = packet;
             let expired = || {
                 expiry.is_some_and(|expiry| {
@@ -673,7 +679,12 @@ async fn drive_adopted<W>(
                     now.map_or(true, |now| expiry.is_expired_at(now.as_secs()))
                 })
             };
-            if expired() || done.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            let revoked = || {
+                direct
+                    .as_ref()
+                    .is_some_and(|authority| !authority.is_live())
+            };
+            if expired() || revoked() || done.as_ref().is_some_and(oneshot::Sender::is_closed) {
                 continue;
             }
             let mut check = |cx: &mut std::task::Context<'_>| {
@@ -683,7 +694,7 @@ async fn drive_adopted<W>(
                         .is_some_and(|done| done.poll_closed(cx).is_ready())
                 {
                     Err(io::ErrorKind::Interrupted.into())
-                } else if expired() {
+                } else if expired() || revoked() {
                     Err(io::ErrorKind::PermissionDenied.into())
                 } else {
                     Ok(())
