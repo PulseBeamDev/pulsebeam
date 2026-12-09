@@ -1,0 +1,573 @@
+//! Own the actual RTP instances of one physical Native Lite connection.
+//!
+//! LiteControl owns desired state and authenticates the control observations
+//! against that state. This adapter owns the local packet cutoff, not signaling,
+//! entropy, socket capacity, or scheduling.
+
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU64, NonZeroU128},
+    time::Instant,
+};
+
+use pulsebeam_agent_core::lite_control::{BindingChange, MAX_RESOURCES, Preparation};
+use pulsebeam_proto::{
+    native_lite::{Direction, ExtensionForm, InvalidProfile, PayloadFormat},
+    state::{ControlLive, ControlResult, LiteRtpInstance, control_result::Outcome},
+};
+use pulsebeam_rtc::{
+    BoundedRtp, Event, MediaScope, RtcConnection, RtpBinding, RtpConfigurationError,
+    RtpConfigurationPatch, RtpWrite, UdpRtpControlStream, WriteError,
+};
+use pulsebeam_udp::UdpSocket;
+use thiserror::Error;
+
+use crate::{ClientSession, byte_record, udp};
+
+pub struct Bindings {
+    session: ClientSession,
+    generation: NonZeroU64,
+    closed: bool,
+    last_resource: u64,
+    slots: BTreeMap<u64, Slot>,
+    inbound: BTreeMap<u32, u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AdapterConfig {
+    ByteSender(byte_record::SendConfig),
+    /// The negotiated receive mode comes from the preparation, not the limits.
+    ByteReceiver(byte_record::ReceiveConfig),
+    /// Install the exact RTC binding. The host owns the media codec leaf.
+    Media,
+}
+
+/// Evidence of an actual local install, not permission to use the binding.
+#[derive(Debug)]
+pub struct Prepared {
+    preparation: Preparation,
+    instance: LiteRtpInstance,
+}
+
+impl Prepared {
+    pub fn into_parts(self) -> (Preparation, LiteRtpInstance) {
+        (self.preparation, self.instance)
+    }
+}
+
+/// The committed carrier facts for an admitted resource, not a new resource
+/// description. Directions, formats, PT and extensions come from bootstrap.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveBinding<'a> {
+    pub preparation: &'a Preparation,
+    pub instance: &'a LiteRtpInstance,
+    pub rtp: &'a RtpBinding,
+    pub admission: &'a ControlLive,
+    pub admitted_at: Instant,
+    pub scope: MediaScope,
+}
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("not the active Native Lite connection generation")]
+    Generation,
+    #[error("not an outstanding exact RTP preparation")]
+    Preparation,
+    #[error("Native Lite binding capacity exhausted")]
+    Capacity,
+    #[error(transparent)]
+    Profile(#[from] InvalidProfile),
+    #[error(transparent)]
+    Install(#[from] byte_record::InstallError),
+    #[error(transparent)]
+    Rtc(#[from] RtpConfigurationError),
+    #[error("not a live binding for this operation")]
+    NotLive,
+    #[error(transparent)]
+    Send(#[from] byte_record::SendError),
+    #[error(transparent)]
+    Receive(#[from] byte_record::ReceiveError),
+    #[error("ByteRecord receive time went backwards")]
+    ReceiveTime,
+}
+
+enum Slot {
+    Pending(Preparation),
+    Installed(Box<Installed>),
+}
+
+struct Installed {
+    preparation: Preparation,
+    instance: LiteRtpInstance,
+    rtp: RtpBinding,
+    scope: MediaScope,
+    adapter: Adapter,
+    live: Option<Admission>,
+}
+
+struct Admission {
+    control: ControlLive,
+    at: Instant,
+}
+
+enum Adapter {
+    ByteSender(byte_record::Sender),
+    ByteReceiver(byte_record::Receiver),
+    Media,
+}
+
+impl Bindings {
+    pub fn new(generation: NonZeroU64, session: ClientSession) -> Self {
+        Self {
+            session,
+            generation,
+            closed: false,
+            last_resource: 0,
+            slots: BTreeMap::new(),
+            inbound: BTreeMap::new(),
+        }
+    }
+
+    pub fn session(&self) -> &ClientSession {
+        &self.session
+    }
+
+    /// Drive network input, connection lifecycle and the fixed control stream.
+    /// Media writes and RTP configuration changes belong to this owner. If
+    /// polling RTC directly, check `authorizes` before a scoped handoff.
+    pub fn transport_mut(&mut self) -> (&mut RtcConnection, &mut UdpRtpControlStream) {
+        (&mut self.session.rtc, &mut self.session.control)
+    }
+
+    /// Consume changes in the order returned by LiteControl, before offering
+    /// any new control payload. Only completion of local preparation may lag.
+    /// If RTC rejects removal, local use is already fenced; close the session
+    /// rather than continuing with a carrier that could not be retired.
+    pub fn apply(&mut self, change: BindingChange) -> Result<(), Error> {
+        match change {
+            BindingChange::Prepare(preparation) => {
+                self.check_generation(preparation.generation())?;
+                let resource = preparation.resource();
+                // LiteControl issues monotonically increasing resource IDs.
+                // A high-water mark fences replays without retaining tombstones.
+                if resource <= self.last_resource {
+                    return Err(Error::Preparation);
+                }
+                if self.slots.len() == MAX_RESOURCES {
+                    return Err(Error::Capacity);
+                }
+                self.last_resource = resource;
+                self.slots.insert(resource, Slot::Pending(preparation));
+                Ok(())
+            }
+            BindingChange::Retire {
+                generation,
+                resource,
+            } => {
+                self.check_generation(generation)?;
+                self.last_resource = self.last_resource.max(resource);
+                self.retire(resource)
+            }
+        }
+    }
+
+    /// Install the caller's fresh instance, including its caller-selected
+    /// sequence and clock where applicable. Report the returned facts to
+    /// LiteControl with `binding_prepared`. If it rejects the completion,
+    /// retire this resource locally before driving the connection again.
+    pub fn prepare(
+        &mut self,
+        generation: u64,
+        resource: u64,
+        instance: LiteRtpInstance,
+        clock_origin: Instant,
+        config: AdapterConfig,
+    ) -> Result<Prepared, Error> {
+        self.check_generation(generation)?;
+        let Some(Slot::Pending(preparation)) = self.slots.get(&resource) else {
+            return Err(Error::Preparation);
+        };
+        let direction = preparation.direction();
+        let profile_id = preparation.profile_id();
+        let profiles = &self.session.profiles;
+        let profile = profiles
+            .table()
+            .get(profile_id, direction)
+            .ok_or(InvalidProfile)?;
+        if profile.extension_form == ExtensionForm::OneByte
+            && !(1..=16).contains(&instance.mid.len())
+        {
+            return Err(InvalidProfile.into());
+        }
+        let rtp = profiles.binding(direction, profile_id, &instance)?;
+        let scope = MediaScope::new(
+            NonZeroU128::new((u128::from(generation) << 64) | u128::from(resource))
+                .ok_or(Error::Preparation)?,
+        );
+        let lifetime = byte_record::Lifetime {
+            scope,
+            clock_origin,
+        };
+        let rtc = &mut self.session.rtc;
+        let adapter =
+            match (config, &profile.format, direction) {
+                (
+                    AdapterConfig::ByteSender(config),
+                    PayloadFormat::ByteRecord { .. },
+                    Direction::ClientToEdge,
+                ) => Adapter::ByteSender(
+                    profiles
+                        .install_byte_record_sender(rtc, profile_id, &instance, lifetime, config)?,
+                ),
+                (
+                    AdapterConfig::ByteReceiver(mut config),
+                    PayloadFormat::ByteRecord { .. },
+                    Direction::EdgeToClient,
+                ) => {
+                    config.mode = preparation.receive_mode().ok_or(InvalidProfile)?;
+                    Adapter::ByteReceiver(profiles.install_byte_record_receiver(
+                        rtc, profile_id, &instance, lifetime, config,
+                    )?)
+                }
+                (AdapterConfig::Media, PayloadFormat::Media { .. }, _) => {
+                    install_media(rtc, direction, &instance, &rtp)?;
+                    Adapter::Media
+                }
+                _ => return Err(InvalidProfile.into()),
+            };
+        if let Err(error) = rtc.set_rtp_encoding_active(instance.primary, false) {
+            // No transport work has happened since install. A failed pause is
+            // not a successful preparation, even if cleanup also fails.
+            retire_adapter(rtc, instance.primary, adapter)?;
+            return Err(error.into());
+        }
+        let prepared = Prepared {
+            preparation: preparation.clone(),
+            instance: instance.clone(),
+        };
+        self.slots.insert(
+            resource,
+            Slot::Installed(Box::new(Installed {
+                preparation: preparation.clone(),
+                instance,
+                rtp,
+                scope,
+                adapter,
+                live: None,
+            })),
+        );
+        Ok(prepared)
+    }
+
+    /// Apply a resource result returned by LiteControl::receive on this
+    /// generation, in the same turn. Do not pass unvalidated wire results.
+    /// Returns whether local admission or cutoff changed.
+    pub fn observe_result(
+        &mut self,
+        generation: u64,
+        result: &ControlResult,
+        now: Instant,
+    ) -> Result<bool, Error> {
+        self.check_generation(generation)?;
+        let resource = result.resource;
+        let Some(slot) = self.slots.get_mut(&resource) else {
+            return Ok(false);
+        };
+        match &result.outcome {
+            Some(Outcome::Live(live)) => {
+                let Slot::Installed(installed) = slot else {
+                    return Ok(false);
+                };
+                // The first managed submission is revision 1. Warm revisions
+                // cannot create a local binding or change its edge identity.
+                if installed.live.is_some() || result.revision != 1 {
+                    return Ok(false);
+                }
+                self.session
+                    .rtc
+                    .set_rtp_encoding_active(installed.instance.primary, true)?;
+                installed.live = Some(Admission {
+                    control: live.clone(),
+                    at: now,
+                });
+                if installed.preparation.direction() == Direction::EdgeToClient {
+                    self.inbound.insert(installed.instance.primary, resource);
+                }
+                Ok(true)
+            }
+            outcome
+                if matches!(outcome, Some(Outcome::Retired(_) | Outcome::Gone(_)))
+                    || slot.live().is_none() && matches!(outcome, Some(Outcome::Failure(_))) =>
+            {
+                self.retire(resource)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn live(&self, resource: u64) -> Option<LiveBinding<'_>> {
+        self.slots.get(&resource)?.live()
+    }
+
+    /// Correlate a normalized inbound primary, using the generation of the
+    /// original RTC event. Neither pending nor retired instances can match.
+    pub fn incoming(&self, generation: u64, event: &Event) -> Option<(u64, LiveBinding<'_>)> {
+        self.check_generation(generation).ok()?;
+        let Event::Rtp {
+            mid,
+            rid: None,
+            packet,
+        } = event
+        else {
+            return None;
+        };
+        let resource = *self.inbound.get(&packet.header.ssrc)?;
+        let live = self.live(resource)?;
+        (mid.as_ref() == live.rtp.mid
+            && packet.header.payload_type == live.rtp.codec.payload_type
+            && packet.arrival >= live.admitted_at)
+            .then_some((resource, live))
+    }
+
+    pub fn enqueue_record(
+        &mut self,
+        resource: u64,
+        bytes: Vec<u8>,
+        sampled_at: Instant,
+        expires: Instant,
+    ) -> Result<(), Error> {
+        let Some(Adapter::ByteSender(sender)) =
+            self.slots.get_mut(&resource).and_then(Slot::live_adapter)
+        else {
+            return Err(Error::NotLive);
+        };
+        Ok(sender.enqueue(bytes, sampled_at, expires)?)
+    }
+
+    pub fn poll_record_send(
+        &mut self,
+        resource: u64,
+        now: Instant,
+    ) -> Result<byte_record::SendStep, Error> {
+        let Some(Adapter::ByteSender(sender)) =
+            self.slots.get_mut(&resource).and_then(Slot::live_adapter)
+        else {
+            return Err(Error::NotLive);
+        };
+        Ok(sender.poll_send(&mut self.session.rtc, now)?)
+    }
+
+    /// Route a ByteRecord event without consuming unrelated media or control.
+    /// Return the resource whose assembly the host can now poll.
+    pub fn push_record_event(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        event: &Event,
+    ) -> Result<Option<u64>, Error> {
+        let Some((resource, live)) = self.incoming(generation, event) else {
+            return Ok(None);
+        };
+        let scope = live.scope;
+        let Some(Adapter::ByteReceiver(receiver)) =
+            self.slots.get_mut(&resource).and_then(Slot::live_adapter)
+        else {
+            return Ok(None);
+        };
+        Ok(receiver.push_event(scope, now, event)?.then_some(resource))
+    }
+
+    pub fn poll_record_receive(
+        &mut self,
+        resource: u64,
+        now: Instant,
+    ) -> Result<byte_record::ReceiveStep, Error> {
+        let Some(Adapter::ByteReceiver(receiver)) =
+            self.slots.get_mut(&resource).and_then(Slot::live_adapter)
+        else {
+            return Err(Error::NotLive);
+        };
+        receiver.poll(now).map_err(|_| Error::ReceiveTime)
+    }
+
+    /// Host timer input, separate from RTC's transport wakeup.
+    pub fn record_deadline(&self, resource: u64) -> Option<Instant> {
+        let Slot::Installed(installed) = self.slots.get(&resource)? else {
+            return None;
+        };
+        installed.live.as_ref()?;
+        match &installed.adapter {
+            Adapter::ByteSender(sender) => sender.deadline(),
+            Adapter::ByteReceiver(receiver) => receiver.deadline(),
+            Adapter::Media => None,
+        }
+    }
+
+    /// Admit one already-packetized media write; the host supplies its budget
+    /// and retains codec bytes if it wants to retry a refused write.
+    pub fn write_media(
+        &mut self,
+        resource: u64,
+        at: Instant,
+        packet: RtpWrite,
+        policy: BoundedRtp,
+    ) -> Result<(), WriteError> {
+        let Some(Slot::Installed(installed)) = self.slots.get(&resource) else {
+            return Err(WriteError::InvalidState);
+        };
+        if installed.live.is_none()
+            || !matches!(installed.adapter, Adapter::Media)
+            || installed.preparation.direction() != Direction::ClientToEdge
+        {
+            return Err(WriteError::InvalidState);
+        }
+        self.session
+            .rtc
+            .write_rtp_bounded(
+                at,
+                &installed.instance.mid,
+                Some(installed.instance.primary),
+                packet,
+                BoundedRtp {
+                    scope: Some(installed.scope),
+                    ..policy
+                },
+            )
+            .map_err(|rejected| rejected.reason)
+    }
+
+    /// Check immediately before handoff, including for a held RTC output.
+    pub fn authorizes(&self, scope: MediaScope) -> bool {
+        authorizes(&self.slots, scope)
+    }
+
+    /// Perform one output step; the host owns the turn budget and wakeups.
+    pub fn poll_udp(
+        &mut self,
+        socket: &mut UdpSocket,
+        at: Instant,
+    ) -> Result<udp::Step, udp::Error> {
+        udp::poll(socket, &mut self.session.rtc, at, |scope| {
+            authorizes(&self.slots, scope)
+        })
+    }
+
+    /// Fence the whole predecessor before allowing a successor to drive media.
+    /// Even if RTC is closing and rejects removal, no app state is retained.
+    pub fn disconnect(&mut self) -> Result<(), Error> {
+        self.closed = true;
+        self.inbound.clear();
+        let mut failure = None;
+        for (_, slot) in std::mem::take(&mut self.slots) {
+            if let Slot::Installed(installed) = slot
+                && let Err(error) = retire_adapter(
+                    &mut self.session.rtc,
+                    installed.instance.primary,
+                    installed.adapter,
+                )
+            {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    fn check_generation(&self, generation: u64) -> Result<(), Error> {
+        if self.closed || generation != self.generation.get() {
+            return Err(Error::Generation);
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self, resource: u64) -> Result<(), Error> {
+        if let Some(Slot::Installed(installed)) = self.slots.remove(&resource) {
+            self.inbound.remove(&installed.instance.primary);
+            retire_adapter(
+                &mut self.session.rtc,
+                installed.instance.primary,
+                installed.adapter,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Slot {
+    fn live(&self) -> Option<LiveBinding<'_>> {
+        let Self::Installed(installed) = self else {
+            return None;
+        };
+        let admission = installed.live.as_ref()?;
+        Some(LiveBinding {
+            preparation: &installed.preparation,
+            instance: &installed.instance,
+            rtp: &installed.rtp,
+            admission: &admission.control,
+            admitted_at: admission.at,
+            scope: installed.scope,
+        })
+    }
+
+    fn live_adapter(&mut self) -> Option<&mut Adapter> {
+        let Self::Installed(installed) = self else {
+            return None;
+        };
+        installed.live.as_ref()?;
+        Some(&mut installed.adapter)
+    }
+}
+
+fn authorizes(slots: &BTreeMap<u64, Slot>, scope: MediaScope) -> bool {
+    let resource = u64::try_from(scope.owner().get() & u128::from(u64::MAX)).ok();
+    resource
+        .and_then(|id| slots.get(&id))
+        .and_then(Slot::live)
+        .is_some_and(|live| live.scope == scope)
+}
+
+fn install_media(
+    rtc: &mut RtcConnection,
+    direction: Direction,
+    instance: &LiteRtpInstance,
+    rtp: &RtpBinding,
+) -> Result<(), Error> {
+    if std::iter::once(instance.primary)
+        .chain(instance.repair)
+        .any(|ssrc| rtc.rtp_ssrc_reserved(ssrc))
+        || rtc.rtp_configuration().is_some_and(|config| {
+            match direction {
+                Direction::ClientToEdge => config.outbound,
+                Direction::EdgeToClient => config.inbound,
+            }
+            .iter()
+            .any(|binding| binding.mid == instance.mid)
+        })
+    {
+        return Err(byte_record::InstallError::Collision.into());
+    }
+    let mut patch = RtpConfigurationPatch::default();
+    match direction {
+        Direction::ClientToEdge => patch.outbound.push(rtp.clone()),
+        Direction::EdgeToClient => patch.inbound.push(rtp.clone()),
+    }
+    Ok(rtc.update_rtp(patch)?)
+}
+
+fn retire_adapter(
+    rtc: &mut RtcConnection,
+    primary: u32,
+    adapter: Adapter,
+) -> Result<(), RtpConfigurationError> {
+    match adapter {
+        Adapter::ByteSender(mut sender) => sender.retire(rtc),
+        Adapter::ByteReceiver(mut receiver) => receiver.retire(rtc),
+        Adapter::Media => rtc.update_rtp(RtpConfigurationPatch {
+            remove_encodings: [primary].into(),
+            ..Default::default()
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests;

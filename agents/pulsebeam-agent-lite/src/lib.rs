@@ -1,8 +1,8 @@
 //! Native Lite's client-side UDP association and ByteRecord RTP adapter.
 //!
 //! The caller owns authenticated HTTPS, sockets, entropy, and scheduling. Pass
-//! the UDP facts to the signaling owner and use the returned RTC connection
-//! directly for typed binding installation and packet I/O.
+//! the UDP facts to the signaling owner. Use [`bindings::Bindings`] to own
+//! the exact media instances of an established session.
 
 use std::{net::SocketAddr, time::Instant};
 
@@ -16,6 +16,7 @@ use pulsebeam_rtc::{
     UdpRtpParameters, UdpRtpRole,
 };
 
+pub mod bindings;
 pub mod byte_record;
 mod profiles;
 pub mod udp;
