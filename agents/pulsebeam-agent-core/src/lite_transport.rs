@@ -56,18 +56,18 @@ impl TryFrom<LiteAssociation> for UdpAssociation {
 pub struct LiteBootstrap {
     pub room_id: String,
     pub participant_id: String,
-    pub connection_id: String,
+    pub connection_id: ConnectionId,
     pub association: LiteAssociation,
     pub control: ControlBinding,
     pub profiles: ProfileTable,
 }
 
-impl From<Bootstrap> for LiteBootstrap {
-    fn from(answer: Bootstrap) -> Self {
+impl LiteBootstrap {
+    pub(crate) fn from_created(answer: Bootstrap, connection_id: ConnectionId) -> Self {
         Self {
             room_id: answer.room_id,
             participant_id: answer.participant_id,
-            connection_id: answer.connection_id,
+            connection_id,
             association: answer.association.into(),
             control: answer.control,
             profiles: answer.profiles,
@@ -82,7 +82,7 @@ impl TryFrom<LiteBootstrap> for Bootstrap {
         Ok(Self {
             room_id: answer.room_id,
             participant_id: answer.participant_id,
-            connection_id: answer.connection_id,
+            connection_id: answer.connection_id.as_str().into(),
             association: answer.association.try_into()?,
             control: answer.control,
             profiles: answer.profiles,

@@ -156,9 +156,19 @@ impl Bindings {
         catalog_scope: Option<NonZeroU64>,
         elapsed: Duration,
     ) -> Result<(), Error> {
+        self.check_control_ready()?;
+        control.connect(
+            self.generation.get(),
+            MAX_CONTROL_BYTES,
+            catalog_scope,
+            elapsed,
+        )?;
+        Ok(())
+    }
+
+    pub fn check_control_ready(&self) -> Result<(), Error> {
         const MAX_PAYLOAD: &[u8] = &[0; MAX_CONTROL_BYTES];
-        let generation = self.generation.get();
-        self.check_generation(generation)?;
+        self.check_generation(self.generation.get())?;
         self.session
             .control
             .check_payload(
@@ -166,9 +176,7 @@ impl Bindings {
                 &MAX_PAYLOAD.into(),
                 MAX_UDP_PAYLOAD_BYTES.into(),
             )
-            .map_err(Error::ControlWrite)?;
-        control.connect(generation, MAX_CONTROL_BYTES, catalog_scope, elapsed)?;
-        Ok(())
+            .map_err(Error::ControlWrite)
     }
 
     pub(crate) fn control_deadline(&self, control: &LiteControl) -> Option<Duration> {

@@ -179,7 +179,7 @@ fn exact_create_is_not_ready_and_close_waits_for_both_owners() {
         panic!("one typed bootstrap, got {emitted:?}");
     };
     assert_eq!(*target, generation);
-    assert_eq!(bootstrap.connection_id, id(1).as_str());
+    assert_eq!(bootstrap.connection_id, id(1));
     assert_eq!(bootstrap.participant_id, SUBJECT);
     let answer: pulsebeam_proto::native_lite::Bootstrap = (*bootstrap.clone()).try_into().unwrap();
     assert_eq!(serde_json::to_vec(&answer).unwrap(), expected_body);

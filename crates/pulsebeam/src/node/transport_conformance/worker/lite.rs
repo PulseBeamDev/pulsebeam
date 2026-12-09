@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     net::Ipv4Addr,
     num::NonZeroU64,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -6,11 +7,13 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use pulsebeam_agent_core::{
-    Agent, AgentCommand, DesiredState, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
-    MediaKind, PublicationIntent, TopicMode, TopicPublisher, TopicSubscriber, TrackSelector,
+    Agent, AgentCommand, ConnectionId, ConnectionState, DesiredState, Effect, Generation,
+    HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
+    LiteEffect, LiteEvent, MediaKind, PublicationIntent, TimerEffect, TimerEvent, TopicMode,
+    TopicPublisher, TopicSubscriber, TrackSelector,
     byte_record::MAX_BYTES,
-    lite_control::{BindingChange, LiteControl, SuccessorProof, Update},
-    lite_http::{AuthenticatedOwnership, CreateAttempt, Created, MAX_ANSWER_BYTES, Session},
+    lite_control::{BindingChange, LiteControl, Update},
+    lite_http::MAX_ANSWER_BYTES,
 };
 use pulsebeam_agent_lite::{
     ClientAttempt,
@@ -20,7 +23,7 @@ use pulsebeam_agent_lite::{
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
     native_lite::{
-        ByteRecordCapability, Create, DirectionCapabilities, DirectionalCapabilities, ExtensionForm,
+        ByteRecordCapability, DirectionCapabilities, DirectionalCapabilities, ExtensionForm,
     },
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
@@ -33,16 +36,18 @@ use pulsebeam_runtime::{
 use super::{DATA, ROOM, config};
 
 struct Peer {
-    bindings: Bindings,
-    socket: pulsebeam_udp::UdpSocket,
-    admission: Session,
     agent: Agent,
     desired: DesiredState,
-    participant: String,
-    token: String,
     control: LiteControl,
-    generation: u64,
+    carriers: BTreeMap<Generation, Carrier>,
     clock_origin: Instant,
+}
+
+struct Carrier {
+    socket: pulsebeam_udp::UdpSocket,
+    bindings: Bindings,
+    connection: ConnectionId,
+    grant: Option<NonZeroU64>,
 }
 
 pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
@@ -53,8 +58,8 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
         .build()?;
-    let mut tx = Peer::join(&http, endpoint, SOURCE, true, None).await?;
-    let mut rx = Peer::join(&http, endpoint, SINK, false, None).await?;
+    let mut tx = Peer::join(&http, endpoint, SOURCE, true).await?;
+    let mut rx = Peer::join(&http, endpoint, SINK, false).await?;
     let voice_source = tx
         .install("voice", 42, AdapterConfig::Media, |desired| {
             desired.publications.push(PublicationIntent {
@@ -120,30 +125,12 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     verify_opus(&mut tx, &mut rx, &voice_source, &voice_sink).await?;
     verify_byte_record(&mut tx, &mut rx, byte_source.resource, byte_sink.resource).await?;
 
-    let receipt = rx.query_ownership().await?;
-    let mut predecessor = rx;
-    let clock_origin = predecessor.clock_origin;
-    let mut control = std::mem::take(&mut predecessor.control);
-    control.disconnect(predecessor.generation);
-    ensure!(
-        control
-            .catalog(ROOM)
-            .is_some_and(|view| view.stale && view.completed.is_some())
-    );
-    let mut rx = Peer::join(
-        &http,
-        endpoint,
-        SINK,
-        false,
-        Some((&predecessor.admission, receipt)),
-    )
-    .await?;
-    // Admission replaced the still-live predecessor; no DELETE preceded POST.
-    predecessor.bindings.disconnect()?;
-    drop(predecessor);
-    rx.control = control;
-    rx.clock_origin = clock_origin;
-    rx.connect_control()?;
+    rx.query_ownership().await?;
+    let predecessor = rx.agent.snapshot().connection_id.clone();
+    rx.command(AgentCommand::Reconnect)?;
+    rx.lifecycle(&http, false, true).await?;
+    ensure!(rx.agent.snapshot().connection == ConnectionState::Connected);
+    ensure!(rx.agent.snapshot().connection_id != predecessor && rx.carriers.len() == 1);
     ensure!(
         rx.control
             .catalog(ROOM)
@@ -160,18 +147,18 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
             && revoked.version > byte_source.version,
         "grant replacement did not revoke the ByteRecord binding"
     );
-    ensure!(tx.bindings.live(voice_source.resource).is_some());
-    ensure!(tx.bindings.live(byte_source.resource).is_none());
+    ensure!(tx.bindings()?.live(voice_source.resource).is_some());
+    ensure!(tx.bindings()?.live(byte_source.resource).is_none());
     let changes = tx.change_desired(|_| ())?;
     ensure!(
         changes
             == [BindingChange::Retire {
-                generation: tx.generation,
+                generation: tx.generation()?,
                 resource: byte_source.resource
             }]
     );
     for change in changes {
-        tx.bindings.apply(change)?;
+        tx.bindings_mut()?.apply(change)?;
     }
 
     for installed in [voice_source, byte_source] {
@@ -189,13 +176,13 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         ensure!(
             changes
                 == [BindingChange::Retire {
-                    generation: tx.generation,
+                    generation: tx.generation()?,
                     resource
                 }]
         );
-        tx.bindings
+        tx.bindings_mut()?
             .apply(changes.into_iter().next().context("missing retirement")?)?;
-        ensure!(tx.bindings.live(resource).is_none());
+        ensure!(tx.bindings()?.live(resource).is_none());
         let retired = tx.await_result(resource, 2).await?;
         ensure!(
             matches!(retired.outcome, Some(Outcome::Retired(_)))
@@ -243,8 +230,187 @@ impl Peer {
         endpoint: &str,
         name: &str,
         replay: bool,
-        successor: Option<(&Session, SuccessorProof)>,
     ) -> Result<Box<Self>> {
+        let mut peer = Box::new(Self {
+            agent: Agent::new_lite(config(endpoint, name)?.session)?,
+            control: LiteControl::default(),
+            carriers: BTreeMap::new(),
+            desired: DesiredState {
+                connected: true,
+                revision: 1,
+                ..Default::default()
+            },
+            clock_origin: Instant::now(),
+        });
+        peer.command(AgentCommand::Join(ROOM.into()))?;
+        peer.lifecycle(http, replay, false).await?;
+        ensure!(peer.agent.snapshot().connection == ConnectionState::Connected);
+        Ok(peer)
+    }
+
+    async fn lifecycle(
+        &mut self,
+        http: &reqwest::Client,
+        replay: bool,
+        replacing: bool,
+    ) -> Result<()> {
+        let mut prepared = None;
+        while let Some(effect) = self.agent.next_effect() {
+            match effect {
+                Effect::Lite(LiteEffect::Prepare { generation }) => {
+                    let (socket, attempt, capabilities, association) = Self::prepare().await?;
+                    prepared = Some((generation, socket, attempt, capabilities.clone()));
+                    self.event(HostEvent::Lite(LiteEvent::Prepared {
+                        generation,
+                        capabilities: Box::new(capabilities),
+                        association: association.into(),
+                        unix_now: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                    }))?;
+                }
+                Effect::Http(HttpEffect::Request {
+                    operation, request, ..
+                }) => {
+                    let expected = match request.method {
+                        HttpMethod::Post => 201,
+                        HttpMethod::Patch | HttpMethod::Delete => 204,
+                    };
+                    ensure!(
+                        !replacing || request.method != HttpMethod::Delete,
+                        "replacement deleted its predecessor over HTTPS"
+                    );
+                    let response = execute(http, &request).await?;
+                    ensure!(
+                        response.status == expected,
+                        "unexpected Lite HTTP status {}",
+                        response.status
+                    );
+                    if replay && request.method == HttpMethod::Post {
+                        let repeated = execute(http, &request).await?;
+                        ensure!(
+                            repeated.status == response.status
+                                && repeated.body == response.body
+                                && repeated
+                                    .headers
+                                    .iter()
+                                    .find(|header| header.name == "location")
+                                    == response
+                                        .headers
+                                        .iter()
+                                        .find(|header| header.name == "location"),
+                            "idempotent Lite replay changed the image"
+                        );
+                    }
+                    self.event(HostEvent::Http(HttpEvent::Response {
+                        operation,
+                        response,
+                    }))?;
+                }
+                Effect::Lite(LiteEffect::ApplyBootstrap {
+                    generation,
+                    bootstrap,
+                }) => {
+                    let (prepared_generation, socket, attempt, capabilities) = prepared
+                        .take()
+                        .context("bootstrap without prepared Lite carrier")?;
+                    ensure!(prepared_generation == generation);
+                    let now = Instant::now();
+                    let connection = bootstrap.connection_id.clone();
+                    let session = Box::new(attempt.establish(
+                        (*bootstrap).try_into()?,
+                        &capabilities,
+                        now.into(),
+                    )?);
+                    let mut carrier = Carrier {
+                        socket,
+                        connection: connection.clone(),
+                        grant: None,
+                        bindings: Bindings::new(
+                            NonZeroU64::new(generation.get()).context("zero generation")?,
+                            session,
+                        ),
+                    };
+                    timeout(Duration::from_secs(4), async {
+                        loop {
+                            let turn = udp::drive(
+                                &mut carrier.socket,
+                                &mut carrier.bindings,
+                                &mut self.control,
+                                Instant::now().into(),
+                                self.clock_origin.into(),
+                                |_, _, event, _| matches!(event, Event::Connected).then_some(()),
+                            )?;
+                            match turn {
+                                udp::Turn::Observed(()) => return Ok::<_, anyhow::Error>(()),
+                                udp::Turn::Closed(reason) => {
+                                    anyhow::bail!("Lite RTC closed before ready: {reason:?}")
+                                }
+                                udp::Turn::Idle(_) | udp::Turn::Yield => {
+                                    sleep(Duration::from_millis(1)).await;
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .context("Lite secure path did not connect")??;
+                    carrier.bindings.check_control_ready()?;
+                    ensure!(self.carriers.insert(generation, carrier).is_none());
+                    self.event(HostEvent::Lite(LiteEvent::Ready {
+                        generation,
+                        connection,
+                    }))?;
+                }
+                Effect::Lite(LiteEffect::Authorization {
+                    generation,
+                    revision,
+                }) => {
+                    let elapsed = self.control_time(Instant::now());
+                    let carrier = self
+                        .carriers
+                        .get_mut(&generation)
+                        .context("authorization without carrier")?;
+                    if self.control.is_connected(generation.get()) {
+                        self.control
+                            .set_catalog_scope(generation.get(), revision, elapsed)?;
+                    } else {
+                        carrier
+                            .bindings
+                            .attach_control(&mut self.control, revision, elapsed)?;
+                    }
+                    carrier.grant = revision;
+                }
+                Effect::Lite(LiteEffect::Fence { generation }) => {
+                    self.control.disconnect(generation.get());
+                    self.carriers
+                        .get_mut(&generation)
+                        .context("fence without predecessor")?
+                        .bindings
+                        .disconnect()?;
+                }
+                Effect::Lite(LiteEffect::Close { generation }) => {
+                    self.control.disconnect(generation.get());
+                    if let Some(mut carrier) = self.carriers.remove(&generation) {
+                        carrier.bindings.disconnect()?;
+                    }
+                    self.event(HostEvent::Lite(LiteEvent::Closed { generation }))?;
+                }
+                Effect::Timer(TimerEffect::Schedule { timer, after }) if after.is_zero() => {
+                    self.event(HostEvent::Timer(TimerEvent::Fired { timer }))?;
+                }
+                Effect::Http(HttpEffect::Cancel { .. })
+                | Effect::Timer(TimerEffect::Cancel { .. })
+                | Effect::Lite(LiteEffect::Reconcile { .. }) => (),
+                other => anyhow::bail!("unexpected effect in live Lite lifecycle: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare() -> Result<(
+        pulsebeam_udp::UdpSocket,
+        ClientAttempt,
+        DirectionalCapabilities,
+        pulsebeam_proto::native_lite::UdpAssociation,
+    )> {
         #[cfg(target_os = "linux")]
         let (socket, candidates) = udp::bind_candidates(vec![
             Ipv4Addr::LOCALHOST.into(),
@@ -290,95 +456,49 @@ impl Peer {
             client_to_edge: directional.clone(),
             edge_to_client: directional,
         };
-        let create = Create {
-            room: ROOM.into(),
-            association,
-            capabilities: capabilities.clone(),
-            successor_receipt: None,
-        };
-        let client = config(endpoint, name)?.session;
-        let token = client.token.clone();
-        let generation = if successor.is_some() { 2 } else { 1 };
-        let key = uuid::Uuid::new_v4().to_string();
-        let admission_attempt = match successor {
-            Some((predecessor, proof)) => predecessor.successor(
-                AuthenticatedOwnership {
-                    connection: predecessor.connection_id(),
-                    proof,
-                },
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-                &token,
-                &key,
-                create,
-            )?,
-            None => CreateAttempt::new(endpoint, &token, Some(name), &key, create)?,
-        };
-        let request = admission_attempt.request();
-        let first = execute(http, request).await?;
-        let Created {
-            session: admission,
-            bootstrap,
-        } = admission_attempt.accept(&first)?;
-        if replay {
-            let replay = execute(http, request).await?;
-            let replayed = admission_attempt.accept(&replay)?;
-            ensure!(
-                replayed.session.location() == admission.location() && replay.body == first.body,
-                "idempotent Lite replay changed the image"
-            );
-        }
-        let participant = bootstrap.participant_id.clone();
-        let at = Instant::now();
-        let session = Box::new(attempt.establish(bootstrap, &capabilities, at.into())?);
-        let bindings = Bindings::new(
-            NonZeroU64::new(generation).context("zero generation")?,
-            session,
-        );
-        let mut agent = Agent::with_request_namespace(client, uuid::Uuid::new_v4().into_bytes())?;
-        agent.command(AgentCommand::Join(ROOM.into()))?;
-        let mut peer = Box::new(Self {
-            bindings,
-            socket,
-            admission,
-            agent,
-            desired: DesiredState {
-                connected: true,
-                revision: 1,
-                ..Default::default()
-            },
-            participant,
-            token,
-            control: LiteControl::default(),
-            generation,
-            clock_origin: at,
-        });
-        timeout(Duration::from_secs(4), async {
-            loop {
-                if peer
-                    .drive(Instant::now(), |_, _, event, _| {
-                        matches!(event, Event::Connected).then_some(())
-                    })?
-                    .is_some()
-                {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .context("Lite secure path did not connect")??;
-        if generation == 1 {
-            peer.connect_control()?;
-        }
-        Ok(peer)
+        Ok((socket, attempt, capabilities, association))
     }
 
-    fn connect_control(&mut self) -> Result<()> {
-        // This witness uses one verified project, room, and subject per peer.
-        let elapsed = self.control_time(Instant::now());
-        self.bindings
-            .attach_control(&mut self.control, NonZeroU64::new(1), elapsed)?;
-        Ok(())
+    fn command(&mut self, command: AgentCommand) -> Result<()> {
+        Ok(self
+            .agent
+            .command_at(command, self.control_time(Instant::now()))?)
+    }
+
+    fn event(&mut self, event: HostEvent) -> Result<()> {
+        Ok(self
+            .agent
+            .handle_at(event, self.control_time(Instant::now()))?)
+    }
+
+    fn active(&self) -> Result<Generation> {
+        self.agent
+            .snapshot()
+            .generation
+            .context("missing active Lite generation")
+    }
+
+    fn generation(&self) -> Result<u64> {
+        self.active().map(Generation::get)
+    }
+
+    fn carrier(&self, generation: Generation) -> Result<&Carrier> {
+        self.carriers
+            .get(&generation)
+            .context("missing active Lite carrier")
+    }
+
+    fn bindings(&self) -> Result<&Bindings> {
+        Ok(&self.carrier(self.active()?)?.bindings)
+    }
+
+    fn bindings_mut(&mut self) -> Result<&mut Bindings> {
+        let active = self.active()?;
+        Ok(&mut self
+            .carriers
+            .get_mut(&active)
+            .context("missing active Lite carrier")?
+            .bindings)
     }
 
     fn control_time(&self, now: Instant) -> Duration {
@@ -405,29 +525,27 @@ impl Peer {
         let token = pulsebeam_server::sign_participant_token(
             &pulsebeam_server::insecure_dev_api_key()?,
             &grants,
-            &self.participant,
+            self.agent
+                .snapshot()
+                .participant_id
+                .as_deref()
+                .context("missing Lite participant")?,
             expiry,
         )?
         .token;
-        let reply = execute(http, &self.admission.patch(&token, NonZeroU64::MIN)?).await?;
-        ensure!(reply.status == 204 && reply.body.is_empty());
-        let mut etags = reply
-            .headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case("etag"));
-        ensure!(
-            etags
-                .next()
-                .is_some_and(|header| header.value == "\"auth-2\"")
-                && etags.next().is_none()
-        );
-        self.token = token;
+        self.command(AgentCommand::RenewAuthorization(token))?;
+        self.lifecycle(http, false, false).await?;
+        ensure!(self.carrier(self.active()?)?.grant == NonZeroU64::new(2));
         Ok(())
     }
 
-    async fn leave(&self, http: &reqwest::Client) -> Result<()> {
-        let response = execute(http, &self.admission.delete(&self.token)?).await?;
-        ensure!(response.status == reqwest::StatusCode::NO_CONTENT.as_u16());
+    async fn leave(&mut self, http: &reqwest::Client) -> Result<()> {
+        self.command(AgentCommand::Disconnect)?;
+        self.lifecycle(http, false, false).await?;
+        ensure!(
+            self.agent.snapshot().connection == ConnectionState::Disconnected
+                && self.carriers.is_empty()
+        );
         Ok(())
     }
 
@@ -440,12 +558,25 @@ impl Peer {
         self.agent
             .command(AgentCommand::ReplaceDesired(self.desired.clone()))?;
         let now = self.control_time(Instant::now());
+        let active = self.active()?;
+        let participant = self
+            .agent
+            .snapshot()
+            .participant_id
+            .as_deref()
+            .context("missing Lite participant")?;
         Ok(self.agent.reconcile_lite(
             &mut self.control,
-            self.generation,
+            active.get(),
             ROOM,
-            &self.participant,
-            self.bindings.session().profiles.table(),
+            participant,
+            self.carriers
+                .get(&active)
+                .context("missing active Lite carrier")?
+                .bindings
+                .session()
+                .profiles
+                .table(),
             now,
         )?)
     }
@@ -469,7 +600,7 @@ impl Peer {
         let resource = preparation.resource();
         let profile = preparation.profile_id();
         let repair = self
-            .bindings
+            .bindings()?
             .session()
             .profiles
             .table()
@@ -477,7 +608,7 @@ impl Peer {
             .context("missing agreed profile")?
             .rtx_payload_type
             .is_some();
-        self.bindings.apply(change)?;
+        self.bindings_mut()?.apply(change)?;
         let at = Instant::now();
         let instance = wire::LiteRtpInstance {
             mid: mid.into(),
@@ -485,16 +616,17 @@ impl Peer {
             repair: repair.then_some(primary + 100),
             cname: "witness".into(),
         };
+        let generation = self.generation()?;
         let prepared =
-            self.bindings
-                .prepare(self.generation, resource, instance, at.into(), config)?;
-        ensure!(self.bindings.live(resource).is_none());
+            self.bindings_mut()?
+                .prepare(generation, resource, instance, at.into(), config)?;
+        ensure!(self.bindings()?.live(resource).is_none());
         let (target, instance) = prepared.into_parts();
         self.control
             .binding_prepared(&target, instance.clone(), self.control_time(at))?;
         let result = self.await_result(resource, 1).await?;
         let live = self
-            .bindings
+            .bindings()?
             .live(resource)
             .with_context(|| format!("cold Lite instance did not admit: {result:?}"))?;
         ensure!(live.admission.binding_id == resource);
@@ -507,15 +639,26 @@ impl Peer {
         })
     }
 
-    async fn query_ownership(&mut self) -> Result<SuccessorProof> {
+    async fn query_ownership(&mut self) -> Result<()> {
+        let generation = self.active()?;
+        let carrier = self.carrier(generation)?;
+        let grant_revision = carrier.grant.context("missing Lite grant revision")?;
+        let connection = carrier.connection.clone();
         self.control
-            .request_ownership(self.generation, self.control_time(Instant::now()))?;
-        self.await_update(|update| match update {
-            Update::Ownership(Some(proof)) => Some(proof),
-            _ => None,
-        })
-        .await
-        .context("Lite ownership query did not return a successor proof")
+            .request_ownership(generation.get(), self.control_time(Instant::now()))?;
+        let proof = self
+            .await_update(|update| match update {
+                Update::Ownership(Some(proof)) => Some(proof),
+                _ => None,
+            })
+            .await
+            .context("Lite ownership query did not return a successor proof")?;
+        self.event(HostEvent::Lite(LiteEvent::Successor {
+            generation,
+            connection,
+            grant_revision,
+            proof: Some(proof),
+        }))
     }
 
     async fn await_result(&mut self, resource: u64, revision: u64) -> Result<wire::ControlResult> {
@@ -605,7 +748,7 @@ impl Peer {
             let mut retry = Instant::now();
             loop {
                 let now = Instant::now();
-                let (rtc, control) = self.bindings.transport_mut();
+                let (rtc, control) = self.bindings_mut()?.transport_mut();
                 if now >= retry
                     && control
                         .write_payload(rtc, now.into(), &bytes, usize::MAX)
@@ -629,9 +772,14 @@ impl Peer {
         now: Instant,
         observe: impl FnMut(&mut Bindings, std::time::Instant, Event, Option<Update>) -> Option<T>,
     ) -> Result<Option<T>> {
+        let active = self.active()?;
+        let carrier = self
+            .carriers
+            .get_mut(&active)
+            .context("missing active Lite carrier")?;
         match udp::drive(
-            &mut self.socket,
-            &mut self.bindings,
+            &mut carrier.socket,
+            &mut carrier.bindings,
             &mut self.control,
             now.into(),
             self.clock_origin.into(),
@@ -686,9 +834,9 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
         .take(MAX_BYTES)
         .collect();
     let limit = Duration::from_secs(4);
-    tx.bindings
+    tx.bindings_mut()?
         .enqueue_record(source, bytes.clone(), at.into(), (at + limit).into())?;
-    let generation = rx.generation;
+    let generation = rx.generation()?;
     timeout(limit, async {
         let mut next_fragment = at;
         let mut sent = 0;
@@ -698,7 +846,7 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
             // Qualify delivery without filling the live best-effort Fabric lane
             // in one producer burst. The deterministic RTC test covers pressure.
             if now >= next_fragment {
-                match tx.bindings.poll_record_send(source, now.into())? {
+                match tx.bindings_mut()?.poll_record_send(source, now.into())? {
                     SendStep::Admitted { .. } => {
                         sent += 1;
                         next_fragment = now + Duration::from_millis(8);
@@ -722,7 +870,7 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
                 return Err(error.into());
             }
             loop {
-                match rx.bindings.poll_record_receive(sink, receiver_clock)? {
+                match rx.bindings_mut()?.poll_record_receive(sink, receiver_clock)? {
                     ReceiveStep::Pending => break,
                     ReceiveStep::Packet(assembly) => {
                         ensure!(!assembly.discontinuity, "Lite record assembly was discontinuous");
@@ -753,14 +901,14 @@ async fn verify_opus(
     sink: &Installed,
 ) -> Result<()> {
     let payload = bytes::Bytes::from_static(DATA);
-    let generation = rx.generation;
+    let generation = rx.generation()?;
     timeout(Duration::from_secs(4), async {
         let mut sequence = 1_u16;
         let mut next = Instant::now();
         loop {
             let now = Instant::now();
             if now >= next {
-                tx.bindings.write_media(
+                tx.bindings_mut()?.write_media(
                     source.resource,
                     now.into(),
                     RtpWrite {

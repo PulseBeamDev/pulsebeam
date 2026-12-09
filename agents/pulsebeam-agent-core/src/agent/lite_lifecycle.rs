@@ -210,11 +210,12 @@ impl Agent {
             }
         };
         let generation = attempt.generation;
+        let connection_id = created.session.connection_id().clone();
         let mut scope = SessionScope::new(
             generation,
             credential,
             SessionIdentity {
-                connection_id: created.session.connection_id().clone(),
+                connection_id: connection_id.clone(),
                 participant_id: created.bootstrap.participant_id.clone(),
                 room_id: Some(created.bootstrap.room_id.clone()),
             },
@@ -234,7 +235,10 @@ impl Agent {
         self.effects
             .push_back(Effect::Lite(LiteEffect::ApplyBootstrap {
                 generation,
-                bootstrap: Box::new(created.bootstrap.into()),
+                bootstrap: Box::new(crate::LiteBootstrap::from_created(
+                    created.bootstrap,
+                    connection_id,
+                )),
             }));
         self.update_attempt_state();
         Ok(())
