@@ -13,7 +13,7 @@ mod tests;
 
 struct RtpPublication {
     track: Track,
-    slot: UpstreamSlotKey,
+    slot: Option<UpstreamSlotKey>,
     binding: CompiledRtpBinding,
     fabric_dd_video: bool,
     enabled: bool,
@@ -51,8 +51,11 @@ impl NativeRtp {
 
     pub(super) fn fabric_measurement_slot(&self, ssrc: u32) -> Option<UpstreamSlotKey> {
         let source = self.publication_for_ssrc(ssrc)?;
-        (source.fabric_dd_video && source.enabled && source.demanded && !source.retiring)
-            .then_some(source.slot)
+        if source.fabric_dd_video && source.enabled && source.demanded && !source.retiring {
+            source.slot
+        } else {
+            None
+        }
     }
 
     pub(super) fn ingress_route(
@@ -61,21 +64,42 @@ impl NativeRtp {
         mid: Mid,
         rid: Option<crate::media::Rid>,
     ) -> Option<IncomingRtpRoute> {
-        let reference = self.ssrcs.get(&ssrc)?;
-        let source = self.publications.get(reference)?;
-        if !source.enabled || !source.demanded || source.retiring || source.fanout.is_none() {
-            return None;
-        }
+        let source = self.active_source(ssrc)?;
         Some(IncomingRtpRoute {
             #[cfg(test)]
             ssrc: ssrc.into(),
             mid,
             rid,
             encoding: crate::track::SourceEncoding::Ssrc(ssrc.into()),
-            upstream_slot: source.slot,
+            upstream_slot: source.slot?,
             publication_id: source.track.id(),
             fanout: source.fanout,
         })
+    }
+
+    fn active_source(&self, ssrc: u32) -> Option<&RtpPublication> {
+        let source = self.publication_for_ssrc(ssrc)?;
+        (source.enabled && source.demanded && !source.retiring && source.fanout.is_some())
+            .then_some(source)
+    }
+
+    pub(super) fn admits_ingress(
+        &self,
+        ssrc: u32,
+        publication: PublicationKey,
+        fanout: TrackHandle,
+    ) -> bool {
+        self.active_source(ssrc)
+            .is_some_and(|source| source.track.id() == publication && source.fanout == Some(fanout))
+    }
+
+    pub(super) fn source_fanout(&self, publication: PublicationKey) -> Option<TrackHandle> {
+        let source = self
+            .publications
+            .get(self.tracks.get(publication.as_bytes())?)?;
+        (source.track.id() == publication && !source.retiring)
+            .then_some(source.fanout)
+            .flatten()
     }
 
     pub(super) fn bind_source(&mut self, track: PublicationKey, handle: TrackHandle) -> bool {
@@ -117,7 +141,7 @@ impl NativeRtp {
     pub(super) fn poll_stats(&self, upstream: &mut UpstreamAllocator, now: Instant) {
         for reference in &self.active {
             if let Some(source) = self.publications.get(reference)
-                && let Some(track) = upstream.track_mut(source.slot)
+                && let Some(track) = source.slot.and_then(|slot| upstream.track_mut(slot))
             {
                 track.poll_stats(now);
             }
@@ -227,10 +251,7 @@ impl Connection {
         publication: PublicationKey,
         fanout: TrackHandle,
     ) -> Option<&RtpPublication> {
-        if self.authorization_expiry.is_none()
-            || !self.fabric_io_authorized()
-            || self.upstream.track_fanout(publication) != Some(fanout)
-        {
+        if self.authorization_expiry.is_none() || !self.fabric_io_authorized() {
             return None;
         }
         let source = self
@@ -282,6 +303,7 @@ impl Connection {
             kind,
             mut binding,
             format,
+            byte_record_lane,
             fabric_dd_video,
             enabled,
         } = plan;
@@ -361,7 +383,7 @@ impl Connection {
             return;
         }
         let video_encodings = match kind {
-            TrackKind::Audio => None,
+            TrackKind::Audio | TrackKind::Data => None,
             TrackKind::Video => {
                 let encodings = binding
                     .description()
@@ -384,10 +406,6 @@ impl Connection {
                     return;
                 };
                 Some(encodings)
-            }
-            TrackKind::Data => {
-                self.complete_native_preparation(work, Err(ExecutionFailureKind::Internal.into()));
-                return;
             }
         };
         if let Err(error) = self
@@ -420,32 +438,38 @@ impl Connection {
             }
             return;
         };
-        let Some((slot, track)) = self.upstream.insert_managed_track(mid, kind, || {
-            let id = PublicationKey::new(kind, entity::PublicationId::mint());
-            let meta = track::TrackMeta {
-                room,
-                id,
-                origin: self.participant_id,
-                connection_id: self.connection_id,
-                track_id: Some(track_id),
-            };
-            let (mut upstream, mut track) = match video_encodings {
-                Some(encodings) => track::new_video_ssrcs(mid, meta, encodings),
-                None => track::new_audio(mid, meta),
-            };
-            match &mut track {
-                Track::Audio(audio) => audio.format = format,
-                Track::Video(video) => {
-                    video.format = format;
-                    video.guarantees_video_dd = fabric_dd_video;
-                    if video.uses_spatial_dd() {
-                        upstream.monitor.measure_spatial_dd();
+        let meta = track::TrackMeta {
+            room,
+            id: PublicationKey::new(kind, entity::PublicationId::mint()),
+            origin: self.participant_id,
+            connection_id: self.connection_id,
+            track_id: Some(track_id),
+        };
+        let registered = if let Some(lane) = byte_record_lane {
+            Some((None, Track::byte_record(meta, lane)))
+        } else {
+            self.upstream
+                .insert_managed_track(mid, kind, || {
+                    let (mut upstream, mut track) = match video_encodings {
+                        Some(encodings) => track::new_video_ssrcs(mid, meta, encodings),
+                        None => track::new_audio(mid, meta),
+                    };
+                    match &mut track {
+                        Track::Audio(audio) => audio.format = format,
+                        Track::Video(video) => {
+                            video.format = format;
+                            video.guarantees_video_dd = fabric_dd_video;
+                            if video.uses_spatial_dd() {
+                                upstream.monitor.measure_spatial_dd();
+                            }
+                        }
+                        Track::Data(_) => {}
                     }
-                }
-                Track::Data(_) => {}
-            }
-            (upstream, track)
-        }) else {
+                    (upstream, track)
+                })
+                .map(|(slot, track)| (Some(slot), track))
+        };
+        let Some((slot, track)) = registered else {
             if self
                 .transport
                 .update_compiled_rtp(CompiledRtpConfigurationPatch {
@@ -532,7 +556,7 @@ impl Connection {
                 if let Some(binding) = self.media_ingress.get_mut(&encoding.primary) {
                     binding.loss_measurement = FabricLossMeasurement::AwaitingPrimary;
                 }
-                if let Some(track) = self.upstream.track_mut(source.slot) {
+                if let Some(track) = source.slot.and_then(|slot| self.upstream.track_mut(slot)) {
                     track.monitor.restart_fabric_loss_window(
                         encoding.primary.into(),
                         self.transport.clock(),
@@ -550,12 +574,14 @@ impl Connection {
             self.native_rtp.active.remove(&reference);
             self.discard_native_keyframes(reference);
         }
-        self.record_native_resource_observation(
-            crate::participant::policy::ResourceObservation::Activity {
-                binding: reference,
-                active,
-            },
-        );
+        if track.kind() != TrackKind::Data {
+            self.record_native_resource_observation(
+                crate::participant::policy::ResourceObservation::Activity {
+                    binding: reference,
+                    active,
+                },
+            );
+        }
     }
 
     fn discard_native_keyframes(&mut self, reference: u64) {
@@ -709,7 +735,9 @@ impl Connection {
         let publication_id = source.track.id();
         let slot = source.slot;
         self.native_rtp.publications.remove(&reference);
-        self.upstream.remove_managed_track(slot, publication_id);
+        if let Some(slot) = slot {
+            self.upstream.remove_managed_track(slot, publication_id);
+        }
         self.record_native_resource_observation(
             crate::participant::policy::ResourceObservation::Released { binding: reference },
         );

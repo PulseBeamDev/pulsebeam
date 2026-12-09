@@ -169,6 +169,7 @@ fn live(revision: u64, spec: wire::ResourceSpec) -> wire::ConfirmedState {
                     room_id: "room".into(),
                     track_id: "updates".into(),
                     kind: Some(wire::track::Kind::Data(wire::DataTrack {
+                        byte_record: false,
                         capture_clock: None,
                         delivery: wire::DataDelivery::Ordered as i32,
                         record_dd: false,

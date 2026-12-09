@@ -352,6 +352,7 @@ fn inherited_exact_source_loses_reliable_continuity_on_confirmed_replacement() {
                         room_id: source.room.clone(),
                         track_id: source.track_id.clone(),
                         kind: Some(state::track::Kind::Data(state::DataTrack {
+                            byte_record: false,
                             capture_clock: None,
                             delivery: delivery as i32,
                             record_dd: false,
@@ -441,6 +442,7 @@ fn delivery_mismatch_fails_only_incompatible_receivers_and_revocation_keeps_the_
                         room_id: "room".into(),
                         track_id: "events".into(),
                         kind: Some(state::track::Kind::Data(state::DataTrack {
+                            byte_record: false,
                             capture_clock: None,
                             delivery: state::DataDelivery::Ordered as i32,
                             record_dd: false,
@@ -571,6 +573,7 @@ fn resolved_source_description_does_not_claim_data_receiver_execution() {
                         room_id: "room".into(),
                         track_id: "events".into(),
                         kind: Some(state::track::Kind::Data(state::DataTrack {
+                            byte_record: false,
                             capture_clock: None,
                             delivery: state::DataDelivery::Ordered as i32,
                             record_dd: false,

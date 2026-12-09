@@ -474,8 +474,9 @@ impl Connection {
                 self.retain_media_ingress(|binding| {
                     binding.publication != publication_id || binding.fanout == key
                 });
+                let native_rtp = self.native_rtp.bind_source(publication_id, key);
                 if publication_id.kind() != TrackKind::Data
-                    && (self.native_rtp.bind_source(publication_id, key)
+                    && (native_rtp
                         || (!self.upstream.owns_managed_track(publication_id)
                             && self.upstream.mid_for_track_id(publication_id).is_some()))
                 {
@@ -1550,6 +1551,7 @@ impl Connection {
                 Profile::Av1 => Some("av1"),
                 Profile::Vp8 => Some("vp8"),
                 Profile::Vp9 => Some("vp9"),
+                Profile::ByteRecord => Some("byte_record"),
                 Profile::Data => None,
             };
             if let Some(profile) = profile {
@@ -2090,10 +2092,14 @@ impl Connection {
         ingress: RtpIngressShadow,
         publisher_source: Option<FabricSourceHandle>,
     ) -> bool {
-        if publication.kind() == TrackKind::Data || !self.media_ingress_authorized() {
+        if !self.media_ingress_authorized() {
             return false;
         }
-        let Some(fanout) = self.upstream.track_fanout(publication) else {
+        let Some(fanout) = self
+            .native_rtp
+            .source_fanout(publication)
+            .or_else(|| self.upstream.track_fanout(publication))
+        else {
             return false;
         };
         let std::collections::hash_map::Entry::Vacant(entry) =
@@ -2248,7 +2254,6 @@ impl Connection {
             if shadow
                 .publisher_source
                 .is_some_and(|source| fenced.contains(&source))
-                || upstream.track_fanout(shadow.publication) != Some(shadow.fanout)
             {
                 return;
             }
@@ -2260,18 +2265,18 @@ impl Connection {
             };
             let authorized = if native_rtp.owns_encoding(rtp.primary_ssrc) {
                 native_authorized
-                    && native_rtp
-                        .ingress_route(rtp.primary_ssrc, mid, rid)
-                        .is_some_and(|route| {
-                            route.publication_id == shadow.publication
-                                && route.fanout == Some(shadow.fanout)
-                        })
+                    && native_rtp.admits_ingress(
+                        rtp.primary_ssrc,
+                        shadow.publication,
+                        shadow.fanout,
+                    )
             } else {
-                !upstream
-                    .route_for_ssrc(rtp.primary_ssrc.into())
-                    .is_some_and(|route| {
-                        route.mid != mid || route.rid.is_some() && route.rid != rid
-                    })
+                upstream.track_fanout(shadow.publication) == Some(shadow.fanout)
+                    && !upstream
+                        .route_for_ssrc(rtp.primary_ssrc.into())
+                        .is_some_and(|route| {
+                            route.mid != mid || route.rid.is_some() && route.rid != rid
+                        })
                     && upstream
                         .slot_for_mid(mid)
                         .is_some_and(|(_, publication)| publication == shadow.publication)

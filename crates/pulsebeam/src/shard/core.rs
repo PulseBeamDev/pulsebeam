@@ -2865,7 +2865,10 @@ impl ShardExecution {
             return None;
         }
         if (whip
-            || matches!(profile, Profile::Opus | Profile::H264 | Profile::Av1)
+            || matches!(
+                profile,
+                Profile::Opus | Profile::H264 | Profile::Av1 | Profile::ByteRecord
+            )
             || profile == Profile::Vp9 && emission.selects_dd_encoding())
             && let Some(owner) = self.registry.resolve_mut(publisher)
         {
@@ -3463,15 +3466,19 @@ impl ShardExecution {
                         .quic_owner_authorized(publisher, association, now)
                 });
         }
-        if !self.fabric_io_authorized(publisher) {
+        if !self.fabric_io_authorized(publisher)
+            || self
+                .runtime
+                .local_fabric_publication(source, publisher)
+                .is_none()
+        {
             return false;
         }
-        let data = self
-            .runtime
-            .local_fabric_publication(source, publisher)
-            .is_some_and(|publication| publication.kind() == crate::entity::TrackKind::Data);
+        let Some(emission) = self.runtime.fabric_emission(source) else {
+            return false;
+        };
         if !self.registry.resolve_mut(publisher).is_some_and(|owner| {
-            if data {
+            if emission.profile() == pulsebeam_core::fabric::Profile::Data {
                 owner.fabric_data_source_authorized(source)
             } else {
                 owner.fabric_source_authorized(source)

@@ -6297,6 +6297,7 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
                         room_id: right_subscriber.room.clone(),
                         track_id: right_subscriber.topic.clone(),
                         kind: Some(state::track::Kind::Data(state::DataTrack {
+                            byte_record: false,
                             capture_clock: None,
                             delivery: TopicMode::Lossy.delivery() as i32,
                             record_dd: false,

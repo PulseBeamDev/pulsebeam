@@ -457,6 +457,7 @@ fn data_source() -> Track {
         room_id: String::from("room"),
         track_id: String::from("cursor"),
         kind: Some(track::Kind::Data(DataTrack {
+            byte_record: false,
             capture_clock: None,
             delivery: DataDelivery::Lossy as i32,
             record_dd: false,
@@ -1096,6 +1097,7 @@ fn owned_confirmation_is_self_contained_and_execution_failure_is_not_rejection()
             room_id: String::from("room"),
             track_id: String::from("cursor"),
             kind: Some(track::Kind::Data(DataTrack {
+                byte_record: false,
                 capture_clock: None,
                 delivery: DataDelivery::Lossy as i32,
                 record_dd: false,

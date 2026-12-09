@@ -176,6 +176,9 @@ impl PublicationFact {
                     wire::DataDelivery::Lossy => DataLane::Lossy,
                     wire::DataDelivery::Unspecified => return None,
                 };
+                if data.byte_record {
+                    return Some(MediaTrack::byte_record(meta, lane));
+                }
                 MediaTrack::native_data_publication(
                     meta,
                     lane,
@@ -721,6 +724,7 @@ mod tests {
             participant_id: alice.participant.to_string(),
             track_id: "events".into(),
             kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
+                byte_record: false,
                 capture_clock: None,
                 delivery: pulsebeam_proto::state::DataDelivery::Lossy as i32,
                 record_dd: false,
@@ -1013,6 +1017,7 @@ mod tests {
                     participant_id: alice.participant.to_string(),
                     track_id: "conflict".into(),
                     kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
+                        byte_record: false,
                         capture_clock: None,
                         delivery: pulsebeam_proto::state::DataDelivery::Latest as i32,
                         record_dd: false,

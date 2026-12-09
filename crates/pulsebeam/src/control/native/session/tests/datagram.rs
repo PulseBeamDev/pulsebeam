@@ -14,6 +14,7 @@ fn present(resource: u64, revision: u64, name: &str, enabled: bool) -> wire::Con
         resource,
         revision,
         action: Some(Action::Publication(wire::ControlPublication {
+            data_delivery: Some(wire::DataDelivery::Ordered.into()),
             name: name.into(),
             profile_id: 1,
             settings: publication(name, enabled).settings,

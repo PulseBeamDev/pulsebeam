@@ -23,13 +23,16 @@ pub enum Profile {
     Data = 99,
     Vp8 = 100,
     Vp9 = 101,
+    ByteRecord = 102,
 }
 
 impl Profile {
     pub const fn clock_rate(self) -> u32 {
         match self {
             Self::Opus => 48_000,
-            Self::H264 | Self::Av1 | Self::Data | Self::Vp8 | Self::Vp9 => 90_000,
+            Self::H264 | Self::Av1 | Self::Data | Self::Vp8 | Self::Vp9 | Self::ByteRecord => {
+                90_000
+            }
         }
     }
 
@@ -41,6 +44,7 @@ impl Profile {
             99 => Ok(Self::Data),
             100 => Ok(Self::Vp8),
             101 => Ok(Self::Vp9),
+            102 => Ok(Self::ByteRecord),
             _ => Err(WireError::PayloadType),
         }
     }
@@ -92,7 +96,9 @@ impl ExtensionKind {
 
     pub const fn is_permitted_on(self, profile: Profile) -> bool {
         match self {
-            Self::DependencyDescriptor | Self::AbsoluteCaptureTime => true,
+            Self::DependencyDescriptor | Self::AbsoluteCaptureTime => {
+                !matches!(profile, Profile::ByteRecord)
+            }
             Self::AudioLevel => matches!(profile, Profile::Opus),
             _ => profile.is_video(),
         }

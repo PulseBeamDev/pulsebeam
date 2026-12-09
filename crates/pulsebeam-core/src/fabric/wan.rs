@@ -130,6 +130,7 @@ impl Window {
             4 => Profile::Data,
             5 => Profile::Vp8,
             6 => Profile::Vp9,
+            7 => Profile::ByteRecord,
             _ => return Err(WireError::PayloadType),
         };
         let start = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
@@ -176,6 +177,7 @@ impl Window {
             Profile::Data => 4,
             Profile::Vp8 => 5,
             Profile::Vp9 => 6,
+            Profile::ByteRecord => 7,
         };
         let [a, b, c, d, e, f, g, h] = self.start.to_be_bytes();
         let [i, j, k, l] = self.ssrc.get().to_be_bytes();

@@ -567,7 +567,7 @@ impl Agent {
             Profile::Vp8 => "video/vp8",
             Profile::Vp9 => "video/vp9",
             Profile::Av1 => "video/av1",
-            Profile::Opus | Profile::Data => {
+            Profile::Opus | Profile::Data | Profile::ByteRecord => {
                 return Err(pulsebeam_agent_core::ValidationError::QuicPublicationProfile.into());
             }
         };
@@ -1596,7 +1596,7 @@ fn receiver_media(core: &CoreAgent, binding: Binding) -> Option<(Codec, bool)> {
         Profile::Vp8 => Codec::Vp8,
         Profile::Vp9 => Codec::Vp9,
         Profile::Av1 => Codec::Av1,
-        Profile::Data => return None,
+        Profile::Data | Profile::ByteRecord => return None,
     };
     Some((codec, codec == Codec::Av1 && receiver.av1_whole_source))
 }

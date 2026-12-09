@@ -265,6 +265,7 @@ fn owned_send_requires_authoritative_installation_not_discovery() {
                 room_id: "room".into(),
                 track_id: "state".into(),
                 kind: Some(state::track::Kind::Data(state::DataTrack {
+                    byte_record: false,
                     capture_clock: None,
                     delivery: state::DataDelivery::Lossy as i32,
                     record_dd: false,

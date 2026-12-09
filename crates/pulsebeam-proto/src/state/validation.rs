@@ -356,6 +356,7 @@ pub fn validate_track(track: &Track) -> Result {
         }
         track::Kind::Data(data)
             if known::<DataDelivery>(data.delivery)
+                && (!data.byte_record || data.capture_clock.is_none() && !data.record_dd)
                 && data
                     .capture_clock
                     .as_ref()
@@ -418,7 +419,8 @@ fn validate_live_for(live: &LiveResource, profile: BindingProfile) -> Result {
                 }
                 (Some(publication_spec::Kind::Data(data)), Some(track::Kind::Data(source)))
                     if data.delivery == source.delivery
-                        && data.capture_clock == source.capture_clock =>
+                        && data.capture_clock == source.capture_clock
+                        && is_byte_record_binding(data.binding.as_ref()) == source.byte_record =>
                 {
                     false
                 }
@@ -458,15 +460,15 @@ fn validate_live_for(live: &LiveResource, profile: BindingProfile) -> Result {
         .ok_or(ValidationError::Settings)?;
     let execution =
         ExecutionStatus::try_from(live.execution).map_err(|_| ValidationError::Confirmed)?;
-    let data_publication = matches!(
+    let data_v1_publication = matches!(
         &spec.declaration,
         Some(resource_spec::Declaration::Publication(publication))
-            if matches!(&publication.kind, Some(publication_spec::Kind::Data(_)))
+            if matches!(&publication.kind, Some(publication_spec::Kind::Data(data)) if !is_byte_record_binding(data.binding.as_ref()))
     );
     if live.data_v1_source == Some(0)
-        || (live.data_v1_source.is_some() && !data_publication)
+        || (live.data_v1_source.is_some() && !data_v1_publication)
         || (execution == ExecutionStatus::Installed
-            && data_publication
+            && data_v1_publication
             && live.data_v1_source.is_none())
     {
         return Err(ValidationError::Binding);
@@ -670,6 +672,11 @@ fn validate_receiver_format(binding: Option<&TrackBinding>, track: &Track) -> Re
     match track.kind.as_ref() {
         Some(track::Kind::Audio(source)) => validate_source_format(binding, source.format.as_ref()),
         Some(track::Kind::Video(source)) => validate_source_format(binding, source.format.as_ref()),
+        Some(track::Kind::Data(source))
+            if source.byte_record != is_byte_record_binding(binding) =>
+        {
+            Err(ValidationError::Binding)
+        }
         _ => Ok(()),
     }
 }
@@ -732,6 +739,12 @@ fn validate_data_binding(
     delivery: i32,
     profile: BindingProfile,
 ) -> Result {
+    if is_byte_record_binding(binding) {
+        if profile != BindingProfile::Rtc || !known::<DataDelivery>(delivery) {
+            return Err(ValidationError::Binding);
+        }
+        return validate_binding(binding, TrackKind::Data, true, profile);
+    }
     let data = binding
         .and_then(DataV1Binding::from_track)
         .ok_or(ValidationError::Binding)?;
@@ -775,11 +788,7 @@ fn validate_binding(
         {
             Ok(())
         }
-        Some(track_binding::Transport::Rtp(rtp))
-            if matches!(kind, TrackKind::Audio | TrackKind::Video) =>
-        {
-            validate_rtp(rtp, kind, publication)
-        }
+        Some(track_binding::Transport::Rtp(rtp)) => validate_rtp(rtp, kind, publication),
         _ => Err(ValidationError::Binding),
     }
 }
@@ -896,6 +905,21 @@ pub fn validate_rtp(rtp: &RtpParameters, kind: TrackKind, publication: bool) -> 
     Ok(())
 }
 
+pub const BYTE_RECORD_MIME: &str = "application/pulsebeam-byte-record";
+pub const BYTE_RECORD_CLOCK_RATE: u32 = 90_000;
+
+pub fn is_byte_record_binding(binding: Option<&TrackBinding>) -> bool {
+    let Some(track_binding::Transport::Rtp(rtp)) =
+        binding.and_then(|binding| binding.transport.as_ref())
+    else {
+        return false;
+    };
+    rtp.codec
+        .as_ref()
+        .and_then(|codec| codec.format.as_ref())
+        .is_some_and(|format| format.mime_type == BYTE_RECORD_MIME)
+}
+
 /// Checks known RTP fields without granting admission for missing SSRCs or CNAME.
 /// Use `validate_rtp` before admitting a wire binding.
 pub fn validate_rtp_envelope(rtp: &RtpParameters, kind: TrackKind, publication: bool) -> Result {
@@ -915,9 +939,32 @@ pub fn validate_rtp_envelope(rtp: &RtpParameters, kind: TrackKind, publication: 
     {
         return Err(ValidationError::Binding);
     }
-    let audio = validate_format(codec.format.as_ref().ok_or(ValidationError::Format)?)?;
-    if audio != (kind == TrackKind::Audio)
-        || !matches!(kind, TrackKind::Audio | TrackKind::Video)
+    let format = codec.format.as_ref().ok_or(ValidationError::Format)?;
+    let audio = kind == TrackKind::Audio;
+    if kind == TrackKind::Data {
+        let repair = codec.rtx_payload_type.is_some();
+        if format.mime_type != BYTE_RECORD_MIME
+            || format.clock_rate != BYTE_RECORD_CLOCK_RATE
+            || format.channels.is_some()
+            || !format.parameters.is_empty()
+            || codec.feedback.len() != if repair { 2 } else { 1 }
+            || !codec.feedback.iter().any(|item| item == "ack ccfb")
+            || repair
+                && !codec
+                    .feedback
+                    .iter()
+                    .any(|item| item == RtcpFeedback::Nack.as_str())
+            || rtp.encodings.len() != 1
+            || rtp.header_extensions.len() != 1
+            || rtp
+                .encodings
+                .iter()
+                .any(|encoding| !encoding.rid.is_empty() || encoding.scalability_mode.is_some())
+        {
+            return Err(ValidationError::Format);
+        }
+    } else if !matches!(kind, TrackKind::Audio | TrackKind::Video)
+        || validate_format(format)? != audio
         || audio && video_feedback(&codec.feedback)
     {
         return Err(ValidationError::Format);

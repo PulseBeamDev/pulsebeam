@@ -19,7 +19,7 @@ pub(crate) fn publication_declaration(
         wire::publication_spec::Kind::Video(video) => {
             (wire::TrackKind::Video, video.binding.as_ref()?)
         }
-        _ => return None,
+        wire::publication_spec::Kind::Data(data) => (wire::TrackKind::Data, data.binding.as_ref()?),
     };
     let wire::track_binding::Transport::Rtp(parameters) = binding.transport.as_ref()? else {
         return None;
@@ -114,9 +114,12 @@ pub(crate) fn receiver(
     let source_format = match source {
         Track::Audio(audio) if kind == wire::TrackKind::Audio => audio.format.as_ref(),
         Track::Video(video) if kind == wire::TrackKind::Video => video.format.as_ref(),
+        Track::Data(data) if kind == wire::TrackKind::Data && data.byte_record => None,
         _ => return Err(wire::FailureCode::Unsupported),
     };
-    if source_format.is_none_or(|source| !wire::validation::formats_equivalent(source, format)) {
+    if kind != wire::TrackKind::Data
+        && source_format.is_none_or(|source| !wire::validation::formats_equivalent(source, format))
+    {
         return Err(wire::FailureCode::Incompatible);
     }
     let selected = matches!(source, Track::Video(video) if video.guarantees_video_dd)

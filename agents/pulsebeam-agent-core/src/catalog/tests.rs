@@ -50,6 +50,7 @@ fn records(
                 room_id: "room".into(),
                 track_id: format!("track-{index:030}"),
                 kind: Some(wire::track::Kind::Data(wire::DataTrack {
+                    byte_record: false,
                     capture_clock: None,
                     delivery: wire::DataDelivery::Latest as i32,
                     record_dd: false,

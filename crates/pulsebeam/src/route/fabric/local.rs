@@ -184,7 +184,7 @@ impl Emission {
         match self.profile {
             Profile::Av1 => self.required_av1_dd,
             Profile::H264 | Profile::Vp8 | Profile::Vp9 => self.carries_video_dd(),
-            Profile::Data | Profile::Opus => false,
+            Profile::Data | Profile::ByteRecord | Profile::Opus => false,
         }
     }
 
@@ -195,7 +195,7 @@ impl Emission {
             Profile::Av1 => !self.required_av1_dd,
             Profile::Vp8 => !self.carries_video_dd(),
             Profile::Vp9 => self.carries_video_dd(),
-            Profile::Data => false,
+            Profile::Data | Profile::ByteRecord => false,
         }
     }
 

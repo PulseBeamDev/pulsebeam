@@ -1489,7 +1489,7 @@ impl Connection {
                 if rtp.video_options.is_some() {
                     self.downstream.video.remove_owned_slot(rtp.mid());
                     self.downstream.dirty_allocation = true;
-                } else {
+                } else if rtp.kind == MediaKind::Audio {
                     self.downstream.audio.remove_owned_slot(rtp.mid());
                 }
                 if !self.transport.discard_rtp(rtp.mid())

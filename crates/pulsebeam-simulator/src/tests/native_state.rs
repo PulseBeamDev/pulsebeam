@@ -681,6 +681,7 @@ fn live(value: wire::ConfirmedState, spec: &wire::ResourceSpec, participant: &st
     assert_eq!(
         track.kind,
         Some(wire::track::Kind::Data(wire::DataTrack {
+            byte_record: false,
             capture_clock: None,
             delivery: wire::DataDelivery::Latest as i32,
             record_dd: false,

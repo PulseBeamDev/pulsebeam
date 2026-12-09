@@ -850,7 +850,7 @@ impl FabricRtpFixture {
         let receiver = execution.registry.resolve_connection(receiver_id).unwrap();
         let kind = match profile {
             Profile::Opus => TrackKind::Audio,
-            Profile::Data => TrackKind::Data,
+            Profile::Data | Profile::ByteRecord => TrackKind::Data,
             Profile::H264 | Profile::Av1 | Profile::Vp8 | Profile::Vp9 => TrackKind::Video,
         };
         let publication_id = publisher_id.fixture_publication(kind, "fixture");

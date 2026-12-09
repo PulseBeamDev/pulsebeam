@@ -566,6 +566,7 @@ mod tests {
                     room_id: "room".into(),
                     track_id: format!("track-{i:030}"),
                     kind: Some(track::Kind::Data(crate::state::DataTrack {
+                        byte_record: false,
                         capture_clock: None,
                         delivery: DataDelivery::Ordered as i32,
                         record_dd: false,

@@ -527,7 +527,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     participant.retire_native_resource(1, &mut sink);
     assert_eq!(sink.unpublish_track_calls, vec![id]);
     assert!(participant.native_rtp.publications.contains_key(&1));
-    let retired_slot = participant.native_rtp.publications[&1].slot;
+    let retired_slot = participant.native_rtp.publications[&1].slot.unwrap();
     assert!(participant.upstream.track_mut(retired_slot).is_some());
     participant.native_rtp_demand(id, true);
     assert!(participant.native_rtp.publications[&1].retiring);
@@ -629,7 +629,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         .ingress_route(77, Mid::from("camera"), None)
         .unwrap();
     assert_eq!(
-        route.upstream_slot,
+        Some(route.upstream_slot),
         participant.native_rtp.publications[&7].slot
     );
     assert_eq!(route.encoding, track::SourceEncoding::Ssrc(77.into()));
@@ -678,7 +678,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         }
         assert_eq!(
             participant.native_rtp.fabric_measurement_slot(ssrc),
-            Some(video_slot)
+            video_slot
         );
         participant.enqueue_remote_keyframe((video_id, encoding), KeyframeRequestKind::Pli);
     }

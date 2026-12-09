@@ -119,6 +119,38 @@ pub(crate) fn select(
             });
             rtc.codecs.push(RtpCodecCapability { parameters, repair });
         }
+        if let Some(byte_record) = offered.byte_record.as_ref().filter(|profile| {
+            profile.clock_rate == validation::BYTE_RECORD_CLOCK_RATE
+                && profile.feedback.iter().any(|item| item == CCFB)
+        }) {
+            let repair = byte_record.rtx_supported
+                && byte_record
+                    .feedback
+                    .iter()
+                    .any(|item| item == wire::RtcpFeedback::Nack.as_str());
+            let parameters = pulsebeam_rtc::RtpCodecParameters::byte_record(repair);
+            let payload_type = payload_types.next().ok_or(InvalidProfile)?;
+            let rtx_payload_type = repair
+                .then(|| payload_types.next().ok_or(InvalidProfile))
+                .transpose()?;
+            profiles.push(RtpProfile {
+                id: u32::try_from(profiles.len().saturating_add(1)).map_err(|_| InvalidProfile)?,
+                direction,
+                format: PayloadFormat::ByteRecord {
+                    clock_rate: parameters.clock_rate,
+                },
+                payload_type,
+                rtx_payload_type,
+                header_extensions: header_extensions
+                    .into_iter()
+                    .filter(|extension| extension.uri == mid)
+                    .collect(),
+                extension_form,
+                rtcp_mode,
+                feedback: parameters.feedback.iter().cloned().collect(),
+            });
+            rtc.codecs.push(RtpCodecCapability { parameters, repair });
+        }
     }
     Ok((ProfileTable::new(profiles)?, rtc))
 }
@@ -128,9 +160,14 @@ pub(crate) fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities 
     let mut header_extensions = std::collections::BTreeSet::new();
     let mut rtcp_modes = std::collections::BTreeSet::new();
     for profile in table.iter() {
-        let Some(mut selected) = profile.media_capability() else {
-            continue;
-        };
+        let mut selected = profile
+            .media_capability()
+            .unwrap_or_else(|| wire::RtpCodecCapability {
+                format: Some(byte_record_format()),
+                feedback: profile.feedback.clone(),
+                rtx_supported: profile.rtx_payload_type.is_some(),
+                scalability_modes: Vec::new(),
+            });
         if let Some(codec) = codecs
             .iter_mut()
             .find(|codec| codec.format == selected.format)
@@ -158,6 +195,14 @@ pub(crate) fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities 
     }
 }
 
+fn byte_record_format() -> wire::CodecFormat {
+    wire::CodecFormat {
+        mime_type: validation::BYTE_RECORD_MIME.into(),
+        clock_rate: validation::BYTE_RECORD_CLOCK_RATE,
+        ..Default::default()
+    }
+}
+
 pub(crate) fn resolve_media(
     table: &ProfileTable,
     intent: &wire::ControlIntent,
@@ -177,15 +222,25 @@ pub(crate) fn resolve_media(
         _ => return Err(Invalid),
     };
     let profile = table.get(id, direction).ok_or(Invalid)?;
-    let PayloadFormat::Media { codec } = &profile.format else {
-        return Err(Invalid);
-    };
     if profile.rtx_payload_type.is_some() != instance.repair.is_some()
         || instance.mid == pulsebeam_rtc::CONTROL_MID
     {
         return Err(Invalid);
     }
-    let audio = validation::validate_format(codec).map_err(|_| Invalid)?;
+    let (kind, codec) = match &profile.format {
+        PayloadFormat::Media { codec } => {
+            let audio = validation::validate_format(codec).map_err(|_| Invalid)?;
+            (
+                if audio {
+                    wire::TrackKind::Audio
+                } else {
+                    wire::TrackKind::Video
+                },
+                codec.clone(),
+            )
+        }
+        PayloadFormat::ByteRecord { .. } => (wire::TrackKind::Data, byte_record_format()),
+    };
     let binding = wire::TrackBinding {
         transport: Some(wire::track_binding::Transport::Rtp(wire::RtpParameters {
             mid: instance.mid.clone(),
@@ -193,7 +248,7 @@ pub(crate) fn resolve_media(
                 payload_type: Some(u32::from(profile.payload_type)),
                 rtx_payload_type: profile.rtx_payload_type.map(u32::from),
                 feedback: profile.feedback.clone(),
-                format: Some(codec.clone()),
+                format: Some(codec),
             }),
             header_extensions: profile.header_extensions.clone(),
             encodings: vec![wire::RtpEncodingParameters {
@@ -211,24 +266,30 @@ pub(crate) fn resolve_media(
     let declaration = match intent.action.as_ref() {
         Some(Action::Publication(value)) => Declaration::Publication(wire::PublicationSpec {
             track_id: value.name.clone(),
-            kind: Some(if audio {
-                wire::publication_spec::Kind::Audio(wire::AudioPublication {
-                    binding: Some(binding),
-                })
-            } else {
-                wire::publication_spec::Kind::Video(wire::VideoPublication {
-                    binding: Some(binding),
-                })
+            kind: Some(match (kind, value.data_delivery) {
+                (wire::TrackKind::Audio, None) => {
+                    wire::publication_spec::Kind::Audio(wire::AudioPublication {
+                        binding: Some(binding),
+                    })
+                }
+                (wire::TrackKind::Video, None) => {
+                    wire::publication_spec::Kind::Video(wire::VideoPublication {
+                        binding: Some(binding),
+                    })
+                }
+                (wire::TrackKind::Data, Some(delivery)) => {
+                    wire::publication_spec::Kind::Data(wire::DataPublication {
+                        delivery,
+                        binding: Some(binding),
+                        capture_clock: None,
+                    })
+                }
+                _ => return Err(Invalid),
             }),
         }),
         Some(Action::Subscription(value)) => Declaration::Subscription(wire::SubscriptionSpec {
             publication_id: value.publication_id.clone(),
-            kind: if audio {
-                wire::TrackKind::Audio
-            } else {
-                wire::TrackKind::Video
-            }
-            .into(),
+            kind: kind.into(),
             binding: Some(binding),
             source_room: value.room.clone(),
         }),

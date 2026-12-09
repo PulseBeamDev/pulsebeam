@@ -896,6 +896,7 @@ mod tests {
         );
         let fact = &mut snapshot[0].1.publications[0];
         fact.descriptor.kind = Some(track::Kind::Data(DataTrack {
+            byte_record: false,
             capture_clock: None,
             delivery: DataDelivery::Ordered as i32,
             record_dd: false,

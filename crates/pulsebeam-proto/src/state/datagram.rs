@@ -180,6 +180,14 @@ fn valid_intent(intent: &ControlIntent) -> bool {
                 is_application_name(&publication.name)
                     && publication.profile_id != 0
                     && publication.binding_id != Some(0)
+                    && publication.data_delivery.is_none_or(|delivery| {
+                        matches!(
+                            super::DataDelivery::try_from(delivery),
+                            Ok(super::DataDelivery::Latest
+                                | super::DataDelivery::Lossy
+                                | super::DataDelivery::Ordered)
+                        )
+                    })
                     && publication.settings.as_ref().is_some_and(|settings| {
                         settings.enabled.is_some() && settings.receive.is_none()
                     })
@@ -337,6 +345,7 @@ mod tests {
 
     fn publication() -> ControlPublication {
         ControlPublication {
+            data_delivery: None,
             name: "p".into(),
             profile_id: 7,
             settings: Some(settings(false, None)),

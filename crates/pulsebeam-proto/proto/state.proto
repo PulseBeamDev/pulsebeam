@@ -414,6 +414,8 @@ message DataTrack {
   DataV1CaptureClock capture_clock = 2;
   // This source may emit DATA_V1 record dependency descriptors.
   bool record_dd = 3;
+  // The source carries opaque byte records on the negotiated RTP profile.
+  bool byte_record = 4;
 }
 
 enum DataDelivery {
@@ -954,6 +956,7 @@ message ControlPublication {
   uint32 profile_id = 2; // Nonzero reference into the agreed directional table.
   ResourceSettings settings = 3; // Required, with no receive variant.
   optional uint64 binding_id = 4; // Nonzero exact binding when present.
+  optional DataDelivery data_delivery = 5; // Byte-record application policy only.
 }
 
 message ControlSubscription {

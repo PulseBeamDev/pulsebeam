@@ -475,7 +475,7 @@ pub(super) async fn witness(
     let peer_v4 = Family::V4.address(port);
     let peer_v6 = Family::V6.address(port);
     reject_wrong_pin(endpoint, certificate.as_ref(), peer_v4).await?;
-    lite::witness(endpoint, certificate.as_ref()).await?;
+    Box::pin(lite::witness(endpoint, certificate.as_ref())).await?;
     let make = |name, local| -> Result<Agent> {
         Agent::new(config(endpoint, name)?.session, local)
             .and_then(|agent| agent.with_https_root(certificate.as_ref()))

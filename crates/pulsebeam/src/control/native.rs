@@ -167,6 +167,7 @@ pub(crate) fn receiver_target(
         .map_err(|_| wire::FailureCode::InvalidConfiguration)?;
     let source = PublicationKey::new(kind, id);
     if kind == TrackKind::Data
+        && !wire::validation::is_byte_record_binding(subscription.binding.as_ref())
         && !matches!(
             subscription
                 .binding
@@ -217,7 +218,7 @@ pub(crate) fn receiver(
                 transport @ (wire::track_binding::Transport::SctpDataV1(_)
                 | wire::track_binding::Transport::QuicDataV1(_)),
             ),
-        ) if subscription.kind == wire::TrackKind::Data as i32 => {
+        ) if !data.byte_record && subscription.kind == wire::TrackKind::Data as i32 => {
             let offer = data_v1_offer
                 .filter(|offer| offer.capture_clock == data.capture_clock)
                 .ok_or(wire::FailureCode::Incompatible)?;
@@ -274,7 +275,11 @@ pub(crate) fn receiver(
             Ok(ReceiveTransport::QuicRtp(Box::new(parameters.clone())))
         }
         (
-            Some(wire::track::Kind::Audio(_) | wire::track::Kind::Video(_)),
+            Some(
+                wire::track::Kind::Audio(_)
+                | wire::track::Kind::Video(_)
+                | wire::track::Kind::Data(_),
+            ),
             Some(wire::track_binding::Transport::Rtp(_)),
         ) => {
             let rtp = rtp.ok_or(wire::FailureCode::Unsupported)?;
@@ -369,6 +374,7 @@ pub(crate) struct RtpPublication {
     pub(crate) kind: TrackKind,
     pub(crate) binding: CompiledRtpBinding,
     pub(crate) format: Option<wire::CodecFormat>,
+    pub(crate) byte_record_lane: Option<DataLane>,
     pub(crate) fabric_dd_video: bool,
     pub(crate) enabled: bool,
 }
@@ -456,6 +462,15 @@ fn compile_quic_rtp<'a>(
     Ok(binding)
 }
 
+fn data_lane(delivery: i32) -> Result<DataLane, wire::FailureCode> {
+    match wire::DataDelivery::try_from(delivery) {
+        Ok(wire::DataDelivery::Latest) => Ok(DataLane::Latest),
+        Ok(wire::DataDelivery::Lossy) => Ok(DataLane::Lossy),
+        Ok(wire::DataDelivery::Ordered) => Ok(DataLane::Ordered),
+        _ => Err(wire::FailureCode::Unsupported),
+    }
+}
+
 pub(crate) fn publication(
     spec: &wire::ResourceSpec,
     rtp: Option<super::rtp::Admission<'_>>,
@@ -471,13 +486,10 @@ pub(crate) fn publication(
         return Ok(Some((plan, bytes)));
     }
     let plan = match &declaration.kind {
-        Some(wire::publication_spec::Kind::Data(data)) => {
-            let lane = match wire::DataDelivery::try_from(data.delivery) {
-                Ok(wire::DataDelivery::Latest) => DataLane::Latest,
-                Ok(wire::DataDelivery::Lossy) => DataLane::Lossy,
-                Ok(wire::DataDelivery::Ordered) => DataLane::Ordered,
-                _ => return Err(wire::FailureCode::Unsupported),
-            };
+        Some(wire::publication_spec::Kind::Data(data))
+            if !wire::validation::is_byte_record_binding(data.binding.as_ref()) =>
+        {
+            let lane = data_lane(data.delivery)?;
             let parameters = data
                 .binding
                 .as_ref()
@@ -501,7 +513,12 @@ pub(crate) fn publication(
             let kind = match kind {
                 wire::TrackKind::Audio => TrackKind::Audio,
                 wire::TrackKind::Video => TrackKind::Video,
+                wire::TrackKind::Data => TrackKind::Data,
                 _ => return Err(wire::FailureCode::Unsupported),
+            };
+            let byte_record_lane = match &declaration.kind {
+                Some(wire::publication_spec::Kind::Data(data)) => Some(data_lane(data.delivery)?),
+                _ => None,
             };
             let (_, _, parameters) = policy::publication_declaration(spec)
                 .ok_or(wire::FailureCode::InvalidConfiguration)?;
@@ -523,6 +540,7 @@ pub(crate) fn publication(
                 kind,
                 binding,
                 format,
+                byte_record_lane,
                 fabric_dd_video,
                 enabled,
             }))

@@ -71,6 +71,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
         participant_id: endpoint.participant.as_str().into(),
         track_id: track.as_str().into(),
         kind: Some(Kind::Data(DataTrack {
+            byte_record: false,
             capture_clock: None,
             delivery: DataDelivery::Latest.into(),
             record_dd: false,
@@ -248,6 +249,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     assert!(check(&tree, origin, another, &descriptor, &permit, now).is_none());
     let mismatch = Track {
         kind: Some(Kind::Data(DataTrack {
+            byte_record: false,
             capture_clock: None,
             delivery: DataDelivery::Lossy.into(),
             record_dd: false,

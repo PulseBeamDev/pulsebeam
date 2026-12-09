@@ -15,7 +15,7 @@ fn track_kind(profile: Profile) -> TrackKind {
     match profile {
         Profile::Opus => TrackKind::Audio,
         Profile::H264 | Profile::Av1 | Profile::Vp8 | Profile::Vp9 => TrackKind::Video,
-        Profile::Data => TrackKind::Data,
+        Profile::Data | Profile::ByteRecord => TrackKind::Data,
     }
 }
 

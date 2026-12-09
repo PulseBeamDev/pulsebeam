@@ -1212,6 +1212,7 @@ fn active_control_declares_only_prepared_payloads_and_retries_the_exact_serializ
                     room_id: "room".into(),
                     track_id: publisher.topic.clone(),
                     kind: Some(state::track::Kind::Data(state::DataTrack {
+                        byte_record: false,
                         capture_clock: None,
                         delivery: state::DataDelivery::Ordered as i32,
                         record_dd: false,

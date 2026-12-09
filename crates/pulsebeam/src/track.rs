@@ -747,6 +747,7 @@ pub struct DataTrack {
     pub meta: TrackMeta,
     pub(crate) fabric_source: Option<std::num::NonZeroU64>,
     pub(crate) record_dd: bool,
+    pub(crate) byte_record: bool,
     pub(crate) capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
     pub topic: Option<crate::track::Topic>,
     pub lane: crate::track::DataLane,
@@ -1252,6 +1253,7 @@ impl Track {
             topic: Some(topic),
             fabric_source: None,
             record_dd: false,
+            byte_record: false,
             capture_clock: None,
             lane,
             reverse,
@@ -1275,7 +1277,21 @@ impl Track {
             topic: None,
             fabric_source,
             record_dd,
+            byte_record: false,
             capture_clock,
+            lane,
+            reverse: None,
+        })
+    }
+
+    pub(crate) fn byte_record(meta: TrackMeta, lane: DataLane) -> Self {
+        Self::Data(DataTrack {
+            meta,
+            topic: None,
+            fabric_source: None,
+            record_dd: false,
+            byte_record: true,
+            capture_clock: None,
             lane,
             reverse: None,
         })

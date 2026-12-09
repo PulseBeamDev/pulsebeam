@@ -571,7 +571,7 @@ fn fabric_profile_fits(kind: crate::entity::TrackKind, emission: Emission) -> bo
     use pulsebeam_core::fabric::Profile;
     matches!(
         (kind, emission.profile()),
-        (TrackKind::Audio, Profile::Opus) | (TrackKind::Data, Profile::Data)
+        (TrackKind::Audio, Profile::Opus) | (TrackKind::Data, Profile::Data | Profile::ByteRecord)
     ) || (kind == TrackKind::Video && emission.profile().is_video())
 }
 
@@ -2852,7 +2852,9 @@ impl ShardRuntime {
         use pulsebeam_core::fabric::Profile;
         let rate = match bound.fanout.emission().profile() {
             Profile::Opus => ClockRate::OPUS,
-            Profile::H264 | Profile::Av1 | Profile::Vp8 | Profile::Vp9 => ClockRate::VIDEO,
+            Profile::H264 | Profile::Av1 | Profile::Vp8 | Profile::Vp9 | Profile::ByteRecord => {
+                ClockRate::VIDEO
+            }
             Profile::Data => return false,
         };
         if let Some((now, reference)) = reference

@@ -4,7 +4,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use pulsebeam_agent_lite::{ClientAttempt, ClientSession};
 use pulsebeam_proto::{
     native_lite::{
-        Create, Direction, DirectionCapabilities, DirectionalCapabilities, ExtensionForm,
+        ByteRecordCapability, Create, Direction, DirectionCapabilities, DirectionalCapabilities,
+        ExtensionForm, PayloadFormat,
     },
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
@@ -43,14 +44,70 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     })
     .await
     .context("Lite ownership query did not answer")?;
-    let profile = tx.profile(Direction::ClientToEdge)?;
-    let source = instance("voice", 42);
+    let voice = Box::pin(attach_and_forward(&mut tx, &mut rx, false)).await?;
+    let record = Box::pin(attach_and_forward(&mut tx, &mut rx, true)).await?;
+    rx.catalog_contains(&voice.publication, &record.publication)
+        .await?;
+    let predecessor = rx.location.clone();
+    rx.leave(&http, endpoint).await?;
+    let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
+    ensure!(
+        rx.location != predecessor,
+        "Lite reconnect reused the old connection"
+    );
+    rx.catalog_contains(&voice.publication, &record.publication)
+        .await?;
+    for installed in [voice, record] {
+        let retire = wire::ControlIntent {
+            resource: installed.intent.resource,
+            revision: 2,
+            action: Some(Action::Retire(wire::control_intent::Retire {})),
+        };
+        let retired = tx.exchange(&retire, None).await?;
+        ensure!(
+            matches!(retired.outcome, Some(Outcome::Retired(_)))
+                && retired.version > installed.version,
+            "missing exact authoritative cutoff: {retired:?}"
+        );
+        let gone = tx
+            .exchange(
+                &wire::ControlIntent {
+                    revision: 3,
+                    ..installed.intent
+                },
+                Some(&installed.source),
+            )
+            .await?;
+        ensure!(
+            matches!(gone.outcome, Some(Outcome::Failure(failure)) if failure.code() == wire::FailureCode::ResourceGone)
+        );
+    }
+    rx.leave(&http, endpoint).await?;
+    tx.leave(&http, endpoint).await
+}
+
+struct Installed {
+    intent: wire::ControlIntent,
+    source: wire::LiteRtpInstance,
+    publication: String,
+    version: u64,
+}
+
+async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> Result<Installed> {
+    let (name, sink_name, source_ssrc, sink_ssrc, resource) = if byte_record {
+        ("bytes", "records", 44, 45, 9)
+    } else {
+        ("voice", "listen", 42, 43, 7)
+    };
+    let profile = tx.profile(Direction::ClientToEdge, byte_record)?;
+    let source = instance(name, source_ssrc, byte_record);
     tx.install(Direction::ClientToEdge, profile, &source)?;
     let intent = wire::ControlIntent {
-        resource: 7,
+        resource,
         revision: 1,
         action: Some(Action::Publication(wire::ControlPublication {
-            name: "voice".into(),
+            data_delivery: byte_record.then(|| wire::DataDelivery::Lossy.into()),
+            name: name.into(),
             profile_id: profile,
             settings: Some(settings()),
             binding_id: None,
@@ -60,20 +117,20 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let Some(Outcome::Live(publication)) = live.outcome else {
         anyhow::bail!("cold Lite publication did not install: {live:?}");
     };
-    ensure!(publication.binding_id == 7 && publication.publication_id.starts_with("pub_"));
+    ensure!(publication.binding_id == resource && publication.publication_id.starts_with("pub_"));
 
-    let profile = rx.profile(Direction::EdgeToClient)?;
-    let sink = instance("listen", 43);
+    let profile = rx.profile(Direction::EdgeToClient, byte_record)?;
+    let sink = instance(sink_name, sink_ssrc, byte_record);
     rx.install(Direction::EdgeToClient, profile, &sink)?;
     let subscribe = wire::ControlIntent {
-        resource: 8,
+        resource: resource + 1,
         revision: 1,
         action: Some(Action::Subscription(wire::ControlSubscription {
             room: ROOM.into(),
             publication_id: publication.publication_id.clone(),
             profile_id: profile,
             settings: Some(wire::ResourceSettings {
-                receive: Some(wire::resource_settings::Receive::Audio(
+                receive: (!byte_record).then_some(wire::resource_settings::Receive::Audio(
                     wire::AudioReceiveOptions {},
                 )),
                 ..settings()
@@ -83,51 +140,25 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     };
     let subscribed = rx.exchange(&subscribe, Some(&sink)).await?;
     ensure!(
-        matches!(subscribed.outcome, Some(Outcome::Live(target)) if target.binding_id == 8 && target.publication_id == publication.publication_id),
-        "cold Lite subscription did not install"
+        matches!(&subscribed.outcome, Some(Outcome::Live(target)) if target.binding_id == resource + 1 && target.publication_id == publication.publication_id),
+        "cold Lite subscription did not install: {subscribed:?}"
     );
-    verify_media(&mut tx, &mut rx, &source, &sink).await?;
-    rx.catalog_contains(&publication.publication_id).await?;
-    let predecessor = rx.location.clone();
-    rx.leave(&http, endpoint).await?;
-    let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
-    ensure!(
-        rx.location != predecessor,
-        "Lite reconnect reused the old connection"
-    );
-    rx.catalog_contains(&publication.publication_id).await?;
-
-    let retire = wire::ControlIntent {
-        resource: 7,
-        revision: 2,
-        action: Some(Action::Retire(wire::control_intent::Retire {})),
-    };
-    let retired = tx.exchange(&retire, None).await?;
-    ensure!(
-        matches!(retired.outcome, Some(Outcome::Retired(_))) && retired.version > live.version,
-        "missing exact authoritative cutoff: {retired:?}"
-    );
-    let gone = tx
-        .exchange(
-            &wire::ControlIntent {
-                revision: 3,
-                ..intent
-            },
-            Some(&source),
-        )
-        .await?;
-    ensure!(
-        matches!(gone.outcome, Some(Outcome::Failure(failure)) if failure.code() == wire::FailureCode::ResourceGone)
-    );
-    rx.leave(&http, endpoint).await?;
-    tx.leave(&http, endpoint).await
+    verify_media(tx, rx, &source, &sink)
+        .await
+        .with_context(|| format!("cold Lite {name} did not reach the exact receiver binding"))?;
+    Ok(Installed {
+        intent,
+        source,
+        publication: publication.publication_id,
+        version: live.version,
+    })
 }
 
-fn instance(mid: &str, primary: u32) -> wire::LiteRtpInstance {
+fn instance(mid: &str, primary: u32, repair: bool) -> wire::LiteRtpInstance {
     wire::LiteRtpInstance {
         mid: mid.into(),
         primary,
-        repair: None,
+        repair: repair.then_some(primary + 100),
         cname: "witness".into(),
     }
 }
@@ -173,7 +204,11 @@ impl Peer {
         let directional = DirectionCapabilities {
             rtp,
             extension_forms: vec![ExtensionForm::OneByte],
-            byte_record: None,
+            byte_record: Some(ByteRecordCapability {
+                clock_rate: wire::validation::BYTE_RECORD_CLOCK_RATE,
+                rtx_supported: true,
+                feedback: vec!["ack ccfb".into(), "nack".into()],
+            }),
         };
         let create = Create {
             room: ROOM.into(),
@@ -236,14 +271,16 @@ impl Peer {
         Ok(())
     }
 
-    fn profile(&self, direction: Direction) -> Result<u32> {
+    fn profile(&self, direction: Direction, byte_record: bool) -> Result<u32> {
         self.session
             .profiles
             .table()
             .for_direction(direction)
-            .next()
+            .find(|profile| {
+                matches!(profile.format, PayloadFormat::ByteRecord { .. }) == byte_record
+            })
             .map(|profile| profile.id)
-            .context("no agreed Opus profile")
+            .context("no agreed witness profile")
     }
 
     fn install(
@@ -293,7 +330,7 @@ impl Peer {
         })
     }
 
-    async fn catalog_contains(&mut self, publication: &str) -> Result<()> {
+    async fn catalog_contains(&mut self, voice: &str, records: &str) -> Result<()> {
         use wire::{
             control_catalog_page::Progress, control_catalog_record::Value,
             control_catalog_result::Outcome,
@@ -301,7 +338,8 @@ impl Peer {
         let budget = datagram::MAX_CONTROL_BYTES;
         let mut cursor = Vec::new();
         let mut view = None;
-        let mut seen = false;
+        let mut seen_voice = false;
+        let mut seen_bytes = false;
         for request in 1..=16 {
             let query = wire::ControlCatalogRequest {
                 query: 1,
@@ -326,13 +364,25 @@ impl Peer {
                 page.room == ROOM && view.is_none_or(|revision| revision == page.view_revision)
             );
             view = Some(page.view_revision);
-            seen |= page.records.iter().any(|record| matches!(&record.value, Some(Value::Track(track)) if track.publication_id == publication));
+            for track in page
+                .records
+                .iter()
+                .filter_map(|record| match &record.value {
+                    Some(Value::Track(track)) => Some(track),
+                    _ => None,
+                })
+            {
+                seen_voice |= track.publication_id == voice
+                    && matches!(&track.kind, Some(wire::track::Kind::Audio(_)));
+                seen_bytes |= track.publication_id == records
+                    && matches!(&track.kind, Some(wire::track::Kind::Data(data)) if data.byte_record);
+            }
             match page.progress {
                 Some(Progress::NextCursor(next)) => cursor = next,
                 Some(Progress::Complete(_)) => {
                     ensure!(
-                        seen,
-                        "complete Lite catalog did not include the live publication"
+                        seen_voice && seen_bytes,
+                        "complete Lite catalog did not include the live publications"
                     );
                     return Ok(());
                 }
@@ -439,6 +489,14 @@ async fn verify_media(
     source: &wire::LiteRtpInstance,
     sink: &wire::LiteRtpInstance,
 ) -> Result<()> {
+    let (stride, payload) = if source.repair.is_some() {
+        (
+            1800,
+            bytes::Bytes::from_iter((0..=u8::MAX).rev().cycle().take(1024)),
+        )
+    } else {
+        (960, DATA.into())
+    };
     timeout(Duration::from_secs(4), async {
         let mut sequence = 1_u16;
         let mut next = Instant::now();
@@ -450,13 +508,13 @@ async fn verify_media(
                     &source.mid,
                     RtpWrite {
                         sequence: u64::from(sequence),
-                        timestamp: u32::from(sequence) * 960,
+                        timestamp: u32::from(sequence) * stride,
                         marker: sequence == 1,
-                        payload: DATA.into(),
+                        payload: payload.clone(),
                         extensions: Vec::new(),
                     },
                 )?;
-                sequence = sequence.checked_add(1).context("Opus witness sequence")?;
+                sequence = sequence.checked_add(1).context("Lite witness sequence")?;
                 next = now + Duration::from_millis(20);
             }
             tx.drive(now, |_, _| None::<()>)?;
@@ -464,12 +522,12 @@ async fn verify_media(
                 Event::Rtp { mid, packet, .. } if mid.as_ref() == sink.mid => Some(packet),
                 _ => None,
             })? {
-                ensure!(packet.header.ssrc == sink.primary && packet.payload.as_ref() == DATA);
+                ensure!(packet.header.ssrc == sink.primary && packet.payload == payload);
                 return Ok(());
             }
             sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .context("cold Lite Opus did not reach the exact receiver binding")?
+    .context("receiver did not observe RTP")?
 }

@@ -246,7 +246,9 @@ fn is_direct_rtp(
                                 || matches!(format.known_codec(), Some(Codec::H264(_)))
                         }))
             }
-            Track::Data(data) => origin.native_rtc && data.fabric_source.is_some(),
+            Track::Data(data) => {
+                origin.native_rtc && (data.byte_record || data.fabric_source.is_some())
+            }
         };
     }
     origin.profile == SignalingProtocol::Whip
@@ -491,6 +493,9 @@ impl TrackLifecycle {
         let compatible = match track.kind() {
             TrackKind::Audio => emission.profile() == Profile::Opus,
             TrackKind::Video => emission.profile().is_video(),
+            TrackKind::Data if matches!(track, Track::Data(data) if data.byte_record) => {
+                emission.profile() == Profile::ByteRecord && source.direct.is_some()
+            }
             TrackKind::Data => {
                 emission.profile() == Profile::Data
                     && track.fabric_data_source() == Some(incarnation)

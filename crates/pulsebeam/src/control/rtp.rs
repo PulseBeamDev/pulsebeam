@@ -35,6 +35,7 @@ pub(crate) fn fabric_profile(
     use pulsebeam_rtc::CodecProfile;
     match codec.profile()? {
         CodecProfile::Opus => Some(Profile::Opus),
+        CodecProfile::ByteRecord => Some(Profile::ByteRecord),
         CodecProfile::H264 {
             packetization_mode: 1,
             ..
@@ -406,20 +407,26 @@ fn binding(
     {
         return Err(Failure::Unsupported);
     }
-    let mut selected = codec_parameters(format).map_err(failure_code)?;
-    selected.feedback = codec
-        .feedback
-        .iter()
-        .map(|value| feedback_name(value).map(str::to_owned))
-        .collect::<Result<_, _>>()
-        .map_err(failure_code)?;
+    let selected = if kind == wire::TrackKind::Data {
+        pulsebeam_rtc::RtpCodecParameters::byte_record(codec.rtx_payload_type.is_some())
+    } else {
+        let mut selected = codec_parameters(format).map_err(failure_code)?;
+        selected.feedback = codec
+            .feedback
+            .iter()
+            .map(|value| feedback_name(value).map(str::to_owned))
+            .collect::<Result<_, _>>()
+            .map_err(failure_code)?;
+        selected
+    };
     Ok(pulsebeam_rtc::RtpBinding {
         extmap_allow_mixed: parameters.extmap_allow_mixed,
         mid: parameters.mid.clone(),
-        kind: if kind == wire::TrackKind::Audio {
-            pulsebeam_rtc::MediaKind::Audio
-        } else {
-            pulsebeam_rtc::MediaKind::Video
+        kind: match kind {
+            wire::TrackKind::Audio => pulsebeam_rtc::MediaKind::Audio,
+            wire::TrackKind::Video => pulsebeam_rtc::MediaKind::Video,
+            wire::TrackKind::Data => pulsebeam_rtc::MediaKind::Data,
+            _ => return Err(Failure::InvalidConfiguration),
         },
         codec: pulsebeam_rtc::RtpCodec {
             payload_type: u8::try_from(codec.payload_type.ok_or(Failure::InvalidConfiguration)?)

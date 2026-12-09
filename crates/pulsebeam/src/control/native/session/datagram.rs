@@ -169,7 +169,7 @@ impl NativeSession {
             Declaration::Publication(publication) => match publication.kind.as_ref()? {
                 Kind::Audio(audio) => audio.binding.as_ref()?,
                 Kind::Video(video) => video.binding.as_ref()?,
-                Kind::Data(_) => return None,
+                Kind::Data(data) => data.binding.as_ref()?,
             },
             Declaration::Subscription(subscription) => subscription.binding.as_ref()?,
             _ => return None,
@@ -277,6 +277,10 @@ fn matches_attachment(
     match (&intent.action, &spec.declaration) {
         (Some(Action::Publication(intent)), Some(Declaration::Publication(declared))) => {
             declared.track_id == intent.name
+                && (match &declared.kind {
+                    Some(wire::publication_spec::Kind::Data(data)) => Some(data.delivery),
+                    _ => None,
+                }) == intent.data_delivery
                 && spec.settings == intent.settings
                 && intent
                     .binding_id

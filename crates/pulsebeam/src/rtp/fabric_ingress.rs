@@ -261,6 +261,9 @@ impl RtpIngressShadow {
             binding.codec.channels,
         ) {
             ("opus", Some(CodecProfile::Opus), Some(2)) => Profile::Opus,
+            (pulsebeam_rtc::BYTE_RECORD_CODEC, Some(CodecProfile::ByteRecord), None) => {
+                Profile::ByteRecord
+            }
             ("vp8", Some(CodecProfile::Vp8), None) => Profile::Vp8,
             ("vp9", Some(CodecProfile::Vp9 { profile_id: 0 }), None) => Profile::Vp9,
             (

@@ -989,6 +989,7 @@ fn source(reference: u64, label: &str) -> wire::Track {
         room_id: "room".into(),
         track_id: label.into(),
         kind: Some(wire::track::Kind::Data(wire::DataTrack {
+            byte_record: false,
             capture_clock: None,
             delivery: wire::DataDelivery::Ordered as i32,
             record_dd: false,
@@ -1004,6 +1005,7 @@ fn live(session: &NativeSession, work: &Preparation) -> wire::LiveResource {
     let mut track = source(work.reference, &publication.track_id);
     if let Some(wire::publication_spec::Kind::Data(data)) = &publication.kind {
         track.kind = Some(wire::track::Kind::Data(wire::DataTrack {
+            byte_record: false,
             capture_clock: data.capture_clock.clone(),
             delivery: data.delivery,
             record_dd: false,
@@ -2235,6 +2237,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         assert_eq!(
             observed.kind,
             Some(wire::track::Kind::Data(wire::DataTrack {
+                byte_record: false,
                 capture_clock: None,
                 delivery: expected as i32,
                 record_dd: false,
