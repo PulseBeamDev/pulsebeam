@@ -728,7 +728,7 @@ fn settings(enabled: bool) -> state::ResourceSettings {
     }
 }
 
-fn audio_options() -> Option<state::resource_settings::Receive> {
+pub(super) fn audio_options() -> Option<state::resource_settings::Receive> {
     Some(state::resource_settings::Receive::Audio(
         state::AudioReceiveOptions {},
     ))
@@ -1275,6 +1275,16 @@ fn build_quic_rtp_binding(
     })
 }
 
+pub(super) fn video_receive(video: &crate::VideoSubscription) -> state::resource_settings::Receive {
+    state::resource_settings::Receive::Video(state::VideoReceiveOptions {
+        max_height: (video.height != 0).then_some(video.height),
+        min_height: (video.min_height != 0).then_some(video.min_height),
+        min_fps: (video.min_fps != 0).then_some(video.min_fps),
+        priority: (video.priority != 0).then_some(video.priority),
+        decode_target: video.decode_target,
+    })
+}
+
 pub(super) fn reconcile(
     session: &mut Session,
     logs: &mut crate::logging::LogBuffer,
@@ -1331,15 +1341,7 @@ pub(super) fn reconcile(
     }
     for video in &desired.video {
         let slot = MediaSlot::RemoteVideo(video.slot);
-        let receive = Some(state::resource_settings::Receive::Video(
-            state::VideoReceiveOptions {
-                max_height: (video.height != 0).then_some(video.height),
-                min_height: (video.min_height != 0).then_some(video.min_height),
-                min_fps: (video.min_fps != 0).then_some(video.min_fps),
-                priority: (video.priority != 0).then_some(video.priority),
-                decode_target: video.decode_target,
-            },
-        ));
+        let receive = Some(video_receive(video));
         if let Some(selector) = &video.selector {
             let spec = logical_subscription(selector, state::TrackKind::Video, receive);
             let resource = Resource::LogicalReception(slot.clone());
@@ -1522,26 +1524,6 @@ pub(super) fn reconcile(
         wanted.insert(resource, spec);
     }
     let mut data = BTreeMap::new();
-    let mut subscribers: BTreeMap<_, (BTreeSet<_>, bool)> =
-        desired
-            .topics
-            .subscribers
-            .iter()
-            .fold(BTreeMap::new(), |mut by_source, subscriber| {
-                by_source
-                    .entry(crate::TrackSelector {
-                        room: subscriber.room.clone(),
-                        participant_id: subscriber.participant_id.clone(),
-                        track_id: subscriber.topic.clone(),
-                    })
-                    .or_insert_with(|| (BTreeSet::new(), false))
-                    .0
-                    .insert(subscriber.mode);
-                by_source
-            });
-    for selector in resources.inherited_data_demand() {
-        subscribers.entry(selector.clone()).or_default().1 = true;
-    }
     for publisher in desired.topics.publishers.iter().filter(|_| joined) {
         data.insert(
             Resource::Publication {
@@ -1551,7 +1533,7 @@ pub(super) fn reconcile(
             crate::TopicChannel::Publisher(publisher.clone()),
         );
     }
-    for (selector, (explicit_modes, inherit)) in subscribers {
+    for (selector, demand) in desired.topics.source_demand(resources) {
         let resource = Resource::LogicalData(selector.clone());
         wanted.insert(
             resource.clone(),
@@ -1578,7 +1560,7 @@ pub(super) fn reconcile(
         let Some(delivery) = crate::TopicMode::from_delivery(format.delivery) else {
             continue;
         };
-        if !inherit && !explicit_modes.contains(&delivery) {
+        if !demand.accepts(delivery) {
             continue;
         }
         let registration = crate::TopicSubscriber {

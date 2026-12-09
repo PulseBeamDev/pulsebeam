@@ -54,6 +54,9 @@ macro_rules! agent_log {
 
 mod admission;
 mod credentials;
+mod lite;
+pub use lite::LiteResource;
+pub(crate) use lite::LiteTarget;
 mod quic;
 #[doc(hidden)]
 pub use quic::{QuicRtpPublication, QuicRtpReceiver};

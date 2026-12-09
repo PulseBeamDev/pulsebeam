@@ -777,6 +777,12 @@ impl TrackResources {
         }
     }
 
+    pub(crate) fn data_publication_owner(&self, track_id: &str) -> Option<TrackOwner> {
+        self.data_publications
+            .get(track_id)
+            .map(|entry| entry.owner)
+    }
+
     pub(crate) fn data_publication(&self, owner: TrackOwner) -> Option<(&str, TopicMode)> {
         self.data_publications
             .iter()
@@ -1506,6 +1512,19 @@ impl TrackResources {
         entry
             .video_codec
             .map(|_| crate::MediaSlot::LocalVideo(entry.slot.clone()))
+    }
+
+    pub(crate) fn media_publication_owner(
+        &self,
+        kind: MediaKind,
+        track_id: &str,
+    ) -> Option<TrackOwner> {
+        let track_id = track_id.to_owned();
+        let spec = match kind {
+            MediaKind::Audio => TrackSpec::Audio { track_id },
+            MediaKind::Video => TrackSpec::Video { track_id },
+        };
+        self.publications.get(&spec).map(|entry| entry.owner)
     }
 
     pub(crate) fn publication_video_codec(&self, track_id: &str) -> Option<VideoCodecRequirement> {

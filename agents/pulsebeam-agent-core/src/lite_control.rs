@@ -8,6 +8,9 @@
 //! successor proof.
 
 mod catalog;
+mod managed;
+
+pub use managed::{BindingChange, Preparation};
 
 use std::{collections::BTreeMap, fmt, num::NonZeroU64, time::Duration};
 
@@ -35,6 +38,8 @@ const RESOURCE_RECHECK: Duration = Duration::from_secs(5);
 pub enum Error {
     #[error("wrong Lite control generation")]
     Generation,
+    #[error("multiple wanted values for the same Lite resource")]
+    DuplicateTarget,
     #[error("no Lite control payload budget")]
     Budget,
     #[error("Lite control capacity exhausted")]
@@ -116,6 +121,7 @@ struct Resource {
     revision: u64,
     retiring: bool,
     sent: Option<ResourceImage>,
+    managed: Option<managed::Managed>,
 }
 
 #[derive(Debug)]
@@ -163,7 +169,7 @@ impl LiteControl {
         self.ownership = None;
         self.resources.retain(|_, resource| {
             resource.sent = None;
-            !resource.retiring
+            !resource.retiring && resource.managed.is_none()
         });
         for query in self.queries.values_mut() {
             query.reset(None, false);
@@ -394,6 +400,11 @@ impl LiteControl {
                     Some(Outcome::Retired(_)) => !resource.retiring,
                     _ => false,
                 }
+            {
+                return None;
+            }
+            if let Some(managed) = &mut resource.managed
+                && !managed.observe(&result)
             {
                 return None;
             }

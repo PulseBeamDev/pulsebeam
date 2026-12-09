@@ -1,6 +1,11 @@
-use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec::Vec,
+};
 
-use crate::{ChannelId, OperationId, Snapshot, ValidationError};
+use crate::{ChannelId, OperationId, Snapshot, TrackResources, TrackSelector, ValidationError};
 
 mod admission;
 pub use admission::DataSendFailure;
@@ -171,7 +176,41 @@ pub enum TopicError {
     UnknownChannel,
 }
 
+#[derive(Default)]
+pub(crate) struct SourceDemand {
+    explicit: BTreeSet<TopicMode>,
+    inherit: bool,
+}
+
+impl SourceDemand {
+    pub(crate) fn accepts(&self, mode: TopicMode) -> bool {
+        self.inherit || self.explicit.contains(&mode)
+    }
+}
+
 impl TopicRegistrations {
+    pub(crate) fn source_demand(
+        &self,
+        resources: &TrackResources,
+    ) -> BTreeMap<TrackSelector, SourceDemand> {
+        let mut demand = BTreeMap::<_, SourceDemand>::new();
+        for subscriber in &self.subscribers {
+            demand
+                .entry(TrackSelector {
+                    room: subscriber.room.clone(),
+                    participant_id: subscriber.participant_id.clone(),
+                    track_id: subscriber.topic.clone(),
+                })
+                .or_default()
+                .explicit
+                .insert(subscriber.mode);
+        }
+        for selector in resources.inherited_data_demand() {
+            demand.entry(selector.clone()).or_default().inherit = true;
+        }
+        demand
+    }
+
     pub(crate) fn normalize(&mut self) {
         self.publishers.sort();
         self.subscribers.sort();

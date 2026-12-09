@@ -1,0 +1,377 @@
+use std::{num::NonZeroU64, time::Duration};
+
+use pulsebeam_proto::{
+    native_lite::{CCFB, ExtensionForm, RtpProfile},
+    state::{
+        control_catalog_page::{Complete, Progress},
+        control_catalog_record::Value,
+        control_catalog_result::Outcome,
+        datagram,
+    },
+};
+
+use super::*;
+use crate::{
+    AgentCommand, AgentConfig, AudioSubscription, DesiredState, PublicationIntent, ResourceCommand,
+    ResourceResult, RtpSource, TopicSubscriber, TrackSpec,
+};
+
+const ROOM: &str = "room";
+const NOW: Duration = Duration::ZERO;
+const BUDGET: usize = datagram::MAX_CONTROL_BYTES;
+
+fn codec() -> wire::CodecFormat {
+    wire::CodecFormat::from(wire::codec_format::Codec::Opus(
+        wire::OpusParameters::default(),
+    ))
+}
+
+fn profiles() -> ProfileTable {
+    let profile = |id, direction, payload_type, format| RtpProfile {
+        id,
+        direction,
+        format,
+        payload_type,
+        rtx_payload_type: None,
+        header_extensions: vec![wire::RtpHeaderExtensionParameters {
+            uri: "urn:ietf:params:rtp-hdrext:sdes:mid".into(),
+            id: 3,
+        }],
+        extension_form: ExtensionForm::OneByte,
+        rtcp_mode: wire::RtcpMode::ReducedSize,
+        feedback: vec![CCFB.into()],
+    };
+    let bytes = || PayloadFormat::ByteRecord {
+        clock_rate: wire::validation::BYTE_RECORD_CLOCK_RATE,
+    };
+    ProfileTable::new(vec![
+        profile(1, Direction::ClientToEdge, 120, bytes()),
+        profile(2, Direction::EdgeToClient, 122, bytes()),
+        profile(
+            3,
+            Direction::EdgeToClient,
+            111,
+            PayloadFormat::Media { codec: codec() },
+        ),
+        profile(
+            4,
+            Direction::ClientToEdge,
+            111,
+            PayloadFormat::Media { codec: codec() },
+        ),
+    ])
+    .unwrap()
+}
+
+fn agent() -> Agent {
+    let mut agent = Agent::with_request_namespace(
+        AgentConfig {
+            endpoint: "https://edge.example".into(),
+            token: "token".into(),
+            retry: Default::default(),
+            log_level: Default::default(),
+        },
+        [4; 16],
+    )
+    .unwrap();
+    agent.command(AgentCommand::Join(ROOM.into())).unwrap();
+    agent
+}
+
+fn control(generation: u64) -> LiteControl {
+    let mut control = LiteControl::default();
+    control
+        .connect(generation, BUDGET, NonZeroU64::new(1), NOW)
+        .unwrap();
+    control
+}
+
+#[test]
+fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
+    let mut agent = agent();
+    let declare = || ResourceCommand::DeclareDataPublication {
+        spec: TrackSpec::Data {
+            track_id: "dict".into(),
+            delivery: TopicMode::Ordered,
+        },
+        capture_clock: None,
+        record_dd: false,
+    };
+    let ResourceResult::Owned { owner } = agent.resource(declare()).unwrap() else {
+        panic!("expected data publication")
+    };
+    let profiles = profiles();
+    let mut control = control(1);
+    let [BindingChange::Prepare(target)]: [BindingChange; 1] = agent
+        .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+        .unwrap()
+        .try_into()
+        .unwrap()
+    else {
+        panic!("expected cold preparation")
+    };
+    assert_eq!(target.direction(), Direction::ClientToEdge);
+    assert_eq!(target.profile_id(), 1);
+    assert!(control.poll(NOW).unwrap().is_none());
+    let instance = wire::LiteRtpInstance {
+        mid: "data".into(),
+        primary: 10,
+        repair: None,
+        cname: "sdk".into(),
+    };
+    control
+        .binding_prepared(&target, instance.clone(), NOW)
+        .unwrap();
+    let offered = control.poll(NOW).unwrap().unwrap();
+    let cold = datagram::decode_lite_media_intent(&offered.payload, BUDGET).unwrap();
+    assert_eq!(cold.instance, Some(instance.clone()));
+    let Some(Action::Publication(publish)) = cold.intent.and_then(|intent| intent.action) else {
+        panic!("expected publication")
+    };
+    assert_eq!(publish.name, "dict");
+    assert_eq!(
+        publish.data_delivery,
+        Some(wire::DataDelivery::Ordered.into())
+    );
+    assert!(publish.binding_id.is_none());
+
+    agent.resource(ResourceCommand::Release { owner }).unwrap();
+    agent.resource(declare()).unwrap();
+    let [
+        BindingChange::Retire {
+            generation: 1,
+            resource,
+        },
+        BindingChange::Prepare(replacement),
+    ]: [BindingChange; 2] = agent
+        .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+        .unwrap()
+        .try_into()
+        .unwrap()
+    else {
+        panic!("replacement must not inherit the prepared binding")
+    };
+    assert_eq!(resource, target.resource());
+    assert_eq!(target.target(), replacement.target());
+    assert_ne!(resource, replacement.resource());
+    assert!(control.binding_prepared(&target, instance, NOW).is_err());
+    let retire = control.poll(NOW).unwrap().unwrap();
+    let retire = datagram::decode_intent(&retire.payload, BUDGET).unwrap();
+    assert_eq!((retire.resource, retire.revision), (resource, 2));
+    assert!(matches!(retire.action, Some(Action::Retire(_))));
+    control.connect(2, BUDGET, NonZeroU64::new(1), NOW).unwrap();
+    let [BindingChange::Prepare(reconnected)]: [BindingChange; 1] = agent
+        .reconcile_lite(&mut control, 2, ROOM, "me", &profiles, NOW)
+        .unwrap()
+        .try_into()
+        .unwrap()
+    else {
+        panic!("reconnect must prepare fresh physical work")
+    };
+    assert_ne!(reconnected.resource(), replacement.resource());
+    assert_eq!(reconnected.generation(), 2);
+    assert!(
+        agent
+            .lite_targets("predecessor", "me", &profiles, &control)
+            .is_empty()
+    );
+}
+
+#[test]
+fn settings_wait_for_exact_live_binding_and_revocation_fences_it() {
+    let profiles = profiles();
+    let mut agent = agent();
+    let mut control = control(1);
+    let desire = |revision, active| {
+        AgentCommand::ReplaceDesired(DesiredState {
+            revision,
+            connected: true,
+            publications: vec![PublicationIntent {
+                slot: "mic".into(),
+                kind: MediaKind::Audio,
+                track_id: "voice".into(),
+                active,
+            }],
+            ..Default::default()
+        })
+    };
+    agent.command(desire(2, true)).unwrap();
+    let [BindingChange::Prepare(preparation)]: [BindingChange; 1] = agent
+        .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+        .unwrap()
+        .try_into()
+        .unwrap()
+    else {
+        panic!("expected cold preparation")
+    };
+    let resource = preparation.resource();
+    control
+        .binding_prepared(
+            &preparation,
+            wire::LiteRtpInstance {
+                mid: "mic".into(),
+                primary: 10,
+                repair: None,
+                cname: "sdk".into(),
+            },
+            NOW,
+        )
+        .unwrap();
+    control.poll(NOW).unwrap().unwrap();
+    agent.command(desire(3, false)).unwrap();
+    assert!(
+        agent
+            .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(control.poll(NOW).unwrap().is_none());
+    let answer = |revision, version, outcome| {
+        datagram::encode_result(
+            &wire::ControlResult {
+                resource,
+                revision,
+                version,
+                outcome: Some(outcome),
+            },
+            BUDGET,
+        )
+        .unwrap()
+    };
+    let live = answer(
+        1,
+        1,
+        wire::control_result::Outcome::Live(wire::ControlLive {
+            publication_id: "pub_voice".into(),
+            binding_id: 17,
+        }),
+    );
+    assert!(control.receive(1, &live, NOW).is_some());
+    assert!(
+        agent
+            .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+            .unwrap()
+            .is_empty()
+    );
+    let warm =
+        datagram::decode_intent(&control.poll(NOW).unwrap().unwrap().payload, BUDGET).unwrap();
+    assert_eq!((warm.resource, warm.revision), (resource, 2));
+    let Some(Action::Publication(publish)) = warm.action else {
+        panic!("expected warm publication")
+    };
+    assert_eq!(publish.binding_id, Some(17));
+    assert_eq!(publish.settings.unwrap().enabled, Some(false));
+    let gone = answer(
+        2,
+        2,
+        wire::control_result::Outcome::Failure(wire::Failure {
+            code: wire::FailureCode::ResourceGone.into(),
+            diagnostic: String::new(),
+        }),
+    );
+    assert!(control.receive(1, &gone, NOW).is_some());
+    assert_eq!(
+        agent
+            .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+            .unwrap(),
+        vec![BindingChange::Retire {
+            generation: 1,
+            resource
+        }]
+    );
+    assert!(
+        agent
+            .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
+    let profiles = profiles();
+    let mut agent = agent();
+    let mut control = control(1);
+    agent
+        .command(AgentCommand::ReplaceDesired(DesiredState {
+            revision: 2,
+            connected: true,
+            audio: AudioSubscription {
+                pinned: vec!["pub_voice".into()],
+                ..Default::default()
+            },
+            rtp_sources: vec![RtpSource::new("pub_voice".into(), ROOM.into(), codec())],
+            topics: crate::TopicRegistrations {
+                publishers: Vec::new(),
+                subscribers: vec![TopicSubscriber {
+                    room: ROOM.into(),
+                    participant_id: "writer".into(),
+                    topic: "dict".into(),
+                    mode: TopicMode::Lossy,
+                }],
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(agent.lite_catalog_rooms(), BTreeSet::from([ROOM]));
+    let [voice]: [LiteTarget; 1] = agent
+        .lite_targets(ROOM, "me", &profiles, &control)
+        .try_into()
+        .unwrap();
+    assert_eq!(voice.profile_id(), 3);
+    assert_eq!(voice.direction(), Direction::EdgeToClient);
+    control.open_catalog(ROOM, NOW).unwrap();
+    let request =
+        datagram::decode_catalog_request(&control.poll(NOW).unwrap().unwrap().payload, BUDGET)
+            .unwrap();
+    let row = wire::ControlCatalogRecord {
+        value: Some(Value::Track(wire::Track {
+            publication_id: "pub_dict".into(),
+            participant_id: "writer".into(),
+            room_id: ROOM.into(),
+            track_id: "dict".into(),
+            kind: Some(Kind::Data(wire::DataTrack {
+                delivery: wire::DataDelivery::Lossy.into(),
+                byte_record: true,
+                ..Default::default()
+            })),
+        })),
+    };
+    let complete = datagram::encode_catalog_result(
+        &wire::ControlCatalogResult {
+            query: request.query,
+            request: request.request,
+            outcome: Some(Outcome::Page(wire::ControlCatalogPage {
+                room: ROOM.into(),
+                view_revision: 1,
+                records: vec![row],
+                progress: Some(Progress::Complete(Complete {})),
+            })),
+        },
+        BUDGET,
+    )
+    .unwrap();
+    assert!(control.receive(1, &complete, NOW).is_some());
+    let [_, subscribed]: [LiteTarget; 2] = agent
+        .lite_targets(ROOM, "me", &profiles, &control)
+        .try_into()
+        .unwrap();
+    let Some(Action::Subscription(subscribe)) = subscribed.intent(8, 2, Some(8)).action else {
+        panic!("expected subscription")
+    };
+    assert_eq!(subscribe.profile_id, 2);
+    assert_eq!(subscribe.publication_id, "pub_dict");
+    assert_eq!(subscribe.binding_id, Some(8));
+    assert_eq!(subscribed.receive_mode, Some(TopicMode::Lossy));
+
+    control.connect(2, BUDGET, NonZeroU64::new(1), NOW).unwrap();
+    assert!(control.catalog(ROOM).is_some_and(|view| view.stale));
+    assert_eq!(agent.lite_targets(ROOM, "me", &profiles, &control).len(), 2);
+    control
+        .set_catalog_scope(2, NonZeroU64::new(2), NOW)
+        .unwrap();
+    assert_eq!(
+        agent.lite_targets(ROOM, "me", &profiles, &control),
+        vec![voice]
+    );
+}
