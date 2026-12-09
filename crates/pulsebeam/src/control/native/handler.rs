@@ -99,6 +99,14 @@ impl StateProtocolHandler {
             return Ok(false);
         };
         let budget = datagram::MAX_CONTROL_BYTES;
+        if let Ok(request) = datagram::decode_ownership_request(bytes, budget) {
+            let result = wire::ControlOwnershipResult {
+                request: request.request,
+                successor: self.model.current_successor_receipt(unix_now).cloned(),
+            };
+            return Ok(datagram::encode_ownership_result(&result, budget)
+                .is_ok_and(|bytes| self.output_lite_payload(result.request, bytes)));
+        }
         let (intent, instance) =
             if let Ok(value) = datagram::decode_lite_media_intent(bytes, budget) {
                 let Some(intent) = value.intent else {
@@ -146,10 +154,14 @@ impl StateProtocolHandler {
         let Ok(bytes) = datagram::encode_result(&result, datagram::MAX_CONTROL_BYTES) else {
             return false;
         };
+        self.output_lite_payload(result.version, bytes)
+    }
+
+    fn output_lite_payload(&self, sequence: u64, bytes: Vec<u8>) -> bool {
         let now = Instant::now();
         self.handoff
             .output(crate::participant::signaling::SignalingOutput {
-                sequence: result.version,
+                sequence,
                 cid: crate::media::ChannelId::from_value(0),
                 bytes,
                 deadline: now

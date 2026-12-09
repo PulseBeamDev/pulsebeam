@@ -221,10 +221,7 @@ fn validate_confirmed(
                 || session.diagnostic.len() > 256
                 || session.closed.is_none() && !session.diagnostic.is_empty()
                 || session.successor_receipt.as_ref().is_some_and(|receipt| {
-                    session.closed.is_some()
-                        || receipt.expires_at_unix_seconds == 0
-                        || receipt.proof.is_empty()
-                        || receipt.proof.len() > MAX_SUCCESSOR_RECEIPT_BYTES
+                    session.closed.is_some() || !valid_successor_receipt(receipt)
                 })
             {
                 return Err(ValidationError::Confirmed);
@@ -233,6 +230,11 @@ fn validate_confirmed(
         }
         _ => Err(ValidationError::Confirmed),
     }
+}
+
+pub(super) fn valid_successor_receipt(receipt: &SuccessorReceipt) -> bool {
+    receipt.expires_at_unix_seconds != 0
+        && (1..=MAX_SUCCESSOR_RECEIPT_BYTES).contains(&receipt.proof.len())
 }
 
 pub fn validate_spec(spec: &ResourceSpec) -> Result {

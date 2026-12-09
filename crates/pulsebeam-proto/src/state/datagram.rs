@@ -13,10 +13,13 @@ use prost::Message;
 use crate::catalog::MAX_CATALOG_CURSOR_BYTES;
 
 use super::{
-    ControlCatalogRequest, ControlCatalogResult, ControlIntent, ControlResult, Failure,
-    FailureCode, LiteMediaIntent, ResourceSettings, control_catalog_page, control_catalog_record,
-    control_catalog_result, control_intent, control_result, resource_settings,
-    validation::{is_application_name, validate_participant, validate_track},
+    ControlCatalogRequest, ControlCatalogResult, ControlIntent, ControlOwnershipRequest,
+    ControlOwnershipResult, ControlResult, Failure, FailureCode, LiteMediaIntent, ResourceSettings,
+    control_catalog_page, control_catalog_record, control_catalog_result, control_intent,
+    control_result, resource_settings,
+    validation::{
+        is_application_name, valid_successor_receipt, validate_participant, validate_track,
+    },
 };
 
 pub const MAX_CONTROL_BYTES: usize = 1024;
@@ -85,6 +88,46 @@ pub fn decode_catalog_result(
     max_rtp_payload: usize,
 ) -> Result<ControlCatalogResult, Error> {
     decode(payload, max_rtp_payload, valid_catalog_result)
+}
+
+pub fn encode_ownership_request(
+    request: &ControlOwnershipRequest,
+    max_rtp_payload: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(request, max_rtp_payload, |request| request.request != 0)
+}
+
+pub fn decode_ownership_request(
+    payload: &[u8],
+    max_rtp_payload: usize,
+) -> Result<ControlOwnershipRequest, Error> {
+    decode(
+        payload,
+        max_rtp_payload,
+        |request: &ControlOwnershipRequest| request.request != 0,
+    )
+}
+
+pub fn encode_ownership_result(
+    result: &ControlOwnershipResult,
+    max_rtp_payload: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(result, max_rtp_payload, valid_ownership_result)
+}
+
+pub fn decode_ownership_result(
+    payload: &[u8],
+    max_rtp_payload: usize,
+) -> Result<ControlOwnershipResult, Error> {
+    decode(payload, max_rtp_payload, valid_ownership_result)
+}
+
+fn valid_ownership_result(result: &ControlOwnershipResult) -> bool {
+    result.request != 0
+        && result
+            .successor
+            .as_ref()
+            .is_none_or(valid_successor_receipt)
 }
 
 fn check_size(len: usize, max_rtp_payload: usize) -> Result<(), Error> {
@@ -574,6 +617,46 @@ mod tests {
         cold.instance.as_mut().unwrap().repair = Some(42);
         assert_eq!(
             encode_lite_media_intent(&cold, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+    }
+
+    #[test]
+    fn ownership_proof_is_bounded_and_directional() {
+        let request = ControlOwnershipRequest { request: 5 };
+        let request_wire = encode_ownership_request(&request, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_ownership_request(&request_wire, MAX_CONTROL_BYTES),
+            Ok(request)
+        );
+        assert!(decode_intent(&request_wire, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_ownership_result(&request_wire, MAX_CONTROL_BYTES).is_err());
+        let mut result = ControlOwnershipResult {
+            request: 5,
+            successor: None,
+        };
+        let empty = encode_ownership_result(&result, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_ownership_result(&empty, MAX_CONTROL_BYTES),
+            Ok(result.clone())
+        );
+        assert!(decode_ownership_request(&empty, MAX_CONTROL_BYTES).is_err());
+        result.successor = Some(crate::state::SuccessorReceipt {
+            proof: vec![1; crate::state::MAX_SUCCESSOR_RECEIPT_BYTES],
+            expires_at_unix_seconds: u64::MAX,
+        });
+        let proof = encode_ownership_result(&result, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_ownership_result(&proof, proof.len()),
+            Ok(result.clone())
+        );
+        assert_eq!(
+            decode_ownership_result(&proof, proof.len() - 1),
+            Err(Error::FrameSize)
+        );
+        result.successor.as_mut().unwrap().proof.push(2);
+        assert_eq!(
+            encode_ownership_result(&result, MAX_CONTROL_BYTES),
             Err(Error::Structure)
         );
     }

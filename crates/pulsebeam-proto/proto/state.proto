@@ -1001,6 +1001,17 @@ message LiteRtpInstance {
   string cname = 4;
 }
 
+// Request the current HTTPS ownership successor proof. This is not a media
+// receipt. Retry with the same correlation ID; the proof itself can rotate.
+message ControlOwnershipRequest {
+  uint64 request = 18;
+}
+
+message ControlOwnershipResult {
+  uint64 request = 19;
+  SuccessorReceipt successor = 20; // Absent when the edge has no current proof.
+}
+
 // The exact query and request IDs are nonzero and connection-local. Each page
 // uses a fresh request ID; retransmitting that request uses the same ID.
 // Catalog tags are disjoint from the standalone resource messages.

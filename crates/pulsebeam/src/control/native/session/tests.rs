@@ -378,6 +378,11 @@ fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
     let state = session.session_state().unwrap();
     assert_eq!(state.authorization.as_ref().unwrap().revision, 1);
     assert_eq!(state.successor_receipt, Some(receipt(2, 460)));
+    assert_eq!(
+        session.current_successor_receipt(459),
+        Some(&receipt(2, 460))
+    );
+    assert!(session.current_successor_receipt(460).is_none());
     session
         .authorization(1200, 2, ResourcePermissions::RoomBound)
         .unwrap();
@@ -389,6 +394,7 @@ fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
         .close(wire::CloseReason::ParticipantReplaced)
         .unwrap();
     assert!(session.session_state().unwrap().successor_receipt.is_none());
+    assert!(session.current_successor_receipt(459).is_none());
     assert!(matches!(
         session.successor_receipt(receipt(3, 520)),
         Err(OutputError::InvalidObservation)

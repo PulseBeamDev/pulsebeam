@@ -679,6 +679,19 @@ impl NativeSession {
         }
     }
 
+    pub(crate) fn current_successor_receipt(
+        &self,
+        unix_now: u64,
+    ) -> Option<&wire::SuccessorReceipt> {
+        if !self.authorization_current(unix_now) {
+            return None;
+        }
+        self.session_state()?
+            .successor_receipt
+            .as_ref()
+            .filter(|receipt| unix_now < receipt.expires_at_unix_seconds)
+    }
+
     pub(crate) fn successor_receipt(
         &mut self,
         receipt: wire::SuccessorReceipt,
