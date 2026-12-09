@@ -3,21 +3,23 @@
     reason = "RTP sequence cycles retain their low bits and signed RTCP loss is clamped before narrowing"
 )]
 
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
+use std::time::{Duration, Instant};
+
+use pulsebeam_core::{
+    packet::GenericNack,
+    rtp_serial::{
+        extend_u16,
+        nack::{NackSchedule, Timing},
+    },
 };
 
-const REORDER_WINDOW: usize = 256;
-const NACK_DELAY: Duration = Duration::from_millis(10);
-const NACK_INTERVAL: Duration = Duration::from_millis(50);
+const REORDER_WINDOW: usize = NackSchedule::WINDOW;
+const NACK_TIMING: Timing = Timing {
+    reorder: Duration::from_millis(10),
+    retry: Duration::from_millis(50),
+    attempts: 5,
+};
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
-
-struct Missing {
-    sequence: u64,
-    next: Instant,
-    attempts: u8,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ReceptionCounts {
@@ -66,8 +68,7 @@ pub(crate) struct ReceiveStream {
     highest: u64,
     seen: [u64; REORDER_WINDOW],
     received: u64,
-    missing: VecDeque<Missing>,
-    nack: bool,
+    missing: Option<NackSchedule>,
     clock_rate: u32,
     previous_arrival: Option<(Instant, u32)>,
     jitter_q4: u64,
@@ -78,7 +79,11 @@ pub(crate) struct ReceiveStream {
 
 impl ReceiveStream {
     pub(crate) fn missing_bytes(nack: bool) -> Option<usize> {
-        std::mem::size_of::<Missing>().checked_mul(if nack { REORDER_WINDOW } else { 0 })
+        if nack {
+            NackSchedule::storage_bytes()
+        } else {
+            Some(0)
+        }
     }
 
     pub(crate) fn new(clock_rate: u32, nack: bool) -> Self {
@@ -87,8 +92,7 @@ impl ReceiveStream {
             highest: 0,
             seen: [u64::MAX; REORDER_WINDOW],
             received: 0,
-            missing: VecDeque::with_capacity(if nack { REORDER_WINDOW } else { 0 }),
-            nack,
+            missing: nack.then(|| NackSchedule::new(NACK_TIMING)),
             clock_rate,
             previous_arrival: None,
             jitter_q4: 0,
@@ -106,9 +110,7 @@ impl ReceiveStream {
         repair: bool,
     ) -> bool {
         let extended = if self.base.is_some() {
-            let delta =
-                i16::from_be_bytes(sequence.wrapping_sub(self.highest as u16).to_be_bytes());
-            let Some(extended) = self.highest.checked_add_signed(i64::from(delta)) else {
+            let Ok(extended) = extend_u16(sequence, self.highest) else {
                 return false;
             };
             extended
@@ -125,25 +127,8 @@ impl ReceiveStream {
         if let Some(slot) = self.seen.get_mut(index) {
             *slot = extended;
         }
-        self.missing.retain(|missing| {
-            missing.sequence != extended
-                && extended.saturating_sub(missing.sequence) < REORDER_WINDOW as u64
-        });
-        if self.base.is_some() && extended > self.highest && self.nack {
-            let first = self
-                .highest
-                .saturating_add(1)
-                .max(extended.saturating_sub(REORDER_WINDOW.saturating_sub(1) as u64));
-            for sequence in first..extended {
-                if self.missing.len() == REORDER_WINDOW {
-                    self.missing.pop_front();
-                }
-                self.missing.push_back(Missing {
-                    sequence,
-                    next: arrival.checked_add(NACK_DELAY).unwrap_or(arrival),
-                    attempts: 0,
-                });
-            }
+        if let Some(missing) = &mut self.missing {
+            missing.observe(self.base.map(|_| self.highest), extended, arrival, None);
         }
         if !repair && (self.base.is_none() || extended > self.highest) {
             if let Some((previous, previous_timestamp)) = self.previous_arrival {
@@ -183,7 +168,7 @@ impl ReceiveStream {
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.missing
             .iter()
-            .map(|missing| missing.next)
+            .filter_map(NackSchedule::next_deadline)
             .chain(self.next_report)
             .min()
     }
@@ -194,23 +179,8 @@ impl ReceiveStream {
         receiver_ssrc: u32,
         source_ssrc: u32,
     ) -> Option<Vec<u8>> {
-        if let Some(index) = self.missing.iter().position(|missing| missing.next <= now) {
-            let missing = self.missing.get_mut(index)?;
-            let sequence = missing.sequence as u16;
-            missing.attempts = missing.attempts.saturating_add(1);
-            missing.next = now.checked_add(NACK_INTERVAL).unwrap_or(now);
-            if missing.attempts >= 5 {
-                self.missing.remove(index);
-            }
-            return Some(
-                pulsebeam_core::packet::GenericNack::encode(
-                    receiver_ssrc,
-                    source_ssrc,
-                    sequence,
-                    0,
-                )
-                .to_vec(),
-            );
+        if let Some((id, lost)) = self.missing.as_mut().and_then(|missing| missing.poll(now)) {
+            return Some(GenericNack::encode(receiver_ssrc, source_ssrc, id, lost).to_vec());
         }
         let report = self.take_report(now)?;
         let mut packet = vec![0x81, 201, 0, 7];
@@ -318,30 +288,21 @@ mod tests {
         let mut stream = ReceiveStream::new(48_000, true);
         assert!(stream.accept(1, 0, now, false));
         assert!(stream.accept(20_000, 0, now, false));
-        assert_eq!(stream.missing.len(), REORDER_WINDOW - 1);
-        assert_eq!(stream.missing.capacity(), REORDER_WINDOW);
-        assert_eq!(
-            ReceiveStream::missing_bytes(true).unwrap(),
-            stream
-                .missing
-                .capacity()
-                .checked_mul(std::mem::size_of::<Missing>())
-                .unwrap()
-        );
         let mut plain = ReceiveStream::new(48_000, false);
         assert!(plain.accept(1, 0, now, false));
         assert!(plain.accept(20_000, 0, now, false));
-        assert_eq!(plain.missing.capacity(), 0);
+        assert!(plain.missing.is_none());
         assert_eq!(ReceiveStream::missing_bytes(false), Some(0));
-        assert_eq!(stream.missing.front().unwrap().sequence, 19_745);
         assert!(!stream.accept(1, 0, now, false));
-        for retry in 0..5 {
-            let time = now + NACK_DELAY + NACK_INTERVAL * retry;
-            for _ in 1..REORDER_WINDOW {
-                assert!(stream.poll_control(time, 9, 7).is_some());
+        for retry in 0..NACK_TIMING.attempts {
+            let time = now + NACK_TIMING.reorder + NACK_TIMING.retry * u32::from(retry);
+            let mut requested = Vec::new();
+            while let Some(nack) = stream.poll_control(time, 9, 7) {
+                let packet = RtcpCompound::parse(&nack).unwrap().next().unwrap().unwrap();
+                requested.extend(packet.nack().unwrap().unwrap().sequences());
             }
+            assert_eq!(requested, (19_745..20_000).collect::<Vec<_>>());
         }
-        assert!(stream.missing.is_empty());
         assert!(
             stream
                 .poll_control(now + Duration::from_millis(500), 9, 7)

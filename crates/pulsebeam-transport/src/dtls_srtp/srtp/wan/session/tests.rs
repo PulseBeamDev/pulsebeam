@@ -412,6 +412,8 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
 
 #[test]
 fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
+    use pulsebeam_core::rtp_serial::nack::{NackSchedule, Timing};
+
     use crate::dtls_srtp::wan::{
         Direction,
         handoff::{Dropped, Submission},
@@ -472,6 +474,13 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         },
     );
     let original = |sequence| [0x80, 0xe6, 0x80, sequence, 1, 2, 3, 4, 5, 6, 7, 8, sequence];
+    let reorder = Duration::from_millis(10);
+    let mut holes = NackSchedule::new(Timing {
+        reorder,
+        retry: Duration::from_millis(15),
+        attempts: 3,
+    });
+    let mut highest = None;
     for sequence in [0_u8, 1, 2] {
         let position = spec.start + u64::from(sequence);
         let prepared = client
@@ -483,6 +492,8 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
                     let received = server.open_media(now, binding(false), bytes).unwrap();
                     assert!(!received.repaired);
                     assert_eq!(received.position, position);
+                    holes.observe(highest, received.position, now, Some(spec.expires));
+                    highest = Some(received.position);
                 }
                 SocketOutcome::Accepted { bytes: bytes.len() }
             }),
@@ -490,7 +501,9 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         ));
     }
 
-    let at = now + Duration::from_millis(10);
+    assert_eq!(holes.poll(now), None);
+    let at = now + reorder;
+    let pair = holes.poll(at).unwrap();
     let mut nack = Vec::new();
     let mut capture = |_, bytes: &[u8]| {
         nack.extend_from_slice(bytes);
@@ -502,7 +515,7 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
     ));
     assert!(
         server
-            .send_nack(at, primary_rx, (0x8001, 0), &mut capture)
+            .send_nack(at, primary_rx, pair, &mut capture)
             .unwrap()
     );
     assert_eq!(nack.get(0..2), Some([0x81, 205].as_slice()));
@@ -543,6 +556,8 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
     assert_eq!(repaired.window, primary_rx);
     assert_eq!(repaired.position, request.position);
     assert_eq!(repaired.plaintext, original(1));
+    holes.observe(highest, repaired.position, at, Some(spec.expires));
+    assert_eq!(holes.next_deadline(), None);
 
     let expires = at + Duration::from_millis(1);
     let expired = client
