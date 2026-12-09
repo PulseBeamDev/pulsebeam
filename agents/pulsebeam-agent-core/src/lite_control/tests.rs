@@ -29,6 +29,7 @@ fn intent(resource: u64, revision: u64) -> ControlIntent {
         resource,
         revision,
         action: Some(Action::Publication(ControlPublication {
+            data_delivery: None,
             name: "log".into(),
             profile_id: 1,
             settings: Some(ResourceSettings {
