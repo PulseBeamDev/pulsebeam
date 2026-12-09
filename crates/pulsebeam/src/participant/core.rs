@@ -774,12 +774,20 @@ impl Connection {
         }
     }
 
+    fn update_downstream_allocations(&mut self, now: Instant) -> bool {
+        let receivers = &self.native_receivers;
+        self.downstream.update_allocations(now, |mid, publication| {
+            receivers.video_source(mid, publication)
+        })
+    }
+
     fn poll_slow(&mut self, now: Instant, events: &mut impl ParticipantSink) {
         // Measure before allocating: the monitors produce this tick's numbers,
         // and running the allocator first would decide against last tick's.
         self.upstream.poll_slow(now);
         self.native_rtp.poll_stats(&mut self.upstream, now);
-        let assignments_changed = self.downstream.poll_slow(now, events);
+        let assignments_changed = self.update_downstream_allocations(now);
+        self.downstream.reconcile_routes(now, events);
         self.transport
             .set_desired_bitrate(self.downstream.desired_bitrate());
         if assignments_changed {
@@ -962,7 +970,7 @@ impl Connection {
             }
 
             if self.downstream.dirty_allocation {
-                let assignments_changed = self.downstream.update_allocations(now);
+                let assignments_changed = self.update_downstream_allocations(now);
                 self.transport
                     .set_desired_bitrate(self.downstream.desired_bitrate());
                 self.downstream.reconcile_routes(now, events);

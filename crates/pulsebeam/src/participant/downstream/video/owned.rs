@@ -28,7 +28,7 @@ impl VideoAllocator {
     pub(crate) fn configure_owned_slot(
         &mut self,
         mid: Mid,
-        source: PublicationKey,
+        source: &Track,
         options: &VideoPolicy,
         active: bool,
     ) {
@@ -42,18 +42,13 @@ impl VideoAllocator {
         let previous_ceiling = slot.height_ceiling;
         slot.height_ceiling = options.height_ceiling;
         let intent = Intent {
-            publication_id: source,
+            publication_id: source.id(),
             target_height: options.height_ceiling.unwrap_or(u32::MAX),
             min_height: options.minimum_height,
             min_fps: options.minimum_fps,
             priority: options.priority,
         };
-        Self::configure_slot(
-            &self.tracks,
-            &self.track_handles,
-            slot,
-            active.then_some(&intent),
-        );
+        Self::configure_slot(Some(source), slot, active.then_some(&intent));
         // Allocation must enforce a new ceiling before another packet can flow.
         if active
             && previous_ceiling != slot.height_ceiling

@@ -266,12 +266,16 @@ impl Downstream {
         self.dirty_allocation = true;
     }
 
-    pub fn update_allocations(&mut self, now: Instant) -> bool {
+    pub fn update_allocations<'a>(
+        &mut self,
+        now: Instant,
+        owned_source: impl Fn(Mid, PublicationKey) -> Option<&'a Track>,
+    ) -> bool {
         self.available_bandwidth.tick(now);
         self.dirty_allocation = false;
-        let (desired, assignments_changed, _) = self
-            .video
-            .update_allocations(now, self.available_bandwidth.current());
+        let (desired, assignments_changed, _) =
+            self.video
+                .update_allocations(now, self.available_bandwidth.current(), owned_source);
         self.last_desired = desired;
         assignments_changed
     }
@@ -283,13 +287,6 @@ impl Downstream {
     pub(crate) fn reconcile_routes(&mut self, now: Instant, events: &mut impl ParticipantSink) {
         self.video
             .poll_slow(now, self.available_bandwidth.current(), events);
-    }
-
-    pub(crate) fn poll_slow(&mut self, now: Instant, events: &mut impl ParticipantSink) -> bool {
-        let assignments_changed = self.update_allocations(now);
-        self.video
-            .poll_slow(now, self.available_bandwidth.current(), events);
-        assignments_changed
     }
 
     #[cfg(test)]

@@ -239,9 +239,12 @@ impl VideoAllocator {
         else {
             return;
         };
+        let track = self
+            .track_handles
+            .get(&publication_id)
+            .and_then(|key| self.tracks.get(*key));
         Self::configure_slot(
-            &self.tracks,
-            &self.track_handles,
+            track,
             slot,
             Some(&Intent {
                 publication_id,
@@ -262,39 +265,33 @@ impl VideoAllocator {
             if slot.media_index.is_none() {
                 continue;
             }
-            if let Some(intent) = intents.get(&slot.mid) {
-                Self::configure_slot(tracks, track_handles, slot, Some(intent));
-            } else {
-                Self::configure_slot(tracks, track_handles, slot, None);
-            }
+            let intent = intents.get(&slot.mid);
+            let track = intent
+                .and_then(|intent| track_handles.get(&intent.publication_id))
+                .and_then(|key| tracks.get(*key));
+            Self::configure_slot(track, slot, intent);
         }
     }
 
     /// Routes this slot to the given track at the specified QoS, or stops
     /// routing if no track is requested or target and both minimums are zero.
     fn configure_slot(
-        tracks: &SecondaryMap<TrackHandle, Track>,
-        track_handles: &HashMap<PublicationKey, TrackHandle>,
+        track: Option<&Track>,
         slot: &mut Slot,
         intent: Option<&Intent>,
     ) -> Option<()> {
         let previous_assignment = slot.assignment;
         let resume_gate = slot.resume_gate;
-        slot.assignment = intent
-            .map(|request| request.publication_id)
-            .filter(|publication_id| track_handles.contains_key(publication_id));
+        let track = track
+            .filter(|track| intent.is_some_and(|request| request.publication_id == track.id()));
+        slot.assignment = track.map(Track::id);
         if let Some(intent) = intent
             && (intent.target_height.max(intent.min_height) > 0 || intent.min_fps > 0)
         {
             let publication_id = &intent.publication_id;
-            let Some(&track_handle) = track_handles.get(publication_id) else {
+            let Some(track_state) = track else {
                 plog_warn!(slot.ctx, publication_id=%publication_id, media_index=?slot.media_index, "configure_slot: requested track missing");
                 slot.max_height = 0;
-                slot.stop();
-                return None;
-            };
-            let Some(track_state) = tracks.get(track_handle) else {
-                debug_assert!(false, "track index must resolve to catalog");
                 slot.stop();
                 return None;
             };
@@ -414,10 +411,11 @@ impl VideoAllocator {
     ///
     /// Only the allocator knows this; it cannot be recovered from a bitrate
     /// afterwards, which is why it is reported rather than inferred.
-    pub fn update_allocations(
+    pub fn update_allocations<'a>(
         &mut self,
         now: Instant,
         available_bandwidth: Bitrate,
+        owned_source: impl Fn(Mid, PublicationKey) -> Option<&'a Track>,
     ) -> (Bitrate, bool, Option<Bitrate>) {
         let available_bandwidth = available_bandwidth.max(MIN_ESTIMATE).min(MAX_BANDWIDTH);
         // 1. Prepare the input views
@@ -426,8 +424,12 @@ impl VideoAllocator {
             .iter()
             .filter_map(|(key, s)| {
                 let current = s.target()?;
-                let track_handle = *self.track_handles.get(&current.meta.id)?;
-                let track = self.tracks.get(track_handle)?;
+                let publication = current.meta.id;
+                let track = if s.media_index.is_none() {
+                    owned_source(s.mid, publication)?
+                } else {
+                    self.tracks.get(*self.track_handles.get(&publication)?)?
+                };
                 Some(SlotView {
                     key,
                     mid: s.mid,
@@ -454,7 +456,7 @@ impl VideoAllocator {
         self.fairness.order(&mut views, now);
 
         // Freeze one coherent measurement input for allocation and demand.
-        let states = self.snapshot_states(now);
+        let states = self.snapshot_states(now, &views);
         let engine = AllocationEngine::new(&views, &states);
         let mut resume_gates: SecondaryMap<_, _> = self
             .slots
@@ -914,10 +916,13 @@ impl VideoAllocator {
             .and_then(|key| self.tracks.get(*key))
     }
 
-    fn snapshot_states(&self, now: Instant) -> LayerStates {
+    fn snapshot_states(&self, now: Instant, views: &[SlotView<'_>]) -> LayerStates {
         let mut states = LayerStates::new();
-        for track in self.tracks.values() {
-            states.extend(track_states(track, now));
+        let mut seen = HashSet::with_capacity(views.len());
+        for view in views {
+            if seen.insert(view.track.id()) {
+                states.extend(track_states(view.track, now));
+            }
         }
         #[cfg(test)]
         states.extend(
@@ -2987,7 +2992,7 @@ mod assignment_tests {
         let slot = allocator.slots.values().next().unwrap();
         assert_eq!(slot.target().unwrap().quality, LayerQuality::Low);
         assert!(!slot.paused);
-        allocator.update_allocations(Instant::now(), Bitrate::mbps(5));
+        allocator.update_allocations(Instant::now(), Bitrate::mbps(5), |_, _| None);
         assert_eq!(
             allocator
                 .slots
@@ -3002,7 +3007,7 @@ mod assignment_tests {
 
         intents.get_mut(&Mid::from("s0")).unwrap().min_height = 1080;
         allocator.configure(&intents);
-        allocator.update_allocations(Instant::now(), Bitrate::mbps(5));
+        allocator.update_allocations(Instant::now(), Bitrate::mbps(5), |_, _| None);
         let slot = allocator.slots.values().next().unwrap();
         assert!(!slot.paused);
         assert_eq!(slot.target().unwrap().quality, LayerQuality::High);
@@ -3011,7 +3016,7 @@ mod assignment_tests {
         intent.min_height = 0;
         intent.min_fps = 15;
         allocator.configure(&intents);
-        allocator.update_allocations(Instant::now(), Bitrate::mbps(5));
+        allocator.update_allocations(Instant::now(), Bitrate::mbps(5), |_, _| None);
         assert!(!allocator.slots.values().next().unwrap().paused);
     }
 
@@ -3417,14 +3422,34 @@ mod assignment_tests {
     }
 
     #[test]
-    fn allocator_returns_positive_desired_bitrate() {
+    fn owned_video_allocates_without_a_receiving_track_handle() {
         let mut allocator = setup_allocator();
-        let tracks = add_tracks(&mut allocator, 1);
-        add_slots(&mut allocator, 1);
-        allocator.bind_sdp_slot(Mid::from("s0"), tracks.ids[0]);
-
-        let (desired, _, _) =
-            allocator.update_allocations(Instant::now(), Bitrate::from(5_000_000));
+        let (publisher, track, states) = video_track_with_states(
+            crate::entity::fixture_participant_id(),
+            Mid::from("source"),
+            vec![],
+        );
+        let track = Track::video(publisher.meta, track.layers().to_vec(), None);
+        allocator.seed_layer_states(&states);
+        let mid = Mid::from("owned");
+        assert!(allocator.install_owned_slot(mid, None, 805.into(), 96u8.into()));
+        allocator.configure_owned_slot(
+            mid,
+            &track,
+            &crate::participant::policy::VideoPolicy {
+                minimum_height: 1,
+                minimum_fps: 1,
+                height_ceiling: None,
+                priority: 0,
+            },
+            true,
+        );
+        let (desired, _, _) = allocator.update_allocations(
+            Instant::now(),
+            Bitrate::from(5_000_000),
+            |output, publication| (output == mid && publication == track.id()).then_some(&track),
+        );
+        assert!(allocator.track_handles.is_empty());
         assert!(desired.as_f64() > 0.0);
         assert!(allocator.current_allocation().as_f64() > 0.0);
         assert!(allocator.current_allocation() <= desired);

@@ -89,6 +89,15 @@ struct Source {
 }
 
 impl NativeReceivers {
+    pub(super) fn video_source(&self, mid: Mid, publication: PublicationKey) -> Option<&Track> {
+        let receiver = self.receivers.get(self.mids.get(&mid)?)?;
+        if receiver.source != publication || receiver.retiring {
+            return None;
+        }
+        let source = self.sources.get(publication.as_bytes())?;
+        (!source.retired && matches!(source.track, Track::Video(_))).then_some(&source.track)
+    }
+
     pub(super) fn contains_source(&self, source: PublicationKey) -> bool {
         self.sources.contains_key(source.as_bytes())
     }
@@ -1143,10 +1152,15 @@ impl Connection {
                 }
                 rtp.set_active(&mut self.transport, active)
                     .map_err(ExecutionFailureKind::from)?;
-                if let Some(options) = &rtp.video_options {
+                if let Some(options) = &rtp.video_options
+                    && let Some(source) = self
+                        .native_receivers
+                        .sources
+                        .get(receiver.source.as_bytes())
+                {
                     self.downstream.video.configure_owned_slot(
                         rtp.mid(),
-                        receiver.source,
+                        &source.track,
                         options,
                         active,
                     );
@@ -1223,10 +1237,15 @@ impl Connection {
         receiver.enabled = enabled;
         if let ReceiveTransport::Rtp(rtp) = &mut receiver.transport {
             rtp.video_options = video_options;
-            if let Some(options) = &rtp.video_options {
+            if let Some(options) = &rtp.video_options
+                && let Some(source) = self
+                    .native_receivers
+                    .sources
+                    .get(receiver.source.as_bytes())
+            {
                 self.downstream.video.configure_owned_slot(
                     rtp.mid(),
-                    receiver.source,
+                    &source.track,
                     options,
                     ready,
                 );

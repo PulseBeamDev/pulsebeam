@@ -256,7 +256,7 @@ pub(super) fn check(
     options.max_height = Some(180);
     desire(participant, sink, 5, 9, Some(bounded.clone()));
     confirmations(participant);
-    participant.downstream.update_allocations(Instant::now());
+    participant.update_downstream_allocations(Instant::now());
     feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
     assert_eq!(outputs(participant, id), [a, b].into());
     // No allocation pass between the new declaration and the output boundary.
@@ -278,7 +278,7 @@ pub(super) fn check(
         Some(180),
     );
     assert_eq!(outputs(participant, id), [b].into());
-    participant.downstream.update_allocations(Instant::now());
+    participant.update_downstream_allocations(Instant::now());
     feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
     // Existing clean-frame recovery may wait its bounded alignment grace.
     feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
@@ -292,7 +292,7 @@ pub(super) fn check(
     }
     desire(participant, sink, 5, 10, Some(bounded));
     confirmations(participant);
-    participant.downstream.update_allocations(Instant::now());
+    participant.update_downstream_allocations(Instant::now());
     feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
     assert_eq!(outputs(participant, id), [b].into());
     desire(participant, sink, 5, 11, None);
