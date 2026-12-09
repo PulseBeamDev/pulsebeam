@@ -68,6 +68,130 @@ fn binding(mid: &str, primary: u32) -> RtpBinding {
         }],
     }
 }
+#[test]
+fn typed_udp_bootstrap_nominates_and_repairs_protected_rtp() {
+    use crate::{
+        Event, NetworkInput, Output, TransmitKind, TransmitTarget, UdpRtpBootstrap, UdpRtpRole,
+    };
+    use std::time::Duration;
+
+    let prepare = |address: &str, seed| {
+        UdpRtpBootstrap::prepare(
+            vec![address.parse().unwrap()],
+            None,
+            Default::default(),
+            ConnectionEntropy::new([seed; 32]),
+        )
+        .unwrap()
+    };
+    let a = prepare("192.0.2.1:50000", 1);
+    let b = prepare("192.0.2.2:41000", 2);
+    let a_params = a.parameters().clone();
+    let b_params = b.parameters().clone();
+    let capabilities = ccfb_capabilities();
+    let start = Instant::now();
+    let mut client = a
+        .connect(b_params, UdpRtpRole::Client, capabilities.clone(), start)
+        .unwrap();
+    let mut edge = b
+        .connect(a_params, UdpRtpRole::Edge, capabilities.clone(), start)
+        .unwrap();
+    let mut video = binding("video", 100);
+    video.codec.parameters = capabilities.codecs[0].parameters.clone();
+    video.extensions.retain(|ext| ext.uri != TWCC_EXTENSION);
+    client
+        .configure_rtp(RtpConfiguration {
+            inbound: Vec::new(),
+            outbound: vec![video.clone()],
+        })
+        .unwrap();
+    edge.configure_rtp(RtpConfiguration {
+        inbound: vec![video],
+        outbound: Vec::new(),
+    })
+    .unwrap();
+
+    let mut samples = [
+        crate::test_support::sample(100, 20, 90_000),
+        crate::test_support::sample(101, 21, 90_000),
+        crate::test_support::sample(102, 22, 90_000),
+    ]
+    .into_iter()
+    .peekable();
+    let mut originals = 0_u8;
+    let mut repaired = false;
+    let mut received = Vec::new();
+    for tick in 0..1_000_u64 {
+        let now = start
+            .checked_add(Duration::from_millis(tick.saturating_mul(10)))
+            .unwrap();
+        for outbound in [true, false] {
+            let (from, to) = if outbound {
+                (&mut client, &mut edge)
+            } else {
+                (&mut edge, &mut client)
+            };
+            for _ in 0..32 {
+                match from.poll(now) {
+                    Output::Transmit(tx) => {
+                        match tx.kind {
+                            TransmitKind::Original { ssrc: 100 } => {
+                                originals = originals.saturating_add(1);
+                                if originals == 2 {
+                                    continue;
+                                }
+                            }
+                            TransmitKind::Repair { ssrc: 101 } => repaired = true,
+                            _ => (),
+                        }
+                        let TransmitTarget::Udp { local, remote, ecn } = tx.target else {
+                            panic!("typed bootstrap selected a non-UDP path")
+                        };
+                        to.receive(
+                            now,
+                            now,
+                            NetworkInput::Udp {
+                                local: remote,
+                                remote: local,
+                                ecn,
+                                payload: tx.payload,
+                            },
+                        )
+                        .unwrap();
+                    }
+                    Output::Event(Event::Rtp { mid, packet, .. }) => {
+                        assert!(!outbound);
+                        assert_eq!(mid.as_ref(), "video");
+                        assert_eq!(packet.header.ssrc, 100);
+                        assert!(packet.payload.iter().all(|&byte| byte == 0x55));
+                        received.push(packet.payload.len());
+                        if received.len() == 3 {
+                            assert!(repaired);
+                            assert_eq!(received, [20, 22, 21]);
+                            return;
+                        }
+                    }
+                    Output::Event(Event::DataChannel(_)) => panic!("typed connection started SCTP"),
+                    Output::Event(_) => (),
+                    Output::Idle { .. } => break,
+                    output => panic!("unexpected typed connection output: {output:?}"),
+                }
+            }
+        }
+        if let Some(sample) = samples.peek() {
+            match client.write_rtp(now, "video", sample.clone()) {
+                Ok(()) => {
+                    samples.next();
+                }
+                Err(error) => assert_eq!(error.reason, crate::WriteError::InvalidState),
+            }
+        }
+    }
+    panic!(
+        "typed UDP did not repair the lost RTP packet: originals={originals}, repaired={repaired}, received={received:?}"
+    );
+}
+
 fn beyond_encoding_count() -> RtpConfiguration {
     let bindings = |prefix: &str, base: u32| {
         (0u32..257)
@@ -111,13 +235,18 @@ fn connection_with_limits(limits: crate::ConnectionLimits) -> RtcConnection {
     .connection
 }
 
-#[test]
-fn typed_rfc8888_bindings_require_ccfb_without_twcc() {
+fn ccfb_capabilities() -> RtpCapabilities {
     let mut capabilities = capabilities();
     capabilities.feedback = PacketFeedbackKind::Rfc8888;
     let feedback = &mut capabilities.codecs[0].parameters.feedback;
     feedback.remove("transport-cc");
     feedback.insert("ack ccfb".into());
+    capabilities
+}
+
+#[test]
+fn typed_rfc8888_bindings_require_ccfb_without_twcc() {
+    let capabilities = ccfb_capabilities();
     let compiler = RtpBindingCompiler::new(capabilities.clone()).unwrap();
     let ccfb_binding = |mid, primary| {
         let mut binding = binding(mid, primary);

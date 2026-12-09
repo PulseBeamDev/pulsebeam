@@ -26,7 +26,7 @@ pub(crate) fn from_session(
         ufrag: facts.remote_ice.ufrag.clone(),
         pass: facts.remote_ice.password.clone(),
     };
-    let mut config = TransportConfig::from_candidates(
+    let config = TransportConfig::from_candidates(
         local_ice,
         facts.local_candidates.clone(),
         remote_ice,
@@ -42,6 +42,14 @@ pub(crate) fn from_session(
         facts.inbound_payload_types(),
         facts.outbound_payload_types(),
     );
+    start(config, limits, now)
+}
+
+pub(crate) fn start(
+    mut config: TransportConfig,
+    limits: crate::ConnectionLimits,
+    now: Instant,
+) -> Result<Transport, TransportError> {
     config.max_output_bytes = limits.max_transport_output_bytes;
     config.replay_limits = ReplayLimits {
         rtp_bytes: limits.max_rtp_replay_state_bytes,

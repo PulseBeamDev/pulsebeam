@@ -399,7 +399,7 @@ struct SectionBuild {
 }
 
 #[derive(Debug)]
-struct NegotiationError(AcceptError);
+pub(crate) struct NegotiationError(AcceptError);
 
 impl NegotiationError {
     const fn invalid() -> Self {
@@ -688,16 +688,7 @@ fn negotiate_validated(
     } = lower_initial_media(builds, config)?;
     let feedback = session.feedback;
     let (dtls_identity, local_fingerprint) = dtls_identity(entropy)?;
-    let local_ice = match &config.local_ice_credentials {
-        Some(credentials) => IceCredentials {
-            ufrag: credentials.ufrag().to_owned(),
-            password: credentials.password().to_owned(),
-        },
-        None => IceCredentials {
-            ufrag: token(&entropy.take::<12>(b"ice ufrag")),
-            password: token(&entropy.take::<24>(b"ice password")),
-        },
-    };
+    let local_ice = local_ice(config.local_ice_credentials.as_ref(), entropy);
     let protocol_randomness = entropy.take::<32>(b"protocol randomness");
     let local_candidates = local_candidates(config)?;
     let remote_candidates = remote_candidates(offer.as_str())?;
@@ -1773,7 +1764,9 @@ fn validate_bundle_namespaces(sections: &[SectionBuild]) -> Result<(), Negotiati
     Ok(())
 }
 
-fn local_candidates(config: &ConnectionConfig) -> Result<Vec<is::Candidate>, NegotiationError> {
+pub(crate) fn local_candidates(
+    config: &ConnectionConfig,
+) -> Result<Vec<is::Candidate>, NegotiationError> {
     config
         .local_candidates
         .iter()
@@ -1858,7 +1851,23 @@ fn remote_candidates(offer: &str) -> Result<Vec<String>, NegotiationError> {
     Ok(result)
 }
 
-fn local_cname(randomness: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn local_ice(
+    credentials: Option<&crate::LocalIceCredentials>,
+    entropy: &mut EntropyConsumer,
+) -> IceCredentials {
+    match credentials {
+        Some(credentials) => IceCredentials {
+            ufrag: credentials.ufrag().to_owned(),
+            password: credentials.password().to_owned(),
+        },
+        None => IceCredentials {
+            ufrag: token(&entropy.take::<12>(b"ice ufrag")),
+            password: token(&entropy.take::<24>(b"ice password")),
+        },
+    }
+}
+
+pub(crate) fn local_cname(randomness: &[u8; 32]) -> [u8; 32] {
     let digest: [u8; 32] = Sha256::new()
         .chain_update(b"pulsebeam rtc cname v1")
         .chain_update(randomness)
@@ -1922,7 +1931,7 @@ impl rcgen::SigningKey for DeterministicP256Key {
     }
 }
 
-fn dtls_identity(
+pub(crate) fn dtls_identity(
     entropy: &mut EntropyConsumer,
 ) -> Result<(str0m::crypto::dtls::DtlsCert, Fingerprint), NegotiationError> {
     const P256_PKCS8_PREFIX: [u8; 35] = [

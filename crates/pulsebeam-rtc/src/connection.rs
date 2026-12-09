@@ -1675,39 +1675,92 @@ impl RtcConnection {
         }
         let mut entropy = EntropyConsumer::new(entropy);
         let negotiated = negotiation::negotiate(&config, &offer()?, at, &mut entropy)?;
-        let session = negotiated.session;
         let transport = crate::transport::from_session(&negotiated.facts, config.limits, at)
             .map_err(|_| AcceptError::CryptographicFailure)?;
-        let ingress_media = negotiated.facts.ingress_media();
-        let egress_senders = negotiated.facts.egress_senders();
+        let connection = Self::start(
+            transport,
+            config.limits,
+            config.rtp_capabilities,
+            InitialSession {
+                ingress: negotiated.facts.ingress_media(),
+                egress: negotiated.facts.egress_senders(),
+                feedback: negotiated.facts.feedback(),
+                inbound_feedback: negotiated.facts.inbound_feedback(),
+                sctp: negotiated.facts.sctp(),
+                protocol_randomness: *negotiated.facts.protocol_randomness(),
+            },
+            at,
+            &mut entropy,
+        )?;
+        Ok(AcceptedConnection {
+            connection,
+            answer: negotiated.answer,
+            session: negotiated.session,
+        })
+    }
+
+    pub(crate) fn start_rtp(
+        transport: Transport,
+        limits: crate::ConnectionLimits,
+        capabilities: crate::RtpCapabilities,
+        at: Instant,
+        entropy: &mut EntropyConsumer,
+    ) -> Result<Self, AcceptError> {
+        let protocol_randomness = entropy.take(b"protocol randomness");
+        Self::start(
+            transport,
+            limits,
+            Some(capabilities),
+            InitialSession {
+                protocol_randomness,
+                ..InitialSession::default()
+            },
+            at,
+            entropy,
+        )
+    }
+
+    fn start(
+        transport: Transport,
+        limits: crate::ConnectionLimits,
+        capabilities: Option<crate::RtpCapabilities>,
+        InitialSession {
+            ingress: ingress_media,
+            egress: egress_senders,
+            feedback,
+            inbound_feedback,
+            sctp,
+            protocol_randomness,
+        }: InitialSession,
+        at: Instant,
+        entropy: &mut EntropyConsumer,
+    ) -> Result<Self, AcceptError> {
         let has_negotiated_rtp = !ingress_media.is_empty() || !egress_senders.is_empty();
-        let protocol_randomness = *negotiated.facts.protocol_randomness();
-        let feedback = negotiated.facts.feedback();
-        let inbound_feedback = negotiated.facts.inbound_feedback();
         let ingress = IngressOwner::new(
             ingress_media,
-            config.limits.max_queued_media_bytes,
-            config.limits.max_receive_runtime_bytes,
+            limits.max_queued_media_bytes,
+            limits.max_receive_runtime_bytes,
             u32::from_be_bytes(entropy.take(b"receive-rtcp-ssrc")).max(1),
-            negotiated.facts.local_cname(),
+            negotiation::local_cname(&protocol_randomness),
             crate::receive_feedback::ReceiveFeedback::new(inbound_feedback, at),
         )?;
         let egress = MediaEgress::new(
             egress_senders,
             &protocol_randomness,
-            config.limits.max_queued_media_bytes,
-            config.limits.max_retransmission_bytes,
-            config.limits.max_send_runtime_bytes,
+            limits.max_queued_media_bytes,
+            limits.max_retransmission_bytes,
+            limits.max_send_runtime_bytes,
             at,
         )?;
-        let mut installation_context = Sha256::new();
-        installation_context.update(b"pulsebeam.rtc.channel-installation.v1");
-        installation_context.update(protocol_randomness);
-        let installation_context = installation_context.finalize().into();
-        let sctp = negotiated
-            .facts
-            .sctp()
-            .map(|facts| Association::new(facts, config.limits, at, installation_context))
+        let sctp = sctp
+            .map(|facts| {
+                let installation_context = Sha256::new()
+                    .chain_update(b"pulsebeam.rtc.channel-installation.v1")
+                    .chain_update(protocol_randomness)
+                    .finalize()
+                    .into();
+                Association::new(facts, limits, at, installation_context)
+            })
             .transpose()?;
         let mut connection = Self {
             feedback,
@@ -1724,12 +1777,12 @@ impl RtcConnection {
             service: ServiceArbiter::default(),
             next_handoff_id: 0,
             handoff: None,
-            commit: CommitCoordinator::new(feedback, config.limits.max_sent_history_bytes, at)
+            commit: CommitCoordinator::new(feedback, limits.max_sent_history_bytes, at)
                 .map_err(|_| AcceptError::SessionLimitExceeded)?,
             lifecycle: Lifecycle::Open,
             _not_sync: PhantomData,
         };
-        if let Some(capabilities) = config.rtp_capabilities {
+        if let Some(capabilities) = capabilities {
             connection
                 .set_rtp_capabilities(capabilities)
                 .map_err(|error| match error {
@@ -1738,12 +1791,18 @@ impl RtcConnection {
                     _ => AcceptError::InvalidConfiguration,
                 })?;
         }
-        Ok(AcceptedConnection {
-            connection,
-            answer: negotiated.answer,
-            session,
-        })
+        Ok(connection)
     }
+}
+
+#[derive(Default)]
+struct InitialSession {
+    ingress: Box<[negotiation::IngressMediaFacts]>,
+    egress: Box<[negotiation::EgressSenderFacts]>,
+    feedback: Option<PacketFeedbackKind>,
+    inbound_feedback: Option<PacketFeedbackKind>,
+    sctp: Option<negotiation::SctpSessionFacts>,
+    protocol_randomness: [u8; 32],
 }
 
 fn close_reason(error: TransportError) -> CloseReason {

@@ -10,7 +10,7 @@ use crate::{AcceptError, DataChannelId};
 
 const MAX_PLAYOUT_TICKS: u16 = 4095;
 const MILLIS_PER_PLAYOUT_TICK: u64 = 10;
-const MAX_LOCAL_CANDIDATES: usize = 16;
+pub(crate) const MAX_LOCAL_CANDIDATES: usize = 16;
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct SdpOffer(Arc<str>);
@@ -263,7 +263,8 @@ impl LocalIceCredentials {
         &self.ufrag
     }
 
-    pub(crate) fn password(&self) -> &str {
+    /// Secret to send only on authenticated bootstrap signaling.
+    pub fn password(&self) -> &str {
         &self.password
     }
 }
