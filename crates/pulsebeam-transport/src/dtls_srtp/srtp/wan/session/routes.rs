@@ -209,6 +209,35 @@ impl Session {
         Ok(ticket)
     }
 
+    pub fn stage_rtx(
+        &mut self,
+        now: Instant,
+        primary: WindowTicket,
+        alias: NonZeroU32,
+        [primary_pt, repair_pt]: [u8; 2],
+    ) -> Result<WindowTicket, Error> {
+        let primary_spec = primary.spec;
+        let parent = self
+            .windows
+            .0
+            .get(&(primary_spec.direction, primary_spec.ssrc))
+            .filter(|state| state.ticket == primary && primary_spec.purpose == Purpose::Live)
+            .ok_or(Error::Window)?;
+        let deadline = parent.deadline.clone();
+        let spec = WindowSpec {
+            start: 0,
+            ssrc: alias,
+            purpose: Purpose::Rtx(Rtx {
+                primary: primary_spec.ssrc,
+                primary_pt,
+                repair_pt,
+            }),
+            expires: parent.expires(),
+            ..primary_spec
+        };
+        self.stage_window_with_deadline(now, self.binding, spec, deadline)
+    }
+
     pub fn activate_window(&mut self, now: Instant, ticket: WindowTicket) -> Result<(), Error> {
         self.advance(now)?;
         self.prune_windows()?;

@@ -666,7 +666,7 @@ impl WanHost {
         );
         self.sync_lease(now);
         match received {
-            Ok(Some(image)) => self.deliver(image, observed, now),
+            Ok(Some(wan::Ingress::Media(image))) => self.deliver(image, observed, now),
             Err(error) if self.driver.is_closed() => return Err(error.into()),
             _ => {}
         }
@@ -832,10 +832,11 @@ impl WanHost {
             route: image.route,
             expires: image.expires,
             position: image.position,
+            repaired: image.repaired,
         };
         #[cfg(feature = "sim")]
         if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Data
-            && matches!(spec.purpose, Purpose::Repair { .. })
+            && (image.repaired || matches!(spec.purpose, Purpose::Repair { .. }))
         {
             crate::sim_metrics::record_wan_data_repair(
                 (self.binding().peer.ip(), self.socket.local_addr().ip()),
@@ -873,7 +874,9 @@ impl WanHost {
                     return;
                 };
                 #[cfg(feature = "sim")]
-                if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Data {
+                if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Data
+                    && !image.repaired
+                {
                     crate::sim_metrics::record_wan_live_data(
                         peer_ip,
                         self.socket.local_addr().ip(),

@@ -78,8 +78,35 @@ pub struct Received<P, W> {
     pub route: Staged<W>,
     pub expires: Instant,
     pub position: u64,
+    pub repaired: bool,
     pub packet: P,
 }
+
+pub enum Ingress<P, W> {
+    Media(Received<P, W>),
+    Repair(Vec<Repair<W>>),
+}
+
+/// A request resolved against the exact send ticket, not just its wire alias.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Repair<W> {
+    primary: Staged<W>,
+    request: pulsebeam_transport::dtls_srtp::wan::session::RepairRequest,
+}
+
+impl<W: Copy> Repair<W> {
+    pub const fn primary(self) -> Staged<W> {
+        self.primary
+    }
+
+    pub const fn position(self) -> u64 {
+        self.request.position
+    }
+}
+
+/// An RTX alias is not an independently decodable application route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RepairStream(WindowTicket);
 
 /// The host provisions this separately from the legacy Link driver. A media
 /// packet can be delivered only on a previously activated receive ticket.
@@ -312,7 +339,8 @@ where
         C: Codec<P, Window = W>,
     {
         let key = (spec.direction, spec.ssrc);
-        if self.codec.route(descriptor) != (spec.ssrc, spec.start)
+        if matches!(spec.purpose, Purpose::Rtx(_))
+            || self.codec.route(descriptor) != (spec.ssrc, spec.start)
             || self
                 .windows
                 .get(&key)
@@ -356,6 +384,70 @@ where
         }
         self.windows.remove(&key);
         self.session.retire_window(staged.route)
+    }
+
+    /// Install an agreed RTX alias only after the primary ticket is active.
+    pub fn install_rtx(
+        &mut self,
+        now: Instant,
+        primary: Staged<W>,
+        alias: NonZeroU32,
+        payload_types: [u8; 2],
+    ) -> Result<RepairStream, Error> {
+        let spec = primary.spec();
+        if self.windows.get(&(spec.direction, spec.ssrc)) != Some(&primary) {
+            return Err(Error::Scope);
+        }
+        let route = self
+            .session
+            .stage_rtx(now, primary.route, alias, payload_types)?;
+        if let Err(error) = self.session.activate_window(now, route) {
+            self.session.retire_window(route);
+            return Err(error.into());
+        }
+        Ok(RepairStream(route))
+    }
+
+    pub fn send_nack(
+        &mut self,
+        now: Instant,
+        primary: Staged<W>,
+        pair: (u16, u16),
+        send: &mut Send<'_>,
+    ) -> Result<bool, Error> {
+        let spec = primary.spec();
+        if self.windows.get(&(Direction::Receive, spec.ssrc)) != Some(&primary) {
+            return Err(Error::Scope);
+        }
+        Ok(self.session.send_nack(now, primary.route, pair, send)?)
+    }
+
+    /// Serialize the retained image using the original primary mapping. Only
+    /// the transport translates the wire image to the installed RTX alias.
+    pub fn prepare_repair_with(
+        &mut self,
+        now: Instant,
+        stream: RepairStream,
+        repair: Repair<W>,
+        repair_sequence: u16,
+        expires: Instant,
+        encode: impl FnOnce(&C, Staged<W>, &mut [u8]) -> Result<usize, CodecError>,
+    ) -> Result<Prepared, Error> {
+        let primary = repair.primary;
+        if self.windows.get(&(Direction::Send, primary.spec().ssrc)) != Some(&primary) {
+            return Err(Error::Scope);
+        }
+        let mut bytes = [0; MAX_DATAGRAM_BYTES];
+        let written = encode(&self.codec, primary, &mut bytes)?;
+        let original = bytes.get(..written).ok_or(CodecError::TooLarge)?;
+        Ok(self.session.prepare_rtx(
+            now,
+            stream.0,
+            repair.request,
+            repair_sequence,
+            original,
+            expires,
+        )?)
     }
 
     pub fn replace_path(&mut self, now: Instant, binding: Binding) -> bool {
@@ -436,7 +528,7 @@ where
         binding: Binding,
         bytes: &[u8],
         send: &mut Send<'_>,
-    ) -> Result<Option<Received<P, W>>, Error>
+    ) -> Result<Option<Ingress<P, W>>, Error>
     where
         C: Codec<P, Window = W>,
     {
@@ -450,7 +542,7 @@ where
         bytes: &[u8],
         ecn: Option<Ecn>,
         send: &mut Send<'_>,
-    ) -> Result<Option<Received<P, W>>, Error>
+    ) -> Result<Option<Ingress<P, W>>, Error>
     where
         C: Codec<P, Window = W>,
     {
@@ -469,7 +561,7 @@ where
         ecn: Option<Ecn>,
         send: &mut Send<'_>,
         decode: impl FnOnce(&C, Staged<W>, &[u8]) -> Result<(u64, P), CodecError>,
-    ) -> Result<Option<Received<P, W>>, Error> {
+    ) -> Result<Option<Ingress<P, W>>, Error> {
         if binding != self.binding {
             return Ok(None);
         }
@@ -484,8 +576,16 @@ where
             PacketKind::RtpRtcp if matches!(bytes.get(1), Some(192..=223)) => {
                 let result = self.session.receive_feedback(now, binding, bytes);
                 self.sync_control(now);
-                result?;
-                Ok(None)
+                let requests: Vec<_> = result?
+                    .into_iter()
+                    .filter_map(|request| {
+                        let primary = *self
+                            .windows
+                            .get(&(Direction::Send, request.window.spec().ssrc))?;
+                        (primary.route == request.window).then_some(Repair { primary, request })
+                    })
+                    .collect();
+                Ok((!requests.is_empty()).then_some(Ingress::Repair(requests)))
             }
             PacketKind::RtpRtcp => {
                 let opened = self.session.open_media_with_ecn(now, binding, bytes, ecn)?;
@@ -499,12 +599,13 @@ where
                 if position != opened.position {
                     return Err(Error::Scope);
                 }
-                Ok(Some(Received {
+                Ok(Some(Ingress::Media(Received {
                     route,
                     expires: opened.expires,
                     position,
+                    repaired: opened.repaired,
                     packet,
-                }))
+                })))
             }
             _ => Ok(None),
         }
