@@ -244,12 +244,25 @@ fn refused_bootstrap_and_context_loss_do_not_publish_references() {
         output.offer(now, until, packet(1, 100, mode, true, &seed), |_| true),
         Ok(())
     );
+    let replacement = output
+        .prepare_after_context_loss(now, until, packet(2, 101, mode, true, &seed))
+        .unwrap();
+    assert!(replacement.descriptor().is_some());
+    // The carrier refuses the proposal. Old-scope references still use the
+    // committed structure, and the skipped replacement did not consume 101.
+    assert_eq!(
+        output.offer(now, until, packet(1, 101, mode, false, &delta), |bytes| {
+            bytes.is_some()
+        }),
+        Ok(())
+    );
+    assert_eq!(output.commit(replacement), Err(Rejected::Stale));
     output.lose_context();
     assert_eq!(
         output.offer(
             now,
             until,
-            packet(1, 101, mode, false, &delta),
+            packet(1, 102, mode, false, &delta),
             |_| unreachable!()
         ),
         Err(Rejected::Bootstrap)
@@ -258,7 +271,7 @@ fn refused_bootstrap_and_context_loss_do_not_publish_references() {
         output.offer(
             now,
             until,
-            packet(1, 101, Mode::Whole, false, &delta),
+            packet(1, 102, Mode::Whole, false, &delta),
             |bytes| bytes.is_none()
         ),
         Ok(())

@@ -137,6 +137,27 @@ impl<S: Copy + Eq> OutputMapper<S> {
         retention: impl Into<Retention>,
         packet: Packet<'_, S>,
     ) -> Result<Prepared<S>, Rejected> {
+        self.prepare_with_context(now, retention.into(), packet, false)
+    }
+
+    /// Prepare as if the descriptor context were lost. A refused replacement
+    /// must not invalidate the committed output leg or release its template IDs.
+    pub fn prepare_after_context_loss(
+        &self,
+        now: Instant,
+        retention: impl Into<Retention>,
+        packet: Packet<'_, S>,
+    ) -> Result<Prepared<S>, Rejected> {
+        self.prepare_with_context(now, retention.into(), packet, true)
+    }
+
+    fn prepare_with_context(
+        &self,
+        now: Instant,
+        retention: Retention,
+        packet: Packet<'_, S>,
+        reset: bool,
+    ) -> Result<Prepared<S>, Rejected> {
         if self.revision == u64::MAX {
             return Err(Rejected::Stale);
         }
@@ -148,12 +169,16 @@ impl<S: Copy + Eq> OutputMapper<S> {
             dd,
         } = packet;
         let late = self.packet_high.is_some_and(|high| output_sequence <= high);
+        if reset && late {
+            return Err(Rejected::Stale);
+        }
         let same_source = self
             .epoch
             .as_ref()
             .is_some_and(|epoch| epoch.source == source);
         let applicable = |mapping: &Mapping, dd: &Evidence<'_>| {
-            same_source
+            !reset
+                && same_source
                 && mapping.structure_origin == dd.qualified.structure_origin
                 && mapping.structure_sequence <= dd.qualified.structure_sequence
         };
@@ -224,7 +249,6 @@ impl<S: Copy + Eq> OutputMapper<S> {
             .map(|structure| structure.template_id_offset)
             .or_else(|| current.map(|mapping| mapping.source_offset))
             .ok_or(Rejected::Bootstrap)?;
-        let retention = retention.into();
         let reservation = if let Some(structure) = descriptor.attached_structure.as_deref() {
             self.intervals.prepare(now, retention, structure)
         } else {

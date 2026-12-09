@@ -3361,9 +3361,50 @@ fn prove_filtered_dd_switch(
     for (index, (raw, payload)) in descriptors.into_iter().zip(payloads).enumerate() {
         let marker = index == 3;
         let sequence = u32::try_from(index).unwrap();
-        let packet = packet(sequence, 90_000, marker, raw, payload);
         let now = rx.clock.monotonic.max(tx.clock.monotonic);
         rx.clock.monotonic = now;
+        if index == 1 {
+            use crate::rtp::fabric_egress::OutputEvidence;
+            use dd::{evidence::SourceContext, output::Mode};
+            let mut context = SourceContext::default();
+            let qualified = context.observe(0, Some(descriptors[0])).unwrap().unwrap();
+            let replacement = packet(0, 180_000, false, descriptors[0], payloads[0]);
+            let image = replacement
+                .arrival_view(replacement.remaining_hops())
+                .unwrap();
+            let scope = pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MAX);
+            let previous = leg.projected_epoch().unwrap();
+            leg.set_wire_budget(32);
+            assert_eq!(
+                shard.receiver().queue_fabric_rtp(
+                    &mut leg,
+                    scope,
+                    source,
+                    (
+                        0,
+                        &image,
+                        OutputEvidence {
+                            mode: Mode::Filtered(0),
+                            entry: true,
+                            reset_after: Some(0),
+                            dd: Some((0, qualified)),
+                            output_position: 0,
+                            marker: false,
+                            ingress: None,
+                            capture: None,
+                            sender_ntp: None,
+                        }
+                    ),
+                    now,
+                ),
+                Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::RtpTooLarge)),
+            );
+            assert_eq!(leg.projected_epoch(), Some(previous));
+            leg.set_wire_budget(1200);
+            // The next packet is a reference in the committed, now-tested
+            // structure, not an attachment that could bootstrap it again.
+        }
+        let packet = packet(sequence, 90_000, marker, raw, payload);
         shard.offer(now, now, u64::from(sequence), packet);
         if index == 0 {
             assert_eq!(

@@ -239,12 +239,10 @@ impl SenderLeg {
             Ok(())
         };
         if let Some(mapper) = &mut self.dd {
-            if let Some(fence) = evidence.reset_after
-                && self.dd_reset != Some((scope, fence))
-            {
-                mapper.lose_context();
-                self.dd_reset = Some((scope, fence));
-            }
+            let reset = evidence
+                .reset_after
+                .map(|fence| (scope, fence))
+                .filter(|reset| self.dd_reset != Some(*reset));
             let input = output::Packet {
                 source: scope,
                 output_sequence: output.sequence,
@@ -258,17 +256,29 @@ impl SenderLeg {
                         qualified,
                     }),
             };
-            let mut write = Ok(());
-            // RTC pending and repair lifetimes do not share a definitive expiry.
-            let retention = Retention::SenderLifetime;
-            let result = mapper.offer(at, retention, input, |dd| {
-                if self.strict_dd && dd.is_none() {
-                    return false;
-                }
-                write = enqueue(dd);
-                write.is_ok()
-            });
-            let may_omit = match (result, write) {
+            let mut offer = |input| {
+                let mut write = Ok(());
+                // RTC pending and repair lifetimes do not share a definitive expiry.
+                let retention = Retention::SenderLifetime;
+                let result = (|| {
+                    let proposal = if reset.is_some() {
+                        mapper.prepare_after_context_loss(at, retention, input)?
+                    } else {
+                        mapper.prepare(at, retention, input)?
+                    };
+                    let dd = proposal.descriptor();
+                    if self.strict_dd && dd.is_none() {
+                        return Err(output::Rejected::Bootstrap);
+                    }
+                    write = enqueue(dd);
+                    if write.is_err() {
+                        return Err(output::Rejected::Admission);
+                    }
+                    mapper.commit(proposal)
+                })();
+                (result, write)
+            };
+            let may_omit = match offer(input) {
                 (Ok(()), _) => false,
                 (
                     Err(output::Rejected::Admission),
@@ -284,27 +294,21 @@ impl SenderLeg {
                 (Err(e), Ok(())) => return Err(AdmissionError::DependencyDescriptor(e)),
             };
             if may_omit {
-                mapper
-                    .offer(
-                        at,
-                        retention,
-                        output::Packet {
-                            source: scope,
-                            output_sequence: output.sequence,
-                            mode: Mode::Whole,
-                            entry: false,
-                            dd: None,
-                        },
-                        |dd| {
-                            write = enqueue(dd);
-                            write.is_ok()
-                        },
-                    )
-                    .map_err(|e| {
-                        write
-                            .err()
-                            .map_or(AdmissionError::DependencyDescriptor(e), AdmissionError::Rtc)
-                    })?;
+                let (result, write) = offer(output::Packet {
+                    source: scope,
+                    output_sequence: output.sequence,
+                    mode: Mode::Whole,
+                    entry: false,
+                    dd: None,
+                });
+                result.map_err(|e| {
+                    write
+                        .err()
+                        .map_or(AdmissionError::DependencyDescriptor(e), AdmissionError::Rtc)
+                })?;
+            }
+            if reset.is_some() {
+                self.dd_reset = reset;
             }
         } else if evidence.mode == Mode::Whole && !self.strict_dd {
             enqueue(None).map_err(AdmissionError::Rtc)?;
