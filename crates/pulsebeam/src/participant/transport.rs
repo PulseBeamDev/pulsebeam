@@ -505,6 +505,7 @@ impl RtcDriver {
                         self.with_tcp_writer(remote, scoped.tcp_flow, payload, |writer| {
                             Some(crate::ice_tcp::SubmittedWrite {
                                 flow: writer.route.id,
+                                grant: direct.as_ref().map(|matched| matched.grant().clone()),
                                 completion: writer.try_send_tracked(payload, expiry, direct)?,
                             })
                         })

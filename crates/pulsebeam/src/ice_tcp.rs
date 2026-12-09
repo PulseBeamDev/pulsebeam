@@ -162,6 +162,7 @@ pub(crate) struct TcpFlow {
 pub(crate) struct SubmittedWrite {
     pub flow: TcpFlowId,
     pub completion: oneshot::Receiver<()>,
+    pub grant: Option<crate::route::fabric::subscriber::Subscriber>,
 }
 
 #[derive(Debug)]

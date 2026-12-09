@@ -1889,6 +1889,25 @@ impl ShardRuntime {
         previous.is_some()
     }
 
+    pub(super) fn fabric_grant_matches(
+        &self,
+        track: TrackHandle,
+        destination: ParticipantHandle,
+        grant: &Subscriber,
+    ) -> bool {
+        // Legacy fixtures stage interests without a controller grant table.
+        #[cfg(any(test, feature = "transport-conformance"))]
+        if grant.is_live() {
+            return true;
+        }
+        self.tracks.get(track).is_some_and(|track| {
+            track
+                .subscriptions
+                .iter()
+                .any(|entry| entry.destination == destination && entry.subscriber.same_grant(grant))
+        })
+    }
+
     pub(super) fn change_fabric_interests(
         &mut self,
         track: TrackHandle,

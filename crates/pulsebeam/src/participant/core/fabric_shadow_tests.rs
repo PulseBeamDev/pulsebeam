@@ -3963,6 +3963,11 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
         );
         assert_eq!(tx.refresh[1].mid, tx_mid);
         assert_eq!(tx.refresh[1].kind, str0m::media::KeyframeRequestKind::Pli);
+
+        publish(&mut tx, &mut path, 101, Some(&[0xc0, 0, 11][..])).await;
+        path.drive_fabric();
+        let pending = admit(&mut pair, &mut path).expect("RTC ticket for scoped writer cutoff");
+        path.prove_scoped_tcp_cutoff(pending);
     }
 }
 

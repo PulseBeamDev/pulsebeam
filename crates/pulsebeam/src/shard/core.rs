@@ -110,11 +110,33 @@ struct PendingRtcInstall {
         Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
 }
 
+#[derive(Clone)]
+struct TcpFrame {
+    handoff: Handoff,
+    grant: Option<crate::route::fabric::subscriber::Subscriber>,
+    cutoff: Option<crate::shard_update::PacketCutoff>,
+}
+
+impl PartialEq for TcpFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.handoff == other.handoff
+    }
+}
+impl Eq for TcpFrame {}
+
+struct WriterCutoff {
+    key: crate::shard_update::PacketCutoff,
+    waiting: Vec<oneshot::Receiver<()>>,
+    completed: Vec<oneshot::Sender<()>>,
+    failed: bool,
+}
+
 pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
-    writes: EndpointWrites<ConnectionId, Handoff, Option<EndpointKey>, crate::ice_tcp::TcpFlowId>,
+    writes: EndpointWrites<ConnectionId, TcpFrame, Option<EndpointKey>, crate::ice_tcp::TcpFlowId>,
+    writer_cutoffs: Vec<WriterCutoff>,
     fabric_wakes: pulsebeam_runtime::rt::EndpointWakes<ConnectionId>,
     pub(super) runtime: ShardRuntime,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
@@ -1313,6 +1335,7 @@ impl ShardExecution {
             registry: ParticipantRegistry::new(shard_id, max_gso_segments, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
             writes: EndpointWrites::default(),
+            writer_cutoffs: Vec::new(),
             fabric_wakes: pulsebeam_runtime::rt::EndpointWakes::new(
                 const { std::num::NonZeroUsize::new(super::worker::SHARD_EVENT_CAPACITY).unwrap() },
             ),
@@ -1400,7 +1423,11 @@ impl ShardExecution {
                 self.writes.track_flow_frame(
                     participant.connection_id,
                     submission.flow,
-                    handoff,
+                    TcpFrame {
+                        handoff,
+                        grant: submission.grant,
+                        cutoff: None,
+                    },
                     submission.completion,
                 );
             }
@@ -1429,10 +1456,15 @@ impl ShardExecution {
         let mut replacements = Vec::new();
         let progressed = self.writes.poll(
             cx,
-            |handoff| {
-                Self::authorize_media_handoff(&self.runtime, &mut self.registry, *handoff, unix_now)
+            |frame| {
+                Self::authorize_media_handoff(
+                    &self.runtime,
+                    &mut self.registry,
+                    frame.handoff,
+                    unix_now,
+                )
             },
-            |handoff, accepted| settled.push((handoff, accepted)),
+            |frame, accepted| settled.push((frame.handoff, accepted)),
             |_, endpoint| replacements.extend(endpoint),
         );
         for (handoff, accepted) in settled {
@@ -1446,7 +1478,66 @@ impl ShardExecution {
         for endpoint in replacements {
             self.finish_replacement(endpoint);
         }
+        use oneshot::error::TryRecvError;
+        for cutoff in self.writer_cutoffs.extract_if(.., |cutoff| {
+            cutoff
+                .waiting
+                .retain_mut(|receipt| match receipt.try_recv() {
+                    Err(TryRecvError::Empty) => true,
+                    Err(TryRecvError::Closed) => {
+                        cutoff.failed = true;
+                        false
+                    }
+                    Ok(()) => false,
+                });
+            cutoff.waiting.is_empty()
+        }) {
+            if !cutoff.failed {
+                for complete in cutoff.completed {
+                    let _ = complete.send(());
+                }
+            }
+        }
         progressed
+    }
+
+    pub(super) fn fence_packet_writers(
+        &mut self,
+        cutoff: crate::shard_update::PacketCutoff,
+        completed: oneshot::Sender<()>,
+    ) {
+        if let Some(existing) = self
+            .writer_cutoffs
+            .iter_mut()
+            .find(|pending| pending.key == cutoff)
+        {
+            existing.completed.push(completed);
+            return;
+        }
+        let frames: Vec<_> = self
+            .writes
+            .flow_frames()
+            .filter(|(_, _, frame)| frame.cutoff == Some(cutoff))
+            .map(|(connection, flow, frame)| (connection, *flow, frame.clone()))
+            .collect();
+        if frames.is_empty() {
+            let _ = completed.send(());
+            return;
+        }
+        let waiting = frames
+            .into_iter()
+            .map(|(connection, flow, frame)| {
+                let (ack, receipt) = oneshot::channel();
+                self.writes.fence_frame(connection, &flow, &frame, ack);
+                receipt
+            })
+            .collect();
+        self.writer_cutoffs.push(WriterCutoff {
+            key: cutoff,
+            waiting,
+            completed: vec![completed],
+            failed: false,
+        });
     }
 
     fn flush_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {
@@ -2566,18 +2657,34 @@ impl ShardExecution {
         change: &crate::shard_update::FabricInterests,
         generation: u64,
     ) -> usize {
-        let revoke: Vec<_> = change
-            .revoke
-            .iter()
-            .filter_map(|id| self.registry.resolve_connection(*id))
-            .collect();
-        for &destination in &revoke {
-            if let Some(owner) = self.registry.resolve_mut(destination) {
-                owner.retire_closed_direct_rtp(change.publication);
+        let track = self.runtime.track_handle(change.publication);
+        let mut revoke = Vec::new();
+        for grant in &change.revoke {
+            let connection = grant.connection();
+            if let Some(cutoff) = change.cutoff
+                && let Some(frame) = self.writes.frame_ticket_mut(connection)
+                && frame
+                    .grant
+                    .as_ref()
+                    .is_some_and(|current| current.same_grant(grant))
+            {
+                frame.cutoff = Some(cutoff);
+            }
+            if let Some(destination) = self.registry.resolve_connection(connection) {
+                if !grant.is_live()
+                    && let Some(owner) = self.registry.resolve_mut(destination)
+                {
+                    owner.retire_closed_direct_rtp(grant);
+                }
+                if let Some(track) = track
+                    && self.runtime.fabric_grant_matches(track, destination, grant)
+                {
+                    revoke.push(destination);
+                }
             }
         }
-        let Some(track) = self.runtime.track_handle(change.publication) else {
-            return revoke.len();
+        let Some(track) = track else {
+            return change.revoke.len();
         };
         let subscribe: Vec<_> = change
             .subscribe
@@ -5799,10 +5906,14 @@ mod wrong_owner_tests {
             core.execution.writes.track_flow_frame(
                 old_id,
                 live_id,
-                Handoff {
-                    participant: old_handle,
-                    scope: pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
-                    id: 1,
+                TcpFrame {
+                    handoff: Handoff {
+                        participant: old_handle,
+                        scope: pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
+                        id: 1,
+                    },
+                    grant: None,
+                    cutoff: None,
                 },
                 completion,
             );

@@ -2887,10 +2887,20 @@ impl ControllerActor {
             .saturating_mul(
                 std::mem::size_of::<crate::shard_update::ShardUpdate>()
                     .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>())
-                    .saturating_add(std::mem::size_of::<bool>()),
+                    .saturating_add(std::mem::size_of::<Fence>()),
             )
             .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
             .saturating_add(std::mem::size_of::<NativeDeleteReply>());
+        #[derive(Clone, Copy)]
+        enum Fence {
+            None,
+            Applied,
+            Packet,
+        }
+        let packet = crate::shard_update::PacketCutoff {
+            connection: connection_id,
+            reference,
+        };
         let mut acks = Vec::new();
         let mut affected = Vec::new();
         let admitted = reference != 0
@@ -2902,7 +2912,7 @@ impl ControllerActor {
             && acks.try_reserve_exact(self.updates.len()).is_ok()
             && affected.try_reserve_exact(self.updates.len()).is_ok();
         if admitted {
-            affected.resize(self.updates.len(), false);
+            affected.resize(self.updates.len(), Fence::None);
         }
         self.publish_staged();
         let ordered = publication
@@ -2939,25 +2949,41 @@ impl ControllerActor {
             .last()
             .map(|outcome| outcome.generation)
             .unwrap_or_else(|| self.lifecycle.next_generation());
-        for outcome in outcomes {
-            if admitted {
-                for op in &outcome.operations {
-                    let target = match op {
-                        TrackLifecycleOperation::Update { shard, .. }
-                        | TrackLifecycleOperation::Plans { shard, .. }
-                        | TrackLifecycleOperation::Interests { shard, .. }
-                        | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
-                    };
-                    if let Some(touched) = affected.get_mut(target.index()) {
-                        *touched = true;
+        // On a repeat, topology can already be absent while a receiver still
+        // owns the exact writer. Ask for that resource's fence, not a fresh revoke.
+        let repeat = outcomes.is_empty() && ordered.is_none();
+        if repeat {
+            affected.fill(Fence::Packet);
+        }
+        for mut outcome in outcomes {
+            for op in &mut outcome.operations {
+                let (target, fence) = match op {
+                    TrackLifecycleOperation::Interests { shard, change }
+                        if !change.revoke.is_empty() =>
+                    {
+                        change.cutoff = Some(packet);
+                        (*shard, Fence::Packet)
                     }
+                    TrackLifecycleOperation::Update { shard, .. }
+                    | TrackLifecycleOperation::Plans { shard, .. }
+                    | TrackLifecycleOperation::Interests { shard, .. }
+                    | TrackLifecycleOperation::ParticipantEffect { shard, .. } => {
+                        (*shard, Fence::Applied)
+                    }
+                };
+                if let Some(touched) = affected.get_mut(target.index())
+                    && !matches!(touched, Fence::Packet)
+                {
+                    *touched = fence;
                 }
             }
             self.apply_track_lifecycle(outcome);
         }
         if let Some(ready) = ordered {
-            if let Some(touched) = affected.get_mut(ready.binding.origin.index()) {
-                *touched = true;
+            if let Some(touched) = affected.get_mut(ready.binding.origin.index())
+                && matches!(touched, Fence::None)
+            {
+                *touched = Fence::Applied;
             }
             self.stage_ordered_receiver(generation, ready, false);
         }
@@ -2976,15 +3002,21 @@ impl ControllerActor {
             });
             return;
         }
-        // Cover previously staged local work even when this withdrawal is already satisfied.
-        if let Some(touched) = affected.get_mut(shard.index()) {
-            *touched = true;
+        if let Some(touched) = affected.get_mut(shard.index())
+            && matches!(touched, Fence::None)
+        {
+            *touched = Fence::Applied;
         }
-        for (index, touched) in affected.into_iter().enumerate() {
-            if touched && let Some(writer) = self.updates.get_mut(index) {
-                acks.push(writer.stage_cutoff(generation));
-                self.mark_update_touched(ShardId::new(index));
-            }
+        for (index, fence) in affected.into_iter().enumerate() {
+            let Some(writer) = self.updates.get_mut(index) else {
+                continue;
+            };
+            acks.push(match fence {
+                Fence::None => continue,
+                Fence::Applied => writer.stage_cutoff(generation),
+                Fence::Packet => writer.stage_packet_cutoff(generation, packet),
+            });
+            self.mark_update_touched(ShardId::new(index));
         }
         self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
         self.publish_staged();
@@ -7805,23 +7837,51 @@ mod replacement_tests {
         let mut destination = receivers[1].try_recv().unwrap();
         assert!(receivers[2].try_recv().is_err());
         assert_eq!(origin.generation, destination.generation);
-        pulsebeam_runtime::task::yield_now().await;
-        assert!(actor.deletion_rx.try_recv().is_err());
         for ack in origin.cutoff_acks.drain(..) {
             ack.send(()).unwrap();
         }
+        assert!(destination.cutoff_acks.is_empty());
+        let (packet, drained) = destination.packet_cutoffs.pop().unwrap();
+        assert!(destination.interests.iter().any(|change| {
+            change.cutoff == Some(packet)
+                && change
+                    .revoke
+                    .iter()
+                    .any(|grant| grant.connection() == connection_id(3) && !grant.is_live())
+        }));
+        actor.handle_shard_event((
+            ShardId::new(0),
+            ShardEvent::OwnedTrackUnpublished {
+                meta: first.meta().clone(),
+                reference: 1,
+            },
+        ));
+        let mut repeated = None;
+        for (index, receiver) in receivers.iter_mut().enumerate() {
+            let mut update = receiver.try_recv().unwrap();
+            assert!(update.cutoff_acks.is_empty());
+            let (key, ack) = update.packet_cutoffs.pop().unwrap();
+            assert_eq!(key, packet);
+            if index == 1 {
+                repeated = Some(ack);
+            } else {
+                ack.send(()).unwrap();
+            }
+        }
         pulsebeam_runtime::task::yield_now().await;
         assert!(actor.deletion_rx.try_recv().is_err());
-        for ack in destination.cutoff_acks.drain(..) {
-            ack.send(()).unwrap();
+
+        drained.send(()).unwrap();
+        repeated.unwrap().send(()).unwrap();
+        for _ in 0..4 {
+            let completed = actor.deletion_rx.recv().await.unwrap();
+            actor.release_deletion(completed);
         }
-        let completed = actor.deletion_rx.recv().await.unwrap();
-        actor.release_deletion(completed);
-        assert!(
-            matches!(actor.command_backlog.pop_front(), Some((shard, ShardCommand::PublicationCutoffResult { connection_id: connection, reference: 1, success: true })) if shard == ShardId::new(0) && connection == connection_id(1))
-        );
-        let released = actor.deletion_rx.recv().await.unwrap();
-        actor.release_deletion(released);
+        for _ in 0..2 {
+            assert!(
+                matches!(actor.command_backlog.pop_front(), Some((shard, ShardCommand::PublicationCutoffResult { connection_id: connection, reference: 1, success: true })) if shard == ShardId::new(0) && connection == connection_id(1))
+            );
+        }
         assert_eq!(actor.deletion_bytes, 0);
 
         let received = make_track(2);
@@ -7862,7 +7922,7 @@ mod replacement_tests {
         }
         pulsebeam_runtime::task::yield_now().await;
         assert!(actor.deletion_rx.try_recv().is_err());
-        for ack in destination.cutoff_acks.drain(..) {
+        for (_, ack) in destination.packet_cutoffs.drain(..) {
             ack.send(()).unwrap();
         }
         for _ in 0..2 {

@@ -635,8 +635,114 @@ impl DirectRtpFixture {
         execution.apply_fabric_interests(&FabricInterests {
             publication: self.publication,
             revoke: change.closed,
+            cutoff: None,
             subscribe: Vec::new(),
         });
+    }
+
+    pub(crate) fn prove_scoped_tcp_cutoff(&mut self, handoff: Handoff) {
+        use crate::shard_update::{PacketCutoff, new_shard_update};
+        use pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty;
+
+        assert!(self.authorizes(handoff));
+        let connection = self.receiver().connection_id;
+        let exact = self.grants.get(self.publication, connection).unwrap();
+        let execution = &mut self.execution;
+        let shard = execution.shard_id;
+        let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
+        let local = "127.0.0.1:6000".parse().unwrap();
+        let remote = "127.0.0.1:5000".parse().unwrap();
+        let (flow, _outbound, drained) = crate::ice_tcp::fixture_with_drain(address, local, remote);
+        let stop = flow.cancellation();
+        let flow_id = flow.route.id;
+        assert!(execution.bind_tcp_flow(self.receiver, flow));
+        let (other, _other_outbound, _other_drain) =
+            crate::ice_tcp::fixture_with_drain(address, local, "127.0.0.1:5001".parse().unwrap());
+        let other_stop = other.cancellation();
+        assert!(execution.bind_tcp_flow(self.receiver, other));
+        let (write, offered) = oneshot::channel();
+        // Hold the writer at the socket boundary for this actual RTC ticket. The
+        // ICE-TCP scripted writer test exercises the partial bytes at that boundary.
+        execution.writes.track_flow_frame(
+            connection,
+            flow_id,
+            TcpFrame {
+                handoff,
+                grant: Some(exact.clone()),
+                cutoff: None,
+            },
+            offered,
+        );
+
+        let revoked = self.grants.replace(self.publication, &Default::default());
+        assert!(revoked.closed[0].same_grant(&exact));
+        let key = PacketCutoff {
+            connection,
+            reference: 1,
+        };
+        let (mut updates, rx) = new_shard_update(shard);
+        let mut application = crate::shard::updates::ShardUpdateApplication::new(shard, rx);
+        updates.stage_interests(
+            1,
+            FabricInterests {
+                publication: self.publication,
+                revoke: revoked.closed,
+                cutoff: Some(key),
+                subscribe: Vec::new(),
+            },
+        );
+        let mut applied = updates.stage_cutoff(1);
+        let mut retired = updates.stage_packet_cutoff(1, key);
+        updates.publish();
+        assert_eq!(application.apply(execution, 1), 1);
+        assert!(applied.try_recv().is_ok());
+        assert!(stop.is_cancelled());
+        assert!(write.is_closed());
+        assert!(!other_stop.is_cancelled());
+        assert!(matches!(retired.try_recv(), Err(Empty)));
+
+        self.install();
+        self.drive_fabric();
+        let exact_successor = self
+            .receiver()
+            .take_direct_install_reports()
+            .next()
+            .unwrap()
+            .authority;
+        assert!(exact_successor.is_live());
+        updates.stage_interests(
+            2,
+            FabricInterests {
+                publication: self.publication,
+                revoke: vec![exact],
+                cutoff: Some(key),
+                subscribe: Vec::new(),
+            },
+        );
+        let mut repeated = updates.stage_packet_cutoff(2, key);
+        let mut unrelated = updates.stage_packet_cutoff(
+            2,
+            PacketCutoff {
+                connection,
+                reference: 2,
+            },
+        );
+        updates.publish();
+        let execution = &mut self.execution;
+        assert_eq!(application.apply(execution, 1), 1);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        execution.poll_writer_completions(&mut cx);
+        assert!(matches!(retired.try_recv(), Err(Empty)));
+        assert!(matches!(repeated.try_recv(), Err(Empty)));
+        assert!(unrelated.try_recv().is_ok());
+        drained.send(()).unwrap();
+        assert!(execution.poll_writer_completions(&mut cx));
+        assert!(retired.try_recv().is_ok());
+        assert!(repeated.try_recv().is_ok());
+        assert!(!other_stop.is_cancelled());
+        assert!(exact_successor.is_live());
+        let publication = self.publication;
+        assert!(self.receiver().has_direct_rtp(publication));
     }
 
     pub(crate) fn handoff(&mut self) -> Option<Handoff> {
@@ -3458,6 +3564,7 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
     let subscribe = FabricInterests {
         publication: publication_id,
         revoke: Vec::new(),
+        cutoff: None,
         subscribe: interests
             .replace(publication_id, &[receiver_id].into())
             .opened,
@@ -3491,7 +3598,9 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
         None
     );
     let revoked = interests.replace(publication_id, &Default::default());
-    assert_eq!(revoked.closed, [receiver_id]);
+    assert_eq!(revoked.closed.len(), 1);
+    assert_eq!(revoked.closed[0].connection(), receiver_id);
+    assert!(!revoked.closed[0].is_live());
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, receiver),
         None,

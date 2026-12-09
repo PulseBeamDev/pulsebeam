@@ -122,10 +122,17 @@ pub(crate) struct TrackPlanUpdate {
     pub plan: Option<TrackPlan>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PacketCutoff {
+    pub connection: ConnectionId,
+    pub reference: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct FabricInterests {
     pub publication: PublicationKey,
-    pub revoke: Vec<ConnectionId>,
+    pub revoke: Vec<crate::route::fabric::subscriber::Subscriber>,
+    pub cutoff: Option<PacketCutoff>,
     pub subscribe: Vec<crate::route::fabric::subscriber::Subscriber>,
 }
 
@@ -138,7 +145,13 @@ impl FabricInterests {
     ) -> Self {
         Self {
             publication,
-            revoke,
+            revoke: revoke
+                .into_iter()
+                .map(|connection| {
+                    crate::route::fabric::subscriber::Subscriber::new(connection, publication)
+                })
+                .collect(),
+            cutoff: None,
             subscribe: subscribe
                 .into_iter()
                 .map(|connection| {
@@ -335,6 +348,7 @@ pub(crate) struct ShardUpdate {
     pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
+    pub packet_cutoffs: Vec<(PacketCutoff, oneshot::Sender<()>)>,
 }
 
 impl ShardUpdate {
@@ -362,6 +376,7 @@ impl ShardUpdate {
             cutoff_bindings: Vec::new(),
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
+            packet_cutoffs: Vec::new(),
         }
     }
 
@@ -386,6 +401,7 @@ impl ShardUpdate {
             && self.cutoff_bindings.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
+            && self.packet_cutoffs.is_empty()
     }
 
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
@@ -689,6 +705,22 @@ impl ShardUpdateWriter {
         generation: u64,
     ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
         self.stage_link_cutoff(generation, Vec::new())
+    }
+
+    pub(crate) fn stage_packet_cutoff(
+        &mut self,
+        generation: u64,
+        cutoff: PacketCutoff,
+    ) -> oneshot::Receiver<()> {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("a packet cutoff must have its own shard generation");
+        }
+        let (tx, rx) = oneshot::channel();
+        commit.packet_cutoffs.push((cutoff, tx));
+        rx
     }
 
     pub(crate) fn stage_endpoint_cutoff(

@@ -77,7 +77,7 @@ pub(crate) struct Interests {
 }
 
 pub(crate) struct Change {
-    pub(crate) closed: Vec<ConnectionId>,
+    pub(crate) closed: Vec<Subscriber>,
     pub(crate) opened: Vec<Subscriber>,
 }
 
@@ -98,9 +98,9 @@ impl Interests {
         let previous = self.active.entry(publication).or_default();
         let closed = previous
             .extract_if(.., |connection, _| !authorized.contains(connection))
-            .map(|(connection, subscriber)| {
+            .map(|(_, subscriber)| {
                 subscriber.close();
-                connection
+                subscriber
             })
             .collect();
         let opened = authorized

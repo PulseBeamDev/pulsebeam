@@ -1743,15 +1743,16 @@ impl TrackLifecycle {
         let delta = || FabricInterests {
             publication,
             revoke: Vec::new(),
+            cutoff: None,
             subscribe: Vec::new(),
         };
-        for connection in change.closed {
-            if let Some((_, meta)) = registry.get_connection(connection) {
+        for grant in change.closed {
+            if let Some((_, meta)) = registry.get_connection(grant.connection()) {
                 changes
                     .entry(meta.shard_id)
                     .or_insert_with(delta)
                     .revoke
-                    .push(connection);
+                    .push(grant);
             }
         }
         for subscriber in change.opened {
@@ -3835,7 +3836,9 @@ mod tests {
             panic!("expected one Fabric revocation");
         };
         assert_eq!(change.publication, identity.publication_id);
-        assert_eq!(change.revoke, [connection]);
+        assert_eq!(change.revoke.len(), 1);
+        assert_eq!(change.revoke[0].connection(), connection);
+        assert!(!change.revoke[0].is_live());
         assert!(change.subscribe.is_empty());
         assert_eq!(
             effect_kinds(&remove_last),
@@ -4520,7 +4523,9 @@ mod tests {
         };
         assert_eq!(*shard, ShardId::new(1));
         assert_eq!(change.publication, identity.publication_id);
-        assert_eq!(change.revoke, [connection]);
+        assert_eq!(change.revoke.len(), 1);
+        assert_eq!(change.revoke[0].connection(), connection);
+        assert!(!change.revoke[0].is_live());
         assert!(change.subscribe.is_empty());
         assert!(lifecycle.placements.is_empty());
         assert!(!lifecycle.topology.contains(identity));

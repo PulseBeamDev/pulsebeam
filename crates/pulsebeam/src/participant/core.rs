@@ -1301,12 +1301,16 @@ impl Connection {
             .is_some()
     }
 
-    pub(crate) fn retire_closed_direct_rtp(&mut self, publication: PublicationKey) {
+    pub(crate) fn retire_closed_direct_rtp(
+        &mut self,
+        grant: &crate::route::fabric::subscriber::Subscriber,
+    ) {
+        let publication = grant.publication();
         if self
             .direct_rtp
             .as_ref()
             .and_then(|inbox| inbox.binding(publication))
-            .is_some_and(|binding| !binding.authority.owners_live())
+            .is_some_and(|binding| binding.authority.grant().same_grant(grant))
         {
             self.revoke_direct_rtp(publication);
         }

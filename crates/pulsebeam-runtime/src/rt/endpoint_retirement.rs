@@ -221,6 +221,17 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
         }
     }
 
+    pub fn frame_ticket_mut(&mut self, key: K) -> Option<&mut T> {
+        Some(&mut self.entries.get_mut(&key)?.frame.as_mut()?.ticket)
+    }
+
+    pub fn flow_frames(&self) -> impl Iterator<Item = (K, &F, &T)> {
+        self.entries.iter().filter_map(|(&key, writers)| {
+            let frame = writers.frame.as_ref()?;
+            Some((key, frame.flow()?, &frame.ticket))
+        })
+    }
+
     pub fn frame_pending(&self, key: K) -> bool {
         self.entries
             .get(&key)
