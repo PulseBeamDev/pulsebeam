@@ -332,11 +332,14 @@ impl PublisherSends {
             } = permit.send;
             if let Ok((cutoff, pending)) = links.stage_wan_publisher_transport(
                 peer,
-                source,
-                ack,
-                expires,
+                crate::control::link::wan::PublisherSendSpec {
+                    shard: permit.shard,
+                    source,
+                    ack,
+                    expires,
+                    protected_wire_bps,
+                },
                 now,
-                protected_wire_bps,
             ) {
                 self.used.insert(ssrc);
                 self.entries.insert(

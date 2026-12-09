@@ -41,6 +41,15 @@ pub(in crate::control) struct WanLiveReceiveSpec {
     pub timing: Option<crate::route::fabric::WindowTiming>,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::control) struct PublisherSendSpec {
+    pub shard: ShardId,
+    pub source: WanSourceWindow,
+    pub ack: WanLiveRouteAck,
+    pub expires: Instant,
+    pub protected_wire_bps: Option<NonZeroU64>,
+}
+
 pub(in crate::control) struct RepairSendPermit {
     pub live: pulsebeam_link::NodeRouteKey,
     pub source: NonZeroU64,
@@ -329,12 +338,16 @@ impl Links {
     pub(in crate::control) fn stage_wan_publisher_transport(
         &mut self,
         peer: NetworkId,
-        source: WanSourceWindow,
-        ack: WanLiveRouteAck,
-        expires: Instant,
+        publish: PublisherSendSpec,
         now: Instant,
-        protected_wire_bps: Option<NonZeroU64>,
     ) -> Result<(BindingCutoff, wan_host::PendingTx), BindError> {
+        let PublisherSendSpec {
+            shard,
+            source,
+            ack,
+            expires,
+            protected_wire_bps,
+        } = publish;
         if now >= expires || !source.matches_ack(ack) {
             return Err(BindError::Closed);
         }
@@ -358,7 +371,12 @@ impl Links {
         let policy = protected_wire_bps.map_or(wan_host::SendPolicy::Renewable, |wire_bps| {
             wan_host::SendPolicy::Protected { wire_bps }
         });
-        self.stage_wan_send(peer, expected, ack.window, spec, policy, None)
+        let acknowledged = self.scoped_send_ack(
+            ack,
+            shard,
+            wan_host::RepairOwner::Publisher(source.publisher),
+        )?;
+        self.stage_wan_send(peer, expected, acknowledged, spec, policy, None)
     }
 
     pub(in crate::control) fn is_wan_peer(&self, peer: NetworkId) -> bool {
@@ -530,10 +548,21 @@ impl Links {
             purpose: pulsebeam_link::wan::Purpose::Live,
             expires: expires.into_std(),
         };
+        let acknowledged = self.scoped_send_ack(
+            ack,
+            input.destination.shard(),
+            wan_host::RepairOwner::Transit(input),
+        )?;
+        let repair = if ack.rtx.is_some() {
+            let commands = &self.wan.get(&upstream).ok_or(BindError::Closed)?.commands;
+            Some(commands.repair_upstream(input, parent.clone()))
+        } else {
+            None
+        };
         self.stage_wan_send(
             peer,
             expected,
-            ack.window,
+            acknowledged,
             spec,
             if renewable {
                 wan_host::SendPolicy::Renewable
@@ -543,6 +572,7 @@ impl Links {
             Some(wan_host::SendParent::Transit {
                 cutoff: parent,
                 window,
+                repair,
             }),
         )
     }
@@ -589,11 +619,38 @@ impl Links {
         )
     }
 
+    fn scoped_send_ack(
+        &self,
+        ack: WanLiveRouteAck,
+        shard: ShardId,
+        owner: wan_host::RepairOwner,
+    ) -> Result<wan_host::SendAck, BindError> {
+        let repair = if let Some(alias) = ack.rtx {
+            let tx = self
+                .wan_writers
+                .get(shard.index())
+                .filter(|tx| tx.is_live())
+                .ok_or(BindError::Closed)?;
+            Some(wan_host::RepairTarget {
+                alias,
+                shard,
+                owner,
+                tx: tx.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(wan_host::SendAck {
+            window: ack.window,
+            repair,
+        })
+    }
+
     fn stage_wan_send(
         &mut self,
         peer: NetworkId,
         expected: Window,
-        acknowledged: Window,
+        acknowledged: impl Into<wan_host::SendAck>,
         spec: pulsebeam_link::wan::WindowSpec,
         policy: wan_host::SendPolicy,
         parent: Option<wan_host::SendParent>,

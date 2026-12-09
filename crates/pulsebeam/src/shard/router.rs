@@ -3978,6 +3978,55 @@ impl ShardRuntime {
         })
     }
 
+    pub(super) fn answer_wan_rtx(
+        &self,
+        source: FabricSourceHandle,
+        now: pulsebeam_runtime::time::Instant,
+        request: crate::link::wan_host::RepairRequest,
+    ) -> Option<()> {
+        use crate::link::wan_host::RepairOwner;
+        let bound = self.fabric_sources.get(&source)?;
+        let position = request.position();
+        let (writer, ingress) = match (request.owner, &bound.ingress) {
+            (
+                RepairOwner::Publisher(publisher),
+                FabricIngress::Publisher {
+                    publisher_sends, ..
+                },
+            ) => {
+                let found = publisher_sends.iter().find(|hop| {
+                    hop.route.publisher == publisher && hop.route.tx.matches_repair(&request, now)
+                })?;
+                (&found.route.tx, None)
+            }
+            (
+                RepairOwner::Transit(input),
+                FabricIngress::Network {
+                    children, relays, ..
+                },
+            ) => {
+                if !input.window.is_some_and(|window| window.contains(position)) {
+                    return None;
+                }
+                let child = children
+                    .iter()
+                    .find(|child| child.spec == input && child.lifetime.is_live())?;
+                (
+                    relays.rtx_writer(input, &request, now)?,
+                    Some(child.ingress),
+                )
+            }
+            _ => return None,
+        };
+        if let Some((original, expires)) = bound.fanout.cached_peer_image(position, ingress, now) {
+            tracing::debug!(target: "pulsebeam::link::wan_host::repair", position, "WAN repair cache hit");
+            writer.send_rtx(request, now, expires, original.clone());
+        } else {
+            writer.repair_miss(&request, now);
+        }
+        Some(())
+    }
+
     fn media_repair_cache(
         &self,
         lookup: &crate::route::fabric::relay::MediaRepairLookup,

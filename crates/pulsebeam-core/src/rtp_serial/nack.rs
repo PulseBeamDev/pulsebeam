@@ -47,12 +47,16 @@ impl NackSchedule {
         now: Instant,
         expires: Option<Instant>,
     ) {
-        let floor = position.saturating_sub(Self::WINDOW.saturating_sub(1) as u64);
-        self.holes.retain(|hole| {
-            hole.position >= floor
-                && hole.position != position
-                && hole.expires.is_none_or(|expires| now < expires)
-        });
+        let floor = Self::floor(highest.map_or(position, |highest| highest.max(position)));
+        while self.holes.front().is_some_and(|hole| hole.position < floor) {
+            self.holes.pop_front();
+        }
+        if let Ok(index) = self
+            .holes
+            .binary_search_by_key(&position, |hole| hole.position)
+        {
+            self.holes[index].attempts = self.timing.attempts;
+        }
         let Some(highest) = highest.filter(|highest| *highest < position) else {
             return;
         };
@@ -75,8 +79,48 @@ impl NackSchedule {
         }
     }
 
+    fn floor(highest: u64) -> u64 {
+        highest.saturating_sub(Self::WINDOW.saturating_sub(1) as u64)
+    }
+
+    /// Coalesce an authorized downstream cache miss into this sequence space.
+    /// A repeated miss cannot restart the retry budget or extend expiry.
+    pub fn request(&mut self, highest: u64, position: u64, now: Instant, expires: Instant) {
+        if !(Self::floor(highest)..=highest).contains(&position)
+            || now >= expires
+            || self.timing.attempts == 0
+        {
+            return;
+        }
+        let Err(index) = self
+            .holes
+            .binary_search_by_key(&position, |hole| hole.position)
+        else {
+            return;
+        };
+        if self.holes.len() < Self::WINDOW {
+            self.holes.insert(
+                index,
+                Hole {
+                    position,
+                    due: now,
+                    expires: Some(expires),
+                    attempts: 0,
+                },
+            );
+        }
+    }
+
+    fn pending(hole: &Hole, attempts: u8) -> bool {
+        hole.attempts < attempts && hole.expires.is_none_or(|expires| hole.due < expires)
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.holes.iter().map(|hole| hole.due).min()
+        self.holes
+            .iter()
+            .filter(|hole| Self::pending(hole, self.timing.attempts))
+            .map(|hole| hole.due)
+            .min()
     }
 
     /// Take one Generic NACK PID/BLP pair. Nearby holes coalesce only if each
@@ -85,30 +129,29 @@ impl NackSchedule {
     pub fn poll(&mut self, now: Instant) -> Option<(u16, u16)> {
         let mut first = None;
         let mut lost = 0;
-        self.holes.retain_mut(|hole| {
+        for hole in &mut self.holes {
             if hole.expires.is_some_and(|expires| now >= expires) {
-                return false;
+                hole.attempts = self.timing.attempts;
             }
-            if hole.due > now {
-                return true;
+            if !Self::pending(hole, self.timing.attempts) || hole.due > now {
+                continue;
             }
             if let Some(pid) = first {
                 let offset = hole.position.saturating_sub(pid);
                 if !(1..=16).contains(&offset) {
-                    return true;
+                    continue;
                 }
                 lost |= 1 << offset.saturating_sub(1);
             } else {
                 first = Some(hole.position);
             }
             hole.attempts = hole.attempts.saturating_add(1);
-            let Some(next) = now.checked_add(self.timing.retry) else {
-                return false;
-            };
-            hole.due = next;
-            hole.attempts < self.timing.attempts
-                && hole.expires.is_none_or(|expires| next < expires)
-        });
+            if let Some(next) = now.checked_add(self.timing.retry) {
+                hole.due = next;
+            } else {
+                hole.attempts = self.timing.attempts;
+            }
+        }
         let [.., a, b] = first?.to_be_bytes();
         Some((u16::from_be_bytes([a, b]), lost))
     }
@@ -117,6 +160,28 @@ impl NackSchedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downstream_misses_share_the_existing_retry_budget_and_expiry() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(10);
+        let expires = now + delay * 3;
+        let mut schedule = NackSchedule::new(Timing {
+            reorder: delay,
+            retry: delay,
+            attempts: 1,
+        });
+        schedule.observe(Some(100), 103, now, Some(expires));
+        schedule.request(103, 101, now, expires);
+        schedule.request(103, 104, now, expires);
+        schedule.request(103, 100, now, expires);
+        assert_eq!(schedule.poll(now), Some((100, 0)));
+        assert_eq!(schedule.poll(now + delay), Some((101, 1)));
+        schedule.request(103, 100, now + delay, expires);
+        schedule.request(103, 101, now + delay, expires);
+        assert_eq!(schedule.next_deadline(), None);
+        assert_eq!(schedule.poll(expires), None);
+    }
 
     #[test]
     fn only_due_and_unexpired_positions_are_coalesced() {

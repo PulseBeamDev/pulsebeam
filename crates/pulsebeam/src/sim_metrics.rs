@@ -216,7 +216,7 @@ pub(crate) fn drop_wan_live_data(edge: (IpAddr, IpAddr), position: u64) -> bool 
     })
 }
 
-pub(crate) fn record_wan_data_repair(edge: (IpAddr, IpAddr), position: u64) {
+pub(crate) fn record_wan_data_rtx(edge: (IpAddr, IpAddr), position: u64) {
     SAMPLES.with_borrow_mut(|samples| {
         if let Some(loss) = samples
             .wan_data_loss

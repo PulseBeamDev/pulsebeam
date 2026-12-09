@@ -841,6 +841,27 @@ impl ShardCore {
         self.execution.on_shard_frames(frames, now, router);
     }
 
+    pub(super) fn on_wan_rtx(
+        &mut self,
+        now: Instant,
+        request: crate::link::wan_host::RepairRequest,
+    ) {
+        use crate::link::wan_host::RepairOwner;
+        let source = match request.owner {
+            RepairOwner::Publisher(publisher) => publisher
+                .data_publisher()
+                .and_then(|publisher| self.execution.authorized_data_publisher_source(publisher))
+                .map(|(_, source)| source),
+            RepairOwner::Transit(parent) => self
+                .execution
+                .runtime
+                .network_fabric_source(parent.destination),
+        };
+        if let Some(source) = source {
+            self.execution.runtime.answer_wan_rtx(source, now, request);
+        }
+    }
+
     pub(super) fn on_network_fabric(
         &mut self,
         address: crate::route::NodeRouteAddress,
@@ -4937,7 +4958,9 @@ impl ShardExecution {
                     crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
                 }
             }
-            ShardFrame::QuicIngress { .. } | ShardFrame::FabricWanImage { .. } => {}
+            ShardFrame::QuicIngress { .. }
+            | ShardFrame::FabricWanImage { .. }
+            | ShardFrame::WanRtx(_) => {}
             ShardFrame::Reverse { address, packet } => self.on_reverse_frame(address, packet, now),
         }
     }

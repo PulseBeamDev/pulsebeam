@@ -69,7 +69,15 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .unwrap();
     let (port, mut mailbox) = control.create_port().unwrap();
+    let (writer_port, mut writer_mailbox) = control.create_port().unwrap();
+    let (_, writer) = control
+        .bind_send(Destination::Local {
+            port: writer_port,
+            tag: pulsebeam_link::DeliveryTag::from_raw(0),
+        })
+        .unwrap();
     let mut links = Links::new(control, vec![port], origin);
+    links.set_wan_writers(vec![writer]);
     let address = "127.0.0.1:0".parse().unwrap();
     let (sender_host, sender) = wan_host::Service::bind(address, origin, None)
         .await
@@ -309,26 +317,40 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     let ack = offers[0];
     let deadline = now + Duration::from_secs(2);
+    let publish = PublisherSendSpec {
+        shard: ShardId::new(0),
+        source,
+        ack,
+        expires: deadline,
+        protected_wire_bps: None,
+    };
     assert!(matches!(
         links.stage_wan_publisher_transport(
             sender_peer,
-            source,
-            WanLiveRouteAck {
-                sequence_anchor: 1 << 32,
-                ..ack
+            PublisherSendSpec {
+                ack: WanLiveRouteAck {
+                    sequence_anchor: 1 << 32,
+                    ..ack
+                },
+                ..publish
             },
-            deadline,
             now,
-            None,
         ),
         Err(BindError::Closed)
     ));
     assert!(matches!(
-        links.stage_wan_publisher_transport(sender_peer, source, ack, now, now, None),
+        links.stage_wan_publisher_transport(
+            sender_peer,
+            PublisherSendSpec {
+                expires: now,
+                ..publish
+            },
+            now
+        ),
         Err(BindError::Closed)
     ));
     let (send_cutoff, mut pending) = links
-        .stage_wan_publisher_transport(sender_peer, source, ack, deadline, now, None)
+        .stage_wan_publisher_transport(sender_peer, publish, now)
         .unwrap();
     let tx = pulsebeam_runtime::time::timeout(timeout, async {
         loop {
@@ -367,6 +389,54 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window, position, packet: received, .. } }
         if ingress == child.ingress && window == live_window && position == start && received.same_content(&packet))
     );
+
+    let at = |offset| {
+        FabricPacket::new(
+            Header {
+                sequence: packet.header().sequence + offset,
+                ..packet.header()
+            },
+            &[],
+            vec![1; 64].into_boxed_slice(),
+        )
+        .unwrap()
+    };
+    assert!(tx.try_send(Instant::now(), deadline, start + 2, at(2)));
+    let mut feedback = Vec::new();
+    assert!(
+        pulsebeam_runtime::time::timeout(timeout, writer_mailbox.readable())
+            .await
+            .unwrap()
+    );
+    assert_eq!(writer_mailbox.try_recv_batch(&mut feedback, 1), 1);
+    let ShardFrame::WanRtx(request) = feedback.pop().unwrap().packet else {
+        panic!("exact protected feedback expected");
+    };
+    assert_eq!(request.position(), start + 1);
+    assert!(
+        matches!(request.owner, wan_host::RepairOwner::Publisher(owner) if owner == source.publisher)
+    );
+    assert!(tx.matches_repair(&request, Instant::now()));
+    let expected = at(1);
+    tx.send_rtx(*request, Instant::now(), deadline, expected.clone());
+    let repaired = pulsebeam_runtime::time::timeout(timeout, async {
+        loop {
+            assert!(mailbox.readable().await);
+            mailbox.try_recv_batch(&mut frames, 1);
+            let ShardFrame::FabricWanImage { ingress, image } = frames.pop().unwrap().packet else {
+                panic!("media expected");
+            };
+            if image.position == start + 1 {
+                break (ingress, image);
+            }
+            assert_eq!(image.position, start + 2);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(repaired.0, child.ingress);
+    assert_eq!(repaired.1.window, live_window);
+    assert!(repaired.1.packet.same_content(&expected));
 
     let interest = Interest {
         parent: child,
@@ -712,11 +782,12 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (_, mut flight) = links
         .stage_wan_publisher_transport(
             sender_peer,
-            replacement_source,
-            replacement_ack,
-            deadline,
+            PublisherSendSpec {
+                source: replacement_source,
+                ack: replacement_ack,
+                ..publish
+            },
             now,
-            None,
         )
         .unwrap();
     let replacement_tx = pulsebeam_runtime::time::timeout(timeout, async {

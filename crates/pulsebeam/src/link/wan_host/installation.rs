@@ -42,6 +42,18 @@ impl Commands {
         self.peer
     }
 
+    pub(crate) fn repair_upstream(
+        &self,
+        input: LiveNetworkChild,
+        cutoff: pulsebeam_link::BindingCutoff,
+    ) -> RepairUpstream {
+        RepairUpstream {
+            sender: self.sender.clone(),
+            input,
+            cutoff,
+        }
+    }
+
     pub(crate) fn select_projection(
         &self,
         window: Window,
@@ -69,6 +81,48 @@ impl Commands {
     }
 }
 
+impl Drop for Commands {
+    fn drop(&mut self) {
+        self.sender.close();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RepairUpstream {
+    sender: pulsebeam_queue::Sender<Command>,
+    input: LiveNetworkChild,
+    cutoff: pulsebeam_link::BindingCutoff,
+}
+
+impl RepairUpstream {
+    pub(super) fn request(
+        &self,
+        position: u64,
+        expires: Instant,
+        downstream: &pulsebeam_link::BindingCutoff,
+    ) {
+        if self.cutoff.is_live() {
+            let _ = self
+                .sender
+                .try_send(Command::NackUpstream(Box::new(UpstreamMiss {
+                    input: self.input,
+                    binding: self.cutoff.id(),
+                    downstream: downstream.clone(),
+                    position,
+                    expires,
+                })));
+        }
+    }
+}
+
+pub(crate) struct UpstreamMiss {
+    pub input: LiveNetworkChild,
+    pub binding: pulsebeam_link::BindingId,
+    pub downstream: pulsebeam_link::BindingCutoff,
+    pub position: u64,
+    pub expires: Instant,
+}
+
 pub(crate) struct ChildInstall<T> {
     pub child: T,
     pub tx: LinkTx<ShardFrame>,
@@ -81,6 +135,7 @@ pub(crate) enum Command {
     Warm(super::warm::Install),
     ForwardWarm(Box<super::warm::Forward>),
     LookupWarm(super::warm::Lookup),
+    NackUpstream(Box<UpstreamMiss>),
     SelectProjection {
         window: Window,
         incarnation: std::num::NonZeroU64,

@@ -808,9 +808,12 @@ impl ControllerActor {
         &mut self,
         links: pulsebeam_link::LinkControl<crate::shard::worker::ShardFrame>,
         ports: Vec<pulsebeam_link::PortId>,
+        writers: Vec<pulsebeam_link::LinkTx<crate::shard::worker::ShardFrame>>,
         origin: pulsebeam_runtime::time::Instant,
     ) {
-        self.links = Some(super::link::Links::new(links, ports, origin));
+        let mut links = super::link::Links::new(links, ports, origin);
+        links.set_wan_writers(writers);
+        self.links = Some(links);
     }
 
     pub(crate) fn set_link_node(&mut self, node: log::RelayNode) {

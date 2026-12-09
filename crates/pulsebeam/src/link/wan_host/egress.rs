@@ -1,6 +1,6 @@
 use std::{fmt, num::NonZeroU64, task::Poll};
 
-use pulsebeam_link::{BindError, BindingCutoff, BindingId};
+use pulsebeam_link::{BindError, BindingCutoff, BindingId, wan::Codec};
 use pulsebeam_runtime::sync::oneshot;
 
 use super::*;
@@ -116,6 +116,13 @@ struct Active {
     deadline: Option<wan::LiveDeadline>,
     cutoff: BindingCutoff,
     parent: Option<ParentGate>,
+    rtx: Option<ActiveRtx>,
+}
+
+struct ActiveRtx {
+    stream: wan::RepairStream,
+    target: RepairTarget,
+    sequence: u16,
 }
 
 impl Active {
@@ -146,7 +153,7 @@ impl Drop for Active {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Scope {
     binding: BindingId,
     window: Window,
@@ -163,7 +170,12 @@ pub(super) struct Media {
     queued_at: Instant,
     position: u64,
     packet: OwnedPacket,
-    omitted: Option<OmissionRun>,
+    mode: MediaMode,
+}
+
+enum MediaMode {
+    Live(Option<OmissionRun>),
+    Rtx(Box<wan::Repair<Window>>),
 }
 
 struct Blocked {
@@ -189,6 +201,7 @@ pub(crate) enum SendParent {
     Transit {
         cutoff: BindingCutoff,
         window: Window,
+        repair: Option<super::installation::RepairUpstream>,
     },
     Repair(ParentSend),
     Warm(super::warm::Fence),
@@ -232,12 +245,53 @@ pub(crate) enum SendPolicy {
     Protected { wire_bps: NonZeroU64 },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RepairOwner {
+    Publisher(crate::shard_update::PublisherAnchor),
+    Transit(LiveNetworkChild),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RepairRequest {
+    pub owner: RepairOwner,
+    pub shard: crate::id::ShardId,
+    scope: Scope,
+    request: wan::Repair<Window>,
+}
+
+impl RepairRequest {
+    pub(crate) fn position(&self) -> u64 {
+        self.request.position()
+    }
+}
+
+pub(crate) struct RepairTarget {
+    pub alias: NonZeroU32,
+    pub owner: RepairOwner,
+    pub shard: crate::id::ShardId,
+    pub tx: LinkTx<ShardFrame>,
+}
+
+pub(crate) struct SendAck {
+    pub window: Window,
+    pub repair: Option<RepairTarget>,
+}
+
+impl From<Window> for SendAck {
+    fn from(window: Window) -> Self {
+        Self {
+            window,
+            repair: None,
+        }
+    }
+}
+
 pub(crate) struct Install {
     protected_wire_bps: Option<NonZeroU64>,
     cutoff: BindingCutoff,
     parent: Option<SendParent>,
     window: Window,
-    acknowledged: Window,
+    acknowledged: SendAck,
     spec: WindowSpec,
     deadline: Option<wan::LiveDeadline>,
     report: oneshot::Sender<Result<(), Error>>,
@@ -253,6 +307,13 @@ pub(crate) struct WanTx {
     deadline: Option<wan::LiveDeadline>,
     class: Class,
     sender: pulsebeam_queue::Sender<Media>,
+    repair: Option<Box<RepairTx>>,
+}
+
+#[derive(Clone)]
+struct RepairTx {
+    sender: pulsebeam_queue::Sender<Media>,
+    upstream: Option<super::installation::RepairUpstream>,
 }
 
 impl PartialEq for WanTx {
@@ -301,6 +362,7 @@ impl SendFixture {
             deadline: None,
             class: media_class(window, Purpose::Live, false),
             sender,
+            repair: None,
         };
         (Self { links, receiver }, peer, tx)
     }
@@ -314,7 +376,10 @@ impl SendFixture {
 
     pub(crate) fn take(&mut self) -> Option<(u64, Option<OmissionRun>)> {
         let media = self.receiver.try_recv().ok()?;
-        Some((media.position, media.omitted))
+        let MediaMode::Live(omitted) = media.mode else {
+            return None;
+        };
+        Some((media.position, omitted))
     }
 }
 
@@ -354,6 +419,55 @@ impl WanTx {
     #[cfg(test)]
     pub(crate) fn cutoff(&self) -> BindingCutoff {
         self.cutoff.clone()
+    }
+
+    pub(crate) fn matches_repair(&self, request: &RepairRequest, now: Instant) -> bool {
+        self.repair.is_some()
+            && self.cutoff.id() == request.scope.binding
+            && self.window == request.scope.window
+            && self.is_live()
+            && now < request.scope.deadline.min(self.expires())
+            && self.covers(request.position())
+    }
+
+    pub(crate) fn send_rtx(
+        &self,
+        request: RepairRequest,
+        now: Instant,
+        expires: Instant,
+        packet: OwnedPacket,
+    ) {
+        let deadline = expires.min(request.scope.deadline).min(self.expires());
+        if now >= deadline || !self.matches_repair(&request, now) {
+            return;
+        }
+        if let Some(repair) = &self.repair {
+            let _ = repair.sender.try_send(Media {
+                scope: Scope {
+                    deadline,
+                    ..request.scope
+                },
+                queued_at: now,
+                position: request.position(),
+                packet,
+                mode: MediaMode::Rtx(Box::new(request.request)),
+            });
+        }
+    }
+
+    pub(crate) fn repair_miss(&self, request: &RepairRequest, now: Instant) {
+        if self.matches_repair(request, now)
+            && let Some(upstream) = self
+                .repair
+                .as_ref()
+                .and_then(|repair| repair.upstream.as_ref())
+        {
+            upstream.request(
+                request.position(),
+                request.scope.deadline.min(self.expires()),
+                &self.cutoff,
+            );
+        }
     }
 
     pub(crate) fn covers(&self, position: u64) -> bool {
@@ -410,7 +524,7 @@ impl WanTx {
                 queued_at: now,
                 position,
                 packet,
-                omitted,
+                mode: MediaMode::Live(omitted),
             })
             .is_ok();
         if self.class == Class::Audio {
@@ -480,12 +594,13 @@ impl Commands {
         &self,
         cutoff: BindingCutoff,
         window: Window,
-        acknowledged: Window,
+        acknowledged: impl Into<SendAck>,
         spec: WindowSpec,
         policy: SendPolicy,
         parent: Option<SendParent>,
     ) -> Result<PendingTx, BindError> {
         let (report, receipt) = oneshot::channel();
+        let acknowledged = acknowledged.into();
         let deadline =
             (!matches!(policy, SendPolicy::Fixed)).then(|| wan::LiveDeadline::new(spec.expires));
         let protected_wire_bps = match policy {
@@ -502,6 +617,15 @@ impl Commands {
             deadline: deadline.clone(),
             class,
             sender: self.media[class].clone(),
+            repair: acknowledged.repair.as_ref().map(|_| {
+                Box::new(RepairTx {
+                    sender: self.media[Class::Repair].clone(),
+                    upstream: match &parent {
+                        Some(SendParent::Transit { repair, .. }) => repair.clone(),
+                        _ => None,
+                    },
+                })
+            }),
         };
         let pending = PendingTx {
             tx: Some(tx),
@@ -623,13 +747,21 @@ impl Egress {
                     }
                     continue;
                 };
-                if route.class() != class {
+                let (required, omitted, extra) = match media.mode {
+                    MediaMode::Live(omitted) => (route.class(), omitted, 0),
+                    MediaMode::Rtx(_) if route.rtx.is_some() => {
+                        (Class::Repair, None, size_of::<u16>())
+                    }
+                    MediaMode::Rtx(_) => continue,
+                };
+                if required != class {
                     continue;
                 }
                 let window = media.scope.window;
-                let Ok(cost) = Window::protected_len(&media.packet, media.omitted) else {
+                let Ok(cost) = Window::protected_len(&media.packet, omitted) else {
                     continue;
                 };
+                let cost = cost.saturating_add(extra);
                 if !self.queued.push(class, window.ssrc(), cost, media) && class == Class::Audio {
                     opus_egress_event("fabric_wan_opus_schedule_full");
                 }
@@ -722,6 +854,59 @@ impl Egress {
 }
 
 impl WanHost {
+    pub(super) fn dispatch_repairs(
+        &self,
+        now: Instant,
+        observed: ReceiveTime,
+        requests: Vec<wan::Repair<Window>>,
+    ) {
+        let Some(repair_limit) =
+            now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+        else {
+            return;
+        };
+        for request in requests {
+            let primary = request.primary();
+            let window = primary.descriptor();
+            tracing::debug!(target: "pulsebeam::link::wan_host::repair", ?window, position = request.position(), "authenticated WAN NACK");
+            let Some(active) = self
+                .egress
+                .routes
+                .get(&window.ssrc())
+                .filter(|active| active.route == primary && active.is_live())
+            else {
+                continue;
+            };
+            let Some(rtx) = &active.rtx else { continue };
+            let deadline = repair_limit.min(Instant::from_std(active.expires()));
+            if now >= deadline {
+                continue;
+            }
+            let scope = Scope {
+                binding: active.cutoff.id(),
+                window,
+                deadline,
+            };
+            let RepairTarget {
+                owner, shard, tx, ..
+            } = &rtx.target;
+            let expires = LinkTime::from_nanos(
+                u64::try_from(deadline.saturating_duration_since(self.origin).as_nanos())
+                    .unwrap_or(u64::MAX),
+            );
+            let _ = tx.try_send_received(
+                ShardFrame::WanRtx(Box::new(RepairRequest {
+                    owner: *owner,
+                    shard: *shard,
+                    scope,
+                    request,
+                })),
+                observed,
+                expires,
+            );
+        }
+    }
+
     pub(super) fn install_send(&mut self, now: Instant, install: Install) {
         let Install {
             protected_wire_bps,
@@ -749,6 +934,7 @@ impl WanHost {
                 Some(SendParent::Transit {
                     cutoff,
                     window: input,
+                    ..
                 }),
             ) => {
                 cutoff.is_live()
@@ -794,8 +980,11 @@ impl WanHost {
             }
             _ => false,
         };
-        if window != acknowledged
+        if window != acknowledged.window
             || !allowed_parent
+            || (acknowledged.repair.is_some()
+                && (spec.purpose != Purpose::Live
+                    || window.profile() != pulsebeam_core::fabric::Profile::Data))
             || !cutoff.is_live()
             || report.is_closed()
             || self.egress.routes.contains_key(&window.ssrc())
@@ -840,9 +1029,32 @@ impl WanHost {
                 return;
             }
         };
-        let activated = self.activate_send(now, route, acknowledged, spec);
-        let live = activated.is_ok();
-        if report.send(activated).is_ok() && live {
+        let rtx = self
+            .activate_send(now, route, acknowledged.window, spec)
+            .and_then(|()| {
+                acknowledged
+                    .repair
+                    .map(|target| {
+                        let stream = self.driver.install_rtx(
+                            now.into_std(),
+                            route,
+                            target.alias,
+                            window.payload_types(),
+                        )?;
+                        Ok(ActiveRtx {
+                            stream,
+                            target,
+                            sequence: 0,
+                        })
+                    })
+                    .transpose()
+            });
+        let (result, rtx) = match rtx {
+            Ok(rtx) => (Ok(()), rtx),
+            Err(error) => (Err(error), None),
+        };
+        let live = result.is_ok();
+        if report.send(result).is_ok() && live {
             self.egress.routes.insert(
                 window.ssrc(),
                 Active {
@@ -851,6 +1063,7 @@ impl WanHost {
                     deadline,
                     cutoff,
                     parent: parent.as_ref().map(SendParent::gate),
+                    rtx,
                 },
             );
         } else {
@@ -931,14 +1144,53 @@ impl WanHost {
                 let Some(route) = self.egress.route(now, media.scope) else {
                     continue;
                 };
-                let Ok(prepared) = self.prepare_projected(
-                    now,
-                    route.route,
-                    media.position,
-                    &media.packet,
-                    media.omitted,
-                ) else {
-                    continue;
+                let ticket = route.route;
+                let prepared = match media.mode {
+                    MediaMode::Live(omitted) => {
+                        self.prepare_projected(now, ticket, media.position, &media.packet, omitted)
+                    }
+                    MediaMode::Rtx(request) => {
+                        if request.primary() != ticket {
+                            continue;
+                        }
+                        let Some(rtx) = self
+                            .egress
+                            .routes
+                            .get_mut(&media.scope.window.ssrc())
+                            .and_then(|route| route.rtx.as_mut())
+                        else {
+                            continue;
+                        };
+                        let sequence = rtx.sequence;
+                        if u64::from(sequence) >= pulsebeam_core::fabric::wan::WINDOW_SPAN {
+                            continue;
+                        }
+                        rtx.sequence = sequence.saturating_add(1);
+                        self.driver
+                            .prepare_repair_with(
+                                now.into_std(),
+                                rtx.stream,
+                                *request,
+                                sequence,
+                                media.scope.deadline.into_std(),
+                                |codec, primary, bytes| {
+                                    codec.encode(
+                                        primary.descriptor(),
+                                        media.position,
+                                        &media.packet,
+                                        bytes,
+                                    )
+                                },
+                            )
+                            .map_err(Error::from)
+                    }
+                };
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        tracing::debug!(target: "pulsebeam::link::wan_host::repair", position = media.position, ?error, "WAN prepare rejected");
+                        continue;
+                    }
                 };
                 Blocked {
                     scope: media.scope,

@@ -2086,7 +2086,7 @@ async fn prove_payload(
         );
         anyhow::ensure!(
             loss.repaired.len() == 1 && loss.repaired.contains(&position),
-            "WAN DATA position {position} did not receive exact authenticated repair: {loss:?}; SDK: {outcome:?}"
+            "WAN DATA position {position} did not receive exact authenticated RTX: {loss:?}; SDK: {outcome:?}"
         );
         outcome.with_context(|| format!("repaired WAN DATA record did not assemble: {loss:?}"))?;
         let (late, _) = agent_for(

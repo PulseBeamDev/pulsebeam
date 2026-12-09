@@ -38,7 +38,10 @@ mod service;
 mod warm;
 #[cfg(test)]
 pub(crate) use egress::SendFixture;
-pub(crate) use egress::{ParentSend, PendingTx, SendParent, SendPolicy, WanTx};
+pub(crate) use egress::{
+    ParentSend, PendingTx, RepairOwner, RepairRequest, RepairTarget, SendAck, SendParent,
+    SendPolicy, WanTx,
+};
 pub(crate) use installation::{ChildInstall, Commands, ReceiveCommand};
 use installation::{Command, Pending};
 pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
@@ -130,7 +133,7 @@ struct LiveReceive {
 
 struct ReceiveRepair {
     alias: NonZeroU32,
-    highest: Option<u64>,
+    bounds: Option<(u64, u64)>,
     schedule: NackSchedule,
 }
 
@@ -138,7 +141,7 @@ impl ReceiveRepair {
     fn new(alias: NonZeroU32) -> Self {
         Self {
             alias,
-            highest: None,
+            bounds: None,
             schedule: NackSchedule::new(Timing {
                 reorder: std::time::Duration::from_millis(12),
                 retry: std::time::Duration::from_millis(60),
@@ -151,11 +154,17 @@ impl ReceiveRepair {
         let expires = now
             .checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
             .map_or(expires, |limit| expires.min(limit));
-        self.schedule
-            .observe(self.highest, position, now, Some(expires));
-        self.highest = Some(
-            self.highest
-                .map_or(position, |highest| highest.max(position)),
+        self.schedule.observe(
+            self.bounds.map(|(_, high)| high),
+            position,
+            now,
+            Some(expires),
+        );
+        self.bounds = Some(
+            self.bounds
+                .map_or((position, position), |(first, highest)| {
+                    (first.min(position), highest.max(position))
+                }),
         );
     }
 }
@@ -602,6 +611,7 @@ impl WanHost {
                 }
                 Ok(Command::ForwardWarm(forward)) => self.forward_warm(now, *forward),
                 Ok(Command::LookupWarm(lookup)) => self.lookup_warm(now, lookup),
+                Ok(Command::NackUpstream(miss)) => self.coalesce_upstream(now, *miss),
                 Ok(Command::SelectProjection {
                     window,
                     incarnation,
@@ -674,6 +684,41 @@ impl WanHost {
         Ok(())
     }
 
+    fn coalesce_upstream(&mut self, now: Instant, miss: installation::UpstreamMiss) {
+        if now >= miss.expires || !miss.downstream.is_live() {
+            return;
+        }
+        let Some(window) = miss
+            .input
+            .window
+            .filter(|window| window.contains(miss.position))
+        else {
+            return;
+        };
+        let Some(route) = self.receives.get_mut(&window.ssrc()).filter(|route| {
+            route.window.descriptor() == window
+                && route.destinations.iter().any(|destination| {
+                    destination.child == miss.input
+                        && destination.tx.is_live()
+                        && destination
+                            .tx
+                            .local_cutoff()
+                            .is_some_and(|cutoff| cutoff.id() == miss.binding)
+                })
+        }) else {
+            return;
+        };
+        let expires = route.expires().min(miss.expires.into_std());
+        if let Some(repair) = &mut route.repair
+            && let Some((first, highest)) = repair.bounds
+            && miss.position >= first
+        {
+            repair
+                .schedule
+                .request(highest, miss.position, now.into_std(), expires);
+        }
+    }
+
     fn send_pending_nacks(&mut self, now: Instant) {
         let now = now.into_std();
         let socket = &mut self.socket;
@@ -693,11 +738,12 @@ impl WanHost {
             })
             .take(RECEIVE_BUDGET)
         {
-            let _ = self
+            let sent = self
                 .driver
                 .send_nack(now, ticket, pair, &mut |destination, bytes| {
                     send(socket, destination, bytes)
                 });
+            tracing::debug!(target: "pulsebeam::link::wan_host::repair", window = ?ticket.descriptor(), ?pair, ?sent, "WAN NACK");
         }
     }
 
@@ -732,6 +778,9 @@ impl WanHost {
         self.sync_lease(now);
         match received {
             Ok(Some(wan::Ingress::Media(image))) => self.deliver(image, observed, now),
+            Ok(Some(wan::Ingress::Repair(requests))) => {
+                self.dispatch_repairs(now, observed, requests);
+            }
             Err(error) if self.driver.is_closed() => return Err(error.into()),
             _ => {}
         }
@@ -906,9 +955,9 @@ impl WanHost {
         };
         #[cfg(feature = "sim")]
         if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Data
-            && (image.repaired || matches!(spec.purpose, Purpose::Repair { .. }))
+            && image.repaired
         {
-            crate::sim_metrics::record_wan_data_repair(
+            crate::sim_metrics::record_wan_data_rtx(
                 (self.binding().peer.ip(), self.socket.local_addr().ip()),
                 image.position,
             );

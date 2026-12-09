@@ -947,7 +947,19 @@ impl SourceFanout {
         ingress: Option<NonZeroU64>,
         now: Instant,
     ) -> Option<(&OwnedPacket, Instant)> {
-        if self.fenced || self.emission.profile() == Profile::Data {
+        if self.emission.profile() == Profile::Data {
+            return None;
+        }
+        self.cached_peer_image(sequence, ingress, now)
+    }
+
+    pub(crate) fn cached_peer_image(
+        &self,
+        sequence: u64,
+        ingress: Option<NonZeroU64>,
+        now: Instant,
+    ) -> Option<(&OwnedPacket, Instant)> {
+        if self.fenced {
             return None;
         }
         let frozen = self.fates.get(&sequence)?;

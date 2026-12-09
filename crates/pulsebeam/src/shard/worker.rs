@@ -226,6 +226,7 @@ pub(crate) enum ShardFrame {
     FabricDataRepair(crate::route::fabric::ShardDataRepair),
     FabricDataRepairImage(crate::route::fabric::ShardDataRepairImage),
     FabricRefresh(crate::route::fabric::ShardBinding),
+    WanRtx(Box<crate::link::wan_host::RepairRequest>),
     FabricWanImage {
         ingress: pulsebeam_link::FabricIngress,
         image: crate::route::fabric::NetworkPacket,
@@ -409,7 +410,7 @@ pub(crate) fn send_link_frame(
             }
             (Instant::now(), None)
         }
-        ShardFrame::FabricWanImage { .. } => return false,
+        ShardFrame::FabricWanImage { .. } | ShardFrame::WanRtx(_) => return false,
         ShardFrame::Reverse { .. } | ShardFrame::FabricRefresh(_) => (Instant::now(), None),
     };
     let received_at = pulsebeam_link::ReceiveTime {
@@ -456,7 +457,7 @@ pub(super) fn bind_received_frame(
                 && binding.destination.shard() != shard
                 && received.tag == shard_tag(shard)
         }
-        ShardFrame::FabricWanImage { .. } => false,
+        ShardFrame::FabricWanImage { .. } | ShardFrame::WanRtx(_) => false,
         ShardFrame::Reverse { address, .. } => {
             let Some(destination) = tagged_route() else {
                 return false;
@@ -879,6 +880,14 @@ impl ShardWorker {
             match received.packet {
                 ShardFrame::FabricWanImage { ingress, image } => {
                     deliver_fabric(ingress, image);
+                    continue;
+                }
+                ShardFrame::WanRtx(request) => {
+                    if request.shard == self.router.shard_id
+                        && received.tag == shard_tag(request.shard)
+                    {
+                        self.core.on_wan_rtx(now, *request);
+                    }
                     continue;
                 }
                 packet => received.packet = packet,

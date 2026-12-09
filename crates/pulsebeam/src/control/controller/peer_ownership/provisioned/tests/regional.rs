@@ -101,8 +101,8 @@ async fn prove_regional_lanes() {
     };
     let mut actors = [actor(), actor()];
     let [edge, router] = &mut actors;
-    edge.set_links(link_control(origin), vec![], origin);
-    router.set_links(router_links, vec![port], origin);
+    edge.set_links(link_control(origin), vec![], vec![], origin);
+    router.set_links(router_links, vec![port], vec![], origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();
@@ -436,11 +436,14 @@ async fn send_data(
             let (_cutoff, mut pending) = sender
                 .stage_wan_publisher_transport(
                     sender_peer,
-                    source,
-                    ack,
-                    deadline,
+                    crate::control::link::wan::PublisherSendSpec {
+                        shard: ShardId::new(0),
+                        source,
+                        ack,
+                        expires: deadline,
+                        protected_wire_bps: None,
+                    },
                     Instant::now(),
-                    None,
                 )
                 .unwrap();
             loop {

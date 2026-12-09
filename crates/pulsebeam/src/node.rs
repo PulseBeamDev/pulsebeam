@@ -1049,7 +1049,7 @@ impl NodeBuilder {
         if let Some(peer) = self.sim_ownership_peer.as_ref() {
             controller.set_sim_ownership_peer(peer.clone());
         }
-        controller.set_links(links, frame_ports, clock_origin);
+        controller.set_links(links, frame_ports, frame_txs, clock_origin);
         if let Some(node) = relay_node {
             controller.set_link_node(node);
         }

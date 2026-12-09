@@ -85,6 +85,7 @@ pub(super) struct Links {
     peer_ids: HashMap<NetworkId, NodeId>,
     node: Option<RelayNode>,
     ports: Vec<PortId>,
+    wan_writers: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
     clock_origin: Instant,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
     plans: HashMap<(ShardId, PublicationKey), TrackPlan>,
@@ -110,6 +111,7 @@ impl Links {
             peer_ids: HashMap::new(),
             node: None,
             ports,
+            wan_writers: Vec::new(),
             clock_origin,
             routes: HashMap::new(),
             plans: HashMap::new(),
@@ -120,6 +122,10 @@ impl Links {
             receives: HashMap::new(),
             retirements: Vec::new(),
         }
+    }
+
+    pub(super) fn set_wan_writers(&mut self, writers: Vec<pulsebeam_link::LinkTx<ShardFrame>>) {
+        self.wan_writers = writers;
     }
 
     pub(super) fn set_host(&mut self, host: pulsebeam_queue::Sender<crate::link::host::Command>) {
