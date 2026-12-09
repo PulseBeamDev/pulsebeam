@@ -736,6 +736,7 @@ impl ControllerActor {
                 if let Some(deadline) = deadline {
                     self.native_deadlines.insert((deadline, connection));
                 }
+                let catalog_request = native.take_lite_catalog_request();
                 self.native_connections.insert(
                     connection,
                     NativeService {
@@ -743,6 +744,11 @@ impl ControllerActor {
                         deadline,
                     },
                 );
+                if let Some(request) = catalog_request
+                    && let Err(code) = self.catalog.query(connection, participant, &request)
+                {
+                    catalog::reject_query(self, connection, &request, code);
+                }
                 if wake {
                     self.wake_native_endpoint(connection);
                 }
@@ -765,7 +771,7 @@ impl ControllerActor {
         }
     }
 
-    fn wake_native_endpoint(&mut self, connection_id: ConnectionId) {
+    pub(super) fn wake_native_endpoint(&mut self, connection_id: ConnectionId) {
         if let Some((_, meta)) = self.core.registry.get_connection(connection_id) {
             self.command_backlog
                 .push_back((meta.shard_id, ShardCommand::NativeReady { connection_id }));

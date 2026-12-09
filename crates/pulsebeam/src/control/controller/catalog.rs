@@ -11,6 +11,7 @@ use std::{
 use neighbor::client;
 use responders::RoomRead as _;
 
+mod lite;
 pub(super) mod neighbor;
 pub(super) mod owner;
 pub(super) mod responders;
@@ -54,12 +55,20 @@ struct Scope {
     room: String,
     limit: u32,
     ordering_version: u8,
+    query: Option<u64>,
+}
+
+#[derive(Clone)]
+struct Position {
+    after: Option<String>,
+    rows: usize,
+    view_revision: u64,
 }
 
 struct Continuation {
     scope: Scope,
     cut: CatalogCut,
-    after: String,
+    position: Position,
     expires: Instant,
     sequence: u64,
 }
@@ -116,7 +125,7 @@ impl Cursors {
         &mut self,
         scope: Scope,
         cut: CatalogCut,
-        after: String,
+        position: Position,
         now: Instant,
         entropy: &mut impl rand::CryptoRng,
     ) -> Result<Token, wire::FailureCode> {
@@ -151,7 +160,7 @@ impl Cursors {
                 Continuation {
                     scope,
                     cut,
-                    after,
+                    position,
                     expires,
                     sequence,
                 },
@@ -173,6 +182,8 @@ struct Build {
     participants: u32,
     bytes: usize,
     records: Vec<wire::CatalogPageRecord>,
+    lite_rows: Vec<wire::ControlCatalogRecord>,
+    row_offset: usize,
 }
 
 /// Request to keep current and future declarations for one authorized watch.
@@ -197,6 +208,7 @@ struct Watch {
     gap: bool,
     prior: Option<CatalogCut>,
     remote: Option<RemoteScan>,
+    lite: Option<lite::Query>,
 }
 
 struct RemoteScan {
@@ -210,6 +222,34 @@ struct RemoteScan {
 }
 
 impl Watch {
+    fn new(participant: ParticipantId, request: wire::CatalogPageRequest) -> Self {
+        Self {
+            participant,
+            request,
+            scope: None,
+            after: None,
+            revision: 0,
+            cut: None,
+            refreshed_at: None,
+            published_until: None,
+            build: None,
+            interest: None,
+            gap: false,
+            prior: None,
+            remote: None,
+            lite: None,
+        }
+    }
+
+    fn is_live(&self, controller: &ControllerActor, key: WatchKey) -> bool {
+        controller
+            .native_connections
+            .get(&key.0)
+            .is_some_and(|native| {
+                self.lite.is_some() || native.handler.model.catalog.contains(key.1)
+            })
+    }
+
     fn demand(&self, watch_id: u64, peer: responders::Peer) -> Option<client::Demand> {
         let remote = self.remote.as_ref()?;
         let pinned = self.prior.as_ref().or_else(|| {
@@ -257,6 +297,7 @@ pub(super) struct CatalogRuntime {
     again: bool,
     incomplete: bool,
     remote_serial: u64,
+    view_serial: u64,
     regional: BTreeSet<WatchKey>,
 }
 
@@ -398,6 +439,15 @@ fn declarations_match(
     })
 }
 
+pub(super) fn reject_query(
+    controller: &mut ControllerActor,
+    connection: ConnectionId,
+    request: &wire::ControlCatalogRequest,
+    code: wire::FailureCode,
+) {
+    lite::send(controller, connection, request, lite::failure(code));
+}
+
 impl CatalogRuntime {
     pub(super) fn sync(
         &mut self,
@@ -409,9 +459,10 @@ impl CatalogRuntime {
             .watches
             .range((connection, 0)..=(connection, u64::MAX))
             .filter(|(_, watch)| {
-                !requests
-                    .iter()
-                    .any(|request| request.watch_id == watch.request.watch_id)
+                watch.lite.is_none()
+                    && !requests
+                        .iter()
+                        .any(|request| request.watch_id == watch.request.watch_id)
             })
             .map(|(key, _)| *key)
             .collect();
@@ -423,21 +474,7 @@ impl CatalogRuntime {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 self.watches.entry((connection, request.watch_id))
             {
-                entry.insert(Watch {
-                    participant,
-                    request,
-                    scope: None,
-                    after: None,
-                    revision: 0,
-                    cut: None,
-                    refreshed_at: None,
-                    published_until: None,
-                    build: None,
-                    interest: None,
-                    gap: false,
-                    prior: None,
-                    remote: None,
-                });
+                entry.insert(Watch::new(participant, request));
                 self.active = true;
                 self.again = true;
             }
@@ -551,10 +588,7 @@ impl CatalogRuntime {
             .get(&(interest.scope.viewer, interest.watch_id))?;
         if watch.interest != Some(interest.scope)
             || watch.gap
-            || !controller
-                .native_connections
-                .get(&interest.scope.viewer)
-                .is_some_and(|native| native.handler.model.catalog.contains(interest.watch_id))
+            || !watch.is_live(controller, (interest.scope.viewer, interest.watch_id))
         {
             return None;
         }
@@ -672,12 +706,14 @@ impl CatalogRuntime {
             let Some(mut watch) = self.watches.remove(&key) else {
                 continue;
             };
-            if !controller
-                .native_connections
-                .get(&key.0)
-                .is_some_and(|native| native.handler.model.catalog.contains(key.1))
+            if !watch.is_live(controller, key)
+                || watch.lite.as_ref().is_some_and(|lite| lite.expired(now))
             {
                 self.regional.remove(&key);
+                continue;
+            }
+            if watch.lite.as_ref().is_some_and(lite::Query::idle) {
+                self.watches.insert(key, watch);
                 continue;
             }
             match self.advance(
@@ -695,6 +731,11 @@ impl CatalogRuntime {
                 }
                 Err(code) => {
                     self.regional.remove(&key);
+                    if watch.lite.is_some() {
+                        lite::settle(controller, key, &mut watch, lite::failure(code), now);
+                        self.watches.insert(key, watch);
+                        continue;
+                    }
                     if let Some(native) = controller.native_connections.get_mut(&key.0) {
                         let result = native.handler.model.fail_catalog(key.1, code);
                         if result.is_err() || !native.handler.handoff.schedule() {
@@ -730,6 +771,7 @@ impl CatalogRuntime {
             room: watch.request.room.clone(),
             limit: watch.request.participant_limit,
             ordering_version: ORDERING_VERSION,
+            query: watch.lite.as_ref().map(|lite| lite.request.query),
         };
         let room = RoomId::new(&scope.room).map_err(|_| wire::FailureCode::InvalidConfiguration)?;
         let room_scope = ProjectRoomKey {
@@ -743,11 +785,45 @@ impl CatalogRuntime {
         };
         let local = owner::RoomQuery::authorized(controller, read_scope, lease.permissions())?;
         let now = Instant::now();
+        if let Some(lite) = &mut watch.lite {
+            if let Some(outcome) = lite.replay(
+                controller,
+                now,
+                &local,
+                watch.cut.as_ref(),
+                watch.published_until,
+            ) {
+                lite::send(controller, key.0, &lite.request, outcome);
+                return Ok(());
+            }
+            if now.duration_since(lite.started) >= RECONCILE_INTERVAL {
+                return Err(wire::FailureCode::InternalFailure);
+            }
+        }
         if watch.scope.is_none() {
             if !watch.request.cursor.is_empty() {
-                let value = self.cursors.lookup(&scope, &watch.request.cursor, now)?;
-                watch.after = Some(value.after.clone());
+                let value = self
+                    .cursors
+                    .lookup(&scope, &watch.request.cursor, now)
+                    .map_err(|code| {
+                        if watch.lite.is_some() {
+                            wire::FailureCode::ResourceGone
+                        } else {
+                            code
+                        }
+                    })?;
+                watch.after.clone_from(&value.position.after);
                 watch.prior = Some(value.cut.clone());
+                if let Some(lite) = &mut watch.lite {
+                    watch.revision = value.position.view_revision;
+                    lite.row_offset = value.position.rows;
+                }
+            } else if watch.lite.is_some() {
+                self.view_serial = self
+                    .view_serial
+                    .checked_add(1)
+                    .ok_or(wire::FailureCode::CapacityExceeded)?;
+                watch.revision = self.view_serial;
             }
             watch.scope = Some(scope.clone());
         } else if watch.scope.as_ref() != Some(&scope) {
@@ -785,6 +861,9 @@ impl CatalogRuntime {
             .as_ref()
             .is_some_and(|read| read.revision_changed)
         {
+            if watch.lite.is_some() {
+                return Err(wire::FailureCode::ResourceGone);
+            }
             watch.build = None;
             watch.published_until = None;
             self.begin_remote(watch, now, false)?;
@@ -829,6 +908,19 @@ impl CatalogRuntime {
             read.waiting = true;
             return Ok(());
         }
+        if watch.lite.is_some() && partial {
+            if let Some(previous) = watch.prior.as_ref().or(watch.cut.as_ref())
+                && (previous.authorization != cut.authorization
+                    || previous.coverage.local != cut.coverage.local
+                    || !declarations_match(controller, previous, room_scope, now))
+            {
+                return Err(wire::FailureCode::ResourceGone);
+            }
+            if self.regional.contains(&key) {
+                return Ok(());
+            }
+            return Err(wire::FailureCode::InternalFailure);
+        }
         if let Some(prior) = &watch.prior
             && let Err(stale) = prior.require_current(&cut)
         {
@@ -859,6 +951,9 @@ impl CatalogRuntime {
             return Ok(());
         }
         let changed = watch.cut.as_ref() != Some(&cut);
+        if changed && watch.lite.is_some() && watch.cut.is_some() {
+            return Err(wire::FailureCode::ResourceGone);
+        }
         if changed
             && watch
                 .remote
@@ -877,10 +972,12 @@ impl CatalogRuntime {
             read.refresh = false;
         }
         if changed || refresh {
-            watch.revision = watch
-                .revision
-                .checked_add(1)
-                .ok_or(wire::FailureCode::CapacityExceeded)?;
+            if watch.lite.is_none() {
+                watch.revision = watch
+                    .revision
+                    .checked_add(1)
+                    .ok_or(wire::FailureCode::CapacityExceeded)?;
+            }
             watch.cut = Some(cut);
             watch.build = Some(Build {
                 scanned: watch.after.clone(),
@@ -888,12 +985,27 @@ impl CatalogRuntime {
                 participants: 0,
                 bytes: 0,
                 records: Vec::new(),
+                lite_rows: Vec::new(),
+                row_offset: watch.lite.as_ref().map_or(0, |lite| lite.row_offset),
             });
         }
         let Some(build) = watch.build.as_mut() else {
             return Ok(());
         };
         let fresh_until = responders.fresh_until();
+        if let Some(lite) = &mut watch.lite {
+            match lite.scan(build, &responders, candidates, watch.revision)? {
+                lite::Scan::Wait => return Ok(()),
+                lite::Scan::Refill => {
+                    Self::refill(watch)?;
+                    return Ok(());
+                }
+                lite::Scan::Page(next) => {
+                    watch.published_until = fresh_until;
+                    return self.finish_lite(controller, key, watch, next, now);
+                }
+            }
+        }
         let scan_cost = responders.scan_cost();
         while *candidates >= scan_cost {
             *candidates = candidates.saturating_sub(scan_cost);
@@ -905,17 +1017,7 @@ impl CatalogRuntime {
                         return self.finish(controller, key, watch, false);
                     }
                     responders::ReadStep::Refill => {
-                        let read = watch
-                            .remote
-                            .as_mut()
-                            .ok_or(wire::FailureCode::InternalFailure)?;
-                        read.after = build
-                            .scanned
-                            .as_deref()
-                            .map(ParticipantId::new)
-                            .transpose()
-                            .map_err(|_| wire::FailureCode::InternalFailure)?;
-                        read.waiting = true;
+                        Self::refill(watch)?;
                         return Ok(());
                     }
                 };
@@ -960,6 +1062,22 @@ impl CatalogRuntime {
         Ok(())
     }
 
+    fn refill(watch: &mut Watch) -> Result<(), wire::FailureCode> {
+        let read = watch
+            .remote
+            .as_mut()
+            .ok_or(wire::FailureCode::InternalFailure)?;
+        read.after = watch
+            .build
+            .as_ref()
+            .and_then(|build| build.scanned.as_deref())
+            .map(ParticipantId::new)
+            .transpose()
+            .map_err(|_| wire::FailureCode::InternalFailure)?;
+        read.waiting = true;
+        Ok(())
+    }
+
     fn finish(
         &mut self,
         controller: &mut ControllerActor,
@@ -987,7 +1105,11 @@ impl CatalogRuntime {
             let token = self.cursors.issue(
                 scope,
                 cut.clone(),
-                after,
+                Position {
+                    after: Some(after),
+                    rows: 0,
+                    view_revision: 0,
+                },
                 now,
                 &mut controller.ownership_entropy,
             )?;

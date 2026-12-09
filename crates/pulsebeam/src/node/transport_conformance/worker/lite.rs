@@ -87,6 +87,15 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         "cold Lite subscription did not install"
     );
     verify_media(&mut tx, &mut rx, &source, &sink).await?;
+    rx.catalog_contains(&publication.publication_id).await?;
+    let predecessor = rx.location.clone();
+    rx.leave(&http, endpoint).await?;
+    let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
+    ensure!(
+        rx.location != predecessor,
+        "Lite reconnect reused the old connection"
+    );
+    rx.catalog_contains(&publication.publication_id).await?;
 
     let retire = wire::ControlIntent {
         resource: 7,
@@ -282,6 +291,55 @@ impl Peer {
                 intent.resource, intent.revision
             )
         })
+    }
+
+    async fn catalog_contains(&mut self, publication: &str) -> Result<()> {
+        use wire::{
+            control_catalog_page::Progress, control_catalog_record::Value,
+            control_catalog_result::Outcome,
+        };
+        let budget = datagram::MAX_CONTROL_BYTES;
+        let mut cursor = Vec::new();
+        let mut view = None;
+        let mut seen = false;
+        for request in 1..=16 {
+            let query = wire::ControlCatalogRequest {
+                query: 1,
+                request,
+                room: ROOM.into(),
+                cursor,
+            };
+            let bytes = datagram::encode_catalog_request(&query, budget)
+                .map_err(|error| anyhow!("encode Lite catalog query: {error:?}"))?;
+            let result = self
+                .exchange_datagram(bytes, |payload| {
+                    let result = datagram::decode_catalog_result(payload, budget).ok()?;
+                    ((result.query, result.request) == (query.query, query.request))
+                        .then_some(result)
+                })
+                .await
+                .context("Lite catalog page did not answer")?;
+            let Some(Outcome::Page(page)) = result.outcome else {
+                anyhow::bail!("Lite catalog did not establish coverage: {result:?}");
+            };
+            ensure!(
+                page.room == ROOM && view.is_none_or(|revision| revision == page.view_revision)
+            );
+            view = Some(page.view_revision);
+            seen |= page.records.iter().any(|record| matches!(&record.value, Some(Value::Track(track)) if track.publication_id == publication));
+            match page.progress {
+                Some(Progress::NextCursor(next)) => cursor = next,
+                Some(Progress::Complete(_)) => {
+                    ensure!(
+                        seen,
+                        "complete Lite catalog did not include the live publication"
+                    );
+                    return Ok(());
+                }
+                None => anyhow::bail!("invalid Lite catalog progress"),
+            }
+        }
+        anyhow::bail!("Lite catalog did not complete")
     }
 
     async fn exchange_datagram<T>(

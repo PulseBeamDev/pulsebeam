@@ -31,6 +31,7 @@ pub(in crate::control) struct StateProtocolHandler {
     capabilities: Option<wire::RtpCapabilities>,
     compiler: Option<pulsebeam_rtc::RtpBindingCompiler>,
     lite_profiles: Option<ProfileTable>,
+    lite_catalog_request: Option<wire::ControlCatalogRequest>,
     commands: VecDeque<ExecutionCommand>,
 }
 
@@ -73,6 +74,7 @@ impl StateProtocolHandler {
             capabilities,
             compiler: None,
             lite_profiles: None,
+            lite_catalog_request: None,
             commands: VecDeque::new(),
         })
     }
@@ -106,6 +108,10 @@ impl StateProtocolHandler {
             };
             return Ok(datagram::encode_ownership_result(&result, budget)
                 .is_ok_and(|bytes| self.output_lite_payload(result.request, bytes)));
+        }
+        if let Ok(request) = datagram::decode_catalog_request(bytes, budget) {
+            self.lite_catalog_request = Some(request);
+            return Ok(false);
         }
         let (intent, instance) =
             if let Ok(value) = datagram::decode_lite_media_intent(bytes, budget) {
@@ -148,6 +154,22 @@ impl StateProtocolHandler {
             self.retain(command)?;
         }
         Ok(result.is_some_and(|result| self.output_lite(result)))
+    }
+
+    pub(in crate::control) fn take_lite_catalog_request(
+        &mut self,
+    ) -> Option<wire::ControlCatalogRequest> {
+        self.lite_catalog_request.take()
+    }
+
+    pub(in crate::control) fn output_lite_catalog(
+        &self,
+        result: &wire::ControlCatalogResult,
+    ) -> bool {
+        let Ok(bytes) = datagram::encode_catalog_result(result, datagram::MAX_CONTROL_BYTES) else {
+            return false;
+        };
+        self.output_lite_payload(result.request, bytes)
     }
 
     fn output_lite(&self, result: wire::ControlResult) -> bool {

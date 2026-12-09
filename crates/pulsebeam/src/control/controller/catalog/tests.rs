@@ -7,6 +7,15 @@ fn viewer_scope(endpoint: &str) -> Scope {
         room: "room".into(),
         limit: 100,
         ordering_version: ORDERING_VERSION,
+        query: None,
+    }
+}
+
+fn position(after: impl Into<String>) -> Position {
+    Position {
+        after: Some(after.into()),
+        rows: 0,
+        view_revision: 0,
     }
 }
 
@@ -31,13 +40,16 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
         .issue(
             scope.clone(),
             cut.clone(),
-            "canonical-last".into(),
+            position("canonical-last"),
             now,
             &mut entropy,
         )
         .unwrap();
     let continuation = cursors.lookup(&scope, &first, now).unwrap();
-    assert_eq!(continuation.after, "canonical-last");
+    assert_eq!(
+        continuation.position.after.as_deref(),
+        Some("canonical-last")
+    );
     assert_eq!(continuation.cut.require_current(&cut), Ok(()));
     let mut presence_cut = cut.clone();
     presence_cut.coverage.local.presence = 3;
@@ -112,7 +124,7 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
         .issue(
             scope.clone(),
             cut.clone(),
-            "oldest".into(),
+            position("oldest"),
             now,
             &mut entropy,
         )
@@ -122,7 +134,7 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
             .issue(
                 scope.clone(),
                 cut.clone(),
-                index.to_string(),
+                position(index.to_string()),
                 now,
                 &mut entropy,
             )
@@ -138,7 +150,7 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
             .issue(
                 viewer_scope(&format!("viewer-{index}")),
                 cut.clone(),
-                "last".into(),
+                position("last"),
                 now,
                 &mut entropy,
             )

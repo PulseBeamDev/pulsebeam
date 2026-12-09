@@ -1,4 +1,6 @@
 use super::*;
+
+mod lite;
 use crate::control::controller::catalog::neighbor;
 use crate::control::native::{
     ExecutionAction, ExecutionCompletion, PreparedResource, ReceiverPreparation, ResourceExecution,
@@ -296,9 +298,21 @@ fn register_viewer(
     AuthorizationLease,
     handoff::EndpointHandoff,
 ) {
+    register_viewer_at(actor, project, connection_id(200))
+}
+
+fn register_viewer_at(
+    actor: &mut ControllerActor,
+    project: crate::entity::ProjectId,
+    connection: ConnectionId,
+) -> (
+    ParticipantId,
+    ConnectionId,
+    AuthorizationLease,
+    handoff::EndpointHandoff,
+) {
     let viewer_room = RoomId::new("viewer-room").unwrap();
     let participant = ParticipantId::new("alice").unwrap();
-    let connection = connection_id(200);
     let transport = actor
         .core
         .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
