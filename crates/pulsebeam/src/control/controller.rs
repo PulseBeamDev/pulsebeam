@@ -4180,7 +4180,6 @@ impl ControllerActor {
             },
             None => return Err(ControllerError::AuthorizationRejected),
         };
-        let participant_id = state.participant_id;
         let whep_bindings = match (&state.selection, state.profile) {
             (super::sdp::Selection::Native, SignalingProtocol::State)
             | (super::sdp::Selection::Whip(_), SignalingProtocol::Whip) => Default::default(),
@@ -4198,44 +4197,106 @@ impl ControllerActor {
             }
             _ => return Err(NegotiatorError::InvalidResources.into()),
         };
-        let (slot, shard) = self.select_placement(scope, participant_id)?;
-        let at = self
-            .clock
-            .observe_execution(pulsebeam_runtime::net::ReceiveTime::now());
-        let now = at.monotonic;
         let rtp_capabilities = control_capabilities
             .as_ref()
             .map(crate::control::rtp::transport_capabilities)
             .transpose()
             .map_err(|_| NegotiatorError::InvalidResources)?;
+        let native = control_capabilities.is_some();
+        self.stage_rtc(
+            state,
+            scope,
+            whep_bindings,
+            control_capabilities,
+            |actor, state, whep_bindings, creds, at| {
+                let (mut rtc, answer, mut resources) =
+                    actor
+                        .negotiator
+                        .answer_validated(offer, creds, at, rtp_capabilities)?;
+                match &state.selection {
+                    super::sdp::Selection::Native => {}
+                    super::sdp::Selection::Whip(overrides) => {
+                        resources.name_whip_tracks(&rtc.session, overrides)?;
+                    }
+                    super::sdp::Selection::Whep(_) => {
+                        resources.bind_whep(whep_bindings)?;
+                        actor.validate_whep_codecs(&rtc.session, whep_bindings)?;
+                    }
+                }
+                if native {
+                    if answer.len() > MAX_NATIVE_SDP_BYTES {
+                        return Err(NegotiatorError::InvalidResources.into());
+                    }
+                    rtc.connection
+                        .update_rtp(pulsebeam_rtc::RtpConfigurationPatch::default())
+                        .map_err(|error| match error {
+                            pulsebeam_rtc::RtpConfigurationError::Capacity => {
+                                ControllerError::ServiceUnavailable
+                            }
+                            pulsebeam_rtc::RtpConfigurationError::CapabilityState
+                            | pulsebeam_rtc::RtpConfigurationError::ConnectionState => {
+                                ControllerError::Unknown(
+                                    "native RTP initialization failed".to_owned(),
+                                )
+                            }
+                            _ => NegotiatorError::InvalidResources.into(),
+                        })?;
+                    let signaling = crate::participant::signaling::native_signaling_config();
+                    resources.signaling_channel = Some(
+                        crate::participant::signaling::SignalingChannel::compile(&signaling),
+                    );
+                    rtc.connection
+                        .open_data_channel(at.monotonic.into(), signaling)
+                        .map_err(|(reason, _)| match reason {
+                            pulsebeam_rtc::WriteError::InvalidState => {
+                                NegotiatorError::InvalidResources.into()
+                            }
+                            _ => ControllerError::ServiceUnavailable,
+                        })?;
+                }
+                Ok((rtc.into(), answer, resources))
+            },
+        )
+    }
+
+    fn stage_rtc(
+        &mut self,
+        state: ParticipantState,
+        scope: crate::entity::ConnectionScope,
+        whep_bindings: super::sdp::MediaTracks<(ProjectRoomKey, PublicationKey)>,
+        control_capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
+        bootstrap: impl FnOnce(
+            &mut Self,
+            &ParticipantState,
+            &super::sdp::MediaTracks<(ProjectRoomKey, PublicationKey)>,
+            super::ufrag::IceCredentials,
+            pulsebeam_runtime::net::ReceiveTime,
+        ) -> Result<
+            (
+                crate::participant::EndpointRtc,
+                String,
+                super::negotiator::NegotiatedResources,
+            ),
+            ControllerError,
+        >,
+    ) -> Result<PendingMaterialization, ControllerError> {
+        let participant_id = state.participant_id;
+        let (slot, shard) = self.select_placement(scope, participant_id)?;
+        let at = self
+            .clock
+            .observe_execution(pulsebeam_runtime::net::ReceiveTime::now());
+        let now = at.monotonic;
         let address = self.core.reserve_transport(shard, now);
         let creds = IceUfrag::new(self.cluster_id, self.node_id, address.route, address.epoch)
             .into_ice_creds();
-        let (mut rtc, answer, mut resources) =
-            match self
-                .negotiator
-                .answer_validated(offer, creds, at, rtp_capabilities)
-            {
-                Ok(value) => value,
-                Err(error) => {
-                    self.core.release_transport(address, now);
-                    return Err(error.into());
-                }
-            };
-        let selected_media = match &state.selection {
-            super::sdp::Selection::Native => Ok(()),
-            super::sdp::Selection::Whip(overrides) => resources
-                .name_whip_tracks(&rtc.session, overrides)
-                .map_err(Into::into),
-            super::sdp::Selection::Whep(_) => resources
-                .bind_whep(&whep_bindings)
-                .map_err(ControllerError::from)
-                .and_then(|()| self.validate_whep_codecs(&rtc.session, &whep_bindings)),
+        let (rtc, answer, mut resources) = match bootstrap(self, &state, &whep_bindings, creds, at)
+        {
+            Ok(value) => value,
+            Err(error) => {
+                self.core.release_transport(address, now);
+                return Err(error);
+            }
         };
-        if let Err(error) = selected_media {
-            self.core.release_transport(address, now);
-            return Err(error);
-        }
         if !resources.publications_allowed(
             state.profile,
             state.authorization.as_ref().map_or(
@@ -4245,41 +4306,6 @@ impl ControllerActor {
         ) {
             self.core.release_transport(address, now);
             return Err(ControllerError::AuthorizationRejected);
-        }
-        if control_capabilities.is_some() && answer.len() > MAX_NATIVE_SDP_BYTES {
-            self.core.release_transport(address, now);
-            return Err(NegotiatorError::InvalidResources.into());
-        }
-        if control_capabilities.is_some() {
-            if let Err(error) = rtc
-                .connection
-                .update_rtp(pulsebeam_rtc::RtpConfigurationPatch::default())
-            {
-                self.core.release_transport(address, now);
-                return Err(match error {
-                    pulsebeam_rtc::RtpConfigurationError::Capacity => {
-                        ControllerError::ServiceUnavailable
-                    }
-                    pulsebeam_rtc::RtpConfigurationError::CapabilityState
-                    | pulsebeam_rtc::RtpConfigurationError::ConnectionState => {
-                        ControllerError::Unknown("native RTP initialization failed".to_owned())
-                    }
-                    _ => NegotiatorError::InvalidResources.into(),
-                });
-            }
-            let signaling = crate::participant::signaling::native_signaling_config();
-            resources.signaling_channel = Some(
-                crate::participant::signaling::SignalingChannel::compile(&signaling),
-            );
-            if let Err((reason, _)) = rtc.connection.open_data_channel(now.into(), signaling) {
-                self.core.release_transport(address, now);
-                return Err(match reason {
-                    pulsebeam_rtc::WriteError::InvalidState => {
-                        NegotiatorError::InvalidResources.into()
-                    }
-                    _ => ControllerError::ServiceUnavailable,
-                });
-            }
         }
         let connection_id = state.connection_id;
         let authorization = state.authorization.clone();
@@ -4313,9 +4339,7 @@ impl ControllerActor {
         } else {
             None
         };
-        let config = self
-            .core
-            .prepare_participant(rtc.into(), resources, state, scope);
+        let config = self.core.prepare_participant(rtc, resources, state, scope);
         let (ack_tx, ack_rx) = oneshot::channel();
         if let (Some(room), Some(slot)) = (scope.joined_room(), slot) {
             self.core
