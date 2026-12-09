@@ -55,7 +55,7 @@ DOMAINS = {
     "extension_two_byte": "all two-byte appbits and tag/length octets; remaining extent from 0 through 16 KiB",
     "compound_iteration": "all strings of length 0..16, up to four framed RTCP members",
 }
-LEAF = "crates/pulsebeam-transport/src/dtls_srtp/packet.rs"
+LEAF = "crates/pulsebeam-core/src/packet.rs"
 HARNESS = "crates/pulsebeam-transport/tests/fuzz/"
 
 

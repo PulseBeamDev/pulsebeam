@@ -20,7 +20,6 @@ use str0m::crypto::dtls::DtlsCert;
 
 mod buffer;
 mod io;
-pub mod packet;
 pub use buffer::Reservation;
 pub use io::*;
 
@@ -1609,6 +1608,7 @@ mod tests {
     )]
     use bytes::Bytes;
     use is::Sha1HmacProvider;
+    use pulsebeam_core::packet;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::time::Duration;
 

@@ -6,7 +6,6 @@ mod id;
 mod ingress;
 mod io;
 mod negotiation;
-mod packet;
 mod receive_feedback;
 mod receive_stream;
 mod rtcp;
@@ -19,6 +18,8 @@ mod session;
 pub use rtp_config::*;
 mod time;
 mod transport;
+
+use pulsebeam_core::packet;
 
 #[cfg(test)]
 extern crate self as pulsebeam_rtc;

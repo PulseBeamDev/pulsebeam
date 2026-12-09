@@ -4449,6 +4449,7 @@ dependencies = [
  "is 0.11.0 (git+https://github.com/algesten/str0m.git?rev=120401c9affd97fd4246d9e7faf0ad4ca099c1bc)",
  "noq-proto",
  "pulsebeam-cc",
+ "pulsebeam-core",
  "pulsebeam-dtls",
  "pulsebeam-feedback",
  "pulsebeam-rtc",

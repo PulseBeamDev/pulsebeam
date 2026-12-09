@@ -6,7 +6,7 @@ use str0m::rtp::RtpHeader;
 use str0m::rtp_::{SrtpContext, extend_u16};
 
 use self::replay_window::ReplayWindow;
-use super::packet::RtpPacket;
+use pulsebeam_core::packet::RtpPacket;
 
 mod replay_window;
 mod srtcp_tx;

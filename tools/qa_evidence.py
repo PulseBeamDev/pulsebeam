@@ -58,7 +58,7 @@ def tlc(sources, config, properties, *, check_deadlock=True, archived_sources=()
 
 def rtp_packet(harness, unwind, claims):
     return Proof("kani", ("crates/pulsebeam-transport/tests/fuzz/rtp_bounds_proof.rs",
-                           "crates/pulsebeam-transport/src/dtls_srtp/packet.rs"),
+                           "crates/pulsebeam-core/src/packet.rs"),
                  ("--harness", harness, *KANI_FLAGS, "--unwind", str(unwind), *KANI_TARGET),
                  KANI_TOOLS, tuple(f"{harness}: {claim}" for claim in claims))
 
@@ -200,14 +200,14 @@ PROOFS = {
     )),
     "//crates/pulsebeam-transport:packet_sequence_proof": Proof("kani", (
         "crates/pulsebeam-transport/tests/fuzz/sequence_proof.rs",
-        "crates/pulsebeam-transport/src/dtls_srtp/packet.rs",
+        "crates/pulsebeam-core/src/packet.rs",
         "crates/pulsebeam-transport/tests/fuzz/sequence_predicate.rs"),
         ("--harness", "rtp_sequence_byte_order", *KANI_FLAGS, "--unwind", "4", *KANI_TARGET), KANI_TOOLS,
         ("RTP sequence octets match network order", "truncated RTP header is rejected",
          "distinct sequence octets reached")),
     "//crates/pulsebeam-transport:rtcp_compound_iteration_proof": Proof("kani", (
         "crates/pulsebeam-transport/tests/fuzz/rtcp_compound_proof.rs",
-        "crates/pulsebeam-transport/src/dtls_srtp/packet.rs"),
+        "crates/pulsebeam-core/src/packet.rs"),
         ("--harness", "compound_iteration", *KANI_FLAGS, "--unwind", "5", *KANI_TARGET),
         KANI_TOOLS, tuple(f"compound_iteration: {claim}" for claim in (
             "only the empty input fails compound construction", "exact member error or body span and fields",

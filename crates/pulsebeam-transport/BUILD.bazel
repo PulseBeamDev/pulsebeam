@@ -100,20 +100,21 @@ test_suite(
     ],
 )
 
-_PACKET_FILES = ["src/dtls_srtp/packet.rs"]
+_CORE_PACKET = "//crates/pulsebeam-core:pulsebeam-core-portable"
 
-filegroup(name = "packet_source", srcs = _PACKET_FILES)
+filegroup(name = "packet_source", srcs = ["//crates/pulsebeam-core:src/packet.rs"])
 
 rust_library(
     name = "pulsebeam-transport",
     crate_features = ["datagram", "dtls-srtp"],
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
+    srcs = glob(["src/**/*.rs"]),
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + [
+        _CORE_PACKET,
         "//crates/pulsebeam-dtls:pulsebeam-dtls",
         "//crates/pulsebeam-cc:pulsebeam-cc",
         "//crates/pulsebeam-feedback:pulsebeam-feedback",
@@ -124,13 +125,14 @@ rust_library(
     name = "test_utils",
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
+    srcs = glob(["src/**/*.rs"]),
     crate_features = ["datagram", "dtls-srtp", "test-utils"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + [
+        _CORE_PACKET,
         "//crates/pulsebeam-dtls:test_utils",
         "//crates/pulsebeam-cc:pulsebeam-cc",
         "//crates/pulsebeam-feedback:pulsebeam-feedback",
@@ -139,16 +141,17 @@ rust_library(
 
 rust_test(
     name = "unit_tests",
-    data = [":packet_source", "src/wire_tests.rs"],
+    data = ["src/wire_tests.rs"],
     crate_features = ["datagram", "dtls-srtp"],
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source", "qa/association_transport_transitions.rs"],
+    srcs = glob(["src/**/*.rs"]) + ["qa/association_transport_transitions.rs"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(normal = True, normal_dev = True),
     deps = all_crate_deps(normal = True, normal_dev = True) + [
+        _CORE_PACKET,
         "//crates/pulsebeam-dtls:test_utils",
         "//crates/pulsebeam-cc:pulsebeam-cc",
         "//crates/pulsebeam-feedback:pulsebeam-feedback",
@@ -176,13 +179,14 @@ rust_library(
     name = "dtls_srtp",
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
+    srcs = glob(["src/**/*.rs"]),
     crate_features = ["dtls-srtp"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
     deps = crate_deps(["bytes", "is", "str0m"]) + [
+        _CORE_PACKET,
         "//crates/pulsebeam-cc:pulsebeam-cc",
         "//crates/pulsebeam-dtls:pulsebeam-dtls",
         "//crates/pulsebeam-feedback:pulsebeam-feedback",
@@ -194,13 +198,14 @@ rust_library(
     testonly = True,
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
+    srcs = glob(["src/**/*.rs"]),
     crate_features = ["dtls-srtp", "test-utils"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
     deps = crate_deps(["bytes", "is", "str0m"]) + [
+        _CORE_PACKET,
         "//crates/pulsebeam-cc:pulsebeam-cc",
         "//crates/pulsebeam-dtls:test_utils",
         "//crates/pulsebeam-feedback:pulsebeam-feedback",

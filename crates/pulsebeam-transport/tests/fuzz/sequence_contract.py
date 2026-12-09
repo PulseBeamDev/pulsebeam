@@ -93,7 +93,7 @@ def main():
 
     paths = (
         "crates/pulsebeam-transport/tests/fuzz/sequence_proof.rs",
-        "crates/pulsebeam-transport/src/dtls_srtp/packet.rs",
+        "crates/pulsebeam-core/src/packet.rs",
         "crates/pulsebeam-transport/tests/fuzz/sequence_predicate.rs",
     )
     identity = proof_identity(
