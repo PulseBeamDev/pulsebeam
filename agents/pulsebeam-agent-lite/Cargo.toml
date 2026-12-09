@@ -10,6 +10,8 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
+pulsebeam-agent-core = { path = "../pulsebeam-agent-core" }
+pulsebeam-core = { path = "../../crates/pulsebeam-core" }
 pulsebeam-proto = { workspace = true, features = ["json"] }
 pulsebeam-rtc = { path = "../../crates/pulsebeam-rtc" }
 thiserror.workspace = true

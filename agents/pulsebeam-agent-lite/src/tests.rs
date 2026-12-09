@@ -243,11 +243,44 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
     let binding = profiles
         .binding(Direction::ClientToEdge, 4, &instance)
         .unwrap();
-    rtc.update_rtp(pulsebeam_rtc::RtpConfigurationPatch {
-        outbound: vec![binding.clone()],
-        ..Default::default()
-    })
-    .unwrap();
+    let lifetime = byte_record::Lifetime {
+        scope: pulsebeam_rtc::MediaScope::new(1.try_into().unwrap()),
+        clock_origin: at,
+    };
+    let config = byte_record::SendConfig {
+        first_sequence: 10,
+        max_udp_bytes: 1_232,
+    };
+    assert!(matches!(
+        profiles.install_byte_record_sender(
+            &mut rtc,
+            4,
+            &instance,
+            lifetime,
+            byte_record::SendConfig {
+                max_udp_bytes: 40,
+                ..config
+            },
+        ),
+        Err(byte_record::InstallError::Budget)
+    ));
+    let mut sender = profiles
+        .install_byte_record_sender(&mut rtc, 4, &instance, lifetime, config)
+        .unwrap();
+    assert!(matches!(
+        profiles.install_byte_record_sender(
+            &mut rtc,
+            4,
+            &wire::LiteRtpInstance {
+                primary: 501,
+                repair: Some(502),
+                ..instance.clone()
+            },
+            lifetime,
+            config,
+        ),
+        Err(byte_record::InstallError::Collision)
+    ));
     assert_eq!(
         rtc.rtp_configuration()
             .unwrap()
@@ -256,4 +289,9 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
             .find(|current| current.mid == "bytes"),
         Some(&binding)
     );
+    sender.retire(&mut rtc).unwrap();
+    assert!(matches!(
+        profiles.install_byte_record_sender(&mut rtc, 4, &instance, lifetime, config),
+        Err(byte_record::InstallError::Collision)
+    ));
 }

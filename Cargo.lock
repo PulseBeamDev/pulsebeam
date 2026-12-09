@@ -4085,6 +4085,8 @@ dependencies = [
 name = "pulsebeam-agent-lite"
 version = "0.3.2"
 dependencies = [
+ "pulsebeam-agent-core",
+ "pulsebeam-core",
  "pulsebeam-proto",
  "pulsebeam-rtc",
  "serde_json",

@@ -1,4 +1,4 @@
-//! Native Lite's client-side UDP association bootstrap.
+//! Native Lite's client-side UDP association and ByteRecord RTP adapter.
 //!
 //! The caller owns authenticated HTTPS, sockets, entropy, and scheduling. Pass
 //! the UDP facts to the signaling owner and use the returned RTC connection
@@ -16,6 +16,7 @@ use pulsebeam_rtc::{
     UdpRtpParameters, UdpRtpRole,
 };
 
+pub mod byte_record;
 mod profiles;
 pub use profiles::NegotiatedProfiles;
 

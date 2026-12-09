@@ -20,6 +20,8 @@ rust_library(
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [
+        "//agents/pulsebeam-agent-core",
+        "//crates/pulsebeam-core:pulsebeam-core-portable",
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
         "//crates/pulsebeam-rtc",
         "@crates//:thiserror",
