@@ -27,6 +27,7 @@ pub mod net;
 #[cfg_attr(test, allow(clippy::indexing_slicing, clippy::unwrap_used))]
 pub mod packet;
 pub mod rtp_serial;
+pub mod rtp_wire;
 pub mod simulcast;
 pub mod vla;
 

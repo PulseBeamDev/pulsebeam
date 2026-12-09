@@ -7,13 +7,7 @@ use std::{sync::Arc, time::Instant};
 
 use bytes::Bytes;
 
-/// Negotiated RFC 8285 wire policy for one RTP leg.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RtpExtensionForm {
-    OneByte,
-    TwoByte,
-    Mixed,
-}
+pub use pulsebeam_core::rtp_wire::{RtpExtensionForm, RtpHeader};
 
 /// An extension value addressed by its negotiated semantic URI, not a source wire ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,15 +100,6 @@ pub struct SenderReportTime {
     pub video_rtp: u32,
     pub ntp_seconds: u32,
     pub ntp_fraction: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RtpHeader {
-    pub sequence: u16,
-    pub timestamp: u32,
-    pub ssrc: u32,
-    pub payload_type: u8,
-    pub marker: bool,
 }
 
 pub(crate) type RtpObserver<'a> = dyn for<'packet> FnMut(AuthenticatedRtp<'packet>) + 'a;

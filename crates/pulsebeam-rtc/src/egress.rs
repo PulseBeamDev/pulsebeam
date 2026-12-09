@@ -465,18 +465,17 @@ impl MediaEgress {
                     .ok_or(WriteError::UnknownStream)?,
             )
             .ok_or(WriteError::UnknownStream)?;
-        let original = layout::PacketLayout::original(sender, media, emit_mid)
-            .ok_or(WriteError::InvalidRtp)?;
+        let original = layout::original(sender, media, emit_mid).ok_or(WriteError::InvalidRtp)?;
         let repair = if sender.facts.retransmission_payload_type.is_some() {
             Some(
-                layout::PacketLayout::repair(sender, media, emit_mid)
+                layout::repair(sender, media, emit_mid)
                     .ok_or(WriteError::InvalidRtp)?
-                    .bytes,
+                    .wire_bytes(),
             )
         } else {
             None
         };
-        Ok((original.bytes, repair))
+        Ok((original.wire_bytes(), repair))
     }
 
     pub(crate) fn admit_encoding(
@@ -598,8 +597,8 @@ impl MediaEgress {
         }) {
             return Err(WriteError::InvalidRtp);
         }
-        let layout = layout::PacketLayout::original(state, media, media_layout.emit_mid)
-            .ok_or(WriteError::InvalidRtp)?;
+        let layout =
+            layout::original(state, media, media_layout.emit_mid).ok_or(WriteError::InvalidRtp)?;
         let payload = media.payload.len();
         let transport = payload
             .saturating_add(RTP_TRANSPORT_ALLOWANCE)
@@ -610,7 +609,7 @@ impl MediaEgress {
                     .map(|value| value.value.len().saturating_add(2))
                     .sum::<usize>(),
             );
-        if layout.bytes > usize::from(u16::MAX) || transport > usize::from(u16::MAX) {
+        if layout.wire_bytes() > usize::from(u16::MAX) || transport > usize::from(u16::MAX) {
             return Err(WriteError::InvalidRtp);
         }
         cost.packets += 1;
@@ -619,7 +618,7 @@ impl MediaEgress {
         cost.extensions = cost
             .extensions
             .saturating_add(runtime::extension_bytes(media));
-        cost.workspace = cost.workspace.max(layout.bytes);
+        cost.workspace = cost.workspace.max(layout.wire_bytes());
         Ok(transport)
     }
 
@@ -1866,14 +1865,14 @@ impl MediaEgress {
                 forwarded.chain(repair_header_extensions(sender, retained.layout.emit_mid)),
                 sender_extension_form(sender),
             )?;
-            return layout.bytes.checked_add(RTP_TRANSPORT_ALLOWANCE);
+            return layout.wire_bytes().checked_add(RTP_TRANSPORT_ALLOWANCE);
         }
         let sender = self
             .senders
             .get(&self.scheduler.candidate(&self.eligible)?)?;
         let queued = sender.queue.front()?;
-        layout::PacketLayout::original(sender, &queued.media, queued.layout.emit_mid)?
-            .bytes
+        layout::original(sender, &queued.media, queued.layout.emit_mid)?
+            .wire_bytes()
             .checked_add(RTP_TRANSPORT_ALLOWANCE)
     }
 
@@ -1884,7 +1883,7 @@ impl MediaEgress {
             repair_header_extensions(sender, true),
             sender_extension_form(sender),
         )?
-        .bytes;
+        .wire_bytes();
         let padding = self
             .controller
             .padding_request_bytes()
@@ -2695,7 +2694,7 @@ fn build_rtp(
         extensions.map(|(id, value)| (id, value.len())),
         sender_extension_form(sender),
     )?;
-    let mut packet = Vec::with_capacity(layout.bytes);
+    let mut packet = Vec::with_capacity(layout.wire_bytes());
     encode_rtp(
         sender,
         marker,
@@ -2752,48 +2751,6 @@ fn encode_rtp(
     )
 }
 
-impl crate::RtpHeader {
-    /// Serialize a projected RTP packet before transport protection. Extension
-    /// IDs and extension form come from the destination binding. The caller
-    /// owns the packet capacity and includes any padding bytes in `payload`.
-    pub fn write_packet<'a>(
-        &self,
-        extension_form: crate::RtpExtensionForm,
-        extensions: impl Iterator<Item = (u8, &'a [u8])> + Clone,
-        payload: &[u8],
-        padding: bool,
-        packet: &mut Vec<u8>,
-    ) -> bool {
-        let Some(layout) = layout::PacketLayout::new(
-            payload.len(),
-            extensions.clone().map(|(id, value)| (id, value.len())),
-            extension_form,
-        ) else {
-            return false;
-        };
-        if packet.capacity() < layout.bytes || self.payload_type > 127 {
-            return false;
-        }
-        packet.clear();
-        packet.push(
-            0x80 | if layout.extensions.is_none() { 0 } else { 0x10 }
-                | if padding { 0x20 } else { 0 },
-        );
-        packet.push(self.payload_type | if self.marker { 0x80 } else { 0 });
-        packet.extend_from_slice(&self.sequence.to_be_bytes());
-        packet.extend_from_slice(&self.timestamp.to_be_bytes());
-        packet.extend_from_slice(&self.ssrc.to_be_bytes());
-        if let Some(layout) = layout.extensions
-            && !write_extensions(packet, extensions, layout)
-        {
-            return false;
-        }
-        packet.extend_from_slice(payload);
-        debug_assert_eq!(packet.len(), layout.bytes);
-        true
-    }
-}
-
 fn sender_extension_form(sender: &Sender) -> crate::RtpExtensionForm {
     use crate::RtpExtensionForm;
     if sender.facts.allow_mixed_extensions {
@@ -2828,35 +2785,6 @@ fn sender_extension_form(sender: &Sender) -> crate::RtpExtensionForm {
     } else {
         RtpExtensionForm::TwoByte
     }
-}
-
-fn write_extensions<'a>(
-    packet: &mut Vec<u8>,
-    extensions: impl Iterator<Item = (u8, &'a [u8])>,
-    layout: layout::ExtensionLayout,
-) -> bool {
-    packet.extend_from_slice(if layout.one_byte {
-        &[0xbe, 0xde]
-    } else {
-        &[0x10, 0x00]
-    });
-    packet.extend_from_slice(&layout.words.to_be_bytes());
-    let start = packet.len();
-    for (id, value) in extensions {
-        if layout.one_byte {
-            packet.push((id << 4) | u8::try_from(value.len() - 1).unwrap_or_default());
-        } else {
-            let Ok(length) = u8::try_from(value.len()) else {
-                return false;
-            };
-            packet.extend_from_slice(&[id, length]);
-        }
-        packet.extend_from_slice(value);
-    }
-    while !(packet.len() - start).is_multiple_of(4) {
-        packet.push(0);
-    }
-    true
 }
 
 fn canonical_report(sender: &Sender, time: crate::SenderReportTime) -> Option<(u64, Vec<u8>)> {
@@ -3219,8 +3147,7 @@ mod tests {
                     value: vec![9; value].into(),
                 }],
             };
-            let layout = layout::PacketLayout::original(&sender, &media, true).unwrap();
-            assert_eq!(layout.extensions.unwrap().one_byte, one_byte);
+            let layout = layout::original(&sender, &media, true).unwrap();
             let forwarded = write_media_extensions(&sender, &media);
             let packet = build_rtp(
                 &sender,
@@ -3236,8 +3163,12 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(packet.len(), layout.bytes);
+            assert_eq!(packet.len(), layout.wire_bytes());
             let parsed = RtpPacket::parse(&packet).unwrap();
+            assert_eq!(
+                parsed.extension_profile(),
+                Some(if one_byte { 0xbede } else { 0x1000 })
+            );
             let extensions: Vec<_> = parsed.extensions().unwrap().collect();
             assert!(
                 extensions
@@ -3259,14 +3190,6 @@ mod tests {
                 value
             );
         }
-        use crate::RtpExtensionForm::{Mixed, OneByte, TwoByte};
-        assert!(layout::PacketLayout::new(0, [(1, 256)].into_iter(), Mixed).is_none());
-        assert!(layout::PacketLayout::new(0, [(0, 1)].into_iter(), TwoByte).is_none());
-        assert!(layout::PacketLayout::new(usize::MAX, std::iter::empty(), TwoByte).is_none());
-        assert!(layout::PacketLayout::new(0, [(1, 17)].into_iter(), OneByte).is_none());
-        let zero = layout::PacketLayout::new(0, [(15, 0)].into_iter(), Mixed).unwrap();
-        assert!(!zero.extensions.unwrap().one_byte);
-        assert_eq!(zero.bytes, 20);
     }
 
     #[test]
@@ -3475,9 +3398,9 @@ mod tests {
         let capacity = input.extensions.capacity();
         let queue_bytes = runtime::queue_bytes(&VecDeque::with_capacity(1));
         let workspace = Vec::<u8>::with_capacity(
-            layout::PacketLayout::original(&egress.senders[&1], &input, true)
+            layout::original(&egress.senders[&1], &input, true)
                 .unwrap()
-                .bytes,
+                .wire_bytes(),
         )
         .capacity();
         let exact = initial
@@ -3757,9 +3680,9 @@ mod tests {
         };
         let extension_bytes = runtime::extension_bytes(&write(0));
         let workspace = Vec::<u8>::with_capacity(
-            layout::PacketLayout::original(&egress.senders[&1], &write(0), true)
+            layout::original(&egress.senders[&1], &write(0), true)
                 .unwrap()
-                .bytes,
+                .wire_bytes(),
         )
         .capacity();
         egress.max_runtime_bytes = initial
