@@ -634,7 +634,15 @@ impl IngressOwner {
             [rid] => Some(rid.as_ref()),
             _ => return None,
         };
-        if facts.ssrcs.as_ref() != [primary] || self.terminal_ssrcs.contains(&primary) {
+        let mut declared_primaries = facts
+            .ssrcs
+            .iter()
+            .copied()
+            .filter(|ssrc| !facts.ssrc_repairs.iter().any(|(repair, _)| repair == ssrc));
+        if declared_primaries.next() != Some(primary)
+            || declared_primaries.next().is_some()
+            || self.terminal_ssrcs.contains(&primary)
+        {
             return None;
         }
         let repair_payload_type = facts

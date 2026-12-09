@@ -138,7 +138,7 @@ impl RtpIngressShadow {
                 })
             {
                 &[ExtensionKind::AudioLevel]
-            } else if profile == Profile::Av1
+            } else if matches!(profile, Profile::H264 | Profile::Av1)
                 && binding.receive_extensions.iter().any(|mapping| {
                     mapping.uri.as_ref() == pulsebeam_core::dd::URI && mapping.attributes.is_none()
                 })

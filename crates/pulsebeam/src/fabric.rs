@@ -7,7 +7,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     ops::Bound::{Excluded, Included},
     pin::pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 #[allow(
@@ -153,6 +153,7 @@ impl Control {
         publication: PublicationKey,
         profile: Profile,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
         let fabric = &self.lifecycle.fabric;
         if fabric.closed.load(Ordering::Acquire) {
@@ -164,6 +165,7 @@ impl Control {
                 publication,
                 profile,
                 expiry,
+                refresh,
                 gate: Gate::new(fabric.clone()),
             })),
             ingress: self.ingress.clone(),
@@ -172,10 +174,15 @@ impl Control {
     }
 
     #[allow(clippy::disallowed_types, reason = "allocates the exact sink identity")]
-    pub(crate) fn subscriber(&self, connection: ConnectionId) -> (Sink, Subscriber) {
+    pub(crate) fn subscriber(
+        &self,
+        connection: ConnectionId,
+        install_wake: Option<Waker>,
+    ) -> (Sink, Subscriber) {
         let (out, inbox) = pulsebeam_queue::bounded(SINK_RING);
         let sink = Sink {
             connection,
+            install_wake,
             gate: Arc::new(Gate::new(self.lifecycle.fabric.clone())),
             out,
         };
@@ -217,6 +224,7 @@ impl Control {
             sink: sink.gate.clone(),
             grant,
             state: AtomicU8::new(InstallState::Pending as u8),
+            install_wake: sink.install_wake.clone(),
             lifecycle: Arc::downgrade(&self.lifecycle),
         }));
         self.lifecycle
@@ -242,6 +250,7 @@ struct Origin {
     publication: PublicationKey,
     profile: Profile,
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    refresh: Option<RefreshSignal>,
     gate: Gate,
 }
 
@@ -292,6 +301,36 @@ impl Drop for Publisher {
     }
 }
 
+#[allow(
+    clippy::disallowed_types,
+    reason = "a queued refresh must not keep its own source alive"
+)]
+pub(crate) struct RefreshSignal {
+    pending: Sender<Weak<Authority>>,
+    wake: Waker,
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "pending refresh borrows, but never owns, match authority"
+)]
+pub(crate) struct RefreshInbox(Receiver<Weak<Authority>>);
+
+impl RefreshInbox {
+    pub(crate) fn channel(wake: Waker) -> (RefreshSignal, Self) {
+        let (pending, inbox) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        (RefreshSignal { pending, wake }, Self(inbox))
+    }
+
+    pub(crate) fn take(&mut self, unix_now: u64) -> bool {
+        self.0
+            .try_recv()
+            .ok()
+            .and_then(|authority| authority.upgrade())
+            .is_some_and(|authority| Match(authority).is_live_at(unix_now))
+    }
+}
+
 pub(crate) struct Packet {
     pub image: SharedImage,
     pub position: u64,
@@ -306,6 +345,7 @@ pub(crate) struct Packet {
 )]
 pub(crate) struct Sink {
     connection: ConnectionId,
+    install_wake: Option<Waker>,
     gate: Arc<Gate>,
     out: Sender<Delivery>,
 }
@@ -362,7 +402,14 @@ struct Authority {
     sink: Arc<Gate>,
     grant: Grant,
     state: AtomicU8,
+    install_wake: Option<Waker>,
     lifecycle: Weak<LifecycleSender>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InstallReport {
+    pub authority: Match,
+    pub state: InstallState,
 }
 
 #[repr(u8)]
@@ -381,6 +428,19 @@ impl std::fmt::Debug for Match {
 }
 
 impl Match {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "only this match can request a refresh from its source encoding"
+    )]
+    pub(crate) fn request_refresh(&self) {
+        if self.is_live()
+            && let Some(refresh) = self.0.source.0.refresh.as_ref()
+            && refresh.pending.try_send(Arc::downgrade(&self.0)).is_ok()
+        {
+            refresh.wake.wake_by_ref();
+        }
+    }
+
     pub(crate) fn is_live_at(&self, unix_now: u64) -> bool {
         self.is_live()
             && !self
@@ -398,6 +458,10 @@ impl Match {
     )]
     pub(crate) fn covers(&self, source: &Source, grant: &Grant) -> bool {
         Arc::ptr_eq(&self.0.source.0, &source.0) && self.0.grant.same_grant(grant)
+    }
+
+    pub(crate) fn grant(&self) -> &Grant {
+        &self.0.grant
     }
 
     pub(crate) fn id(&self) -> NonZeroU64 {
@@ -428,6 +492,11 @@ impl Match {
             .0
             .state
             .swap(InstallState::Revoked as u8, Ordering::AcqRel);
+        if previous == InstallState::Pending as u8
+            && let Some(wake) = &self.0.install_wake
+        {
+            wake.wake_by_ref();
+        }
         if previous == InstallState::Installed as u8
             && let Some(lifecycle) = self.0.lifecycle.upgrade()
         {
@@ -444,7 +513,8 @@ impl Match {
     }
 
     fn finish_install(&self, state: InstallState) -> bool {
-        self.0
+        if self
+            .0
             .state
             .compare_exchange(
                 InstallState::Pending as u8,
@@ -452,7 +522,14 @@ impl Match {
                 Ordering::Release,
                 Ordering::Relaxed,
             )
-            .is_ok()
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(wake) = &self.0.install_wake {
+            wake.wake_by_ref();
+        }
+        true
     }
 
     #[allow(
@@ -601,10 +678,19 @@ impl Driver {
         let key = authority.sink_key();
         if publication.matches.len() >= MAX_BRANCHES || publication.matches.contains_key(&key) {
             authority.finish_install(InstallState::Refused);
-        } else if authority.finish_install(InstallState::Installed) {
-            publication
-                .matches
-                .insert(key, Installed { authority, out });
+        } else {
+            publication.matches.insert(
+                key,
+                Installed {
+                    authority: authority.clone(),
+                    out,
+                },
+            );
+            if authority.finish_install(InstallState::Installed) {
+                authority.request_refresh();
+            } else {
+                publication.matches.remove(&key);
+            }
         }
     }
 

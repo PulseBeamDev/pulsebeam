@@ -368,38 +368,47 @@ fn endpoint_pair_at(
         .enable_vp9(video_profile == Some(Profile::Vp9))
         .enable_av1(video_profile == Some(Profile::Av1))
         .set_rtp_mode(rtp_mode);
-    let capabilities = video_profile.map(|profile| {
-        use pulsebeam_rtc::{
-            PacketFeedbackKind, RtpCapabilities, RtpCodecCapability, RtpCodecParameters,
-            RtpConfigurationLimits,
-        };
-        let (name, fmtp) = match profile {
-            Profile::Vp8 => ("vp8", Default::default()),
-            Profile::Vp9 => ("vp9", [("profile-id".into(), "0".into())].into()),
-            Profile::Av1 => ("av1", Default::default()),
-            _ => panic!("unsupported fixture codec"),
-        };
-        RtpCapabilities {
-            codecs: vec![RtpCodecCapability {
-                parameters: RtpCodecParameters {
-                    name: name.into(),
-                    clock_rate: 90_000,
-                    channels: None,
-                    fmtp,
-                    feedback: ["transport-cc".into()].into(),
-                },
-                repair: false,
-            }],
-            extensions: crate::control::rtp::transport_capabilities(
-                &crate::control::rtp::capabilities(),
-            )
-            .unwrap()
-            .extensions,
-            feedback: PacketFeedbackKind::TransportWide,
-            limits: RtpConfigurationLimits::default(),
-        }
-    });
-    if kind == str0m::media::MediaKind::Video && direction == str0m::media::Direction::RecvOnly {
+    if video_profile == Some(Profile::H264) {
+        config
+            .codec_config()
+            .add_h264(96.into(), Some(97.into()), true, 0x42e01f);
+    }
+    let capabilities = video_profile
+        .filter(|profile| *profile != Profile::H264)
+        .map(|profile| {
+            use pulsebeam_rtc::{
+                PacketFeedbackKind, RtpCapabilities, RtpCodecCapability, RtpCodecParameters,
+                RtpConfigurationLimits,
+            };
+            let (name, fmtp) = match profile {
+                Profile::Vp8 => ("vp8", Default::default()),
+                Profile::Vp9 => ("vp9", [("profile-id".into(), "0".into())].into()),
+                Profile::Av1 => ("av1", Default::default()),
+                _ => panic!("unsupported fixture codec"),
+            };
+            RtpCapabilities {
+                codecs: vec![RtpCodecCapability {
+                    parameters: RtpCodecParameters {
+                        name: name.into(),
+                        clock_rate: 90_000,
+                        channels: None,
+                        fmtp,
+                        feedback: ["transport-cc".into()].into(),
+                    },
+                    repair: false,
+                }],
+                extensions: crate::control::rtp::transport_capabilities(
+                    &crate::control::rtp::capabilities(),
+                )
+                .unwrap()
+                .extensions,
+                feedback: PacketFeedbackKind::TransportWide,
+                limits: RtpConfigurationLimits::default(),
+            }
+        });
+    if kind == str0m::media::MediaKind::Video
+        && (direction == str0m::media::Direction::RecvOnly || video_profile == Some(Profile::H264))
+    {
         use pulsebeam_core::dd;
         config = config.set_extension(
             13,
@@ -3720,9 +3729,9 @@ fn installed_fabric_branch_projects_authenticated_rtp_without_waiting_for_holes(
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
-    use crate::route::fabric::local::Emission;
-    use crate::shard::core::DirectRtpFixture;
-    use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
+    use crate::shard::core::{DirectRtpFixture, DirectRtpOrigin};
+    use pulsebeam_core::dd::RawDependencyDescriptor;
+    use pulsebeam_core::fabric::Profile;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -3738,17 +3747,106 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
     }
 
     for contradict in [false, true] {
-        let (_, sender, _, _, _) = media_pair(MediaKind::Video, Direction::SendOnly, true);
-        let (mut pair, mut receiver, _, _, _) =
-            media_pair(MediaKind::Video, Direction::RecvOnly, true);
-        let publication = sender
-            .connection_id
-            .fixture_publication(entity::TrackKind::Video, "direct");
-        receiver.resources.bind_fixture_receiver(publication);
-        let mut path = DirectRtpFixture::new(sender, receiver, publication, Profile::H264);
+        let pair_for = |direction| {
+            endpoint_pair_at(
+                MediaKind::Video,
+                direction,
+                true,
+                None,
+                false,
+                Some(Profile::H264),
+                [
+                    "127.0.0.1:6000".parse().unwrap(),
+                    "127.0.0.1:5000".parse().unwrap(),
+                ],
+            )
+            .0
+        };
+        let (mut tx, mut sender, _, tx_mid, tx_pt, _) = pair_for(Direction::SendOnly);
+        sender
+            .resources
+            .name_whip_tracks(&sender.rtc.session, &Default::default())
+            .unwrap();
+        sender.authorization_expiry =
+            Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(4_102_444_800));
+        let (mut pair, receiver, _, rx_mid, _, _) = pair_for(Direction::RecvOnly);
+        let mut origin = DirectRtpOrigin::new(sender);
+        tx.connect(origin.with_sink().0);
+        let write = |tx: &mut Pair, sequence: u32, raw: Option<&[u8]>| {
+            let mut ext = str0m::rtp::ExtensionValues::default();
+            if let Some(raw) = raw {
+                ext.user_values
+                    .set(RawDependencyDescriptor(raw.iter().copied().collect()));
+            }
+            tx.peer
+                .direct_api()
+                .stream_tx_by_mid(tx_mid, None)
+                .unwrap()
+                .write_rtp(
+                    str0m::rtp::RtpWrite::new(
+                        tx_pt.into(),
+                        u64::from(sequence).into(),
+                        sequence * 900,
+                        tx.clock.monotonic.into(),
+                        [0xff, 0x00, sequence.to_le_bytes()[0]].to_vec(),
+                    )
+                    .marker(true)
+                    .ext_vals(ext),
+                );
+        };
+        write(&mut tx, 96, None);
+        let publication = (0..40)
+            .find_map(|_| {
+                let (sender, mut sink) = origin.with_sink();
+                tx.step_with_sink(sender, None, &mut sink);
+                origin.take_publication()
+            })
+            .expect("authenticated RTC source announcement");
+        let mut path = DirectRtpFixture::new(origin, receiver, publication);
         pair.connect(path.receiver());
-        path.install(Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap());
+        path.install();
+        assert!(
+            path.receiver()
+                .take_direct_install_reports()
+                .next()
+                .is_none()
+        );
         path.drive_fabric();
+        let report = path
+            .receiver()
+            .take_direct_install_reports()
+            .next()
+            .expect("cold install reports before any packet delivery");
+        assert_eq!(report.state, crate::fabric::InstallState::Installed);
+        assert_eq!(report.authority.grant().publication(), publication);
+        assert_eq!(
+            report.authority.grant().connection(),
+            path.receiver().connection_id
+        );
+        assert!(
+            path.receiver()
+                .take_direct_install_reports()
+                .next()
+                .is_none()
+        );
+        let at = tx.clock.monotonic.max(pair.clock.monotonic);
+        assert!(
+            path.origin.poll_refresh(at),
+            "cold install wakes its exact source"
+        );
+        for _ in 0..16 {
+            tx.step(path.origin.with_sink().0, None);
+            if !tx.refresh.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            tx.refresh.len(),
+            1,
+            "refresh must traverse authenticated RTCP"
+        );
+        assert_eq!(tx.refresh[0].mid, tx_mid);
+        assert_eq!(tx.refresh[0].kind, str0m::media::KeyframeRequestKind::Pli);
 
         let now = pair.clock.monotonic;
         assert!(path.receiver().drain_direct_rtp(now).is_none());
@@ -3761,33 +3859,22 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
         );
         assert!(path.poll_wake(&mut cx).is_pending(), "receiver is parked");
 
-        let publish = |path: &DirectRtpFixture, sequence, raw: Option<&[u8]>| {
-            let dd = raw.map(|value| Extension {
-                kind: ExtensionKind::DependencyDescriptor,
-                value,
-            });
-            let image = FabricPacket::new(
-                Header {
-                    profile: Profile::H264,
-                    marker: true,
-                    sequence,
-                    timestamp: sequence * 900,
-                },
-                dd.as_slice(),
-                Box::from([0xff, 0x00, 0x17]),
-            )
-            .unwrap()
-            .into();
-            path.publisher.publish(crate::fabric::Packet {
-                image,
-                position: u64::from(sequence),
-                arrival: Instant::now(),
-                sender_ntp: None,
-            });
-        };
+        let publish =
+            async |tx: &mut Pair, path: &mut DirectRtpFixture, sequence, raw: Option<&[u8]>| {
+                write(tx, sequence, raw);
+                for _ in 0..20 {
+                    let (sender, mut sink) = path.origin.with_sink();
+                    tx.step_with_sink(sender, None, &mut sink);
+                    if path.origin.flush(tx.clock.monotonic) != 0 {
+                        pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
+                        return;
+                    }
+                }
+                panic!("authenticated packet {sequence} did not reach the production publisher");
+            };
         const ENTRY: &[u8] = &[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0];
         const CONFLICT: &[u8] = &[0x80, 0, 10, 0x80, 0, 0x3b, 0x40, 0];
-        publish(&path, 100, Some(ENTRY));
+        publish(&mut tx, &mut path, 100, Some(ENTRY)).await;
         path.drive_fabric();
         assert!(
             signal.0.load(Ordering::Relaxed),
@@ -3795,10 +3882,10 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
         );
         assert!(path.poll_wake(&mut cx).is_ready());
         // Hold 100 before RTC admission while the driver sees late metadata.
-        publish(&path, 98, Some(&[0xc0, 0, 10][..]));
-        publish(&path, 97, None);
+        publish(&mut tx, &mut path, 98, Some(&[0xc0, 0, 10][..])).await;
+        publish(&mut tx, &mut path, 97, None).await;
         if contradict {
-            publish(&path, 99, Some(CONFLICT));
+            publish(&mut tx, &mut path, 99, Some(CONFLICT)).await;
         }
         path.drive_fabric();
         let admit = |pair: &mut Pair, path: &mut DirectRtpFixture| {
@@ -3822,13 +3909,60 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
                 head.is_none(),
                 "late contradiction must stop the held RTP projection"
             );
-            publish(&path, 101, Some(&[0xc0, 0, 11][..]));
+            publish(&mut tx, &mut path, 101, Some(&[0xc0, 0, 11][..])).await;
             path.drive_fabric();
             admit(&mut pair, &mut path).expect("101 establishes the next admitted output")
         } else {
             head.expect("uncertain late metadata must not block 100")
         };
-        path.revoke_before_udp_submission(admitted);
+        if contradict {
+            path.revoke_before_udp_submission(admitted);
+            continue;
+        }
+        let now = pair.clock.monotonic;
+        path.submit_udp(admitted, |bytes| {
+            let received = Receive::new(Protocol::Udp, pair.local, pair.remote, bytes).unwrap();
+            pair.peer
+                .handle_input(str0m::Input::Receive(now.into(), received))
+                .unwrap();
+        });
+        pair.step(path.receiver(), None);
+        assert_eq!(pair.received.len(), 1);
+        assert_eq!(pair.received[0].payload.as_ref(), [0xff, 0x00, 100]);
+
+        let at = tx
+            .clock
+            .monotonic
+            .max(pair.clock.monotonic)
+            .checked_add(crate::track::KEYFRAME_DEBOUNCE)
+            .unwrap();
+        pair.clock.monotonic = at;
+        tx.clock.monotonic = at;
+        pulsebeam_runtime::time::sleep_until(at).await;
+        pair.peer
+            .direct_api()
+            .stream_rx_by_mid(rx_mid, None)
+            .unwrap()
+            .request_keyframe(str0m::media::KeyframeRequestKind::Pli);
+        for _ in 0..16 {
+            pair.step(path.receiver(), None);
+            if path.origin.poll_refresh(pair.clock.monotonic) {
+                break;
+            }
+        }
+        for _ in 0..16 {
+            tx.step(path.origin.with_sink().0, None);
+            if tx.refresh.len() > 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            tx.refresh.len(),
+            2,
+            "receiver PLI must reach the source encoding"
+        );
+        assert_eq!(tx.refresh[1].mid, tx_mid);
+        assert_eq!(tx.refresh[1].kind, str0m::media::KeyframeRequestKind::Pli);
     }
 }
 

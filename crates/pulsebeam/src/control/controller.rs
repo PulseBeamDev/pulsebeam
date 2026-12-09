@@ -2583,6 +2583,18 @@ impl ControllerActor {
                     peer.send_publisher_data_expectation(expectation, now);
                 }
             }
+            ShardEvent::DirectRtpMatchSettled(report) => {
+                let grant = report.authority.grant();
+                if self.lifecycle.is_current_fabric_grant(grant)
+                    && self
+                        .core
+                        .registry
+                        .get_connection(grant.connection())
+                        .is_some_and(|(_, owner)| owner.shard_id == shard)
+                {
+                    tracing::debug!(connection = %grant.connection(), publication = %grant.publication(), match_id = %report.authority.id(), state = ?report.state, "direct RTP match settled");
+                }
+            }
             ShardEvent::LocalFabricRtpSourceReady {
                 meta,
                 encoding,

@@ -21,12 +21,36 @@ pub(crate) struct CompiledRoute {
     pub clock_origin: pulsebeam_runtime::time::Instant,
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORBID_SHARD_OFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl CompiledRoute {
+    #[cfg(test)]
+    pub(crate) fn without_shard_offers<T>(turn: impl FnOnce() -> T) -> T {
+        FORBID_SHARD_OFFERS.with(|forbidden| {
+            struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+            impl Drop for Restore<'_> {
+                fn drop(&mut self) {
+                    self.0.set(self.1);
+                }
+            }
+            let _restore = Restore(forbidden, forbidden.replace(true));
+            turn()
+        })
+    }
+
     pub(crate) fn targets_local_route(&self) -> bool {
         self.tx.local_delivery_tag() == Some(crate::link::delivery_tag(self.address))
     }
 
     pub(crate) fn offer_fabric(&self, offer: crate::route::fabric::ShardOffer) -> bool {
+        #[cfg(test)]
+        assert!(
+            !FORBID_SHARD_OFFERS.get(),
+            "direct RTP must not use CompiledRoute"
+        );
         offer.binding.destination == self.address
             && self.targets_local_route()
             && crate::shard::worker::send_link_frame(

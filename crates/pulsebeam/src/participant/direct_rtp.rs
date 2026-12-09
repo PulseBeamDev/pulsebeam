@@ -10,7 +10,7 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::{
     entity::PublicationKey,
-    fabric::{Delivery, Match, Sink, Subscriber},
+    fabric::{Delivery, InstallReport, InstallState, Match, Sink, Subscriber},
     media::Mid,
     route::fabric::local::MAX_AGE,
     rtp::fabric_egress::{AdmissionError, CandidatePacket, OutputEvidence},
@@ -29,6 +29,7 @@ pub(super) struct Binding {
     pub(super) mid: Mid,
     pub(super) authority: Match,
     pub(super) dependency_descriptors: bool,
+    pub(super) reported: bool,
 }
 
 impl Inbox {
@@ -50,7 +51,20 @@ impl Inbox {
 
     pub(super) fn install(&mut self, binding: Binding) {
         self.bindings.insert(binding.authority.id(), binding);
-        self.wake.wake_by_ref();
+    }
+
+    pub(super) fn take_install_reports(&mut self) -> impl Iterator<Item = InstallReport> + '_ {
+        self.bindings.values_mut().filter_map(|binding| {
+            let state = binding.authority.install_state();
+            if binding.reported || state == InstallState::Pending {
+                return None;
+            }
+            binding.reported = true;
+            Some(InstallReport {
+                authority: binding.authority.clone(),
+                state,
+            })
+        })
     }
 
     pub(super) fn revoke(&mut self, publication: PublicationKey) -> Option<(MediaScope, Mid)> {

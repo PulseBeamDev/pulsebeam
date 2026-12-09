@@ -2687,11 +2687,12 @@ impl ShardExecution {
         ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
         emission: Emission,
     ) -> Option<FabricSourceHandle> {
+        let primary = ingress.primary_ssrc();
         let refresh = if matches!(
             emission.profile(),
             pulsebeam_core::fabric::Profile::H264 | pulsebeam_core::fabric::Profile::Av1
         ) {
-            std::num::NonZeroU32::new(ingress.primary_ssrc())
+            std::num::NonZeroU32::new(primary)
         } else {
             None
         };
@@ -2710,12 +2711,29 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        if emission.profile() == pulsebeam_core::fabric::Profile::Opus
+        use pulsebeam_core::fabric::Profile;
+        if matches!(emission.profile(), Profile::Opus | Profile::H264)
             && let Some(owner) = self.registry.resolve_mut(publisher)
             && owner.is_whip()
         {
-            self.runtime
-                .attach_direct_publisher(source, owner.authorization_expiry());
+            let channel = (emission.profile() == Profile::H264)
+                .then(|| {
+                    self.fabric_wakes
+                        .register(owner.connection_id)
+                        .map(crate::fabric::RefreshInbox::channel)
+                })
+                .flatten();
+            if emission.profile() == Profile::Opus || channel.is_some() {
+                let (signal, inbox) = channel.unzip();
+                if self
+                    .runtime
+                    .attach_direct_publisher(source, owner.authorization_expiry(), signal)
+                    .is_some()
+                    && let Some(inbox) = inbox
+                {
+                    owner.bind_direct_refresh(primary, inbox);
+                }
+            }
         }
         Some(source)
     }
@@ -4170,6 +4188,21 @@ impl ShardExecution {
         true
     }
 
+    fn poll_direct_refreshes(
+        runtime: &mut ShardRuntime,
+        owner: &mut crate::participant::Connection,
+        now: Instant,
+    ) {
+        let sources = owner.take_direct_refreshes().collect::<Vec<_>>();
+        for source in sources {
+            if owner.fabric_source_authorized(source) {
+                runtime.request_interested_publisher_refresh(source, now, |ssrc| {
+                    owner.request_fabric_refresh(ssrc)
+                });
+            }
+        }
+    }
+
     fn fabric_refresh_receiver_authorized(&mut self, participant: ParticipantHandle) -> bool {
         self.fabric_io_authorized(participant)
             || self.fabric_unix_time().is_some_and(|now| {
@@ -5349,6 +5382,10 @@ impl ShardExecution {
         if due {
             participant.input(crate::participant::ParticipantInput::Timeout(now));
         }
+        for report in participant.take_direct_install_reports() {
+            self.pipeline
+                .push_shard_event(ShardEvent::DirectRtpMatchSettled(report));
+        }
         if self.writes.frame_pending(participant.connection_id) {
             return;
         }
@@ -5357,6 +5394,7 @@ impl ShardExecution {
             connection_id: participant.connection_id,
             handle: key,
         };
+        Self::poll_direct_refreshes(&mut self.runtime, participant, now);
         let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
         sink.data_time = time;
         sink.media_clock = self.global_clock.as_ref();
@@ -5378,7 +5416,7 @@ impl ShardExecution {
 #[cfg(test)]
 mod fabric_tests;
 #[cfg(test)]
-pub(crate) use fabric_tests::{DirectRtpFixture, FabricRtpFixture};
+pub(crate) use fabric_tests::{DirectRtpFixture, DirectRtpOrigin, FabricRtpFixture};
 
 #[cfg(test)]
 mod wrong_owner_tests {

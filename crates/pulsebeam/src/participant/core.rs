@@ -159,6 +159,7 @@ struct BoundFabricIngress {
     ingress: RtpIngressShadow,
     publisher_source: Option<FabricSourceHandle>,
     geometry_refresh_at: Option<Instant>,
+    direct_refresh: Option<crate::fabric::RefreshInbox>,
     loss_measurement: FabricLossMeasurement,
     #[cfg(test)]
     observation: Option<Observation>,
@@ -1270,7 +1271,7 @@ impl Connection {
             let Some(wake) = wakes.register(self.connection_id) else {
                 return false;
             };
-            let (sink, subscriber) = control.subscriber(self.connection_id);
+            let (sink, subscriber) = control.subscriber(self.connection_id, Some(wake.clone()));
             self.direct_rtp = Some(super::direct_rtp::Inbox::new(sink, subscriber, wake));
         }
         let Some(inbox) = &mut self.direct_rtp else {
@@ -1283,6 +1284,7 @@ impl Connection {
             publication,
             mid,
             authority,
+            reported: false,
             dependency_descriptors: emission.carries_video_dd()
                 && self
                     .transport
@@ -1327,6 +1329,14 @@ impl Connection {
                 .as_ref()
                 .and_then(|inbox| inbox.authority(scope))
                 .is_some_and(|authority| authority.is_live_at(native_data::unix_now()))
+    }
+
+    pub(crate) fn take_direct_install_reports(
+        &mut self,
+    ) -> impl Iterator<Item = crate::fabric::InstallReport> + '_ {
+        self.direct_rtp
+            .iter_mut()
+            .flat_map(super::direct_rtp::Inbox::take_install_reports)
     }
 
     pub(crate) fn drain_direct_rtp(&mut self, now: Instant) -> Option<Instant> {
@@ -1914,6 +1924,7 @@ impl Connection {
             ingress,
             publisher_source,
             geometry_refresh_at: None,
+            direct_refresh: None,
             loss_measurement: FabricLossMeasurement::default(),
             #[cfg(test)]
             observation: None,
@@ -1927,6 +1938,26 @@ impl Connection {
         mid: Mid,
     ) -> Option<pulsebeam_rtc::SenderReport> {
         self.transport.claim_fabric_sender_report(ssrc, mid)
+    }
+
+    pub(crate) fn bind_direct_refresh(&mut self, ssrc: u32, inbox: crate::fabric::RefreshInbox) {
+        if let Some(binding) = self.media_ingress.get_mut(&ssrc) {
+            binding.direct_refresh = Some(inbox);
+        }
+    }
+
+    pub(crate) fn take_direct_refreshes(
+        &mut self,
+    ) -> impl Iterator<Item = FabricSourceHandle> + '_ {
+        let unix_now = native_data::unix_now();
+        self.media_ingress.values_mut().filter_map(move |binding| {
+            let source = binding.publisher_source?;
+            binding
+                .direct_refresh
+                .as_mut()?
+                .take(unix_now)
+                .then_some(source)
+        })
     }
 
     pub(crate) fn request_fabric_refresh(&mut self, ssrc: u32) -> bool {
@@ -2150,7 +2181,17 @@ impl Connection {
             }
             Event::ScopedKeyframeRequested { scope } => {
                 if self.fabric_io_authorized() {
-                    events.request_fabric_refresh(scope);
+                    if let Some(authority) = self
+                        .direct_rtp
+                        .as_ref()
+                        .and_then(|inbox| inbox.authority(scope))
+                    {
+                        if authority.is_live_at(native_data::unix_now()) {
+                            authority.request_refresh();
+                        }
+                    } else {
+                        events.request_fabric_refresh(scope);
+                    }
                 }
             }
             Event::KeyframeRequested { ssrc } => {

@@ -16,7 +16,7 @@ use crate::{
             TrackTopology,
         },
     },
-    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, TrackKind},
+    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     id::ShardId,
     participant::ParticipantEffect,
     route::{
@@ -220,19 +220,28 @@ struct DesiredTrackState {
 }
 
 fn is_direct_whep(
-    kind: TrackKind,
+    track: &Track,
     origin: Option<SignalingProtocol>,
     receiver: SignalingProtocol,
 ) -> bool {
-    kind == TrackKind::Audio
-        && origin == Some(SignalingProtocol::Whip)
+    use pulsebeam_proto::state::codec_format::Codec;
+
+    origin == Some(SignalingProtocol::Whip)
         && receiver == SignalingProtocol::Whep
+        && match track {
+            Track::Audio(_) => true,
+            Track::Video(video) => video
+                .format
+                .as_ref()
+                .is_some_and(|format| matches!(format.known_codec(), Some(Codec::H264(_)))),
+            Track::Data(_) => false,
+        }
 }
 
 impl DesiredTrackState {
     fn direct_whep(&self, receiver: BoundParticipantLocation) -> bool {
         is_direct_whep(
-            self.track.meta().id.kind(),
+            &self.track,
             self.origin.map(|origin| origin.profile),
             receiver.profile,
         )
@@ -423,6 +432,17 @@ impl TrackLifecycle {
             registry,
             now,
         )
+    }
+
+    pub(super) fn is_current_fabric_grant(
+        &self,
+        grant: &crate::route::fabric::subscriber::Subscriber,
+    ) -> bool {
+        grant.is_live()
+            && self
+                .fabric_subscribers
+                .get(grant.publication(), grant.connection())
+                .is_some_and(|current| current.same_grant(grant))
     }
 
     pub(super) fn set_local_rtp_source_ready(
@@ -1424,7 +1444,7 @@ impl TrackLifecycle {
             let location = BoundParticipantLocation::for_subscriber(registry, *participant)
                 .expect("retained candidate must remain bound in its admitted room");
             if is_direct_whep(
-                identity.kind(),
+                track,
                 origin_location.map(|origin| origin.profile),
                 location.profile,
             ) {
@@ -1738,7 +1758,7 @@ impl TrackLifecycle {
             if let Some((_, meta)) = registry.get_connection(subscriber.connection())
                 && !desired.is_some_and(|desired| {
                     is_direct_whep(
-                        identity.kind(),
+                        &desired.track,
                         desired.origin.map(|origin| origin.profile),
                         meta.profile,
                     )
@@ -2055,11 +2075,9 @@ impl TrackLifecycle {
                 BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
             })
             .flatten();
-        if is_direct_whep(
-            identity.kind(),
-            origin.map(|origin| origin.profile),
-            location.profile,
-        ) {
+        if self.topology.track(identity).is_some_and(|track| {
+            is_direct_whep(track, origin.map(|origin| origin.profile), location.profile)
+        }) {
             return;
         }
         let participant = location.participant;
@@ -2978,8 +2996,15 @@ mod tests {
     }
 
     #[test]
-    fn whip_opus_to_whep_installs_an_exact_grant_without_a_remote_view() {
+    fn whip_to_whep_installs_an_exact_grant_without_a_remote_view() {
         use pulsebeam_core::fabric::Profile;
+        for profile in [Profile::Opus, Profile::H264] {
+            assert_direct_whip_match(profile);
+        }
+    }
+
+    fn assert_direct_whip_match(profile: pulsebeam_core::fabric::Profile) {
+        use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let mut registry = RoomRegistry::new();
         let mut lifecycle = TrackLifecycle::new(2);
         let mut join = |id, shard, profile| {
@@ -3019,10 +3044,33 @@ mod tests {
                 Instant::now(),
             ).unwrap(),
         );
-        let mut meta = track(TrackKind::Audio, 1, 1, "direct-opus").meta().clone();
+        let (kind, extensions) = match profile {
+            Profile::Opus => (TrackKind::Audio, &[][..]),
+            Profile::H264 => (TrackKind::Video, &[ExtensionKind::DependencyDescriptor][..]),
+            _ => unreachable!(),
+        };
+        let mut meta = track(kind, 1, 1, "direct-rtp").meta().clone();
         meta.connection_id = publisher;
         let publication = meta.id;
-        let source = Track::audio(meta.clone(), None);
+        let source = if kind == TrackKind::Video {
+            let layer = crate::track::TrackLayer {
+                meta: meta.clone(),
+                rid: None,
+                encoding: crate::track::SourceEncoding::Ssrc(1_u32.into()),
+                quality: crate::track::LayerQuality::Low,
+            };
+            let Track::Video(mut video) = Track::video(meta.clone(), vec![layer], None) else {
+                unreachable!()
+            };
+            use pulsebeam_proto::state::{CodecFormat, H264Parameters, codec_format::Codec};
+            video.format = Some(CodecFormat::from(Codec::H264(H264Parameters {
+                profile_level_id: Some(0x42e01f),
+                level_asymmetry_allowed: Some(true),
+            })));
+            Track::Video(video)
+        } else {
+            Track::audio(meta.clone(), None)
+        };
         let identity = TrackAncestry::from_track(&source);
         let now = Instant::now();
         lifecycle.publish(source, &registry, now).unwrap();
@@ -3049,7 +3097,7 @@ mod tests {
                 .contains_key(&(identity, ShardId::new(1)))
         );
         let (fabric, _service) = crate::fabric::channel();
-        let publisher = fabric.publisher(publication, Profile::Opus, None).unwrap();
+        let publisher = fabric.publisher(publication, profile, None, None).unwrap();
         let changes = lifecycle
             .set_local_rtp_source_ready(
                 &meta,
@@ -3060,7 +3108,7 @@ mod tests {
                         payload_type: 96_u8.into(),
                     },
                     incarnation: std::num::NonZeroU64::MIN,
-                    emission: Emission::new(Profile::Opus, &[]).unwrap(),
+                    emission: Emission::new(profile, extensions).unwrap(),
                     direct: Some(publisher.source()),
                 },
                 &registry,
@@ -3084,7 +3132,7 @@ mod tests {
                             ..
                         },
                     ..
-                } => panic!("direct Opus must not compile a shard handoff"),
+                } => panic!("direct RTP must not compile a shard handoff"),
                 _ => None,
             });
         let grant = installs.next().unwrap();

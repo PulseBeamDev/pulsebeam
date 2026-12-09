@@ -52,10 +52,10 @@ fn turn(service: &mut ManagedService<Driver>) {
 fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
-    let (slow_sink, mut slow) = control.subscriber(ConnectionId::new());
-    let (fast_sink, mut fast) = control.subscriber(ConnectionId::new());
+    let (slow_sink, mut slow) = control.subscriber(ConnectionId::new(), None);
+    let (fast_sink, mut fast) = control.subscriber(ConnectionId::new(), None);
     let publisher = control
-        .publisher(publication(), Profile::H264, None)
+        .publisher(publication(), Profile::H264, None, None)
         .unwrap();
     let source = publisher.source();
     control
@@ -95,7 +95,7 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     }
     assert!(slow.try_receive().is_none());
 
-    let (late_sink, mut late) = control.subscriber(ConnectionId::new());
+    let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None);
     control
         .try_install(&source, &late_sink, grant(&source, &late_sink))
         .unwrap();
@@ -117,10 +117,10 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
     let publisher = control
-        .publisher(publication(), Profile::H264, None)
+        .publisher(publication(), Profile::H264, None, None)
         .unwrap();
     let source = publisher.source();
-    let (sink, mut subscriber) = control.subscriber(ConnectionId::new());
+    let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None);
     assert!(
         control
             .try_install(&source, &sink, Grant::new(sink.connection, publication()))
@@ -167,7 +167,7 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     assert!(!replacement.is_live());
     assert!(control.try_install(&source, &sink, grant.clone()).is_none());
     let successor = control
-        .publisher(source.0.publication, Profile::H264, None)
+        .publisher(source.0.publication, Profile::H264, None, None)
         .unwrap();
     assert_ne!(successor.source().0.key, source.0.key);
     let pending = control
@@ -183,10 +183,10 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
 fn lifecycle_full_refuses_installs_but_retires_the_source() {
     let (control, mut driver) = channel();
     let publisher = control
-        .publisher(publication(), Profile::H264, None)
+        .publisher(publication(), Profile::H264, None, None)
         .unwrap();
     let source = publisher.source();
-    let (sink, _subscriber) = control.subscriber(ConnectionId::new());
+    let (sink, _subscriber) = control.subscriber(ConnectionId::new(), None);
     let grant = grant(&source, &sink);
     let installed = control.try_install(&source, &sink, grant.clone()).unwrap();
     let install = driver.changes.try_recv().unwrap();
@@ -215,9 +215,9 @@ fn one_delivery_wakes_a_parked_subscriber() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
     let publisher = control
-        .publisher(publication(), Profile::H264, None)
+        .publisher(publication(), Profile::H264, None, None)
         .unwrap();
-    let (sink, mut sub) = control.subscriber(ConnectionId::new());
+    let (sink, mut sub) = control.subscriber(ConnectionId::new(), None);
     control
         .try_install(
             &publisher.source(),
@@ -244,9 +244,9 @@ fn credible_late_dd_invalidates_held_evidence_without_rewinding() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
     let publisher = control
-        .publisher(publication(), Profile::H264, None)
+        .publisher(publication(), Profile::H264, None, None)
         .unwrap();
-    let (sink, mut sub) = control.subscriber(ConnectionId::new());
+    let (sink, mut sub) = control.subscriber(ConnectionId::new(), None);
     control
         .try_install(
             &publisher.source(),

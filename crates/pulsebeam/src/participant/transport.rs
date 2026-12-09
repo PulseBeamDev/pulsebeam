@@ -1017,10 +1017,6 @@ impl RtcDriver {
         }
         let binding = self.rtc.sdp_receive_binding(*primary)?;
         let profile = sdp_fabric_profile(codec.profile)?;
-        if profile == pulsebeam_core::fabric::Profile::H264 && media.receives_dependency_descriptor
-        {
-            return None;
-        }
         (binding.mid == mid.as_str()
             && binding.rid.is_none()
             && binding.primary_codec.payload_type == codec.payload_type)

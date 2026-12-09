@@ -279,6 +279,7 @@ pub(crate) enum ShardEvent {
         emission: crate::route::fabric::local::Emission,
         direct: Option<crate::fabric::Source>,
     },
+    DirectRtpMatchSettled(crate::fabric::InstallReport),
     ShardDataReceiverReady(crate::route::fabric::ShardDataReady),
     PublisherDataExpectation(crate::route::fabric::PublisherExpectation),
     NetworkDataRepair(Box<crate::route::fabric::network_repair::InterestEvent>),

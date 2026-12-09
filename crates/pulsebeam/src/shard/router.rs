@@ -770,16 +770,19 @@ impl ShardRuntime {
         &mut self,
         source: FabricSourceHandle,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        refresh: Option<crate::fabric::RefreshSignal>,
     ) -> Option<()> {
         let bound = self.fabric_sources.get_mut(&source)?;
         if bound.direct_publisher.is_some() {
             return None;
         }
         let publication = self.tracks.get(bound.track)?.id;
-        bound.direct_publisher =
-            self.fabric
-                .as_ref()?
-                .publisher(publication, bound.fanout.emission().profile(), expiry);
+        bound.direct_publisher = self.fabric.as_ref()?.publisher(
+            publication,
+            bound.fanout.emission().profile(),
+            expiry,
+            refresh,
+        );
         bound.direct_publisher.as_ref().map(|_| ())
     }
 
