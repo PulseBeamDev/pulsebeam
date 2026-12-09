@@ -265,6 +265,7 @@ impl Sender {
 pub(crate) struct RtcDriver {
     rtc: RtcConnection,
     sdp: Option<SessionInfo>,
+    lite_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
     senders: HashMap<Mid, Sender>,
     encodings: HashMap<Ssrc, Encoding>,
     input_observation: Option<InputObservation>,
@@ -317,6 +318,7 @@ impl RtcDriver {
         Self {
             rtc: endpoint.connection,
             sdp: endpoint.sdp,
+            lite_control: endpoint.lite_control,
             senders,
             encodings: HashMap::new(),
             input_observation: None,
@@ -931,8 +933,17 @@ impl RtcDriver {
         self.signaling.offer(output)
     }
 
+    pub(super) fn lite_control_payload<'a>(&self, event: &'a Event) -> Option<&'a [u8]> {
+        self.lite_control
+            .as_ref()?
+            .receive_payload(event)
+            .map(AsRef::as_ref)
+    }
+
     pub(crate) fn poll_signaling(&mut self) -> SignalingWrite {
-        let result = self.signaling.poll(&mut self.rtc, self.rtc_clock);
+        let result = self
+            .signaling
+            .poll(&mut self.rtc, self.rtc_clock, self.lite_control.as_mut());
         self.rtc_needs_drain |= matches!(
             result,
             SignalingWrite::Admitted(_) | SignalingWrite::Blocked

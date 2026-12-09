@@ -3009,6 +3009,7 @@ impl NativePublisherUdp {
             rtc: EndpointRtc {
                 connection,
                 sdp: Some(session),
+                lite_control: None,
             },
             resources,
         };
@@ -3283,6 +3284,7 @@ impl NativeParticipantUdp {
             rtc: EndpointRtc {
                 connection,
                 sdp: Some(session),
+                lite_control: None,
             },
             resources,
         };

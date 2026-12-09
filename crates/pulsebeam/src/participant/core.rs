@@ -99,6 +99,7 @@ pub enum DisconnectReason {
 pub struct EndpointRtc {
     pub(crate) connection: pulsebeam_rtc::RtcConnection,
     pub(crate) sdp: Option<pulsebeam_rtc::SessionInfo>,
+    pub(super) lite_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
 }
 
 impl From<pulsebeam_rtc::AcceptedConnection> for EndpointRtc {
@@ -106,15 +107,27 @@ impl From<pulsebeam_rtc::AcceptedConnection> for EndpointRtc {
         Self {
             connection: accepted.connection,
             sdp: Some(accepted.session),
+            lite_control: None,
         }
     }
 }
 
-impl From<pulsebeam_rtc::RtcConnection> for EndpointRtc {
-    fn from(connection: pulsebeam_rtc::RtcConnection) -> Self {
+impl
+    From<(
+        pulsebeam_rtc::RtcConnection,
+        pulsebeam_rtc::UdpRtpControlStream,
+    )> for EndpointRtc
+{
+    fn from(
+        (connection, control): (
+            pulsebeam_rtc::RtcConnection,
+            pulsebeam_rtc::UdpRtpControlStream,
+        ),
+    ) -> Self {
         Self {
             connection,
             sdp: None,
+            lite_control: Some(control),
         }
     }
 }
@@ -2297,6 +2310,14 @@ impl Connection {
     }
 
     fn handle_event(&mut self, now: Instant, e: Event, events: &mut impl ParticipantSink) {
+        if let Some(payload) = self.transport.lite_control_payload(&e) {
+            if let Some(handoff) = &self.native_handoff
+                && !handoff.input_datagram(payload)
+            {
+                self.disconnect(DisconnectReason::SignalingInput);
+            }
+            return;
+        }
         match e {
             Event::AuthenticatedPath(path) => {
                 if let Some(source_shard) = self.transport.authenticated_source(path)

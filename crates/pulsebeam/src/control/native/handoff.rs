@@ -324,6 +324,19 @@ impl EndpointHandoff {
         self.signal.notify()
     }
 
+    // Control datagrams may be lost. A full input lane drops the datagram
+    // without disturbing execution facts or unrelated resources.
+    #[must_use]
+    pub(crate) fn input_datagram(&self, bytes: &[u8]) -> bool {
+        if !bytes.is_empty()
+            && bytes.len() <= pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
+            && self.input.try_send(bytes.to_vec()).is_ok()
+        {
+            return self.signal.notify();
+        }
+        !self.failed()
+    }
+
     #[must_use]
     pub(crate) fn fact(&self, fact: Fact) -> bool {
         if self.facts.try_send(fact).is_err() {
