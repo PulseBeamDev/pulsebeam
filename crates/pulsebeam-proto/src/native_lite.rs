@@ -1,9 +1,21 @@
-//! Native Lite UDP association facts for authenticated HTTPS bootstrap.
-//! These facts do not convey a grant, an RTP profile, or a live binding.
+//! Typed Native Lite HTTPS bootstrap. The HTTP owner enforces the body byte
+//! limit and supplies authenticated identity and lifecycle facts. Neither UDP
+//! parameters nor an agreed RTP profile confer authority or slot readiness.
 
 use std::{fmt, net::SocketAddr};
 
 use serde::{Deserialize, Deserializer, Serialize};
+
+mod bootstrap;
+mod profile;
+#[cfg(test)]
+mod tests;
+
+pub use bootstrap::{Bootstrap, Create, InvalidBootstrap};
+pub use profile::{
+    ByteRecordCapability, CCFB, Direction, DirectionCapabilities, DirectionalCapabilities,
+    ExtensionForm, InvalidProfile, MAX_RTP_PROFILES, PayloadFormat, ProfileTable, RtpProfile,
+};
 
 pub const MAX_UDP_CANDIDATES: usize = 16;
 
