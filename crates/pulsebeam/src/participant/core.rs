@@ -1291,7 +1291,7 @@ impl Connection {
     pub(crate) fn write_fabric_data(
         &mut self,
         installation: pulsebeam_rtc::DataChannelInstallation,
-        packet: crate::route::fabric::local::PacketView<'_>,
+        packet: pulsebeam_core::fabric::BorrowedPacket<'_>,
         repair: Option<crate::route::fabric::local::RepairFragment>,
     ) -> Result<(), data_fabric::WriteError> {
         let Some(FabricDataLease::Output(output)) = self.fabric_data.get(&installation.channel())

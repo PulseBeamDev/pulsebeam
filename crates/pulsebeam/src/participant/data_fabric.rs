@@ -295,7 +295,7 @@ impl Output {
     pub(super) fn write(
         &self,
         transport: &mut super::transport::RtcDriver,
-        packet: crate::route::fabric::local::PacketView<'_>,
+        packet: pulsebeam_core::fabric::BorrowedPacket<'_>,
         repair: Option<crate::route::fabric::local::RepairFragment>,
     ) -> Result<(), WriteError> {
         if !transport.supports_fabric_data(self.installation) {

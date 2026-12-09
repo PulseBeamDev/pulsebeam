@@ -3237,7 +3237,7 @@ fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
     let must_not_write = |_: &mut crate::participant::Connection,
                           _: u64,
                           _: PacketView<'_>,
-                          _: crate::route::fabric::local::OutputEvidence|
+                          _: crate::rtp::fabric_egress::OutputEvidence|
      -> Result<(), ()> {
         panic!("an unbound or empty branch must not expose a packet")
     };

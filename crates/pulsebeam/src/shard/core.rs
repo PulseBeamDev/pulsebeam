@@ -1,4 +1,5 @@
 use crate::entity::{ConnectionId, EndpointKey};
+use pulsebeam_core::fabric::BorrowedPacket as PacketView;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
 use pulsebeam_runtime::{net, rt::EndpointWrites, sync::oneshot};
@@ -8,7 +9,8 @@ use crate::clock::WallAnchor;
 use crate::route::NodeTransportAddress;
 #[cfg(test)]
 use crate::route::fabric::local::OwnedPacket;
-use crate::route::fabric::local::{Emission, Offers, PacketView, Rejection};
+use crate::route::fabric::local::{Emission, Offers, Rejection};
+use crate::rtp::fabric_egress::OutputEvidence;
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
 use crate::{
     id::ShardId,
@@ -505,11 +507,7 @@ impl ShardCore {
         receiver: ParticipantHandle,
         owned: u64,
         now: Instant,
-        write: impl FnOnce(
-            u64,
-            crate::route::fabric::local::PacketView<'_>,
-            crate::route::fabric::local::OutputEvidence,
-        ) -> Result<(), ()>,
+        write: impl FnOnce(u64, PacketView<'_>, OutputEvidence) -> Result<(), ()>,
     ) -> Result<Option<()>, ()> {
         self.execution.admit_quic_rtp(receiver, owned, now, write)
     }
@@ -599,7 +597,7 @@ impl ShardCore {
         reliable: bool,
         write: impl FnOnce(
             u64,
-            crate::route::fabric::local::PacketView<'_>,
+            PacketView<'_>,
             Option<crate::route::fabric::local::RepairRequest>,
             Option<std::num::NonZeroU64>,
         ) -> crate::route::fabric::local::DataWrite,
@@ -1241,11 +1239,7 @@ impl ShardExecution {
         receiver: ParticipantHandle,
         owned: u64,
         now: Instant,
-        write: impl FnOnce(
-            u64,
-            crate::route::fabric::local::PacketView<'_>,
-            crate::route::fabric::local::OutputEvidence,
-        ) -> Result<(), ()>,
+        write: impl FnOnce(u64, PacketView<'_>, OutputEvidence) -> Result<(), ()>,
     ) -> Result<Option<()>, ()> {
         let Some(branch) = self
             .runtime
@@ -3999,7 +3993,7 @@ impl ShardExecution {
             &mut crate::participant::Connection,
             u64,
             PacketView<'_>,
-            crate::route::fabric::local::OutputEvidence,
+            OutputEvidence,
         ) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         use crate::shard::router::FabricOwner;

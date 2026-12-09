@@ -11,7 +11,8 @@ use pulsebeam_core::{
         Qualified, SourceContext,
     },
     fabric::{
-        ExtensionKind, FabricPacket, MAJOR, Profile, REGISTRY_REVISION, WireError,
+        BorrowedPacket as PacketView, ExtensionKind, FabricPacket, MAJOR, Profile,
+        REGISTRY_REVISION, WireError,
         media_source::{IdentityAdmission, MediaIdentity, Rejected},
         wan::OmissionRun,
     },
@@ -22,7 +23,7 @@ use pulsebeam_runtime::{
 };
 
 use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
-use crate::keys::ParticipantHandle;
+use crate::{keys::ParticipantHandle, rtp::fabric_egress::OutputEvidence};
 
 mod reliable;
 mod repair;
@@ -89,20 +90,6 @@ impl From<bool> for DataWrite {
             Self::Rejected
         }
     }
-}
-
-pub type PacketView<'a> = FabricPacket<&'a [u8], &'a [u8]>;
-
-pub struct OutputEvidence {
-    pub mode: pulsebeam_core::dd::output::Mode,
-    pub entry: bool,
-    pub reset_after: Option<u64>,
-    pub dd: Option<(u64, Qualified)>,
-    pub(crate) output_position: u64,
-    pub(crate) marker: bool,
-    pub(crate) ingress: Option<NonZeroU64>,
-    pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
-    pub(crate) sender_ntp: Option<u64>,
 }
 
 #[derive(Clone, Copy)]

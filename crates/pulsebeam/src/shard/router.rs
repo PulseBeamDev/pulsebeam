@@ -3,8 +3,8 @@ use crate::keys::ParticipantHandle;
 use crate::media::Mid;
 use crate::participant::reverse::ReversePacket;
 use crate::route::fabric::local::{
-    Emission, Expectations, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, PacketView,
-    Rejection, RepairAdmission, RepairRequest, RepairTarget, SourceFanout,
+    Emission, Expectations, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, Rejection,
+    RepairAdmission, RepairRequest, RepairTarget, SourceFanout,
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
@@ -12,6 +12,7 @@ use crate::route::fabric::{
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
 use indexmap::IndexMap;
+use pulsebeam_core::fabric::BorrowedPacket as PacketView;
 use pulsebeam_runtime::time::Instant;
 use slotmap::SlotMap;
 use std::{
@@ -4320,7 +4321,7 @@ impl ShardRuntime {
         write: impl FnOnce(
             u64,
             PacketView<'_>,
-            crate::route::fabric::local::OutputEvidence,
+            crate::rtp::fabric_egress::OutputEvidence,
         ) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         let Some(source) = self.fabric_sources.get_mut(&handle.source) else {

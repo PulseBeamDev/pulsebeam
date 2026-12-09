@@ -9,12 +9,15 @@
 //!
 //! [rfc]: https://github.com/PulseBeamDev/pulsebeam/issues/275
 
-use arrayvec::ArrayVec;
-use pulsebeam_core::dd::output::{self, Mode, OutputMapper, Retention};
-use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Profile};
-use pulsebeam_rtc::MediaScope;
+use std::num::NonZeroU64;
 
-use crate::route::fabric::local::{OutputEvidence, PacketView};
+use arrayvec::ArrayVec;
+use pulsebeam_core::dd::{
+    evidence::Qualified,
+    output::{self, Mode, OutputMapper, Retention},
+};
+use pulsebeam_core::fabric::{BorrowedPacket as PacketView, ExtensionKind, FabricPacket, Profile};
+use pulsebeam_rtc::MediaScope;
 
 use super::fabric_ingress::{ExtensionForm, extension_kind};
 
@@ -97,6 +100,19 @@ pub struct SenderLeg {
     dd_reset: Option<(MediaScope, u64)>,
     answer_fid: Option<[u32; 2]>,
     strict_dd: bool,
+}
+
+/// Projection selected for this carrier's output, not a source packet property.
+pub struct OutputEvidence {
+    pub mode: Mode,
+    pub entry: bool,
+    pub reset_after: Option<u64>,
+    pub dd: Option<(u64, Qualified)>,
+    pub(crate) output_position: u64,
+    pub(crate) marker: bool,
+    pub(crate) ingress: Option<NonZeroU64>,
+    pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
+    pub(crate) sender_ntp: Option<u64>,
 }
 
 pub(crate) type CandidatePacket<'a, 'p> = (u64, &'a PacketView<'p>, OutputEvidence);

@@ -16,7 +16,7 @@ use pulsebeam_agent_quic::{
 use pulsebeam_core::{
     dd::{evidence::DecodeTarget, output},
     fabric::{
-        ExtensionKind, MAJOR, Profile,
+        BorrowedPacket as PacketView, ExtensionKind, MAJOR, Profile,
         packet::{Agreement, MAX_PACKET_BYTES},
     },
 };
@@ -39,8 +39,8 @@ use crate::{
             ResourceObservation,
         },
     },
-    route::fabric::local::{DataWrite, Emission, OutputEvidence, PacketView, RepairRequest},
-    rtp::fabric_egress::timeline,
+    route::fabric::local::{DataWrite, Emission, RepairRequest},
+    rtp::fabric_egress::{OutputEvidence, timeline},
     shard::core::ShardCore,
     track::Track,
 };
