@@ -633,6 +633,7 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
                                 stream_id: Some(u32::from(sid.get())),
                                 packet_format: FABRIC_PACKET,
                                 channel_incarnation: 1,
+                                rtp_ssrc: 1,
                                 delivery: delivery as i32,
                             },
                         )),
@@ -1342,6 +1343,7 @@ fn install_fabric_test_subscription(
                 stream_id: Some(u32::from(stream.get())),
                 packet_format: FABRIC_PACKET,
                 channel_incarnation: 2,
+                rtp_ssrc: 2,
                 delivery: delivery as i32,
             },
         )),
@@ -1440,6 +1442,7 @@ fn protected_sctp_data_uses_the_bound_pt99_route_and_preserves_each_message() {
         stream_id: Some(u32::from(sid.get())),
         packet_format: FABRIC_PACKET,
         channel_incarnation: 1,
+        rtp_ssrc: 1,
         delivery: DataV1Delivery::Unreliable as i32,
     };
     assert!(matches!(

@@ -69,6 +69,7 @@ fn logical_receiver_reports_follow_the_owned_offer_not_the_publication() {
                 stream_id: Some(9),
                 packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                 channel_incarnation: 9,
+                rtp_ssrc: 9,
                 delivery: wire::DataV1Delivery::Reliable as i32,
             },
         )),

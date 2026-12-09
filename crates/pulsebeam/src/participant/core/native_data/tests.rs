@@ -215,6 +215,7 @@ fn declaration() -> wire::ResourceSpec {
                                 stream_id: Some(1),
                                 packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                                 channel_incarnation: 1,
+                                rtp_ssrc: 1,
                                 delivery: wire::DataV1Delivery::Latest as i32,
                             },
                         )),
@@ -358,6 +359,7 @@ fn data_v1_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation()
         stream_id: Some(1),
         packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
         channel_incarnation: 7,
+        rtp_ssrc: 7,
         delivery: wire::DataV1Delivery::Latest as i32,
     };
     data.delivery = wire::DataDelivery::Latest as i32;

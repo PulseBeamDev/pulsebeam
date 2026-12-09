@@ -755,7 +755,8 @@ message SctpDataV1Parameters {
   reserved "version";
   fixed64 channel_incarnation = 3; // Nonzero; echoed with the complete binding.
   DataV1Delivery delivery = 4;
-  uint32 packet_format = 7; // Required; 1 selects DATA-profile FabricPacket.
+  uint32 packet_format = 7; // Required DATA profile reference.
+  fixed32 rtp_ssrc = 8; // Nonzero primary SSRC for this channel lifetime.
 }
 
 enum DataV1Delivery {

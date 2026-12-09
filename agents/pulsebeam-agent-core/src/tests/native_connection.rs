@@ -817,6 +817,7 @@ fn explicit_fabric_offer_delivers_only_on_the_exact_installed_data_v1_channel() 
         stream_id: specification.negotiated_id.map(u32::from),
         packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
         channel_incarnation: channel.get(),
+        rtp_ssrc: u32::try_from(channel.get()).unwrap(),
         delivery: state::DataV1Delivery::Latest as i32,
     };
     let transport = |parameters| state::TrackBinding {

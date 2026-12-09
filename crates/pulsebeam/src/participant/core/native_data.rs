@@ -613,12 +613,11 @@ impl Connection {
             || publication.preparation != Some(work)
             || fabric.candidate != Some(id)
             || fabric.source.is_some()
-            || !self
-                .transport
-                .supports_fabric_data(publication.installation)
         {
             return None;
         }
+        self.transport
+            .bind_rtp_data(publication.installation, fabric.parameters)?;
         Some((
             data_fabric::PreparedSctp::from_negotiation(
                 fabric.parameters,

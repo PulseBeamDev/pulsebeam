@@ -21,7 +21,20 @@ pub mod state {
             if !matches!(self.stream_id, Some(1..=65534)) || self.channel_incarnation == 0 {
                 return None;
             }
-            data_format(self.packet_format, self.delivery)
+            use crate::data_endpoint::{
+                SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES, SctpRtpScope,
+            };
+            Some(
+                data_format(self.packet_format, self.delivery)?.with_sctp_rtp(SctpRtpScope {
+                    ssrc: core::num::NonZeroU32::new(self.rtp_ssrc)?,
+                    payload_type: SCTP_RTP_PAYLOAD_TYPE,
+                    plaintext_bytes: SCTP_RTP_PLAINTEXT_BYTES,
+                }),
+            )
+        }
+
+        pub fn rtp_scope(&self) -> Option<crate::data_endpoint::SctpRtpScope> {
+            self.format()?.sctp_rtp()
         }
     }
 

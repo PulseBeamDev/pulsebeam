@@ -746,7 +746,9 @@ impl RtcDriver {
     ) -> Result<pulsebeam_rtc::DataChannelInstallation, pulsebeam_rtc::WriteError> {
         let config =
             fabric_data_config(parameters).ok_or(pulsebeam_rtc::WriteError::InvalidState)?;
-        let cap = std::num::NonZeroUsize::new(pulsebeam_proto::data_record::MAX_RECORD_BYTES)
+        let cap = parameters
+            .rtp_scope()
+            .and_then(|scope| std::num::NonZeroUsize::new(scope.plaintext_bytes.into()))
             .ok_or(pulsebeam_rtc::WriteError::InvalidState)?;
         let installation = self
             .rtc
@@ -760,8 +762,29 @@ impl RtcDriver {
         &self,
         installation: pulsebeam_rtc::DataChannelInstallation,
     ) -> bool {
-        self.rtc
-            .supports_unordered_data(installation, pulsebeam_proto::data_record::MAX_RECORD_BYTES)
+        self.rtc.supports_unordered_data(
+            installation,
+            pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into(),
+        )
+    }
+
+    pub(super) fn bind_rtp_data(
+        &self,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+        parameters: pulsebeam_proto::state::SctpDataV1Parameters,
+    ) -> Option<pulsebeam_rtc::RtpDataChannel> {
+        let scope = parameters.rtp_scope()?;
+        if parameters.stream_id != Some(u32::from(installation.channel().value())) {
+            return None;
+        }
+        self.rtc.bind_rtp_data_channel(
+            installation,
+            pulsebeam_rtc::BareRtp::new(
+                scope.ssrc.get(),
+                scope.payload_type,
+                scope.plaintext_bytes,
+            )?,
+        )
     }
 
     pub(crate) fn cancel_data_channel_installation(

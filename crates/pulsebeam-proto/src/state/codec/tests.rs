@@ -70,6 +70,7 @@ fn publication(revision: u64) -> ClientStateBatch {
                                                 stream_id: Some(1),
                                                 packet_format: crate::data_endpoint::FABRIC_PACKET,
                                                 channel_incarnation: 1,
+                                                rtp_ssrc: 1,
                                                 delivery: DataV1Delivery::Unreliable as i32,
                                             },
                                         )),
@@ -202,9 +203,18 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
         stream_id: Some(7),
         packet_format: crate::data_endpoint::FABRIC_PACKET,
         channel_incarnation: u64::MAX,
+        rtp_ssrc: 3,
         delivery: DataV1Delivery::Unreliable as i32,
     };
     let requested = batch(fmt, DataDelivery::Lossy);
+    assert_eq!(
+        fmt.rtp_scope(),
+        Some(crate::data_endpoint::SctpRtpScope {
+            ssrc: core::num::NonZeroU32::new(3).unwrap(),
+            payload_type: 110,
+            plaintext_bytes: 1_058,
+        })
+    );
     assert_eq!(validate(requested.clone()), Ok(()));
     let bytes = encode_client(&requested).unwrap();
     assert_eq!(decode_client(&bytes), Ok(requested));
@@ -222,6 +232,7 @@ fn data_v1_requires_its_exact_negotiated_transport_variant() {
             channel_incarnation: 0,
             ..fmt
         },
+        SctpDataV1Parameters { rtp_ssrc: 0, ..fmt },
         SctpDataV1Parameters {
             stream_id: Some(0),
             ..fmt
@@ -504,6 +515,7 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
             stream_id: Some(5),
             packet_format: crate::data_endpoint::FABRIC_PACKET,
             channel_incarnation: 9,
+            rtp_ssrc: 9,
             delivery: DataV1Delivery::Unreliable as i32,
         })),
     };
@@ -560,6 +572,7 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
                     stream_id: Some(5),
                     packet_format: crate::data_endpoint::FABRIC_PACKET,
                     channel_incarnation: 9,
+                    rtp_ssrc: 9,
                     delivery: delivery as i32,
                 })),
             },

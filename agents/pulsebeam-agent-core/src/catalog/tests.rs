@@ -440,6 +440,7 @@ fn raw_catalog_commands_share_resource_budgets_and_reconnect_reissues_pinned_sco
                                             packet_format:
                                                 pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                                             channel_incarnation: u64::from(index + 1),
+                                            rtp_ssrc: 3,
                                             delivery: wire::DataV1Delivery::Latest as i32,
                                         },
                                     )),

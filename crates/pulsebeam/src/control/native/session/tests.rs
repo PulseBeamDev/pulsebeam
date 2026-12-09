@@ -793,6 +793,7 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
                                 stream_id: Some(1),
                                 packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                                 channel_incarnation: 1,
+                                rtp_ssrc: 1,
                                 delivery: wire::DataV1Delivery::Reliable as i32,
                             },
                         )),
@@ -811,6 +812,7 @@ fn data_v1_publication_keeps_its_exact_transport_in_the_execution_plan() {
         stream_id: Some(1),
         packet_format,
         channel_incarnation: u64::MAX,
+        rtp_ssrc: 3,
         delivery: wire::DataV1Delivery::Unreliable as i32,
     };
     let sctp = wire::track_binding::Transport::SctpDataV1(parameters);
@@ -901,6 +903,7 @@ fn subscription(publication_id: &str) -> wire::ResourceSpec {
                             stream_id: Some(1),
                             packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                             channel_incarnation: 1,
+                            rtp_ssrc: 1,
                             delivery: wire::DataV1Delivery::Reliable as i32,
                         },
                     )),
@@ -3081,6 +3084,7 @@ fn fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source
         stream_id: Some(2),
         packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
         channel_incarnation: 19,
+        rtp_ssrc: 19,
         delivery: wire::DataV1Delivery::Latest as i32,
     };
     let report = |source_revision, transport| wire::ClientStateBatch {

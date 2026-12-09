@@ -81,6 +81,7 @@ pub(crate) fn data_v1_binding(stream: u32) -> wire::TrackBinding {
                 stream_id: Some(stream),
                 packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
                 channel_incarnation: u64::from(stream),
+                rtp_ssrc: 3,
                 delivery: wire::DataV1Delivery::Latest as i32,
             },
         )),

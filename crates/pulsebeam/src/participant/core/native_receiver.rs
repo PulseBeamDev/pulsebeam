@@ -850,9 +850,9 @@ impl Connection {
         {
             return None;
         }
-        let installation = receiver
-            .installation
-            .filter(|installation| self.transport.supports_fabric_data(*installation))?;
+        let installation = receiver.installation?;
+        self.transport
+            .bind_rtp_data(installation, fabric.parameters)?;
         Some(data_fabric::ReceiverStage {
             source: receiver.source,
             endpoint: fabric.endpoint,

@@ -1002,6 +1002,7 @@ fn payload(
                 stream_id: Some(u32::from(stream)),
                 packet_format,
                 channel_incarnation: channel.get(),
+                rtp_ssrc: u32::try_from(channel.get()).ok()?,
                 delivery: data_v1 as i32,
             })
         };

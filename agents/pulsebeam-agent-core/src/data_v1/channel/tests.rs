@@ -43,6 +43,7 @@ fn pair_with_delivery(ids: &mut IdGenerator, delivery: DataV1Delivery) -> (Chann
         stream_id: Some(u32::from(stream.get())),
         packet_format: data_endpoint::FABRIC_PACKET,
         channel_incarnation: source.get(),
+        rtp_ssrc: 3,
         delivery: delivery as i32,
     };
     let format = parameters.format().unwrap();
@@ -79,6 +80,10 @@ fn pair_with_delivery(ids: &mut IdGenerator, delivery: DataV1Delivery) -> (Chann
         }),
         accepted(SctpDataV1Parameters {
             channel_incarnation: 2,
+            ..parameters
+        }),
+        accepted(SctpDataV1Parameters {
+            rtp_ssrc: 4,
             ..parameters
         }),
         accepted(SctpDataV1Parameters {
@@ -195,7 +200,8 @@ fn quic_confirmation_matches_exact_binding_without_sctp_preparation() {
     let quic = |parameters| TrackBinding {
         transport: Some(Transport::QuicDataV1(parameters)),
     };
-    for channel in [tx, rx] {
+    for mut channel in [tx, rx] {
+        channel.binding.format = parameters.format().unwrap();
         assert_eq!(
             Channel::from_confirmed(channel.id, channel.binding, None, &quic(parameters)),
             Ok(channel)

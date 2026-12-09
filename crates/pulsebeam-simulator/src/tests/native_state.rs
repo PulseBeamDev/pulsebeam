@@ -629,6 +629,7 @@ fn payload_binding(channel: u32) -> wire::TrackBinding {
                 stream_id: Some(channel),
                 packet_format: FABRIC_PACKET,
                 channel_incarnation: u64::from(channel),
+                rtp_ssrc: 3,
                 delivery: wire::DataV1Delivery::Latest as i32,
             },
         )),

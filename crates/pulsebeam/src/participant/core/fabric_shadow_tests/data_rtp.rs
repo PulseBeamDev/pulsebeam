@@ -133,9 +133,30 @@ impl Endpoint {
 
 #[test]
 fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
+    use pulsebeam_proto::{
+        data_endpoint::FABRIC_PACKET,
+        state::{DataV1Delivery, SctpDataV1Parameters},
+    };
     use str0m::media::Direction;
-    let input = BareRtp::new(66, 102, 1150).unwrap();
-    let output = BareRtp::new(77, 103, 1150).unwrap();
+    let parameters = SctpDataV1Parameters {
+        stream_id: Some(2),
+        channel_incarnation: 1,
+        rtp_ssrc: 66,
+        packet_format: FABRIC_PACKET,
+        delivery: DataV1Delivery::Unreliable as i32,
+    };
+    let input_scope = parameters.rtp_scope().unwrap();
+    let output_scope = SctpDataV1Parameters {
+        rtp_ssrc: 77,
+        ..parameters
+    }
+    .rtp_scope()
+    .unwrap();
+    let wire = |scope: pulsebeam_proto::data_endpoint::SctpRtpScope| {
+        BareRtp::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes).unwrap()
+    };
+    let input = wire(input_scope);
+    let output = wire(output_scope);
     let mut tx = Endpoint::new(Direction::SendOnly, input);
     let mut rx = Endpoint::new(Direction::RecvOnly, output);
     let incoming = tx.connect(input);
@@ -201,8 +222,15 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             sender_ntp: None,
         });
     };
-    tx.inject(BareRtp::new(67, 102, 1150).unwrap(), 1, b"wrong-ssrc");
-    tx.inject(BareRtp::new(66, 103, 1150).unwrap(), 2, b"wrong-pt");
+    tx.inject(wire(output_scope), 1, b"wrong-ssrc");
+    tx.inject(
+        wire(pulsebeam_proto::data_endpoint::SctpRtpScope {
+            payload_type: 102,
+            ..input_scope
+        }),
+        2,
+        b"wrong-pt",
+    );
     for _ in 0..16 {
         tx.step(capture);
     }
@@ -211,7 +239,8 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
 
     // Short bytes are not byte-record headers. Fabric and both carrier edges
     // must forward the payload without using the application record format.
-    for (sequence, bytes) in [(40, b"xyz".as_slice()), (41, &[0xc0; 1138][..])] {
+    let ceiling = vec![0xc0; input.payload_budget()];
+    for (sequence, bytes) in [(40, b"xyz".as_slice()), (41, ceiling.as_slice())] {
         tx.inject(input, sequence, bytes);
         let delivery = (0..128)
             .find_map(|_| {
