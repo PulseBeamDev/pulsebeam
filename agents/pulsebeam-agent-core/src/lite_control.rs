@@ -79,6 +79,7 @@ pub enum Update {
     Ownership(Option<SuccessorProof>),
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct SuccessorProof(SuccessorReceipt);
 
 impl SuccessorProof {

@@ -249,7 +249,7 @@ fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
         Agent::deliver_completed_data(
             &mut agent.resources,
             &agent.selectors,
-            &agent.active.as_ref().unwrap().state,
+            &agent.active.legacy_fixture().state,
             &mut agent.notifications,
             &crate::TopicSubscriber {
                 room: "room".into(),

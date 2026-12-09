@@ -6,6 +6,7 @@ use crate::{ChannelId, Generation, HttpResponse, OfferResources, OperationId, Ti
 pub enum HostEvent {
     Rtc(RtcEvent),
     Quic(QuicEvent),
+    Lite(crate::LiteEvent),
     Http(HttpEvent),
     Timer(TimerEvent),
     DataChannel(DataChannelEvent),

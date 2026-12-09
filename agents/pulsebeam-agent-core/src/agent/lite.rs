@@ -8,7 +8,7 @@ use pulsebeam_proto::{
     state::{self as wire, control_intent::Action, track::Kind, validation::formats_equivalent},
 };
 
-use super::Agent;
+use super::{Agent, Transport};
 use crate::{
     MediaKind, MediaSlot, TopicMode, TrackOwner, TrackSelector, VideoCodecRequirement,
     lite_control::{BindingChange, Error, LiteControl},
@@ -167,6 +167,16 @@ impl Agent {
         profiles: &ProfileTable,
         now: std::time::Duration,
     ) -> Result<Vec<BindingChange>, Error> {
+        if self.transport == Transport::Lite
+            && !self.active.as_ref().is_some_and(|active| {
+                !active.signaling_terminal
+                    && active.generation.get() == generation
+                    && active.room_id.as_deref() == Some(room)
+                    && active.participant_id == participant
+            })
+        {
+            return Ok(Vec::new());
+        }
         let targets = self.lite_targets(room, participant, profiles, control);
         control.reconcile_targets(generation, targets, now)
     }

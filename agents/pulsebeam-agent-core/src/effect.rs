@@ -10,6 +10,7 @@ use crate::{
 pub enum Effect {
     Rtc(RtcEffect),
     Quic(QuicEffect),
+    Lite(crate::LiteEffect),
     Http(HttpEffect),
     Timer(TimerEffect),
     DataChannel(DataChannelEffect),

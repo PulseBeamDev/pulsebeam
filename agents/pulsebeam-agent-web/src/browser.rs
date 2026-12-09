@@ -1500,6 +1500,9 @@ impl RuntimeInner {
             Effect::Quic(_) => self
                 .logger
                 .warn(LOG_TARGET, "browser host received a QUIC effect"),
+            Effect::Lite(_) => self
+                .logger
+                .warn(LOG_TARGET, "browser host received a Lite effect"),
         }
     }
 

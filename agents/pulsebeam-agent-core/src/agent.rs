@@ -55,6 +55,7 @@ macro_rules! agent_log {
 mod admission;
 mod credentials;
 mod lite;
+mod lite_lifecycle;
 pub use lite::LiteResource;
 pub(crate) use lite::LiteTarget;
 mod quic;
@@ -70,7 +71,7 @@ pub use selectors::{
     SelectorStatus, SelectorTrackKind, SubscriptionSelector, TrackFilter,
 };
 
-use admission::CreateRequest;
+use admission::{CreateRequest, OrphanedCreate};
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum AgentCommand {
@@ -154,18 +155,79 @@ struct Credential {
     revision: u64,
 }
 
-struct SessionAdmission {
-    receipts: Option<admission::AcceptedReceipts>,
-    resource_uri: String,
+enum Session {
+    Legacy(Box<LegacySession>),
+    Lite(Box<lite_lifecycle::Installed>),
 }
 
-struct Session {
+struct SessionScope {
     credential: Credential,
-    admission: Option<SessionAdmission>,
+    create_receipts: Option<admission::AcceptedReceipts>,
     generation: Generation,
     connection_id: crate::ConnectionId,
     participant_id: String,
     room_id: Option<String>,
+    pending_renewal: Option<credentials::Renewal>,
+    authorization_revision: u64,
+    signaling_terminal: bool,
+}
+
+impl core::ops::Deref for Session {
+    type Target = SessionScope;
+
+    fn deref(&self) -> &SessionScope {
+        match self {
+            Self::Legacy(legacy) => &legacy.scope,
+            Self::Lite(lite) => &lite.scope,
+        }
+    }
+}
+
+impl core::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut SessionScope {
+        match self {
+            Self::Legacy(legacy) => &mut legacy.scope,
+            Self::Lite(lite) => &mut lite.scope,
+        }
+    }
+}
+
+impl Session {
+    fn legacy(&self) -> Option<&LegacySession> {
+        match self {
+            Self::Legacy(legacy) => Some(legacy),
+            Self::Lite(_) => None,
+        }
+    }
+
+    fn legacy_mut(&mut self) -> Option<&mut LegacySession> {
+        match self {
+            Self::Legacy(legacy) => Some(legacy),
+            Self::Lite(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+trait LegacyFixture {
+    fn legacy_fixture(&self) -> &LegacySession;
+    fn legacy_fixture_mut(&mut self) -> &mut LegacySession;
+}
+
+#[cfg(test)]
+impl LegacyFixture for Option<Session> {
+    fn legacy_fixture(&self) -> &LegacySession {
+        self.as_ref().and_then(Session::legacy).unwrap()
+    }
+
+    fn legacy_fixture_mut(&mut self) -> &mut LegacySession {
+        self.as_mut().and_then(Session::legacy_mut).unwrap()
+    }
+}
+
+struct LegacySession {
+    scope: SessionScope,
+    resource_uri: String,
     coordinates: BTreeMap<MediaSlot, Option<SlotBinding>>,
     bootstrap_slots: BTreeMap<MediaSlot, SlotBinding>,
     bootstrap_anchor: Option<String>,
@@ -184,9 +246,6 @@ struct Session {
     quic_directional_video_dd: bool,
     quic_data_record_dd: bool,
     authorization_expires_at: Option<i64>,
-    pending_renewal: Option<native::Renewal>,
-    authorization_revision: u64,
-    signaling_terminal: bool,
     reliable_data_enabled: bool,
     signaling_channel: ChannelId,
     data_preparations: BTreeMap<ChannelId, Result<crate::PreparedDataChannel, String>>,
@@ -195,13 +254,43 @@ struct Session {
         Option<Result<crate::rtc_preparation::PreparedMedia, crate::client_sdp::Error>>,
 }
 
+impl core::ops::Deref for LegacySession {
+    type Target = SessionScope;
+
+    fn deref(&self) -> &SessionScope {
+        &self.scope
+    }
+}
+
+impl core::ops::DerefMut for LegacySession {
+    fn deref_mut(&mut self) -> &mut SessionScope {
+        &mut self.scope
+    }
+}
+
 struct SessionIdentity {
     connection_id: crate::ConnectionId,
     participant_id: String,
     room_id: Option<String>,
 }
 
-impl Session {
+impl SessionScope {
+    fn new(generation: Generation, credential: Credential, identity: SessionIdentity) -> Self {
+        Self {
+            generation,
+            credential,
+            connection_id: identity.connection_id,
+            participant_id: identity.participant_id,
+            room_id: identity.room_id,
+            create_receipts: None,
+            pending_renewal: None,
+            authorization_revision: 0,
+            signaling_terminal: false,
+        }
+    }
+}
+
+impl LegacySession {
     fn new(
         generation: Generation,
         credential: Credential,
@@ -209,17 +298,14 @@ impl Session {
         state: NativeState,
         signaling_channel: ChannelId,
         capabilities: crate::BootstrapCapabilities,
+        resource_uri: String,
     ) -> Self {
         Self {
-            generation,
-            credential,
-            connection_id: identity.connection_id,
-            participant_id: identity.participant_id,
-            room_id: identity.room_id,
+            scope: SessionScope::new(generation, credential, identity),
+            resource_uri,
             state,
             signaling_channel,
             capabilities,
-            admission: None,
             coordinates: BTreeMap::new(),
             bootstrap_slots: BTreeMap::new(),
             bootstrap_anchor: None,
@@ -236,9 +322,6 @@ impl Session {
             quic_directional_video_dd: false,
             quic_data_record_dd: false,
             authorization_expires_at: None,
-            pending_renewal: None,
-            authorization_revision: 0,
-            signaling_terminal: false,
             reliable_data_enabled: false,
             data_preparations: BTreeMap::new(),
             media_preparation: None,
@@ -292,6 +375,7 @@ struct NativeResponse {
 
 struct Attempt {
     quic: Option<quic::Attempt>,
+    lite: Option<Box<lite_lifecycle::Installed>>,
     generation: Generation,
     join_revision: u64,
     room: Option<String>,
@@ -351,8 +435,15 @@ struct Closing {
     deletes: BTreeSet<OperationId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Sdp,
+    Quic,
+    Lite,
+}
+
 pub struct Agent {
-    quic: bool,
+    transport: Transport,
     quic_fabric: [u8; 6],
     quic_publication_profiles: BTreeMap<String, quic::PublicationProfile>,
     config: AgentConfig,
@@ -385,7 +476,7 @@ pub struct Agent {
     reconciliation_wake: Option<TimerId>,
     intent_dirty: bool,
     closing: Option<Closing>,
-    orphaned_creates: BTreeMap<OperationId, Credential>,
+    orphaned_creates: BTreeMap<OperationId, OrphanedCreate>,
     pending_data_sends: BTreeMap<OperationId, PendingDataSend>,
 }
 
@@ -403,7 +494,7 @@ impl Agent {
     ) -> Result<Self, AgentError> {
         config.validate()?;
         Ok(Self {
-            quic: false,
+            transport: Transport::Sdp,
             quic_fabric: [0; 6],
             quic_publication_profiles: BTreeMap::new(),
             config,
@@ -498,12 +589,18 @@ impl Agent {
     pub fn handle_at(&mut self, event: HostEvent, now: Duration) -> Result<(), AgentError> {
         self.data_now = self.data_now.max(now);
         let result = match event {
-            HostEvent::Rtc(event) if !self.quic => self.handle_rtc(event),
-            HostEvent::Quic(event) if self.quic => self.handle_quic(event),
-            HostEvent::Rtc(_) | HostEvent::Quic(_) => Ok(()),
+            HostEvent::Rtc(event) if self.transport == Transport::Sdp => self.handle_rtc(event),
+            HostEvent::Quic(event) if self.transport == Transport::Quic => self.handle_quic(event),
+            HostEvent::Lite(event) if self.transport == Transport::Lite => self.handle_lite(event),
             HostEvent::Http(event) => self.handle_http(event),
             HostEvent::Timer(event) => self.handle_timer(event),
-            HostEvent::DataChannel(event) => self.handle_data_channel(event),
+            HostEvent::DataChannel(event) if self.transport != Transport::Lite => {
+                self.handle_data_channel(event)
+            }
+            HostEvent::Rtc(_)
+            | HostEvent::Quic(_)
+            | HostEvent::Lite(_)
+            | HostEvent::DataChannel(_) => Ok(()),
         };
         if self.intent_dirty {
             self.request_reconciliation();
@@ -560,7 +657,7 @@ impl Agent {
         bytes: usize,
         options: Option<&crate::ffi::DataSendOptions>,
     ) -> Result<DataSendReceipt, AgentError> {
-        let options = if self.quic {
+        let options = if self.transport == Transport::Quic {
             options
         } else {
             native::rtp::reject_metadata(options.is_some_and(native::rtp::has_metadata))?;
@@ -637,7 +734,7 @@ impl Agent {
     ) -> Result<OperationId, AgentError> {
         self.data_now = self.data_now.max(now);
         let options = options.unwrap_or_default();
-        if !self.quic {
+        if self.transport != Transport::Quic {
             native::rtp::reject_metadata(native::rtp::has_metadata(&options))?;
         }
         if let Some(failure) = &self.snapshot.terminal_failure {
@@ -751,7 +848,7 @@ impl Agent {
                 capture_clock,
                 record_dd,
             } => {
-                if !self.quic {
+                if self.transport != Transport::Quic {
                     native::rtp::reject_metadata(record_dd || capture_clock.is_some())?;
                 }
                 self.resources.validate_data_publication_claim(&spec)?;
@@ -1029,6 +1126,7 @@ impl Agent {
             && let Some(active) = self
                 .active
                 .as_mut()
+                .and_then(Session::legacy_mut)
                 .filter(|active| !active.signaling_terminal)
         {
             let demand = self.selectors.receiver_demand(&active.state, &self.desired);
@@ -1056,6 +1154,7 @@ impl Agent {
         let active = self
             .active
             .as_mut()
+            .and_then(Session::legacy_mut)
             .filter(|session| !session.signaling_terminal)?;
         let live = active.state.eligible(&resource)?;
         let channel = *active.payload_resources.get(&resource)?;
@@ -1077,7 +1176,7 @@ impl Agent {
         } else {
             None
         };
-        physical.data_publisher(active.generation, channel, live, prepared, control)
+        physical.data_publisher(active.scope.generation, channel, live, prepared, control)
     }
 
     fn enqueue_data(
@@ -1147,7 +1246,7 @@ impl Agent {
                 })
             } else if entry.join_revision != self.snapshot.join_revision {
                 Some(DataSendFailure::TransportReplaced)
-            } else if !self.quic && self.data_now >= entry.deadline {
+            } else if self.transport != Transport::Quic && self.data_now >= entry.deadline {
                 Some(DataSendFailure::TimedOut)
             } else if self.data_sender(&entry.value.publisher).is_some() {
                 self.enqueue_data(
@@ -1209,13 +1308,15 @@ impl Agent {
 
     fn next_data_effect(&mut self) -> Option<Effect> {
         use native::PayloadSender;
-        let active = self.active.as_mut()?;
+        let active = self.active.as_mut().and_then(Session::legacy_mut)?;
         for physical in active.payloads.values_mut() {
-            let current = !active.signaling_terminal
+            let current = !active.scope.signaling_terminal
                 && active
                     .state
                     .eligible(&physical.resource)
-                    .is_some_and(|live| physical.current_data_publisher(active.generation, live))
+                    .is_some_and(|live| {
+                        physical.current_data_publisher(active.scope.generation, live)
+                    })
                 && matches!(&physical.registration, crate::TopicChannel::Publisher(publisher) if self.desired.topics.publishers.contains(publisher));
             if !current {
                 continue;
@@ -1267,7 +1368,7 @@ impl Agent {
         &self,
         reference: u64,
     ) -> Option<&pulsebeam_proto::state::ConfirmedState> {
-        let state = &self.active.as_ref()?.state;
+        let state = &self.active.as_ref().and_then(Session::legacy)?.state;
         state
             .resources()
             .find(|resource| state.reference(resource) == Some(reference))
@@ -1342,6 +1443,7 @@ impl Agent {
         } else {
             self.active
                 .as_ref()
+                .and_then(Session::legacy)
                 .filter(|_| self.source_preparation(&slot).readiness == SourceReadiness::Ready)
                 .and_then(|active| {
                     active
@@ -1380,6 +1482,7 @@ impl Agent {
         let session = self
             .active
             .as_ref()
+            .and_then(Session::legacy)
             .filter(|session| self.closing.is_none() && !session.signaling_terminal);
         let mut changed = false;
         for status in &mut self.snapshot.topics.publishers {
@@ -1436,32 +1539,38 @@ impl Agent {
     }
 
     fn flush_notifications(&mut self) -> Result<(), AgentError> {
-        self.project_topic_bindings();
+        if self.transport != Transport::Lite {
+            self.project_topic_bindings();
+        }
         self.progress_pending_data_sends();
         let failed_sets: Vec<_> = self.resources.failed_data_set_owners().collect();
         for owner in failed_sets {
             self.close_subscription_selector(owner);
         }
         self.publish_notifications();
+        if self.transport == Transport::Lite {
+            self.schedule_data_expiry();
+            return Ok(());
+        }
         // Failed notification processing must not retain stale input grants.
         self.reconcile_input_controls();
         self.reconcile_observation_controls();
-        if let Some(active) = &mut self.active {
+        if let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) {
             for physical in active
                 .payloads
                 .values_mut()
                 .filter(|physical| physical.sender.is_some())
             {
-                let current = !active.signaling_terminal
+                let current = !active.scope.signaling_terminal
                     && active
                         .state
                         .eligible(&physical.resource)
                         .is_some_and(|live| {
-                            physical.current_data_publisher(active.generation, live)
+                            physical.current_data_publisher(active.scope.generation, live)
                         })
                     && matches!(&physical.registration, crate::TopicChannel::Publisher(publisher) if self.desired.topics.publishers.contains(publisher));
                 physical.settle_data_sender(
-                    active.generation,
+                    active.scope.generation,
                     self.data_now,
                     !current,
                     &mut self.published_notifications,
@@ -1817,10 +1926,12 @@ impl Agent {
 
     fn start_attempt(&mut self, mode: AttemptMode) {
         self.admission_denial = None;
-        if self.snapshot.terminal_failure.is_some() {
+        if self.snapshot.terminal_failure.is_some()
+            || (self.transport == Transport::Lite && self.snapshot.desired_room.is_none())
+        {
             return;
         }
-        if self.replacing_joined(mode) && self.joined_successor.is_none() {
+        if self.replacing_joined(mode) && !self.has_successor() {
             self.fail_terminal(Failure {
                 class: FailureClass::ResourceExpired,
                 message: "joined recovery receipt unavailable; rejoin explicitly".into(),
@@ -1846,6 +1957,7 @@ impl Agent {
         );
         self.attempt = Some(Attempt {
             quic: None,
+            lite: None,
             generation,
             join_revision: self.snapshot.join_revision,
             room: self.snapshot.desired_room.clone(),
@@ -1864,8 +1976,17 @@ impl Agent {
             media_preparation: None,
             data_preparations: BTreeMap::new(),
         });
-        if self.quic {
+        if self.transport == Transport::Quic {
             self.start_quic_bootstrap(generation);
+            return;
+        }
+        if self.transport == Transport::Lite {
+            self.effects
+                .push_back(Effect::Lite(crate::LiteEffect::Prepare { generation }));
+            if self.active.is_none() {
+                self.snapshot.generation = Some(generation);
+            }
+            self.update_attempt_state();
             return;
         }
         let data_channels = vec![DataChannelSpec {
@@ -1930,6 +2051,7 @@ impl Agent {
                 if self
                     .active
                     .as_ref()
+                    .and_then(Session::legacy)
                     .and_then(|active| active.media_allocation.as_ref())
                     .is_some_and(|pending| pending.operation == operation)
                 {
@@ -2026,28 +2148,13 @@ impl Agent {
                     .is_some_and(|attempt| attempt.generation == generation)
                 {
                     self.fail_attempt(Failure::transient("candidate transport failed"));
-                } else if self.active.as_ref().is_some_and(|session| {
-                    session.generation == generation && !session.signaling_terminal
-                }) {
-                    self.fence_signaling(generation);
-                    if self.desired.connected
-                        && self.snapshot.terminal_failure.is_none()
-                        && self.attempt.is_none()
-                        && self.retry.is_none()
-                    {
-                        let failure = Failure::transient("transport failed");
-                        self.notify_failure(failure.clone());
-                        self.set_connection_recovery(Some(failure));
-                        self.start_attempt(AttemptMode::Replace);
-                    }
+                } else {
+                    self.retry_lost_transport(generation, Failure::transient("transport failed"));
                 }
                 Ok(())
             }
             RtcEvent::Closed { generation } => {
-                if let Some(closing) = self.closing.as_mut() {
-                    let _ = closing.generations.remove(&generation);
-                    self.finish_close_if_ready();
-                }
+                self.transport_closed(generation);
                 Ok(())
             }
         }
@@ -2068,6 +2175,7 @@ impl Agent {
         if let Some(pending) = self
             .active
             .as_mut()
+            .and_then(Session::legacy_mut)
             .filter(|active| active.generation == generation)
             .and_then(|active| active.media_allocation.take())
         {
@@ -2080,6 +2188,7 @@ impl Agent {
         if let Some(pending) = self
             .active
             .as_mut()
+            .and_then(Session::legacy_mut)
             .filter(|active| active.generation == generation)
             .and_then(|active| active.media_retirement.take())
         {
@@ -2091,13 +2200,70 @@ impl Agent {
         }
     }
 
+    fn retry_lost_transport(&mut self, generation: Generation, failure: Failure) {
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.generation == generation && !active.signaling_terminal)
+        {
+            return;
+        }
+        if failure.class != FailureClass::Transient {
+            self.fail_terminal(failure);
+            return;
+        }
+        self.fence_signaling(generation);
+        if self.desired.connected
+            && self.snapshot.terminal_failure.is_none()
+            && self.attempt.is_none()
+            && self.retry.is_none()
+        {
+            self.notify_failure(failure.clone());
+            self.set_connection_recovery(Some(failure));
+            self.start_attempt(AttemptMode::Replace);
+        }
+    }
+
+    fn retire_attempt_transport(&mut self, attempt: &Attempt) -> bool {
+        if self.transport == Transport::Quic && attempt.quic.is_none() {
+            return false;
+        }
+        self.close_transport(attempt.generation);
+        true
+    }
+
+    fn close_transport(&mut self, generation: Generation) {
+        self.effects.push_back(match self.transport {
+            Transport::Sdp => Effect::Rtc(RtcEffect::Close { generation }),
+            Transport::Quic => Effect::Quic(crate::QuicEffect::Close { generation }),
+            Transport::Lite => Effect::Lite(crate::LiteEffect::Close { generation }),
+        });
+    }
+
+    fn transport_closed(&mut self, generation: Generation) {
+        if let Some(closing) = self.closing.as_mut() {
+            let _ = closing.generations.remove(&generation);
+            self.finish_close_if_ready();
+        }
+    }
+
     fn fence_signaling(&mut self, generation: Generation) {
         self.cancel_renewal(generation);
         self.cancel_media(generation);
-        if let Some(active) = self.active.as_mut() {
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.generation == generation)
+        {
+            if matches!(active, Session::Lite(_)) && !active.signaling_terminal {
+                self.effects
+                    .push_back(Effect::Lite(crate::LiteEffect::Fence { generation }));
+            }
             active.signaling_terminal = true;
-            for physical in active.payloads.values_mut() {
-                physical.rtp_receiver = None;
+            if let Some(legacy) = active.legacy_mut() {
+                for physical in legacy.payloads.values_mut() {
+                    physical.rtp_receiver = None;
+                }
             }
         }
         self.pending_signal = None;
@@ -2123,11 +2289,22 @@ impl Agent {
             attempt.bootstrap_anchor = crate::effect::bundle_anchor(&offer).map(str::to_owned);
             attempt.resources = Some(resources);
         }
-        self.submit_create(request);
+        self.submit_legacy_create(request);
         Ok(())
     }
 
-    fn submit_create(&mut self, mut request: HttpRequest) {
+    fn submit_legacy_create(&mut self, mut request: HttpRequest) {
+        let Some(attempt) = self.attempt.as_ref() else {
+            return;
+        };
+        request.headers.push(admission::idempotency_header(
+            self.request_namespace,
+            attempt.generation,
+        ));
+        self.submit_create(admission::Request::Legacy(request));
+    }
+
+    fn submit_create(&mut self, request: admission::Request) {
         let Some(attempt) = self.attempt.as_mut() else {
             return;
         };
@@ -2137,10 +2314,6 @@ impl Agent {
             token: self.config.token.clone(),
             revision: self.config_credential_revision,
         };
-        request.headers.push(admission::idempotency_header(
-            self.request_namespace,
-            generation,
-        ));
         let maximum_attempts = self.config.retry.maximum_attempts.min(
             u8::try_from(MAX_ORPHANED_CREATES.saturating_sub(self.orphaned_creates.len()))
                 .unwrap_or(u8::MAX),
@@ -2240,14 +2413,16 @@ impl Agent {
     }
 
     fn handle_unavailable_attempt(&mut self, operation: OperationId) -> bool {
+        let has_successor = self.has_successor();
         if let Some(attempt) = self.attempt.as_mut()
             && let Some(request) = attempt.request.as_mut()
             && request.is_latest_receipt(operation, self.latest_create)
         {
-            if attempt.mode != AttemptMode::Replace
-                || attempt.room.is_none()
-                || self.joined_successor.is_none()
-            {
+            if attempt.lite.is_some() {
+                // The authenticated 201 already settled this receipt family.
+                return true;
+            }
+            if attempt.mode != AttemptMode::Replace || attempt.room.is_none() || !has_successor {
                 return false;
             }
             let answered = request.responded(operation, true).is_some();
@@ -2268,11 +2443,10 @@ impl Agent {
             return true;
         }
         self.active.as_ref().is_some_and(|active| {
-            active.admission.as_ref().is_some_and(|rtc| {
-                rtc.receipts.as_ref().is_some_and(|receipts| {
-                    receipts.is_latest_receipt(operation, self.latest_create)
-                })
-            })
+            active
+                .create_receipts
+                .as_ref()
+                .is_some_and(|receipts| receipts.is_latest_receipt(operation, self.latest_create))
         })
     }
 
@@ -2287,6 +2461,29 @@ impl Agent {
         if self.remove_delete(operation) {
             return Ok(());
         }
+        if let Some(request) = self
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.request.as_ref())
+            && request.is_latest_receipt(operation, self.latest_create)
+            && let admission::Request::Lite(post) = &request.request
+            && !crate::lite_http::direct_response(&post.request().uri, &response)
+        {
+            return self.handle_http(HttpEvent::Failed {
+                operation,
+                message: "Lite admission response did not come from the requested endpoint".into(),
+            });
+        }
+        if let Some(Session::Lite(lite)) = self.active.as_ref()
+            && lite
+                .scope
+                .create_receipts
+                .as_ref()
+                .is_some_and(|receipts| receipts.is_latest_receipt(operation, self.latest_create))
+            && !lite.http.direct_create_response(&response)
+        {
+            return Ok(());
+        }
         if admission::attempt_unavailable(&response) && self.handle_unavailable_attempt(operation) {
             return Ok(());
         }
@@ -2297,10 +2494,8 @@ impl Agent {
                 .and_then(|attempt| attempt.request.as_ref())
                 .is_some_and(|request| request.is_latest_receipt(operation, self.latest_create))
                 || self.active.as_ref().is_some_and(|active| {
-                    active.admission.as_ref().is_some_and(|rtc| {
-                        rtc.receipts.as_ref().is_some_and(|receipts| {
-                            receipts.is_latest_receipt(operation, self.latest_create)
-                        })
+                    active.create_receipts.as_ref().is_some_and(|receipts| {
+                        receipts.is_latest_receipt(operation, self.latest_create)
                     })
                 }))
         {
@@ -2325,11 +2520,15 @@ impl Agent {
             }
             return Ok(());
         }
-        if let Some(credential) = self.orphaned_creates.remove(&operation) {
-            if response.status == 201
-                && let Ok(resource_uri) = session_location(&self.config.endpoint, &response)
-            {
-                self.emit_untracked_delete(resource_uri, credential.token);
+        if let Some(orphan) = self.orphaned_creates.remove(&operation) {
+            if response.status == 201 {
+                let location = match orphan.lite {
+                    Some(attempt) => attempt.accept_location(&response).ok(),
+                    None => session_location(&self.config.endpoint, &response).ok(),
+                };
+                if let Some(uri) = location {
+                    self.emit_untracked_delete(uri, orphan.credential.token);
+                }
             }
             return Ok(());
         }
@@ -2396,7 +2595,7 @@ impl Agent {
             }
             return Ok(());
         }
-        if self.quic {
+        if self.transport == Transport::Quic {
             let result = self.quic_bootstrap_response(&response, credential);
             match result {
                 Ok(()) => {
@@ -2424,6 +2623,9 @@ impl Agent {
             }
             return Ok(());
         }
+        if self.transport == Transport::Lite {
+            return self.lite_bootstrap_response(&response, credential);
+        }
         let (candidate, answer) =
             match parse_create_response(&self.config.endpoint, &response, credential) {
                 Ok(parsed) => parsed,
@@ -2445,6 +2647,20 @@ impl Agent {
             return Ok(());
         }
         let capabilities = candidate.capabilities.clone();
+        self.accept_create();
+        if let Some(attempt) = self.attempt.as_mut() {
+            attempt.candidate = Some(candidate);
+        }
+        self.effects.push_back(Effect::Rtc(RtcEffect::ApplyAnswer {
+            generation,
+            answer,
+            capabilities,
+        }));
+        self.update_attempt_state();
+        Ok(())
+    }
+
+    fn accept_create(&mut self) {
         if let Some(retry) = self.retry.take() {
             self.effects
                 .push_back(Effect::Timer(TimerEffect::Cancel { timer: retry.timer }));
@@ -2457,28 +2673,23 @@ impl Agent {
                 }
             }
             attempt.stage = AttemptStage::ApplyingAnswer;
-            attempt.candidate = Some(candidate);
         }
-        self.effects.push_back(Effect::Rtc(RtcEffect::ApplyAnswer {
-            generation,
-            answer,
-            capabilities,
-        }));
-        self.update_attempt_state();
-        Ok(())
     }
 
     fn schedule_data_expiry(&mut self) {
         let receipt = if self.pending_signal.is_none() && self.signal_retry.is_none() {
             self.active
                 .as_ref()
-                .and_then(Session::reliable_subscriber_control_deadline)
+                .and_then(Session::legacy)
+                .and_then(LegacySession::reliable_subscriber_control_deadline)
         } else {
             None
         };
         let due = self
             .active
-            .iter()
+            .as_ref()
+            .and_then(Session::legacy)
+            .into_iter()
             .flat_map(|session| session.payloads.values())
             .filter(|physical| physical.state == native::PayloadState::Active)
             .flat_map(|physical| {
@@ -2527,7 +2738,7 @@ impl Agent {
                     self.data_expiry = None;
                     self.data_now = self.data_now.max(deadline);
                     let mut rtp_due = Vec::new();
-                    if let Some(active) = &mut self.active {
+                    if let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) {
                         for (&channel, physical) in &mut active.payloads {
                             if let Some(receiver) = &mut physical.data_v1_receiver {
                                 receiver.expire(self.data_now);
@@ -2550,7 +2761,8 @@ impl Agent {
                         && self
                             .active
                             .as_ref()
-                            .and_then(Session::reliable_subscriber_control_deadline)
+                            .and_then(Session::legacy)
+                            .and_then(LegacySession::reliable_subscriber_control_deadline)
                             .is_some_and(|ready| ready <= self.data_now)
                     {
                         self.reconcile_current();
@@ -2611,6 +2823,7 @@ impl Agent {
             && let Some(active) = self
                 .active
                 .as_mut()
+                .and_then(Session::legacy_mut)
                 .filter(|session| session.generation == *generation)
             && let Some(physical) = active.payloads.get_mut(channel)
         {
@@ -2643,7 +2856,7 @@ impl Agent {
                                 .any(|binding| binding.channel == channel)
                     }) {
                     Some(&mut attempt.data_preparations)
-                } else if let Some(active) = self.active.as_mut()
+                } else if let Some(active) = self.active.as_mut().and_then(Session::legacy_mut)
                     && active.generation == generation
                     && !active.signaling_terminal
                     && (active.signaling_channel == channel
@@ -2676,9 +2889,13 @@ impl Agent {
                     let changed = preparations.get(&channel) != Some(&preparation);
                     preparations.insert(channel, preparation);
                     if changed
-                        && let Some(active) = self.active.as_mut().filter(|active| {
-                            active.generation == generation && !active.signaling_terminal
-                        })
+                        && let Some(active) = self
+                            .active
+                            .as_mut()
+                            .and_then(Session::legacy_mut)
+                            .filter(|active| {
+                                active.generation == generation && !active.signaling_terminal
+                            })
                     {
                         self.intent_dirty = true;
                         if active.signaling_channel != channel
@@ -2747,11 +2964,16 @@ impl Agent {
                 } else if self
                     .active
                     .as_ref()
+                    .and_then(Session::legacy)
                     .is_some_and(|active| active.generation == generation)
-                    && !self.active.as_ref().is_some_and(|active| {
-                        active.signaling_channel == channel
-                            || active.payloads.contains_key(&channel)
-                    })
+                    && !self
+                        .active
+                        .as_ref()
+                        .and_then(Session::legacy)
+                        .is_some_and(|active| {
+                            active.signaling_channel == channel
+                                || active.payloads.contains_key(&channel)
+                        })
                 {
                     return Ok(());
                 }
@@ -2761,11 +2983,15 @@ impl Agent {
                 channel,
                 reset_complete,
             } => {
-                let signaling_closed = self.active.as_ref().is_some_and(|active| {
-                    active.generation == generation
-                        && active.signaling_channel == channel
-                        && !active.signaling_terminal
-                });
+                let signaling_closed =
+                    self.active
+                        .as_ref()
+                        .and_then(Session::legacy)
+                        .is_some_and(|active| {
+                            active.generation == generation
+                                && active.signaling_channel == channel
+                                && !active.signaling_terminal
+                        });
                 if let Some(attempt) = self
                     .attempt
                     .as_mut()
@@ -2776,6 +3002,7 @@ impl Agent {
                 if let Some(active) = self
                     .active
                     .as_mut()
+                    .and_then(Session::legacy_mut)
                     .filter(|active| active.generation == generation)
                 {
                     active.data_preparations.remove(&channel);
@@ -2870,7 +3097,7 @@ impl Agent {
                     attempt.early_signaling.push_back(payload);
                     return Ok(());
                 }
-                let Some(active) = self.active.as_mut() else {
+                let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) else {
                     return Ok(());
                 };
                 if !crate::session_effect::session_matches(
@@ -3023,7 +3250,7 @@ impl Agent {
             .capabilities
             .data_delivery
             .contains(&pulsebeam_proto::state::DataDelivery::Ordered);
-        let mut session = Session::new(
+        let mut session = LegacySession::new(
             attempt.generation,
             candidate.credential,
             SessionIdentity {
@@ -3034,18 +3261,16 @@ impl Agent {
             state,
             resources.signaling_channel,
             candidate.capabilities,
+            candidate.resource_uri,
         );
-        session.admission = Some(SessionAdmission {
-            receipts: Some(admission.accepted_receipts()),
-            resource_uri: candidate.resource_uri,
-        });
+        session.create_receipts = Some(admission.accepted_receipts());
         session.coordinates = coordinates;
         session.bootstrap_slots = bootstrap_slots;
         session.bootstrap_anchor = attempt.bootstrap_anchor;
         session.reliable_data_enabled = reliable_data_enabled;
         session.data_preparations = attempt.data_preparations;
         session.media_preparation = attempt.media_preparation;
-        self.activate_session(session, attempt.join_revision);
+        self.activate_session(Session::Legacy(Box::new(session)), attempt.join_revision);
         for payload in attempt.early_signaling {
             self.handle_data_channel(DataChannelEvent::Message {
                 generation: attempt.generation,
@@ -3070,15 +3295,8 @@ impl Agent {
         if let Some(mut previous) = self.active.replace(session)
             && previous.generation != generation
         {
-            for physical in previous.payloads.values_mut() {
-                physical.settle_data_sender(
-                    previous.generation,
-                    self.data_now,
-                    true,
-                    &mut self.notifications,
-                );
-            }
-            if let Some(renewal) = previous.pending_renewal {
+            self.settle_session_senders(&mut previous);
+            if let Some(renewal) = previous.pending_renewal.take() {
                 self.cancel_credential_work(renewal);
             }
             self.close_transport(previous.generation);
@@ -3117,8 +3335,12 @@ impl Agent {
             return;
         };
         let state = match attempt.stage {
+            AttemptStage::Offering if self.transport == Transport::Lite => ConnectionState::Joining,
             AttemptStage::Offering => ConnectionState::CreatingOffer,
             AttemptStage::Attaching | AttemptStage::Requesting => ConnectionState::Joining,
+            AttemptStage::ApplyingAnswer if self.transport == Transport::Lite => {
+                ConnectionState::WaitingForTransport
+            }
             AttemptStage::ApplyingAnswer if !attempt.answer_applied => {
                 ConnectionState::ApplyingAnswer
             }
@@ -3147,12 +3369,15 @@ impl Agent {
             attempt.generation.get(),
             failure.class,
         );
-        self.retire_attempt_transport(&mut attempt);
+        self.retire_attempt_transport(&attempt);
         if let Some((uri, token)) = Self::take_quic_resource(&mut attempt) {
             self.emit_untracked_delete(uri, token);
         }
         if let Some(request) = attempt.request.take() {
             self.retire_creation(request);
+        }
+        if let Some(candidate) = attempt.lite.take() {
+            self.emit_delete(candidate.delete());
         }
         if let Some(candidate) = attempt.candidate.take() {
             self.emit_untracked_delete(candidate.resource_uri, candidate.credential.token);
@@ -3193,6 +3418,7 @@ impl Agent {
             FailureClass::ParticipantSuperseded | FailureClass::ResourceExpired
         ) {
             self.joined_successor = None;
+            self.clear_lite_successor();
         }
         if self.attempt.is_some() {
             self.fail_attempt(failure);
@@ -3207,10 +3433,12 @@ impl Agent {
         if let Some(active) = self.active.as_ref() {
             self.fence_signaling(active.generation);
         }
-        if matches!(
-            failure.class,
-            FailureClass::ParticipantSuperseded | FailureClass::ResourceExpired
-        ) {
+        if self.transport == Transport::Lite
+            || matches!(
+                failure.class,
+                FailureClass::ParticipantSuperseded | FailureClass::ResourceExpired
+            )
+        {
             if let Some(active) = self.active.as_ref() {
                 self.close_transport(active.generation);
             }
@@ -3382,6 +3610,7 @@ impl Agent {
         let native = self
             .active
             .as_ref()
+            .and_then(Session::legacy)
             .filter(|active| !active.signaling_terminal)
             .map(|active| &active.state);
         self.selectors.state(owner, native)
@@ -3412,6 +3641,7 @@ impl Agent {
         let capacity_limited = self
             .active
             .as_ref()
+            .and_then(Session::legacy)
             .is_some_and(|active| active.media_capacity.limits(&active.state, &matches));
         let error = error.or_else(|| {
             matches
@@ -3464,6 +3694,7 @@ impl Agent {
         let active = self
             .active
             .as_ref()
+            .and_then(Session::legacy)
             .filter(|active| !active.signaling_terminal)?;
         if !self.selectors.contains_match(owner, source, &active.state) {
             return None;
@@ -3506,9 +3737,20 @@ impl Agent {
             return;
         }
         self.reconcile_credentials();
+        if let Some(Session::Lite(lite)) = self.active.as_ref() {
+            if !lite.scope.signaling_terminal {
+                self.intent_dirty = false;
+                self.effects
+                    .push_back(Effect::Lite(crate::LiteEffect::Reconcile {
+                        generation: lite.scope.generation,
+                    }));
+            }
+            return;
+        }
         let Some(active) = self
             .active
             .as_mut()
+            .and_then(Session::legacy_mut)
             .filter(|active| !active.signaling_terminal)
         else {
             return;
@@ -3551,7 +3793,7 @@ impl Agent {
             pending.operation = self.ids.operation();
             pending.retrying = false;
             self.effects.push_back(signal_effect(
-                self.quic,
+                self.transport == Transport::Quic,
                 pending.operation,
                 pending.generation,
                 pending.channel,
@@ -3603,7 +3845,11 @@ impl Agent {
             Vec::new()
         };
         self.effects.push_back(signal_effect(
-            self.quic, operation, generation, channel, payload,
+            self.transport == Transport::Quic,
+            operation,
+            generation,
+            channel,
+            payload,
         ));
         self.pending_signal = Some(PendingSignal {
             operation,
@@ -3617,7 +3863,7 @@ impl Agent {
 
     #[cfg(test)]
     pub(crate) fn enable_reliable_data_fixture(&mut self) {
-        if let Some(active) = &mut self.active {
+        if let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) {
             active.reliable_data_enabled = true;
             self.intent_dirty = true;
             self.request_reconciliation();
@@ -3673,7 +3919,7 @@ impl Agent {
         self.pending_signal = None;
         let mut closing = Closing::default();
         if let Some(mut attempt) = self.attempt.take() {
-            if self.retire_attempt_transport(&mut attempt) {
+            if self.retire_attempt_transport(&attempt) {
                 let _ = closing.generations.insert(attempt.generation);
             }
             if let Some(request) = attempt.request.take() {
@@ -3681,6 +3927,9 @@ impl Agent {
             }
             if let Some((uri, token)) = Self::take_quic_resource(&mut attempt) {
                 self.track_delete(uri, token, &mut closing);
+            }
+            if let Some(candidate) = attempt.lite.take() {
+                self.track_delete_request(candidate.delete(), &mut closing);
             }
             if let Some(candidate) = attempt.candidate.take() {
                 self.track_delete(
@@ -3691,22 +3940,20 @@ impl Agent {
             }
         }
         if let Some(mut active) = self.active.take() {
-            for physical in active.payloads.values_mut() {
-                physical.settle_data_sender(
-                    active.generation,
-                    self.data_now,
-                    true,
-                    &mut self.notifications,
-                );
-            }
-            if let Some(renewal) = active.pending_renewal {
+            self.settle_session_senders(&mut active);
+            if let Some(renewal) = active.pending_renewal.take() {
                 self.cancel_credential_work(renewal);
             }
             if closing.generations.insert(active.generation) {
                 self.close_transport(active.generation);
             }
-            if let Some(rtc) = active.admission {
-                self.track_delete(rtc.resource_uri, active.credential.token, &mut closing);
+            match active {
+                Session::Lite(lite) => self.track_delete_request(lite.delete(), &mut closing),
+                Session::Legacy(legacy) => self.track_delete(
+                    legacy.resource_uri,
+                    legacy.scope.credential.token,
+                    &mut closing,
+                ),
             }
         }
         self.retry_attempts = 0;
@@ -3720,35 +3967,50 @@ impl Agent {
         }
     }
 
+    fn settle_session_senders(&mut self, session: &mut Session) {
+        let generation = session.generation;
+        if let Some(legacy) = session.legacy_mut() {
+            for physical in legacy.payloads.values_mut() {
+                physical.settle_data_sender(
+                    generation,
+                    self.data_now,
+                    true,
+                    &mut self.notifications,
+                );
+            }
+        }
+    }
+
     fn retire_creation(&mut self, request: CreateRequest) {
         for (operation, pending) in request.unsettled() {
             if pending {
                 self.effects
                     .push_back(Effect::Http(HttpEffect::Cancel { operation }));
             }
-            let _ = self
-                .orphaned_creates
-                .insert(operation, request.credential.clone());
+            let _ = self.orphaned_creates.insert(operation, request.orphan());
         }
     }
 
     fn track_delete(&mut self, resource_uri: String, token: String, closing: &mut Closing) {
-        let operation = self.ids.operation();
-        let _ = closing.deletes.insert(operation);
-        self.effects.push_back(Effect::Http(HttpEffect::Request {
-            operation,
-            generation: None,
-            request: delete_request(resource_uri, &token),
-        }));
+        self.track_delete_request(delete_request(resource_uri, &token), closing);
+    }
+
+    fn track_delete_request(&mut self, request: HttpRequest, closing: &mut Closing) {
+        let _ = closing.deletes.insert(self.emit_delete(request));
     }
 
     fn emit_untracked_delete(&mut self, resource_uri: String, token: String) {
+        self.emit_delete(delete_request(resource_uri, &token));
+    }
+
+    fn emit_delete(&mut self, request: HttpRequest) -> OperationId {
         let operation = self.ids.operation();
         self.effects.push_back(Effect::Http(HttpEffect::Request {
             operation,
             generation: None,
-            request: delete_request(resource_uri, &token),
+            request,
         }));
+        operation
     }
 
     fn remove_delete(&mut self, operation: OperationId) -> bool {
@@ -4212,10 +4474,10 @@ mod preparation_tests {
             ChannelId::new(u64::MAX).unwrap(),
             facts(),
         );
-        assert!(agent.active.as_ref().unwrap().data_preparations.is_empty());
+        assert!(agent.active.legacy_fixture().data_preparations.is_empty());
         prepare(&mut agent, generation, channel, facts());
         assert_eq!(
-            agent.active.as_ref().unwrap().data_preparations[&channel],
+            agent.active.legacy_fixture().data_preparations[&channel],
             Ok(facts())
         );
         let mut known = facts();
@@ -4223,7 +4485,7 @@ mod preparation_tests {
         prepare(&mut agent, generation, channel, known.clone());
         prepare(&mut agent, generation, channel, facts());
         assert_eq!(
-            agent.active.as_ref().unwrap().data_preparations[&channel],
+            agent.active.legacy_fixture().data_preparations[&channel],
             Ok(known)
         );
         assert!(agent.attempt.is_none());
@@ -4239,7 +4501,7 @@ mod preparation_tests {
         changed.stream_id = 1;
         prepare(&mut agent, generation, channel, changed);
         prepare(&mut agent, generation, channel, facts());
-        assert!(agent.active.as_ref().unwrap().data_preparations[&channel].is_err());
+        assert!(agent.active.legacy_fixture().data_preparations[&channel].is_err());
         assert!(agent.attempt.is_none());
         agent
             .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
@@ -4249,8 +4511,8 @@ mod preparation_tests {
             }))
             .unwrap();
         prepare(&mut agent, generation, channel, facts());
-        assert!(agent.active.as_ref().unwrap().data_preparations.is_empty());
-        assert!(agent.active.as_ref().unwrap().signaling_terminal);
+        assert!(agent.active.legacy_fixture().data_preparations.is_empty());
+        assert!(agent.active.legacy_fixture().signaling_terminal);
     }
 
     #[test]
@@ -4263,7 +4525,7 @@ mod preparation_tests {
                 preparation: Ok(Default::default()),
             }))
             .unwrap();
-        assert!(agent.active.as_ref().unwrap().media_preparation.is_none());
+        assert!(agent.active.legacy_fixture().media_preparation.is_none());
         agent.command(AgentCommand::Reconnect).unwrap();
         let candidate = agent.attempt.as_ref().unwrap().generation;
         for generation in [generation, candidate] {
@@ -4275,7 +4537,7 @@ mod preparation_tests {
                 .unwrap();
         }
         assert!(agent.attempt.as_ref().unwrap().media_preparation.is_none());
-        assert!(agent.active.as_ref().unwrap().media_preparation.is_none());
+        assert!(agent.active.legacy_fixture().media_preparation.is_none());
     }
 
     #[test]

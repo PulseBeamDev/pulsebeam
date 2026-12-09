@@ -122,7 +122,7 @@ fn rejected_data_publication_update_retains_admitted_execution() {
         kind: state::TrackKind::Data,
         track_id: "events".into(),
     };
-    let native = &mut agent.active.as_mut().unwrap().state;
+    let native = &mut agent.active.legacy_fixture_mut().state;
     native.stage(resource, Some(spec)).unwrap();
     let frame = codec::decode_client(&native.next_frame().unwrap().unwrap()).unwrap();
     let proposal = &frame.records[0];
@@ -422,7 +422,7 @@ fn failed_data_binding_does_not_reject_the_logical_admission() {
         participant_id: "alice".into(),
         track_id: "events".into(),
     });
-    let native = &agent.active.as_ref().unwrap().state;
+    let native = &agent.active.legacy_fixture().state;
     let state::confirmed_state::Value::LogicalSubscription(mut logical) =
         native.confirmed(&resource).unwrap().value.clone().unwrap()
     else {

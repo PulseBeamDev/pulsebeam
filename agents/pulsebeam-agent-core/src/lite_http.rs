@@ -1,13 +1,14 @@
-//! Sans-I/O Native Lite HTTPS lifecycle. The host owns TLS, disables redirects,
-//! and correlates HTTP completions with their exact attempts. It also owns the
-//! installed UDP association and attests which connection supplied the
-//! correlated Lite control proof. No HTTP or RTC work is executed here.
+//! Sans-I/O Native Lite HTTPS request construction and validation. The host
+//! owns TLS, disables redirects, reports HTTP operation IDs and attests which
+//! installed UDP association supplied the correlated Lite control proof.
 
 use alloc::{string::String, vec, vec::Vec};
 use core::num::NonZeroU64;
 
-use pulsebeam_core::identity::{self, ParticipantId, RoomId};
-use pulsebeam_proto::native_lite::{Bootstrap, Create, InvalidBootstrap};
+use pulsebeam_proto::{
+    native_lite::{Bootstrap, Create, InvalidBootstrap},
+    state::validation::is_application_name,
+};
 
 use crate::{
     ConnectionId, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
@@ -50,9 +51,20 @@ pub enum Error {
 pub struct CreateAttempt {
     request: HttpRequest,
     key: String,
-    room: RoomId,
-    subject: Option<ParticipantId>,
+    room: String,
+    subject: Option<String>,
     predecessor: Option<(ConnectionId, String)>,
+}
+
+pub(crate) struct OrphanLocation {
+    endpoint: String,
+    predecessor: Option<String>,
+}
+
+impl OrphanLocation {
+    pub(crate) fn accept_location(&self, response: &HttpResponse) -> Result<String, Error> {
+        accept_location(&self.endpoint, self.predecessor.as_deref(), response)
+    }
 }
 
 pub struct Created {
@@ -61,12 +73,12 @@ pub struct Created {
 }
 
 /// A validated connection key paired with the exact resolved, opaque resource
-/// URL. The host must keep this handle with its associated control binding.
+/// URL. Keep this handle scoped to its exact authenticated control binding.
 pub struct Session {
     endpoint: String,
     key: String,
-    room: RoomId,
-    subject: ParticipantId,
+    room: String,
+    subject: String,
     connection: ConnectionId,
     location: String,
 }
@@ -93,10 +105,10 @@ impl CreateAttempt {
         if create.successor_receipt.is_some() {
             return Err(Error::Predecessor);
         }
-        let subject = subject
-            .map(ParticipantId::new)
-            .transpose()
-            .map_err(|_| Error::Identity)?;
+        if subject.is_some_and(|name| !is_application_name(name)) {
+            return Err(Error::Identity);
+        }
+        let subject = subject.map(String::from);
         let url = signaling_url(endpoint).ok_or(Error::Endpoint)?;
         if url.scheme() != "https" || url.query().is_some() {
             return Err(Error::Endpoint);
@@ -108,7 +120,7 @@ impl CreateAttempt {
     fn encode(
         endpoint: String,
         token: &str,
-        subject: Option<ParticipantId>,
+        subject: Option<String>,
         key: &str,
         create: Create,
         predecessor: Option<(ConnectionId, String)>,
@@ -117,7 +129,6 @@ impl CreateAttempt {
             return Err(Error::Key);
         }
         create.validate().map_err(Error::Bootstrap)?;
-        let room = RoomId::new(&create.room).map_err(|_| Error::Identity)?;
         let body = serde_json::to_vec(&create).map_err(|_| Error::Body)?;
         if body.len() > MAX_CREATE_BYTES {
             return Err(Error::Body);
@@ -135,7 +146,7 @@ impl CreateAttempt {
                 body,
             },
             key: key.into(),
-            room,
+            room: create.room,
             subject,
             predecessor,
         })
@@ -148,52 +159,48 @@ impl CreateAttempt {
     /// Validate a reply before passing its bootstrap to the RTC owner. Install
     /// at most one session per attempt; a replay is not a new physical binding.
     pub fn accept(&self, response: &HttpResponse) -> Result<Created, Error> {
-        if response.status != 201 {
-            return Err(Error::Status(response.status));
-        }
-        // None denotes a direct response guaranteed by the executor. Same
-        // origin alone is insufficient for a reported effective request URL.
-        if let Some(uri) = &response.effective_uri
-            && !signaling_url(uri).is_some_and(|url| url.as_str() == self.request.uri)
-        {
-            return Err(Error::Redirect);
-        }
-        let mut locations = response
-            .headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case("Location"));
-        let location = locations.next().ok_or(Error::Location)?;
-        if locations.next().is_some() {
-            return Err(Error::Location);
-        }
-        let location = resolve_location(
-            &self.request.uri,
-            response.effective_uri.as_deref(),
-            &location.value,
-        )
-        .map_err(|_| Error::Location)?;
+        let location = self.accept_location(response)?;
         if response.body.len() > MAX_ANSWER_BYTES {
             return Err(Error::Body);
         }
         let bootstrap: Bootstrap =
             serde_json::from_slice(&response.body).map_err(|_| Error::Body)?;
+        self.accept_bootstrap(location, bootstrap)
+    }
+
+    pub(crate) fn orphan(&self) -> OrphanLocation {
+        OrphanLocation {
+            endpoint: self.request.uri.clone(),
+            predecessor: self
+                .predecessor
+                .as_ref()
+                .map(|(_, location)| location.clone()),
+        }
+    }
+
+    pub(crate) fn accept_location(&self, response: &HttpResponse) -> Result<String, Error> {
+        accept_location(
+            &self.request.uri,
+            self.predecessor
+                .as_ref()
+                .map(|(_, location)| location.as_str()),
+            response,
+        )
+    }
+
+    fn accept_bootstrap(&self, location: String, bootstrap: Bootstrap) -> Result<Created, Error> {
         bootstrap.validate().map_err(Error::Bootstrap)?;
-        let canonical: identity::ConnectionId = bootstrap
-            .connection_id
-            .parse()
-            .map_err(|_| Error::Identity)?;
-        let subject = ParticipantId::new(&bootstrap.participant_id).map_err(|_| Error::Identity)?;
-        // The entity ID parser also accepts human-entered Crockford aliases.
-        if canonical.as_str() != bootstrap.connection_id
-            || bootstrap.room_id != self.room.as_str()
-            || subject.as_str() != bootstrap.participant_id
-            || self.subject.is_some_and(|expected| expected != subject)
+        let connection = ConnectionId::from_lite_response(bootstrap.connection_id.clone())
+            .ok_or(Error::Identity)?;
+        if bootstrap.room_id != self.room
+            || self
+                .subject
+                .as_ref()
+                .is_some_and(|expected| *expected != bootstrap.participant_id)
             || self
                 .predecessor
                 .as_ref()
-                .is_some_and(|(prior, prior_location)| {
-                    prior.as_str() == bootstrap.connection_id || *prior_location == location
-                })
+                .is_some_and(|(prior, _)| *prior == connection)
         {
             return Err(Error::Identity);
         }
@@ -201,9 +208,9 @@ impl CreateAttempt {
             session: Session {
                 endpoint: self.request.uri.clone(),
                 key: self.key.clone(),
-                room: self.room,
-                subject,
-                connection: ConnectionId::from_server(bootstrap.connection_id.clone()),
+                room: self.room.clone(),
+                subject: bootstrap.participant_id.clone(),
+                connection,
                 location,
             },
             bootstrap,
@@ -218,6 +225,10 @@ impl Session {
 
     pub fn location(&self) -> &str {
         &self.location
+    }
+
+    pub(crate) fn direct_create_response(&self, response: &HttpResponse) -> bool {
+        direct_response(&self.endpoint, response)
     }
 
     /// A grant replacement uses the new bearer and the current observed grant
@@ -271,12 +282,48 @@ impl Session {
         CreateAttempt::encode(
             self.endpoint.clone(),
             token,
-            Some(self.subject),
+            Some(self.subject.clone()),
             key,
             create,
             Some((self.connection.clone(), self.location.clone())),
         )
     }
+}
+
+fn accept_location(
+    endpoint: &str,
+    predecessor: Option<&str>,
+    response: &HttpResponse,
+) -> Result<String, Error> {
+    if response.status != 201 {
+        return Err(Error::Status(response.status));
+    }
+    if !direct_response(endpoint, response) {
+        return Err(Error::Redirect);
+    }
+    let mut locations = response
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("Location"));
+    let location = locations.next().ok_or(Error::Location)?;
+    if locations.next().is_some() {
+        return Err(Error::Location);
+    }
+    let location = resolve_location(endpoint, response.effective_uri.as_deref(), &location.value)
+        .map_err(|_| Error::Location)?;
+    if predecessor.is_some_and(|prior| prior == location) {
+        return Err(Error::Identity);
+    }
+    Ok(location)
+}
+
+pub(crate) fn direct_response(endpoint: &str, response: &HttpResponse) -> bool {
+    // None denotes a direct response guaranteed by the executor. Same origin
+    // alone is insufficient for a reported effective request URL.
+    response
+        .effective_uri
+        .as_deref()
+        .is_none_or(|uri| signaling_url(uri).is_some_and(|url| url.as_str() == endpoint))
 }
 
 fn header(name: &str, value: String) -> HttpHeader {
@@ -302,5 +349,5 @@ fn valid_key(key: &str) -> bool {
         })
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod tests;

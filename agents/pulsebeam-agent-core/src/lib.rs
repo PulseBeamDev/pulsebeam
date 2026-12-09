@@ -32,8 +32,9 @@ pub mod client_sdp;
 pub mod ffi;
 pub mod jitter;
 pub mod lite_control;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod lite_http;
+mod lite_transport;
+pub use lite_transport::*;
 pub mod observer;
 pub mod rtp_data;
 

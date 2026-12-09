@@ -9,7 +9,7 @@ use pulsebeam_proto::state;
 
 pub(super) const STATE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
-impl Session {
+impl LegacySession {
     pub(super) fn reliable_subscriber_control_deadline(&self) -> Option<Duration> {
         if !self.reliable_data_enabled || self.signaling_terminal {
             return None;
@@ -51,7 +51,7 @@ impl Session {
     }
 }
 
-fn native_capture_epoch(active: &Session, owned: u64) -> Option<u64> {
+fn native_capture_epoch(active: &LegacySession, owned: u64) -> Option<u64> {
     let resource = active.state.resource_for_reference(owned)?;
     let physical = active
         .payloads
@@ -405,7 +405,7 @@ pub(super) struct MediaBlocked {
 }
 
 fn matching_block<'a>(
-    session: &'a Session,
+    session: &'a LegacySession,
     slot: &MediaSlot,
     want: &MediaWant,
 ) -> Option<&'a MediaBlocked> {
@@ -416,7 +416,7 @@ fn matching_block<'a>(
 }
 
 fn block_media(
-    session: &mut Session,
+    session: &mut LegacySession,
     slot: MediaSlot,
     want: MediaWant,
     code: state::FailureCode,
@@ -447,7 +447,7 @@ fn block_media(
 }
 
 pub(super) fn receiver_preparation_error<'a>(
-    session: &'a Session,
+    session: &'a LegacySession,
     resource: &Resource,
 ) -> Option<&'a crate::ffi::ErrorInfo> {
     let Resource::LogicalReception(slot) = resource else {
@@ -525,7 +525,7 @@ pub(super) struct MediaAllocation {
 }
 
 fn media_want(
-    session: &Session,
+    session: &LegacySession,
     resource: Resource,
     slot: &MediaSlot,
     source: Option<&str>,
@@ -546,17 +546,6 @@ fn media_want(
     })
 }
 
-pub(super) struct Renewal {
-    pub credential: super::Credential,
-    pub operation: Option<OperationId>,
-    pub expected_revision: u64,
-    pub accepted: bool,
-    pub retry: Option<TimerId>,
-    pub attempts: u8,
-    pub uncertain: bool,
-    pub issued: bool,
-}
-
 pub(super) fn kind(track: &state::Track) -> state::TrackKind {
     match track.kind {
         Some(state::track::Kind::Audio(_)) => state::TrackKind::Audio,
@@ -567,7 +556,7 @@ pub(super) fn kind(track: &state::Track) -> state::TrackKind {
 }
 
 fn selected<'a>(
-    session: &'a Session,
+    session: &'a LegacySession,
     selector: &crate::TrackSelector,
     expected: state::TrackKind,
 ) -> Option<&'a str> {
@@ -581,7 +570,7 @@ fn selected<'a>(
         .map(|track| track.publication_id.as_str())
 }
 
-fn source_format<'a>(session: &'a Session, source: &str) -> Option<&'a state::CodecFormat> {
+fn source_format<'a>(session: &'a LegacySession, source: &str) -> Option<&'a state::CodecFormat> {
     match session.state.source(source)?.kind.as_ref()? {
         state::track::Kind::Audio(track) => track.format.as_ref(),
         state::track::Kind::Video(track) => track.format.as_ref(),
@@ -607,7 +596,7 @@ fn binding_matches_format(
 }
 
 fn rtp(
-    session: &mut Session,
+    session: &mut LegacySession,
     logs: &mut crate::logging::LogBuffer,
     resource: &Resource,
     slot: &MediaSlot,
@@ -696,7 +685,7 @@ fn rtp(
 }
 
 fn receive_rtp(
-    session: &mut Session,
+    session: &mut LegacySession,
     logs: &mut crate::logging::LogBuffer,
     resource: &Resource,
     slot: &MediaSlot,
@@ -709,7 +698,7 @@ fn receive_rtp(
 }
 
 fn receiver_spec_available(
-    session: &Session,
+    session: &LegacySession,
     slot: &MediaSlot,
     resource: &Resource,
     spec: &state::ResourceSpec,
@@ -770,7 +759,7 @@ fn matches_logical_spec(
 }
 
 pub(super) fn logical_resource<'a>(
-    session: &'a Session,
+    session: &'a LegacySession,
     selector: &crate::TrackSelector,
     kind: state::TrackKind,
 ) -> Option<&'a Resource> {
@@ -782,7 +771,10 @@ pub(super) fn logical_resource<'a>(
     })
 }
 
-fn prepared_binding<'a>(session: &'a Session, slot: &MediaSlot) -> Option<&'a state::TrackBinding> {
+fn prepared_binding<'a>(
+    session: &'a LegacySession,
+    slot: &MediaSlot,
+) -> Option<&'a state::TrackBinding> {
     Some(
         &session
             .media_preparation
@@ -797,7 +789,7 @@ fn prepared_binding<'a>(session: &'a Session, slot: &MediaSlot) -> Option<&'a st
 }
 
 fn reconcile_logical_media(
-    session: &mut Session,
+    session: &mut LegacySession,
     media: &mut BTreeMap<MediaSlot, MediaWant>,
     slot: &MediaSlot,
     resource: &Resource,
@@ -955,7 +947,11 @@ fn subscription(
     }
 }
 
-fn source_room_for_track(session: &Session, desired: &DesiredState, track: &str) -> Option<String> {
+fn source_room_for_track(
+    session: &LegacySession,
+    desired: &DesiredState,
+    track: &str,
+) -> Option<String> {
     for selector in &desired.audio.selected {
         if selected(session, selector, state::TrackKind::Audio) == Some(track) {
             return Some(selector.room.clone());
@@ -983,7 +979,7 @@ fn data_v1_delivery(mode: crate::TopicMode, reliable: bool) -> Option<state::Dat
 }
 
 fn payload(
-    session: &mut Session,
+    session: &mut LegacySession,
     resource: &Resource,
     registration: crate::TopicChannel,
     offer: Option<Offer>,
@@ -1114,7 +1110,7 @@ fn payload(
     Some(physical.binding())
 }
 
-pub(super) fn project_retired_receivers(session: &Session, snapshot: &mut Snapshot) -> bool {
+pub(super) fn project_retired_receivers(session: &LegacySession, snapshot: &mut Snapshot) -> bool {
     let mut changed = false;
     for (slot, lease) in &session.media_leases {
         if !lease.retired {
@@ -1134,7 +1130,7 @@ pub(super) fn project_retired_receivers(session: &Session, snapshot: &mut Snapsh
 }
 
 fn quic_rtp_binding(
-    session: &mut Session,
+    session: &mut LegacySession,
     resource: &Resource,
     source: Option<&str>,
     profile: Option<super::quic::PublicationProfile>,
@@ -1229,7 +1225,7 @@ fn quic_rtp_binding(
 }
 
 fn build_quic_rtp_binding(
-    session: &mut Session,
+    session: &mut LegacySession,
     format: state::CodecFormat,
     video: bool,
     receiving: bool,
@@ -1286,7 +1282,7 @@ pub(super) fn video_receive(video: &crate::VideoSubscription) -> state::resource
 }
 
 pub(super) fn reconcile(
-    session: &mut Session,
+    session: &mut LegacySession,
     logs: &mut crate::logging::LogBuffer,
     desired: &DesiredState,
     resources: &crate::track::TrackResources,
@@ -1806,7 +1802,7 @@ pub(super) fn reconcile(
 }
 
 fn media_needed(
-    session: &Session,
+    session: &LegacySession,
     desired: &DesiredState,
     slot: &MediaSlot,
     want: &MediaWant,
@@ -1869,7 +1865,7 @@ fn media_needed(
 }
 
 pub(super) fn fence_unwanted_media(
-    session: &mut Session,
+    session: &mut LegacySession,
     desired: &DesiredState,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
@@ -1893,7 +1889,7 @@ pub(super) fn fence_unwanted_media(
     Ok(())
 }
 
-pub(super) fn logical_payload_ready(session: &Session, resource: &Resource) -> bool {
+pub(super) fn logical_payload_ready(session: &LegacySession, resource: &Resource) -> bool {
     let Some(physical) = session
         .payload_resources
         .get(resource)
@@ -1918,7 +1914,7 @@ fn installed_payload(physical: &PayloadChannel, state: &state::LogicalSubscripti
 }
 
 fn retire_quic_payload(
-    session: &mut Session,
+    session: &mut LegacySession,
     resource: &Resource,
     channel: ChannelId,
     effects: &mut VecDeque<Effect>,
@@ -1938,7 +1934,11 @@ fn retire_quic_payload(
     true
 }
 
-pub(super) fn release_payload(session: &mut Session, resource: &Resource, channel: ChannelId) {
+pub(super) fn release_payload(
+    session: &mut LegacySession,
+    resource: &Resource,
+    channel: ChannelId,
+) {
     if session.payload_resources.get(resource) == Some(&channel) {
         session.payload_resources.remove(resource);
     }
@@ -1953,7 +1953,11 @@ pub(super) fn release_payload(session: &mut Session, resource: &Resource, channe
     session.data_preparations.remove(&channel);
 }
 
-fn retire_media(session: &mut Session, ids: &mut IdGenerator, effects: &mut VecDeque<Effect>) {
+fn retire_media(
+    session: &mut LegacySession,
+    ids: &mut IdGenerator,
+    effects: &mut VecDeque<Effect>,
+) {
     if session.media_retirement.is_some() || session.media_allocation.is_some() {
         return;
     }
@@ -1988,7 +1992,11 @@ fn retire_media(session: &mut Session, ids: &mut IdGenerator, effects: &mut VecD
 }
 
 // One physical lease per operation keeps unsupported sources independent.
-fn allocate_media(session: &mut Session, ids: &mut IdGenerator, effects: &mut VecDeque<Effect>) {
+fn allocate_media(
+    session: &mut LegacySession,
+    ids: &mut IdGenerator,
+    effects: &mut VecDeque<Effect>,
+) {
     if session.media_retirement.is_some() || session.media_allocation.is_some() {
         return;
     }
@@ -2070,7 +2078,7 @@ fn allocate_media(session: &mut Session, ids: &mut IdGenerator, effects: &mut Ve
 }
 
 pub(super) fn receiver_track<'a>(
-    session: &'a Session,
+    session: &'a LegacySession,
     slot: &MediaSlot,
 ) -> Option<&'a state::Track> {
     let lease = session.media_leases.get(slot)?;
@@ -2112,7 +2120,7 @@ impl Agent {
         if !self.desired.connected || self.attempt.is_some() || self.closing.is_some() {
             return None;
         }
-        let active = self.active.as_ref()?;
+        let active = self.active.as_ref().and_then(Session::legacy)?;
         let lease = active.media_leases.get(slot)?;
         let track = receiver_track(active, slot)?;
         let binding = active.coordinates.get(slot)?.as_ref()?;
@@ -2132,7 +2140,7 @@ impl Agent {
         &self,
         selector: &crate::TrackSelector,
     ) -> Option<crate::MediaObservationTarget> {
-        let active = self.active.as_ref()?;
+        let active = self.active.as_ref().and_then(Session::legacy)?;
         let Resource::LogicalReception(slot) =
             logical_resource(active, selector, state::TrackKind::Video)?
         else {
@@ -2152,7 +2160,7 @@ impl Agent {
         &self,
         selector: &crate::TrackSelector,
     ) -> Option<crate::MediaObservationTarget> {
-        let active = self.active.as_ref()?;
+        let active = self.active.as_ref().and_then(Session::legacy)?;
         let source = selected(active, selector, state::TrackKind::Audio)?;
         self.audio_source_observation_target(source)
     }
@@ -2162,7 +2170,8 @@ impl Agent {
         source: &str,
     ) -> Option<crate::MediaObservationTarget> {
         self.active
-            .as_ref()?
+            .as_ref()
+            .and_then(Session::legacy)?
             .media_leases
             .keys()
             .filter(|slot| matches!(slot, MediaSlot::RemoteAudio(_)))
@@ -2173,7 +2182,7 @@ impl Agent {
     }
 
     pub(super) fn audio_source_authorized(&self, owner: u64, source: &str) -> bool {
-        let active = self.active.as_ref();
+        let active = self.active.as_ref().and_then(Session::legacy);
         let track = active.and_then(|active| active.state.source(source));
         if track.is_some_and(|track| {
             kind(track) != state::TrackKind::Audio
@@ -2203,10 +2212,9 @@ impl Agent {
             }
             _ => None,
         };
-        let readiness = self
-            .active
-            .as_ref()
-            .map_or(SourceReadiness::Ready, |active| {
+        let readiness = self.active.as_ref().and_then(Session::legacy).map_or(
+            SourceReadiness::Ready,
+            |active| {
                 if active.state.binding_profile() == state::validation::BindingProfile::Quic
                     && target.and_then(|track_id| self.resources.publication_video_codec(track_id))
                         == Some(crate::VideoCodecRequirement::Av1)
@@ -2238,7 +2246,8 @@ impl Agent {
                 } else {
                     SourceReadiness::Ready
                 }
-            });
+            },
+        );
         SourcePreparation { target, readiness }
     }
 
@@ -2276,6 +2285,7 @@ impl Agent {
         let Some(active) = self
             .active
             .as_mut()
+            .and_then(Session::legacy_mut)
             .filter(|active| active.generation == generation)
         else {
             return;
@@ -2366,17 +2376,22 @@ impl Agent {
         outcome: crate::client_sdp::ApplyOutcome,
         preparation: Result<crate::client_sdp::Bindings, crate::client_sdp::Error>,
     ) -> bool {
-        let Some(active) = self.active.as_mut().filter(|active| {
-            active.media_allocation.as_ref().is_some_and(|pending| {
-                crate::session_effect::completion_matches(
-                    !active.signaling_terminal,
-                    active.generation.get(),
-                    pending.operation.get(),
-                    generation.get(),
-                    operation.get(),
-                )
+        let Some(active) = self
+            .active
+            .as_mut()
+            .and_then(Session::legacy_mut)
+            .filter(|active| {
+                active.media_allocation.as_ref().is_some_and(|pending| {
+                    crate::session_effect::completion_matches(
+                        !active.signaling_terminal,
+                        active.generation.get(),
+                        pending.operation.get(),
+                        generation.get(),
+                        operation.get(),
+                    )
+                })
             })
-        }) else {
+        else {
             return false;
         };
         let Some(pending) = active.media_allocation.take() else {
@@ -2572,17 +2587,22 @@ impl Agent {
         outcome: crate::client_sdp::ApplyOutcome,
         preparation: Result<crate::client_sdp::Bindings, crate::client_sdp::Error>,
     ) {
-        let Some(active) = self.active.as_mut().filter(|active| {
-            active.media_retirement.as_ref().is_some_and(|pending| {
-                crate::session_effect::completion_matches(
-                    !active.signaling_terminal,
-                    active.generation.get(),
-                    pending.operation.get(),
-                    generation.get(),
-                    operation.get(),
-                )
+        let Some(active) = self
+            .active
+            .as_mut()
+            .and_then(Session::legacy_mut)
+            .filter(|active| {
+                active.media_retirement.as_ref().is_some_and(|pending| {
+                    crate::session_effect::completion_matches(
+                        !active.signaling_terminal,
+                        active.generation.get(),
+                        pending.operation.get(),
+                        generation.get(),
+                        operation.get(),
+                    )
+                })
             })
-        }) else {
+        else {
             return;
         };
         let Some(pending) = active.media_retirement.take() else {
@@ -2642,6 +2662,7 @@ impl Agent {
         let Some(active) = self
             .active
             .as_mut()
+            .and_then(Session::legacy_mut)
             .filter(|active| !active.signaling_terminal)
         else {
             return;
@@ -2695,6 +2716,7 @@ impl Agent {
         let active = self
             .active
             .as_mut()
+            .and_then(Session::legacy_mut)
             .filter(|active| active.reliable_data_enabled && !active.signaling_terminal)
             .ok_or(SignalingError::Malformed)?;
         let (owned, publisher) = match &control.endpoint {
@@ -2713,7 +2735,7 @@ impl Agent {
             return Ok(());
         };
         if publisher {
-            let generation = active.generation;
+            let generation = active.scope.generation;
             if !active
                 .state
                 .eligible(&physical.resource)
@@ -2773,7 +2795,7 @@ impl Agent {
         else {
             return Ok(());
         };
-        let (generation, signaling) = (active.generation, active.signaling_channel);
+        let (generation, signaling) = (active.scope.generation, active.signaling_channel);
         if let Ok(ReceiverControl::Expected {
             response,
             assembled,
@@ -2815,6 +2837,7 @@ impl Agent {
         let Some(active) = self
             .active
             .as_ref()
+            .and_then(Session::legacy)
             .filter(|active| !active.signaling_terminal)
         else {
             return;
@@ -2874,11 +2897,16 @@ impl Agent {
             codec::{ClockDirection, decode_clock_control_frame, encode_clock_control},
             native_clock_exchange::Message,
         };
-        let Some(active) = self.active.as_ref().filter(|active| {
-            active.generation == generation
-                && active.signaling_channel == channel
-                && !active.signaling_terminal
-        }) else {
+        let Some(active) = self
+            .active
+            .as_ref()
+            .and_then(Session::legacy)
+            .filter(|active| {
+                active.generation == generation
+                    && active.signaling_channel == channel
+                    && !active.signaling_terminal
+            })
+        else {
             return false;
         };
         let Some(result) = decode_clock_control_frame(payload, ClockDirection::ServerToClient)
@@ -2923,6 +2951,7 @@ impl Agent {
         let decoded = self
             .active
             .as_ref()
+            .and_then(Session::legacy)
             .ok_or(SignalingError::Invalid("inactive Session"))?
             .state
             .decode_frame(payload)
@@ -2930,7 +2959,7 @@ impl Agent {
         let batch = match decoded {
             state::codec::NativeFrame::State(batch) => batch,
             state::codec::NativeFrame::Data(control) => {
-                if self.quic {
+                if self.transport == Transport::Quic {
                     return self.apply_reliable_data_control(control);
                 }
                 return Ok(());
@@ -2939,6 +2968,7 @@ impl Agent {
         let changes = self
             .active
             .as_mut()
+            .and_then(Session::legacy_mut)
             .ok_or(SignalingError::Invalid("inactive Session"))?
             .state
             .apply_batch(batch)?;
@@ -2956,15 +2986,15 @@ impl Agent {
                     }
                 }
                 Change::Session => {
-                    let Some(active) = self.active.as_mut() else {
+                    let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) else {
                         break;
                     };
                     let Some(session) = active.state.session() else {
                         continue;
                     };
                     if let Some(grant) = &session.authorization {
-                        active.authorization_revision =
-                            active.authorization_revision.max(grant.revision);
+                        active.scope.authorization_revision =
+                            active.scope.authorization_revision.max(grant.revision);
                         active.authorization_expires_at = Some(grant.expires_at_unix_seconds);
                         self.snapshot.authorization_expires_at = active.authorization_expires_at;
                     }
@@ -3007,7 +3037,7 @@ impl Agent {
                 }
                 Change::Participant(id) => {
                     discovery_changed = true;
-                    let Some(active) = self.active.as_ref() else {
+                    let Some(active) = self.active.as_ref().and_then(Session::legacy) else {
                         continue;
                     };
                     if Some(&id.room_id) == active.room_id.as_ref()
@@ -3065,13 +3095,13 @@ impl Agent {
                     ..
                 } => {
                     if let Resource::SubscriptionSelector(owner) = &resource {
-                        if let Some(active) = &self.active {
+                        if let Some(active) = self.active.as_ref().and_then(Session::legacy) {
                             self.selectors
                                 .observe_memberships(crate::TrackOwner(*owner), &active.state);
                         }
                         let owner = crate::TrackOwner(*owner);
                         if self.resources.has_data_set(owner)
-                            && let Some(active) = &self.active
+                            && let Some(active) = self.active.as_ref().and_then(Session::legacy)
                         {
                             let selector = self.selectors.state(owner, Some(&active.state));
                             let failure = selector.and_then(|selector| match selector.status {
@@ -3134,7 +3164,7 @@ impl Agent {
                             .accepted_intent_revision
                             .max(confirmed.evaluated_revision);
                     }
-                    let Some(active) = self.active.as_mut() else {
+                    let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) else {
                         continue;
                     };
                     // Rotating a denied RTP binding would replace its evaluated declaration
@@ -3237,7 +3267,7 @@ impl Agent {
                                     .get(&channel)
                                     .and_then(|result| result.as_ref().ok());
                                 physical.install_data_receiver(
-                                    active.generation,
+                                    active.scope.generation,
                                     channel,
                                     logical,
                                     prepared,
@@ -3311,7 +3341,7 @@ impl Agent {
     fn project_native_track(&mut self, id: &str) {
         self.snapshot.remote_tracks.remove(id);
         self.snapshot.publications.remove(id);
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.active.as_ref().and_then(Session::legacy) else {
             return;
         };
         let Some(track) = active.state.tracks().get(id).filter(|track| {
@@ -3346,32 +3376,6 @@ impl Agent {
                     spec,
                 },
             );
-        }
-    }
-
-    pub(super) fn commit_renewal(&mut self) {
-        let Some(active) = self.active.as_mut() else {
-            return;
-        };
-        let Some(renewal) = active.pending_renewal.as_ref() else {
-            return;
-        };
-        if renewal.accepted
-            && active
-                .state
-                .session()
-                .and_then(|session| session.authorization.as_ref())
-                .is_some_and(|grant| grant.revision >= renewal.expected_revision)
-            && let Some(renewal) = active.pending_renewal.take()
-        {
-            let revision = renewal.credential.revision;
-            self.snapshot.accepted_credential_revision = Some(revision);
-            active.credential = renewal.credential;
-            active.state.accept_subscription_grant(revision);
-            self.bump_snapshot();
-            self.notifications.push_back(Notification::SnapshotChanged);
-            self.credential_accepted(revision);
-            self.request_reconciliation();
         }
     }
 }

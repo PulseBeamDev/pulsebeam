@@ -6,8 +6,8 @@ use pulsebeam_proto::{
 };
 
 use super::{
-    Agent, AgentConfig, AgentError, AttemptMode, AttemptStage, Credential, Failure, FailureClass,
-    NativeState, Session, SessionIdentity, native,
+    Agent, AgentConfig, AgentError, AttemptStage, Credential, Failure, FailureClass, LegacySession,
+    NativeState, Session, SessionIdentity, Transport, native,
 };
 use crate::{
     Effect, Generation, HttpMethod, HttpRequest, HttpResponse, QuicAdmit, QuicEffect, QuicEvent,
@@ -52,7 +52,7 @@ pub struct QuicRtpReceiver<'a> {
 
 impl<'a> QuicRtpReceiver<'a> {
     fn new(
-        session: &Session,
+        session: &LegacySession,
         binding: &'a state::TrackBinding,
         publication_id: &'a str,
         track: Option<&state::Track>,
@@ -81,7 +81,7 @@ impl<'a> QuicRtpReceiver<'a> {
 }
 
 fn logical_rtp_receiver<'a>(
-    session: &'a Session,
+    session: &'a LegacySession,
     resource: &crate::native_state::Resource,
 ) -> Option<QuicRtpReceiver<'a>> {
     let (_, logical) = session.state.logical_offer(resource)?;
@@ -105,13 +105,16 @@ struct QuicFeatures {
 }
 
 impl Agent {
-    fn active_quic_media(&self) -> Option<&Session> {
-        self.active.as_ref().filter(|session| {
-            self.quic
-                && self.desired.connected
-                && !session.signaling_terminal
-                && self.snapshot.terminal_failure.is_none()
-        })
+    fn active_quic_media(&self) -> Option<&LegacySession> {
+        self.active
+            .as_ref()
+            .and_then(Session::legacy)
+            .filter(|session| {
+                self.transport == Transport::Quic
+                    && self.desired.connected
+                    && !session.signaling_terminal
+                    && self.snapshot.terminal_failure.is_none()
+            })
     }
 
     #[doc(hidden)]
@@ -307,7 +310,7 @@ impl Agent {
     #[doc(hidden)]
     pub fn new_quic(config: AgentConfig, fabric: [u8; 6]) -> Result<Self, AgentError> {
         let mut agent = Self::new(config)?;
-        agent.quic = true;
+        agent.transport = Transport::Quic;
         agent.quic_fabric = fabric;
         Ok(agent)
     }
@@ -335,7 +338,7 @@ impl Agent {
         profile: PublicationProfile,
     ) -> Result<(), AgentError> {
         const MAX_TRACKS: usize = 64;
-        if !self.quic || self.desired.connected || self.closing.is_some() {
+        if self.transport != Transport::Quic || self.desired.connected || self.closing.is_some() {
             return Err(crate::ValidationError::QuicPublicationProfile.into());
         }
         crate::model::validate_track_id(track_id)?;
@@ -377,7 +380,7 @@ impl Agent {
         if self.active.is_none() {
             self.snapshot.generation = Some(generation);
         }
-        self.submit_create(HttpRequest {
+        self.submit_legacy_create(HttpRequest {
             method: HttpMethod::Post,
             uri: alloc::format!("{}/api/v1/native/quic", self.config.endpoint),
             headers: super::admission_headers(&self.config.token),
@@ -471,28 +474,11 @@ impl Agent {
         Ok(())
     }
 
-    pub(super) fn retire_attempt_transport(&mut self, attempt: &mut super::Attempt) -> bool {
-        if !self.quic || attempt.quic.is_some() {
-            self.close_transport(attempt.generation);
-            true
-        } else {
-            false
-        }
-    }
-
     pub(super) fn take_quic_resource(attempt: &mut super::Attempt) -> Option<(String, String)> {
         attempt
             .quic
             .take()
             .map(|attempt| (attempt.resource_uri, attempt.credential.token))
-    }
-
-    pub(super) fn close_transport(&mut self, generation: Generation) {
-        self.effects.push_back(if self.quic {
-            Effect::Quic(QuicEffect::Close { generation })
-        } else {
-            Effect::Rtc(crate::RtcEffect::Close { generation })
-        });
     }
 
     fn quic_accept(
@@ -542,7 +528,7 @@ impl Agent {
             validation::BindingProfile::Quic,
         )?;
         let join_revision = attempt.join_revision;
-        let mut session = Session::new(
+        let mut session = LegacySession::new(
             generation,
             bootstrap.credential.clone(),
             SessionIdentity {
@@ -556,19 +542,17 @@ impl Agent {
                 rtp,
                 data_delivery: alloc::vec::Vec::new(),
             },
+            bootstrap.resource_uri.clone(),
         );
-        session.admission = Some(super::SessionAdmission {
-            resource_uri: bootstrap.resource_uri.clone(),
-            receipts: attempt
-                .request
-                .as_ref()
-                .map(super::CreateRequest::accepted_receipts),
-        });
+        session.create_receipts = attempt
+            .request
+            .as_ref()
+            .map(super::CreateRequest::accepted_receipts);
         session.quic_directional_video_dd = features.directional_video_dd;
         session.quic_data_record_dd = features.data_record_dd;
         session.reliable_data_enabled = true;
         self.attempt = None;
-        self.activate_session(session, join_revision);
+        self.activate_session(Session::Legacy(Box::new(session)), join_revision);
         self.refresh_resources()?;
         self.request_reconciliation();
         Ok(())
@@ -625,13 +609,18 @@ impl Agent {
                 generation,
                 payload,
             } => {
-                if self.active.as_ref().is_some_and(|active| {
-                    crate::session_effect::session_matches(
-                        !active.signaling_terminal,
-                        active.generation.get(),
-                        generation.get(),
-                    )
-                }) && let Err(error) = self.apply_native(&payload)
+                if self
+                    .active
+                    .as_ref()
+                    .and_then(Session::legacy)
+                    .is_some_and(|active| {
+                        crate::session_effect::session_matches(
+                            !active.signaling_terminal,
+                            active.generation.get(),
+                            generation.get(),
+                        )
+                    })
+                    && let Err(error) = self.apply_native(&payload)
                 {
                     self.fail_terminal(Failure::protocol(error.to_string()));
                     return Err(error);
@@ -672,15 +661,20 @@ impl Agent {
                 operation,
                 result,
             } => {
-                if self.active.as_ref().is_some_and(|active| {
-                    active.generation == generation
-                        && active.payloads.get(&channel).is_some_and(|physical| {
-                            matches!(
-                                physical.data_v1,
-                                pulsebeam_proto::state::DataV1Binding::Quic(_)
-                            )
-                        })
-                }) {
+                if self
+                    .active
+                    .as_ref()
+                    .and_then(Session::legacy)
+                    .is_some_and(|active| {
+                        active.generation == generation
+                            && active.payloads.get(&channel).is_some_and(|physical| {
+                                matches!(
+                                    physical.data_v1,
+                                    pulsebeam_proto::state::DataV1Binding::Quic(_)
+                                )
+                            })
+                    })
+                {
                     let event = match result {
                         Ok(()) => crate::DataChannelEvent::Sent {
                             generation,
@@ -701,24 +695,16 @@ impl Agent {
                 generation,
                 failure,
             } => {
-                if self.active.as_ref().is_some_and(|active| {
-                    active.generation == generation && !active.signaling_terminal
-                }) {
+                if self
+                    .active
+                    .as_ref()
+                    .and_then(Session::legacy)
+                    .is_some_and(|active| {
+                        active.generation == generation && !active.signaling_terminal
+                    })
+                {
                     self.close_transport(generation);
-                    if failure.class != FailureClass::Transient {
-                        self.fail_terminal(failure);
-                    } else {
-                        self.fence_signaling(generation);
-                        if self.desired.connected
-                            && self.snapshot.terminal_failure.is_none()
-                            && self.attempt.is_none()
-                            && self.retry.is_none()
-                        {
-                            self.notify_failure(failure.clone());
-                            self.set_connection_recovery(Some(failure));
-                            self.start_attempt(AttemptMode::Replace);
-                        }
-                    }
+                    self.retry_lost_transport(generation, failure);
                 }
             }
             QuicEvent::AdmissionFailed {
@@ -732,10 +718,7 @@ impl Agent {
                 }
             }
             QuicEvent::Closed { generation } => {
-                if let Some(closing) = self.closing.as_mut() {
-                    closing.generations.remove(&generation);
-                    self.finish_close_if_ready();
-                }
+                self.transport_closed(generation);
             }
         }
         Ok(())

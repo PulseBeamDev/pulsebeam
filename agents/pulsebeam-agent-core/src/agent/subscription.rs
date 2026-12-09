@@ -264,15 +264,19 @@ impl Agent {
     }
 }
 
-fn active_agent(agent: &Agent) -> Option<&super::Session> {
-    agent.active.as_ref().filter(|active| {
-        !active.signaling_terminal
-            && !active.state.terminal()
-            && active
-                .state
-                .session()
-                .is_some_and(|session| session.authorization.is_some())
-    })
+fn active_agent(agent: &Agent) -> Option<&super::LegacySession> {
+    agent
+        .active
+        .as_ref()
+        .and_then(super::Session::legacy)
+        .filter(|active| {
+            !active.signaling_terminal
+                && !active.state.terminal()
+                && active
+                    .state
+                    .session()
+                    .is_some_and(|session| session.authorization.is_some())
+        })
 }
 
 fn permission_revoked(state: &wire::ConfirmedState) -> bool {
@@ -463,7 +467,10 @@ fn source_state(
     }
 }
 
-fn logical_execution_error(active: &super::Session, resource: &Resource) -> Option<ErrorInfo> {
+fn logical_execution_error(
+    active: &super::LegacySession,
+    resource: &Resource,
+) -> Option<ErrorInfo> {
     if let Some(error) = super::native::receiver_preparation_error(active, resource) {
         return Some(error.clone());
     }

@@ -44,14 +44,19 @@ impl Agent {
             execution_error: None,
             demand: PublicationDemand::Unknown,
         };
-        if let Some(active) = self.active.as_ref().filter(|active| {
-            !active.signaling_terminal
-                && !active.state.terminal()
-                && active
-                    .state
-                    .session()
-                    .is_some_and(|session| session.authorization.is_some())
-        }) {
+        if let Some(active) = self
+            .active
+            .as_ref()
+            .and_then(super::Session::legacy)
+            .filter(|active| {
+                !active.signaling_terminal
+                    && !active.state.terminal()
+                    && active
+                        .state
+                        .session()
+                        .is_some_and(|session| session.authorization.is_some())
+            })
+        {
             admission.connection_generation = Some(active.generation.get());
             let confirmed = active.state.confirmed(&resource);
             let evaluation = active.state.evaluation(&resource);

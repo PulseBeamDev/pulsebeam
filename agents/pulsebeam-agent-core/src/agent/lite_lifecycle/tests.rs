@@ -1,0 +1,501 @@
+use super::*;
+use crate::lite_http::tests::{
+    ENDPOINT, LOCATION, POST_URI, PROOF, ROOM, SUBJECT, SUCCESSOR_LOCATION, TOKEN, answer, create,
+    id, reply,
+};
+
+fn agent() -> Agent {
+    // The only fixed entropy in these traces is the request namespace and the
+    // test association. The Native constructor obtains production entropy.
+    let mut agent = Agent::with_request_namespace(
+        AgentConfig {
+            endpoint: ENDPOINT.into(),
+            token: TOKEN.into(),
+            retry: Default::default(),
+            log_level: crate::LogLevel::Off,
+        },
+        [8; 16],
+    )
+    .unwrap();
+    agent.transport = Transport::Lite;
+    agent
+}
+
+fn event(agent: &mut Agent, event: LiteEvent) {
+    agent.handle(HostEvent::Lite(event)).unwrap();
+}
+
+fn prepared(agent: &mut Agent, generation: Generation, ufrag: &str) {
+    let offer = create(ufrag);
+    event(
+        agent,
+        LiteEvent::Prepared {
+            generation,
+            association: offer.association.into(),
+            capabilities: Box::new(offer.capabilities),
+            unix_now: 10,
+        },
+    );
+}
+
+fn effects(agent: &mut Agent) -> Vec<Effect> {
+    let effects: Vec<_> = core::iter::from_fn(|| agent.next_effect()).collect();
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Rtc(_) | Effect::Quic(_) | Effect::DataChannel(_)
+        )),
+        "{effects:?}"
+    );
+    effects
+}
+
+fn request(effects: &[Effect], method: HttpMethod) -> (OperationId, &HttpRequest) {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Http(HttpEffect::Request {
+                operation, request, ..
+            }) if request.method == method => Some((*operation, request)),
+            _ => None,
+        })
+        .expect("HTTP request")
+}
+
+fn prepare_generation(effects: &[Effect]) -> Generation {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Lite(LiteEffect::Prepare { generation }) => Some(*generation),
+            _ => None,
+        })
+        .expect("Lite prepare")
+}
+
+fn response(agent: &mut Agent, operation: OperationId, response: HttpResponse) {
+    agent
+        .handle(HostEvent::Http(HttpEvent::Response {
+            operation,
+            response,
+        }))
+        .unwrap();
+}
+
+fn created(instance: u8, location: &str, etag: &str) -> HttpResponse {
+    let mut reply = answer(instance, location, None);
+    reply.headers.push(header("ETag", etag));
+    reply
+}
+
+fn header(name: &str, value: &str) -> HttpHeader {
+    HttpHeader {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+fn timer(effects: &[Effect], expected_zero: bool) -> (TimerId, Duration) {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Timer(TimerEffect::Schedule { timer, after })
+                if after.is_zero() == expected_zero =>
+            {
+                Some((*timer, *after))
+            }
+            _ => None,
+        })
+        .expect("timer schedule")
+}
+
+fn advance(agent: &mut Agent, effects: &[Effect], immediate: bool) {
+    let (timer, delay) = timer(effects, immediate);
+    agent
+        .handle_at(
+            HostEvent::Timer(TimerEvent::Fired { timer }),
+            agent.data_now + delay,
+        )
+        .unwrap();
+}
+
+fn join(agent: &mut Agent) -> (Generation, OperationId, HttpRequest) {
+    agent.command(AgentCommand::Join(ROOM.into())).unwrap();
+    let generation = prepare_generation(&effects(agent));
+    prepared(agent, generation, "old1");
+    let emitted = effects(agent);
+    let (operation, post) = request(&emitted, HttpMethod::Post);
+    (generation, operation, post.clone())
+}
+
+fn ready(agent: &mut Agent, generation: Generation, instance: u8) {
+    event(
+        agent,
+        LiteEvent::Ready {
+            generation,
+            connection: id(instance),
+        },
+    );
+}
+
+fn connect(agent: &mut Agent) -> Generation {
+    let (generation, operation, _) = join(agent);
+    response(agent, operation, created(1, LOCATION, r#""auth-1""#));
+    effects(agent);
+    ready(agent, generation, 1);
+    generation
+}
+
+#[test]
+fn exact_create_is_not_ready_and_close_waits_for_both_owners() {
+    let mut agent = agent();
+    agent.command(AgentCommand::Connect).unwrap();
+    assert!(effects(&mut agent).is_empty());
+    let (generation, operation, post) = join(&mut agent);
+    assert_eq!(post.uri, POST_URI);
+    assert_eq!(
+        post.headers,
+        vec![
+            header("Authorization", "Bearer first.credential"),
+            admission::idempotency_header([8; 16], generation),
+            header("Content-Type", "application/json"),
+            header("Accept-Encoding", "identity"),
+        ]
+    );
+    assert_eq!(post.body, serde_json::to_vec(&create("old1")).unwrap());
+    ready(&mut agent, generation, 1);
+    assert_eq!(agent.snapshot.connection, ConnectionState::Joining);
+
+    let accepted = created(1, LOCATION, r#""auth-1""#);
+    let expected_body = accepted.body.clone();
+    response(&mut agent, operation, accepted);
+    let emitted = effects(&mut agent);
+    let [
+        Effect::Lite(LiteEffect::ApplyBootstrap {
+            generation: target,
+            bootstrap,
+        }),
+    ] = emitted.as_slice()
+    else {
+        panic!("one typed bootstrap, got {emitted:?}");
+    };
+    assert_eq!(*target, generation);
+    assert_eq!(bootstrap.connection_id, id(1).as_str());
+    assert_eq!(bootstrap.participant_id, SUBJECT);
+    let answer: pulsebeam_proto::native_lite::Bootstrap = (*bootstrap.clone()).try_into().unwrap();
+    assert_eq!(serde_json::to_vec(&answer).unwrap(), expected_body);
+    assert_eq!(
+        agent.snapshot.connection,
+        ConnectionState::WaitingForTransport
+    );
+    assert!(agent.snapshot.connection_id.is_none());
+    ready(&mut agent, generation, 2);
+    assert!(effects(&mut agent).is_empty());
+    ready(&mut agent, generation, 1);
+    assert_eq!(agent.snapshot.connection, ConnectionState::Connected);
+    assert_eq!(agent.snapshot.connection_id, Some(id(1)));
+    assert_eq!(
+        agent.snapshot.accepted_join_revision,
+        Some(agent.snapshot.join_revision)
+    );
+    let emitted = effects(&mut agent);
+    assert!(emitted.contains(&Effect::Lite(LiteEffect::Authorization {
+        generation,
+        revision: NonZeroU64::new(1)
+    })));
+    advance(&mut agent, &emitted, true);
+    assert_eq!(
+        effects(&mut agent),
+        vec![Effect::Lite(LiteEffect::Reconcile { generation })]
+    );
+
+    agent.command(AgentCommand::Disconnect).unwrap();
+    let emitted = effects(&mut agent);
+    let (operation, delete) = request(&emitted, HttpMethod::Delete);
+    assert_eq!(delete.uri, format!("{ENDPOINT}{LOCATION}"));
+    assert_eq!(
+        delete.headers,
+        vec![header("Authorization", "Bearer first.credential")]
+    );
+    assert!(emitted.contains(&Effect::Lite(LiteEffect::Close { generation })));
+    response(
+        &mut agent,
+        operation,
+        HttpResponse {
+            status: 204,
+            headers: vec![],
+            body: vec![],
+            effective_uri: None,
+        },
+    );
+    assert_eq!(agent.snapshot.connection, ConnectionState::Closing);
+    event(&mut agent, LiteEvent::Closed { generation });
+    assert_eq!(agent.snapshot.connection, ConnectionState::Disconnected);
+    assert!(agent.snapshot.connection_id.is_none());
+    ready(&mut agent, generation, 1);
+    assert!(effects(&mut agent).is_empty());
+}
+
+#[test]
+fn exact_replay_accepts_late_original_receipt_once() {
+    let mut agent = agent();
+    let (generation, original, post) = join(&mut agent);
+    agent
+        .handle(HostEvent::Http(HttpEvent::Failed {
+            operation: original,
+            message: "no receipt".into(),
+        }))
+        .unwrap();
+    let emitted = effects(&mut agent);
+    agent
+        .command(AgentCommand::RenewAuthorization("next.credential".into()))
+        .unwrap();
+    advance(&mut agent, &emitted, false);
+    let emitted = effects(&mut agent);
+    let (replay, request) = request(&emitted, HttpMethod::Post);
+    assert_ne!(original, replay);
+    assert_eq!(*request, post);
+    response(&mut agent, original, created(1, LOCATION, r#""auth-1""#));
+    let emitted = effects(&mut agent);
+    assert!(emitted.contains(&Effect::Http(HttpEffect::Cancel { operation: replay })));
+    response(&mut agent, replay, created(1, LOCATION, r#""auth-1""#));
+    assert!(effects(&mut agent).is_empty());
+    ready(&mut agent, generation, 1);
+    assert_eq!(agent.snapshot.accepted_credential_revision, Some(0));
+}
+
+#[test]
+fn cancelled_response_cleans_only_the_captured_https_resource() {
+    let mut agent = agent();
+    let (generation, original, _) = join(&mut agent);
+    agent
+        .handle(HostEvent::Http(HttpEvent::Failed {
+            operation: original,
+            message: "no receipt".into(),
+        }))
+        .unwrap();
+    let emitted = effects(&mut agent);
+    advance(&mut agent, &emitted, false);
+    let emitted = effects(&mut agent);
+    let (replay, _) = request(&emitted, HttpMethod::Post);
+    agent
+        .command(AgentCommand::RenewAuthorization("next.credential".into()))
+        .unwrap();
+    agent.command(AgentCommand::Disconnect).unwrap();
+    assert!(effects(&mut agent).contains(&Effect::Http(HttpEffect::Cancel { operation: replay })));
+    event(&mut agent, LiteEvent::Closed { generation });
+    assert_eq!(agent.snapshot.connection, ConnectionState::Disconnected);
+    let mut redirected = created(2, SUCCESSOR_LOCATION, r#""auth-1""#);
+    redirected.effective_uri = Some(format!("{ENDPOINT}/different-post"));
+    response(&mut agent, replay, redirected);
+    ready(&mut agent, generation, 2);
+    assert!(effects(&mut agent).is_empty());
+    response(&mut agent, original, created(1, LOCATION, r#""auth-1""#));
+    let emitted = effects(&mut agent);
+    let (_, delete) = request(&emitted, HttpMethod::Delete);
+    assert_eq!(delete.uri, format!("{ENDPOINT}{LOCATION}"));
+    assert_eq!(
+        delete.headers,
+        vec![header("Authorization", "Bearer first.credential")]
+    );
+    assert!(agent.snapshot.connection_id.is_none());
+}
+
+#[test]
+fn create_requires_exact_initial_https_grant() {
+    let mut agent = agent();
+    let (_, operation, _) = join(&mut agent);
+    response(&mut agent, operation, created(1, LOCATION, r#""auth-2""#));
+    let emitted = effects(&mut agent);
+    assert!(
+        !emitted
+            .iter()
+            .any(|effect| matches!(effect, Effect::Lite(LiteEffect::ApplyBootstrap { .. })))
+    );
+    assert_eq!(
+        request(&emitted, HttpMethod::Delete).1.uri,
+        format!("{ENDPOINT}{LOCATION}")
+    );
+    assert_eq!(agent.snapshot.connection, ConnectionState::TerminalFailure);
+}
+
+#[test]
+fn lost_joined_carrier_without_proof_cannot_make_a_fresh_claim() {
+    let mut agent = agent();
+    let generation = connect(&mut agent);
+    effects(&mut agent);
+    event(
+        &mut agent,
+        LiteEvent::Lost {
+            generation,
+            class: FailureClass::Transient,
+        },
+    );
+    let emitted = effects(&mut agent);
+    assert!(emitted.contains(&Effect::Lite(LiteEffect::Fence { generation })));
+    assert!(emitted.contains(&Effect::Lite(LiteEffect::Close { generation })));
+    assert!(
+        !emitted
+            .iter()
+            .any(|effect| matches!(effect, Effect::Lite(LiteEffect::Prepare { .. })))
+    );
+    assert_eq!(
+        agent.snapshot.terminal_failure.as_ref().unwrap().class,
+        FailureClass::ResourceExpired
+    );
+    let connection = id(1);
+    event(
+        &mut agent,
+        LiteEvent::Successor {
+            generation,
+            connection: connection.clone(),
+            grant_revision: NonZeroU64::new(1).unwrap(),
+            proof: Some(reply(&connection).proof),
+        },
+    );
+    assert!(!agent.has_successor());
+}
+
+#[test]
+fn patch_commit_and_successor_are_scoped_to_installed_connection() {
+    let mut agent = agent();
+    let predecessor = connect(&mut agent);
+    let emitted = effects(&mut agent);
+    advance(&mut agent, &emitted, true);
+    effects(&mut agent);
+    agent
+        .command(AgentCommand::RenewAuthorization(
+            "renewed.credential".into(),
+        ))
+        .unwrap();
+    let emitted = effects(&mut agent);
+    advance(&mut agent, &emitted, true);
+    let emitted = effects(&mut agent);
+    let (patch, first) = request(&emitted, HttpMethod::Patch);
+    assert_eq!(first.uri, format!("{ENDPOINT}{LOCATION}"));
+    assert!(first.headers.contains(&header("If-Match", r#""auth-1""#)));
+    assert!(emitted.contains(&Effect::Lite(LiteEffect::Authorization {
+        generation: predecessor,
+        revision: None
+    })));
+    let patch_response = |etag, effective_uri| HttpResponse {
+        status: 204,
+        headers: vec![header("ETag", etag)],
+        body: vec![],
+        effective_uri,
+    };
+    let mut replay = patch;
+    for invalid in [
+        patch_response(
+            r#""auth-2""#,
+            Some(format!("{ENDPOINT}{SUCCESSOR_LOCATION}")),
+        ),
+        patch_response(r#""auth-3""#, None),
+    ] {
+        response(&mut agent, replay, invalid);
+        assert_eq!(agent.snapshot.accepted_credential_revision, Some(0));
+        let retry = effects(&mut agent);
+        advance(&mut agent, &retry, false);
+        let wake = effects(&mut agent);
+        advance(&mut agent, &wake, true);
+        let emitted = effects(&mut agent);
+        let (operation, repeated) = request(&emitted, HttpMethod::Patch);
+        assert_ne!(operation, replay);
+        assert_eq!(first, repeated);
+        replay = operation;
+    }
+    response(&mut agent, patch, patch_response(r#""auth-2""#, None));
+    assert_eq!(agent.snapshot.accepted_credential_revision, Some(0));
+    response(
+        &mut agent,
+        replay,
+        patch_response(r#""auth-2""#, Some(first.uri.clone())),
+    );
+    assert_eq!(agent.snapshot.accepted_credential_revision, Some(1));
+    assert!(
+        effects(&mut agent).contains(&Effect::Lite(LiteEffect::Authorization {
+            generation: predecessor,
+            revision: NonZeroU64::new(2)
+        }))
+    );
+
+    let connection = id(1);
+    let other = id(2);
+    event(
+        &mut agent,
+        LiteEvent::Successor {
+            generation: predecessor,
+            connection: other.clone(),
+            grant_revision: NonZeroU64::new(2).unwrap(),
+            proof: Some(reply(&other).proof),
+        },
+    );
+    let wrong_generation = agent.ids.generation();
+    event(
+        &mut agent,
+        LiteEvent::Successor {
+            generation: wrong_generation,
+            connection: connection.clone(),
+            grant_revision: NonZeroU64::new(2).unwrap(),
+            proof: Some(reply(&connection).proof),
+        },
+    );
+    event(
+        &mut agent,
+        LiteEvent::Successor {
+            generation: predecessor,
+            connection: connection.clone(),
+            grant_revision: NonZeroU64::new(1).unwrap(),
+            proof: Some(reply(&connection).proof),
+        },
+    );
+    assert!(!agent.has_successor());
+    event(
+        &mut agent,
+        LiteEvent::Successor {
+            generation: predecessor,
+            connection: connection.clone(),
+            grant_revision: NonZeroU64::new(2).unwrap(),
+            proof: Some(reply(&connection).proof),
+        },
+    );
+    event(
+        &mut agent,
+        LiteEvent::Lost {
+            generation: predecessor,
+            class: FailureClass::Transient,
+        },
+    );
+    let emitted = effects(&mut agent);
+    let successor = prepare_generation(&emitted);
+    assert!(emitted.contains(&Effect::Lite(LiteEffect::Fence {
+        generation: predecessor
+    })));
+    prepared(&mut agent, successor, "new1");
+    let emitted = effects(&mut agent);
+    let (claim, post) = request(&emitted, HttpMethod::Post);
+    let offer: Create = serde_json::from_slice(&post.body).unwrap();
+    assert_eq!(offer.successor_receipt.as_deref(), Some(PROOF.as_slice()));
+    assert!(
+        post.headers
+            .contains(&header("Authorization", "Bearer renewed.credential"))
+    );
+    assert!(
+        post.headers
+            .contains(&admission::idempotency_header([8; 16], successor))
+    );
+    response(
+        &mut agent,
+        claim,
+        created(2, SUCCESSOR_LOCATION, r#""auth-1""#),
+    );
+    ready(&mut agent, predecessor, 1);
+    assert_eq!(agent.snapshot.connection, ConnectionState::Reconnecting);
+    ready(&mut agent, successor, 2);
+    let emitted = effects(&mut agent);
+    assert!(emitted.contains(&Effect::Lite(LiteEffect::Close {
+        generation: predecessor
+    })));
+    assert!(!emitted.iter().any(|effect| matches!(effect, Effect::Http(HttpEffect::Request { request, .. }) if request.method == HttpMethod::Delete)));
+    assert_eq!(agent.snapshot.connection_id, Some(other));
+    assert!(!agent.has_successor());
+}

@@ -1,7 +1,49 @@
 use super::*;
 use crate::{CredentialOutcome, CredentialStatus};
+use core::num::NonZeroU64;
 
-fn authorization_etag(response: &HttpResponse) -> Option<u64> {
+pub(super) struct Renewal {
+    pub credential: Credential,
+    pub operation: Option<OperationId>,
+    pub expected_revision: u64,
+    pub accepted: bool,
+    pub retry: Option<TimerId>,
+    pub attempts: u8,
+    pub uncertain: bool,
+    pub issued: bool,
+}
+
+enum RenewalTarget<'a> {
+    Legacy(&'a str),
+    Lite(&'a crate::lite_http::Session),
+}
+
+impl RenewalTarget<'_> {
+    fn request(&self, pending: &Renewal) -> Option<HttpRequest> {
+        let prior = pending.expected_revision.saturating_sub(1);
+        let token = &pending.credential.token;
+        match self {
+            Self::Lite(http) => http.patch(token, NonZeroU64::new(prior)?).ok(),
+            Self::Legacy(uri) => Some(HttpRequest {
+                method: HttpMethod::Patch,
+                uri: (*uri).into(),
+                headers: vec![
+                    HttpHeader {
+                        name: "Authorization".into(),
+                        value: format!("Bearer {token}"),
+                    },
+                    HttpHeader {
+                        name: "If-Match".into(),
+                        value: format!("\"auth-{prior}\""),
+                    },
+                ],
+                body: Vec::new(),
+            }),
+        }
+    }
+}
+
+pub(super) fn authorization_etag(response: &HttpResponse) -> Option<u64> {
     let mut headers = response
         .headers
         .iter()
@@ -159,18 +201,20 @@ impl Agent {
             {
                 return;
             }
-            let Some(grant) = active
-                .state
-                .session()
-                .and_then(|session| session.authorization.as_ref())
-            else {
-                return;
+            let observed = match active {
+                Session::Lite(lite) => lite.scope.authorization_revision,
+                Session::Legacy(legacy) => {
+                    let Some(grant) = legacy
+                        .state
+                        .session()
+                        .and_then(|session| session.authorization.as_ref())
+                    else {
+                        return;
+                    };
+                    grant.revision.max(legacy.authorization_revision)
+                }
             };
-            let Some(expected_revision) = grant
-                .revision
-                .max(active.authorization_revision)
-                .checked_add(1)
-            else {
+            let Some(expected_revision) = observed.checked_add(1) else {
                 self.credential_outcome(
                     self.config_credential_revision,
                     CredentialStatus::Uncertain,
@@ -181,7 +225,7 @@ impl Agent {
                 );
                 return;
             };
-            active.pending_renewal = Some(native::Renewal {
+            active.pending_renewal = Some(Renewal {
                 credential: Credential {
                     token: self.config.token.clone(),
                     revision: self.config_credential_revision,
@@ -195,7 +239,15 @@ impl Agent {
                 issued: false,
             });
         }
-        let Some(pending) = active.pending_renewal.as_mut() else {
+        let generation = active.generation;
+        let (scope, target) = match active {
+            Session::Legacy(legacy) => (
+                &mut legacy.scope,
+                RenewalTarget::Legacy(&legacy.resource_uri),
+            ),
+            Session::Lite(lite) => (&mut lite.scope, RenewalTarget::Lite(&lite.http)),
+        };
+        let Some(pending) = scope.pending_renewal.as_mut() else {
             return;
         };
         if !pending.issued && pending.credential.revision != self.config_credential_revision {
@@ -213,31 +265,21 @@ impl Agent {
         {
             return;
         }
+        let Some(request) = target.request(pending) else {
+            return;
+        };
         let operation = self.ids.operation();
         pending.operation = Some(operation);
         pending.issued = true;
+        let first = pending.attempts == 0;
         pending.attempts = pending.attempts.saturating_add(1);
-        let Some(admission) = active.admission.as_ref() else {
-            return;
-        };
+        if first && matches!(target, RenewalTarget::Lite(_)) {
+            self.lite_authorization(generation, None);
+        }
         self.effects.push_back(Effect::Http(HttpEffect::Request {
             operation,
-            generation: Some(active.generation),
-            request: HttpRequest {
-                method: HttpMethod::Patch,
-                uri: admission.resource_uri.clone(),
-                headers: vec![
-                    HttpHeader {
-                        name: "Authorization".into(),
-                        value: format!("Bearer {}", pending.credential.token),
-                    },
-                    HttpHeader {
-                        name: "If-Match".into(),
-                        value: format!("\"auth-{}\"", pending.expected_revision.saturating_sub(1)),
-                    },
-                ],
-                body: Vec::new(),
-            },
+            generation: Some(generation),
+            request,
         }));
     }
 
@@ -249,6 +291,14 @@ impl Agent {
         else {
             return;
         };
+        if !pending.uncertain
+            && let Some(Session::Lite(lite)) = self.active.as_ref()
+        {
+            self.lite_authorization(
+                lite.scope.generation,
+                NonZeroU64::new(lite.scope.authorization_revision),
+            );
+        }
         let status = if pending.uncertain {
             CredentialStatus::Uncertain
         } else {
@@ -288,6 +338,10 @@ impl Agent {
         let Some(active) = self.active.as_mut() else {
             return false;
         };
+        let wrong_location = matches!(active, Session::Lite(lite)
+            if !crate::lite_http::direct_response(lite.http.location(), response));
+        let lite = matches!(active, Session::Lite(_));
+        let observed = active.authorization_revision;
         let Some(pending) = active
             .pending_renewal
             .as_mut()
@@ -296,7 +350,10 @@ impl Agent {
             return false;
         };
         pending.operation = None;
-        if response.status == 204
+        if wrong_location {
+            pending.uncertain = true;
+            self.retry_credential();
+        } else if response.status == 204
             && response.body.is_empty()
             && authorization_etag(response) == Some(pending.expected_revision)
         {
@@ -306,11 +363,10 @@ impl Agent {
             // Only the controller's monotonic precondition fence permits rebasing an unknown request.
             let current = authorization_etag(response)
                 .filter(|revision| *revision >= pending.expected_revision)
-                .map(|revision| revision.max(active.authorization_revision));
+                .map(|revision| revision.max(observed));
             if let Some(current) = current.and_then(|current| current.checked_add(1)) {
-                active.authorization_revision =
-                    active.authorization_revision.max(current.saturating_sub(1));
                 let revision = pending.credential.revision;
+                active.authorization_revision = observed.max(current.saturating_sub(1));
                 self.credential_outcome(
                     revision,
                     CredentialStatus::Uncertain,
@@ -333,6 +389,7 @@ impl Agent {
                         pending.uncertain = false;
                         pending.attempts = 0;
                     }
+                    pending.uncertain |= lite;
                 }
             } else {
                 pending.uncertain = true;
@@ -409,8 +466,44 @@ impl Agent {
         true
     }
 
-    pub(super) fn cancel_credential_work(&mut self, pending: native::Renewal) {
-        if !self.quic
+    pub(super) fn commit_renewal(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(renewal) = active.pending_renewal.as_ref() else {
+            return;
+        };
+        let grant_ready = match active.legacy() {
+            None => true,
+            Some(legacy) => legacy
+                .state
+                .session()
+                .and_then(|session| session.authorization.as_ref())
+                .is_some_and(|grant| grant.revision >= renewal.expected_revision),
+        };
+        if renewal.accepted
+            && grant_ready
+            && let Some(renewal) = active.pending_renewal.take()
+        {
+            let revision = renewal.credential.revision;
+            self.snapshot.accepted_credential_revision = Some(revision);
+            active.credential = renewal.credential;
+            if let Some(legacy) = active.legacy_mut() {
+                legacy.state.accept_subscription_grant(revision);
+            } else {
+                active.authorization_revision = renewal.expected_revision;
+                let generation = active.generation;
+                self.lite_authorization(generation, NonZeroU64::new(renewal.expected_revision));
+            }
+            self.bump_snapshot();
+            self.notifications.push_back(Notification::SnapshotChanged);
+            self.credential_accepted(revision);
+            self.request_reconciliation();
+        }
+    }
+
+    pub(super) fn cancel_credential_work(&mut self, pending: Renewal) {
+        if self.transport != Transport::Quic
             && let Some(operation) = pending.operation
         {
             self.effects

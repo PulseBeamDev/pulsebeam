@@ -1,3 +1,4 @@
+use pulsebeam_core::identity;
 use pulsebeam_proto::{
     native_lite::{
         AssociationRole, ControlBinding, DirectionCapabilities, DirectionalCapabilities,
@@ -10,17 +11,17 @@ use serde_json::json;
 use super::*;
 use crate::lite_control::{LiteControl, Update};
 
-const ENDPOINT: &str = "https://edge.example:8443";
-const POST_URI: &str = "https://edge.example:8443/api/v1/native/lite";
+pub(crate) const ENDPOINT: &str = "https://edge.example:8443";
+pub(crate) const POST_URI: &str = "https://edge.example:8443/api/v1/native/lite";
 const KEY: &str = "00000000-0000-4000-8000-0000000000ab";
 const NEXT_KEY: &str = "00000000-0000-4000-8000-0000000000ac";
-const TOKEN: &str = "first.credential";
-const SUBJECT: &str = "participant-2";
-const ROOM: &str = "actual_Room";
-const LOCATION: &str = "/resource%2Fopaque%2fhandle?b=%2b&a=1&a=2";
-const SUCCESSOR_LOCATION: &str = "/other-session?alias=%2f";
+pub(crate) const TOKEN: &str = "first.credential";
+pub(crate) const SUBJECT: &str = "participant-2";
+pub(crate) const ROOM: &str = "actual_Room";
+pub(crate) const LOCATION: &str = "/resource%2Fopaque%2fhandle?b=%2b&a=1&a=2";
+pub(crate) const SUCCESSOR_LOCATION: &str = "/other-session?alias=%2f";
 const BUDGET: usize = datagram::MAX_CONTROL_BYTES;
-const PROOF: [u8; 5] = [7, 255, 0, 31, 13];
+pub(crate) const PROOF: [u8; 5] = [7, 255, 0, 31, 13];
 
 fn association(role: AssociationRole, ufrag: &str) -> UdpAssociation {
     UdpAssociation::new(
@@ -33,7 +34,7 @@ fn association(role: AssociationRole, ufrag: &str) -> UdpAssociation {
     .unwrap()
 }
 
-fn create(ufrag: &str) -> Create {
+pub(crate) fn create(ufrag: &str) -> Create {
     let direction = DirectionCapabilities {
         rtp: Default::default(),
         extension_forms: Vec::new(),
@@ -54,7 +55,7 @@ fn offer() -> CreateAttempt {
     CreateAttempt::new(ENDPOINT, TOKEN, Some(SUBJECT), KEY, create("old1")).unwrap()
 }
 
-fn id(last: u8) -> ConnectionId {
+pub(crate) fn id(last: u8) -> ConnectionId {
     let mut bytes = [0; 16];
     bytes[6] = 0x70;
     bytes[8] = 0x80;
@@ -62,7 +63,7 @@ fn id(last: u8) -> ConnectionId {
     ConnectionId::from_server(identity::ConnectionId::from_bytes(bytes).as_str())
 }
 
-fn answer(instance: u8, location: &str, effective_uri: Option<&str>) -> HttpResponse {
+pub(crate) fn answer(instance: u8, location: &str, effective_uri: Option<&str>) -> HttpResponse {
     let bootstrap = Bootstrap {
         room_id: ROOM.into(),
         participant_id: SUBJECT.into(),
@@ -218,7 +219,7 @@ fn rejects_redirects_cross_origin_locations_and_invalid_answers() {
     assert!(matches!(attempt.accept(&reply), Err(Error::Body)));
 }
 
-fn reply(connection: &ConnectionId) -> AuthenticatedOwnership<'_> {
+pub(crate) fn reply(connection: &ConnectionId) -> AuthenticatedOwnership<'_> {
     let mut control = LiteControl::default();
     let now = std::time::Duration::ZERO;
     control.connect(1, BUDGET, None, now).unwrap();

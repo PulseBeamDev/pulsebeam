@@ -82,12 +82,31 @@ impl AcceptedReceipts {
     }
 }
 
+pub(super) enum Request {
+    Legacy(HttpRequest),
+    Lite(Box<crate::lite_http::CreateAttempt>),
+}
+
+impl Request {
+    fn http(&self) -> &HttpRequest {
+        match self {
+            Self::Legacy(request) => request,
+            Self::Lite(attempt) => attempt.request(),
+        }
+    }
+}
+
+pub(super) struct OrphanedCreate {
+    pub(super) credential: Credential,
+    pub(super) lite: Option<crate::lite_http::OrphanLocation>,
+}
+
 pub(super) struct CreateRequest {
     pub(super) operation: OperationId,
     pub(super) credential: Credential,
     pub(super) issued_at: core::time::Duration,
     generation: Generation,
-    request: HttpRequest,
+    pub(super) request: Request,
     maximum_attempts: u8,
     receipts: Vec<Receipt>,
     uncertain: bool,
@@ -105,10 +124,10 @@ impl CreateRequest {
         operation: OperationId,
         credential: Credential,
         generation: Generation,
-        request: HttpRequest,
+        request: Request,
         maximum_attempts: u8,
     ) -> Result<(Self, HttpEffect), Error> {
-        if maximum_attempts == 0 || request.body.len() > MAX_CREATE_BODY_BYTES {
+        if maximum_attempts == 0 || request.http().body.len() > MAX_CREATE_BODY_BYTES {
             return Err(Error::InvalidRequest);
         }
         let captured = Self {
@@ -133,7 +152,17 @@ impl CreateRequest {
         HttpEffect::Request {
             operation: self.operation,
             generation: Some(self.generation),
-            request: self.request.clone(),
+            request: self.request.http().clone(),
+        }
+    }
+
+    pub(super) fn orphan(&self) -> OrphanedCreate {
+        OrphanedCreate {
+            credential: self.credential.clone(),
+            lite: match &self.request {
+                Request::Legacy(_) => None,
+                Request::Lite(attempt) => Some(attempt.orphan()),
+            },
         }
     }
 
@@ -286,8 +315,14 @@ mod tests {
         original
             .headers
             .push(idempotency_header([1; 16], generation));
-        let (mut captured, effect) =
-            CreateRequest::capture(initial, credential(), generation, original.clone(), 2).unwrap();
+        let (mut captured, effect) = CreateRequest::capture(
+            initial,
+            credential(),
+            generation,
+            Request::Legacy(original.clone()),
+            2,
+        )
+        .unwrap();
         assert_eq!(frame(effect, initial, generation), original);
         assert_eq!(captured.retry(retry), Err(Error::RequestPending));
         assert!(captured.failed(initial));
