@@ -9,7 +9,7 @@ mod frames;
 mod projection;
 mod selection;
 pub use ancestry::dependencies_satisfied;
-pub use frames::{FRAME_HISTORY, FrameStatus, Frames};
+pub use frames::{FRAME_HISTORY, FrameProof, FrameStatus, Frames};
 pub use projection::{ProjectionContext, ProjectionEvidence, TargetSet};
 pub use selection::{Decision, DecodeTarget, Enqueue, FilteredBranch};
 

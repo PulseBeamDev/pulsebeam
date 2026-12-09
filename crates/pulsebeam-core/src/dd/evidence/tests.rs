@@ -188,15 +188,24 @@ fn frame_conflict_is_sticky_and_history_is_bounded_across_wrap() {
     evidence.descriptor.start_of_frame = false;
     evidence.descriptor.end_of_frame = true;
     assert_eq!(frames.observe(22, &evidence), FrameStatus::Resolved(65_535));
+    let held = frames.proof(65_535, evidence.structure_origin).unwrap();
+    assert!(!held.is_contradicted());
+    assert!(frames.proof(65_535, 1).is_none());
+    assert!(frames.proof(65_536, 0).is_none());
     evidence.descriptor.end_of_frame = false;
     evidence.descriptor.frame_dependencies.dtis[0] = DecodeTargetIndication::NotPresent;
     assert_eq!(
-        frames.observe(21, &evidence),
+        frames.observe_late(21, &evidence),
         FrameStatus::Contradictory(65_535)
     );
     assert!(!frames.is_consistent(65_535));
+    assert!(held.is_contradicted());
+    assert!(frames.proof(65_535, 0).is_none());
+    evidence.descriptor.frame_number = 511;
+    assert_eq!(frames.observe_late(19, &evidence), FrameStatus::Unresolved);
     evidence.descriptor.frame_number = 0;
     assert_eq!(frames.observe(23, &evidence), FrameStatus::Resolved(65_536));
+    let successor = frames.proof(65_536, 0).unwrap();
     evidence.descriptor.frame_number = 32_768;
     assert_eq!(frames.observe(24, &evidence), FrameStatus::Unresolved);
     evidence.descriptor.frame_number = 511;
@@ -206,6 +215,8 @@ fn frame_conflict_is_sticky_and_history_is_bounded_across_wrap() {
     );
     evidence.descriptor.frame_number = u16::MAX;
     assert_eq!(frames.observe(20, &evidence), FrameStatus::Unresolved);
+    assert!(held.is_contradicted());
+    assert!(!successor.is_contradicted());
 }
 
 #[test]

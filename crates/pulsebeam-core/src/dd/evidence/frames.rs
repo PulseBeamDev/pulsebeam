@@ -1,6 +1,6 @@
 //! Bounded frame consistency evidence, independent of any branch decision.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use arrayvec::ArrayVec;
 
@@ -14,6 +14,21 @@ pub enum FrameStatus {
     Resolved(u64),
     Unresolved,
     Contradictory(u64),
+}
+
+/// A held projection's dependency on a resolved frame in one source history.
+/// Absence of a proof is uncertainty, not contradiction.
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "held projections share a frame-local, one-way contradiction flag across workers"
+)]
+pub struct FrameProof(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl FrameProof {
+    pub fn is_contradicted(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Default)]
@@ -31,6 +46,7 @@ struct Frame {
     start: Option<u64>,
     end: Option<u64>,
     contradictory: bool,
+    proof: Option<FrameProof>,
 }
 
 impl Frames {
@@ -59,45 +75,93 @@ impl Frames {
         {
             self.frames.pop_first();
         }
-        let descriptor = &evidence.descriptor;
         let frame = self.frames.entry(number).or_insert_with(|| Frame {
             structure_origin: evidence.structure_origin,
-            dependencies: descriptor.frame_dependencies.clone(),
+            dependencies: evidence.descriptor.frame_dependencies.clone(),
             target_chains: evidence.target_chains.clone(),
             first_seen: sequence,
             last_seen: sequence,
             start: None,
             end: None,
             contradictory: false,
+            proof: None,
         });
-        frame.first_seen = frame.first_seen.min(sequence);
-        frame.last_seen = frame.last_seen.max(sequence);
-        if descriptor.start_of_frame {
-            frame.start.get_or_insert(sequence);
+        frame.observe(sequence, evidence);
+        frame.status(number)
+    }
+
+    /// Check behind the forwarding frontier without establishing a new frame
+    /// or advancing the frame-number anchor.
+    pub fn observe_late(&mut self, sequence: u64, evidence: &Qualified) -> FrameStatus {
+        let number = self
+            .high
+            .and_then(|high| extend_frame(high, u64::from(evidence.descriptor.frame_number)));
+        let Some((number, frame)) = number.and_then(|n| self.frames.get_mut(&n).map(|f| (n, f)))
+        else {
+            return FrameStatus::Unresolved;
+        };
+        frame.observe(sequence, evidence);
+        frame.status(number)
+    }
+
+    /// Share evidence only for work that will cross a deferred admission boundary.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "at most one flag for each exported frame, allocated on demand"
+    )]
+    pub fn proof(&mut self, number: u64, structure_origin: u64) -> Option<FrameProof> {
+        let frame = self.frames.get_mut(&number)?;
+        if frame.contradictory || frame.structure_origin != structure_origin {
+            return None;
         }
-        if descriptor.end_of_frame {
-            frame.end.get_or_insert(sequence);
-        }
-        frame.contradictory |= frame.structure_origin != evidence.structure_origin
-            || frame.dependencies != descriptor.frame_dependencies
-            || frame.target_chains != evidence.target_chains
-            || frame.start.is_some_and(|start| {
-                start != frame.first_seen || (sequence == start) != descriptor.start_of_frame
-            })
-            || frame.end.is_some_and(|end| {
-                end != frame.last_seen || (sequence == end) != descriptor.end_of_frame
-            });
-        if frame.contradictory {
-            FrameStatus::Contradictory(number)
-        } else {
-            FrameStatus::Resolved(number)
-        }
+        Some(
+            frame
+                .proof
+                .get_or_insert_with(|| FrameProof(std::sync::Arc::default()))
+                .clone(),
+        )
     }
 
     pub fn is_consistent(&self, number: u64) -> bool {
         self.frames
             .get(&number)
             .is_some_and(|frame| !frame.contradictory)
+    }
+}
+
+impl Frame {
+    fn observe(&mut self, sequence: u64, evidence: &Qualified) {
+        let descriptor = &evidence.descriptor;
+        self.first_seen = self.first_seen.min(sequence);
+        self.last_seen = self.last_seen.max(sequence);
+        if descriptor.start_of_frame {
+            self.start.get_or_insert(sequence);
+        }
+        if descriptor.end_of_frame {
+            self.end.get_or_insert(sequence);
+        }
+        self.contradictory |= self.structure_origin != evidence.structure_origin
+            || self.dependencies != descriptor.frame_dependencies
+            || self.target_chains != evidence.target_chains
+            || self.start.is_some_and(|start| {
+                start != self.first_seen || (sequence == start) != descriptor.start_of_frame
+            })
+            || self.end.is_some_and(|end| {
+                end != self.last_seen || (sequence == end) != descriptor.end_of_frame
+            });
+        if self.contradictory
+            && let Some(proof) = self.proof.take()
+        {
+            proof.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn status(&self, number: u64) -> FrameStatus {
+        if self.contradictory {
+            FrameStatus::Contradictory(number)
+        } else {
+            FrameStatus::Resolved(number)
+        }
     }
 }
 
