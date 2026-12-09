@@ -7,7 +7,8 @@
 use std::{net::SocketAddr, time::Instant};
 
 use pulsebeam_proto::native_lite::{
-    AssociationRole, ControlBinding, InvalidAssociationFacts, UdpAssociation,
+    AssociationRole, Bootstrap, ControlBinding, DirectionalCapabilities, InvalidAssociationFacts,
+    InvalidBootstrap, InvalidProfile, UdpAssociation,
 };
 use pulsebeam_rtc::{
     AcceptError, ConnectionEntropy, ConnectionLimits, LocalIceCredentials, PacketFeedbackKind,
@@ -15,21 +16,31 @@ use pulsebeam_rtc::{
     UdpRtpParameters, UdpRtpRole,
 };
 
+mod profiles;
+pub use profiles::NegotiatedProfiles;
+
+/// A connection with the same profile table used to admit packets and create slots.
+pub struct ClientSession {
+    pub rtc: RtcConnection,
+    pub control: UdpRtpControlStream,
+    pub profiles: NegotiatedProfiles,
+}
+
 /// One client attempt, with fresh ICE credentials and DTLS identity. For a
 /// successor, prepare a new attempt rather than reusing these facts.
 pub struct ClientAttempt {
     bootstrap: UdpRtpBootstrap,
-    offer: UdpAssociation,
 }
 
 impl ClientAttempt {
     /// Candidates are concrete local UDP addresses available to the caller.
-    /// Supply fresh cryptographic entropy for each attempt.
+    /// Supply fresh cryptographic entropy for each attempt. Send the returned
+    /// association facts in the authenticated HTTPS request.
     pub fn prepare(
         candidates: Vec<SocketAddr>,
         limits: ConnectionLimits,
         entropy: ConnectionEntropy,
-    ) -> Result<Self, BootstrapError> {
+    ) -> Result<(Self, UdpAssociation), BootstrapError> {
         let bootstrap = UdpRtpBootstrap::prepare(candidates, None, limits, entropy)?;
         let local = bootstrap.parameters();
         let offer = UdpAssociation::new(
@@ -39,17 +50,35 @@ impl ClientAttempt {
             local.fingerprint,
             local.candidates.clone(),
         )?;
-        Ok(Self { bootstrap, offer })
+        Ok((Self { bootstrap }, offer))
     }
 
-    /// The client transport facts to send in authenticated HTTPS signaling.
-    pub const fn offer(&self) -> &UdpAssociation {
-        &self.offer
+    /// Consume the verified HTTPS answer and install the exact selected envelope.
+    /// The caller must bind the answer's identity to the authenticated request.
+    pub fn establish(
+        self,
+        answer: Bootstrap,
+        offered: &DirectionalCapabilities,
+        at: Instant,
+    ) -> Result<ClientSession, BootstrapError> {
+        answer.validate()?;
+        let profiles = NegotiatedProfiles::check(answer.profiles, offered)?;
+        let (rtc, control) = self.connect(
+            answer.association,
+            answer.control,
+            profiles.capabilities()?,
+            at,
+        )?;
+        Ok(ClientSession {
+            rtc,
+            control,
+            profiles,
+        })
     }
 
     /// Consume the attempt and start full controlling ICE and active DTLS-SRTP.
     /// Install control from the HTTPS answer; media slots are allocated later.
-    pub fn connect(
+    fn connect(
         self,
         answer: UdpAssociation,
         control: ControlBinding,
@@ -90,6 +119,10 @@ pub enum BootstrapError {
     Rtc(#[from] AcceptError),
     #[error(transparent)]
     Facts(#[from] InvalidAssociationFacts),
+    #[error(transparent)]
+    Answer(#[from] InvalidBootstrap),
+    #[error(transparent)]
+    Profiles(#[from] InvalidProfile),
     #[error("Native Lite expects transport facts from a passive ICE-Lite edge")]
     UnexpectedRole,
     #[error("Native Lite requires RFC 8888 congestion feedback")]

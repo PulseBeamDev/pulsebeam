@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn attempt() -> ClientAttempt {
+fn prepare() -> (ClientAttempt, UdpAssociation) {
     ClientAttempt::prepare(
         vec![
             "192.0.2.1:50000".parse().unwrap(),
@@ -11,6 +11,10 @@ fn attempt() -> ClientAttempt {
         ConnectionEntropy::new([1; 32]),
     )
     .unwrap()
+}
+
+fn attempt() -> ClientAttempt {
+    prepare().0
 }
 
 fn edge_facts() -> Value {
@@ -26,7 +30,7 @@ fn edge_facts() -> Value {
 
 #[test]
 fn transport_facts_decode_with_fixed_shape_and_bounds() {
-    let offer = serde_json::to_value(attempt().offer()).unwrap();
+    let offer = serde_json::to_value(prepare().1).unwrap();
     assert_eq!(offer["role"], "client");
     assert_eq!(
         offer["candidates"],
@@ -68,8 +72,7 @@ fn connect_consumes_edge_facts_and_requires_rfc8888() {
         repair_payload_type: 115,
         mid_extension_id: 1,
     };
-    let client = attempt();
-    let reflected = serde_json::from_value(serde_json::to_value(client.offer()).unwrap()).unwrap();
+    let (client, reflected) = prepare();
     assert!(matches!(
         client.connect(
             reflected,
@@ -135,4 +138,122 @@ fn connect_consumes_edge_facts_and_requires_rfc8888() {
     assert_eq!(config.outbound[0].encodings[0].primary, control.client[0]);
     assert_eq!(config.inbound[0].encodings[0].primary, control.edge[0]);
     assert_eq!(config.inbound[0].codec.payload_type, control.payload_type);
+}
+
+#[test]
+fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
+    use pulsebeam_proto::{
+        native_lite::{
+            ByteRecordCapability, Direction, DirectionCapabilities, ExtensionForm, PayloadFormat,
+            ProfileTable, RtpProfile,
+        },
+        state as wire,
+    };
+    let feedback = ["ack ccfb".to_owned(), "nack".to_owned()].to_vec();
+    let directional = DirectionCapabilities {
+        rtp: wire::RtpCapabilities {
+            header_extensions: vec![pulsebeam_rtc::MID_EXTENSION.into()],
+            rtcp_modes: vec![wire::RtcpMode::ReducedSize.into()],
+            ..Default::default()
+        },
+        extension_forms: vec![ExtensionForm::OneByte],
+        byte_record: Some(ByteRecordCapability {
+            clock_rate: 90_000,
+            feedback: feedback.clone(),
+            rtx_supported: true,
+        }),
+    };
+    let mut offered = DirectionalCapabilities {
+        client_to_edge: directional.clone(),
+        edge_to_client: DirectionCapabilities {
+            byte_record: None,
+            ..directional
+        },
+    };
+    let profile = RtpProfile {
+        id: 4,
+        direction: Direction::ClientToEdge,
+        format: PayloadFormat::ByteRecord { clock_rate: 90_000 },
+        payload_type: 107,
+        rtx_payload_type: Some(108),
+        header_extensions: vec![wire::RtpHeaderExtensionParameters {
+            id: 3,
+            uri: pulsebeam_rtc::MID_EXTENSION.into(),
+        }],
+        extension_form: ExtensionForm::OneByte,
+        rtcp_mode: wire::RtcpMode::ReducedSize,
+        feedback,
+    };
+    let answer = |profile| Bootstrap {
+        room_id: "room".into(),
+        participant_id: "alice".into(),
+        connection_id: "connection".into(),
+        association: serde_json::from_value(edge_facts()).unwrap(),
+        control: ControlBinding {
+            client: [10, 11],
+            edge: [12, 13],
+            payload_type: 114,
+            repair_payload_type: 115,
+            mid_extension_id: 3,
+        },
+        profiles: ProfileTable::new(vec![profile]).unwrap(),
+    };
+    let at = Instant::now();
+    assert!(matches!(
+        attempt().establish(
+            answer(RtpProfile {
+                direction: Direction::EdgeToClient,
+                ..profile.clone()
+            }),
+            &offered,
+            at
+        ),
+        Err(BootstrapError::Profiles(_))
+    ));
+    offered
+        .client_to_edge
+        .byte_record
+        .as_mut()
+        .unwrap()
+        .rtx_supported = false;
+    assert!(matches!(
+        attempt().establish(answer(profile.clone()), &offered, at),
+        Err(BootstrapError::Profiles(_))
+    ));
+    offered
+        .client_to_edge
+        .byte_record
+        .as_mut()
+        .unwrap()
+        .rtx_supported = true;
+    let ClientSession {
+        mut rtc, profiles, ..
+    } = attempt().establish(answer(profile), &offered, at).unwrap();
+    let instance = wire::LiteRtpInstance {
+        mid: "bytes".into(),
+        primary: 401,
+        repair: Some(402),
+        cname: "alice".into(),
+    };
+    assert!(
+        profiles
+            .binding(Direction::EdgeToClient, 4, &instance)
+            .is_err()
+    );
+    let binding = profiles
+        .binding(Direction::ClientToEdge, 4, &instance)
+        .unwrap();
+    rtc.update_rtp(pulsebeam_rtc::RtpConfigurationPatch {
+        outbound: vec![binding.clone()],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        rtc.rtp_configuration()
+            .unwrap()
+            .outbound
+            .iter()
+            .find(|current| current.mid == "bytes"),
+        Some(&binding)
+    );
 }
