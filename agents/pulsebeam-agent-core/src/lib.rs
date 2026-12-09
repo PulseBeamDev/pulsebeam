@@ -30,6 +30,7 @@ mod track;
 pub mod byte_record;
 pub mod client_sdp;
 pub mod ffi;
+pub mod jitter;
 pub mod observer;
 
 pub use ffi::UniFfiTag;

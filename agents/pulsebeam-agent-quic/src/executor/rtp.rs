@@ -124,7 +124,7 @@ impl ReceivedPacket {
     }
 }
 
-impl From<ReceivedPacket> for jitter::Input<Binding, ReceivedPacket> {
+impl From<ReceivedPacket> for jitter::Input<Binding, ReceivedPacket, Instant> {
     fn from(packet: ReceivedPacket) -> Self {
         let bytes = packet
             .packet

@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pulsebeam-agent-core = { path = "../pulsebeam-agent-core", optional = true }
+pulsebeam-agent-core = { path = "../pulsebeam-agent-core" }
 pulsebeam-core = { path = "../../crates/pulsebeam-core" }
 pulsebeam-proto = { path = "../../crates/pulsebeam-proto" }
 pulsebeam-udp = { path = "../../crates/pulsebeam-udp" }
@@ -24,7 +24,7 @@ rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "a
 tokio.workspace = true
 
 [features]
-executor = ["dep:pulsebeam-agent-core", "dep:reqwest", "dep:tokio"]
+executor = ["dep:reqwest", "dep:tokio"]
 sim = ["pulsebeam-udp/sim"]
 portable-scalar = ["pulsebeam-udp/portable-scalar"]
 

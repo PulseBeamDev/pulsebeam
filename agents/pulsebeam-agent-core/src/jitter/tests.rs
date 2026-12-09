@@ -1,16 +1,10 @@
 use super::*;
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "one clock origin; all test time advances are explicit"
-)]
-fn origin() -> Instant {
-    Instant::now()
-}
+const ORIGIN: Duration = Duration::ZERO;
 
 type TestBuffer = Buffer<u8, u32>;
 
-fn packet(source: u8, sequence: u32, timestamp: u32, at: Instant, bytes: usize) -> Input<u8, u32> {
+fn packet(source: u8, sequence: u32, timestamp: u32, at: Duration, bytes: usize) -> Input<u8, u32> {
     Input {
         source,
         sequence,
@@ -21,7 +15,7 @@ fn packet(source: u8, sequence: u32, timestamp: u32, at: Instant, bytes: usize) 
     }
 }
 
-fn time(t0: Instant, ms: u64) -> Instant {
+fn time(t0: Duration, ms: u64) -> Duration {
     t0.checked_add(Duration::from_millis(ms)).unwrap()
 }
 
@@ -29,14 +23,14 @@ fn limits(reorder: u32, packets: usize, bytes: usize) -> Limits {
     Limits::new(Duration::from_millis(10), reorder, packets, bytes).unwrap()
 }
 
-fn queued(buffer: &mut TestBuffer, at: Instant, sequence: u32) {
+fn queued(buffer: &mut TestBuffer, at: Duration, sequence: u32) {
     assert!(matches!(
         buffer.push(at, packet(1, sequence, sequence, at, 4)),
         Push::Queued
     ));
 }
 
-fn take(buffer: &mut TestBuffer, at: Instant) -> (u64, Option<u64>) {
+fn take(buffer: &mut TestBuffer, at: Duration) -> (u64, Option<u64>) {
     match buffer.poll(at).unwrap().unwrap() {
         Output::Packet {
             sequence,
@@ -52,7 +46,7 @@ fn take(buffer: &mut TestBuffer, at: Instant) -> (u64, Option<u64>) {
 
 #[test]
 fn reorders_before_deadline_and_drops_duplicates_without_restarting_wait() {
-    let t0 = origin();
+    let t0 = ORIGIN;
     let mut b = Buffer::new(1, limits(64, 4, 32));
     queued(&mut b, t0, 100);
     assert_eq!(b.deadline(), Some(t0));
@@ -80,7 +74,7 @@ fn reorders_before_deadline_and_drops_duplicates_without_restarting_wait() {
 
 #[test]
 fn clock_alone_settles_gaps_and_late_input_cannot_reopen_them() {
-    let t0 = origin();
+    let t0 = ORIGIN;
     let mut b = Buffer::new(1, limits(64, 4, 32));
     queued(&mut b, t0, 100);
     take(&mut b, t0);
@@ -118,7 +112,7 @@ fn clock_alone_settles_gaps_and_late_input_cannot_reopen_them() {
 
 #[test]
 fn wrap_keeps_source_order_without_forcing_timestamp_order() {
-    let now = origin();
+    let now = ORIGIN;
     let mut b = Buffer::new(1, limits(64, 4, 32));
     let base = u64::from(u32::MAX);
     assert!(matches!(
@@ -152,7 +146,7 @@ fn wrap_keeps_source_order_without_forcing_timestamp_order() {
 
 #[test]
 fn capacity_and_outer_budget_allow_at_most_one_nearer_replacement() {
-    let now = origin();
+    let now = ORIGIN;
     let mut b = Buffer::new(1, limits(64, 2, 10));
     queued(&mut b, now, 200);
     take(&mut b, now);
@@ -208,7 +202,7 @@ fn capacity_and_outer_budget_allow_at_most_one_nearer_replacement() {
 
 #[test]
 fn distant_gaps_take_one_event_and_source_replacement_fences_old_input() {
-    let now = origin();
+    let now = ORIGIN;
     let mut b = Buffer::new(1, limits(3, 4, 32));
     queued(&mut b, now, 200);
     take(&mut b, now);

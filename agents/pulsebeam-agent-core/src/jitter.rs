@@ -9,6 +9,24 @@ use std::{
 
 use pulsebeam_core::rtp_serial::{ExtensionError, extend_u32};
 
+/// Monotonic coordinates supplied by the packet's host. Wasm uses elapsed
+/// durations; hosts with native receive timestamps can keep their instants.
+pub trait ArrivalTime: Copy + Ord {
+    fn deadline_after(self, delay: Duration) -> Option<Self>;
+}
+
+impl ArrivalTime for Duration {
+    fn deadline_after(self, delay: Duration) -> Option<Self> {
+        self.checked_add(delay)
+    }
+}
+
+impl ArrivalTime for Instant {
+    fn deadline_after(self, delay: Duration) -> Option<Self> {
+        self.checked_add(delay)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     delay: Duration,
@@ -57,11 +75,11 @@ impl Usage {
 }
 
 #[derive(Debug)]
-pub struct Input<S, P> {
+pub struct Input<S, P, T = Duration> {
     pub source: S,
     pub sequence: u32,
     pub timestamp: u32,
-    pub arrived_at: Instant,
+    pub arrived_at: T,
     /// Retained variable-size storage, including the payload and extensions.
     /// The packet count independently bounds fixed-size entries.
     pub retained_bytes: NonZeroUsize,
@@ -79,12 +97,12 @@ pub enum Rejected {
 }
 
 #[derive(Debug)]
-pub enum Push<S, P> {
+pub enum Push<S, P, T = Duration> {
     Queued,
     /// The new packet took the place of one farther from the drain frontier.
-    Evicted(Input<S, P>),
+    Evicted(Input<S, P, T>),
     Rejected {
-        input: Input<S, P>,
+        input: Input<S, P, T>,
         reason: Rejected,
     },
 }
@@ -98,9 +116,9 @@ pub enum GapReason {
 }
 
 #[derive(Debug)]
-pub enum Output<S, P> {
+pub enum Output<S, P, T = Duration> {
     Packet {
-        input: Input<S, P>,
+        input: Input<S, P, T>,
         sequence: u64,
         /// Unknown if extension would be ambiguous or before the local origin.
         /// This is media time, never a capture or wall-clock estimate.
@@ -115,27 +133,27 @@ pub enum Output<S, P> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClockWentBackwards;
 
-struct Entry<S, P> {
-    expiry: Instant,
-    input: Input<S, P>,
+struct Entry<S, P, T> {
+    expiry: T,
+    input: Input<S, P, T>,
 }
 
 /// Bounded storage and work per insert or drain. The first packet establishes
 /// the sequence origin. A gap needs evidence from a later packet; silence
 /// without such evidence does not create an invented loss or deadline.
-pub struct Buffer<S, P> {
+pub struct Buffer<S, P, T = Duration> {
     source: S,
     limits: Limits,
-    queue: BTreeMap<u64, Entry<S, P>>,
-    expiries: BTreeSet<(Instant, u64)>,
+    queue: BTreeMap<u64, Entry<S, P, T>>,
+    expiries: BTreeSet<(T, u64)>,
     bytes: usize,
     next: Option<u64>,
     exhausted: bool,
-    clock: Option<Instant>,
+    clock: Option<T>,
     timestamp: Option<u64>,
 }
 
-impl<S: Eq, P> Buffer<S, P> {
+impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
     pub fn new(source: S, limits: Limits) -> Self {
         Self {
             source,
@@ -170,7 +188,7 @@ impl<S: Eq, P> Buffer<S, P> {
         retired
     }
 
-    pub fn push(&mut self, now: Instant, input: Input<S, P>) -> Push<S, P> {
+    pub fn push(&mut self, now: T, input: Input<S, P, T>) -> Push<S, P, T> {
         self.push_with_headroom(
             now,
             input,
@@ -186,10 +204,10 @@ impl<S: Eq, P> Buffer<S, P> {
     /// If necessary, replace at most one farther packet; never scan the queue.
     pub fn push_with_headroom(
         &mut self,
-        now: Instant,
-        input: Input<S, P>,
+        now: T,
+        input: Input<S, P, T>,
         outer: Usage,
-    ) -> Push<S, P> {
+    ) -> Push<S, P, T> {
         let (sequence, expiry) = match self.classify(now, &input) {
             Ok(position) => position,
             Err(reason) => return Push::Rejected { input, reason },
@@ -227,7 +245,7 @@ impl<S: Eq, P> Buffer<S, P> {
         displaced.map_or(Push::Queued, Push::Evicted)
     }
 
-    fn classify(&mut self, now: Instant, input: &Input<S, P>) -> Result<(u64, Instant), Rejected> {
+    fn classify(&mut self, now: T, input: &Input<S, P, T>) -> Result<(u64, T), Rejected> {
         if self.source != input.source {
             return Err(Rejected::Retired);
         }
@@ -257,13 +275,13 @@ impl<S: Eq, P> Buffer<S, P> {
         }
         let expiry = input
             .arrived_at
-            .checked_add(self.limits.delay)
+            .deadline_after(self.limits.delay)
             .ok_or(Rejected::Clock)?;
         Ok((sequence, expiry))
     }
 
     /// Next time a drain can produce output, or none when blocked on input.
-    pub fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<T> {
         let clock = self.clock?;
         let next = self.next?;
         if self.queue.contains_key(&next) || self.distance_exceeded(next) {
@@ -274,7 +292,7 @@ impl<S: Eq, P> Buffer<S, P> {
 
     /// Return at most one ordered packet or gap. Call repeatedly within the
     /// caller's work budget until no event is ready.
-    pub fn poll(&mut self, now: Instant) -> Result<Option<Output<S, P>>, ClockWentBackwards> {
+    pub fn poll(&mut self, now: T) -> Result<Option<Output<S, P, T>>, ClockWentBackwards> {
         self.advance_clock(now)?;
         let Some(next) = self.next else {
             return Ok(None);
@@ -305,7 +323,7 @@ impl<S: Eq, P> Buffer<S, P> {
         Ok(None)
     }
 
-    fn advance_clock(&mut self, now: Instant) -> Result<(), ClockWentBackwards> {
+    fn advance_clock(&mut self, now: T) -> Result<(), ClockWentBackwards> {
         if self.clock.is_some_and(|last| now < last) {
             return Err(ClockWentBackwards);
         }
@@ -313,7 +331,7 @@ impl<S: Eq, P> Buffer<S, P> {
         Ok(())
     }
 
-    fn pending_gap(&self, now: Instant) -> Option<(Range<u64>, GapReason)> {
+    fn pending_gap(&self, now: T) -> Option<(Range<u64>, GapReason)> {
         let next = self.next?;
         let (&first, _) = self.queue.first_key_value()?;
         if next >= first {
@@ -335,7 +353,7 @@ impl<S: Eq, P> Buffer<S, P> {
             .is_some_and(|(&last, _)| last.saturating_sub(next) > u64::from(self.limits.reorder))
     }
 
-    fn remove(&mut self, sequence: u64) -> Option<Entry<S, P>> {
+    fn remove(&mut self, sequence: u64) -> Option<Entry<S, P, T>> {
         let entry = self.queue.remove(&sequence)?;
         self.bytes = self.bytes.saturating_sub(entry.input.retained_bytes.get());
         self.expiries.remove(&(entry.expiry, sequence));

@@ -2930,7 +2930,7 @@
           "FILE:@@//Cargo.lock 6e70d66aa5c51545fe64ac09e160fdda872afd87d9dfd283c7cfa2a42b9faac9",
           "FILE:@@//Cargo.toml 02157065efed75ac9c260dc1f681fdae75e2263e67d11c02cd527030f4425bbc",
           "FILE:@@//crates/pulsebeam/Cargo.toml 50df1ef24abe5612cca0cfb61dd972906a8e99c0d781ebd394472411a145a450",
-          "FILE:@@//agents/pulsebeam-agent-quic/Cargo.toml de8f8e2fa745fbf8963263806c6692212e927f7c8cca553f6d916926823a0fbf",
+          "FILE:@@//agents/pulsebeam-agent-quic/Cargo.toml 6e1398102032d9202e44959527913c40aae71e3e3c685ee20656fc194ec0012f",
           "FILE:@@//agents/pulsebeam-agent-core/Cargo.toml 7856dce38e1dcde19cfb52615065c80206a5c801de7bb3b86bec6e205ff3d7a7",
           "FILE:@@//crates/pulsebeam-core/Cargo.toml 2b9fd4a320ab1acda3c6702c93076c10519bbe815f84bd5d7be3caf04e2e779b",
           "FILE:@@//crates/pulsebeam-auth/Cargo.toml dc2bde6dcdc2c6aba8ce436eeb709f7bca370e72aade1b4b3d601ebe01bacc45",

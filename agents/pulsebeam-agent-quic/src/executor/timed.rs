@@ -104,7 +104,7 @@ pub struct Stats {
 pub(super) struct Track {
     binding: Binding,
     policy: Policy,
-    jitter: jitter::Buffer<Binding, ReceivedPacket>,
+    jitter: jitter::Buffer<Binding, ReceivedPacket, Instant>,
     units: Depacketizer<Binding>,
     recovery: Option<VideoRecovery<Binding>>,
     refresh_at: Option<Instant>,

@@ -527,7 +527,7 @@ fn producer_repacketizes_encoder_authored_spatial_references() {
 }
 
 #[cfg(test)]
-type Jitter = Buffer<u64, Packet<'static>>;
+type Jitter = Buffer<u64, Packet<'static>, Instant>;
 
 #[cfg(test)]
 fn drain(buffer: &mut Jitter, now: Instant, delivered: &mut Vec<Packet<'static>>) -> usize {

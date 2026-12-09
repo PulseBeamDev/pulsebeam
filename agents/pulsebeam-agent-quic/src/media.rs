@@ -9,7 +9,7 @@ use pulsebeam_core::{
 
 pub mod av1;
 pub mod descriptor;
-pub mod jitter;
+pub use pulsebeam_agent_core::jitter;
 pub mod units;
 pub mod vp8;
 pub mod vp9;
