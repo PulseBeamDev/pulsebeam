@@ -1,6 +1,11 @@
 //! Drive a Lite connection on the host's existing nonblocking UDP socket.
 //! The host owns the socket lifetime, wakeups, and local media authority.
 
+#[cfg(target_os = "linux")]
+mod host;
+#[cfg(target_os = "linux")]
+pub use host::{bind_candidates, bind_host};
+
 use std::{io, time::Instant};
 
 use pulsebeam_rtc::{
@@ -113,6 +118,19 @@ fn send(socket: &mut UdpSocket, transmit: Transmit) -> Result<bool, Error> {
         socket.supports_ect0() && ecn == Some(EcnCodepoint::Ect0),
     );
     match report.stop {
+        // One unreachable tuple must not end ICE while other pairs can work.
+        Some(stop) if stop.is_path_mtu_error() => Ok(false),
+        Some(SendStop::Error(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkDown
+                    | io::ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            Ok(false)
+        }
         Some(SendStop::Error(error)) => Err(error.into()),
         _ => Ok(report.accepted == 1),
     }

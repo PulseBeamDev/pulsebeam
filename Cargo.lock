@@ -4085,6 +4085,7 @@ dependencies = [
 name = "pulsebeam-agent-lite"
 version = "0.3.2"
 dependencies = [
+ "nix 0.31.3",
  "pulsebeam-agent-core",
  "pulsebeam-core",
  "pulsebeam-proto",

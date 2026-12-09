@@ -26,7 +26,10 @@ rust_library(
         "//crates/pulsebeam-rtc",
         "//crates/pulsebeam-udp",
         "@crates//:thiserror",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:nix"],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(

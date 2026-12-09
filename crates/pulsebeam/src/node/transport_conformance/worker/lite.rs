@@ -245,18 +245,26 @@ impl Peer {
         replay: bool,
         successor: Option<(&Session, SuccessorProof)>,
     ) -> Result<Box<Self>> {
-        let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-            (Ipv4Addr::LOCALHOST, 0).into(),
-        ))
-        .await?
-        .activate()?;
+        #[cfg(target_os = "linux")]
+        let (socket, candidates) = udp::bind_candidates(vec![
+            Ipv4Addr::LOCALHOST.into(),
+            std::net::Ipv6Addr::LOCALHOST.into(),
+        ])
+        .await?;
+        #[cfg(not(target_os = "linux"))]
+        let (socket, candidates) = {
+            let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
+                (Ipv4Addr::LOCALHOST, 0).into(),
+            ))
+            .await?
+            .activate()?;
+            let candidates = vec![socket.local_addr()];
+            (socket, candidates)
+        };
         let mut seed = [0; 32];
         pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
-        let (attempt, association) = ClientAttempt::prepare(
-            vec![socket.local_addr()],
-            Default::default(),
-            ConnectionEntropy::new(seed),
-        )?;
+        let (attempt, association) =
+            ClientAttempt::prepare(candidates, Default::default(), ConnectionEntropy::new(seed))?;
         let mut rtp = crate::control::rtp::capabilities();
         rtp.codecs.retain(|codec| {
             codec
