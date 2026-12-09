@@ -197,7 +197,7 @@ pub(crate) fn receiver(
     spec: &wire::ResourceSpec,
     source: &Track,
     track: &wire::Track,
-    capabilities: Option<&wire::RtpCapabilities>,
+    rtp: Option<super::rtp::Admission<'_>>,
     data_v1_offer: Option<&wire::DataV1ReceiverOffer>,
 ) -> Result<(ReceiveTransport, ReceiverPolicy), wire::FailureCode> {
     let Some(wire::resource_spec::Declaration::Subscription(subscription)) = &spec.declaration
@@ -265,7 +265,7 @@ pub(crate) fn receiver(
                 }
                 _ => return Err(wire::FailureCode::Incompatible),
             };
-            let binding = compile_quic_rtp(parameters, kind, capabilities)?;
+            let binding = compile_quic_rtp(parameters, kind, rtp.map(|rtp| rtp.capabilities))?;
             if !format.is_some_and(|format| {
                 wire::validation::formats_equivalent(format, binding.format())
             }) {
@@ -277,11 +277,9 @@ pub(crate) fn receiver(
             Some(wire::track::Kind::Audio(_) | wire::track::Kind::Video(_)),
             Some(wire::track_binding::Transport::Rtp(_)),
         ) => {
-            let capabilities = capabilities.ok_or(wire::FailureCode::Unsupported)?;
+            let rtp = rtp.ok_or(wire::FailureCode::Unsupported)?;
             Ok(ReceiveTransport::Rtp(Box::new(policy::receiver(
-                spec,
-                source,
-                capabilities,
+                spec, source, rtp,
             )?)))
         }
         _ => Err(wire::FailureCode::Incompatible),
@@ -460,13 +458,14 @@ fn compile_quic_rtp<'a>(
 
 pub(crate) fn publication(
     spec: &wire::ResourceSpec,
-    capabilities: Option<&wire::RtpCapabilities>,
+    rtp: Option<super::rtp::Admission<'_>>,
 ) -> Result<Option<(Publication, usize)>, wire::FailureCode> {
     let Some(wire::resource_spec::Declaration::Publication(declaration)) = &spec.declaration else {
         return Ok(None);
     };
     let enabled = enabled(spec);
-    if let Some(plan) = quic_rtp_publication(declaration, capabilities, enabled)? {
+    if let Some(plan) = quic_rtp_publication(declaration, rtp.map(|rtp| rtp.capabilities), enabled)?
+    {
         let plan = Publication::QuicRtp(Box::new(plan));
         let bytes = plan.execution_bytes(spec.encoded_len());
         return Ok(Some((plan, bytes)));
@@ -497,8 +496,8 @@ pub(crate) fn publication(
             }))
         }
         _ => {
-            let capabilities = capabilities.ok_or(wire::FailureCode::Unsupported)?;
-            let (track_id, kind, binding) = policy::publication(spec, capabilities)?;
+            let rtp = rtp.ok_or(wire::FailureCode::Unsupported)?;
+            let (track_id, kind, binding) = policy::publication(spec, rtp)?;
             let kind = match kind {
                 wire::TrackKind::Audio => TrackKind::Audio,
                 wire::TrackKind::Video => TrackKind::Video,

@@ -8,6 +8,7 @@ use wire::{control_intent::Action, control_result::Outcome, resource_spec::Decla
 // its connection can still deliver a delayed datagram.
 pub(super) struct ControlEntry {
     intent: wire::ControlIntent,
+    instance: Option<wire::LiteRtpInstance>,
     binding: Option<NonZeroU64>,
     consumed: bool,
     version: u64,
@@ -15,8 +16,10 @@ pub(super) struct ControlEntry {
 }
 
 impl ControlEntry {
-    fn bytes(intent: &wire::ControlIntent) -> usize {
-        std::mem::size_of::<Self>() + 2 * std::mem::size_of::<u64>() + intent.encoded_len()
+    fn bytes(intent: &wire::ControlIntent, instance: Option<&wire::LiteRtpInstance>) -> usize {
+        std::mem::size_of::<(Self, u64, u64)>()
+            .saturating_add(intent.encoded_len())
+            .saturating_add(instance.map_or(0, prost::Message::encoded_len))
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -57,16 +60,10 @@ impl NativeSession {
     /// and return the spec with its binding ID. The existing command path installs it.
     /// Ignore revision errors for stale or changed replays. Capacity errors are
     /// connection-fatal: forgetting history would permit reuse.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "StateProtocolHandler Lite carrier cutover follows this slice"
-        )
-    )]
     pub(crate) fn apply_control_intent(
         &mut self,
         intent: wire::ControlIntent,
+        instance: Option<wire::LiteRtpInstance>,
         unix_now: u64,
         resolve: impl FnOnce(
             &wire::ControlIntent,
@@ -79,7 +76,9 @@ impl NativeSession {
             return Err(InputError::Revision);
         }
         if let Some(entry) = self.control_intents.get(&resource) {
-            if revision < entry.revision() || revision == entry.revision() && entry.intent != intent
+            if revision < entry.revision()
+                || revision == entry.revision()
+                    && (entry.intent != intent || entry.instance != instance)
             {
                 return Err(InputError::Revision);
             }
@@ -100,10 +99,12 @@ impl NativeSession {
         let consumed =
             current.is_some_and(|entry| entry.consumed) || owned.is_some_and(|owned| owned.retired);
         let binding = current.and_then(|entry| entry.binding);
-        let replace = current.map_or(0, |entry| ControlEntry::bytes(&entry.intent));
+        let replace = current.map_or(0, |entry| {
+            ControlEntry::bytes(&entry.intent, entry.instance.as_ref())
+        });
         let retire = matches!(intent.action, Some(Action::Retire(_)));
         let cutoff = retire && owned.is_some_and(|owned| !owned.retired);
-        self.charge(replace, ControlEntry::bytes(&intent))
+        self.charge(replace, ControlEntry::bytes(&intent, instance.as_ref()))
             .map_err(|_| InputError::Capacity)?;
         // Even rejected new values fence pending work on the preceding revision.
         // Resolution itself must not install media; only the execution path does.
@@ -128,6 +129,7 @@ impl NativeSession {
             resource,
             ControlEntry {
                 intent,
+                instance,
                 binding,
                 consumed: consumed || retire,
                 version,
@@ -158,6 +160,32 @@ impl NativeSession {
         }
         self.collect(&key);
         Ok((command, self.control_result(resource, unix_now)))
+    }
+
+    pub(crate) fn control_media_instance(&self, resource: u64) -> Option<wire::LiteRtpInstance> {
+        use wire::{publication_spec::Kind, track_binding::Transport};
+        let row = self.rows.get(&Key::Owned(resource))?.owned.as_ref()?;
+        let binding = match row.declaration.declaration.as_ref()? {
+            Declaration::Publication(publication) => match publication.kind.as_ref()? {
+                Kind::Audio(audio) => audio.binding.as_ref()?,
+                Kind::Video(video) => video.binding.as_ref()?,
+                Kind::Data(_) => return None,
+            },
+            Declaration::Subscription(subscription) => subscription.binding.as_ref()?,
+            _ => return None,
+        };
+        let Transport::Rtp(parameters) = binding.transport.as_ref()? else {
+            return None;
+        };
+        let [encoding] = parameters.encodings.as_slice() else {
+            return None;
+        };
+        Some(wire::LiteRtpInstance {
+            mid: parameters.mid.clone(),
+            primary: encoding.ssrc?,
+            repair: encoding.rtx_ssrc,
+            cname: parameters.rtcp.as_ref()?.cname.clone(),
+        })
     }
 
     /// Materialize only the latest observation for this exact resource. The

@@ -297,8 +297,19 @@ enum AdmissionAction {
     Create(Box<OwnedCreateCommand>),
 }
 
+pub(crate) enum OwnedRtcCreate {
+    Sdp(CreateParticipant),
+    Lite(ParticipantState, Box<pulsebeam_proto::native_lite::Create>),
+}
+
+impl From<CreateParticipant> for OwnedRtcCreate {
+    fn from(value: CreateParticipant) -> Self {
+        Self::Sdp(value)
+    }
+}
+
 struct OwnedCreateCommand {
-    message: CreateParticipant,
+    message: OwnedRtcCreate,
     attempt: OwnershipAttempt,
     reply: OwnedReply,
 }
@@ -326,7 +337,7 @@ impl AdmissionCommand {
     }
 
     pub(crate) fn create_http(
-        message: CreateParticipant,
+        message: impl Into<OwnedRtcCreate>,
         key: uuid::Uuid,
         location: axum::http::HeaderValue,
         binding: ownership::RequestBinding,
@@ -345,7 +356,7 @@ impl AdmissionCommand {
     }
 
     pub(crate) fn create(
-        message: CreateParticipant,
+        message: impl Into<OwnedRtcCreate>,
         proof: ownership::Proof,
         sequence: std::num::NonZeroU64,
         location: axum::http::HeaderValue,
@@ -354,7 +365,7 @@ impl AdmissionCommand {
         reply: OwnedReply,
     ) -> Self {
         Self(AdmissionAction::Create(Box::new(OwnedCreateCommand {
-            message,
+            message: message.into(),
             attempt: OwnershipAttempt {
                 proof,
                 sequence,
@@ -513,10 +524,16 @@ struct PendingMaterialization {
     profile: SignalingProtocol,
     transport: crate::route::NodeTransportAddress,
     scope: crate::entity::ConnectionScope,
-    answer: String,
+    answer: StagedAnswer,
     whep_bindings: super::sdp::MediaTracks<(ProjectRoomKey, crate::entity::PublicationKey)>,
     owned: Option<OwnedMaterialization>,
     bootstrap_deadline: Option<Instant>,
+}
+
+enum StagedAnswer {
+    Sdp(String),
+    Lite(Box<pulsebeam_proto::native_lite::Bootstrap>),
+    Quic,
 }
 
 struct OwnedMaterialization {
@@ -572,6 +589,15 @@ impl RtcAdmissionProjection<'_> {
         &'a self,
         pending: &'a PendingMaterialization,
     ) -> Result<creation::PreparedCreation<'a>, OwnedAdmissionError> {
+        let answer = match &pending.answer {
+            StagedAnswer::Sdp(answer) => answer,
+            StagedAnswer::Lite(bootstrap) => {
+                return creation::CreationResponse::lite(self.location, bootstrap)
+                    .validate()
+                    .map_err(OwnedAdmissionError::Image);
+            }
+            StagedAnswer::Quic => return Err(ControllerError::ServiceUnavailable.into()),
+        };
         let response = if pending.profile == SignalingProtocol::State {
             let Some(capabilities) = self.capabilities else {
                 pulsebeam_runtime::fatal!("prepared native creation lost protocol capabilities");
@@ -584,10 +610,10 @@ impl RtcAdmissionProjection<'_> {
                 &lease.authority,
                 pending.connection_id(),
                 capabilities,
-                &pending.answer,
+                answer,
             )
         } else {
-            creation::CreationResponse::sdp(self.location, &pending.answer)
+            creation::CreationResponse::sdp(self.location, answer)
         };
         response.validate().map_err(OwnedAdmissionError::Image)
     }
@@ -1480,7 +1506,7 @@ impl ControllerActor {
 
     fn submit_owned_create(
         &mut self,
-        message: CreateParticipant,
+        message: impl Into<OwnedRtcCreate>,
         attempt: OwnershipAttempt,
         reply: OwnedReply,
         wall_now: SystemTime,
@@ -1525,7 +1551,7 @@ impl ControllerActor {
 
     fn begin_owned_create(
         &mut self,
-        message: CreateParticipant,
+        message: impl Into<OwnedRtcCreate>,
         attempt: OwnershipAttempt,
         wall_now: SystemTime,
     ) -> Result<OwnedPreparation, OwnedAdmissionError> {
@@ -1536,7 +1562,16 @@ impl ControllerActor {
             successor_receipt,
             location,
         } = attempt;
-        let CreateParticipant { mut state, offer } = message;
+        enum Bootstrap {
+            Sdp(pulsebeam_rtc::ValidatedOffer),
+            Lite(Box<pulsebeam_proto::native_lite::Create>),
+        }
+        let (mut state, bootstrap) = match message.into() {
+            OwnedRtcCreate::Sdp(CreateParticipant { state, offer }) => {
+                (state, Bootstrap::Sdp(offer))
+            }
+            OwnedRtcCreate::Lite(state, request) => (state, Bootstrap::Lite(request)),
+        };
         let location = match state
             .authorization
             .as_ref()
@@ -1580,7 +1615,10 @@ impl ControllerActor {
             state,
             attempt,
             wall_now,
-            |actor, state| actor.begin_create_participant(state, offer),
+            |actor, state| match bootstrap {
+                Bootstrap::Sdp(offer) => actor.begin_create_participant(state, offer),
+                Bootstrap::Lite(request) => actor.begin_lite_participant(state, *request),
+            },
             &project,
         )
     }
@@ -4254,7 +4292,60 @@ impl ControllerActor {
                             _ => ControllerError::ServiceUnavailable,
                         })?;
                 }
-                Ok((rtc.into(), answer, resources))
+                Ok((rtc.into(), StagedAnswer::Sdp(answer), resources))
+            },
+        )
+    }
+
+    fn begin_lite_participant(
+        &mut self,
+        state: ParticipantState,
+        request: pulsebeam_proto::native_lite::Create,
+    ) -> Result<PendingMaterialization, ControllerError> {
+        let lease = state
+            .authorization
+            .as_ref()
+            .ok_or(ControllerError::AuthorizationRejected)?;
+        let room = state
+            .room_id
+            .ok_or(ControllerError::AuthorizationRejected)?;
+        if room.as_str() != request.room
+            || !lease.matches_participant(Some(room), state.participant_id)
+            || !lease.allows_current_room()
+            || state.profile != SignalingProtocol::State
+            || !matches!(state.selection, super::sdp::Selection::Native)
+        {
+            return Err(ControllerError::AuthorizationRejected);
+        }
+        lease
+            .native_expiry()
+            .map_err(|_| ControllerError::AuthorizationRejected)?;
+        let scope = Self::admission_room(room, Some(lease))?.into();
+        let (profiles, capabilities) = super::rtp::lite::select(&request.capabilities)
+            .map_err(|_| NegotiatorError::InvalidResources)?;
+        let media = super::rtp::lite::media_capabilities(&profiles);
+        self.stage_rtc(
+            state,
+            scope,
+            Default::default(),
+            Some(media),
+            |actor, state, _, creds, at| {
+                let (rtc, association, control, resources) =
+                    actor
+                        .negotiator
+                        .answer_lite(request.association, creds, at, capabilities)?;
+                let answer = pulsebeam_proto::native_lite::Bootstrap {
+                    room_id: room.as_str().to_owned(),
+                    participant_id: state.participant_id.as_str().to_owned(),
+                    connection_id: state.connection_id.to_string(),
+                    association,
+                    control,
+                    profiles,
+                };
+                answer
+                    .validate()
+                    .map_err(|_| NegotiatorError::InvalidResources)?;
+                Ok((rtc, StagedAnswer::Lite(Box::new(answer)), resources))
             },
         )
     }
@@ -4274,7 +4365,7 @@ impl ControllerActor {
         ) -> Result<
             (
                 crate::participant::EndpointRtc,
-                String,
+                StagedAnswer,
                 super::negotiator::NegotiatedResources,
             ),
             ControllerError,
@@ -4334,6 +4425,14 @@ impl ControllerActor {
                     self.core.release_transport(address, now);
                     return Err(ControllerError::AuthorizationRejected);
                 }
+            }
+            let Ok(compiler) = rtc.connection.rtp_binding_compiler() else {
+                self.core.release_transport(address, now);
+                return Err(ControllerError::ServiceUnavailable);
+            };
+            native.attach_rtp_compiler(compiler);
+            if let StagedAnswer::Lite(bootstrap) = &answer {
+                native.use_lite(bootstrap.profiles.clone());
             }
             Some(native)
         } else {
@@ -4507,7 +4606,10 @@ impl ControllerActor {
                 self.publish_track_lifecycle(outcome);
             }
         }
-        Ok(pending.answer)
+        Ok(match pending.answer {
+            StagedAnswer::Sdp(answer) => answer,
+            StagedAnswer::Lite(_) | StagedAnswer::Quic => String::new(),
+        })
     }
 
     #[allow(
@@ -6347,7 +6449,7 @@ mod replacement_tests {
                     profile: SignalingProtocol::Whip,
                     transport,
                     scope: ProjectRoomKey::fixture(room_id).into(),
-                    answer: "answer".to_owned(),
+                    answer: StagedAnswer::Sdp("answer".to_owned()),
                     whep_bindings: Default::default(),
                     owned: None,
                     bootstrap_deadline: None,
@@ -6830,7 +6932,7 @@ mod replacement_tests {
                     room,
                 }
                 .into(),
-                answer: "late answer".to_owned(),
+                answer: StagedAnswer::Sdp("late answer".to_owned()),
                 whep_bindings: Default::default(),
                 bootstrap_deadline: None,
                 owned: Some(OwnedMaterialization {
@@ -7412,7 +7514,10 @@ mod replacement_tests {
             let http_ticket = pending.owned.as_ref().unwrap().ticket.clone();
             let http_participant = pending.participant;
             let http_connection = pending.connection_id();
-            let expected_answer = pending.answer.clone();
+            let StagedAnswer::Sdp(expected_answer) = &pending.answer else {
+                panic!("expected an SDP answer");
+            };
+            let expected_answer = expected_answer.clone();
             assert_eq!(pending.profile, SignalingProtocol::State);
             assert!(pending.authorization.is_some());
             assert!(pending.native.is_some());
@@ -9244,7 +9349,7 @@ mod replacement_tests {
             profile: SignalingProtocol::State,
             transport,
             scope: ProjectRoomKey::fixture(room_id).into(),
-            answer: "native-answer".to_owned(),
+            answer: StagedAnswer::Sdp("native-answer".to_owned()),
             whep_bindings: Default::default(),
             owned: None,
             bootstrap_deadline: None,

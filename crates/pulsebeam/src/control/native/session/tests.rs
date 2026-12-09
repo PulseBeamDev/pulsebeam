@@ -702,7 +702,12 @@ fn quic_opus_preparation_checks_capabilities_and_receiver_source_format() {
         Err(wire::FailureCode::Unsupported)
     ));
     assert!(matches!(
-        prepare(&spec, Some(&wire::RtpCapabilities::default())),
+        prepare(
+            &spec,
+            Some(crate::control::rtp::Admission::fixture(
+                &wire::RtpCapabilities::default()
+            ))
+        ),
         Err(wire::FailureCode::Incompatible)
     ));
     let capabilities = wire::RtpCapabilities {
@@ -712,8 +717,11 @@ fn quic_opus_preparation_checks_capabilities_and_receiver_source_format() {
         }],
         ..Default::default()
     };
-    let Some((Publication::QuicRtp(plan), bytes)) = prepare(&spec, Some(&capabilities)).unwrap()
-    else {
+    let Some((Publication::QuicRtp(plan), bytes)) = prepare(
+        &spec,
+        Some(crate::control::rtp::Admission::fixture(&capabilities)),
+    )
+    .unwrap() else {
         panic!("QUIC RTP preparation")
     };
     assert_eq!(plan.track_id.as_str(), "voice");
@@ -760,9 +768,14 @@ fn quic_opus_preparation_checks_capabilities_and_receiver_source_format() {
         receiver(&spec, &source, &track, None, None),
         Err(wire::FailureCode::Unsupported)
     ));
-    let (ReceiveTransport::QuicRtp(prepared), _) =
-        receiver(&spec, &source, &track, Some(&capabilities), None).unwrap()
-    else {
+    let (ReceiveTransport::QuicRtp(prepared), _) = receiver(
+        &spec,
+        &source,
+        &track,
+        Some(crate::control::rtp::Admission::fixture(&capabilities)),
+        None,
+    )
+    .unwrap() else {
         panic!("QUIC RTP receiver preparation")
     };
     assert_eq!(*prepared, parameters);
@@ -771,7 +784,13 @@ fn quic_opus_preparation_checks_capabilities_and_receiver_source_format() {
         ..audio
     });
     assert!(matches!(
-        receiver(&spec, &incompatible, &track, Some(&capabilities), None),
+        receiver(
+            &spec,
+            &incompatible,
+            &track,
+            Some(crate::control::rtp::Admission::fixture(&capabilities)),
+            None
+        ),
         Err(wire::FailureCode::Incompatible)
     ));
 }

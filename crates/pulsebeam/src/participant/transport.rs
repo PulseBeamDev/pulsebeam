@@ -933,6 +933,10 @@ impl RtcDriver {
         self.signaling.offer(output)
     }
 
+    pub(super) fn uses_lite_control(&self) -> bool {
+        self.lite_control.is_some()
+    }
+
     pub(super) fn lite_control_payload<'a>(&self, event: &'a Event) -> Option<&'a [u8]> {
         self.lite_control
             .as_ref()?

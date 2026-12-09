@@ -1,13 +1,10 @@
-use super::{
-    fabric_profile, failure_code, is_stock_av1, publication_binding, receiving_binding,
-    transport_capabilities,
-};
+use super::{Admission, fabric_profile, is_stock_av1, publication_binding, receiving_binding};
 use crate::entity::TrackId;
 use crate::media::{Mid, Rid};
 use crate::participant::policy::{ReceiverRtpConfiguration, VideoPolicy};
 use crate::track::Track;
 use pulsebeam_proto::state::{self as wire, resource_spec};
-use pulsebeam_rtc::{CompiledRtpBinding, MediaKind, RtpBindingCompiler};
+use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
 
 pub(crate) fn publication_declaration(
     spec: &wire::ResourceSpec,
@@ -32,12 +29,12 @@ pub(crate) fn publication_declaration(
 
 pub(crate) fn publication(
     spec: &wire::ResourceSpec,
-    capabilities: &wire::RtpCapabilities,
+    rtp: Admission<'_>,
 ) -> Result<(TrackId, wire::TrackKind, CompiledRtpBinding), wire::FailureCode> {
     let (label, kind, parameters) =
         publication_declaration(spec).ok_or(wire::FailureCode::Unsupported)?;
     let track_id = TrackId::new(label).map_err(|_| wire::FailureCode::InvalidConfiguration)?;
-    let binding = publication_binding(parameters, kind, capabilities)?;
+    let binding = publication_binding(parameters, kind, rtp.capabilities)?;
     // Layered RTC publication requires negotiated dependency metadata.
     let dependency_descriptor = parameters.header_extensions.iter().any(|extension| {
         extension.uri
@@ -68,14 +65,7 @@ pub(crate) fn publication(
     {
         return Err(wire::FailureCode::Unsupported);
     }
-    let compiler =
-        RtpBindingCompiler::new(transport_capabilities(capabilities).map_err(failure_code)?)
-            .map_err(failure_code)?;
-    Ok((
-        track_id,
-        kind,
-        compiler.compile(binding).map_err(failure_code)?,
-    ))
+    Ok((track_id, kind, rtp.compile(binding)?))
 }
 
 pub(crate) fn spatial_dd_mode(mode: Option<&str>) -> bool {
@@ -85,7 +75,7 @@ pub(crate) fn spatial_dd_mode(mode: Option<&str>) -> bool {
 pub(crate) fn receiver(
     spec: &wire::ResourceSpec,
     source: &Track,
-    capabilities: &wire::RtpCapabilities,
+    rtp: Admission<'_>,
 ) -> Result<ReceiverRtpConfiguration, wire::FailureCode> {
     let Some(resource_spec::Declaration::Subscription(subscription)) = &spec.declaration else {
         return Err(wire::FailureCode::InvalidConfiguration);
@@ -99,7 +89,7 @@ pub(crate) fn receiver(
     };
     let kind = wire::TrackKind::try_from(subscription.kind)
         .map_err(|_| wire::FailureCode::InvalidConfiguration)?;
-    let binding = receiving_binding(parameters, kind, capabilities)?;
+    let binding = receiving_binding(parameters, kind, rtp.capabilities)?;
     fabric_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
     let [encoding] = binding.encodings.as_slice() else {
         return Err(wire::FailureCode::InvalidConfiguration);
@@ -158,12 +148,9 @@ pub(crate) fn receiver(
     let mid = Mid::new(&binding.mid).map_err(|_| wire::FailureCode::Unsupported)?;
     let payload_type = binding.codec.payload_type.into();
     let kind = binding.kind;
-    let compiler =
-        RtpBindingCompiler::new(transport_capabilities(capabilities).map_err(failure_code)?)
-            .map_err(failure_code)?;
     Ok(ReceiverRtpConfiguration {
         require_answer_fid: !selected && binding.codec.parameters.name == "av1",
-        binding: compiler.compile(binding).map_err(failure_code)?,
+        binding: rtp.compile(binding)?,
         mid,
         rid,
         primary,
@@ -264,7 +251,7 @@ mod tests {
                     },
                 )),
             };
-            publication(&spec, &capabilities).map(|(_, _, binding)| binding)
+            publication(&spec, Admission::fixture(&capabilities)).map(|(_, _, binding)| binding)
         };
         assert_eq!(publish(1, false).unwrap().description().encodings.len(), 1);
         assert_eq!(publish(1, true).unwrap().description().encodings.len(), 1);

@@ -2773,12 +2773,14 @@ impl Connection {
                 return Err(OutputError::InvalidObservation);
             }
             let result = self.transport.poll_signaling();
-            match result {
-                SignalingWrite::Admitted(progress) if !handoff.progress(progress) => {
-                    return Err(OutputError::InvalidObservation);
+            if !self.transport.uses_lite_control() {
+                match result {
+                    SignalingWrite::Admitted(progress) if !handoff.progress(progress) => {
+                        return Err(OutputError::InvalidObservation);
+                    }
+                    SignalingWrite::Expired => return Err(OutputError::ProgressExpired),
+                    _ => {}
                 }
-                SignalingWrite::Expired => return Err(OutputError::ProgressExpired),
-                _ => {}
             }
             return Ok(result);
         }

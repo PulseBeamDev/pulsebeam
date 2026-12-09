@@ -110,6 +110,7 @@ pub(crate) enum Error {
 
 enum CreationBody<'a> {
     Native(NativeResponse<'a>),
+    Lite(&'a pulsebeam_proto::native_lite::Bootstrap),
     Quic(&'a pulsebeam_proto::native_quic::Bootstrap),
     Sdp(&'a str),
 }
@@ -140,6 +141,16 @@ impl<'a> CreationResponse<'a> {
                 capabilities,
                 answer,
             )),
+        }
+    }
+
+    pub(crate) fn lite(
+        location: &'a HeaderValue,
+        bootstrap: &'a pulsebeam_proto::native_lite::Bootstrap,
+    ) -> Self {
+        Self {
+            location,
+            body: CreationBody::Lite(bootstrap),
         }
     }
 
@@ -182,13 +193,18 @@ impl<'a> CreationResponse<'a> {
 
     fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
         writer.write_all(match &self.body {
-            CreationBody::Native(_) | CreationBody::Quic(_) => NATIVE_PREFIX,
+            CreationBody::Native(_) | CreationBody::Lite(_) | CreationBody::Quic(_) => {
+                NATIVE_PREFIX
+            }
             CreationBody::Sdp(_) => SDP_PREFIX,
         })?;
         writer.write_all(self.location.as_bytes())?;
         writer.write_all(SEPARATOR)?;
         match &self.body {
             CreationBody::Native(response) => {
+                serde_json::to_writer(writer, response).map_err(io::Error::other)
+            }
+            CreationBody::Lite(response) => {
                 serde_json::to_writer(writer, response).map_err(io::Error::other)
             }
             CreationBody::Quic(response) => {

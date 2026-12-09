@@ -1,10 +1,11 @@
 use crate::control::ufrag::IceCredentials;
 use crate::media::{Direction, MediaKind, Mid};
-use crate::participant::signaling::SignalingChannel;
+use crate::participant::{EndpointRtc, signaling::SignalingChannel};
+use pulsebeam_proto::native_lite::{AssociationRole, ControlBinding, UdpAssociation};
 use pulsebeam_rtc::{
     AcceptError, AcceptedConnection, ConnectionConfig, ConnectionEntropy, LocalCandidate,
     LocalIceCredentials, MediaSectionKind, OfferedMediaSection, RtcConnection, SdpOffer,
-    SessionInfo, ValidatedOffer,
+    SessionInfo, UdpRtpBootstrap, UdpRtpControl, UdpRtpParameters, UdpRtpRole, ValidatedOffer,
 };
 use pulsebeam_runtime::net::ReceiveTime;
 use pulsebeam_runtime::rand::RngCore;
@@ -266,6 +267,111 @@ impl Negotiator {
         let resources = Self::negotiated_resources(&accepted.session, local_ufrag)?;
         let answer = accepted.answer.as_str().to_owned();
         Ok((accepted, answer, resources))
+    }
+
+    pub(super) fn answer_lite(
+        &self,
+        offer: UdpAssociation,
+        creds: IceCredentials,
+        at: ReceiveTime,
+        capabilities: pulsebeam_rtc::RtpCapabilities,
+    ) -> Result<
+        (
+            EndpointRtc,
+            UdpAssociation,
+            ControlBinding,
+            NegotiatedResources,
+        ),
+        NegotiatorError,
+    > {
+        if offer.role() != AssociationRole::Client {
+            return Err(NegotiatorError::InvalidOffer("invalid Lite role".into()));
+        }
+        let (ufrag, password, fingerprint, candidates) = offer.into_parameters();
+        let peer = UdpRtpParameters {
+            ice: LocalIceCredentials::new(ufrag, password).map_err(|_| {
+                NegotiatorError::InvalidOffer("invalid Lite ICE credentials".into())
+            })?,
+            candidates,
+            fingerprint,
+        };
+        let local_credentials = LocalIceCredentials::new(creds.ufrag, creds.pass)
+            .map_err(NegotiatorError::Initialization)?;
+        let local_candidates = self
+            .candidates
+            .iter()
+            .filter_map(|candidate| match *candidate {
+                LocalCandidate::Udp(addr) => Some(addr),
+                LocalCandidate::TcpPassive(_) => None,
+            })
+            .collect();
+        let mut rng = pulsebeam_runtime::rand::os_rng();
+        let mut seed = [0; 32];
+        rng.fill_bytes(&mut seed);
+        let bootstrap = UdpRtpBootstrap::prepare(
+            local_candidates,
+            Some(local_credentials),
+            Default::default(),
+            ConnectionEntropy::new(seed),
+        )
+        .map_err(NegotiatorError::Initialization)?;
+        let local = bootstrap.parameters();
+        let local_ufrag = local.ice.ufrag().to_owned();
+        let answer = UdpAssociation::new(
+            AssociationRole::Edge,
+            local_ufrag.clone(),
+            local.ice.password().to_owned(),
+            local.fingerprint,
+            local.candidates.clone(),
+        )
+        .map_err(|_| NegotiatorError::InvalidResources)?;
+        let mut ssrcs = [0; 4];
+        let mut used = std::collections::BTreeSet::new();
+        for ssrc in &mut ssrcs {
+            *ssrc = (0..8)
+                .map(|_| rng.next_u32())
+                .find(|value| *value != 0 && used.insert(*value))
+                .ok_or(NegotiatorError::InvalidResources)?;
+        }
+        let [client_primary, client_repair, edge_primary, edge_repair] = ssrcs;
+        let control = ControlBinding {
+            client: [client_primary, client_repair],
+            edge: [edge_primary, edge_repair],
+            payload_type: super::rtp::lite::CONTROL_PT,
+            repair_payload_type: super::rtp::lite::CONTROL_RTX_PT,
+            mid_extension_id: super::rtp::lite::MID_EXTENSION_ID,
+        };
+        let connection = bootstrap
+            .connect_with_control(
+                peer,
+                UdpRtpRole::Edge,
+                capabilities,
+                UdpRtpControl {
+                    client: control.client,
+                    edge: control.edge,
+                    payload_type: control.payload_type,
+                    repair_payload_type: control.repair_payload_type,
+                    mid_extension_id: control.mid_extension_id,
+                },
+                at.monotonic.into(),
+            )
+            .map_err(|error| match error {
+                AcceptError::InvalidConfiguration => {
+                    NegotiatorError::InvalidOffer("invalid Lite association".into())
+                }
+                other => NegotiatorError::from_accept(other),
+            })?;
+        Ok((
+            connection.into(),
+            answer,
+            control,
+            NegotiatedResources {
+                media: Vec::new(),
+                local_ufrag,
+                signaling_channel: None,
+                native_handoff: None,
+            },
+        ))
     }
 
     fn negotiated_resources(

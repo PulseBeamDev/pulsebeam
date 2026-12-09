@@ -36,7 +36,7 @@ fn apply(
     binding: u64,
 ) -> Option<wire::ControlResult> {
     let (command, result) = model
-        .apply_control_intent(intent, NOW, |intent, attached| {
+        .apply_control_intent(intent, None, NOW, |intent, attached| {
             let Some(Action::Publication(value)) = &intent.action else {
                 panic!("publication fixture");
             };
@@ -60,7 +60,7 @@ fn reoffer(
     intent: wire::ControlIntent,
 ) -> (Option<ExecutionCommand>, Option<wire::ControlResult>) {
     model
-        .apply_control_intent(intent, NOW, |_, _| {
+        .apply_control_intent(intent, None, NOW, |_, _| {
             panic!("replay, retirement or consumed lifetime")
         })
         .unwrap()
@@ -124,10 +124,24 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
         present(1, 12, "first", false),
     ] {
         assert!(matches!(
-            model.apply_control_intent(rejected, NOW, |_, _| panic!("must not resolve")),
+            model.apply_control_intent(rejected, None, NOW, |_, _| panic!("must not resolve")),
             Err(InputError::Revision)
         ));
     }
+    assert!(matches!(
+        model.apply_control_intent(
+            a.clone(),
+            Some(wire::LiteRtpInstance {
+                mid: "changed".into(),
+                primary: 17,
+                repair: None,
+                cname: "client".into()
+            }),
+            NOW,
+            |_, _| panic!("a replay cannot replace attachment facts"),
+        ),
+        Err(InputError::Revision)
+    ));
     assert!(model.command_current(&command, NOW).unwrap());
     let independent = model.take_preparation().unwrap().unwrap();
     assert_eq!((independent.reference, independent.revision), (SECOND, 12));
@@ -251,9 +265,12 @@ fn retirement_before_install_remembers_the_lifetime_without_an_execution_row() {
     assert!(!model.rows.contains_key(&Key::Owned(u64::MAX)));
     assert_eq!(reoffer(&mut model, retire).1, result);
     assert!(matches!(
-        model.apply_control_intent(present(u64::MAX, 1, "late", true), NOW, |_, _| panic!(
-            "stale"
-        )),
+        model.apply_control_intent(
+            present(u64::MAX, 1, "late", true),
+            None,
+            NOW,
+            |_, _| panic!("stale")
+        ),
         Err(InputError::Revision)
     ));
     assert!(
@@ -273,7 +290,7 @@ fn typed_resolution_failure_fences_superseded_preparation_without_touching_the_b
     let command = model.compile_execution(&old, None, |_| None).unwrap();
     let bad = present(4, 2, "camera", false);
     let (cutoff, result) = model
-        .apply_control_intent(bad.clone(), NOW, |_, binding| {
+        .apply_control_intent(bad.clone(), None, NOW, |_, binding| {
             assert_eq!(binding.unwrap().get(), 710);
             Err(wire::FailureCode::Incompatible)
         })
@@ -301,7 +318,7 @@ fn full_history_rejects_unseen_lifetimes_without_forgetting_retirements() {
     let ready = reoffer(&mut model, known.clone()).1;
     model.charge(model.retained_bytes, STATE_BYTES).unwrap();
     assert!(matches!(
-        model.apply_control_intent(retire(8, 1), NOW, |_, _| panic!("retirement")),
+        model.apply_control_intent(retire(8, 1), None, NOW, |_, _| panic!("retirement")),
         Err(InputError::Capacity)
     ));
     assert_eq!(reoffer(&mut model, known).1, ready);

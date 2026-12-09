@@ -358,7 +358,7 @@ impl ControllerActor {
                         profile: state.profile,
                         transport,
                         scope: target.scope,
-                        answer: String::new(),
+                        answer: super::StagedAnswer::Quic,
                         whep_bindings: Default::default(),
                         owned: None,
                         bootstrap_deadline: Some(bootstrap_deadline),

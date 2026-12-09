@@ -504,7 +504,29 @@ async fn create_native_webrtc(
     state: State<AppState>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    admission::create(state, request).await
+    admission::create(state, request, admission::RtcBootstrapKind::WebRtc).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/native/lite",
+    request_body(content = serde_json::Value, content_type = "application/json"),
+    responses(
+        (status = 201, description = "Native Lite connection created", body = serde_json::Value,
+            headers(("Location" = String, description = "Root-relative Native session URL"))),
+        (status = 400, description = "Invalid Native Lite bootstrap", body = Problem),
+        (status = 401, description = "Invalid bearer authorization", body = Problem),
+        (status = 409, description = "Conflicting attempt or incumbent", body = Problem),
+        (status = 503, description = "Service unavailable", body = Problem)
+    ),
+    security(("bearer_auth" = [])),
+    tag = "native"
+)]
+async fn create_native_lite(
+    state: State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    admission::create(state, request, admission::RtcBootstrapKind::Lite).await
 }
 
 #[utoipa::path(
@@ -545,27 +567,35 @@ fn native_message(
         return Err(ApiError::PayloadTooLarge);
     }
     let offer = preflight_offer(offer, SignalingProtocol::State)?;
+    let rtp_capabilities = crate::control::rtp::bootstrap_capabilities(&offer);
+    let state = native_participant_state(authorization, wall_now, Some(rtp_capabilities.clone()))?;
+    Ok((
+        controller::CreateParticipant { state, offer },
+        rtp_capabilities,
+    ))
+}
+
+fn native_participant_state(
+    authorization: &VerifiedAuthorization,
+    wall_now: SystemTime,
+    rtp_capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
+) -> Result<ParticipantState, ApiError> {
     let lease = controller::AuthorizationLease::from_verified(
         authorization.clone(),
         wall_now,
         Instant::now(),
     )?;
     lease.native_expiry()?;
-    let rtp_capabilities = crate::control::rtp::bootstrap_capabilities(&offer);
-    let message = controller::CreateParticipant {
-        state: ParticipantState {
-            selection: super::sdp::Selection::Native,
-            room_id: authorization.room_id,
-            participant_id: authorization.participant_id,
-            connection_id: ConnectionId::new(),
-            old_connection_id: None,
-            authorization: Some(lease),
-            profile: SignalingProtocol::State,
-            rtp_capabilities: Some(rtp_capabilities.clone()),
-        },
-        offer,
-    };
-    Ok((message, rtp_capabilities))
+    Ok(ParticipantState {
+        selection: super::sdp::Selection::Native,
+        room_id: authorization.room_id,
+        participant_id: authorization.participant_id,
+        connection_id: ConnectionId::new(),
+        old_connection_id: None,
+        authorization: Some(lease),
+        profile: SignalingProtocol::State,
+        rtp_capabilities,
+    })
 }
 
 #[cfg(test)]
@@ -1083,6 +1113,7 @@ fn build_openapi(base_path: &str) -> utoipa::openapi::OpenApi {
     paths(
         create_native_quic,
         create_native_webrtc,
+        create_native_lite,
         patch_native,
         delete_native,
         create_whip,
@@ -1136,6 +1167,7 @@ pub fn router(controller: ControllerSender, cfg: ApiConfig, key_registry: KeyReg
     let openapi = build_openapi(&cfg.base_path);
     let api = Router::new()
         .route("/native/webrtc", post(create_native_webrtc))
+        .route("/native/lite", post(create_native_lite))
         .route("/native/quic", post(create_native_quic))
         .route(
             "/native/{connection_id}",
@@ -2274,6 +2306,7 @@ mod tests {
         assert_eq!(
             paths,
             [
+                "/native/lite",
                 "/native/quic",
                 "/native/webrtc",
                 "/native/{connection_id}",

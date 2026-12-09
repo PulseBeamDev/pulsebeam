@@ -1629,17 +1629,22 @@ impl NativeSession {
         capabilities: Option<&wire::RtpCapabilities>,
         source: impl FnOnce(PublicationKey) -> Option<super::ResolvedSource<'a>>,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
-        self.prepare_execution_in_room(work, unix_now, capabilities, |_, track| source(track))
+        self.prepare_execution_in_room(
+            work,
+            unix_now,
+            capabilities.map(crate::control::rtp::Admission::fixture),
+            |_, track| source(track),
+        )
     }
 
     pub(crate) fn prepare_execution_in_room<'a>(
         &mut self,
         work: &Preparation,
         unix_now: u64,
-        capabilities: Option<&wire::RtpCapabilities>,
+        rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
-        match self.compile_execution_in_room(work, capabilities, source) {
+        match self.compile_execution_in_room(work, rtp, source) {
             Ok(ExecutionCommand {
                 action:
                     ExecutionAction::Prepare {
@@ -1688,13 +1693,17 @@ impl NativeSession {
         capabilities: Option<&wire::RtpCapabilities>,
         source: impl FnOnce(PublicationKey) -> Option<super::ResolvedSource<'a>>,
     ) -> Result<ExecutionCommand, wire::Failure> {
-        self.compile_execution_in_room(work, capabilities, |_, track| source(track))
+        self.compile_execution_in_room(
+            work,
+            capabilities.map(crate::control::rtp::Admission::fixture),
+            |_, track| source(track),
+        )
     }
 
     fn compile_execution_in_room<'a>(
         &mut self,
         work: &Preparation,
-        capabilities: Option<&wire::RtpCapabilities>,
+        rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
     ) -> Result<ExecutionCommand, wire::Failure> {
         use crate::control::native::PreparedResource;
@@ -1709,10 +1718,10 @@ impl NativeSession {
         if !self.owned_may_continue(work.owned()) {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }
-        let resource = if let Some(publication) = self.prepare_publication(work, capabilities)? {
+        let resource = if let Some(publication) = self.prepare_publication(work, rtp)? {
             PreparedResource::Publication(publication)
         } else {
-            PreparedResource::Receiver(self.prepare_receiver(work, capabilities, source)?)
+            PreparedResource::Receiver(self.prepare_receiver(work, rtp, source)?)
         };
         if let Some(owned) = self
             .rows
@@ -1734,13 +1743,13 @@ impl NativeSession {
     fn prepare_publication(
         &mut self,
         work: &Preparation,
-        capabilities: Option<&wire::RtpCapabilities>,
+        rtp: Option<crate::control::rtp::Admission<'_>>,
     ) -> Result<Option<crate::control::native::Publication>, wire::Failure> {
         let spec = self
             .preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
         let Some((plan, bytes)) =
-            crate::control::native::publication(spec, capabilities).map_err(failure)?
+            crate::control::native::publication(spec, rtp).map_err(failure)?
         else {
             return Ok(None);
         };
@@ -1759,7 +1768,7 @@ impl NativeSession {
     fn prepare_receiver<'a>(
         &mut self,
         work: &Preparation,
-        capabilities: Option<&wire::RtpCapabilities>,
+        rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
     ) -> Result<crate::control::native::ReceiverPreparation, wire::Failure> {
         use crate::control::native::{ReceiveTransport, Receiver, ReceiverPreparation};
@@ -1824,17 +1833,12 @@ impl NativeSession {
             .and_then(|row| row.owned.as_ref()?.logical_binding.as_ref())
             .filter(|binding| binding.id == work.reference && !binding.retiring)
             .and_then(|binding| binding.data_v1_offer.as_ref());
-        let (transport, policy) = crate::control::native::receiver(
-            spec,
-            source.track,
-            &track,
-            capabilities,
-            data_v1_offer,
-        )
-        .map_err(|code| wire::Failure {
-            diagnostic: "native receiver transport preparation failed".to_owned(),
-            ..failure(code)
-        })?;
+        let (transport, policy) =
+            crate::control::native::receiver(spec, source.track, &track, rtp, data_v1_offer)
+                .map_err(|code| wire::Failure {
+                    diagnostic: "native receiver transport preparation failed".to_owned(),
+                    ..failure(code)
+                })?;
         let plan = Receiver {
             source_room: source.track.meta().room,
             source: source.track.clone(),

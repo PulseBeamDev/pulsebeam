@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+pub(super) mod lite;
 pub(crate) mod policy;
 
 use pulsebeam_proto::state::{self as wire, validation};
@@ -216,6 +217,41 @@ pub(crate) fn initialize(
     connection.update_rtp(RtpConfigurationPatch::default())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Admission<'a> {
+    pub capabilities: &'a wire::RtpCapabilities,
+    pub compiler: Option<&'a pulsebeam_rtc::RtpBindingCompiler>,
+}
+
+impl<'a> Admission<'a> {
+    #[cfg(test)]
+    pub(crate) fn fixture(capabilities: &'a wire::RtpCapabilities) -> Self {
+        Self {
+            capabilities,
+            compiler: None,
+        }
+    }
+
+    fn compile(
+        self,
+        binding: pulsebeam_rtc::RtpBinding,
+    ) -> Result<pulsebeam_rtc::CompiledRtpBinding, wire::FailureCode> {
+        if let Some(compiler) = self.compiler {
+            return compiler.compile(binding).map_err(failure_code);
+        }
+        #[cfg(test)]
+        {
+            pulsebeam_rtc::RtpBindingCompiler::new(
+                transport_capabilities(self.capabilities).map_err(failure_code)?,
+            )
+            .and_then(|compiler| compiler.compile(binding))
+            .map_err(failure_code)
+        }
+        #[cfg(not(test))]
+        Err(wire::FailureCode::InternalFailure)
+    }
+}
+
 pub(crate) fn transport_capabilities(
     capabilities: &wire::RtpCapabilities,
 ) -> Result<RtpCapabilities, RtpConfigurationError> {
@@ -247,15 +283,14 @@ pub(crate) fn transport_capabilities(
         .map(|extension| extension_uri(extension).map(str::to_owned))
         .collect::<Result<_, _>>()?;
     let codecs: Vec<pulsebeam_rtc::RtpCodecCapability> = codecs;
-    let feedback = match codecs.as_slice() {
-        [av1]
-            if is_stock_av1(&av1.parameters)
-                && av1.parameters.feedback.contains("ack ccfb")
-                && !av1.parameters.feedback.contains("transport-cc") =>
-        {
-            PacketFeedbackKind::Rfc8888
-        }
-        _ => PacketFeedbackKind::TransportWide,
+    let feedback = if !codecs.is_empty()
+        && codecs.iter().all(|codec| {
+            codec.parameters.feedback.contains("ack ccfb")
+                && !codec.parameters.feedback.contains("transport-cc")
+        }) {
+        PacketFeedbackKind::Rfc8888
+    } else {
+        PacketFeedbackKind::TransportWide
     };
     Ok(RtpCapabilities {
         codecs,

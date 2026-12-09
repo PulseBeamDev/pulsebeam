@@ -1,6 +1,10 @@
 use std::collections::VecDeque;
 
-use pulsebeam_proto::state::validation::BindingProfile;
+use pulsebeam_proto::{
+    native_lite::ProfileTable,
+    state::{self as wire, datagram, validation::BindingProfile},
+};
+use pulsebeam_runtime::time::Instant;
 
 use super::handoff::{ControllerHandoff, Fact};
 use super::{ExecutionCommand, InputError, NativeSession, OutputError, ResolvedSource};
@@ -24,7 +28,9 @@ pub(in crate::control) struct StateProtocolHandler {
     pub(in crate::control) model: NativeSession,
     pub(in crate::control) handoff: ControllerHandoff,
     pub(in crate::control) successor_refresh: Option<pulsebeam_runtime::time::Instant>,
-    capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
+    capabilities: Option<wire::RtpCapabilities>,
+    compiler: Option<pulsebeam_rtc::RtpBindingCompiler>,
+    lite_profiles: Option<ProfileTable>,
     commands: VecDeque<ExecutionCommand>,
 }
 
@@ -65,6 +71,8 @@ impl StateProtocolHandler {
             handoff,
             successor_refresh: None,
             capabilities,
+            compiler: None,
+            lite_profiles: None,
             commands: VecDeque::new(),
         })
     }
@@ -73,6 +81,90 @@ impl StateProtocolHandler {
         &self,
     ) -> Option<&pulsebeam_proto::state::RtpCapabilities> {
         self.capabilities.as_ref()
+    }
+
+    pub(in crate::control) fn attach_rtp_compiler(
+        &mut self,
+        compiler: pulsebeam_rtc::RtpBindingCompiler,
+    ) {
+        self.compiler = Some(compiler);
+    }
+
+    pub(in crate::control) fn use_lite(&mut self, profiles: ProfileTable) {
+        self.lite_profiles = Some(profiles);
+    }
+
+    fn receive_lite(&mut self, bytes: &[u8], unix_now: u64) -> Result<bool, InputError> {
+        let Some(profiles) = &self.lite_profiles else {
+            return Ok(false);
+        };
+        let budget = datagram::MAX_CONTROL_BYTES;
+        let (intent, instance) =
+            if let Ok(value) = datagram::decode_lite_media_intent(bytes, budget) {
+                let Some(intent) = value.intent else {
+                    return Ok(false);
+                };
+                (intent, value.instance)
+            } else if let Ok(intent) = datagram::decode_intent(bytes, budget) {
+                (intent, None)
+            } else {
+                return Ok(false);
+            };
+        let resource = intent.resource;
+        let resolved = instance
+            .clone()
+            .or_else(|| self.model.control_media_instance(resource));
+        let (command, result) =
+            match self
+                .model
+                .apply_control_intent(intent, instance, unix_now, |intent, binding| {
+                    let instance = resolved
+                        .as_ref()
+                        .ok_or(wire::FailureCode::InvalidConfiguration)?;
+                    // A warm edit must name the exact installed binding.
+                    let named = match intent.action.as_ref() {
+                        Some(wire::control_intent::Action::Publication(value)) => value.binding_id,
+                        Some(wire::control_intent::Action::Subscription(value)) => value.binding_id,
+                        _ => None,
+                    };
+                    if binding.is_some() && named.and_then(std::num::NonZeroU64::new) != binding {
+                        return Err(wire::FailureCode::InvalidConfiguration);
+                    }
+                    crate::control::rtp::lite::resolve_media(profiles, intent, instance)
+                }) {
+                Ok(applied) => applied,
+                Err(InputError::Revision) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+        if let Some(command) = command {
+            self.retain(command)?;
+        }
+        Ok(result.is_some_and(|result| self.output_lite(result)))
+    }
+
+    fn output_lite(&self, result: wire::ControlResult) -> bool {
+        let Ok(bytes) = datagram::encode_result(&result, datagram::MAX_CONTROL_BYTES) else {
+            return false;
+        };
+        let now = Instant::now();
+        self.handoff
+            .output(crate::participant::signaling::SignalingOutput {
+                sequence: result.version,
+                cid: crate::media::ChannelId::from_value(0),
+                bytes,
+                deadline: now
+                    .checked_add(std::time::Duration::from_millis(250))
+                    .unwrap_or(now),
+            })
+            .is_ok()
+    }
+
+    fn output_lite_resource(&self, reference: u64, unix_now: u64) -> bool {
+        self.lite_profiles.is_some()
+            && self
+                .model
+                .control_result(reference, unix_now)
+                .is_some_and(|result| self.output_lite(result))
     }
 
     fn retain(&mut self, command: ExecutionCommand) -> Result<(), OutputError> {
@@ -129,7 +221,7 @@ impl StateProtocolHandler {
             }
         }
         let _ = self.handoff.input();
-        if self.model.terminal_sent() {
+        if self.lite_profiles.is_some() || self.model.terminal_sent() {
             if !self.handoff.rearm_for(false) {
                 return Err(OutputError::Capacity.into());
             }
@@ -182,9 +274,21 @@ impl StateProtocolHandler {
                 break;
             };
             match fact {
-                Fact::Completion(completion) => self.model.observe_completion(completion)?,
+                Fact::Completion(completion) => {
+                    let reference = completion.work.owned();
+                    self.model.observe_completion(completion)?;
+                    wake |= self.output_lite_resource(reference, unix_now);
+                }
                 Fact::Deferral(deferral) => self.model.observe_deferral(deferral)?,
                 Fact::Resource(observation) => {
+                    let reference = match &observation {
+                        ResourceObservation::Activity { binding, .. }
+                        | ResourceObservation::Receiver { binding, .. }
+                        | ResourceObservation::ReceiverBinding { binding, .. }
+                        | ResourceObservation::Ended { binding }
+                        | ResourceObservation::Released { binding }
+                        | ResourceObservation::StorageReleased { binding, .. } => *binding,
+                    };
                     if let ResourceObservation::StorageReleased { binding, sequence } = &observation
                     {
                         // The local attempt already owns the current charge. A release
@@ -196,6 +300,7 @@ impl StateProtocolHandler {
                     if let Some(command) = self.model.observe_resource(observation)? {
                         self.retain(command)?;
                     }
+                    wake |= self.output_lite_resource(reference, unix_now);
                 }
             }
         }
@@ -209,8 +314,12 @@ impl StateProtocolHandler {
         if self.commands.len() < PREPARATION_BUDGET
             && let Some(bytes) = self.handoff.input()
         {
-            for command in self.model.receive_input(&bytes, unix_now)? {
-                self.retain(command)?;
+            if self.lite_profiles.is_some() {
+                wake |= self.receive_lite(&bytes, unix_now)?;
+            } else {
+                for command in self.model.receive_input(&bytes, unix_now)? {
+                    self.retain(command)?;
+                }
             }
         }
         self.model
@@ -242,18 +351,27 @@ impl StateProtocolHandler {
             if let Some(command) = self.model.prepare_execution_in_room(
                 &work,
                 unix_now,
-                self.capabilities.as_ref(),
+                self.capabilities
+                    .as_ref()
+                    .map(|capabilities| crate::control::rtp::Admission {
+                        capabilities,
+                        compiler: self.compiler.as_ref(),
+                    }),
                 &source_in_room,
             )? {
                 self.retain(command)?;
+            } else {
+                wake |= self.output_lite_resource(work.owned(), unix_now);
             }
         }
         wake |= self.flush_commands(unix_now)?;
-        self.model.poll()?;
-        if let Some(output) = self.model.take_output() {
-            match self.handoff.output(output) {
-                Ok(()) => wake = true,
-                Err(output) => self.model.restore_output(output)?,
+        if self.lite_profiles.is_none() {
+            self.model.poll()?;
+            if let Some(output) = self.model.take_output() {
+                match self.handoff.output(output) {
+                    Ok(()) => wake = true,
+                    Err(output) => self.model.restore_output(output)?,
+                }
             }
         }
         if !self

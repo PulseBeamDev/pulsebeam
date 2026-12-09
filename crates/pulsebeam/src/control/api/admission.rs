@@ -11,7 +11,8 @@ use pulsebeam_queue::TrySendError;
 
 use super::{
     ApiError, AppState, MAX_NATIVE_BODY_BYTES, ProblemResponse, authenticate_bearer, bearer_token,
-    creation, ensure_json_content_type, native_message, parse_native_request,
+    creation, ensure_json_content_type, native_message, native_participant_state,
+    parse_native_request,
 };
 use crate::control::controller;
 
@@ -101,9 +102,15 @@ pub(super) async fn create_quic(
         .map_err(|_| ApiError::Unknown("invalid owned creation response".into()))
 }
 
+pub(super) enum RtcBootstrapKind {
+    WebRtc,
+    Lite,
+}
+
 pub(super) async fn create(
     State(state): State<AppState>,
     request: Request,
+    kind: RtcBootstrapKind,
 ) -> Result<Response, ApiError> {
     let headers = request.headers().clone();
     let principal = authenticate(&state, &headers)?;
@@ -113,18 +120,46 @@ pub(super) async fn create(
     let body = to_bytes(request.into_body(), MAX_NATIVE_BODY_BYTES)
         .await
         .map_err(|_| ApiError::PayloadTooLarge)?;
-    let request = parse_native_request(&body)?;
-    let room = request
-        .room
-        .as_deref()
-        .map(RoomId::new)
-        .transpose()
-        .map_err(|_| ApiError::BadRequest("invalid room external id".to_owned()))?;
-    let authorization = principal
-        .authorize_presence(room)
-        .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
-    let (message, _) = native_message(&authorization, request.offer, SystemTime::now())?;
-    let path = format!("/native/{}", message.state.connection_id);
+    let (message, connection, successor_receipt) = match kind {
+        RtcBootstrapKind::WebRtc => {
+            let request = parse_native_request(&body)?;
+            let room = request
+                .room
+                .as_deref()
+                .map(RoomId::new)
+                .transpose()
+                .map_err(|_| ApiError::BadRequest("invalid room external id".to_owned()))?;
+            let authorization = principal
+                .authorize_presence(room)
+                .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
+            let (message, _) = native_message(&authorization, request.offer, SystemTime::now())?;
+            let connection = message.state.connection_id;
+            (message.into(), connection, request.successor_receipt)
+        }
+        RtcBootstrapKind::Lite => {
+            let mut request: pulsebeam_proto::native_lite::Create = serde_json::from_slice(&body)
+                .map_err(|_| {
+                ApiError::BadRequest("invalid Native Lite JSON request".to_owned())
+            })?;
+            request
+                .validate()
+                .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+            let room = RoomId::new(&request.room)
+                .map_err(|_| ApiError::BadRequest("invalid room external id".to_owned()))?;
+            let authorization = principal
+                .authorize_presence(Some(room))
+                .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
+            let state = native_participant_state(&authorization, SystemTime::now(), None)?;
+            let connection = state.connection_id;
+            let successor_receipt = request.successor_receipt.take();
+            (
+                controller::OwnedRtcCreate::Lite(state, Box::new(request)),
+                connection,
+                successor_receipt,
+            )
+        }
+    };
+    let path = format!("/native/{connection}");
     let location = format!("{}{path}", state.api_config.base_path);
     let location = HeaderValue::from_str(&location).map_err(|_| ApiError::BadUrl)?;
     let (reply, received) = pulsebeam_runtime::sync::oneshot::channel();
@@ -143,7 +178,7 @@ pub(super) async fn create(
         key,
         location,
         binding,
-        request.successor_receipt,
+        successor_receipt,
         reply,
     );
     enqueue(&state, command)?;
