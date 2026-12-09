@@ -3058,11 +3058,6 @@ impl ShardExecution {
                 } else if let Some(owner) = self.registry.resolve_mut(destination)
                     && owner.write_fabric_receipt_ack(feedback.lease, unit)
                 {
-                    #[cfg(feature = "sim")]
-                    crate::sim_metrics::record_wan_data_receipt_ack(
-                        feedback.lease.endpoint.source.get(),
-                        unit.unit_seq,
-                    );
                     self.registry.wake_rtc(destination);
                 }
             }

@@ -189,9 +189,6 @@ pub fn arm_wan_data_loss(from: IpAddr, to: IpAddr, position: u64) {
     });
 }
 
-// The legacy shard receipt path still calls this; the WAN probe no longer observes receipts.
-pub(crate) fn record_wan_data_receipt_ack(_source: u64, _unit: u64) {}
-
 pub fn take_wan_data_loss() -> Option<WanDataLossReport> {
     SAMPLES.with_borrow_mut(|samples| samples.wan_data_loss.take().map(|loss| loss.report))
 }
