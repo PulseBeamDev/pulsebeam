@@ -59,11 +59,14 @@ pub enum MediaKind {
     Audio,
     Video,
     Control,
+    /// Opaque byte-record RTP payloads on typed UDP associations.
+    Data,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodecProfile {
     Control,
+    ByteRecord,
     Opus,
     Vp8,
     Vp9 {
@@ -86,6 +89,7 @@ impl CodecProfile {
     pub const fn kind(self) -> MediaKind {
         match self {
             Self::Control => MediaKind::Control,
+            Self::ByteRecord => MediaKind::Data,
             Self::Opus => MediaKind::Audio,
             Self::Vp8 | Self::Vp9 { .. } | Self::H264 { .. } | Self::Av1 { .. } => MediaKind::Video,
         }
@@ -453,6 +457,9 @@ impl ConnectionConfig {
     pub fn validate(self) -> Result<Self, AcceptError> {
         self.limits.validate()?;
         if let Some(capabilities) = &self.rtp_capabilities {
+            if capabilities.contains_byte_record() {
+                return Err(AcceptError::InvalidConfiguration);
+            }
             capabilities
                 .validate()
                 .map_err(|_| AcceptError::InvalidConfiguration)?;

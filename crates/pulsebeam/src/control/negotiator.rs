@@ -195,7 +195,7 @@ impl NegotiatedResources {
                 let kind = match media.kind {
                     MediaKind::Audio => TrackKind::Audio,
                     MediaKind::Video => TrackKind::Video,
-                    MediaKind::Control => return false,
+                    MediaKind::Data | MediaKind::Control => return false,
                 };
                 media.publish_name.is_some_and(|id| {
                     permissions.allows(Action::Publish, None, Some(kind), Some(id.as_str()))

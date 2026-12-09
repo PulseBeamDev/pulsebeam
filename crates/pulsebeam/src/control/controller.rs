@@ -4081,7 +4081,7 @@ impl ControllerActor {
             let kind = match kind {
                 MediaKind::Audio => TrackKind::Audio,
                 MediaKind::Video => TrackKind::Video,
-                MediaKind::Control => return false,
+                MediaKind::Data | MediaKind::Control => return false,
             };
             lease.permissions().allows_at_room(
                 Action::Subscribe,
@@ -4102,7 +4102,9 @@ impl ControllerActor {
             let track_kind = match kind {
                 MediaKind::Audio => crate::entity::TrackKind::Audio,
                 MediaKind::Video => crate::entity::TrackKind::Video,
-                MediaKind::Control => return Err(NegotiatorError::InvalidResources.into()),
+                MediaKind::Data | MediaKind::Control => {
+                    return Err(NegotiatorError::InvalidResources.into());
+                }
             };
             let publication = self
                 .lifecycle

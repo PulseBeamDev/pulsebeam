@@ -200,6 +200,17 @@ impl RtcConnection {
         &mut self,
         capabilities: crate::RtpCapabilities,
     ) -> Result<(), crate::RtpConfigurationError> {
+        // Only the typed UDP bootstrap can initialize capabilities with byte records.
+        if self.rtp_configuration.capabilities.is_none() && capabilities.contains_byte_record() {
+            return Err(crate::RtpConfigurationError::Unsupported);
+        }
+        self.install_rtp_capabilities(capabilities)
+    }
+
+    fn install_rtp_capabilities(
+        &mut self,
+        capabilities: crate::RtpCapabilities,
+    ) -> Result<(), crate::RtpConfigurationError> {
         use crate::RtpConfigurationError as Error;
         self.check_writable().map_err(|_| Error::ConnectionState)?;
         let configuration =
@@ -377,7 +388,9 @@ impl RtcConnection {
         let retired = self.ingress.commit_configuration(ingress);
         debug_assert!(retired.iter().eq(retiring.iter()));
         self.transport.retire_inbound_ssrcs(retired);
-        self.egress.commit_configuration(egress);
+        if self.egress.commit_configuration(egress) {
+            self.handoff = None;
+        }
         self.transport.reserve_inbound_ssrcs(reserved, &new_inbound);
         self.transport.configure_rtp_mappings(
             inbound,
@@ -882,6 +895,9 @@ impl RtcConnection {
 
     pub fn retire_encoding(&mut self, ssrc: u32) -> Result<(), WriteError> {
         self.check_writable()?;
+        if self.rtp_configuration.is_control_primary(ssrc) {
+            return Err(WriteError::InvalidState);
+        }
         let identities = self.ingress.retire(ssrc)?;
         self.transport
             .retire_inbound_ssrcs(identities.into_iter().flatten());
@@ -1784,7 +1800,7 @@ impl RtcConnection {
         };
         if let Some(capabilities) = capabilities {
             connection
-                .set_rtp_capabilities(capabilities)
+                .install_rtp_capabilities(capabilities)
                 .map_err(|error| match error {
                     crate::RtpConfigurationError::Capacity => AcceptError::SessionLimitExceeded,
                     crate::RtpConfigurationError::Unsupported => AcceptError::CapabilityConflict,

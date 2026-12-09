@@ -10,6 +10,8 @@ use usage::{Usage, UsageChanges};
 use crate::{MediaKind, PacketFeedbackKind};
 
 pub(crate) const CONTROL_CODEC: &str = "pulsebeam-control";
+pub const BYTE_RECORD_CODEC: &str = "pulsebeam-byte-record";
+const BYTE_RECORD_CLOCK_RATE: u32 = 90_000;
 pub const MID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 pub const RID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 pub const REPAIRED_RID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
@@ -26,6 +28,21 @@ pub struct RtpCodecParameters {
 }
 
 impl RtpCodecParameters {
+    /// Typed byte-record format. Set `repair` only with an RTX mapping.
+    pub fn byte_record(repair: bool) -> Self {
+        let mut feedback = BTreeSet::from(["ack ccfb".to_owned()]);
+        if repair {
+            feedback.insert("nack".to_owned());
+        }
+        Self {
+            name: BYTE_RECORD_CODEC.to_owned(),
+            clock_rate: BYTE_RECORD_CLOCK_RATE,
+            channels: None,
+            fmtp: BTreeMap::new(),
+            feedback,
+        }
+    }
+
     /// Format facts after validating the clock, channels and codec parameters.
     pub fn profile(&self) -> Option<crate::CodecProfile> {
         validate_codec(self).ok()?;
@@ -36,6 +53,8 @@ impl RtpCodecParameters {
         use crate::CodecProfile;
         if self.name.eq_ignore_ascii_case(CONTROL_CODEC) {
             Some(CodecProfile::Control)
+        } else if self.is_byte_record() {
+            Some(CodecProfile::ByteRecord)
         } else if self.name.eq_ignore_ascii_case("opus") {
             Some(CodecProfile::Opus)
         } else if self.name.eq_ignore_ascii_case("vp8") {
@@ -60,6 +79,10 @@ impl RtpCodecParameters {
         } else {
             av1_profile(&self.fmtp)
         }
+    }
+
+    fn is_byte_record(&self) -> bool {
+        self.name.eq_ignore_ascii_case(BYTE_RECORD_CODEC)
     }
 }
 
@@ -476,12 +499,24 @@ impl RtpCapabilities {
             && crate::negotiation::matches_single_video_rfc8888_offer(offer, self)
     }
 
+    pub(crate) fn contains_byte_record(&self) -> bool {
+        self.codecs
+            .iter()
+            .any(|codec| codec.parameters.is_byte_record())
+    }
+
     pub(crate) fn validate(&self) -> Result<usize, RtpConfigurationError> {
         let bytes = storage::capability_bytes(self)
             .filter(|bytes| *bytes <= self.limits.max_live_metadata_bytes)
             .ok_or(RtpConfigurationError::Capacity)?;
         for codec in &self.codecs {
             validate_codec(&codec.parameters)?;
+            if codec.parameters.is_byte_record()
+                && (self.feedback != PacketFeedbackKind::Rfc8888
+                    || codec.parameters.feedback.contains("nack") != codec.repair)
+            {
+                return Err(RtpConfigurationError::Unsupported);
+            }
         }
         if self.extensions.iter().any(|s| !attribute_value(s)) {
             return Err(RtpConfigurationError::Invalid);
@@ -1087,10 +1122,19 @@ impl RtpConfigurationState {
         self.initialized = true;
     }
 
-    pub(crate) fn is_typed_inbound_primary(&self, primary: u32) -> bool {
+    fn record_by_primary(&self, primary: u32) -> Option<&CurrentBinding> {
         self.live
             .get(&primary)
             .and_then(|location| self.records.get(&location.record))
+    }
+
+    pub(crate) fn is_control_primary(&self, primary: u32) -> bool {
+        self.record_by_primary(primary)
+            .is_some_and(|record| record.binding.kind == MediaKind::Control)
+    }
+
+    pub(crate) fn is_typed_inbound_primary(&self, primary: u32) -> bool {
+        self.record_by_primary(primary)
             .is_some_and(|record| !record.outbound)
     }
 
@@ -1150,6 +1194,17 @@ fn validate_binding(
         .ok_or(Error::Unsupported)?;
     if profile.kind() != binding.kind {
         return Err(Error::Invalid);
+    }
+    if profile == crate::CodecProfile::ByteRecord {
+        let codec = &binding.codec;
+        if codec.parameters.feedback.contains("nack") != codec.repair_payload_type.is_some()
+            || !(96..=127).contains(&codec.payload_type)
+            || codec
+                .repair_payload_type
+                .is_some_and(|pt| !(96..=127).contains(&pt))
+        {
+            return Err(Error::Invalid);
+        }
     }
     if !caps.codecs.iter().any(|supported| {
         let admitted = &supported.parameters;
@@ -1285,6 +1340,16 @@ fn validate_codec(codec: &RtpCodecParameters) -> Result<(), RtpConfigurationErro
                 && codec.fmtp.is_empty()
                 && !codec.feedback.contains("nack pli")
                 && !codec.feedback.contains("ccm fir")
+        }
+        BYTE_RECORD_CODEC => {
+            codec.clock_rate == BYTE_RECORD_CLOCK_RATE
+                && codec.channels.is_none()
+                && codec.fmtp.is_empty()
+                && codec.feedback.contains("ack ccfb")
+                && codec
+                    .feedback
+                    .iter()
+                    .all(|f| matches!(f.as_str(), "ack ccfb" | "nack"))
         }
         "opus" => codec.clock_rate == 48000 && codec.channels == Some(2),
         "vp8" => codec.clock_rate == 90000 && codec.channels.is_none() && codec.fmtp.is_empty(),

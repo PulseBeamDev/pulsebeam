@@ -224,6 +224,17 @@ enum PendingTransmit {
     },
 }
 
+impl PendingTransmit {
+    fn sender(&self) -> u64 {
+        match *self {
+            Self::Original { sender, .. }
+            | Self::Repair { sender, .. }
+            | Self::Control { sender, .. }
+            | Self::Padding { sender, .. } => sender,
+        }
+    }
+}
+
 pub(crate) enum PrepareResult {
     Prepared,
     Blocked,
@@ -770,9 +781,6 @@ impl MediaEgress {
     ) -> Result<EgressUpdate, crate::RtpConfigurationError> {
         use crate::{RtpConfigurationError as Error, rtp_config::ConfigurationScope};
         let scope = scope.into();
-        if self.pending.is_some() {
-            return Err(Error::ConnectionState);
-        }
         let mut update = EgressUpdate {
             new_senders: BTreeMap::new(),
             adopted: BTreeSet::new(),
@@ -881,6 +889,15 @@ impl MediaEgress {
             );
         }
         update.removed.retain(|key| !update.adopted.contains(key));
+        // Leave unrelated offers untouched. Exact retirement cancels an offer
+        // from the retired sender only after the configuration commits.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !update.removed.contains(&pending.sender()))
+        {
+            return Err(Error::ConnectionState);
+        }
         for key in &update.removed {
             update.active.remove(key);
         }
@@ -940,7 +957,12 @@ impl MediaEgress {
         }
     }
 
-    pub(crate) fn commit_configuration(&mut self, update: EgressUpdate) {
+    /// Returns whether an offered transmit was canceled by sender retirement.
+    pub(crate) fn commit_configuration(&mut self, update: EgressUpdate) -> bool {
+        let cancel_pending = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| update.removed.contains(&pending.sender()));
         for key in update.removed {
             self.retire_sender(key);
         }
@@ -968,6 +990,9 @@ impl MediaEgress {
             self.senders.insert(key, sender);
         }
         self.commit_retirement(update.retirement);
+        if cancel_pending {
+            self.reject_protected(self.queue_time_updated_at);
+        }
         if self.senders.is_empty() {
             self.runtime_bytes = self
                 .runtime_bytes
@@ -976,6 +1001,7 @@ impl MediaEgress {
         }
         self.next_sender = update.next_sender;
         self.refresh_pacer_queue(self.queue_time_updated_at);
+        cancel_pending
     }
 
     fn retire_sender(&mut self, key: u64) {

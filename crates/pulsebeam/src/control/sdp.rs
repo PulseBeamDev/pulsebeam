@@ -21,7 +21,7 @@ impl<T> MediaTracks<T> {
         match kind {
             MediaKind::Audio => self.audio.as_ref(),
             MediaKind::Video => self.video.as_ref(),
-            MediaKind::Control => None,
+            MediaKind::Data | MediaKind::Control => None,
         }
     }
 
@@ -29,7 +29,7 @@ impl<T> MediaTracks<T> {
         let slot = match kind {
             MediaKind::Audio => &mut self.audio,
             MediaKind::Video => &mut self.video,
-            MediaKind::Control => return Err(InvalidQuery),
+            MediaKind::Data | MediaKind::Control => return Err(InvalidQuery),
         };
         if slot.is_some() {
             return Err(InvalidQuery);

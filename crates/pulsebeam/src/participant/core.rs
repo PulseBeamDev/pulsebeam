@@ -739,7 +739,7 @@ impl Connection {
                         });
                 }
                 MediaKind::Video => self.downstream.video.bind_sdp_slot(media.mid, publication),
-                MediaKind::Control => (),
+                MediaKind::Data | MediaKind::Control => (),
             }
         }
     }
@@ -2629,7 +2629,7 @@ impl Connection {
         let kind = match sender.kind {
             MediaKind::Audio => TrackKind::Audio,
             MediaKind::Video => TrackKind::Video,
-            MediaKind::Control => return false,
+            MediaKind::Data | MediaKind::Control => return false,
         };
         if !self
             .upstream

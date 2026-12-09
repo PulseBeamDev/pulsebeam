@@ -160,20 +160,24 @@ impl NegotiatedSessionFacts {
                     payloads: section
                         .codecs
                         .iter()
-                        .map(|codec| crate::RtpReceiveCodec {
-                            payload_type: codec.payload_type,
-                            name: match codec.profile {
+                        .filter_map(|codec| {
+                            let name = match codec.profile {
                                 crate::CodecProfile::Opus => "opus",
                                 crate::CodecProfile::Vp8 => "vp8",
                                 crate::CodecProfile::Vp9 { .. } => "vp9",
                                 crate::CodecProfile::H264 { .. } => "h264",
                                 crate::CodecProfile::Av1 { .. } => "av1",
-                                crate::CodecProfile::Control => crate::rtp_config::CONTROL_CODEC,
-                            }
-                            .into(),
-                            clock_rate: codec.clock_rate,
-                            channels: codec.channels.map(u16::from),
-                            profile: Some(codec.profile),
+                                crate::CodecProfile::Control | crate::CodecProfile::ByteRecord => {
+                                    return None;
+                                }
+                            };
+                            Some(crate::RtpReceiveCodec {
+                                payload_type: codec.payload_type,
+                                name: name.into(),
+                                clock_rate: codec.clock_rate,
+                                channels: codec.channels.map(u16::from),
+                                profile: Some(codec.profile),
+                            })
                         })
                         .collect(),
                     feedback_payloads: section

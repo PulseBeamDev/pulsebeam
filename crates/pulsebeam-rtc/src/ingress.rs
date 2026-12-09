@@ -1316,7 +1316,14 @@ impl IngressOwner {
             return Err(crate::WriteError::UnknownEncoding);
         }
         let permitted = match self.encodings.get(&ssrc) {
-            Some(encoding) => !encoding.retired,
+            Some(encoding) => {
+                !encoding.retired
+                    && self.active.contains(&encoding.media)
+                    && self
+                        .media
+                        .get(&encoding.media)
+                        .is_some_and(|media| media.kind == crate::MediaKind::Video)
+            }
             None => self
                 .media_by_ssrc
                 .get(&ssrc)
