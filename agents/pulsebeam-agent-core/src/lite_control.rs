@@ -77,7 +77,11 @@ pub enum Update {
 pub struct SuccessorProof(SuccessorReceipt);
 
 impl SuccessorProof {
-    pub fn into_receipt(self) -> SuccessorReceipt {
+    pub fn expires_at_unix_seconds(&self) -> u64 {
+        self.0.expires_at_unix_seconds
+    }
+
+    pub(crate) fn into_receipt(self) -> SuccessorReceipt {
         self.0
     }
 }

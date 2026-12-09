@@ -1,9 +1,15 @@
-use std::{net::Ipv4Addr, num::NonZeroU64, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    num::NonZeroU64,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use pulsebeam_agent_core::{
+    HttpHeader, HttpMethod, HttpRequest, HttpResponse,
     byte_record::MAX_BYTES,
-    lite_control::{LiteControl, Update},
+    lite_control::{LiteControl, SuccessorProof, Update},
+    lite_http::{AuthenticatedOwnership, CreateAttempt, Created, MAX_ANSWER_BYTES, Session},
 };
 use pulsebeam_agent_lite::{ClientAttempt, ClientSession, byte_record};
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
@@ -28,7 +34,7 @@ use super::{DATA, ROOM, config};
 struct Peer {
     session: Box<ClientSession>,
     socket: pulsebeam_udp::UdpSocket,
-    location: String,
+    admission: Session,
     token: String,
     control: LiteControl,
     generation: u64,
@@ -39,6 +45,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let http = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_der(certificate)?)
         .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
         .build()?;
     let mut tx = Peer::join(&http, endpoint, "lite-opus-source", true, None).await?;
     let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false, None).await?;
@@ -63,13 +70,9 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         endpoint,
         "lite-opus-sink",
         false,
-        Some(receipt.proof),
+        Some((&predecessor.admission, receipt)),
     )
     .await?;
-    ensure!(
-        rx.location != predecessor.location,
-        "Lite successor reused its predecessor connection"
-    );
     // Admission replaces the still-live predecessor; no DELETE precedes POST.
     drop(predecessor);
     rx.control = control;
@@ -109,8 +112,8 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
             matches!(gone.outcome, Some(Outcome::Failure(failure)) if failure.code() == wire::FailureCode::ResourceGone)
         );
     }
-    rx.leave(&http, endpoint).await?;
-    tx.leave(&http, endpoint).await
+    rx.leave(&http).await?;
+    tx.leave(&http).await
 }
 
 struct Installed {
@@ -216,7 +219,7 @@ impl Peer {
         endpoint: &str,
         name: &str,
         replay: bool,
-        successor_receipt: Option<Vec<u8>>,
+        successor: Option<(&Session, SuccessorProof)>,
     ) -> Result<Self> {
         let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
             (Ipv4Addr::LOCALHOST, 0).into(),
@@ -251,53 +254,51 @@ impl Peer {
                 feedback: vec!["ack ccfb".into(), "nack".into()],
             }),
         };
+        let capabilities = DirectionalCapabilities {
+            client_to_edge: directional.clone(),
+            edge_to_client: directional,
+        };
         let create = Create {
             room: ROOM.into(),
             association,
-            capabilities: DirectionalCapabilities {
-                client_to_edge: directional.clone(),
-                edge_to_client: directional,
-            },
-            successor_receipt,
+            capabilities: capabilities.clone(),
+            successor_receipt: None,
         };
         let token = config(endpoint, name)?.session.token;
-        let body = serde_json::to_vec(&create)?;
         let key = uuid::Uuid::new_v4().to_string();
-        let post = || {
-            http.post(format!("{endpoint}/api/v1/native/lite"))
-                .bearer_auth(&token)
-                .header("Idempotency-Key", &key)
-                .header("Content-Type", "application/json")
-                .body(body.clone())
+        let admission_attempt = match successor {
+            Some((predecessor, proof)) => predecessor.successor(
+                AuthenticatedOwnership {
+                    connection: predecessor.connection_id(),
+                    proof,
+                },
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                &token,
+                &key,
+                create,
+            )?,
+            None => CreateAttempt::new(endpoint, &token, Some(name), &key, create)?,
         };
-        let first = post().send().await?;
-        ensure!(
-            first.status() == reqwest::StatusCode::CREATED,
-            "Lite admission: {} {}",
-            first.status(),
-            first.text().await?
-        );
-        let location = first.headers()["Location"].to_str()?.to_owned();
-        let image = first.bytes().await?;
+        let request = admission_attempt.request();
+        let first = execute(http, request).await?;
+        let Created {
+            session: admission,
+            bootstrap,
+        } = admission_attempt.accept(&first)?;
         if replay {
-            let replay = post().send().await?;
+            let replay = execute(http, request).await?;
+            let replayed = admission_attempt.accept(&replay)?;
             ensure!(
-                replay.status() == reqwest::StatusCode::CREATED
-                    && replay.headers()["Location"] == location
-            );
-            ensure!(
-                replay.bytes().await? == image,
+                replayed.session.location() == admission.location() && replay.body == first.body,
                 "idempotent Lite replay changed the image"
             );
         }
-        let answer: pulsebeam_proto::native_lite::Bootstrap = serde_json::from_slice(&image)?;
-        ensure!(answer.participant_id == name && answer.room_id == ROOM);
         let session =
-            Box::new(attempt.establish(answer, &create.capabilities, Instant::now().into())?);
+            Box::new(attempt.establish(bootstrap, &capabilities, Instant::now().into())?);
         let mut peer = Self {
             session,
             socket,
-            location,
+            admission,
             token,
             control: LiteControl::default(),
             generation: 0,
@@ -337,13 +338,9 @@ impl Peer {
         now.saturating_duration_since(self.clock_origin)
     }
 
-    async fn leave(self, http: &reqwest::Client, endpoint: &str) -> Result<()> {
-        let response = http
-            .delete(format!("{endpoint}{}", self.location))
-            .bearer_auth(self.token)
-            .send()
-            .await?;
-        ensure!(response.status() == reqwest::StatusCode::NO_CONTENT);
+    async fn leave(self, http: &reqwest::Client) -> Result<()> {
+        let response = execute(http, &self.admission.delete(&self.token)?).await?;
+        ensure!(response.status == reqwest::StatusCode::NO_CONTENT.as_u16());
         Ok(())
     }
 
@@ -388,11 +385,11 @@ impl Peer {
         )?;
         self.await_result(intent.resource, intent.revision).await
     }
-    async fn query_ownership(&mut self) -> Result<wire::SuccessorReceipt> {
+    async fn query_ownership(&mut self) -> Result<SuccessorProof> {
         self.control
             .request_ownership(self.generation, self.control_time(Instant::now()))?;
         self.await_update(|update| match update {
-            Update::Ownership(Some(proof)) => Some(proof.into_receipt()),
+            Update::Ownership(Some(proof)) => Some(proof),
             _ => None,
         })
         .await
@@ -585,6 +582,39 @@ impl Peer {
             .accepted
             == 1)
     }
+}
+
+async fn execute(client: &reqwest::Client, request: &HttpRequest) -> Result<HttpResponse> {
+    let method = match request.method {
+        HttpMethod::Post => reqwest::Method::POST,
+        HttpMethod::Patch => reqwest::Method::PATCH,
+        HttpMethod::Delete => reqwest::Method::DELETE,
+    };
+    let mut builder = client.request(method, &request.uri);
+    for header in &request.headers {
+        builder = builder.header(&header.name, &header.value);
+    }
+    let mut response = builder.body(request.body.clone()).send().await?;
+    let mut reply = HttpResponse {
+        effective_uri: Some(response.url().to_string()),
+        status: response.status().as_u16(),
+        headers: response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                Some(HttpHeader {
+                    name: name.to_string(),
+                    value: value.to_str().ok()?.into(),
+                })
+            })
+            .collect(),
+        body: Vec::new(),
+    };
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(reply.body.len().saturating_add(chunk.len()) <= MAX_ANSWER_BYTES);
+        reply.body.extend_from_slice(&chunk);
+    }
+    Ok(reply)
 }
 
 async fn verify_byte_record(
