@@ -14,6 +14,7 @@ pulsebeam-agent-core = { path = "../pulsebeam-agent-core" }
 pulsebeam-core = { path = "../../crates/pulsebeam-core" }
 pulsebeam-proto = { workspace = true, features = ["json"] }
 pulsebeam-rtc = { path = "../../crates/pulsebeam-rtc" }
+pulsebeam-udp = { path = "../../crates/pulsebeam-udp" }
 thiserror.workspace = true
 
 [dev-dependencies]

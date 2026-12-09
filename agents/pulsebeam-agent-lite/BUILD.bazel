@@ -24,6 +24,7 @@ rust_library(
         "//crates/pulsebeam-core:pulsebeam-core-portable",
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
         "//crates/pulsebeam-rtc",
+        "//crates/pulsebeam-udp",
         "@crates//:thiserror",
     ],
 )

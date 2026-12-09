@@ -18,6 +18,7 @@ use pulsebeam_rtc::{
 
 pub mod byte_record;
 mod profiles;
+pub mod udp;
 pub use profiles::NegotiatedProfiles;
 
 /// A connection with the same profile table used to admit packets and create slots.

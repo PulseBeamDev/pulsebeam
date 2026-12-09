@@ -11,7 +11,7 @@ use pulsebeam_agent_core::{
     lite_control::{LiteControl, SuccessorProof, Update},
     lite_http::{AuthenticatedOwnership, CreateAttempt, Created, MAX_ANSWER_BYTES, Session},
 };
-use pulsebeam_agent_lite::{ClientAttempt, ClientSession, byte_record};
+use pulsebeam_agent_lite::{ClientAttempt, ClientSession, byte_record, udp};
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
     native_lite::{
@@ -21,8 +21,7 @@ use pulsebeam_proto::{
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
 use pulsebeam_rtc::{
-    ConnectionEntropy, Event, MediaScope, NetworkInput, Output, RtpConfigurationPatch, RtpWrite,
-    Transmit, TransmitTarget, WriteError,
+    ConnectionEntropy, Event, MediaScope, RtpConfigurationPatch, RtpWrite, WriteError,
 };
 use pulsebeam_runtime::{
     rand::RngCore,
@@ -39,6 +38,7 @@ struct Peer {
     control: LiteControl,
     generation: u64,
     clock_origin: Instant,
+    write_scope: Option<MediaScope>,
 }
 
 pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
@@ -87,6 +87,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .await?;
     for mut installed in [voice, record] {
         if let Some(sender) = &mut installed.sender {
+            tx.write_scope = None;
             sender.retire(&mut tx.session.rtc)?;
         }
         let resource = installed.intent.resource;
@@ -303,11 +304,12 @@ impl Peer {
             control: LiteControl::default(),
             generation: 0,
             clock_origin: Instant::now(),
+            write_scope: None,
         };
         timeout(Duration::from_secs(4), async {
             loop {
                 if peer
-                    .drive(Instant::now(), |_, event, _| {
+                    .drive(Instant::now(), |_, _, event, _| {
                         matches!(event, Event::Connected).then_some(())
                     })?
                     .is_some()
@@ -412,9 +414,9 @@ impl Peer {
     async fn await_update<T>(&mut self, mut observe: impl FnMut(Update) -> Option<T>) -> Result<T> {
         timeout(Duration::from_secs(4), async {
             loop {
-                if let Some(result) =
-                    self.drive(Instant::now(), |_, _, update| update.and_then(&mut observe))?
-                {
+                if let Some(result) = self.drive(Instant::now(), |_, _, _, update| {
+                    update.and_then(&mut observe)
+                })? {
                     return Ok(result);
                 }
                 sleep(Duration::from_millis(1)).await;
@@ -445,7 +447,7 @@ impl Peer {
             .open_catalog(ROOM, self.control_time(Instant::now()))?;
         timeout(Duration::from_secs(4), async {
             loop {
-                if let Some(problem) = self.drive(Instant::now(), |_, _, update| match update {
+                if let Some(problem) = self.drive(Instant::now(), |_, _, _, update| match update {
                     Some(Update::Catalog { problem, .. }) => problem,
                     _ => None,
                 })? {
@@ -491,7 +493,7 @@ impl Peer {
                 {
                     retry = now + Duration::from_millis(25);
                 }
-                if let Some(result) = self.drive(now, |session, event, _| {
+                if let Some(result) = self.drive(now, |session, _, event, _| {
                     decode(session.control.receive_payload(&event)?)
                 })? {
                     return Ok(result);
@@ -505,7 +507,7 @@ impl Peer {
     fn drive<T>(
         &mut self,
         now: Instant,
-        mut observe: impl FnMut(&ClientSession, Event, Option<Update>) -> Option<T>,
+        mut observe: impl FnMut(&ClientSession, std::time::Instant, Event, Option<Update>) -> Option<T>,
     ) -> Result<Option<T>> {
         let control_time = self.control_time(now);
         for _ in 0..4 {
@@ -520,35 +522,14 @@ impl Peer {
                 Err(error) => anyhow::bail!("offer Lite control: {error:?}"),
             }
         }
-        match self.socket.try_recv_batch() {
-            Ok(batch) => {
-                for packet in batch.iter() {
-                    self.session.rtc.receive(
-                        now.into(),
-                        now.into(),
-                        NetworkInput::Udp {
-                            local: packet.destination,
-                            remote: packet.source,
-                            ecn: None,
-                            payload: packet.payload.to_vec().into(),
-                        },
-                    )?;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-            Err(error) => return Err(error.into()),
-        }
+        let at = udp::receive(&mut self.socket, &mut self.session.rtc, now.into())?;
+        let control_time = self.control_time(at.into());
         for _ in 0..32 {
-            match self.session.rtc.poll_for_handoff(now.into(), None) {
-                Output::Transmit(tx) => ensure!(self.send(tx)?, "Lite UDP send failed"),
-                Output::Handoff { id, transmit, .. } => {
-                    let accepted = self.send(transmit)?;
-                    ensure!(
-                        self.session.rtc.resolve_handoff(id, accepted) && accepted,
-                        "Lite UDP handoff failed"
-                    );
-                }
-                Output::Event(event) => {
+            match udp::poll(&mut self.socket, &mut self.session.rtc, at, |scope| {
+                self.write_scope == Some(scope)
+            })? {
+                udp::Step::Progress => (),
+                udp::Step::Event(event) => {
                     let update = self
                         .session
                         .control
@@ -556,31 +537,15 @@ impl Peer {
                         .and_then(|payload| {
                             self.control.receive(self.generation, payload, control_time)
                         });
-                    if let Some(result) = observe(&self.session, event, update) {
+                    if let Some(result) = observe(&self.session, at, event, update) {
                         return Ok(Some(result));
                     }
                 }
-                Output::Idle { .. } => break,
-                other => anyhow::bail!("unexpected Lite RTC output {other:?}"),
+                udp::Step::Idle(_) => break,
+                udp::Step::Closed(reason) => anyhow::bail!("Lite RTC closed: {reason:?}"),
             }
         }
         Ok(None)
-    }
-
-    fn send(&mut self, tx: Transmit) -> Result<bool> {
-        let TransmitTarget::Udp { local, remote, ecn } = tx.target else {
-            anyhow::bail!("ICE-TCP output on Lite");
-        };
-        Ok(self
-            .socket
-            .try_send_one(
-                remote,
-                &tx.payload,
-                Some(local.ip()),
-                ecn == Some(pulsebeam_rtc::EcnCodepoint::Ect0),
-            )
-            .accepted
-            == 1)
     }
 }
 
@@ -636,16 +601,18 @@ async fn verify_byte_record(
             clock_origin: at.into(),
         })
     };
+    let send_lifetime = lifetime(source)?;
     let mut sender = tx.session.profiles.install_byte_record_sender(
         &mut tx.session.rtc,
         send_profile,
         source,
-        lifetime(source)?,
+        send_lifetime,
         SendConfig {
             first_sequence: 1,
             max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
         },
     )?;
+    tx.write_scope = Some(send_lifetime.scope);
     let receive_lifetime = lifetime(sink)?;
     let mut receiver = rx.session.profiles.install_byte_record_receiver(
         &mut rx.session.rtc,
@@ -685,9 +652,11 @@ async fn verify_byte_record(
                     SendStep::Expired => anyhow::bail!("Lite sender expired the record"),
                 }
             }
-            tx.drive(now, |_, _, _| None::<()>)?;
-            let failure = rx.drive(now, |_, event, _| {
-                match receiver.push_event(receive_lifetime.scope, now.into(), &event) {
+            tx.drive(now, |_, _, _, _| None::<()>)?;
+            let mut receiver_clock = now.into();
+            let failure = rx.drive(now, |_, at, event, _| {
+                receiver_clock = at;
+                match receiver.push_event(receive_lifetime.scope, at, &event) {
                     Ok(accepted) => {
                         received += usize::from(accepted);
                         None
@@ -700,7 +669,7 @@ async fn verify_byte_record(
             }
             loop {
                 match receiver
-                    .poll(now.into())
+                    .poll(receiver_clock)
                     .map_err(|_| anyhow!("Lite receiver clock went backwards"))?
                 {
                     ReceiveStep::Pending => break,
@@ -759,8 +728,8 @@ async fn verify_opus(
                 sequence = sequence.checked_add(1).context("Lite witness sequence")?;
                 next = now + Duration::from_millis(20);
             }
-            tx.drive(now, |_, _, _| None::<()>)?;
-            if let Some(packet) = rx.drive(now, |_, event, _| match event {
+            tx.drive(now, |_, _, _, _| None::<()>)?;
+            if let Some(packet) = rx.drive(now, |_, _, event, _| match event {
                 Event::Rtp { mid, packet, .. } if mid.as_ref() == sink.mid => Some(packet),
                 _ => None,
             })? {
