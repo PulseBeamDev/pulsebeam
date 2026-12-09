@@ -293,11 +293,46 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                         b"\0\x03abc\0\x06queued".as_slice()
                     }
                     Ending::Close => {
-                        old.cancel.cancel();
+                        use pulsebeam_runtime::rt::EndpointWrites;
+                        let mut writes = EndpointWrites::<u8, u8, (), TcpFlowId>::default();
+                        let (closed, drained) = oneshot::channel();
+                        let cancel = old.cancellation();
+                        writes.track_flow_socket(1, old.route.id, drained, move || {
+                            cancel.cancel();
+                        });
+                        writes.track_flow_frame(1, old.route.id, 1, old_receipt.take().unwrap());
+                        let (fence, mut fenced) = oneshot::channel();
+                        writes.fence_frame(1, &old.route.id, &1, fence);
+                        let mut outcome = None;
+                        let mut poll =
+                            |writes: &mut EndpointWrites<_, _, _, _>, cx: &mut Context<'_>| {
+                                writes.poll(
+                                    cx,
+                                    |_| panic!("fenced frame must not recheck authority"),
+                                    |_, accepted| outcome = Some(accepted),
+                                    |_, _| unreachable!(),
+                                )
+                            };
+                        poll(&mut writes, &mut cx);
+                        let fully_written = cut == old_frame.len();
+                        assert_eq!(fenced.try_recv().is_ok(), fully_written);
+                        assert!(!old_closed.get());
+                        // Completed writes need no scoped drain. All other dispositions
+                        // need the release from this exact writer, not its queue receipt.
+                        if fully_written {
+                            old.cancel.cancel();
+                        }
                         assert!(matches!(
                             old_owner.as_mut().poll(&mut cx),
                             Poll::Ready(Ok(()))
                         ));
+                        assert!(old_closed.get());
+                        closed.send(()).unwrap();
+                        if !fully_written {
+                            assert!(poll(&mut writes, &mut cx));
+                            assert!(fenced.try_recv().is_ok());
+                        }
+                        assert_eq!(outcome, Some(fully_written));
                         &old_frame[..cut]
                     }
                     Ending::Revoke => {

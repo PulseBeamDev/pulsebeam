@@ -114,7 +114,7 @@ pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
-    writes: EndpointWrites<ConnectionId, Handoff, Option<EndpointKey>>,
+    writes: EndpointWrites<ConnectionId, Handoff, Option<EndpointKey>, crate::ice_tcp::TcpFlowId>,
     fabric_wakes: pulsebeam_runtime::rt::EndpointWakes<ConnectionId>,
     pub(super) runtime: ShardRuntime,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
@@ -1341,13 +1341,18 @@ impl ShardExecution {
         let Some(participant) = self.registry.resolve_mut(key) else {
             return false;
         };
-        let drain = flow.take_drain();
+        let id = flow.route.id;
+        let cancel = flow.cancellation();
+        let Some(drain) = flow.take_drain() else {
+            return false;
+        };
         if !participant.bind_tcp_flow(flow) {
             return false;
         }
-        if let Some(drain) = drain {
-            self.writes.track_socket(participant.connection_id, drain);
-        }
+        self.writes
+            .track_flow_socket(participant.connection_id, id, drain, move || {
+                cancel.cancel();
+            });
         true
     }
 
@@ -1389,11 +1394,15 @@ impl ShardExecution {
                     _ => None,
                 });
             if let Some(participant) = self.registry.resolve_mut(key)
-                && let Some(receipt) =
+                && let Some(submission) =
                     participant.dispatch_handoff(handoff, authorized, source_expiry)
             {
-                self.writes
-                    .track_frame(participant.connection_id, handoff, receipt);
+                self.writes.track_flow_frame(
+                    participant.connection_id,
+                    submission.flow,
+                    handoff,
+                    submission.completion,
+                );
             }
         }
     }
@@ -5744,9 +5753,21 @@ mod wrong_owner_tests {
             let (live_flow, _outgoing, live_drained) =
                 crate::ice_tcp::fixture_with_drain(old_address, local, remote);
             let live_cancel = live_flow.cancellation();
+            let live_id = live_flow.route.id;
             for flow in [old_flow, live_flow] {
                 assert!(core.execution.bind_tcp_flow(old_handle, flow));
             }
+            let (submitted, completion) = oneshot::channel();
+            core.execution.writes.track_flow_frame(
+                old_id,
+                live_id,
+                Handoff {
+                    participant: old_handle,
+                    scope: pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
+                    id: 1,
+                },
+                completion,
+            );
             assert_eq!(
                 core.execution.registry.resolve_connection(old_id),
                 Some(old_handle)
@@ -5852,6 +5873,7 @@ mod wrong_owner_tests {
                 Err(TryRecvError::Closed)
             ));
             assert!(live_cancel.is_cancelled());
+            assert!(submitted.is_closed());
             assert!(
                 core.execution
                     .registry
@@ -5865,6 +5887,7 @@ mod wrong_owner_tests {
             let mut cx = Context::from_waker(std::task::Waker::noop());
             old_drained.send(()).unwrap();
             core.poll_writer_completions(&mut cx);
+            assert!(core.execution.writes.frame_pending(old_id));
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
             live_drained.send(()).unwrap();

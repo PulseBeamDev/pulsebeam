@@ -626,7 +626,7 @@ impl Connection {
         handoff: super::batcher::Handoff,
         authorized: bool,
         source_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-    ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
+    ) -> Option<crate::ice_tcp::SubmittedWrite> {
         let direct = self
             .direct_rtp
             .as_ref()

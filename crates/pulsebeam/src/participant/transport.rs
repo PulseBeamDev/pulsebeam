@@ -480,7 +480,7 @@ impl RtcDriver {
         authorized: bool,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         direct: Option<crate::fabric::Match>,
-    ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>> {
+    ) -> Option<crate::ice_tcp::SubmittedWrite> {
         let scoped = self
             .scoped_media
             .take_if(|media| media.id == handoff.id && media.scope == handoff.scope)?;
@@ -499,15 +499,18 @@ impl RtcDriver {
                 }
             }
             TransmitTarget::IceTcp { remote, .. } => {
-                if let Some(receipt) = tcp_frame_payload(&scoped.transmit.payload)
+                if let Some(submission) = tcp_frame_payload(&scoped.transmit.payload)
                     .filter(|payload| !payload.is_empty())
                     .and_then(|payload| {
                         self.with_tcp_writer(remote, scoped.tcp_flow, payload, |writer| {
-                            writer.try_send_tracked(payload, expiry, direct)
+                            Some(crate::ice_tcp::SubmittedWrite {
+                                flow: writer.route.id,
+                                completion: writer.try_send_tracked(payload, expiry, direct)?,
+                            })
                         })
                     })
                 {
-                    return Some(receipt);
+                    return Some(submission);
                 }
                 self.resolve_handoff(handoff.id, false);
             }

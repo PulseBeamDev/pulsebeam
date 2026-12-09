@@ -159,6 +159,11 @@ pub(crate) struct TcpFlow {
     max_frame_bytes: usize,
 }
 
+pub(crate) struct SubmittedWrite {
+    pub flow: TcpFlowId,
+    pub completion: oneshot::Receiver<()>,
+}
+
 #[derive(Debug)]
 pub(crate) struct TcpWrite {
     pub payload: Vec<u8>,
@@ -170,6 +175,10 @@ pub(crate) struct TcpWrite {
 impl TcpFlow {
     pub(crate) fn take_drain(&mut self) -> Option<oneshot::Receiver<()>> {
         self.drained.take()
+    }
+
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -259,13 +268,6 @@ pub(crate) fn fixture_with_drain(
     let (done, drained) = oneshot::channel();
     flow.drained = Some(drained);
     (flow, outgoing, done)
-}
-
-#[cfg(test)]
-impl TcpFlow {
-    pub(crate) fn cancellation(&self) -> CancellationToken {
-        self.cancel.clone()
-    }
 }
 
 pub(crate) struct TcpPacket {
