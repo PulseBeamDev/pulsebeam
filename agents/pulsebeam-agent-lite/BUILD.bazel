@@ -1,0 +1,38 @@
+load("@crates//:defs.bzl", "crate_edition")
+load("@rules_rust//cargo:defs.bzl", "extract_cargo_lints")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "cargo_metadata_inputs",
+    srcs = ["Cargo.toml"] + glob(["src/**/*.rs"]),
+)
+
+extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
+
+rust_library(
+    name = "pulsebeam-agent-lite",
+    crate_root = "src/lib.rs",
+    srcs = glob(["src/**/*.rs"]),
+    edition = crate_edition(),
+    lint_config = ":lints",
+    deps = [
+        "//crates/pulsebeam-proto:pulsebeam-proto-json",
+        "//crates/pulsebeam-rtc",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "unit_tests",
+    crate = ":pulsebeam-agent-lite",
+    lint_config = ":lints",
+    size = "small",
+    deps = ["@crates//:serde_json"],
+)
+
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-lite", ":unit_tests"])
+rustfmt_test(name = "format", targets = [":pulsebeam-agent-lite"])

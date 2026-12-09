@@ -1,0 +1,101 @@
+//! Native Lite UDP association facts for authenticated HTTPS bootstrap.
+//! These facts do not convey a grant, an RTP profile, or a live binding.
+
+use std::{fmt, net::SocketAddr};
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+pub const MAX_UDP_CANDIDATES: usize = 16;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssociationRole {
+    /// Full controlling ICE, active DTLS.
+    Client,
+    /// Controlled ICE-Lite, passive DTLS.
+    Edge,
+}
+
+/// Transport facts for one ICE/DTLS attempt, not a complete HTTPS request or
+/// response. The HTTP owner must cap the enclosing body before deserializing.
+/// The ICE password is secret; this type deliberately does not implement Debug.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct UdpAssociation(Fields);
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    role: AssociationRole,
+    ice_ufrag: String,
+    ice_password: String,
+    fingerprint_sha256: [u8; 32],
+    candidates: Vec<SocketAddr>,
+}
+
+impl UdpAssociation {
+    pub fn new(
+        role: AssociationRole,
+        ice_ufrag: String,
+        ice_password: String,
+        fingerprint_sha256: [u8; 32],
+        candidates: Vec<SocketAddr>,
+    ) -> Result<Self, InvalidAssociationFacts> {
+        Self::validate(Fields {
+            role,
+            ice_ufrag,
+            ice_password,
+            fingerprint_sha256,
+            candidates,
+        })
+    }
+
+    fn validate(fields: Fields) -> Result<Self, InvalidAssociationFacts> {
+        if !(4..=256).contains(&fields.ice_ufrag.len())
+            || !(22..=256).contains(&fields.ice_password.len())
+            || !(1..=MAX_UDP_CANDIDATES).contains(&fields.candidates.len())
+            // SocketAddr's wire form does not preserve flowinfo.
+            || fields
+                .candidates
+                .iter()
+                .any(|addr| matches!(addr, SocketAddr::V6(v6) if v6.flowinfo() != 0))
+        {
+            return Err(InvalidAssociationFacts);
+        }
+        Ok(Self(fields))
+    }
+
+    pub const fn role(&self) -> AssociationRole {
+        self.0.role
+    }
+
+    /// Split off the transport data for validation and use by the RTC owner:
+    /// ICE username fragment and password, SHA-256 fingerprint, UDP addresses.
+    pub fn into_parameters(self) -> (String, String, [u8; 32], Vec<SocketAddr>) {
+        let Fields {
+            ice_ufrag,
+            ice_password,
+            fingerprint_sha256,
+            candidates,
+            ..
+        } = self.0;
+        (ice_ufrag, ice_password, fingerprint_sha256, candidates)
+    }
+}
+
+impl<'de> Deserialize<'de> for UdpAssociation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::validate(Fields::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidAssociationFacts;
+
+impl fmt::Display for InvalidAssociationFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid Native Lite UDP association facts")
+    }
+}
+
+impl std::error::Error for InvalidAssociationFacts {}

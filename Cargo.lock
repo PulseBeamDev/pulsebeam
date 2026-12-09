@@ -4080,6 +4080,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsebeam-agent-lite"
+version = "0.3.2"
+dependencies = [
+ "pulsebeam-proto",
+ "pulsebeam-rtc",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pulsebeam-agent-native"
 version = "0.3.2"
 dependencies = [

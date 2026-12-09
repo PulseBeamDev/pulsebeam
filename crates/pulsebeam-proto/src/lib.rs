@@ -169,6 +169,8 @@ pub mod data_control;
 pub mod data_endpoint;
 pub mod data_record;
 #[cfg(feature = "json")]
+pub mod native_lite;
+#[cfg(feature = "json")]
 pub mod native_quic;
 pub mod rtp_extensions {
     /// RTP header extension IDs that are reserved by PulseBeam.

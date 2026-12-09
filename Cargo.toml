@@ -27,6 +27,7 @@ members = [
   "agents/pulsebeam-agent-web",
   "agents/pulsebeam-agent-native",
   "agents/pulsebeam-agent-quic",
+  "agents/pulsebeam-agent-lite",
   "tools/rust/wasm_proof",
   "tools/verus",
   "server/rust",
