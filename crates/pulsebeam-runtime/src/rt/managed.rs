@@ -58,9 +58,13 @@ impl SocketSlot {
 
 impl ManagedIo {
     pub fn new(socket: pulsebeam_udp::UdpSocket) -> Self {
+        Self::with_socket(Some(socket))
+    }
+
+    fn with_socket(socket: Option<pulsebeam_udp::UdpSocket>) -> Self {
         Self {
             primary: SocketSlot {
-                attached: Some(socket),
+                attached: socket,
                 #[cfg(all(target_os = "linux", not(feature = "sim")))]
                 detached: None,
             },
@@ -76,15 +80,14 @@ impl ManagedIo {
     }
 
     pub fn socket(&mut self) -> &mut pulsebeam_udp::UdpSocket {
-        // Only an attached envelope may poll application logic.
         #[allow(
             clippy::expect_used,
-            reason = "only attached envelopes may poll application logic"
+            reason = "services that use UDP must be constructed with a socket"
         )]
         self.primary
             .attached
             .as_mut()
-            .expect("polling detached service")
+            .expect("service has no attached UDP socket")
     }
 
     /// End a budgeted tick and record only runnable-to-poll delay, excluding idle waits.
@@ -111,7 +114,7 @@ impl ManagedIo {
         }
         std::future::poll_fn(|cx| {
             let Some(socket) = self.primary.attached.as_ref() else {
-                return Poll::Ready(Err(io::Error::other("waiting on detached service")));
+                return Poll::Ready(Err(io::Error::other("service has no attached UDP socket")));
             };
             if let Poll::Ready(result) = socket.poll_readable(cx) {
                 return Poll::Ready(result);
@@ -197,6 +200,14 @@ impl<S: Service> ManagedService<S> {
         Self {
             service,
             io: ManagedIo::new(socket),
+        }
+    }
+
+    /// Runs on the same data workers as UDP services without owning a socket.
+    pub fn without_socket(service: S) -> Self {
+        Self {
+            service,
+            io: ManagedIo::with_socket(None),
         }
     }
 }

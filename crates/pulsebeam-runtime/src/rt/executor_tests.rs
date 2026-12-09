@@ -392,11 +392,17 @@ async fn continuously_ready_services_share_a_worker_and_keep_timers_and_control_
     let (observed, mut reports) = mpsc::unbounded_channel();
     let slots = Arc::new(Semaphore::new(2));
     for id in 0..2 {
-        let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-            "127.0.0.1:0".parse().unwrap(),
-        ))
-        .await
-        .unwrap();
+        let socket = if id == 0 {
+            Some(
+                pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
+                    "127.0.0.1:0".parse().unwrap(),
+                ))
+                .await
+                .unwrap(),
+            )
+        } else {
+            None
+        };
         let observed = observed.clone();
         let deadline = Instant::now() + Duration::from_secs(1);
         let (ready, started) = oneshot::channel();
@@ -406,16 +412,18 @@ async fn continuously_ready_services_share_a_worker_and_keep_timers_and_control_
                 ready,
                 slot: slots.clone().try_acquire_owned().unwrap(),
                 factory: Box::new(move || {
-                    Ok(Box::pin(ManagedService::new(
-                        Hot {
-                            id,
-                            observed,
-                            first: true,
-                            timer: false,
-                            deadline,
-                        },
-                        socket.activate()?,
-                    )))
+                    let service = Hot {
+                        id,
+                        observed,
+                        first: true,
+                        timer: false,
+                        deadline,
+                    };
+                    let managed = match socket {
+                        Some(socket) => ManagedService::new(service, socket.activate()?),
+                        None => ManagedService::without_socket(service),
+                    };
+                    Ok(Box::pin(managed))
                 }),
             })
             .await
