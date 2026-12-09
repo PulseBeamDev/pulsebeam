@@ -1,0 +1,613 @@
+use super::*;
+use pulsebeam_proto::state::{
+    ControlCatalogPage, ControlCatalogRecord, ControlCatalogRequest, ControlCatalogResult,
+    ControlLive, ControlPublication, Failure, FailureCode, Participant, ResourceSettings, Track,
+    control_catalog_page::{Complete, Progress},
+    control_catalog_record::Value,
+    control_catalog_result::Outcome as CatalogOutcome,
+    control_result::Retired,
+    track,
+};
+
+const BUDGET: usize = datagram::MAX_CONTROL_BYTES;
+const ROOM: &str = "library";
+
+fn at(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+fn connected() -> LiteControl {
+    let mut control = LiteControl::default();
+    control
+        .connect(1, BUDGET, NonZeroU64::new(1), at(0))
+        .unwrap();
+    control
+}
+
+fn intent(resource: u64, revision: u64) -> ControlIntent {
+    ControlIntent {
+        resource,
+        revision,
+        action: Some(Action::Publication(ControlPublication {
+            name: "log".into(),
+            profile_id: 1,
+            settings: Some(ResourceSettings {
+                enabled: Some(true),
+                receive: None,
+            }),
+            binding_id: None,
+        })),
+    }
+}
+
+fn instance(primary: u32) -> LiteRtpInstance {
+    LiteRtpInstance {
+        mid: "mid".into(),
+        primary,
+        repair: None,
+        cname: "setup".into(),
+    }
+}
+
+fn offer(control: &mut LiteControl, ms: u64) -> Transmission {
+    control.poll(at(ms)).unwrap().unwrap()
+}
+
+fn result(id: u64, rev: u64, version: u64, outcome: Outcome) -> Vec<u8> {
+    datagram::encode_result(
+        &ControlResult {
+            resource: id,
+            revision: rev,
+            version,
+            outcome: Some(outcome),
+        },
+        BUDGET,
+    )
+    .unwrap()
+}
+
+fn live() -> Outcome {
+    Outcome::Live(ControlLive {
+        publication_id: "canonical".into(),
+        binding_id: 11,
+    })
+}
+
+fn failure(code: FailureCode) -> Failure {
+    Failure {
+        code: code.into(),
+        diagnostic: String::new(),
+    }
+}
+
+fn catalog_request(offer: &Transmission) -> ControlCatalogRequest {
+    datagram::decode_catalog_request(&offer.payload, BUDGET).unwrap()
+}
+
+fn catalog_result(request: &ControlCatalogRequest, outcome: CatalogOutcome) -> Vec<u8> {
+    datagram::encode_catalog_result(
+        &ControlCatalogResult {
+            query: request.query,
+            request: request.request,
+            outcome: Some(outcome),
+        },
+        BUDGET,
+    )
+    .unwrap()
+}
+
+fn page(
+    request: &ControlCatalogRequest,
+    cut: u64,
+    records: Vec<ControlCatalogRecord>,
+    progress: Progress,
+) -> Vec<u8> {
+    catalog_result(
+        request,
+        CatalogOutcome::Page(ControlCatalogPage {
+            room: request.room.clone(),
+            view_revision: cut,
+            records,
+            progress: Some(progress),
+        }),
+    )
+}
+
+fn presence(id: &str) -> ControlCatalogRecord {
+    ControlCatalogRecord {
+        value: Some(Value::Participant(Participant {
+            room_id: ROOM.into(),
+            participant_id: id.into(),
+        })),
+    }
+}
+
+#[test]
+fn lost_cold_intent_uses_immutable_fast_retries_then_paced_recheck() {
+    let mut control = connected();
+    let one = control.open_resource().unwrap();
+    let two = control.open_resource().unwrap();
+    control
+        .submit(1, intent(one, 1), Some(instance(17)), at(0))
+        .unwrap();
+    let first = offer(&mut control, 0).payload;
+    let decoded = datagram::decode_lite_media_intent(&first, BUDGET).unwrap();
+    assert_eq!(decoded.intent, Some(intent(one, 1)));
+    assert_eq!(decoded.instance, Some(instance(17)));
+    assert_eq!(control.next_deadline(), Some(at(150)));
+    assert_eq!(
+        control.submit(1, intent(one, 1), Some(instance(18)), at(10)),
+        Err(Error::Revision)
+    );
+    control
+        .submit(1, intent(one, 1), Some(instance(17)), at(20))
+        .unwrap();
+    assert_eq!(control.next_deadline(), Some(at(150)));
+
+    // A second resource is evaluated while the first one's final packet is lost.
+    control
+        .submit(1, intent(two, 1), Some(instance(19)), at(21))
+        .unwrap();
+    assert_ne!(first, offer(&mut control, 21).payload);
+    let rejected = result(
+        two,
+        1,
+        2,
+        Outcome::Failure(failure(FailureCode::InvalidConfiguration)),
+    );
+    assert!(matches!(
+        control.receive(1, &rejected, at(22)),
+        Some(Update::Resource(_))
+    ));
+    assert!(control.receive(1, &rejected, at(22)).is_none());
+    assert!(control.poll(at(149)).unwrap().is_none());
+    for ms in [150, 450, 1050, 6050] {
+        assert_eq!(control.next_deadline(), Some(at(ms)));
+        assert_eq!(offer(&mut control, ms).payload, first);
+    }
+    assert!(
+        control
+            .receive(1, &result(one, 1, 3, live()), at(6051))
+            .is_some()
+    );
+    assert!(control.next_deadline().is_none());
+}
+
+#[test]
+fn exact_revision_version_and_retirement_fence_reordered_results() {
+    let mut control = connected();
+    let id = control.open_resource().unwrap();
+    control
+        .submit(1, intent(id, 1), Some(instance(3)), at(0))
+        .unwrap();
+    offer(&mut control, 0);
+    assert!(
+        control
+            .receive(1, &result(id, 1, 6, live()), at(0))
+            .is_some()
+    );
+
+    // A warm edit is a standalone message. Supersede it without waiting for a result.
+    let mut warm = intent(id, 2);
+    let Some(Action::Publication(value)) = &mut warm.action else {
+        panic!("expected publication fixture")
+    };
+    value.binding_id = Some(11);
+    control.submit(1, warm.clone(), None, at(1)).unwrap();
+    assert_eq!(
+        datagram::decode_intent(&offer(&mut control, 1).payload, BUDGET),
+        Ok(warm.clone())
+    );
+    warm.revision = 3;
+    control.submit(1, warm, None, at(2)).unwrap();
+    assert!(
+        control
+            .receive(1, &result(id, 3, 10, live()), at(2))
+            .is_none()
+    );
+    offer(&mut control, 2);
+    for bytes in [
+        result(id, 2, 100, live()),
+        result(id, 3, 5, live()),
+        result(id, 4, 100, live()),
+        result(id + 1, 3, 100, live()),
+    ] {
+        assert!(control.receive(1, &bytes, at(3)).is_none());
+    }
+    assert!(
+        control
+            .receive(1, &result(id, 3, 7, live()), at(4))
+            .is_some()
+    );
+    let rejected = result(
+        id,
+        3,
+        8,
+        Outcome::Failure(failure(FailureCode::ResourceGone)),
+    );
+    assert!(control.receive(1, &rejected, at(5)).is_some());
+    assert!(
+        control
+            .receive(1, &result(id, 3, 7, live()), at(6))
+            .is_none()
+    );
+
+    control.retire_resource(id, 4, at(7)).unwrap();
+    assert_eq!(
+        control.submit(1, intent(id, 5), Some(instance(4)), at(7)),
+        Err(Error::Retiring)
+    );
+    let retire = offer(&mut control, 7).payload;
+    assert!(matches!(
+        datagram::decode_intent(&retire, BUDGET).unwrap().action,
+        Some(Action::Retire(_))
+    ));
+    assert!(
+        control
+            .receive(1, &result(id, 4, 9, live()), at(8))
+            .is_none()
+    );
+    assert_eq!(offer(&mut control, 157).payload, retire);
+    let retired = result(id, 4, 9, Outcome::Retired(Retired {}));
+    assert!(control.receive(1, &retired, at(158)).is_some());
+    assert!(control.receive(1, &retired, at(159)).is_none());
+    assert_eq!(
+        control.submit(1, intent(id, 5), Some(instance(3)), at(159)),
+        Err(Error::UnknownResource)
+    );
+    assert_ne!(control.open_resource().unwrap(), id);
+    assert!(control.next_deadline().is_none());
+}
+
+#[test]
+fn reconnect_requires_new_resource_attachment_and_abandons_old_retirement() {
+    let mut control = connected();
+    let replay = control.open_resource().unwrap();
+    let retire = control.open_resource().unwrap();
+    control
+        .submit(1, intent(replay, 7), Some(instance(17)), at(0))
+        .unwrap();
+    control
+        .submit(1, intent(retire, 8), Some(instance(18)), at(0))
+        .unwrap();
+    let predecessor = offer(&mut control, 0);
+    offer(&mut control, 0);
+    assert!(
+        control
+            .receive(1, &result(replay, 7, 444, live()), at(0))
+            .is_some()
+    );
+    control.retire_resource(retire, 9, at(1)).unwrap();
+    control.disconnect(1);
+    assert!(control.next_deadline().is_none());
+    assert_eq!(
+        control.connect(1, BUDGET, None, at(1)),
+        Err(Error::Generation)
+    );
+    control.connect(2, BUDGET, None, at(2)).unwrap();
+    control.disconnect(1);
+    assert_eq!(
+        control.resources_to_rebind().collect::<Vec<_>>(),
+        [(replay, 7)]
+    );
+    assert_eq!(
+        control.submit(2, intent(replay, 7), None, at(2)),
+        Err(Error::ColdInstanceRequired)
+    );
+    assert_eq!(
+        control.submit(2, intent(replay, 6), Some(instance(20)), at(2)),
+        Err(Error::Revision)
+    );
+    assert!(control.next_deadline().is_none());
+    control
+        .submit(2, intent(replay, 7), Some(instance(20)), at(2))
+        .unwrap();
+    assert_eq!(control.resources_to_rebind().next(), None);
+    let successor = offer(&mut control, 2);
+    assert_eq!(successor.generation, 2);
+    assert_ne!(successor.payload, predecessor.payload);
+    assert!(
+        control
+            .receive(1, &result(replay, 7, 445, live()), at(3))
+            .is_none()
+    );
+    assert!(
+        control
+            .receive(2, &result(replay, 7, 1, live()), at(3))
+            .is_some()
+    );
+    assert!(control.next_deadline().is_none());
+}
+
+#[test]
+fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
+    let mut control = connected();
+    control.open_catalog(ROOM, at(0)).unwrap();
+    let first_offer = offer(&mut control, 0);
+    let first = catalog_request(&first_offer);
+    assert!(first.cursor.is_empty());
+    assert_eq!(offer(&mut control, 150).payload, first_offer.payload);
+    let part = page(
+        &first,
+        7,
+        vec![presence("writer")],
+        Progress::NextCursor(vec![4]),
+    );
+    assert!(matches!(
+        control.receive(1, &part, at(151)),
+        Some(Update::Catalog { problem: None, .. })
+    ));
+    assert!(control.receive(1, &part, at(151)).is_none());
+    let view = control.catalog(ROOM).unwrap();
+    assert!(view.completed.is_none());
+    assert_eq!(view.collecting.unwrap().records, [presence("writer")]);
+
+    let next = catalog_request(&offer(&mut control, 151));
+    assert_eq!(next.query, first.query);
+    assert_ne!(next.request, first.request);
+    assert_eq!(next.cursor, [4]);
+    let track = ControlCatalogRecord {
+        value: Some(Value::Track(Track {
+            room_id: ROOM.into(),
+            participant_id: "writer".into(),
+            publication_id: "opaque-source".into(),
+            track_id: "keys".into(),
+            kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
+                delivery: pulsebeam_proto::state::DataDelivery::Lossy.into(),
+                ..Default::default()
+            })),
+        })),
+    };
+    let last = page(
+        &next,
+        7,
+        vec![track.clone()],
+        Progress::Complete(Complete {}),
+    );
+    assert!(control.receive(1, &part, at(152)).is_none());
+    assert!(control.receive(1, &last, at(152)).is_some());
+    assert!(control.receive(1, &last, at(153)).is_none());
+    let view = control.catalog(ROOM).unwrap();
+    assert!(!view.stale);
+    assert!(view.collecting.is_none());
+    assert_eq!(view.completed.unwrap().records, [presence("writer"), track]);
+    assert_eq!(control.next_deadline(), Some(at(15_152)));
+}
+
+#[test]
+fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
+    let mut control = connected();
+    control.open_catalog(ROOM, at(0)).unwrap();
+    let initial = catalog_request(&offer(&mut control, 0));
+    let complete = page(
+        &initial,
+        900,
+        vec![presence("old")],
+        Progress::Complete(Complete {}),
+    );
+    control.receive(1, &complete, at(1)).unwrap();
+    let refresh = catalog_request(&offer(&mut control, 15_001));
+    assert_ne!(refresh.query, initial.query);
+    assert!(refresh.cursor.is_empty());
+    let partial = page(
+        &refresh,
+        901,
+        vec![presence("partial")],
+        Progress::NextCursor(vec![8]),
+    );
+    control.receive(1, &partial, at(15_002)).unwrap();
+    let continuation = catalog_request(&offer(&mut control, 15_002));
+    let obsolete = page(
+        &continuation,
+        901,
+        vec![presence("late")],
+        Progress::Complete(Complete {}),
+    );
+
+    control
+        .connect(2, BUDGET, NonZeroU64::new(1), at(15_003))
+        .unwrap();
+    let view = control.catalog(ROOM).unwrap();
+    assert!(view.stale);
+    assert_eq!(view.completed.unwrap().records, [presence("old")]);
+    assert!(view.collecting.is_none());
+    let new_offer = offer(&mut control, 15_003);
+    assert_eq!(new_offer.generation, 2);
+    let restart = catalog_request(&new_offer);
+    assert!(restart.cursor.is_empty());
+    assert_eq!(restart, initial); // Connection-local IDs can coincide.
+    assert!(control.receive(1, &complete, at(15_003)).is_none());
+    assert!(control.receive(1, &obsolete, at(15_003)).is_none());
+    let fresh_page = page(
+        &restart,
+        1,
+        vec![presence("fresh")],
+        Progress::NextCursor(vec![1]),
+    );
+    control.receive(2, &fresh_page, at(15_004)).unwrap();
+    let next = catalog_request(&offer(&mut control, 15_004));
+    let view = control.catalog(ROOM).unwrap();
+    assert_eq!(view.completed.unwrap().records, [presence("old")]);
+    assert_eq!(view.collecting.unwrap().records, [presence("fresh")]);
+    let bad_cut = page(
+        &next,
+        2,
+        vec![presence("invalid")],
+        Progress::Complete(Complete {}),
+    );
+    assert!(matches!(
+        control.receive(2, &bad_cut, at(15_005)),
+        Some(Update::Catalog {
+            problem: Some(CatalogProblem::InvalidCut),
+            ..
+        })
+    ));
+    let view = control.catalog(ROOM).unwrap();
+    assert!(view.collecting.is_none());
+    assert!(view.stale);
+    let restart = catalog_request(&offer(&mut control, 16_005));
+    assert_ne!(restart.query, next.query);
+    assert!(restart.cursor.is_empty());
+    let fresh = page(
+        &restart,
+        2,
+        vec![presence("fresh")],
+        Progress::Complete(Complete {}),
+    );
+    control.receive(2, &fresh, at(16_006)).unwrap();
+    assert_eq!(
+        control.catalog(ROOM).unwrap().completed.unwrap().records,
+        [presence("fresh")]
+    );
+}
+
+#[test]
+fn catalog_scope_change_revocation_and_server_denial_clear_visibility() {
+    let mut control = connected();
+    control.open_catalog(ROOM, at(0)).unwrap();
+    let a = catalog_request(&offer(&mut control, 0));
+    let complete = |req: &ControlCatalogRequest| {
+        page(
+            req,
+            1,
+            vec![presence("private")],
+            Progress::Complete(Complete {}),
+        )
+    };
+    control.receive(1, &complete(&a), at(1)).unwrap();
+    control
+        .set_catalog_scope(1, NonZeroU64::new(2), at(2))
+        .unwrap();
+    assert!(control.catalog(ROOM).unwrap().completed.is_none());
+    let b = catalog_request(&offer(&mut control, 2));
+    assert_ne!(a.query, b.query);
+    assert!(control.receive(1, &complete(&a), at(3)).is_none());
+    control.receive(1, &complete(&b), at(3)).unwrap();
+    let refresh = catalog_request(&offer(&mut control, 15_003));
+    let denied = catalog_result(
+        &refresh,
+        CatalogOutcome::Failure(failure(FailureCode::PermissionDenied)),
+    );
+    assert!(matches!(
+        control.receive(1, &denied, at(15_004)),
+        Some(Update::Catalog {
+            problem: Some(CatalogProblem::Rejected(_)),
+            ..
+        })
+    ));
+    assert!(control.catalog(ROOM).unwrap().completed.is_none());
+    control.disconnect(1);
+    control.set_catalog_scope(1, None, at(15_005)).unwrap();
+    control.connect(2, BUDGET, None, at(15_006)).unwrap();
+    assert!(control.next_deadline().is_none());
+    assert_eq!(
+        control.set_catalog_scope(1, NonZeroU64::new(2), at(15_007)),
+        Err(Error::Generation)
+    );
+    assert!(control.next_deadline().is_none());
+    control
+        .set_catalog_scope(2, NonZeroU64::new(3), at(15_008))
+        .unwrap();
+    let c = catalog_request(&offer(&mut control, 15_008));
+    assert!(c.cursor.is_empty());
+    control.receive(2, &complete(&c), at(15_009)).unwrap();
+    control
+        .connect(3, BUDGET, NonZeroU64::new(4), at(15_010))
+        .unwrap();
+    assert!(control.catalog(ROOM).unwrap().completed.is_none());
+}
+
+#[test]
+fn catalog_cursor_rejection_and_timeout_restart_without_proving_absence() {
+    let mut control = connected();
+    control.open_catalog(ROOM, at(0)).unwrap();
+    let first = catalog_request(&offer(&mut control, 0));
+    let partial = page(
+        &first,
+        3,
+        vec![presence("incomplete")],
+        Progress::NextCursor(vec![5]),
+    );
+    control.receive(1, &partial, at(1)).unwrap();
+    let second = offer(&mut control, 1);
+    let next = catalog_request(&second);
+    for ms in [151, 451, 1051] {
+        assert_eq!(offer(&mut control, ms).payload, second.payload);
+    }
+    let restarted = catalog_request(&offer(&mut control, 2051));
+    assert_ne!(restarted.query, next.query);
+    assert!(restarted.cursor.is_empty());
+    assert!(control.catalog(ROOM).unwrap().collecting.is_none());
+    let late = page(&next, 3, Vec::new(), Progress::Complete(Complete {}));
+    assert!(control.receive(1, &late, at(2052)).is_none());
+    let invalid = catalog_result(
+        &restarted,
+        CatalogOutcome::Failure(failure(FailureCode::ResourceGone)),
+    );
+    control.receive(1, &invalid, at(2052)).unwrap();
+    assert!(control.catalog(ROOM).unwrap().completed.is_none());
+    let again = catalog_request(&offer(&mut control, 3052));
+    assert_ne!(again.query, restarted.query);
+    assert!(again.cursor.is_empty());
+}
+
+#[test]
+fn even_empty_catalog_pages_spend_the_cut_budget() {
+    let mut control = connected();
+    control.open_catalog(ROOM, at(0)).unwrap();
+    let mut request = catalog_request(&offer(&mut control, 0));
+    for n in 1..=catalog::MAX_PAGES {
+        let bytes = page(
+            &request,
+            1,
+            Vec::new(),
+            Progress::NextCursor(vec![u8::try_from(n).unwrap()]),
+        );
+        let update = control.receive(1, &bytes, at(0));
+        if n < catalog::MAX_PAGES {
+            assert!(matches!(
+                update,
+                Some(Update::Catalog { problem: None, .. })
+            ));
+            request = catalog_request(&offer(&mut control, 0));
+        } else {
+            assert!(matches!(
+                update,
+                Some(Update::Catalog {
+                    problem: Some(CatalogProblem::Capacity),
+                    ..
+                })
+            ));
+        }
+    }
+    let view = control.catalog(ROOM).unwrap();
+    assert!(view.completed.is_none());
+    assert!(view.collecting.is_none());
+    let restart = catalog_request(&offer(&mut control, 15_000));
+    assert_ne!(restart.query, request.query);
+    assert!(restart.cursor.is_empty());
+}
+
+#[test]
+fn capacity_and_payload_budget_are_enforced_without_enqueuing_invalid_work() {
+    let mut control = LiteControl::default();
+    control.connect(1, 16, NonZeroU64::new(1), at(0)).unwrap();
+    let id = control.open_resource().unwrap();
+    assert_eq!(
+        control.submit(1, intent(id, 1), Some(instance(3)), at(0)),
+        Err(Error::Codec(datagram::Error::FrameSize))
+    );
+    assert!(control.next_deadline().is_none());
+    for _ in 1..MAX_RESOURCES {
+        control.open_resource().unwrap();
+    }
+    assert_eq!(control.open_resource(), Err(Error::Capacity));
+    control.retire_resource(id, 1, at(0)).unwrap();
+    assert!(control.open_resource().unwrap() > id);
+    for n in 0..MAX_QUERIES {
+        control.open_catalog(&format!("room_{n}"), at(0)).unwrap();
+    }
+    assert_eq!(control.open_catalog(ROOM, at(0)), Err(Error::Capacity));
+    control.close_catalog("room_0");
+    control.open_catalog(ROOM, at(0)).unwrap();
+}

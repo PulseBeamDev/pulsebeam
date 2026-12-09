@@ -31,6 +31,7 @@ pub mod byte_record;
 pub mod client_sdp;
 pub mod ffi;
 pub mod jitter;
+pub mod lite_control;
 pub mod observer;
 pub mod rtp_data;
 

@@ -1,0 +1,444 @@
+//! Native Lite resource and catalog control, independent of RTP and I/O.
+//!
+//! The host binds a ready, authenticated control carrier, gives it a monotonically
+//! increasing generation, and supplies monotonic times on one clock. Offer each
+//! polled payload promptly on that generation only. Do not retain a second send
+//! queue of SDK control payloads: the current image is retried here if an offer
+//! is lost or refused. Ownership proofs and the HTTPS lifecycle are host-owned.
+
+mod catalog;
+
+use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
+
+use catalog::Query;
+pub use catalog::{CatalogProblem, CatalogSnapshot, CatalogView};
+use pulsebeam_proto::state::{
+    ControlIntent, ControlResult, LiteMediaIntent, LiteRtpInstance, control_intent::Action,
+    control_result::Outcome, datagram, validation::is_application_name,
+};
+
+/// Simultaneously active, reserved, or retiring resource lifetimes.
+pub const MAX_RESOURCES: usize = 128;
+/// Match the edge's concurrent Lite query slots.
+pub const MAX_QUERIES: usize = 8;
+
+const FAST_RETRY: [Duration; 3] = [
+    Duration::from_millis(150),
+    Duration::from_millis(300),
+    Duration::from_millis(600),
+];
+const RESOURCE_RECHECK: Duration = Duration::from_secs(5);
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("wrong Lite control generation")]
+    Generation,
+    #[error("no Lite control payload budget")]
+    Budget,
+    #[error("Lite control capacity exhausted")]
+    Capacity,
+    #[error("unknown Lite resource lifetime")]
+    UnknownResource,
+    #[error("stale or changed Lite resource revision")]
+    Revision,
+    #[error("Lite resource is retiring")]
+    Retiring,
+    #[error("a new Lite binding needs a cold RTP instance")]
+    ColdInstanceRequired,
+    #[error("use retire_resource for terminal retirement")]
+    Retirement,
+    #[error("invalid catalog room")]
+    Room,
+    #[error("invalid or oversized control payload: {0:?}")]
+    Codec(datagram::Error),
+}
+
+#[derive(Debug)]
+pub struct Transmission {
+    pub generation: u64,
+    /// One canonical protobuf message. The host supplies RTP framing.
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum Update {
+    Resource(ControlResult),
+    /// Inspect `catalog` for the resulting view. A rejected or invalid cut is
+    /// not proof of absence; permission denial does clear the visible view.
+    Catalog {
+        room: String,
+        problem: Option<CatalogProblem>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct LiteControl {
+    generation: u64,
+    budget: Option<usize>,
+    last_resource: u64,
+    resources: BTreeMap<u64, Resource>,
+    catalog_scope: Option<NonZeroU64>,
+    catalog_serial: u64,
+    queries: BTreeMap<String, Query>,
+}
+
+#[derive(Debug, Default)]
+struct Resource {
+    revision: u64,
+    retiring: bool,
+    sent: Option<ResourceImage>,
+}
+
+#[derive(Debug)]
+struct ResourceImage {
+    version: u64,
+    retry: Retry,
+}
+
+impl LiteControl {
+    /// Attach a fresh physical binding, never a predecessor or a reused
+    /// generation. `catalog_scope` attests the exact authorized catalog scope
+    /// (including subject and grants). Reuse it only if authorization is known
+    /// unchanged; `None` suppresses queries and clears cached views.
+    pub fn connect(
+        &mut self,
+        generation: u64,
+        max_rtp_payload: usize,
+        catalog_scope: Option<NonZeroU64>,
+        now: Duration,
+    ) -> Result<(), Error> {
+        if generation <= self.generation {
+            return Err(Error::Generation);
+        }
+        if max_rtp_payload == 0 {
+            return Err(Error::Budget);
+        }
+        self.detach();
+        self.generation = generation;
+        self.budget = Some(max_rtp_payload.min(datagram::MAX_CONTROL_BYTES));
+        self.catalog_serial = 0;
+        self.reset_catalog(catalog_scope, now);
+        Ok(())
+    }
+
+    /// Ignore delayed closure of any predecessor binding.
+    pub fn disconnect(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.detach();
+        }
+    }
+
+    fn detach(&mut self) {
+        self.budget = None;
+        self.resources.retain(|_, resource| {
+            resource.sent = None;
+            !resource.retiring
+        });
+        for query in self.queries.values_mut() {
+            query.reset(None, false);
+        }
+    }
+
+    /// Reserve a client lifetime key. Consumed keys are never recycled, even
+    /// after their resource state is collected. The SDK model owns desired values.
+    pub fn open_resource(&mut self) -> Result<u64, Error> {
+        if self.resources.len() >= MAX_RESOURCES {
+            return Err(Error::Capacity);
+        }
+        let id = next_serial(&mut self.last_resource)?;
+        self.resources.insert(id, Resource::default());
+        Ok(id)
+    }
+
+    /// Previously submitted live desire needing fresh RTP preparation. The host
+    /// looks up its current model value, resolves the new profile and prepares a
+    /// cold attachment before resubmitting at this revision or a newer one. Old
+    /// profile IDs, binding IDs, encoded images and RTP instances are not replayed.
+    pub fn resources_to_rebind(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.resources.iter().filter_map(|(&id, resource)| {
+            (resource.revision != 0 && resource.sent.is_none()).then_some((id, resource.revision))
+        })
+    }
+
+    /// Install the latest complete desired image for this ready binding. Warm
+    /// edits name the current binding; the host owns preparation and profile
+    /// resolution. An identical submission at the current revision is a no-op
+    /// and does not reset retry pacing. A higher revision supersedes immediately.
+    pub fn submit(
+        &mut self,
+        generation: u64,
+        intent: ControlIntent,
+        instance: Option<LiteRtpInstance>,
+        now: Duration,
+    ) -> Result<(), Error> {
+        let budget = self.budget_for(generation).ok_or(Error::Generation)?;
+        if matches!(intent.action, Some(Action::Retire(_))) {
+            return Err(Error::Retirement);
+        }
+        let resource = self
+            .resources
+            .get_mut(&intent.resource)
+            .ok_or(Error::UnknownResource)?;
+        if resource.retiring {
+            return Err(Error::Retiring);
+        }
+        if intent.revision < resource.revision {
+            return Err(Error::Revision);
+        }
+        let revision = intent.revision;
+        let bytes = if let Some(instance) = instance {
+            datagram::encode_lite_media_intent(
+                &LiteMediaIntent {
+                    intent: Some(intent),
+                    instance: Some(instance),
+                },
+                budget,
+            )
+        } else if resource.sent.is_some() {
+            datagram::encode_intent(&intent, budget)
+        } else {
+            return Err(Error::ColdInstanceRequired);
+        }
+        .map_err(Error::Codec)?;
+        resource.install(revision, bytes, now)
+    }
+
+    /// Terminal logical retirement, including while disconnected. Stop local
+    /// use immediately. Only a `Retired` result confirms cutoff on a live
+    /// binding; a successor HTTPS lifecycle is responsible for predecessor drain.
+    pub fn retire_resource(&mut self, id: u64, revision: u64, now: Duration) -> Result<(), Error> {
+        let resource = self.resources.get_mut(&id).ok_or(Error::UnknownResource)?;
+        if revision < resource.revision || revision == resource.revision && !resource.retiring {
+            return Err(Error::Revision);
+        }
+        let (Some(budget), Some(_)) = (self.budget, &resource.sent) else {
+            self.resources.remove(&id);
+            return Ok(());
+        };
+        let bytes = datagram::encode_intent(
+            &ControlIntent {
+                resource: id,
+                revision,
+                action: Some(Action::Retire(
+                    pulsebeam_proto::state::control_intent::Retire {},
+                )),
+            },
+            budget,
+        )
+        .map_err(Error::Codec)?;
+        resource.install(revision, bytes, now)?;
+        resource.retiring = true;
+        Ok(())
+    }
+
+    /// Renew or revoke verified catalog scope, even while disconnected. Results
+    /// of earlier authorization callbacks cannot alter a successor's cache.
+    pub fn set_catalog_scope(
+        &mut self,
+        generation: u64,
+        scope: Option<NonZeroU64>,
+        now: Duration,
+    ) -> Result<(), Error> {
+        if generation != self.generation || generation == 0 {
+            return Err(Error::Generation);
+        }
+        if scope != self.catalog_scope {
+            self.reset_catalog(scope, now);
+        }
+        Ok(())
+    }
+
+    fn reset_catalog(&mut self, scope: Option<NonZeroU64>, now: Duration) {
+        let clear = scope != self.catalog_scope || scope.is_none();
+        self.catalog_scope = scope;
+        let start = (self.budget.is_some() && scope.is_some()).then_some(now);
+        for query in self.queries.values_mut() {
+            query.reset(start, clear);
+        }
+    }
+
+    pub fn open_catalog(&mut self, room: &str, now: Duration) -> Result<(), Error> {
+        if !is_application_name(room) {
+            return Err(Error::Room);
+        }
+        if self.queries.contains_key(room) {
+            return Ok(());
+        }
+        if self.queries.len() >= MAX_QUERIES {
+            return Err(Error::Capacity);
+        }
+        let start = (self.budget.is_some() && self.catalog_scope.is_some()).then_some(now);
+        self.queries.insert(room.to_owned(), Query::new(start));
+        Ok(())
+    }
+
+    pub fn close_catalog(&mut self, room: &str) {
+        self.queries.remove(room);
+    }
+
+    pub fn catalog(&self, room: &str) -> Option<CatalogSnapshot<'_>> {
+        self.queries.get(room).map(Query::snapshot)
+    }
+
+    /// Current earliest deadline, not a timer identity. Re-read after every
+    /// mutation or poll; unrelated outstanding resource work does not gate it.
+    pub fn next_deadline(&self) -> Option<Duration> {
+        self.next().map(|(at, _)| at)
+    }
+
+    /// Offer at most one current payload due at `now`. Hosts may poll a bounded
+    /// number of times per turn, then consult the latest deadline again.
+    pub fn poll(&mut self, now: Duration) -> Result<Option<Transmission>, Error> {
+        let Some(((at, target), budget)) = self.next().zip(self.budget) else {
+            return Ok(None);
+        };
+        if at > now {
+            return Ok(None);
+        }
+        let payload = match target {
+            Target::Resource(id) => {
+                let Some(image) = self.resources.get_mut(&id).and_then(|r| r.sent.as_mut()) else {
+                    return Ok(None);
+                };
+                image.retry.offer(now, RESOURCE_RECHECK)
+            }
+            Target::Catalog(room) => {
+                let room = room.to_owned();
+                let Some(query) = self.queries.get_mut(&room) else {
+                    return Ok(None);
+                };
+                query.poll(&room, now, budget, &mut self.catalog_serial)?
+            }
+        };
+        Ok(Some(Transmission {
+            generation: self.generation,
+            payload,
+        }))
+    }
+
+    /// Feed one payload only from the exact authenticated control binding.
+    /// `None` includes duplicates, old generations, and other message families
+    /// (such as ownership proofs). Invalid payloads do not mutate state.
+    pub fn receive(&mut self, generation: u64, payload: &[u8], now: Duration) -> Option<Update> {
+        let budget = self.budget_for(generation)?;
+        if let Ok(result) = datagram::decode_result(payload, budget) {
+            let resource = self.resources.get_mut(&result.resource)?;
+            let image = resource.sent.as_mut()?;
+            if result.revision != resource.revision
+                || result.version <= image.version
+                || image.retry.attempts == 0
+                || match result.outcome {
+                    Some(Outcome::Live(_)) => resource.retiring,
+                    Some(Outcome::Retired(_)) => !resource.retiring,
+                    _ => false,
+                }
+            {
+                return None;
+            }
+            image.version = result.version;
+            image.retry.deadline = None;
+            if matches!(result.outcome, Some(Outcome::Retired(_))) {
+                self.resources.remove(&result.resource);
+            }
+            return Some(Update::Resource(result));
+        }
+        let result = datagram::decode_catalog_result(payload, budget).ok()?;
+        let (room, query) = self
+            .queries
+            .iter_mut()
+            .find(|(_, query)| query.expects(&result))?;
+        let problem = query.apply(room, result, now, budget, &mut self.catalog_serial);
+        Some(Update::Catalog {
+            room: room.clone(),
+            problem,
+        })
+    }
+
+    fn budget_for(&self, generation: u64) -> Option<usize> {
+        self.budget.filter(|_| generation == self.generation)
+    }
+
+    fn next(&self) -> Option<(Duration, Target<'_>)> {
+        self.resources
+            .iter()
+            .filter_map(|(&id, resource)| {
+                Some((
+                    resource.sent.as_ref()?.retry.deadline?,
+                    Target::Resource(id),
+                ))
+            })
+            .chain(
+                self.queries
+                    .iter()
+                    .filter_map(|(room, query)| Some((query.deadline()?, Target::Catalog(room)))),
+            )
+            .min_by_key(|(at, _)| *at)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Resource(u64),
+    Catalog(&'a str),
+}
+
+impl Resource {
+    fn install(&mut self, revision: u64, bytes: Vec<u8>, now: Duration) -> Result<(), Error> {
+        if let Some(current) = &self.sent
+            && revision == self.revision
+        {
+            return if bytes == current.retry.bytes {
+                Ok(())
+            } else {
+                Err(Error::Revision)
+            };
+        }
+        let version = self.sent.as_ref().map_or(0, |current| current.version);
+        self.revision = revision;
+        self.sent = Some(ResourceImage {
+            version,
+            retry: Retry::new(bytes, now),
+        });
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Retry {
+    bytes: Vec<u8>,
+    deadline: Option<Duration>,
+    attempts: usize,
+}
+
+impl Retry {
+    fn new(bytes: Vec<u8>, now: Duration) -> Self {
+        Self {
+            bytes,
+            deadline: Some(now),
+            attempts: 0,
+        }
+    }
+
+    fn offer(&mut self, now: Duration, recheck: Duration) -> Vec<u8> {
+        let delay = FAST_RETRY.get(self.attempts).copied().unwrap_or(recheck);
+        self.attempts = self
+            .attempts
+            .saturating_add(1)
+            .min(FAST_RETRY.len().saturating_add(1));
+        self.deadline = now.checked_add(delay);
+        self.bytes.clone()
+    }
+
+    fn fast_exhausted(&self) -> bool {
+        self.attempts > FAST_RETRY.len()
+    }
+}
+
+fn next_serial(serial: &mut u64) -> Result<u64, Error> {
+    let next = serial.checked_add(1).ok_or(Error::Capacity)?;
+    *serial = next;
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests;
