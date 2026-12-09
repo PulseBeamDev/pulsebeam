@@ -923,3 +923,65 @@ enum CloseReason {
                                     // policy or deliberate reconnect.
   TRANSPORT_UNSUPPORTED = 8;   // Wait for supported runtime/profile/configuration.
 }
+
+// ============================================================================
+// 9. Standalone RTP control datagrams
+// ============================================================================
+
+// Each payload is one raw message of the negotiated direction, limited to the
+// available RTP payload budget and at most 1024 bytes. Fields are in ascending
+// order with minimal varints. Do not send unknown or duplicate fields or
+// explicitly encode implicit defaults.
+
+// One complete desired value in the client-to-authority direction. A resource
+// is a nonzero lifetime key scoped to the connection and is never reused. Its
+// nonzero revision is independent of the key and increases without wrapping.
+message ControlIntent {
+  uint64 resource = 1;
+  uint64 revision = 2;
+
+  oneof action {
+    ControlPublication publication = 3;
+    ControlSubscription subscription = 4;
+    Retire retire = 5;
+  }
+
+  message Retire {} // Terminal for this resource lifetime.
+}
+
+message ControlPublication {
+  string name = 1; // Literal application name, [A-Za-z0-9_-]{1,36}.
+  uint32 profile_id = 2; // Nonzero reference into the agreed directional table.
+  ResourceSettings settings = 3; // Required, with no receive variant.
+  optional uint64 binding_id = 4; // Nonzero exact binding when present.
+}
+
+message ControlSubscription {
+  string room = 1; // Literal admission room, [A-Za-z0-9_-]{1,36}.
+  string publication_id = 2; // Opaque canonical publication ID, 1..128 UTF-8 bytes.
+  uint32 profile_id = 3; // Nonzero reference into the agreed directional table.
+  ResourceSettings settings = 4; // Required; the profile determines the receive variant.
+  optional uint64 binding_id = 5; // Nonzero exact binding when present.
+}
+
+// An authoritative result, not an acknowledgment of a packet. The resource
+// and evaluated revision are nonzero. A separate nonzero state version orders
+// observations, including state changes at an unchanged intent revision.
+message ControlResult {
+  uint64 resource = 1;
+  uint64 revision = 2;
+  uint64 version = 6; // Disjoint from intent action tags, like the outcome tags.
+
+  oneof outcome {
+    ControlLive live = 7;
+    Retired retired = 8;
+    Failure failure = 9;
+  }
+
+  message Retired {}
+}
+
+message ControlLive {
+  string publication_id = 1; // Opaque canonical publication ID, 1..128 UTF-8 bytes.
+  uint64 binding_id = 2; // Nonzero exact ready binding.
+}
