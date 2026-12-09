@@ -152,6 +152,28 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
 
+    tx.restrict_publication(&http, &voice_source.instance.mid)
+        .await?;
+    let revoked = tx.await_result(byte_source.resource, 1).await?;
+    ensure!(
+        matches!(revoked.outcome, Some(Outcome::Gone(failure)) if failure.code() == wire::FailureCode::PermissionDenied)
+            && revoked.version > byte_source.version,
+        "grant replacement did not revoke the ByteRecord binding"
+    );
+    ensure!(tx.bindings.live(voice_source.resource).is_some());
+    ensure!(tx.bindings.live(byte_source.resource).is_none());
+    let changes = tx.change_desired(|_| ())?;
+    ensure!(
+        changes
+            == [BindingChange::Retire {
+                generation: tx.generation,
+                resource: byte_source.resource
+            }]
+    );
+    for change in changes {
+        tx.bindings.apply(change)?;
+    }
+
     for installed in [voice_source, byte_source] {
         let resource = installed.resource;
         let mode = (installed.instance.mid == "bytes").then_some(wire::DataDelivery::Lossy.into());
@@ -222,7 +244,7 @@ impl Peer {
         name: &str,
         replay: bool,
         successor: Option<(&Session, SuccessorProof)>,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
             (Ipv4Addr::LOCALHOST, 0).into(),
         ))
@@ -306,7 +328,7 @@ impl Peer {
         );
         let mut agent = Agent::with_request_namespace(client, uuid::Uuid::new_v4().into_bytes())?;
         agent.command(AgentCommand::Join(ROOM.into()))?;
-        let mut peer = Self {
+        let mut peer = Box::new(Self {
             bindings,
             socket,
             admission,
@@ -321,7 +343,7 @@ impl Peer {
             control: LiteControl::default(),
             generation,
             clock_origin: at,
-        };
+        });
         timeout(Duration::from_secs(4), async {
             loop {
                 if peer
@@ -358,7 +380,47 @@ impl Peer {
         now.saturating_duration_since(self.clock_origin)
     }
 
-    async fn leave(self, http: &reqwest::Client) -> Result<()> {
+    async fn restrict_publication(&mut self, http: &reqwest::Client, keep: &str) -> Result<()> {
+        use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind};
+
+        let grants = GrantSet::new(vec![
+            Grant::new(vec![ROOM.into()], vec![Action::Join], None, None, None)?,
+            Grant::new(
+                vec![ROOM.into()],
+                vec![Action::Publish],
+                None,
+                Some(TrackKind::Audio),
+                Some(keep.into()),
+            )?,
+        ])?;
+        let expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .saturating_add(120);
+        let token = pulsebeam_server::sign_participant_token(
+            &pulsebeam_server::insecure_dev_api_key()?,
+            &grants,
+            &self.participant,
+            expiry,
+        )?
+        .token;
+        let reply = execute(http, &self.admission.patch(&token, NonZeroU64::MIN)?).await?;
+        ensure!(reply.status == 204 && reply.body.is_empty());
+        let mut etags = reply
+            .headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("etag"));
+        ensure!(
+            etags
+                .next()
+                .is_some_and(|header| header.value == "\"auth-2\"")
+                && etags.next().is_none()
+        );
+        self.token = token;
+        Ok(())
+    }
+
+    async fn leave(&self, http: &reqwest::Client) -> Result<()> {
         let response = execute(http, &self.admission.delete(&self.token)?).await?;
         ensure!(response.status == reqwest::StatusCode::NO_CONTENT.as_u16());
         Ok(())
