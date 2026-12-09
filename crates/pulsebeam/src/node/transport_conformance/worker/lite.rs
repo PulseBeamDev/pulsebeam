@@ -1,6 +1,7 @@
-use std::{net::Ipv4Addr, time::Duration};
+use std::{net::Ipv4Addr, num::NonZeroU64, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use pulsebeam_agent_core::lite_control::{LiteControl, Update};
 use pulsebeam_agent_lite::{ClientAttempt, ClientSession};
 use pulsebeam_proto::{
     native_lite::{
@@ -11,7 +12,7 @@ use pulsebeam_proto::{
 };
 use pulsebeam_rtc::{
     ConnectionEntropy, Event, NetworkInput, Output, RtpConfigurationPatch, RtpWrite, Transmit,
-    TransmitTarget,
+    TransmitTarget, WriteError,
 };
 use pulsebeam_runtime::{
     rand::RngCore,
@@ -25,6 +26,9 @@ struct Peer {
     socket: pulsebeam_udp::UdpSocket,
     location: String,
     token: String,
+    control: LiteControl,
+    generation: u64,
+    clock_origin: Instant,
 }
 
 pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
@@ -34,6 +38,8 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .build()?;
     let mut tx = Peer::join(&http, endpoint, "lite-opus-source", true).await?;
     let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
+    tx.connect_control(1)?;
+    rx.connect_control(1)?;
     let budget = datagram::MAX_CONTROL_BYTES;
     let proof_query = wire::ControlOwnershipRequest { request: 1 };
     let bytes = datagram::encode_ownership_request(&proof_query, budget)
@@ -49,8 +55,24 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     rx.catalog_contains(&voice.publication, &record.publication)
         .await?;
     let predecessor = rx.location.clone();
+    let clock_origin = rx.clock_origin;
+    let mut control = std::mem::take(&mut rx.control);
+    control.disconnect(rx.generation);
+    ensure!(
+        control
+            .catalog(ROOM)
+            .is_some_and(|view| view.stale && view.completed.is_some())
+    );
     rx.leave(&http, endpoint).await?;
     let mut rx = Peer::join(&http, endpoint, "lite-opus-sink", false).await?;
+    rx.control = control;
+    rx.clock_origin = clock_origin;
+    rx.connect_control(2)?;
+    ensure!(
+        rx.control
+            .catalog(ROOM)
+            .is_some_and(|view| view.stale && view.collecting.is_none())
+    );
     ensure!(
         rx.location != predecessor,
         "Lite reconnect reused the old connection"
@@ -58,25 +80,24 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     rx.catalog_contains(&voice.publication, &record.publication)
         .await?;
     for installed in [voice, record] {
-        let retire = wire::ControlIntent {
-            resource: installed.intent.resource,
-            revision: 2,
-            action: Some(Action::Retire(wire::control_intent::Retire {})),
-        };
-        let retired = tx.exchange(&retire, None).await?;
+        let resource = installed.intent.resource;
+        tx.control
+            .retire_resource(resource, 2, tx.control_time(Instant::now()))?;
+        let retired = tx.await_result(resource, 2).await?;
         ensure!(
             matches!(retired.outcome, Some(Outcome::Retired(_)))
                 && retired.version > installed.version,
             "missing exact authoritative cutoff: {retired:?}"
         );
+        // An out-of-date sender cannot escape the edge's retained retirement fence.
         let gone = tx
-            .exchange(
-                &wire::ControlIntent {
+            .replay_retired(wire::LiteMediaIntent {
+                intent: Some(wire::ControlIntent {
                     revision: 3,
                     ..installed.intent
-                },
-                Some(&installed.source),
-            )
+                }),
+                instance: Some(installed.source),
+            })
             .await?;
         ensure!(
             matches!(gone.outcome, Some(Outcome::Failure(failure)) if failure.code() == wire::FailureCode::ResourceGone)
@@ -94,11 +115,12 @@ struct Installed {
 }
 
 async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> Result<Installed> {
-    let (name, sink_name, source_ssrc, sink_ssrc, resource) = if byte_record {
-        ("bytes", "records", 44, 45, 9)
+    let (name, sink_name, source_ssrc, sink_ssrc) = if byte_record {
+        ("bytes", "records", 44, 45)
     } else {
-        ("voice", "listen", 42, 43, 7)
+        ("voice", "listen", 42, 43)
     };
+    let resource = tx.control.open_resource()?;
     let profile = tx.profile(Direction::ClientToEdge, byte_record)?;
     let source = instance(name, source_ssrc, byte_record);
     tx.install(Direction::ClientToEdge, profile, &source)?;
@@ -113,7 +135,7 @@ async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> 
             binding_id: None,
         })),
     };
-    let live = tx.exchange(&intent, Some(&source)).await?;
+    let live = tx.exchange(&intent, &source).await?;
     let Some(Outcome::Live(publication)) = live.outcome else {
         anyhow::bail!("cold Lite publication did not install: {live:?}");
     };
@@ -122,8 +144,9 @@ async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> 
     let profile = rx.profile(Direction::EdgeToClient, byte_record)?;
     let sink = instance(sink_name, sink_ssrc, byte_record);
     rx.install(Direction::EdgeToClient, profile, &sink)?;
+    let subscription = rx.control.open_resource()?;
     let subscribe = wire::ControlIntent {
-        resource: resource + 1,
+        resource: subscription,
         revision: 1,
         action: Some(Action::Subscription(wire::ControlSubscription {
             room: ROOM.into(),
@@ -138,9 +161,9 @@ async fn attach_and_forward(tx: &mut Peer, rx: &mut Peer, byte_record: bool) -> 
             binding_id: None,
         })),
     };
-    let subscribed = rx.exchange(&subscribe, Some(&sink)).await?;
+    let subscribed = rx.exchange(&subscribe, &sink).await?;
     ensure!(
-        matches!(&subscribed.outcome, Some(Outcome::Live(target)) if target.binding_id == resource + 1 && target.publication_id == publication.publication_id),
+        matches!(&subscribed.outcome, Some(Outcome::Live(target)) if target.binding_id == subscription && target.publication_id == publication.publication_id),
         "cold Lite subscription did not install: {subscribed:?}"
     );
     verify_media(tx, rx, &source, &sink)
@@ -253,12 +276,47 @@ impl Peer {
         ensure!(answer.participant_id == name && answer.room_id == ROOM);
         let session =
             Box::new(attempt.establish(answer, &create.capabilities, Instant::now().into())?);
-        Ok(Self {
+        let mut peer = Self {
             session,
             socket,
             location,
             token,
+            control: LiteControl::default(),
+            generation: 0,
+            clock_origin: Instant::now(),
+        };
+        timeout(Duration::from_secs(4), async {
+            loop {
+                if peer
+                    .drive(Instant::now(), |_, event, _| {
+                        matches!(event, Event::Connected).then_some(())
+                    })?
+                    .is_some()
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
         })
+        .await
+        .context("Lite secure path did not connect")??;
+        Ok(peer)
+    }
+
+    fn connect_control(&mut self, generation: u64) -> Result<()> {
+        // This witness uses one verified project, room, and subject per peer.
+        self.control.connect(
+            generation,
+            datagram::MAX_CONTROL_BYTES,
+            NonZeroU64::new(1),
+            self.control_time(Instant::now()),
+        )?;
+        self.generation = generation;
+        Ok(())
+    }
+
+    fn control_time(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.clock_origin)
     }
 
     async fn leave(self, http: &reqwest::Client, endpoint: &str) -> Result<()> {
@@ -302,94 +360,87 @@ impl Peer {
     async fn exchange(
         &mut self,
         intent: &wire::ControlIntent,
-        cold: Option<&wire::LiteRtpInstance>,
+        instance: &wire::LiteRtpInstance,
     ) -> Result<wire::ControlResult> {
-        let budget = datagram::MAX_CONTROL_BYTES;
-        let bytes = match cold {
-            Some(instance) => datagram::encode_lite_media_intent(
-                &wire::LiteMediaIntent {
-                    intent: Some(intent.clone()),
-                    instance: Some(instance.clone()),
-                },
-                budget,
-            ),
-            None => datagram::encode_intent(intent, budget),
-        }
-        .map_err(|error| anyhow!("encode Lite intent: {error:?}"))?;
-        self.exchange_datagram(bytes, |payload| {
-            let result = datagram::decode_result(payload, budget).ok()?;
-            ((result.resource, result.revision) == (intent.resource, intent.revision))
-                .then_some(result)
+        self.control.submit(
+            self.generation,
+            intent.clone(),
+            Some(instance.clone()),
+            self.control_time(Instant::now()),
+        )?;
+        self.await_result(intent.resource, intent.revision).await
+    }
+
+    async fn await_result(&mut self, resource: u64, revision: u64) -> Result<wire::ControlResult> {
+        timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(result) = self.drive(Instant::now(), |_, _, update| match update {
+                    Some(Update::Resource(result))
+                        if result.resource == resource && result.revision == revision =>
+                    {
+                        Some(result)
+                    }
+                    _ => None,
+                })? {
+                    return Ok(result);
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
         })
         .await
         .with_context(|| {
-            format!(
-                "timed out awaiting Lite resource {} revision {}",
-                intent.resource, intent.revision
-            )
+            format!("timed out awaiting Lite resource {resource} revision {revision}")
+        })?
+    }
+
+    async fn replay_retired(
+        &mut self,
+        replay: wire::LiteMediaIntent,
+    ) -> Result<wire::ControlResult> {
+        let intent = replay.intent.as_ref().context("missing retired intent")?;
+        let key = (intent.resource, intent.revision);
+        let budget = datagram::MAX_CONTROL_BYTES;
+        let bytes = datagram::encode_lite_media_intent(&replay, budget)
+            .map_err(|error| anyhow!("encode retired Lite intent: {error:?}"))?;
+        self.exchange_datagram(bytes, |payload| {
+            let result = datagram::decode_result(payload, budget).ok()?;
+            ((result.resource, result.revision) == key).then_some(result)
         })
+        .await
     }
 
     async fn catalog_contains(&mut self, voice: &str, records: &str) -> Result<()> {
-        use wire::{
-            control_catalog_page::Progress, control_catalog_record::Value,
-            control_catalog_result::Outcome,
-        };
-        let budget = datagram::MAX_CONTROL_BYTES;
-        let mut cursor = Vec::new();
-        let mut view = None;
-        let mut seen_voice = false;
-        let mut seen_bytes = false;
-        for request in 1..=16 {
-            let query = wire::ControlCatalogRequest {
-                query: 1,
-                request,
-                room: ROOM.into(),
-                cursor,
-            };
-            let bytes = datagram::encode_catalog_request(&query, budget)
-                .map_err(|error| anyhow!("encode Lite catalog query: {error:?}"))?;
-            let result = self
-                .exchange_datagram(bytes, |payload| {
-                    let result = datagram::decode_catalog_result(payload, budget).ok()?;
-                    ((result.query, result.request) == (query.query, query.request))
-                        .then_some(result)
-                })
-                .await
-                .context("Lite catalog page did not answer")?;
-            let Some(Outcome::Page(page)) = result.outcome else {
-                anyhow::bail!("Lite catalog did not establish coverage: {result:?}");
-            };
-            ensure!(
-                page.room == ROOM && view.is_none_or(|revision| revision == page.view_revision)
-            );
-            view = Some(page.view_revision);
-            for track in page
-                .records
-                .iter()
-                .filter_map(|record| match &record.value {
-                    Some(Value::Track(track)) => Some(track),
+        use wire::control_catalog_record::Value;
+        self.control
+            .open_catalog(ROOM, self.control_time(Instant::now()))?;
+        timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(problem) = self.drive(Instant::now(), |_, _, update| match update {
+                    Some(Update::Catalog { problem, .. }) => problem,
                     _ => None,
-                })
-            {
-                seen_voice |= track.publication_id == voice
-                    && matches!(&track.kind, Some(wire::track::Kind::Audio(_)));
-                seen_bytes |= track.publication_id == records
-                    && matches!(&track.kind, Some(wire::track::Kind::Data(data)) if data.byte_record);
-            }
-            match page.progress {
-                Some(Progress::NextCursor(next)) => cursor = next,
-                Some(Progress::Complete(_)) => {
-                    ensure!(
-                        seen_voice && seen_bytes,
-                        "complete Lite catalog did not include the live publications"
-                    );
+                })? {
+                    anyhow::bail!("Lite catalog did not establish coverage: {problem:?}");
+                }
+                if let Some(view) = self.control.catalog(ROOM)
+                    .and_then(|snapshot| (!snapshot.stale).then_some(snapshot.completed).flatten())
+                {
+                    let mut seen_voice = false;
+                    let mut seen_bytes = false;
+                    for track in view.records.iter().filter_map(|record| match &record.value {
+                        Some(Value::Track(track)) => Some(track),
+                        _ => None,
+                    }) {
+                        seen_voice |= track.publication_id == voice
+                            && matches!(&track.kind, Some(wire::track::Kind::Audio(_)));
+                        seen_bytes |= track.publication_id == records
+                            && matches!(&track.kind, Some(wire::track::Kind::Data(data)) if data.byte_record);
+                    }
+                    ensure!(seen_voice && seen_bytes, "complete Lite catalog did not include the live publications");
                     return Ok(());
                 }
-                None => anyhow::bail!("invalid Lite catalog progress"),
+                sleep(Duration::from_millis(1)).await;
             }
-        }
-        anyhow::bail!("Lite catalog did not complete")
+        }).await.context("Lite catalog did not complete")?
     }
 
     async fn exchange_datagram<T>(
@@ -410,7 +461,7 @@ impl Peer {
                 {
                     retry = now + Duration::from_millis(25);
                 }
-                if let Some(result) = self.drive(now, |session, event| {
+                if let Some(result) = self.drive(now, |session, event, _| {
                     decode(session.control.receive_payload(&event)?)
                 })? {
                     return Ok(result);
@@ -424,8 +475,21 @@ impl Peer {
     fn drive<T>(
         &mut self,
         now: Instant,
-        mut observe: impl FnMut(&ClientSession, Event) -> Option<T>,
+        mut observe: impl FnMut(&ClientSession, Event, Option<Update>) -> Option<T>,
     ) -> Result<Option<T>> {
+        let control_time = self.control_time(now);
+        for _ in 0..4 {
+            let Some(message) = self.control.poll(control_time)? else {
+                break;
+            };
+            ensure!(message.generation == self.generation);
+            let ClientSession { control, rtc, .. } = &mut *self.session;
+            match control.write_payload(rtc, now.into(), &message.payload.into(), usize::MAX) {
+                Ok(()) => (),
+                Err(WriteError::WouldBlock) => break,
+                Err(error) => anyhow::bail!("offer Lite control: {error:?}"),
+            }
+        }
         match self.socket.try_recv_batch() {
             Ok(batch) => {
                 for packet in batch.iter() {
@@ -455,7 +519,14 @@ impl Peer {
                     );
                 }
                 Output::Event(event) => {
-                    if let Some(result) = observe(&self.session, event) {
+                    let update = self
+                        .session
+                        .control
+                        .receive_payload(&event)
+                        .and_then(|payload| {
+                            self.control.receive(self.generation, payload, control_time)
+                        });
+                    if let Some(result) = observe(&self.session, event, update) {
                         return Ok(Some(result));
                     }
                 }
@@ -517,8 +588,8 @@ async fn verify_media(
                 sequence = sequence.checked_add(1).context("Lite witness sequence")?;
                 next = now + Duration::from_millis(20);
             }
-            tx.drive(now, |_, _| None::<()>)?;
-            if let Some(packet) = rx.drive(now, |_, event| match event {
+            tx.drive(now, |_, _, _| None::<()>)?;
+            if let Some(packet) = rx.drive(now, |_, event, _| match event {
                 Event::Rtp { mid, packet, .. } if mid.as_ref() == sink.mid => Some(packet),
                 _ => None,
             })? {

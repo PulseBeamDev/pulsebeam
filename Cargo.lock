@@ -4016,6 +4016,7 @@ dependencies = [
  "parking_lot",
  "pprof",
  "prost 0.14.4",
+ "pulsebeam-agent-core",
  "pulsebeam-agent-lite",
  "pulsebeam-agent-native",
  "pulsebeam-agent-quic",
