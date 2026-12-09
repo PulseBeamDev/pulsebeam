@@ -1,5 +1,9 @@
 use super::*;
-use pulsebeam_core::packet::RtpPacket;
+use pulsebeam_core::{
+    packet::RtpPacket,
+    rtp_wire::{PacketLayout, RtpExtensionForm},
+};
+use pulsebeam_proto::data_endpoint::{SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES};
 
 const NOW: Duration = Duration::ZERO;
 const HOLD: Duration = Duration::from_millis(10);
@@ -35,48 +39,144 @@ fn decoded(rx: &mut Receiver, now: Duration) -> Assembly {
     assembly
 }
 
-#[test]
-fn bounded_rtp_round_trip_preserves_a_full_record_across_sequence_wrap() {
-    const PLAINTEXT_BUDGET: u16 = 1216;
-    let stream = ByteStream::new(15, 103, PLAINTEXT_BUDGET).unwrap();
-    let mut rx = receiver(stream);
-    let bytes: Vec<_> = (0..=u16::MAX).map(|n| n.to_be_bytes()[1]).collect();
-    let packets = fragments(stream, u16::MAX, 8, &bytes);
-    let count = packets.len();
-    let mut record = None;
-    for (i, encoded) in packets.into_iter().enumerate() {
-        assert!(encoded.len() <= usize::from(PLAINTEXT_BUDGET));
-        let rtp = RtpPacket::parse(&encoded).unwrap();
-        assert_eq!(rtp.marker(), i == count - 1);
-        assert_eq!(rtp.sequence(), u16::MAX.wrapping_add(i.try_into().unwrap()));
-        rx.push(NOW, NOW, &encoded).unwrap();
-        let assembly = decoded(&mut rx, NOW);
-        assert!(!assembly.discontinuity);
-        assert_eq!(assembly.record.is_some(), rtp.marker());
-        record = assembly.record;
-    }
-    let record = record.unwrap();
-    assert_eq!((record.sequence, record.timestamp), (8, 44));
-    assert_eq!(record.bytes, bytes);
-    assert_eq!(rx.deadline(), None);
+fn push_typed(
+    rx: &mut Receiver,
+    now: Duration,
+    arrived_at: Duration,
+    primary: &[u8],
+) -> Result<(), Refused> {
+    let packet = RtpPacket::parse(primary).unwrap();
+    rx.push_primary(
+        now,
+        arrived_at,
+        RtpHeader::from(&packet),
+        packet.payload(),
+        TopicMode::Ordered,
+    )
 }
 
 #[test]
-fn initial_suffix_can_wait_for_its_reordered_prefix_across_wrap() {
+fn typed_and_bare_adapters_cross_a_full_record_and_sequence_wrap() {
+    // Match the protected ByteRecord RTC loopback: 1200 bytes including MID
+    // "data", the 16-byte AEAD tag and room for a 2-byte RTX OSN.
+    const PROTECTED_CAP: usize = 1200;
+    let header_bytes = PacketLayout::new(
+        0,
+        [(1, b"data".len())].into_iter(),
+        RtpExtensionForm::OneByte,
+    )
+    .unwrap()
+    .wire_bytes();
+    let overhead = header_bytes + 16 + 2;
+    let bare = ByteStream::new(15, SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES).unwrap();
+    let typed_receive =
+        ByteStream::from_payload_budget(15, SCTP_RTP_PAYLOAD_TYPE, PROTECTED_CAP - overhead)
+            .unwrap();
+    // Opaque packets must also fit the browser leg without refragmenting.
+    let payload_budget = typed_receive.payload_budget().min(bare.payload_budget());
+    let typed_send =
+        ByteStream::from_payload_budget(15, SCTP_RTP_PAYLOAD_TYPE, payload_budget).unwrap();
+    let bytes: Vec<_> = (0..=u16::MAX).map(|n| n.to_be_bytes()[1]).collect();
+    let count = bytes
+        .len()
+        .div_ceil(payload_budget - byte_record::HEADER_BYTES);
+    let extended_first = 0x7_ffff;
+    let sampled_at = Duration::from_secs(1);
+    let expires = sampled_at + HOLD;
+    for from_typed in [true, false] {
+        let (mut tx, mut rx) = if from_typed {
+            (
+                Sender::new_extended(typed_send, extended_first),
+                receiver(bare),
+            )
+        } else {
+            (Sender::new(bare, u16::MAX), receiver(typed_receive))
+        };
+        let push = if from_typed {
+            Receiver::push
+        } else {
+            push_typed
+        };
+        let next = |tx: &mut Sender, i: usize| {
+            if !from_typed {
+                return tx.next_packet(sampled_at).unwrap();
+            }
+            let output = tx.next_payload(sampled_at).unwrap();
+            assert_eq!(output.sequence, extended_first + u64::try_from(i).unwrap());
+            let mut packet = Vec::with_capacity(bare.0.wire_budget());
+            assert!(bare.0.write(
+                u16::try_from(output.sequence & u64::from(u16::MAX)).unwrap(),
+                output.timestamp,
+                output.marker,
+                output.payload,
+                &mut packet,
+            ));
+            packet
+        };
+        tx.enqueue(bytes.clone(), sampled_at, expires).unwrap();
+        let packets: Vec<_> = (0..count).map(|i| next(&mut tx, i)).collect();
+        assert!(tx.next_payload(sampled_at).is_none());
+        assert_eq!(tx.deadline(), None);
+        for (i, encoded) in packets.iter().enumerate() {
+            let rtp = RtpPacket::parse(encoded).unwrap();
+            assert_eq!(rtp.sequence(), u16::MAX.wrapping_add(i.try_into().unwrap()));
+            assert_eq!(rtp.timestamp(), 90_000);
+            assert_eq!(rtp.marker(), i == count - 1);
+            assert!(rtp.payload().len() + overhead <= PROTECTED_CAP);
+            assert!(encoded.len() <= usize::from(SCTP_RTP_PLAINTEXT_BYTES));
+            if !rtp.marker() {
+                assert_eq!(rtp.payload().len(), payload_budget);
+            }
+        }
+
+        // Begin with the suffix just after rollover. A duplicate cannot
+        // replace it, and the cold window must wait for the prefix.
+        push(&mut rx, sampled_at, sampled_at, &packets[1]).unwrap();
+        assert_eq!(rx.deadline(), Some(expires));
+        assert_eq!(
+            push(&mut rx, sampled_at, sampled_at, &packets[1]),
+            Err(Refused::Ordering(jitter::Rejected::Duplicate))
+        );
+        let early = sampled_at + HOLD / 2;
+        assert!(matches!(rx.poll(early).unwrap(), Step::Pending));
+        push(&mut rx, early, early, &packets[0]).unwrap();
+        assert!(decoded(&mut rx, early).record.is_none());
+        assert!(decoded(&mut rx, early).record.is_none());
+        let mut record = None;
+        for (i, encoded) in packets.iter().enumerate().skip(2) {
+            push(&mut rx, early, early, encoded).unwrap();
+            let assembly = decoded(&mut rx, early);
+            assert!(!assembly.discontinuity);
+            assert_eq!(assembly.record.is_some(), i == count - 1);
+            record = assembly.record;
+        }
+        let record = record.unwrap();
+        assert_eq!((record.sequence, record.timestamp), (0, 90_000));
+        assert_eq!(record.bytes, bytes);
+        assert_eq!(rx.deadline(), None);
+
+        tx.enqueue(b"next".to_vec(), sampled_at, expires).unwrap();
+        push(&mut rx, early, early, &next(&mut tx, count)).unwrap();
+        let next = decoded(&mut rx, early).record.unwrap();
+        assert_eq!((next.sequence, next.timestamp), (1, record.timestamp));
+        assert_eq!(next.bytes, b"next");
+    }
+}
+
+#[test]
+fn latest_can_wait_for_its_reordered_initial_prefix_across_wrap() {
     let stream = ByteStream::new(15, 103, 24).unwrap();
     let packets = fragments(stream, u16::MAX, 7, b"abcd");
     let early = HOLD / 2;
-    for push in [Receiver::push, Receiver::push_latest] {
-        let mut rx = receiver(stream);
-        push(&mut rx, NOW, NOW, &packets[1]).unwrap();
-        assert_eq!(rx.deadline(), Some(HOLD));
-        assert!(matches!(rx.poll(early).unwrap(), Step::Pending));
-        push(&mut rx, early, early, &packets[0]).unwrap();
-        assert_eq!(rx.deadline(), Some(early));
-        assert!(decoded(&mut rx, early).record.is_none());
-        assert_eq!(decoded(&mut rx, early).record.unwrap().bytes, b"abcd");
-        assert_eq!(rx.deadline(), None);
-    }
+    let mut rx = receiver(stream);
+    rx.push_latest(NOW, NOW, &packets[1]).unwrap();
+    assert_eq!(rx.deadline(), Some(HOLD));
+    assert!(matches!(rx.poll(early).unwrap(), Step::Pending));
+    rx.push_latest(early, early, &packets[0]).unwrap();
+    assert_eq!(rx.deadline(), Some(early));
+    assert!(decoded(&mut rx, early).record.is_none());
+    assert_eq!(decoded(&mut rx, early).record.unwrap().bytes, b"abcd");
+    assert_eq!(rx.deadline(), None);
 }
 
 #[test]
@@ -101,43 +201,100 @@ fn initial_suffix_expires_without_inventing_a_preceding_gap() {
 #[test]
 fn rtp_reorder_settles_one_gap_without_more_input_and_cannot_reopen_it() {
     let stream = ByteStream::new(15, 103, 24).unwrap();
-    let mut rx = receiver(stream);
     let packets = fragments(stream, 100, 1, b"abcdef");
     let next_record = fragments(stream, 103, 2, b"xy");
-    rx.push(NOW, NOW, &packets[0]).unwrap();
-    assert!(decoded(&mut rx, NOW).record.is_none());
-    rx.push(NOW, NOW, &packets[2]).unwrap();
-    assert_eq!(rx.deadline(), Some(HOLD));
-    assert!(matches!(rx.poll(NOW).unwrap(), Step::Pending));
-    assert!(matches!(rx.poll(HOLD).unwrap(), Step::Gap(range) if range == (101..102)));
-    assert!(decoded(&mut rx, HOLD).record.is_none());
-    assert_eq!(rx.deadline(), None);
-    assert_eq!(
-        rx.push(HOLD, HOLD, &packets[1]),
-        Err(Refused::Ordering(jitter::Rejected::Late))
-    );
-    assert!(matches!(rx.poll(HOLD).unwrap(), Step::Pending));
-    rx.push(HOLD, HOLD, &next_record[0]).unwrap();
-    assert_eq!(decoded(&mut rx, HOLD).record.unwrap().bytes, b"xy");
+    for push in [Receiver::push, push_typed] {
+        let mut rx = receiver(stream);
+        push(&mut rx, NOW, NOW, &packets[0]).unwrap();
+        assert!(decoded(&mut rx, NOW).record.is_none());
+        push(&mut rx, NOW, NOW, &packets[2]).unwrap();
+        assert_eq!(rx.deadline(), Some(HOLD));
+        assert!(matches!(rx.poll(NOW).unwrap(), Step::Pending));
+        assert!(matches!(rx.poll(HOLD).unwrap(), Step::Gap(range) if range == (101..102)));
+        assert!(decoded(&mut rx, HOLD).record.is_none());
+        assert_eq!(rx.deadline(), None);
+        assert_eq!(
+            push(&mut rx, HOLD, HOLD, &packets[1]),
+            Err(Refused::Ordering(jitter::Rejected::Late))
+        );
+        assert!(matches!(rx.poll(HOLD).unwrap(), Step::Pending));
+        push(&mut rx, HOLD, HOLD, &next_record[0]).unwrap();
+        assert_eq!(decoded(&mut rx, HOLD).record.unwrap().bytes, b"xy");
+    }
 }
 
 #[test]
 fn wrong_scope_and_oversize_packets_do_not_establish_an_ordering_origin() {
     let stream = ByteStream::new(15, 103, 24).unwrap();
     assert!(ByteStream::new(15, 79, 24).is_none());
-    let mut rx = receiver(stream);
-    for wrong in [
-        ByteStream::new(14, 103, 24).unwrap(),
-        ByteStream::new(15, 104, 24).unwrap(),
-    ] {
-        let datagram = fragments(wrong, 900, 1, b"x");
-        assert_eq!(rx.push(NOW, NOW, &datagram[0]), Err(Refused::Binding));
+    for push in [Receiver::push, push_typed] {
+        let mut rx = receiver(stream);
+        for wrong in [
+            ByteStream::new(14, 103, 24).unwrap(),
+            ByteStream::new(15, 104, 24).unwrap(),
+        ] {
+            let datagram = fragments(wrong, 900, 1, b"x");
+            assert_eq!(push(&mut rx, NOW, NOW, &datagram[0]), Err(Refused::Binding));
+        }
+        let wide = ByteStream::new(15, 103, 32).unwrap();
+        let datagram = fragments(wide, 900, 1, b"abcd");
+        assert_eq!(push(&mut rx, NOW, NOW, &datagram[0]), Err(Refused::Wire));
+        assert_eq!(rx.deadline(), None);
+        let datagram = fragments(stream, 100, 1, b"ok");
+        push(&mut rx, NOW, NOW, &datagram[0]).unwrap();
+        assert_eq!(decoded(&mut rx, NOW).record.unwrap().bytes, b"ok");
     }
-    let wide = ByteStream::new(15, 103, 32).unwrap();
-    let datagram = fragments(wide, 900, 1, b"abcd");
-    assert_eq!(rx.push(NOW, NOW, &datagram[0]), Err(Refused::Wire));
+}
+
+#[test]
+fn typed_sender_and_receiver_expire_a_partial_record_without_a_tail_gap() {
+    let stream = ByteStream::from_payload_budget(15, 103, 12).unwrap();
+    let mut tx = Sender::new_extended(stream, 0x1_ffff);
+    let mut rx = receiver(stream).with_assembly_lifetime(HOLD);
+    tx.enqueue(b"abcd".to_vec(), NOW, HOLD).unwrap();
+    let prefix = tx.next_payload(NOW).unwrap();
+    assert_eq!(prefix.sequence, 0x1_ffff);
+    assert!(!prefix.marker);
+    rx.push_primary(
+        NOW,
+        NOW,
+        RtpHeader {
+            sequence: u16::MAX,
+            timestamp: prefix.timestamp,
+            ssrc: 15,
+            payload_type: 103,
+            marker: prefix.marker,
+        },
+        prefix.payload,
+        TopicMode::Lossy,
+    )
+    .unwrap();
+    assert!(decoded(&mut rx, NOW).record.is_none());
+    assert_eq!(tx.deadline(), Some(HOLD));
+    assert_eq!(rx.deadline(), Some(HOLD));
+    assert!(tx.next_payload(HOLD).is_none());
+    assert!(matches!(rx.poll(HOLD).unwrap(), Step::RecordExpired(0)));
+    assert!(matches!(rx.poll(HOLD).unwrap(), Step::Pending));
+    assert_eq!(tx.deadline(), None);
     assert_eq!(rx.deadline(), None);
-    let datagram = fragments(stream, 100, 1, b"ok");
-    rx.push(NOW, NOW, &datagram[0]).unwrap();
-    assert_eq!(decoded(&mut rx, NOW).record.unwrap().bytes, b"ok");
+    tx.enqueue(b"ok".to_vec(), HOLD, HOLD * 2).unwrap();
+    assert_eq!(tx.next_payload(HOLD).unwrap().sequence, 0x2_0000);
+}
+
+#[test]
+fn extended_sender_never_wraps_or_admits_a_record_that_cannot_finish() {
+    let stream = ByteStream::from_payload_budget(15, 103, 12).unwrap();
+    let mut tx = Sender::new_extended(stream, u64::MAX);
+    assert_eq!(
+        tx.enqueue(b"long".to_vec(), NOW, HOLD),
+        Err(SendRefused::Exhausted)
+    );
+    tx.enqueue(b"ok".to_vec(), NOW, HOLD).unwrap();
+    let packet = tx.next_payload(NOW).unwrap();
+    assert_eq!(packet.sequence, u64::MAX);
+    assert!(packet.marker);
+    assert_eq!(
+        tx.enqueue(Vec::new(), NOW, HOLD),
+        Err(SendRefused::Exhausted)
+    );
 }

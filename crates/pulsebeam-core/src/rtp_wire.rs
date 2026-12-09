@@ -40,13 +40,16 @@ impl BareRtp {
         self.wire_budget().saturating_sub(RTP_HEADER_BYTES)
     }
 
+    pub fn matches_primary(self, ssrc: u32, payload_type: u8) -> bool {
+        self.ssrc == ssrc && self.payload_type == payload_type
+    }
+
     pub fn parse(self, bytes: &[u8]) -> Result<RtpPacket<'_>, BareRtpError> {
         if bytes.len() > self.wire_budget() {
             return Err(BareRtpError::Wire);
         }
         let packet = RtpPacket::parse(bytes).map_err(|_| BareRtpError::Wire)?;
-        if packet.ssrc() != self.ssrc
-            || packet.payload_type() != self.payload_type
+        if !self.matches_primary(packet.ssrc(), packet.payload_type())
             || packet.extension_profile().is_some()
             || packet.first_csrc().is_some()
         {
@@ -96,6 +99,18 @@ pub struct RtpHeader {
     pub ssrc: u32,
     pub payload_type: u8,
     pub marker: bool,
+}
+
+impl From<&RtpPacket<'_>> for RtpHeader {
+    fn from(packet: &RtpPacket<'_>) -> Self {
+        Self {
+            sequence: packet.sequence(),
+            timestamp: packet.timestamp(),
+            ssrc: packet.ssrc(),
+            payload_type: packet.payload_type(),
+            marker: packet.marker(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

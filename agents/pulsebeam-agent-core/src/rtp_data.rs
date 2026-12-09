@@ -4,19 +4,20 @@
 
 use std::{num::NonZeroUsize, ops::Range, time::Duration};
 
-use pulsebeam_core::rtp_wire::{BareRtp, BareRtpError};
+use pulsebeam_core::rtp_wire::{BareRtp, BareRtpError, RTP_HEADER_BYTES, RtpHeader};
 
 use crate::{
+    TopicMode,
     byte_record::{self, Assembler, Assembly, Fragment, Fragments},
     jitter::{self, Buffer, ClockWentBackwards, Input, Limits, Output, Push},
 };
 
-/// An extension-free byte-record stream. The budget is RTP plaintext, after
-/// any carrier protection and additional negotiated repair overhead.
+/// Exact primary SSRC and payload type, with the effective RTP payload ceiling.
 #[derive(Clone, Copy)]
 pub struct ByteStream(BareRtp);
 
 impl ByteStream {
+    /// Construct from the plaintext datagram budget of a bare RTP carrier.
     pub fn new(ssrc: u32, payload_type: u8, plaintext_bytes: u16) -> Option<Self> {
         Self::from_rtp(BareRtp::new(ssrc, payload_type, plaintext_bytes)?)
     }
@@ -25,8 +26,20 @@ impl ByteStream {
         (wire.payload_budget() > byte_record::HEADER_BYTES).then_some(Self(wire))
     }
 
+    /// Construct from an installed primary's effective payload budget, after
+    /// the carrier accounts for RTP headers, extensions, protection and RTX.
+    /// The budget includes the byte-record fragment header.
+    pub fn from_payload_budget(ssrc: u32, payload_type: u8, payload_bytes: usize) -> Option<Self> {
+        let bare_bytes = u16::try_from(payload_bytes.checked_add(RTP_HEADER_BYTES)?).ok()?;
+        Self::new(ssrc, payload_type, bare_bytes)
+    }
+
+    pub fn payload_budget(self) -> usize {
+        self.0.payload_budget()
+    }
+
     pub fn fragments(self, record: u64, bytes: &[u8]) -> Option<Fragments<'_>> {
-        Fragments::new(record, bytes, self.0.payload_budget())
+        Fragments::new(record, bytes, self.payload_budget())
     }
 
     /// The pacing owner supplies the primary sequence and a single sampling
@@ -55,7 +68,7 @@ impl ByteStream {
 /// supplies the first RTP sequence and each record's sampling time/deadline.
 pub struct Sender {
     stream: ByteStream,
-    sequence: u16,
+    sequence: Option<u64>,
     next_record: Option<u64>,
     record: Option<Outgoing>,
     scratch: Vec<u8>,
@@ -76,14 +89,27 @@ pub enum SendRefused {
     Exhausted,
 }
 
+/// One primary packet ready for the carrier to write. Its sequence is not
+/// truncated to the 16-bit RTP wire field.
+pub struct SendPacket<'a> {
+    pub sequence: u64,
+    pub timestamp: u32,
+    pub marker: bool,
+    pub payload: &'a [u8],
+}
+
 impl Sender {
     pub fn new(stream: ByteStream, sequence: u16) -> Self {
+        Self::new_extended(stream, u64::from(sequence))
+    }
+
+    pub fn new_extended(stream: ByteStream, sequence: u64) -> Self {
         Self {
             stream,
-            sequence,
+            sequence: Some(sequence),
             next_record: Some(0),
             record: None,
-            scratch: vec![0; stream.0.payload_budget()],
+            scratch: vec![0; stream.payload_budget()],
         }
     }
 
@@ -101,6 +127,16 @@ impl Sender {
             return Err(SendRefused::Busy);
         }
         let id = self.next_record.ok_or(SendRefused::Exhausted)?;
+        let sequence = self.sequence.ok_or(SendRefused::Exhausted)?;
+        let fragment_bytes = self
+            .stream
+            .payload_budget()
+            .saturating_sub(byte_record::HEADER_BYTES);
+        let additional = bytes.len().div_ceil(fragment_bytes).saturating_sub(1);
+        let additional = u64::try_from(additional).map_err(|_| SendRefused::Exhausted)?;
+        sequence
+            .checked_add(additional)
+            .ok_or(SendRefused::Exhausted)?;
         self.next_record = id.checked_add(1);
         // 90 kHz RTP sampling time, modulo the wire timestamp space.
         let ticks = sampled_at.as_nanos().saturating_mul(9) / 100_000;
@@ -115,30 +151,48 @@ impl Sender {
         Ok(())
     }
 
+    /// Bare RTP projection for the browser carrier.
     pub fn next_packet(&mut self, now: Duration) -> Option<Vec<u8>> {
+        let wire = self.stream.0;
+        let output = self.next_payload(now)?;
+        let sequence = u16::try_from(output.sequence & u64::from(u16::MAX)).ok()?;
+        let mut packet = Vec::with_capacity(wire.wire_budget());
+        wire.write(
+            sequence,
+            output.timestamp,
+            output.marker,
+            output.payload,
+            &mut packet,
+        )
+        .then_some(packet)
+    }
+
+    /// Consume one paced fragment without serializing an RTP header. The
+    /// payload is borrowed from sender scratch until the next mutable call.
+    pub fn next_payload(&mut self, now: Duration) -> Option<SendPacket<'_>> {
         self.expire(now);
+        let sequence = self.sequence?;
         let record = self.record.as_mut()?;
         let fragment = self
             .stream
             .fragments(record.id, &record.bytes)?
             .at(record.offset)?;
-        let mut packet = Vec::with_capacity(self.stream.0.wire_budget());
-        if !self.stream.encode(
-            self.sequence,
-            record.timestamp,
-            &fragment,
-            &mut self.scratch,
-            &mut packet,
-        ) {
-            return None;
-        }
-        self.sequence = self.sequence.wrapping_add(1);
-        if fragment.marker() {
+        let len = fragment.write(&mut self.scratch)?;
+        let payload = self.scratch.get(..len)?;
+        let timestamp = record.timestamp;
+        let marker = fragment.marker();
+        self.sequence = sequence.checked_add(1);
+        if marker {
             self.record = None;
         } else {
             record.offset = fragment.end();
         }
-        Some(packet)
+        Some(SendPacket {
+            sequence,
+            timestamp,
+            marker,
+            payload,
+        })
     }
 
     pub fn deadline(&self) -> Option<Duration> {
@@ -214,7 +268,7 @@ impl Receiver {
         arrived_at: Duration,
         primary: &[u8],
     ) -> Result<(), Refused> {
-        self.push_packet(now, arrived_at, primary, false)
+        self.push_packet(now, arrived_at, primary, TopicMode::Ordered)
     }
 
     pub fn push_latest(
@@ -223,7 +277,7 @@ impl Receiver {
         arrived_at: Duration,
         primary: &[u8],
     ) -> Result<(), Refused> {
-        self.push_packet(now, arrived_at, primary, true)
+        self.push_packet(now, arrived_at, primary, TopicMode::Latest)
     }
 
     fn push_packet(
@@ -231,25 +285,55 @@ impl Receiver {
         now: Duration,
         arrived_at: Duration,
         primary: &[u8],
-        latest: bool,
+        mode: TopicMode,
     ) -> Result<(), Refused> {
         let packet = self.stream.0.parse(primary).map_err(|error| match error {
             BareRtpError::Wire => Refused::Wire,
             BareRtpError::Scope => Refused::Binding,
         })?;
-        let payload = packet.payload();
+        self.push_primary(
+            now,
+            arrived_at,
+            RtpHeader::from(&packet),
+            packet.payload(),
+            mode,
+        )
+    }
+
+    /// Accept parsed primary RTP for this receiver's installed lifetime. The
+    /// carrier must verify that lifetime and normalize any RTX before calling.
+    /// The stage checks the primary SSRC, PT and effective payload ceiling
+    /// before the packet can affect the reorder window.
+    pub fn push_primary(
+        &mut self,
+        now: Duration,
+        arrived_at: Duration,
+        header: RtpHeader,
+        payload: &[u8],
+        mode: TopicMode,
+    ) -> Result<(), Refused> {
+        if !self
+            .stream
+            .0
+            .matches_primary(header.ssrc, header.payload_type)
+        {
+            return Err(Refused::Binding);
+        }
+        if payload.len() > self.stream.payload_budget() {
+            return Err(Refused::Wire);
+        }
         let retained_bytes = NonZeroUsize::new(payload.len()).ok_or(Refused::Wire)?;
-        let sequence = u32::from(packet.sequence());
+        let sequence = u32::from(header.sequence);
         let prefix =
-            Fragment::read(packet.marker(), payload).map(|fragment| fragment.starts_record());
+            Fragment::read(header.marker, payload).map(|fragment| fragment.starts_record());
         let input = Input {
             source: (),
             sequence,
-            timestamp: packet.timestamp(),
+            timestamp: header.timestamp,
             arrived_at,
             retained_bytes,
             packet: OrderedFragment {
-                marker: packet.marker(),
+                marker: header.marker,
                 payload: payload.into(),
             },
         };
@@ -261,7 +345,7 @@ impl Receiver {
         match push {
             Push::Queued | Push::Evicted(_) => {
                 if prefix == Some(true) {
-                    if latest {
+                    if mode == TopicMode::Latest {
                         self.order.supersede_before(sequence);
                     } else {
                         self.order.confirm_prefix(sequence);
