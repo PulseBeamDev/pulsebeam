@@ -55,6 +55,7 @@ const fn ring_for(budget: usize, reserved: usize) -> NonZeroUsize {
 
 const LIFECYCLE_BATCH: usize = 32;
 const INGRESS_BATCH: usize = 8;
+const FANOUT_BATCH: usize = 16;
 const SWEEP_BATCH: usize = 8;
 
 type SourceKey = NonZeroU64;
@@ -81,6 +82,7 @@ pub(crate) fn channel() -> (Control, Driver) {
             changes,
             sources: BTreeMap::new(),
             sweep: None,
+            fanout: None,
         },
     )
 }
@@ -660,12 +662,50 @@ enum Change {
 struct Installed {
     authority: Match,
     out: Sender<Delivery>,
+    ordinal: NonZeroU64,
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "one immutable image and DD snapshot across bounded fanout turns"
+)]
+struct Fanout {
+    source: SourceKey,
+    packet: Arc<Packet>,
+    dd: Option<Arc<Dd>>,
+    frontier: u64,
+    through: Option<SinkKey>,
+}
+
+impl Fanout {
+    fn advance(&mut self, publication: &Publication, budget: &mut usize) -> bool {
+        let start = self.through.map_or(std::ops::Bound::Unbounded, Excluded);
+        for (&key, route) in publication
+            .matches
+            .range((start, std::ops::Bound::Unbounded))
+        {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            self.through = Some(key);
+            if route.ordinal.get() <= self.frontier && route.authority.is_live() {
+                let _ = route.out.try_send(Delivery {
+                    authority: route.authority.clone(),
+                    packet: self.packet.clone(),
+                    dd: self.dd.clone(),
+                });
+            }
+        }
+        true
+    }
 }
 
 struct Publication {
     source: Source,
     history: History,
     matches: BTreeMap<SinkKey, Installed>,
+    frontier: u64,
 }
 
 impl Publication {
@@ -674,6 +714,7 @@ impl Publication {
             source,
             history: History::default(),
             matches: BTreeMap::new(),
+            frontier: 0,
         }
     }
 
@@ -692,6 +733,7 @@ pub(crate) struct Driver {
     changes: Receiver<Change>,
     sources: BTreeMap<SourceKey, Publication>,
     sweep: Option<(Option<SourceKey>, SourceKey)>,
+    fanout: Option<Fanout>,
 }
 
 impl Driver {
@@ -732,19 +774,27 @@ impl Driver {
         let key = authority.sink_key();
         if publication.matches.len() >= MAX_BRANCHES || publication.matches.contains_key(&key) {
             authority.finish_install(InstallState::Refused);
-        } else {
+        } else if let Some(ordinal) = publication
+            .frontier
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+        {
             publication.matches.insert(
                 key,
                 Installed {
                     authority: authority.clone(),
                     out,
+                    ordinal,
                 },
             );
             if authority.finish_install(InstallState::Installed) {
+                publication.frontier = ordinal.get();
                 authority.request_refresh();
             } else {
                 publication.matches.remove(&key);
             }
+        } else {
+            authority.finish_install(InstallState::Refused);
         }
     }
 
@@ -807,18 +857,26 @@ impl Driver {
         if publication.matches.is_empty() {
             return;
         }
-        let packet = Arc::new(packet);
-        let dd = dd.map(Arc::new);
-        for route in publication.matches.values() {
-            // Fullness does not change source history or create retry work.
-            if route.authority.is_live() {
-                let _ = route.out.try_send(Delivery {
-                    authority: route.authority.clone(),
-                    packet: packet.clone(),
-                    dd: dd.clone(),
-                });
-            }
+        self.fanout = Some(Fanout {
+            source: publication.source.0.key,
+            packet: Arc::new(packet),
+            dd: dd.map(Arc::new),
+            frontier: publication.frontier,
+            through: None,
+        });
+    }
+
+    fn drain_fanout(&mut self, budget: &mut usize) -> bool {
+        let Some(fanout) = self.fanout.as_mut() else {
+            return true;
+        };
+        if self.sources.get(&fanout.source).is_some_and(|publication| {
+            publication.source.is_live() && !fanout.advance(publication, budget)
+        }) {
+            return false;
         }
+        self.fanout = None;
+        true
     }
 }
 
@@ -831,16 +889,22 @@ impl Service for Driver {
             self.change(change);
         }
         self.sweep();
+        let mut fanout_budget = FANOUT_BATCH;
         for _ in 0..INGRESS_BATCH {
+            if !self.drain_fanout(&mut fanout_budget) || fanout_budget == 0 {
+                break;
+            }
             let Ok(ingress) = self.packets.try_recv() else {
                 break;
             };
             // Another worker may have enqueued this packet during this turn.
             self.forward(ingress, Instant::now());
         }
+        self.drain_fanout(&mut fanout_budget);
         let lifecycle = pin!(self.changes.readable()).poll(cx);
         let ingress = pin!(self.packets.readable()).poll(cx);
-        if self.sweep.is_some()
+        if self.fanout.is_some()
+            || self.sweep.is_some()
             || self.fabric.dirty.load(Ordering::Acquire)
             || lifecycle == Poll::Ready(true)
             || ingress == Poll::Ready(true)

@@ -113,6 +113,47 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
 }
 
 #[test]
+fn partial_fanout_freezes_eligibility_and_respects_revocation() {
+    let (control, driver) = channel();
+    let mut service = ManagedService::without_socket(driver);
+    let publisher = control
+        .publisher(publication(), Profile::H264, None, None)
+        .unwrap();
+    let source = publisher.source();
+    let mut branches = (0..=FANOUT_BATCH)
+        .map(|_| {
+            let (sink, subscriber) = control.subscriber(ConnectionId::new(), None);
+            let authority = control
+                .try_install(&source, &sink, grant(&source, &sink))
+                .unwrap();
+            (authority, sink, subscriber)
+        })
+        .collect::<Vec<_>>();
+    publisher.publish(packet(1, None));
+    turn(&mut service);
+    let mut deferred = None;
+    for (index, (_, _, subscriber)) in branches.iter_mut().enumerate() {
+        if subscriber.try_receive().is_none() {
+            assert!(deferred.replace(index).is_none());
+        }
+    }
+    let (old, sink, subscriber) = &mut branches[deferred.unwrap()];
+    old.revoke();
+    let successor = control
+        .try_install(&source, sink, grant(&source, sink))
+        .unwrap();
+    turn(&mut service);
+    assert_eq!(successor.install_state(), InstallState::Installed);
+    assert!(subscriber.try_receive().is_none());
+    publisher.publish(packet(2, None));
+    turn(&mut service);
+    turn(&mut service);
+    let delivery = subscriber.try_receive().unwrap();
+    assert_eq!(delivery.authority.id(), successor.id());
+    assert_eq!(delivery.packet.position, 2);
+}
+
+#[test]
 fn duplicate_and_late_revocation_never_fence_the_successor() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);
