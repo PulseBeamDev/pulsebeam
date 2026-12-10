@@ -9,7 +9,7 @@ pub(super) struct RtpReceiver {
     pub(super) kind: MediaKind,
     pub(super) fabric_profile: Option<pulsebeam_core::fabric::Profile>,
     pending: Option<CompiledRtpBinding>,
-    require_answer_fid: bool,
+    require_exact_fid: bool,
     mid: Mid,
     rid: Option<crate::media::Rid>,
     ssrc: Ssrc,
@@ -33,7 +33,7 @@ impl RtpReceiver {
             video_options: configuration.video,
             kind: configuration.kind,
             pending: Some(configuration.binding),
-            require_answer_fid: configuration.require_answer_fid,
+            require_exact_fid: configuration.require_exact_fid,
             mid: configuration.mid,
             rid: configuration.rid,
             ssrc: configuration.primary,
@@ -65,19 +65,16 @@ impl RtpReceiver {
     pub(super) fn install(
         &mut self,
         transport: &mut RtcDriver,
+        bootstrap_mid: bool,
     ) -> Result<(), RtpConfigurationError> {
         let binding = self
             .pending
             .take()
             .ok_or(RtpConfigurationError::ConnectionState)?;
-        if self.require_answer_fid {
-            let [encoding] = binding.description().encodings.as_slice() else {
-                return Err(RtpConfigurationError::Unsupported);
-            };
-            let repair = encoding.repair.ok_or(RtpConfigurationError::Unsupported)?;
-            if transport.fabric_rtp_answer_fid(self.mid, encoding.primary)
-                != Some([encoding.primary, repair])
-            {
+        if self.require_exact_fid {
+            let pair = self.fid.ok_or(RtpConfigurationError::Unsupported)?;
+            // Only a newly prepared MID can use a pair absent from the answer.
+            if bootstrap_mid && transport.fabric_rtp_answer_fid(self.mid, pair[0]) != Some(pair) {
                 return Err(RtpConfigurationError::Unsupported);
             }
         }

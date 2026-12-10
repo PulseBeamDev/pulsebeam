@@ -2032,21 +2032,6 @@ fn allocate_media(
                     })
             })
             .cloned();
-        let needs_bootstrap = allocation.video_codec == Some(crate::VideoCodecRequirement::Av1)
-            || allocation
-                .format
-                .as_ref()
-                .is_some_and(|format| crate::VideoCodecRequirement::Av1.matches(format));
-        if needs_bootstrap && reserved.is_none() {
-            block_media(
-                session,
-                slot,
-                want,
-                state::FailureCode::Incompatible,
-                "No compatible AV1 slot in the applied answer",
-            );
-            continue;
-        }
         let operation = ids.operation();
         let generation = session.generation;
         let effect = if let Some(reserved) = &reserved {

@@ -608,7 +608,10 @@ impl Connection {
             }
             .map(|installation| (false, Some(installation))),
             ReceiveTransport::Rtp(rtp) => rtp
-                .install(&mut self.transport)
+                .install(
+                    &mut self.transport,
+                    self.negotiated.media(rtp.mid()).is_some(),
+                )
                 .map(|()| (true, None))
                 .map_err(ExecutionFailureKind::from),
         };

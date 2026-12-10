@@ -152,7 +152,7 @@ pub(crate) fn receiver(
     let payload_type = binding.codec.payload_type.into();
     let kind = binding.kind;
     Ok(ReceiverRtpConfiguration {
-        require_answer_fid: !selected && binding.codec.parameters.name == "av1",
+        require_exact_fid: !selected && binding.codec.parameters.name == "av1",
         binding: rtp.compile(binding)?,
         mid,
         rid,

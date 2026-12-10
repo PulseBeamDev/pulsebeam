@@ -1262,7 +1262,12 @@ impl Connection {
             };
             leg = leg.with_answer_fid(pair);
         } else if !requires_dd && profile == pulsebeam_core::fabric::Profile::Av1 {
-            let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) else {
+            let pair = if self.native_receivers.owns_mid(mid) {
+                self.ready_fabric_receiver_fid(mid, primary)
+            } else {
+                self.transport.fabric_rtp_answer_fid(mid, primary)
+            };
+            let Some(pair) = pair else {
                 return false;
             };
             leg = leg.with_answer_fid(pair);
