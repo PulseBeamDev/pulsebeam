@@ -1144,6 +1144,10 @@ impl Connection {
         self.signaling_profile == SignalingProtocol::Whip
     }
 
+    pub(crate) fn is_native_web_rtc(&self) -> bool {
+        self.signaling_profile == SignalingProtocol::State && !self.transport.uses_lite_control()
+    }
+
     pub(crate) fn whep_rtp_output(
         &self,
         publication: PublicationKey,

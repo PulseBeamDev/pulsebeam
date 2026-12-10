@@ -513,6 +513,7 @@ impl TrackSources {
 struct TrackRuntime {
     id: crate::entity::PublicationKey,
     media: TrackSources,
+    publication_actor: Option<crate::fabric::PublicationActor>,
     origin: Option<ParticipantHandle>,
     publisher: Option<ParticipantHandle>,
     plan: Option<InstalledTrackPlan>,
@@ -778,13 +779,19 @@ impl ShardRuntime {
         if bound.direct_publisher.is_some() {
             return None;
         }
-        let publication = self.tracks.get(bound.track)?.id;
+        let track = self.tracks.get_mut(bound.track)?;
         let control = self.fabric.as_ref()?;
         let profile = bound.fanout.emission().profile();
-        bound.direct_publisher = if dedicated {
-            control.publication_actor(publication, profile, expiry, refresh)
+        bound.direct_publisher = if dedicated && control.supports_publication_actors() {
+            if track.publication_actor.is_none() {
+                track.publication_actor = Some(control.publication_actor(track.id)?);
+            }
+            track
+                .publication_actor
+                .as_ref()?
+                .publisher(profile, expiry, refresh)
         } else {
-            control.publisher(publication, profile, expiry, refresh)
+            control.publisher(track.id, profile, expiry, refresh)
         };
         bound.direct_publisher.as_ref().map(|_| ())
     }
@@ -4541,6 +4548,7 @@ impl ShardRuntime {
         let handle = self.tracks.insert(TrackRuntime {
             id: publication_id,
             media: TrackSources::default(),
+            publication_actor: None,
             origin,
             publisher,
             plan: None,

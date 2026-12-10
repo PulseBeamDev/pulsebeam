@@ -2837,10 +2837,12 @@ impl ShardExecution {
         let primary = ingress.primary_ssrc();
         use pulsebeam_core::fabric::Profile;
         let profile = emission.profile();
-        let whip = self
+        let (whip, web_rtc) = self
             .registry
             .resolve_mut(publisher)
-            .is_some_and(|owner| owner.is_whip());
+            .map_or((false, false), |owner| {
+                (owner.is_whip(), owner.is_native_web_rtc())
+            });
         let refresh = if emission.selects_dd_encoding()
             || matches!(profile, Profile::H264 | Profile::Av1)
             || (whip && profile.is_video())
@@ -2864,15 +2866,15 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        let dedicated = whip && profile == Profile::H264 && self.runtime.fabric.is_some();
-        if (whip
-            || matches!(
+        let direct =
+            whip || matches!(
                 profile,
                 Profile::Opus | Profile::H264 | Profile::Av1 | Profile::ByteRecord
-            )
-            || profile == Profile::Vp9 && emission.selects_dd_encoding())
-            && let Some(owner) = self.registry.resolve_mut(publisher)
-        {
+            ) || profile == Profile::Vp9 && emission.selects_dd_encoding();
+        let dedicated = direct
+            && (web_rtc || whip && matches!(profile, Profile::H264 | Profile::Opus))
+            && self.runtime.fabric.is_some();
+        if direct && let Some(owner) = self.registry.resolve_mut(publisher) {
             let channel = profile
                 .is_video()
                 .then(|| {

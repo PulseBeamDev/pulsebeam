@@ -113,6 +113,54 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
 }
 
 #[test]
+fn encodings_share_one_actor_but_retire_independently() {
+    let (mut control, _unpolled_legacy) = channel();
+    let mut spawned = control.capture_publication_actor();
+    let actor = control.publication_actor(publication()).unwrap();
+    let mut driver = ManagedService::without_socket(spawned.try_recv().unwrap());
+    let low = actor.publisher(Profile::H264, None, None).unwrap();
+    let high = actor.publisher(Profile::H264, None, None).unwrap();
+    assert!(spawned.try_recv().is_err());
+
+    let (sink, mut receiver) = control.subscriber(ConnectionId::new(), None);
+    let low_source = low.source();
+    let high_source = high.source();
+    let low_match = control
+        .try_install(&low_source, &sink, grant(&low_source, &sink))
+        .unwrap();
+    let high_match = control
+        .try_install(&high_source, &sink, grant(&high_source, &sink))
+        .unwrap();
+    low.publish(packet(10, None));
+    high.publish(packet(10, None));
+    turn(&mut driver);
+    assert_ne!(low_match.id(), high_match.id());
+    assert_eq!(
+        receiver.try_receive().unwrap().authority.id(),
+        low_match.id()
+    );
+    assert_eq!(
+        receiver.try_receive().unwrap().authority.id(),
+        high_match.id()
+    );
+
+    drop(low);
+    assert!(!low_match.is_live());
+    high.publish(packet(11, None));
+    turn(&mut driver);
+    let delivery = receiver.try_receive().unwrap();
+    assert_eq!(delivery.packet.position, 11);
+    assert!(delivery.authority.is_live());
+    drop(actor);
+    assert!(!delivery.authority.is_live());
+    assert!(
+        pin!(driver)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+}
+
+#[test]
 fn partial_fanout_freezes_eligibility_and_respects_revocation() {
     let (control, driver) = channel();
     let mut service = ManagedService::without_socket(driver);

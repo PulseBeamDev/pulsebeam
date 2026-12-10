@@ -73,6 +73,7 @@ pub(crate) fn channel() -> (Control, Driver) {
         fabric: fabric.clone(),
         queue: lifecycle,
         dirty: Arc::new(AtomicBool::new(false)),
+        scope: None,
     });
     (
         Control {
@@ -89,7 +90,7 @@ pub(crate) fn channel() -> (Control, Driver) {
             sources: BTreeMap::new(),
             sweep: None,
             fanout: None,
-            exact: None,
+            scope: None,
             dirty: lifecycle.dirty.clone(),
         },
     )
@@ -178,30 +179,22 @@ impl Control {
     pub(crate) fn publication_actor(
         &self,
         publication: PublicationKey,
-        profile: Profile,
-        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-        refresh: Option<RefreshSignal>,
-    ) -> Option<Publisher> {
-        #[cfg(test)]
-        if self.launcher.is_none() && self.test_launch.is_none() {
-            return self.publisher(publication, profile, expiry, refresh);
-        }
+    ) -> Option<PublicationActor> {
         let (ingress, packets) = pulsebeam_queue::bounded(PUBLICATION_RING);
         let (queue, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
         let fabric = &self.lifecycle.fabric;
+        let scope = Arc::new(Gate::new(fabric.clone()));
         let lifecycle = Arc::new(LifecycleSender {
             fabric: fabric.clone(),
             queue,
             dirty: Arc::new(AtomicBool::new(false)),
+            scope: Some(scope.clone()),
         });
-        let publisher = Self::create_publisher_on(
+        let actor = PublicationActor {
             publication,
-            SourceFormat::Rtp(profile),
-            expiry,
-            refresh,
             ingress,
             lifecycle,
-        )?;
+        };
         let driver = Driver {
             fabric: fabric.clone(),
             packets,
@@ -209,16 +202,23 @@ impl Control {
             sources: BTreeMap::new(),
             sweep: None,
             fanout: None,
-            exact: Some(publisher.source()),
-            dirty: publisher.lifecycle.dirty.clone(),
+            scope: Some(scope),
+            dirty: actor.lifecycle.dirty.clone(),
         };
         #[cfg(test)]
         if let Some(queue) = &self.test_launch {
             queue.try_send(driver).ok()?;
-            return Some(publisher);
+            return Some(actor);
         }
         self.launcher.as_ref()?.try_launch(driver).ok()?;
-        Some(publisher)
+        Some(actor)
+    }
+
+    pub(crate) fn supports_publication_actors(&self) -> bool {
+        #[cfg(test)]
+        return self.launcher.is_some() || self.test_launch.is_some();
+        #[cfg(not(test))]
+        true
     }
 
     pub(crate) fn publisher(
@@ -288,6 +288,7 @@ impl Control {
                 expiry,
                 refresh,
                 gate: Gate::new(fabric.clone()),
+                scope: lifecycle.scope.clone(),
                 lifecycle: Arc::downgrade(&lifecycle),
             })),
             ingress,
@@ -375,6 +376,11 @@ struct Origin {
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     refresh: Option<RefreshSignal>,
     gate: Gate,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "read-only publication cutoff on the packet path"
+    )]
+    scope: Option<Arc<Gate>>,
     lifecycle: Weak<LifecycleSender>,
 }
 
@@ -405,13 +411,60 @@ impl Source {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.0.gate.is_live()
+        self.0.gate.is_live() && self.0.scope.as_ref().is_none_or(|scope| scope.is_live())
     }
 }
 
 #[allow(
     clippy::disallowed_types,
-    reason = "the unique publication owner issues retirement on drop"
+    reason = "owns all encoding lanes of one publication service"
+)]
+pub(crate) struct PublicationActor {
+    publication: PublicationKey,
+    ingress: Sender<Ingress>,
+    lifecycle: Arc<LifecycleSender>,
+}
+
+impl PublicationActor {
+    pub(crate) fn publisher(
+        &self,
+        profile: Profile,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        refresh: Option<RefreshSignal>,
+    ) -> Option<Publisher> {
+        if profile == Profile::Data
+            || !self
+                .lifecycle
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.is_live())
+        {
+            return None;
+        }
+        Control::create_publisher_on(
+            self.publication,
+            SourceFormat::Rtp(profile),
+            expiry,
+            refresh,
+            self.ingress.clone(),
+            self.lifecycle.clone(),
+        )
+    }
+}
+
+impl Drop for PublicationActor {
+    fn drop(&mut self) {
+        if let Some(scope) = &self.lifecycle.scope {
+            scope.close();
+        }
+        self.ingress.close();
+        self.lifecycle.queue.close();
+    }
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "the unique encoding owner issues retirement on drop"
 )]
 pub(crate) struct Publisher {
     source: Source,
@@ -723,6 +776,11 @@ struct LifecycleSender {
     queue: Sender<Change>,
     #[allow(clippy::disallowed_types, reason = "exact queue overflow cleanup hint")]
     dirty: Arc<AtomicBool>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one cutoff shared by the publication's encodings"
+    )]
+    scope: Option<Arc<Gate>>,
 }
 
 impl LifecycleSender {
@@ -832,7 +890,11 @@ pub(crate) struct Driver {
     sources: BTreeMap<SourceKey, Publication>,
     sweep: Option<(Option<SourceKey>, SourceKey)>,
     fanout: Option<Fanout>,
-    exact: Option<Source>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one cutoff shared by the publication's encodings"
+    )]
+    scope: Option<Arc<Gate>>,
     #[allow(
         clippy::disallowed_types,
         reason = "inspect the exact overflow cleanup hint"
@@ -867,6 +929,18 @@ impl Driver {
             return;
         }
         if authority.install_state() != InstallState::Pending {
+            return;
+        }
+        if self.scope.is_some()
+            && self
+                .sources
+                .values()
+                .flat_map(|source| source.matches.values())
+                .filter(|route| route.authority.is_live())
+                .nth(MAX_BRANCHES.saturating_sub(1))
+                .is_some()
+        {
+            authority.finish_install(InstallState::Refused);
             return;
         }
         let source = &authority.0.source;
@@ -986,7 +1060,7 @@ impl Driver {
 
 impl Service for Driver {
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.exact.as_ref().is_some_and(|source| !source.is_live()) {
+        if self.scope.as_ref().is_some_and(|scope| !scope.is_live()) {
             return Poll::Ready(Ok(()));
         }
         for _ in 0..LIFECYCLE_BATCH {
@@ -1026,8 +1100,8 @@ impl Service for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        if let Some(source) = &self.exact {
-            source.0.gate.close();
+        if let Some(scope) = &self.scope {
+            scope.close();
             while let Ok(change) = self.changes.try_recv() {
                 if let Change::Install { authority, .. } = change {
                     authority.finish_install(InstallState::Refused);

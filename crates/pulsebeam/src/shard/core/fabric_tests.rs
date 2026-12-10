@@ -530,9 +530,11 @@ impl DirectRtpFixture {
             .execution
             .registry
             .resolve_mut(origin.handle)
-            .is_some_and(|owner| owner.is_whip())
-            && emission.profile() == Profile::H264
-        {
+            .is_some_and(|owner| {
+                owner.is_native_web_rtc()
+                    || owner.is_whip()
+                        && matches!(emission.profile(), Profile::H264 | Profile::Opus)
+            }) {
             // The global service is deliberately never driven for this witness.
             (spawned.try_recv().unwrap(), Some(legacy_driver))
         } else {
