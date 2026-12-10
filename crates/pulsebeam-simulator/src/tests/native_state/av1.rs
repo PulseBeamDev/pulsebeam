@@ -41,7 +41,7 @@ async fn connect_in_room(
     let bootstrap =
         input
             .as_ref()
-            .map_or(VideoBootstrap::Stock, |input| VideoBootstrap::External {
+            .map_or(MediaBootstrap::Stock, |input| MediaBootstrap::External {
                 input,
                 remap_payload_types: !publish,
             });

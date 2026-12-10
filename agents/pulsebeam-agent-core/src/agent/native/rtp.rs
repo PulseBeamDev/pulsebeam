@@ -1,8 +1,65 @@
 use super::*;
 use crate::{
-    data_v1::Channel,
+    PreparedDataChannel,
     rtp_data::{self, SendRefused, Step},
 };
+
+#[derive(Clone, Copy)]
+pub(in crate::agent) struct Channel {
+    id: ChannelId,
+    generation: Generation,
+    binding: state::SctpDataV1Parameters,
+    stream: rtp_data::ByteStream,
+}
+
+impl Channel {
+    pub(super) fn prepare(
+        id: ChannelId,
+        generation: Generation,
+        binding: state::SctpDataV1Parameters,
+        prepared: &PreparedDataChannel,
+    ) -> Option<Self> {
+        let scope = binding.rtp_scope()?;
+        if prepared.validate().is_err()
+            || !prepared.negotiated
+            || prepared.ordered
+            || prepared.reliability != DataChannelReliability::MaxRetransmits(0)
+            || Some(u32::from(prepared.stream_id)) != binding.stream_id
+        {
+            return None;
+        }
+        let stream =
+            rtp_data::ByteStream::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes)?;
+        Some(Self {
+            id,
+            generation,
+            binding,
+            stream,
+        })
+    }
+
+    pub(super) fn matches_binding(
+        self,
+        generation: Generation,
+        binding: state::SctpDataV1Parameters,
+    ) -> bool {
+        self.generation == generation && self.binding == binding
+    }
+
+    fn matches(self, generation: Generation, id: ChannelId) -> bool {
+        self.generation == generation && self.id == id
+    }
+
+    fn send(self, operation: OperationId, payload: Vec<u8>) -> DataChannelEffect {
+        DataChannelEffect::Send {
+            operation,
+            generation: self.generation,
+            channel: self.id,
+            binary: true,
+            payload,
+        }
+    }
+}
 
 const RECORD_LIFETIME: Duration = Duration::from_secs(2);
 
@@ -27,12 +84,12 @@ pub(in crate::agent) struct Sender {
 }
 
 impl Sender {
-    pub(super) fn new(channel: Channel) -> Option<Self> {
-        Some(Self {
+    pub(super) fn new(channel: Channel) -> Self {
+        Self {
             channel,
-            sender: rtp_data::Sender::new(channel.rtp_stream()?, 0),
+            sender: rtp_data::Sender::new(channel.stream, 0),
             pending: None,
-        })
+        }
     }
 
     pub(in crate::agent) fn enqueue(
@@ -105,7 +162,7 @@ impl Receiver {
         Some(Self {
             receiver: Some(
                 rtp_data::Receiver::new(
-                    channel.rtp_stream()?,
+                    channel.stream,
                     Duration::from_millis(60),
                     64,
                     128,

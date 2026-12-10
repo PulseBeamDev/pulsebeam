@@ -503,8 +503,8 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
     subscription.source_revision = (1 << 53) + 1;
     assert_eq!(
         validation::validate_logical_subscription(&subscription),
-        Err(ValidationError::Binding),
-        "DATA needs an offer as soon as a source is present",
+        Ok(()),
+        "source discovery need not offer a DATA binding",
     );
     subscription.data_v1 = Some(DataV1ReceiverOffer {
         source: u64::MAX,
@@ -520,6 +520,16 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
             delivery: DataV1Delivery::Unreliable as i32,
         })),
     };
+    let mut without_offer = subscription.clone();
+    without_offer.data_v1 = None;
+    without_offer.execution = Some(logical_subscription_state::Execution::Installed(
+        binding.clone(),
+    ));
+    assert_eq!(
+        validation::validate_logical_subscription(&without_offer),
+        Err(ValidationError::Binding),
+        "ordered DATA execution still requires an exact offer",
+    );
     let mut report = LogicalReceiverReport {
         source_revision: 0,
         outcome: Some(logical_receiver_report::Outcome::Prepared(binding.clone())),

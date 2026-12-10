@@ -99,22 +99,20 @@ pub(super) struct PayloadChannel {
     pub(super) sender: Option<PayloadSender>,
 }
 
+pub(super) enum PreparedPayload {
+    Sctp(rtp::Channel),
+    Quic(
+        crate::data_v1::Channel,
+        pulsebeam_proto::data_endpoint::Delivery,
+    ),
+}
+
 pub(super) enum PayloadSender {
     Rtp(Box<rtp::Sender>),
     Quic(Box<crate::data_v1::SendChannel>),
 }
 
 impl PayloadSender {
-    fn matches_binding(
-        &self,
-        binding: pulsebeam_proto::data_endpoint::Binding<Generation>,
-    ) -> bool {
-        match self {
-            Self::Rtp(sender) => sender.channel.matches_binding(binding),
-            Self::Quic(sender) => sender.matches_binding(binding),
-        }
-    }
-
     pub(super) fn wake_deadline(&self, now: Duration) -> Option<Duration> {
         match self {
             Self::Rtp(sender) => sender.deadline(),
@@ -147,6 +145,15 @@ impl PayloadChannel {
         if self.data_v1_receiver.is_some() || self.rtp_receiver.is_some() {
             return;
         }
+        if let state::DataV1Binding::Sctp(parameters) = self.data_v1 {
+            self.rtp_receiver = prepared
+                .and_then(|prepared| {
+                    rtp::Channel::prepare(channel_id, generation, parameters, prepared)
+                })
+                .and_then(rtp::Receiver::new)
+                .map(Box::new);
+            return;
+        }
         let confirmed = || {
             let parameters = self.data_v1;
             let offer = logical.data_v1.as_ref()?;
@@ -160,18 +167,16 @@ impl PayloadChannel {
                 format: parameters.format()?,
                 endpoint: Endpoint::Subscriber(offer.endpoint()?),
             };
-            let channel =
-                crate::data_v1::Channel::from_confirmed(channel_id, binding, prepared, accepted)
-                    .ok()?;
-            Some((binding, channel, offer))
+            Some((binding, accepted, offer))
         };
-        let Some((binding, channel, offer)) = confirmed() else {
+        let Some((binding, accepted, offer)) = confirmed() else {
             return;
         };
-        if matches!(self.data_v1, state::DataV1Binding::Sctp(_)) {
-            self.rtp_receiver = rtp::Receiver::new(channel).map(Box::new);
+        let Ok(channel) =
+            crate::data_v1::Channel::from_confirmed(channel_id, binding, prepared, accepted)
+        else {
             return;
-        }
+        };
         let receiver = || {
             let clock = offer
                 .capture_clock
@@ -205,14 +210,14 @@ impl PayloadChannel {
         control: Option<(core::num::NonZeroU64, ChannelId)>,
     ) -> Option<&mut PayloadSender> {
         use pulsebeam_proto::data_endpoint::Delivery;
-        let (binding, channel) =
+        let channel =
             self.prepared_publisher(generation, channel_id, live, prepared, control.is_some())?;
         if self.sender.is_none() {
-            self.sender = Some(match self.data_v1 {
-                state::DataV1Binding::Sctp(_) => {
-                    PayloadSender::Rtp(Box::new(rtp::Sender::new(channel)?))
+            self.sender = Some(match channel {
+                PreparedPayload::Sctp(channel) => {
+                    PayloadSender::Rtp(Box::new(rtp::Sender::new(channel)))
                 }
-                state::DataV1Binding::Quic(_) => {
+                PreparedPayload::Quic(channel, delivery) => {
                     let state::track::Kind::Data(track) = live.track.as_ref()?.kind.as_ref()?
                     else {
                         return None;
@@ -225,7 +230,7 @@ impl PayloadChannel {
                                 id: clock.id.clone(),
                                 epoch: clock.epoch,
                             });
-                    let sender = if binding.format.delivery() == Delivery::Reliable {
+                    let sender = if delivery == Delivery::Reliable {
                         let (owned, signaling) = control?;
                         crate::data_v1::SendChannel::new_reliable(
                             channel, clock, 0, owned, signaling,
@@ -248,24 +253,29 @@ impl PayloadChannel {
         live: &state::LiveResource,
         prepared: Option<&crate::PreparedDataChannel>,
         has_control: bool,
-    ) -> Option<(
-        pulsebeam_proto::data_endpoint::Binding<Generation>,
-        crate::data_v1::Channel,
-    )> {
-        let (binding, accepted) = self.publisher_binding(generation, live)?;
-        if (binding.format.sctp_rtp().is_none()
-            && binding.format.delivery() == pulsebeam_proto::data_endpoint::Delivery::Reliable
-            && !has_control)
-            || self
-                .sender
-                .as_ref()
-                .is_some_and(|sender| !sender.matches_binding(binding))
-        {
+    ) -> Option<PreparedPayload> {
+        use pulsebeam_proto::data_endpoint::Delivery;
+        let accepted = self.accepted_publisher(live)?;
+        if self.sender.is_some() && !self.current_data_publisher(generation, live) {
             return None;
         }
-        let prepared =
-            crate::data_v1::Channel::from_confirmed(channel, binding, prepared, accepted).ok()?;
-        Some((binding, prepared))
+        match self.data_v1 {
+            state::DataV1Binding::Sctp(parameters) => Some(PreparedPayload::Sctp(
+                rtp::Channel::prepare(channel, generation, parameters, prepared?)?,
+            )),
+            state::DataV1Binding::Quic(_) => {
+                let binding = self.quic_publisher_binding(generation, live)?;
+                let delivery = binding.format.delivery();
+                if delivery == Delivery::Reliable && !has_control {
+                    return None;
+                }
+                Some(PreparedPayload::Quic(
+                    crate::data_v1::Channel::from_confirmed(channel, binding, prepared, accepted)
+                        .ok()?,
+                    delivery,
+                ))
+            }
+        }
     }
 
     pub(super) fn current_data_publisher(
@@ -273,12 +283,18 @@ impl PayloadChannel {
         generation: Generation,
         live: &state::LiveResource,
     ) -> bool {
-        self.publisher_binding(generation, live)
-            .is_some_and(|(binding, _)| {
-                self.sender
-                    .as_ref()
-                    .is_some_and(|sender| sender.matches_binding(binding))
-            })
+        if self.accepted_publisher(live).is_none() {
+            return false;
+        }
+        match (&self.sender, self.data_v1) {
+            (Some(PayloadSender::Rtp(sender)), state::DataV1Binding::Sctp(parameters)) => {
+                sender.channel.matches_binding(generation, parameters)
+            }
+            (Some(PayloadSender::Quic(sender)), state::DataV1Binding::Quic(_)) => self
+                .quic_publisher_binding(generation, live)
+                .is_some_and(|binding| sender.matches_binding(binding)),
+            _ => false,
+        }
     }
 
     pub(super) fn settle_data_sender(
@@ -317,20 +333,10 @@ impl PayloadChannel {
         }
     }
 
-    fn publisher_binding<'a>(
+    fn accepted_publisher<'a>(
         &self,
-        generation: Generation,
         live: &'a state::LiveResource,
-    ) -> Option<(
-        pulsebeam_proto::data_endpoint::Binding<Generation>,
-        &'a state::TrackBinding,
-    )> {
-        use core::num::NonZeroU64;
-        use pulsebeam_proto::{
-            data_control::PublisherBinding,
-            data_endpoint::{Binding, Endpoint},
-        };
-        let parameters = self.data_v1;
+    ) -> Option<&'a state::TrackBinding> {
         if self.state != PayloadState::Active {
             return None;
         }
@@ -343,18 +349,30 @@ impl PayloadChannel {
             return None;
         };
         let accepted = data.binding.as_ref()?;
-        if *accepted != self.binding() {
+        (*accepted == self.binding()).then_some(accepted)
+    }
+
+    fn quic_publisher_binding(
+        &self,
+        generation: Generation,
+        live: &state::LiveResource,
+    ) -> Option<pulsebeam_proto::data_endpoint::Binding<Generation>> {
+        use core::num::NonZeroU64;
+        use pulsebeam_proto::{
+            data_control::PublisherBinding,
+            data_endpoint::{Binding, Endpoint},
+        };
+        let state::DataV1Binding::Quic(parameters) = self.data_v1 else {
             return None;
-        }
-        let source = NonZeroU64::new(live.data_v1_source?)?;
-        Some((
-            Binding {
-                channel: parameters.payload_channel(generation)?,
-                format: parameters.format()?,
-                endpoint: Endpoint::Publisher(PublisherBinding { source }),
-            },
-            accepted,
-        ))
+        };
+        let parameters = state::DataV1Binding::Quic(parameters);
+        Some(Binding {
+            channel: parameters.payload_channel(generation)?,
+            format: parameters.format()?,
+            endpoint: Endpoint::Publisher(PublisherBinding {
+                source: NonZeroU64::new(live.data_v1_source?)?,
+            }),
+        })
     }
 
     fn binding(&self) -> state::TrackBinding {
@@ -1056,7 +1074,9 @@ fn payload(
         };
         let channel = loop {
             let candidate = ids.channel();
-            if candidate != session.signaling_channel && !session.payloads.contains_key(&candidate)
+            if candidate != session.signaling_channel
+                && Some(candidate) != session.web_resource_channel
+                && !session.payloads.contains_key(&candidate)
             {
                 break candidate;
             }
@@ -1576,6 +1596,8 @@ pub(super) fn reconcile(
             crate::TopicChannel::Publisher(publisher.clone()),
         );
     }
+    let mut preparing_web_bytes = BTreeSet::new();
+    let web_bytes = session.state.web_byte_receivers();
     for (selector, demand) in desired.topics.source_demand(resources) {
         let resource = Resource::LogicalData(selector.clone());
         wanted.insert(
@@ -1585,7 +1607,7 @@ pub(super) fn reconcile(
         let Some((offer, logical)) = session.state.logical_offer(&resource) else {
             continue;
         };
-        if logical.data_v1.is_none() {
+        if !web_bytes && logical.data_v1.is_none() {
             continue;
         }
         let Some(track) = logical.source.as_ref() else {
@@ -1595,6 +1617,7 @@ pub(super) fn reconcile(
             continue;
         };
         let record_dd = format.record_dd;
+        let requires_capture_clock = format.capture_clock.is_some();
         if session.room_id.as_ref() == Some(&track.room_id)
             && session.participant_id == track.participant_id
         {
@@ -1607,13 +1630,21 @@ pub(super) fn reconcile(
             continue;
         }
         let registration = crate::TopicSubscriber {
-            room: selector.room,
-            participant_id: selector.participant_id,
-            topic: selector.track_id,
+            room: selector.room.clone(),
+            participant_id: selector.participant_id.clone(),
+            topic: selector.track_id.clone(),
             mode: delivery,
         };
         let Some(mode) = data_v1_delivery(delivery, session.reliable_data_enabled) else {
             continue;
+        };
+        let (resource, exact_source) = if web_bytes {
+            (
+                Resource::ByteReception(selector),
+                Some((track.publication_id.clone(), track.room_id.clone())),
+            )
+        } else {
+            (resource, None)
         };
         if let Some(channel) = session.payload_resources.get(&resource).copied() {
             let Some(physical) = session.payloads.get_mut(&channel) else {
@@ -1640,6 +1671,27 @@ pub(super) fn reconcile(
                     PayloadState::Closed { .. } => release_payload(session, &resource, channel),
                 }
             }
+        }
+        if let Some((publication, room)) = exact_source {
+            if record_dd || requires_capture_clock {
+                continue;
+            }
+            preparing_web_bytes.insert(resource.clone());
+            if let Some(binding) = payload(
+                session,
+                &resource,
+                crate::TopicChannel::Subscriber(registration),
+                Some(offer),
+                (mode, false),
+                ids,
+                effects,
+            ) {
+                wanted.insert(
+                    resource,
+                    subscription(publication, room, state::TrackKind::Data, binding, None),
+                );
+            }
+            continue;
         }
         if record_dd && !session.quic_data_record_dd {
             session.state.report_logical_receiver(
@@ -1704,7 +1756,11 @@ pub(super) fn reconcile(
     let released = session
         .payload_resources
         .iter()
-        .filter(|(resource, _)| !data_wanted.contains(*resource) && !wanted.contains_key(*resource))
+        .filter(|(resource, _)| {
+            !data_wanted.contains(*resource)
+                && !wanted.contains_key(*resource)
+                && !preparing_web_bytes.contains(*resource)
+        })
         .map(|(resource, channel)| (resource.clone(), *channel))
         .collect::<Vec<_>>();
     for (resource, channel) in released {
@@ -1937,6 +1993,15 @@ pub(super) fn fence_unwanted_media(
 }
 
 pub(super) fn logical_payload_ready(session: &LegacySession, resource: &Resource) -> bool {
+    let exact;
+    let resource = if let Resource::LogicalData(selector) = resource
+        && session.state.web_byte_receivers()
+    {
+        exact = Resource::ByteReception(selector.clone());
+        &exact
+    } else {
+        resource
+    };
     let Some(physical) = session
         .payload_resources
         .get(resource)
@@ -1944,14 +2009,35 @@ pub(super) fn logical_payload_ready(session: &LegacySession, resource: &Resource
     else {
         return false;
     };
-    session
-        .state
-        .logical_offer(resource)
-        .is_some_and(|(offer, logical)| {
-            physical.offer == Some(offer)
-                && installed_payload(physical, logical)
-                && (physical.data_v1_receiver.is_some() || physical.rtp_receiver.is_some())
-        })
+    (physical.data_v1_receiver.is_some() || physical.rtp_receiver.is_some())
+        && installed_data_source(&session.state, physical).is_some()
+}
+
+fn installed_data_source<'a>(
+    native: &'a crate::native_state::NativeState,
+    physical: &PayloadChannel,
+) -> Option<&'a state::Track> {
+    if let Resource::ByteReception(selector) = &physical.resource {
+        let (offer, logical) = native.logical_offer(&Resource::LogicalData(selector.clone()))?;
+        let live = native.eligible(&physical.resource)?;
+        let track = live.track.as_ref()?;
+        let Some(state::resource_spec::Declaration::Subscription(subscription)) =
+            live.spec.as_ref()?.declaration.as_ref()
+        else {
+            return None;
+        };
+        if physical.state != PayloadState::Active
+            || physical.offer != Some(offer)
+            || logical.source.as_ref()?.publication_id != track.publication_id
+            || subscription.binding.as_ref() != Some(&physical.binding())
+        {
+            return None;
+        }
+        return Some(track);
+    }
+    let (offer, logical) = native.logical_offer(&physical.resource)?;
+    (physical.offer == Some(offer) && installed_payload(physical, logical)).then_some(())?;
+    logical.source.as_ref()
 }
 
 fn installed_payload(physical: &PayloadChannel, state: &state::LogicalSubscriptionState) -> bool {
@@ -2699,14 +2785,7 @@ impl Agent {
         let Some(physical) = active.payloads.get_mut(&channel) else {
             return;
         };
-        let Some(source) = active
-            .state
-            .logical_offer(&physical.resource)
-            .filter(|(offer, logical)| {
-                physical.offer == Some(*offer) && installed_payload(physical, logical)
-            })
-            .and_then(|(_, logical)| logical.source.as_ref())
-        else {
+        let Some(source) = installed_data_source(&active.state, physical) else {
             physical.rtp_receiver = None;
             return;
         };
@@ -3227,7 +3306,10 @@ impl Agent {
                         }
                         self.intent_dirty = true;
                     }
-                    if matches!(resource, Resource::LogicalData(_)) {
+                    if matches!(
+                        resource,
+                        Resource::LogicalData(_) | Resource::ByteReception(_)
+                    ) {
                         if evaluates_current {
                             self.apply_data_read_failure(&resource, &confirmed)?;
                         }
@@ -3354,6 +3436,45 @@ impl Agent {
                         }
                     }
                     if let Some(channel) = active.payload_resources.get(&resource).copied() {
+                        let generation = active.generation;
+                        if matches!(resource, Resource::ByteReception(_))
+                            && let Some(physical) = active.payloads.get_mut(&channel)
+                        {
+                            if installed_data_source(&active.state, physical).is_some() {
+                                if physical.rtp_receiver.is_none()
+                                    && let state::DataV1Binding::Sctp(parameters) = physical.data_v1
+                                {
+                                    physical.rtp_receiver = active
+                                        .data_preparations
+                                        .get(&channel)
+                                        .and_then(|result| result.as_ref().ok())
+                                        .and_then(|prepared| {
+                                            rtp::Channel::prepare(
+                                                channel, generation, parameters, prepared,
+                                            )
+                                        })
+                                        .and_then(rtp::Receiver::new)
+                                        .map(Box::new);
+                                }
+                                continue;
+                            }
+                            let retired_current = retired_binding
+                                .as_deref()
+                                .and_then(state::DataV1Binding::from_track)
+                                == Some(physical.data_v1);
+                            if evaluates_current || retired_current {
+                                physical.clear_receiver();
+                            }
+                            if retired_current && physical.state == PayloadState::Active {
+                                physical.state = PayloadState::Closing;
+                                self.effects
+                                    .push_back(Effect::Rtc(RtcEffect::CloseDataChannel {
+                                        generation: active.generation,
+                                        channel,
+                                    }));
+                            }
+                            continue;
+                        }
                         if let Some(physical) = active.payloads.get_mut(&channel)
                             && let Some(offer) = physical.offer
                         {

@@ -28,7 +28,7 @@ pub const MAX_RESOURCES: usize = 128;
 /// Match the edge's concurrent Lite query slots.
 pub const MAX_QUERIES: usize = 8;
 
-const FAST_RETRY: [Duration; 3] = [
+pub(crate) const FAST_RETRY: [Duration; 3] = [
     Duration::from_millis(150),
     Duration::from_millis(300),
     Duration::from_millis(600),
@@ -79,6 +79,11 @@ pub enum Update {
         problem: Option<CatalogProblem>,
     },
     Ownership(Option<SuccessorProof>),
+    Session {
+        authorization: pulsebeam_proto::state::Authorization,
+        closed: Option<i32>,
+        successor: Option<SuccessorProof>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -431,6 +436,10 @@ impl LiteControl {
         Ok(())
     }
 
+    pub(crate) fn cancel_ownership(&mut self) {
+        self.ownership = None;
+    }
+
     /// Current earliest deadline, not a timer identity. Re-read after every
     /// mutation or poll; unrelated outstanding resource work does not gate it.
     pub fn next_deadline(&self) -> Option<Duration> {
@@ -477,14 +486,45 @@ impl LiteControl {
     /// `None` includes duplicates, old generations, and other message families.
     /// Invalid payloads do not mutate state.
     pub fn receive(&mut self, generation: u64, payload: &[u8], now: Duration) -> Option<Update> {
+        self.receive_on(generation, payload, now, false)
+    }
+
+    pub(crate) fn receive_web(
+        &mut self,
+        generation: u64,
+        payload: &[u8],
+        now: Duration,
+    ) -> Option<Update> {
+        self.receive_on(generation, payload, now, true)
+    }
+
+    fn receive_on(
+        &mut self,
+        generation: u64,
+        payload: &[u8],
+        now: Duration,
+        web: bool,
+    ) -> Option<Update> {
         let budget = self.budget_for(generation)?;
         if let Ok(result) = datagram::decode_ownership_result(payload, budget) {
-            let query = self.ownership.as_ref()?;
-            if query.request != result.request || query.retry.attempts == 0 {
+            if result.authorization.is_some() != web {
                 return None;
             }
-            self.ownership = None;
-            return Some(Update::Ownership(result.successor.map(SuccessorProof)));
+            if result.closed.is_none() {
+                let query = self.ownership.as_ref()?;
+                if query.request != result.request || query.retry.attempts == 0 {
+                    return None;
+                }
+                self.ownership = None;
+            }
+            return Some(match result.authorization {
+                None => Update::Ownership(result.successor.map(SuccessorProof)),
+                Some(authorization) => Update::Session {
+                    authorization,
+                    closed: result.closed,
+                    successor: result.successor.map(SuccessorProof),
+                },
+            });
         }
         let epoch = self.resource_generation?;
         if let Ok(refusal) = datagram::decode_resource_refusal(payload, budget) {

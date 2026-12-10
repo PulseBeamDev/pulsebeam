@@ -68,19 +68,6 @@ impl Channel {
         })
     }
 
-    pub(crate) fn matches_binding(self, binding: Binding<Generation>) -> bool {
-        self.binding == binding
-    }
-
-    pub(crate) fn rtp_stream(self) -> Option<crate::rtp_data::ByteStream> {
-        let scope = self.binding.format.sctp_rtp()?;
-        crate::rtp_data::ByteStream::new(
-            scope.ssrc.get(),
-            scope.payload_type,
-            scope.plaintext_bytes,
-        )
-    }
-
     pub(crate) fn send(self, operation: OperationId, payload: Vec<u8>) -> DataChannelEffect {
         DataChannelEffect::Send {
             operation,

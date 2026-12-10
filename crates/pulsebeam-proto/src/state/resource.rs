@@ -215,7 +215,10 @@ impl Reducer {
         if entry.revision() != revision {
             return Ok(());
         }
-        if !matches!(outcome, Outcome::Live(_) | Outcome::Failure(_)) {
+        if !matches!(
+            outcome,
+            Outcome::Live(_) | Outcome::Failure(_) | Outcome::Selector(_)
+        ) {
             return Err(Refusal::Structure);
         }
         match &entry.stage {

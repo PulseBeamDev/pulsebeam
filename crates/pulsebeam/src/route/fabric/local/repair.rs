@@ -162,12 +162,6 @@ impl Repairs {
         true
     }
 
-    pub(super) fn is_queued(&self, request: RepairRequest) -> bool {
-        self.demands
-            .get(&request.fragment)
-            .is_some_and(|pending| pending.id == request.id && pending.queued.is_some())
-    }
-
     pub(super) fn pending_until(&self, request: RepairRequest) -> Option<Instant> {
         let pending = self.demands.get(&request.fragment)?;
         (pending.id == request.id).then_some(pending.expires)

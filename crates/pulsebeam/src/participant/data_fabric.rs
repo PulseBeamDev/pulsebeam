@@ -1,8 +1,7 @@
 //! PRODUCTION WIRE CONTRACT — EDIT WITH EXTREME CARE. Changes can break deployed clients, mixed-version nodes, and production traffic. Require compatibility review and wire-vector tests.
 //!
-//! [FabricPacket #275 §5.4][rfc]: Native DATA uses the same logical packet
-//! on SCTP and QUIC. The Fabric sequence is
-//! assigned on first fragment admission. Every fragment of a unit keeps the
+//! [FabricPacket #275 §5.4][rfc]: The legacy QUIC DATA path assigns a
+//! Fabric sequence on first fragment admission. Every fragment of a unit keeps the
 //! first admitted 90 kHz time; M marks only the final fragment. Unit identity
 //! and capture metadata remain in the record and do not qualify ACT.
 //!
@@ -15,13 +14,10 @@ use pulsebeam_clock::{
     domain::{ClockDomain, DataCapture, DataReceipt, Provenance, Quality},
     time::{ClockRate, GlobalDuration, MonotonicTime, SourceTime},
 };
-use pulsebeam_core::fabric::{
-    BorrowedPacket, ExtensionKind, FabricPacket, Profile, WireError,
-    packet::{Agreement, MAX_PACKET_BYTES},
-};
+use pulsebeam_core::fabric::{BorrowedPacket, FabricPacket, Profile};
 use pulsebeam_proto::{
     data_control::{OriginalDemand, PublisherBinding, SourceUnit},
-    data_endpoint::{Binding, Delivery, Endpoint},
+    data_endpoint::Delivery,
     data_record::{self, Clock, Record},
 };
 use pulsebeam_runtime::time::Instant;
@@ -38,7 +34,8 @@ const ORIGINAL_RETRY: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     Record(data_record::Error),
-    Fabric(WireError),
+    #[cfg(test)]
+    Fabric(pulsebeam_core::fabric::WireError),
     Capacity,
     Expired,
     UnitConflict,
@@ -46,22 +43,6 @@ pub(crate) enum Error {
     Fenced,
     Sequence,
     Projection,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriteError {
-    Projection,
-    Binding,
-    Sctp(pulsebeam_rtc::WriteError),
-}
-
-pub(crate) type InstalledBinding<I = pulsebeam_rtc::DataChannelInstallation> = Binding<I>;
-
-pub(crate) struct ReceiverStage {
-    pub(crate) source: crate::entity::PublicationKey,
-    pub(crate) endpoint: pulsebeam_proto::data_control::SubscriberBinding,
-    pub(crate) prepared: PreparedSctp,
-    pub(crate) capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -215,118 +196,6 @@ pub(crate) fn decode_original_unavailable(
     }
 }
 
-pub(crate) type PreparedSctp = PreparedBinding<pulsebeam_rtc::DataChannelInstallation>;
-
-pub(crate) struct PreparedBinding<I> {
-    channel: pulsebeam_proto::data_endpoint::Channel<I>,
-    format: pulsebeam_proto::data_endpoint::Format,
-}
-
-impl PreparedBinding<pulsebeam_rtc::DataChannelInstallation> {
-    pub(crate) fn from_negotiation(
-        parameters: pulsebeam_proto::state::SctpDataV1Parameters,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-    ) -> Option<Self> {
-        use core::num::{NonZeroU16, NonZeroU64};
-        let stream = NonZeroU16::new(installation.channel().value())?;
-        if parameters.stream_id != Some(u32::from(stream.get())) {
-            return None;
-        }
-        Some(Self {
-            channel: pulsebeam_proto::data_endpoint::Channel {
-                association: installation,
-                stream,
-                incarnation: NonZeroU64::new(parameters.channel_incarnation)?,
-            },
-            format: parameters.format()?,
-        })
-    }
-}
-
-impl<I> PreparedBinding<I> {
-    pub(crate) fn bind(self, endpoint: Endpoint) -> InstalledBinding<I> {
-        Binding {
-            channel: self.channel,
-            format: self.format,
-            endpoint,
-        }
-    }
-}
-
-/// Negotiated output mapping for one physical channel installation.
-pub(crate) struct Output {
-    pub(crate) installation: pulsebeam_rtc::DataChannelInstallation,
-    clock: Option<(Box<str>, u64)>,
-}
-
-impl Output {
-    pub(crate) fn from_subscriber(
-        binding: InstalledBinding,
-        clock: Option<Clock<'_>>,
-    ) -> Option<Self> {
-        let Endpoint::Subscriber(_) = binding.endpoint else {
-            return None;
-        };
-        if binding.channel.stream.get() != binding.channel.association.channel().value() {
-            return None;
-        }
-        Some(Self {
-            installation: binding.channel.association,
-            clock: clock.map(|clock| (Box::from(clock.id), clock.epoch)),
-        })
-    }
-
-    pub(super) fn matches_repair(
-        &self,
-        packet: &OwnedPacket,
-        repair: crate::route::fabric::local::RepairFragment,
-    ) -> bool {
-        let clock = self
-            .clock
-            .as_ref()
-            .map(|(id, epoch)| Clock { id, epoch: *epoch });
-        project_sctp_record(packet, clock, Some(repair)).is_ok()
-    }
-
-    pub(super) fn write(
-        &self,
-        transport: &mut super::transport::RtcDriver,
-        packet: pulsebeam_core::fabric::BorrowedPacket<'_>,
-        repair: Option<crate::route::fabric::local::RepairFragment>,
-    ) -> Result<(), WriteError> {
-        if !transport.supports_fabric_data(self.installation) {
-            return Err(WriteError::Binding);
-        }
-        let clock = self
-            .clock
-            .as_ref()
-            .map(|(id, epoch)| Clock { id, epoch: *epoch });
-        project_sctp_record(&packet, clock, repair).map_err(|_| WriteError::Projection)?;
-        let mut image = [0; MAX_PACKET_BYTES];
-        let size = Agreement::native_data(false)
-            .write(&packet, &mut image)
-            .map_err(|_| WriteError::Projection)?;
-        let bytes = image.get(..size).ok_or(WriteError::Projection)?;
-        transport
-            .write_installed_binary(self.installation, bytes)
-            .map_err(WriteError::Sctp)
-    }
-}
-
-pub(super) enum Lease {
-    Input(Input),
-    Output(Output),
-}
-
-impl Lease {
-    pub(super) const fn installation(&self) -> pulsebeam_rtc::DataChannelInstallation {
-        match self {
-            Self::Input(input) => input.installation,
-            Self::Output(output) => output.installation,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct ReliableAdmission<I = pulsebeam_rtc::DataChannelInstallation> {
     pub(crate) unit: crate::route::fabric::local::DataExpectation,
@@ -336,62 +205,12 @@ pub(crate) struct ReliableAdmission<I = pulsebeam_rtc::DataChannelInstallation> 
     pub(crate) installation: I,
 }
 
-pub(super) struct Input {
-    pub source: crate::shard::router::FabricSourceHandle,
-    pub installation: pulsebeam_rtc::DataChannelInstallation,
-    pub(super) reliable_endpoint: Option<pulsebeam_proto::data_control::PublisherBinding>,
-}
-
-mod clock_exchange;
-
 pub(crate) struct PublisherSource<I = pulsebeam_rtc::DataChannelInstallation> {
     source: crate::shard::router::FabricSourceHandle,
-    incarnation: core::num::NonZeroU64,
-    exchange: clock_exchange::Exchange,
     installation: I,
     reliable_endpoint: Option<PublisherBinding>,
     ledger: Source,
     pub(crate) expectations: Option<Box<crate::route::fabric::local::Expectations>>,
-}
-
-impl Input {
-    pub(super) fn from_publisher(
-        source: crate::shard::router::FabricSourceHandle,
-        binding: InstalledBinding,
-    ) -> Option<Self> {
-        let Endpoint::Publisher(endpoint) = binding.endpoint else {
-            return None;
-        };
-        if binding.channel.stream.get() != binding.channel.association.channel().value() {
-            return None;
-        }
-        Some(Self {
-            source,
-            installation: binding.channel.association,
-            reliable_endpoint: (binding.format.delivery() == Delivery::Reliable)
-                .then_some(endpoint),
-        })
-    }
-}
-
-impl PublisherSource {
-    pub(crate) fn new(
-        source: crate::shard::router::FabricSourceHandle,
-        binding: InstalledBinding,
-        clock: Option<Clock<'_>>,
-    ) -> Option<Self> {
-        let Endpoint::Publisher(endpoint) = binding.endpoint else {
-            return None;
-        };
-        let input = Input::from_publisher(source, binding)?;
-        Some(Self::with_installation(
-            source,
-            endpoint.source,
-            input.installation,
-            input.reliable_endpoint,
-            clock,
-        ))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,7 +236,6 @@ impl PublisherSource<QuicInstallation> {
     ) -> Self {
         Self::with_installation(
             source,
-            endpoint.source,
             installation,
             (installation.binding.format.delivery() == Delivery::Reliable).then_some(endpoint),
             clock,
@@ -428,15 +246,12 @@ impl PublisherSource<QuicInstallation> {
 impl<I: Copy + Eq> PublisherSource<I> {
     fn with_installation(
         source: crate::shard::router::FabricSourceHandle,
-        incarnation: core::num::NonZeroU64,
         installation: I,
         reliable_endpoint: Option<PublisherBinding>,
         clock: Option<Clock<'_>>,
     ) -> Self {
         Self {
             source,
-            incarnation,
-            exchange: Default::default(),
             installation,
             reliable_endpoint,
             ledger: Source::new(clock),
@@ -525,21 +340,6 @@ impl<I: Copy + Eq> PublisherSource<I> {
                 installation: self.installation,
             }),
         })
-    }
-}
-
-impl PublisherSource {
-    pub(crate) fn publish(
-        &mut self,
-        fanout: &mut SourceFanout,
-        bytes: &[u8],
-        now: Instant,
-        time: DataTime,
-    ) -> Result<super::event::FabricDataPosition, Error> {
-        let packet = Agreement::native_data(false)
-            .decode(bytes)
-            .map_err(Error::Fabric)?;
-        self.admit(fanout, &packet, now, time)
     }
 }
 
@@ -1170,27 +970,8 @@ pub(super) fn project<'a>(
     packet: &'a FabricPacket<impl AsRef<[u8]>, impl AsRef<[u8]>>,
     clock: Option<Clock<'_>>,
 ) -> Result<&'a [u8], Error> {
-    project_sctp_record(packet, clock, None)?;
+    project_record(packet, clock, None)?;
     Ok(packet.payload())
-}
-
-fn packet_descriptor<P: AsRef<[u8]>, E: AsRef<[u8]>>(packet: &FabricPacket<P, E>) -> Option<&[u8]> {
-    packet
-        .extensions()
-        .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
-        .map(|ext| ext.value)
-}
-
-fn project_sctp_record<'data, 'clock>(
-    packet: &'data FabricPacket<impl AsRef<[u8]>, impl AsRef<[u8]>>,
-    clock: Option<Clock<'clock>>,
-    repair: Option<crate::route::fabric::local::RepairFragment>,
-) -> Result<Record<'data, 'clock>, Error> {
-    let record = project_record(packet, clock, repair)?;
-    if packet_descriptor(packet).is_some() {
-        return Err(Error::Projection);
-    }
-    Ok(record)
 }
 
 pub(crate) fn project_record<'data, 'clock>(

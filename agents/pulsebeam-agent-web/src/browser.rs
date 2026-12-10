@@ -6,10 +6,10 @@ use std::{
 };
 
 use agent_core::{
-    AgentConfig, ChannelId, DataChannelBinding, DataChannelEffect, DataChannelEvent,
-    DataChannelReliability, DataChannelSpec, Effect, FailureClass, Generation, HostEvent,
-    HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpResponse, MediaKind, MediaSlot,
-    OfferResources, OperationId, RetryPolicy, RtcEffect, RtcEvent, TimerEffect, TimerEvent,
+    AgentConfig, ChannelId, DataChannelEffect, DataChannelEvent, DataChannelReliability,
+    DataChannelSpec, Effect, FailureClass, Generation, HostEvent, HttpEffect, HttpEvent,
+    HttpHeader, HttpMethod, HttpResponse, MediaKind, MediaSlot, OfferResources, OperationId,
+    RetryPolicy, RtcEffect, RtcEvent, TimerEffect, TimerEvent,
 };
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
@@ -40,7 +40,6 @@ mod resource_state;
 use publication::BrowserPipe;
 use resource_state::ResourceObserver;
 
-const SIGNALING_LABEL: &str = "v1/sys/signaling";
 const LOG_TARGET: &str = "pulsebeam_agent_web::browser";
 
 fn same_js_object<T: AsRef<JsValue>>(left: &T, right: &T) -> bool {
@@ -2066,30 +2065,12 @@ impl RuntimeInner {
             .filter(|binding| binding.direction == agent_core::MediaDirection::ReceiveOnly)
             .map(|binding| (binding.media_index, binding.mid.clone()))
             .collect();
-        let signaling_channel = peer
-            .channels
-            .iter()
-            .find_map(|(id, channel)| {
-                if channel.channel.label() == SIGNALING_LABEL {
-                    ChannelId::new(*id)
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| "offer has no signaling data channel".to_owned())?;
-        let mut data_channels = Vec::new();
-        for (id, channel) in &peer.channels {
-            if *id == signaling_channel.get() {
-                continue;
-            }
-            let Some(channel_id) = ChannelId::new(*id) else {
-                return Err("data channel ID is invalid".into());
-            };
-            data_channels.push(DataChannelBinding {
-                label: channel.channel.label(),
-                channel: channel_id,
-            });
-        }
+        let mut channels = peer.channels.keys().copied();
+        let signaling_channel = channels
+            .next()
+            .and_then(ChannelId::new)
+            .filter(|_| channels.next().is_none())
+            .ok_or_else(|| "offer must have exactly one control channel".to_owned())?;
         let resources = OfferResources {
             reserved_mids: slots
                 .iter()
@@ -2098,7 +2079,7 @@ impl RuntimeInner {
                 .collect(),
             slots,
             signaling_channel,
-            data_channels,
+            data_channels: Vec::new(),
         };
         drop(peers);
         self.retire_observation_tracks();

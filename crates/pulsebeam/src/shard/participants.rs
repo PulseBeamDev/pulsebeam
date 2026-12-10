@@ -414,9 +414,6 @@ impl ParticipantRegistry {
             self.participants.get(handle)?.as_ref(),
             bindings.installation(branch, handle)?,
         ) {
-            (ShardOwner::Rtc(owner), ReceiverInstallation::Sctp(installation)) => {
-                owner.reliable_subscriber_installation(installation)
-            }
             (ShardOwner::Quic(owner), ReceiverInstallation::Quic(owned))
                 if self.quic_owner_authorized(handle, owner.association, unix_now?) =>
             {
@@ -433,10 +430,7 @@ impl ParticipantRegistry {
         unix_now: Option<u64>,
     ) -> Option<ReceiverInstallation> {
         match self.participants.get(handle)?.as_ref() {
-            ShardOwner::Rtc(owner) => {
-                let (installation, current) = owner.reliable_subscriber(lease.owned)?;
-                (current == lease).then_some(ReceiverInstallation::Sctp(installation))
-            }
+            ShardOwner::Rtc(_) => None,
             ShardOwner::Quic(owner) => {
                 (self.quic_owner_authorized(handle, owner.association, unix_now?)
                     && owner.data_receivers.get(&lease.owned) == Some(&lease))

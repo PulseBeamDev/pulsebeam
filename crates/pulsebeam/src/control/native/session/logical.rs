@@ -52,9 +52,7 @@ impl NativeSession {
         let (Some(spec), Some(source)) = (&state.spec, &state.source) else {
             return Ok(());
         };
-        if (self.reserves_web_resource_keys
-            && observed_address(spec)
-                .is_some_and(|address| address.kind() != wire::TrackKind::Data))
+        if self.reserves_web_resource_keys
             || owned.retired
             || state.source_revision != report.source_revision
             || matches!(state.execution, Some(Execution::Failure(_)))
@@ -153,6 +151,8 @@ impl NativeSession {
         resolved: Option<(wire::Track, Option<std::num::NonZeroU64>)>,
         branches: &DataBranchIds,
     ) -> Result<(), OutputError> {
+        let resolved = resolved
+            .map(|(track, source)| (track, source.filter(|_| !self.reserves_web_resource_keys)));
         let capture_clock = resolved.as_ref().and_then(|(track, source)| {
             source.and_then(|_| match &track.kind {
                 Some(wire::track::Kind::Data(data)) => data.capture_clock.as_ref(),

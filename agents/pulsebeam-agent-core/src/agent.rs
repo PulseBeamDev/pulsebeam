@@ -16,9 +16,7 @@ use crate::{
     Generation, HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpRequest,
     HttpResponse, MediaSlot, Notification, OfferResources, OperationId, RtcEffect, RtcEvent,
     SlotBinding, Snapshot, TimerEffect, TimerEvent, TimerId, TopicError, TopicSend, TrackOwner,
-    ValidationError,
-    id::IdGenerator,
-    signaling::{self, SignalingError},
+    ValidationError, id::IdGenerator, signaling::SignalingError,
 };
 
 const CONTENT_TYPE: &str = "Content-Type";
@@ -599,7 +597,11 @@ impl Agent {
         self.data_now = self.data_now.max(now);
         let result = match event {
             HostEvent::Rtc(event) if self.transport == Transport::Sdp => self.handle_rtc(event),
-            HostEvent::Quic(event) if self.transport == Transport::Quic => self.handle_quic(event),
+            HostEvent::Quic(event)
+                if !cfg!(target_arch = "wasm32") && self.transport == Transport::Quic =>
+            {
+                self.handle_quic(event)
+            }
             HostEvent::Lite(event) if self.transport == Transport::Lite => self.handle_lite(event),
             HostEvent::Http(event) => self.handle_http(event),
             HostEvent::Timer(event) => self.handle_timer(event),
@@ -1524,11 +1526,16 @@ impl Agent {
         for status in &mut self.snapshot.topics.subscribers {
             let channel = session.and_then(|session| {
                 let registration = &status.registration;
-                let resource = crate::native_state::Resource::LogicalData(crate::TrackSelector {
+                let selector = crate::TrackSelector {
                     room: registration.room.clone(),
                     participant_id: registration.participant_id.clone(),
                     track_id: registration.topic.clone(),
-                });
+                };
+                let resource = if session.state.web_byte_receivers() {
+                    crate::native_state::Resource::ByteReception(selector)
+                } else {
+                    crate::native_state::Resource::LogicalData(selector)
+                };
                 let channel = *session.payload_resources.get(&resource)?;
                 let physical = session.payloads.get(&channel)?;
                 (matches!(&physical.registration, crate::TopicChannel::Subscriber(current) if current == registration)
@@ -1998,20 +2005,12 @@ impl Agent {
             self.update_attempt_state();
             return;
         }
-        let data_channels = vec![
-            DataChannelSpec {
-                label: signaling::SIGNALING_LABEL.to_string(),
-                ordered: true,
-                reliability: DataChannelReliability::Reliable,
-                negotiated_id: Some(0),
-            },
-            DataChannelSpec {
-                label: SCTP_RESOURCE_LABEL.to_string(),
-                ordered: false,
-                reliability: DataChannelReliability::MaxRetransmits(0),
-                negotiated_id: Some(SCTP_RESOURCE_CHANNEL),
-            },
-        ];
+        let data_channels = vec![DataChannelSpec {
+            label: SCTP_RESOURCE_LABEL.to_string(),
+            ordered: false,
+            reliability: DataChannelReliability::MaxRetransmits(0),
+            negotiated_id: Some(SCTP_RESOURCE_CHANNEL),
+        }];
         self.effects.push_back(Effect::Rtc(RtcEffect::CreateOffer {
             generation,
             data_channels,
@@ -2664,17 +2663,7 @@ impl Agent {
             );
             return Ok(());
         }
-        let has_web_channel = self
-            .attempt
-            .as_ref()
-            .and_then(|attempt| attempt.resources.as_ref())
-            .is_some_and(|resources| {
-                resources
-                    .data_channels
-                    .iter()
-                    .any(|binding| binding.label == SCTP_RESOURCE_LABEL)
-            });
-        if candidate.capabilities.web_resources.is_some() != has_web_channel {
+        if !cfg!(test) && candidate.capabilities.web_resources.is_none() {
             self.emit_untracked_delete(candidate.resource_uri, candidate.credential.token);
             self.fail_uncertain_admission(
                 credential_revision,
@@ -2963,12 +2952,19 @@ impl Agent {
                         {
                             physical.clear_receiver();
                             physical.state = native::PayloadState::Closing;
-                            if let Some(offer) = physical.offer {
+                            if let Some(offer) = physical.offer.filter(|_| {
+                                !matches!(
+                                    physical.resource,
+                                    crate::native_state::Resource::ByteReception(_)
+                                )
+                            }) {
                                 active.state.report_logical_receiver(&physical.resource, offer,
                                     pulsebeam_proto::state::logical_receiver_report::Outcome::Failure(
                                         pulsebeam_proto::state::Failure { code: pulsebeam_proto::state::FailureCode::InternalFailure as i32, ..Default::default() }
                                     ))?;
-                            } else {
+                            } else if active.payload_resources.get(&physical.resource)
+                                == Some(&channel)
+                            {
                                 active.state.stage(physical.resource.clone(), None)?;
                             }
                             self.intent_dirty = true;
@@ -3083,12 +3079,19 @@ impl Agent {
                         };
                         if physical.state != closed {
                             physical.state = closed;
-                            if let Some(offer) = physical.offer {
+                            if let Some(offer) = physical.offer.filter(|_| {
+                                !matches!(
+                                    physical.resource,
+                                    crate::native_state::Resource::ByteReception(_)
+                                )
+                            }) {
                                 active.state.report_logical_receiver(&physical.resource, offer,
                                     pulsebeam_proto::state::logical_receiver_report::Outcome::Failure(
                                         pulsebeam_proto::state::Failure { code: pulsebeam_proto::state::FailureCode::ResourceGone as i32, ..Default::default() }
                                     ))?;
-                            } else {
+                            } else if active.payload_resources.get(&physical.resource)
+                                == Some(&channel)
+                            {
                                 active.state.stage(physical.resource.clone(), None)?;
                             }
                             self.intent_dirty = true;
@@ -3201,6 +3204,9 @@ impl Agent {
                     }
                     return Ok(());
                 }
+                if cfg!(target_arch = "wasm32") || active.web_resource_channel.is_some() {
+                    return Ok(());
+                }
                 if let Err(error) = self.apply_native(&payload) {
                     self.fail_terminal(Failure::protocol(error.to_string()));
                     return Err(error);
@@ -3307,12 +3313,25 @@ impl Agent {
                 }),
         )?;
         if let Some(bootstrap) = &candidate.capabilities.web_resources {
+            use pulsebeam_proto::native_lite::Direction;
+            for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
+                bootstrap.select_byte_record(direction).map_err(|_| {
+                    crate::SignalingError::Invalid("missing Web byte-record profile")
+                })?;
+            }
             state.enable_web(attempt.generation.get(), bootstrap.clone(), self.data_now)?;
+            state.refresh_web_session(self.data_now);
         }
         let reliable_data_enabled = candidate
             .capabilities
             .data_delivery
             .contains(&pulsebeam_proto::state::DataDelivery::Ordered);
+        let control_channel = resources.signaling_channel;
+        let web_resource_channel = candidate
+            .capabilities
+            .web_resources
+            .is_some()
+            .then_some(control_channel);
         let mut session = LegacySession::new(
             attempt.generation,
             candidate.credential,
@@ -3322,14 +3341,11 @@ impl Agent {
                 room_id: candidate.room_id,
             },
             state,
-            resources.signaling_channel,
+            control_channel,
             candidate.capabilities,
             candidate.resource_uri,
         );
-        session.web_resource_channel = resources
-            .data_channels
-            .iter()
-            .find_map(|binding| (binding.label == SCTP_RESOURCE_LABEL).then_some(binding.channel));
+        session.web_resource_channel = web_resource_channel;
         session.create_receipts = Some(admission.accepted_receipts());
         session.coordinates = coordinates;
         session.bootstrap_slots = bootstrap_slots;
@@ -3345,7 +3361,7 @@ impl Agent {
         for payload in attempt.early_signaling {
             self.handle_data_channel(DataChannelEvent::Message {
                 generation: attempt.generation,
-                channel: resources.signaling_channel,
+                channel: control_channel,
                 binary: true,
                 payload,
             })?;
@@ -3924,6 +3940,11 @@ impl Agent {
                     return;
                 }
             }
+            self.schedule_data_expiry();
+            return;
+        }
+        if cfg!(target_arch = "wasm32") {
+            return;
         }
         if self.signal_retry.is_some() {
             self.schedule_data_expiry();

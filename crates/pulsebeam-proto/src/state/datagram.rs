@@ -13,13 +13,15 @@ use prost::Message;
 use crate::catalog::MAX_CATALOG_CURSOR_BYTES;
 
 use super::{
-    ControlCatalogRequest, ControlCatalogResult, ControlIntent, ControlOwnershipRequest,
-    ControlOwnershipResult, ControlResult, Failure, FailureCode, LiteRtpInstance,
-    ResourceObservation, ResourceRefusal, ResourceRequest, ResourceSettings, WebRtpInstance,
-    control_catalog_page, control_catalog_record, control_catalog_result, control_intent,
-    control_result, resource_request, resource_settings,
+    CloseReason, ControlCatalogRequest, ControlCatalogResult, ControlIntent,
+    ControlOwnershipRequest, ControlOwnershipResult, ControlResult, ControlSelectorPageRequest,
+    ControlSelectorPageResult, ControlSourceLookupRequest, ControlSourceLookupResult, Failure,
+    FailureCode, LiteRtpInstance, ResourceObservation, ResourceRefusal, ResourceRequest,
+    ResourceSettings, SelectorMatchStatus, WebRtpInstance, control_catalog_page,
+    control_catalog_record, control_catalog_result, control_intent, control_result,
+    resource_request, resource_settings,
     validation::{
-        is_application_name, valid_successor_receipt, validate_participant, validate_track,
+        self, is_application_name, valid_successor_receipt, validate_participant, validate_track,
     },
 };
 
@@ -116,11 +118,26 @@ pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
             valid_intent(intent)
                 && match (&intent.action, &request.attachment) {
                     (_, None) => true,
-                    (Some(Action::Retire(_)), Some(_)) => false,
+                    (Some(Action::Retire(_) | Action::Selector(_)), Some(_)) => false,
                     (_, Some(Attachment::Lite(instance))) => valid_lite_instance(instance),
                     (_, Some(Attachment::Web(instance))) => valid_web_instance(instance),
+                    (Some(Action::Publication(value)), Some(Attachment::WebByte(instance))) => {
+                        value.binding_id.is_none()
+                            && value.data_delivery.is_some()
+                            && valid_web_byte_instance(instance)
+                    }
+                    (Some(Action::Subscription(value)), Some(Attachment::WebByte(instance))) => {
+                        value.binding_id.is_none()
+                            && value.data_delivery.is_some()
+                            && valid_web_byte_instance(instance)
+                    }
+                    (_, Some(Attachment::WebByte(_))) => false,
                 }
         })
+}
+
+fn valid_web_byte_instance(instance: &super::WebByteInstance) -> bool {
+    (1..u32::from(u16::MAX)).contains(&instance.stream_id) && instance.primary != 0
 }
 
 impl TryFrom<&super::RtpParameters> for WebRtpInstance {
@@ -220,6 +237,125 @@ pub fn decode_catalog_result(
     decode(payload, max_rtp_payload, valid_catalog_result)
 }
 
+pub fn encode_selector_page_request(
+    request: &ControlSelectorPageRequest,
+    budget: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(request, budget, valid_selector_page_request)
+}
+
+pub fn decode_selector_page_request(
+    payload: &[u8],
+    budget: usize,
+) -> Result<ControlSelectorPageRequest, Error> {
+    decode(payload, budget, valid_selector_page_request)
+}
+
+fn valid_selector_page_request(request: &ControlSelectorPageRequest) -> bool {
+    request.request != 0
+        && request.grant_revision != 0
+        && is_web_resource_key(request.resource)
+        && request.revision != 0
+        && (request.cut == 0) == (request.offset == 0)
+        && (request.offset as usize) < validation::MAX_SELECTOR_MATCHES
+}
+
+pub fn encode_selector_page_result(
+    result: &ControlSelectorPageResult,
+    budget: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(result, budget, valid_selector_page_result)
+}
+
+pub fn decode_selector_page_result(
+    payload: &[u8],
+    budget: usize,
+) -> Result<ControlSelectorPageResult, Error> {
+    decode(payload, budget, valid_selector_page_result)
+}
+
+fn valid_selector_page_result(result: &ControlSelectorPageResult) -> bool {
+    use super::control_selector_page_result::Outcome;
+    result.request != 0
+        && result.grant_revision != 0
+        && match &result.outcome {
+            Some(Outcome::Pending(true) | Outcome::Restart(true)) => true,
+            Some(Outcome::Refused(code)) => matches!(
+                FailureCode::try_from(*code),
+                Ok(FailureCode::PermissionDenied | FailureCode::ResourceGone)
+            ),
+            Some(Outcome::Page(page)) => {
+                let total = page.total as usize;
+                let offset = page.offset as usize;
+                page.cut != 0
+                    && total <= validation::MAX_SELECTOR_MATCHES
+                    && (page.status == SelectorMatchStatus::Complete as i32
+                        || page.status == SelectorMatchStatus::Overflow as i32
+                            && total == validation::MAX_SELECTOR_MATCHES)
+                    && page.matches.len() <= validation::MAX_SELECTOR_SLICE_MATCHES
+                    && offset.saturating_add(page.matches.len()) <= total
+                    && (total == 0 || !page.matches.is_empty())
+                    && page
+                        .matches
+                        .iter()
+                        .all(|source| crate::catalog::validate_address(source).is_ok())
+            }
+            _ => false,
+        }
+}
+
+pub fn encode_source_lookup_request(
+    request: &ControlSourceLookupRequest,
+    budget: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(request, budget, valid_source_lookup_request)
+}
+
+pub fn decode_source_lookup_request(
+    payload: &[u8],
+    budget: usize,
+) -> Result<ControlSourceLookupRequest, Error> {
+    decode(payload, budget, valid_source_lookup_request)
+}
+
+fn valid_source_lookup_request(request: &ControlSourceLookupRequest) -> bool {
+    request.request != 0
+        && request.grant_revision != 0
+        && request
+            .source
+            .as_ref()
+            .is_some_and(|source| crate::catalog::validate_address(source).is_ok())
+}
+
+pub fn encode_source_lookup_result(
+    result: &ControlSourceLookupResult,
+    budget: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(result, budget, valid_source_lookup_result)
+}
+
+pub fn decode_source_lookup_result(
+    payload: &[u8],
+    budget: usize,
+) -> Result<ControlSourceLookupResult, Error> {
+    decode(payload, budget, valid_source_lookup_result)
+}
+
+fn valid_source_lookup_result(result: &ControlSourceLookupResult) -> bool {
+    use super::control_source_lookup_result::Outcome;
+    result.request != 0
+        && result.grant_revision != 0
+        && match &result.outcome {
+            Some(Outcome::Track(track)) => validate_track(track).is_ok(),
+            Some(Outcome::Absent(true)) => true,
+            Some(Outcome::Refused(code)) => matches!(
+                FailureCode::try_from(*code),
+                Ok(FailureCode::PermissionDenied | FailureCode::Incompatible)
+            ),
+            _ => false,
+        }
+}
+
 pub fn encode_ownership_request(
     request: &ControlOwnershipRequest,
     max_rtp_payload: usize,
@@ -253,7 +389,21 @@ pub fn decode_ownership_result(
 }
 
 fn valid_ownership_result(result: &ControlOwnershipResult) -> bool {
-    result.request != 0
+    let response_shape = match result.closed {
+        None => result.request != 0,
+        Some(reason) => {
+            result.request == 0
+                && result.authorization.is_some()
+                && result.successor.is_none()
+                && CloseReason::try_from(reason)
+                    .is_ok_and(|reason| reason != CloseReason::Unspecified)
+        }
+    };
+    response_shape
+        && result
+            .authorization
+            .as_ref()
+            .is_none_or(|grant| grant.revision != 0 && grant.expires_at_unix_seconds > 0)
         && result
             .successor
             .as_ref()
@@ -310,14 +460,7 @@ fn valid_intent(intent: &ControlIntent) -> bool {
                 is_application_name(&publication.name)
                     && publication.profile_id != 0
                     && publication.binding_id != Some(0)
-                    && publication.data_delivery.is_none_or(|delivery| {
-                        matches!(
-                            super::DataDelivery::try_from(delivery),
-                            Ok(super::DataDelivery::Latest
-                                | super::DataDelivery::Lossy
-                                | super::DataDelivery::Ordered)
-                        )
-                    })
+                    && publication.data_delivery.is_none_or(valid_delivery)
                     && publication.settings.as_ref().is_some_and(|settings| {
                         settings.enabled.is_some() && settings.receive.is_none()
                     })
@@ -327,14 +470,29 @@ fn valid_intent(intent: &ControlIntent) -> bool {
                     && valid_publication_id(&subscription.publication_id)
                     && subscription.profile_id != 0
                     && subscription.binding_id != Some(0)
-                    && subscription
-                        .settings
+                    && subscription.data_delivery.is_none_or(valid_delivery)
+                    && subscription.settings.as_ref().is_some_and(|settings| {
+                        valid_subscription_settings(settings)
+                            && (subscription.data_delivery.is_none() || settings.receive.is_none())
+                    })
+            }
+            Some(Action::Selector(selector)) => {
+                selector.enabled.is_some()
+                    && selector
+                        .spec
                         .as_ref()
-                        .is_some_and(valid_subscription_settings)
+                        .is_some_and(|spec| validation::validate_selector(spec).is_ok())
             }
             Some(Action::Retire(_)) => true,
             None => false,
         }
+}
+
+fn valid_delivery(delivery: i32) -> bool {
+    matches!(
+        super::DataDelivery::try_from(delivery),
+        Ok(super::DataDelivery::Latest | super::DataDelivery::Lossy | super::DataDelivery::Ordered)
+    )
 }
 
 fn valid_lite_instance(instance: &LiteRtpInstance) -> bool {
@@ -387,7 +545,7 @@ fn valid_result(result: &ControlResult) -> bool {
                             )
                     })
             }
-            Some(Outcome::Retired(_)) => true,
+            Some(Outcome::Retired(_) | Outcome::Selector(_)) => true,
             Some(Outcome::Failure(failure) | Outcome::Gone(failure)) => valid_failure(failure),
             None => false,
         }
@@ -523,6 +681,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sctp_byte_attachment_is_only_the_initial_stream_and_primary() {
+        let mut publication = publication();
+        publication.binding_id = None;
+        publication.data_delivery = Some(super::super::DataDelivery::Ordered.into());
+        let mut request = ResourceRequest {
+            generation: 1,
+            intent: Some(ControlIntent {
+                resource: 9,
+                revision: 2,
+                action: Some(Action::Publication(publication)),
+            }),
+            attachment: Some(resource_request::Attachment::WebByte(
+                super::super::WebByteInstance {
+                    stream_id: 7,
+                    primary: 42,
+                },
+            )),
+        };
+        let encoded = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
+        assert!(encoded.ends_with(&[0xd2, 1, 7, 8, 7, 21, 42, 0, 0, 0]));
+        assert_eq!(
+            decode_resource_request(&encoded, MAX_CONTROL_BYTES),
+            Ok(request.clone())
+        );
+        let mut subscription = subscription();
+        subscription.settings = Some(settings(true, None));
+        subscription.data_delivery = Some(super::super::DataDelivery::Ordered.into());
+        request.intent.as_mut().unwrap().action = Some(Action::Subscription(subscription.clone()));
+        let encoded = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
+        assert!(encoded.ends_with(&[0xd2, 1, 7, 8, 7, 21, 42, 0, 0, 0]));
+        assert_eq!(
+            decode_resource_request(&encoded, MAX_CONTROL_BYTES),
+            Ok(request.clone())
+        );
+
+        subscription.data_delivery = None;
+        request.intent.as_mut().unwrap().action = Some(Action::Subscription(subscription));
+        assert_eq!(
+            encode_resource_request(&request, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+
+        let mut publication = self::publication();
+        publication.binding_id = None;
+        publication.data_delivery = Some(super::super::DataDelivery::Ordered.into());
+        request.intent.as_mut().unwrap().action = Some(Action::Publication(publication));
+        let resource_request::Attachment::WebByte(instance) = request.attachment.as_mut().unwrap()
+        else {
+            panic!()
+        };
+        instance.stream_id = u32::from(u16::MAX);
+        assert_eq!(
+            encode_resource_request(&request, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+    }
+
     const PUBLISH: &[u8] = &[
         0x08, 9, 0x10, 2, 0x1a, 11, 0x0a, 1, b'p', 0x10, 7, 0x1a, 2, 0x08, 0, 0x20, 11,
     ];
@@ -562,6 +778,7 @@ mod tests {
             profile_id: 8,
             settings: Some(settings(true, Some(Receive::Audio(AudioReceiveOptions {})))),
             binding_id: None,
+            data_delivery: None,
         }
     }
 
@@ -843,6 +1060,115 @@ mod tests {
     }
 
     #[test]
+    fn selector_pages_reject_unscoped_continuations_and_no_progress() {
+        use super::super::{ControlSelectorPage, control_selector_page_result::Outcome};
+        let mut request = ControlSelectorPageRequest {
+            request: 3,
+            grant_revision: 2,
+            resource: WEB_RESOURCE_KEY_BIT + 1,
+            revision: 1,
+            cut: 0,
+            offset: 0,
+        };
+        let encoded = encode_selector_page_request(&request, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_selector_page_request(&encoded, MAX_CONTROL_BYTES),
+            Ok(request.clone())
+        );
+        assert!(decode_selector_page_result(&encoded, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_source_lookup_request(&encoded, MAX_CONTROL_BYTES).is_err());
+        request.offset = 1;
+        assert_eq!(
+            encode_selector_page_request(&request, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+        request.cut = 11;
+        assert!(encode_selector_page_request(&request, MAX_CONTROL_BYTES).is_ok());
+        request.resource = 1;
+        assert_eq!(
+            encode_selector_page_request(&request, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+        let mut page = ControlSelectorPage {
+            cut: 4,
+            offset: 0,
+            total: 0,
+            status: SelectorMatchStatus::Complete.into(),
+            matches: Vec::new(),
+        };
+        let result = |page| ControlSelectorPageResult {
+            request: 3,
+            grant_revision: 2,
+            outcome: Some(Outcome::Page(page)),
+        };
+        let encoded =
+            encode_selector_page_result(&result(page.clone()), MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_selector_page_result(&encoded, MAX_CONTROL_BYTES),
+            Ok(result(page.clone()))
+        );
+        assert!(decode_catalog_result(&encoded, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_source_lookup_result(&encoded, MAX_CONTROL_BYTES).is_err());
+        page.total = 1;
+        assert_eq!(
+            encode_selector_page_result(&result(page), MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+    }
+
+    #[test]
+    fn exact_source_lookup_is_grant_scoped_and_directional() {
+        use super::super::control_source_lookup_result::Outcome;
+        let mut request = ControlSourceLookupRequest {
+            request: 1,
+            grant_revision: 2,
+            source: Some(crate::state::LogicalSourceAddress {
+                room: "room".into(),
+                participant_id: "owner".into(),
+                kind: crate::state::TrackKind::Video.into(),
+                track_id: "camera".into(),
+            }),
+        };
+        let encoded = encode_source_lookup_request(&request, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_source_lookup_request(&encoded, MAX_CONTROL_BYTES),
+            Ok(request.clone())
+        );
+        assert!(decode_source_lookup_result(&encoded, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_catalog_request(&encoded, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_resource_request(&encoded, MAX_CONTROL_BYTES).is_err());
+        request.grant_revision = 0;
+        assert_eq!(
+            encode_source_lookup_request(&request, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+        request.grant_revision = 2;
+        request.source.as_mut().unwrap().participant_id.clear();
+        assert_eq!(
+            encode_source_lookup_request(&request, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+
+        let mut result = ControlSourceLookupResult {
+            request: 1,
+            grant_revision: 2,
+            outcome: Some(Outcome::Absent(true)),
+        };
+        let encoded = encode_source_lookup_result(&result, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_source_lookup_result(&encoded, MAX_CONTROL_BYTES),
+            Ok(result.clone())
+        );
+        assert!(decode_catalog_result(&encoded, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_resource_observation(&encoded, MAX_CONTROL_BYTES).is_err());
+        result.outcome = Some(Outcome::Absent(false));
+        assert_eq!(
+            encode_source_lookup_result(&result, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+    }
+
+    #[test]
     fn ownership_proof_is_bounded_and_directional() {
         let request = ControlOwnershipRequest { request: 5 };
         let request_wire = encode_ownership_request(&request, MAX_CONTROL_BYTES).unwrap();
@@ -855,6 +1181,8 @@ mod tests {
         let mut result = ControlOwnershipResult {
             request: 5,
             successor: None,
+            authorization: None,
+            closed: None,
         };
         let empty = encode_ownership_result(&result, MAX_CONTROL_BYTES).unwrap();
         assert_eq!(
@@ -876,6 +1204,46 @@ mod tests {
             Err(Error::FrameSize)
         );
         result.successor.as_mut().unwrap().proof.push(2);
+        assert_eq!(
+            encode_ownership_result(&result, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+    }
+
+    #[test]
+    fn unsolicited_session_observation_must_be_terminal_and_cannot_carry_a_proof() {
+        let mut result = ControlOwnershipResult {
+            request: 0,
+            successor: None,
+            authorization: Some(crate::state::Authorization {
+                revision: 8,
+                expires_at_unix_seconds: 100,
+            }),
+            closed: Some(CloseReason::ParticipantReplaced.into()),
+        };
+        let bytes = encode_ownership_result(&result, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_ownership_result(&bytes, MAX_CONTROL_BYTES),
+            Ok(result.clone())
+        );
+        assert!(decode_resource_request(&bytes, MAX_CONTROL_BYTES).is_err());
+        assert!(decode_resource_observation(&bytes, MAX_CONTROL_BYTES).is_err());
+        result.request = 1;
+        assert_eq!(
+            encode_ownership_result(&result, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+        result.request = 0;
+        result.successor = Some(crate::state::SuccessorReceipt {
+            proof: vec![1],
+            expires_at_unix_seconds: 100,
+        });
+        assert_eq!(
+            encode_ownership_result(&result, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+        result.successor = None;
+        result.closed = None;
         assert_eq!(
             encode_ownership_result(&result, MAX_CONTROL_BYTES),
             Err(Error::Structure)

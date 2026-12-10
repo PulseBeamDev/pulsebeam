@@ -874,6 +874,7 @@ message ControlIntent {
     ControlPublication publication = 3;
     ControlSubscription subscription = 4;
     Retire retire = 5;
+    ControlSelector selector = 54;
   }
 
   message Retire {} // Terminal for this resource lifetime.
@@ -893,6 +894,13 @@ message ControlSubscription {
   uint32 profile_id = 3; // Nonzero reference into the agreed directional table.
   ResourceSettings settings = 4; // Required; the profile determines the receive variant.
   optional uint64 binding_id = 5; // Nonzero exact binding when present.
+  optional DataDelivery data_delivery = 6; // Required delivery policy for SCTP byte reception.
+}
+
+// Complete desired membership query. Carries no RTP attachment and grants no binding.
+message ControlSelector {
+  SubscriptionSelectorSpec spec = 1;
+  optional bool enabled = 2;
 }
 
 // An authoritative result, not an acknowledgment of a packet. The resource
@@ -908,9 +916,11 @@ message ControlResult {
     Retired retired = 8;
     Failure failure = 9; // Operation refused; does not retire a previous binding.
     Failure gone = 21; // Terminal lifetime loss after any physical cutoff.
+    SelectorAccepted selector = 55;
   }
 
   message Retired {}
+  message SelectorAccepted {}
 }
 
 message ControlLive {
@@ -937,7 +947,14 @@ message ResourceRequest {
   oneof attachment {
     LiteRtpInstance lite = 24;
     WebRtpInstance web = 25;
+    WebByteInstance web_byte = 26;
   }
+}
+
+// Actual negotiated unordered SCTP stream and its never-reused primary SSRC.
+message WebByteInstance {
+  uint32 stream_id = 1;
+  fixed32 primary = 2;
 }
 
 message WebRtpInstance {
@@ -980,8 +997,59 @@ message ControlOwnershipRequest {
 }
 
 message ControlOwnershipResult {
-  uint64 request = 19;
+  uint64 request = 19; // Zero only for an unsolicited terminal observation.
   SuccessorReceipt successor = 20; // Absent when the edge has no current proof.
+  Authorization authorization = 32;
+  optional CloseReason closed = 33;
+}
+
+// Resolve one literal address for carrier preparation. The result neither
+// reserves a receiver nor authorizes a later binding. Both IDs are nonzero;
+// the grant revision must be current on the authenticated control binding.
+message ControlSourceLookupRequest {
+  uint64 request = 34;
+  LogicalSourceAddress source = 35;
+  uint64 grant_revision = 36;
+}
+
+message ControlSourceLookupResult {
+  uint64 request = 37;
+  uint64 grant_revision = 38;
+  oneof outcome {
+    Track track = 39;
+    bool absent = 40; // True only after an authorized exact lookup.
+    FailureCode refused = 41;
+  }
+}
+
+// Read a bounded slice of one authorized selector's evaluated membership.
+// A continuation is scoped to this grant, resource, revision and cut.
+message ControlSelectorPageRequest {
+  uint64 request = 42;
+  uint64 grant_revision = 43;
+  uint64 resource = 44;
+  uint64 revision = 45;
+  uint64 cut = 46; // Zero on page one.
+  uint32 offset = 47; // Zero on page one.
+}
+
+message ControlSelectorPageResult {
+  uint64 request = 48;
+  uint64 grant_revision = 49;
+  oneof outcome {
+    ControlSelectorPage page = 50;
+    bool pending = 51;
+    bool restart = 52;
+    FailureCode refused = 53;
+  }
+}
+
+message ControlSelectorPage {
+  uint64 cut = 1;
+  uint32 offset = 2;
+  uint32 total = 3;
+  SelectorMatchStatus status = 4; // Complete or overflow; total is fixed at cut.
+  repeated LogicalSourceAddress matches = 5;
 }
 
 // The exact query and request IDs are nonzero and connection-local. Use a new

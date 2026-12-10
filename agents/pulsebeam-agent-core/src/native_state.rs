@@ -24,6 +24,7 @@ pub(crate) enum Resource {
     DataSubscription(String),
     LogicalReception(MediaSlot),
     LogicalData(TrackSelector),
+    ByteReception(TrackSelector),
     SubscriptionSelector(u64),
 }
 
@@ -34,7 +35,7 @@ impl Resource {
             Self::Reception(_) | Self::LogicalReception(_) => "media_subscription",
             #[cfg(test)]
             Self::DataSubscription(_) => "data_subscription",
-            Self::LogicalData(_) => "data_subscription",
+            Self::LogicalData(_) | Self::ByteReception(_) => "data_subscription",
             Self::SubscriptionSelector(_) => "subscription_selector",
         }
     }
@@ -87,6 +88,13 @@ impl Resource {
                     _ => false,
                 }),
             (
+                Self::ByteReception(selector),
+                Some(wire::resource_spec::Declaration::Subscription(subscription)),
+            ) => {
+                subscription.kind() == wire::TrackKind::Data
+                    && subscription.source_room == selector.room
+            }
+            (
                 Self::LogicalData(selector),
                 Some(wire::resource_spec::Declaration::LogicalSubscription(subscription)),
             ) => subscription.source.as_ref().is_some_and(|source| {
@@ -113,7 +121,7 @@ impl Resource {
             Self::Reception(_) | Self::LogicalReception(_) | Self::SubscriptionSelector(_) => 0,
             #[cfg(test)]
             Self::DataSubscription(track) => track.len(),
-            Self::LogicalData(selector) => selector
+            Self::LogicalData(selector) | Self::ByteReception(selector) => selector
                 .room
                 .len()
                 .saturating_add(selector.participant_id.len())
@@ -632,25 +640,36 @@ impl NativeState {
                             core::ops::Bound::Excluded(cursor),
                             core::ops::Bound::Unbounded,
                         ))
-                        .find(|resource| !self.uses_web_resource(resource))
+                        .find(|resource| {
+                            !self.uses_web_resource(resource) && !self.uses_web_lookup(resource)
+                        })
                 })
                 .or_else(|| {
-                    self.dirty
-                        .iter()
-                        .find(|resource| !self.uses_web_resource(resource))
+                    self.dirty.iter().find(|resource| {
+                        !self.uses_web_resource(resource) && !self.uses_web_lookup(resource)
+                    })
                 })
                 .cloned();
             let retirement = if self.prefer_retirement || resource.is_none() {
-                self.retiring
-                    .first()
-                    .copied()
-                    .filter(|reference| !wire::datagram::is_web_resource_key(*reference))
+                self.retiring.iter().copied().find(|reference| {
+                    !wire::datagram::is_web_resource_key(*reference)
+                        && self
+                            .owned
+                            .get(reference)
+                            .is_none_or(|owned| !self.uses_web_lookup(&owned.resource))
+                })
             } else {
                 None
             };
             let execution = retirement
                 .filter(|reference| self.executions.contains(reference))
-                .or_else(|| self.executions.first().copied());
+                .or_else(|| {
+                    self.executions.iter().copied().find(|reference| {
+                        self.owned
+                            .get(reference)
+                            .is_none_or(|owned| !self.uses_web_lookup(&owned.resource))
+                    })
+                });
             if let Some(reference) = execution
                 && (self.prefer_execution
                     || (resource.is_none() && retirement.is_none())
@@ -838,6 +857,12 @@ impl NativeState {
             let state = record.confirmed.ok_or(SignalingError::MissingPayload)?;
             match key {
                 wire::resource_key::Key::Owned(reference) => {
+                    if self.owned.get(&reference).is_some_and(|owned| {
+                        self.uses_web_lookup(&owned.resource)
+                            || self.uses_web_resource(&owned.resource)
+                    }) {
+                        continue;
+                    }
                     if let Some(state) = self.stage_selector_slice(reference, state)?
                         && let Some(change) = self.apply_owned(reference, state)?
                     {
@@ -848,24 +873,9 @@ impl NativeState {
                     let Some(wire::confirmed_state::Value::Session(session)) = state.value else {
                         return Err(SignalingError::Invalid("Session value"));
                     };
-                    if let (Some(previous), Some(next)) = (
-                        self.session
-                            .as_ref()
-                            .and_then(|session| session.authorization.as_ref()),
-                        session.authorization.as_ref(),
-                    ) && (next.revision < previous.revision
-                        || next.revision == previous.revision && next != previous)
-                    {
-                        return Err(SignalingError::Invalid("authorization revision"));
+                    if self.web.is_none() && self.observe_session(session)? {
+                        changes.push(Change::Session);
                     }
-                    if self.session.as_ref() == Some(&session) {
-                        continue;
-                    }
-                    let old_bytes = self.session.as_ref().map_or(0, Message::encoded_len);
-                    self.account(old_bytes, session.encoded_len())?;
-                    self.terminal = session.closed.is_some();
-                    self.session = Some(session);
-                    changes.push(Change::Session);
                 }
                 wire::resource_key::Key::Participant(endpoint) => {
                     let id = ParticipantKey::from(&endpoint);
@@ -1173,6 +1183,7 @@ impl NativeState {
             resource,
             Resource::LogicalReception(_)
                 | Resource::LogicalData(_)
+                | Resource::ByteReception(_)
                 | Resource::SubscriptionSelector(_)
         ) && (absent == Some(wire::AbsenceReason::PermissionRevoked)
             || (absent == Some(wire::AbsenceReason::CreateRejected)
@@ -1181,7 +1192,14 @@ impl NativeState {
                     .as_ref()
                     .is_some_and(|failure| failure.code() == wire::FailureCode::PermissionDenied)));
         let declared_grant = owned.declared_grant;
-        let retired_binding = if terminal {
+        let retired_binding = if terminal && matches!(resource, Resource::ByteReception(_)) {
+            match owned.sent.declaration.as_ref() {
+                Some(wire::resource_spec::Declaration::Subscription(subscription)) => {
+                    subscription.binding.clone().map(Box::new)
+                }
+                _ => None,
+            }
+        } else if terminal {
             owned
                 .confirmed
                 .as_ref()
@@ -1432,6 +1450,27 @@ impl NativeState {
             let reference = self.participant_references.get(id)?.first()?;
             Some(self.description(*reference)?.0)
         })
+    }
+
+    fn observe_session(&mut self, session: wire::SessionState) -> Result<bool, SignalingError> {
+        if let (Some(previous), Some(next)) = (
+            self.session
+                .as_ref()
+                .and_then(|session| session.authorization.as_ref()),
+            session.authorization.as_ref(),
+        ) && (next.revision < previous.revision
+            || next.revision == previous.revision && next != previous)
+        {
+            return Err(SignalingError::Invalid("authorization revision"));
+        }
+        if self.terminal || self.session.as_ref() == Some(&session) {
+            return Ok(false);
+        }
+        let old_bytes = self.session.as_ref().map_or(0, Message::encoded_len);
+        self.account(old_bytes, session.encoded_len())?;
+        self.terminal = session.closed.is_some();
+        self.session = Some(session);
+        Ok(true)
     }
 
     pub(crate) fn session(&self) -> Option<&wire::SessionState> {

@@ -15,11 +15,20 @@ use pulsebeam_proto::{
 use super::*;
 use crate::lite_control::{LiteControl, Update};
 
+mod lookup;
+mod selectors;
+
+const SESSION_RECHECK: Duration = Duration::from_secs(30);
+
 pub(super) struct WebResources {
     generation: u64,
     bootstrap: WebResourceBootstrap,
     control: LiteControl,
     sequence: u16,
+    session_refresh: Option<Duration>,
+    lookups: lookup::Lookups,
+    lookup_work_pending: bool,
+    selectors: selectors::Reads,
 }
 
 fn intent(
@@ -28,7 +37,93 @@ fn intent(
     binding_id: Option<u64>,
 ) -> Result<(Action, Option<Attachment>), SignalingError> {
     use wire::{publication_spec::Kind, track_binding::Transport};
-    let invalid = SignalingError::Invalid("media does not match an applied Web profile");
+    let invalid = SignalingError::Invalid("resource does not match an applied Web profile");
+    if let Some(Declaration::SubscriptionSelector(selector)) = &spec.declaration {
+        return Ok((
+            Action::Selector(wire::ControlSelector {
+                spec: Some(selector.clone()),
+                enabled: spec.settings.as_ref().and_then(|settings| settings.enabled),
+            }),
+            None,
+        ));
+    }
+    if let Some(Declaration::Publication(publication)) = &spec.declaration
+        && let Some(Kind::Data(data)) = &publication.kind
+    {
+        let Some(Transport::SctpDataV1(parameters)) = data
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.transport.as_ref())
+        else {
+            return Err(invalid);
+        };
+        if data.capture_clock.is_some()
+            || parameters.channel_incarnation != u64::from(parameters.rtp_ssrc)
+        {
+            return Err(invalid);
+        }
+        let profile = bootstrap
+            .select_byte_record(Direction::ClientToEdge)
+            .map_err(|_| invalid.clone())?;
+        return Ok((
+            Action::Publication(wire::ControlPublication {
+                name: publication.track_id.clone(),
+                profile_id: profile.id,
+                settings: spec.settings,
+                binding_id,
+                data_delivery: Some(data.delivery),
+            }),
+            if binding_id.is_none() {
+                Some(Attachment::WebByte(wire::WebByteInstance {
+                    stream_id: parameters.stream_id.ok_or(invalid)?,
+                    primary: parameters.rtp_ssrc,
+                }))
+            } else {
+                None
+            },
+        ));
+    }
+    if let Some(Declaration::Subscription(subscription)) = &spec.declaration
+        && subscription.kind() == wire::TrackKind::Data
+    {
+        let Some(Transport::SctpDataV1(parameters)) = subscription
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.transport.as_ref())
+        else {
+            return Err(invalid);
+        };
+        if parameters.channel_incarnation != u64::from(parameters.rtp_ssrc) {
+            return Err(invalid);
+        }
+        let delivery = match parameters.delivery() {
+            wire::DataV1Delivery::Latest => wire::DataDelivery::Latest,
+            wire::DataV1Delivery::Unreliable => wire::DataDelivery::Lossy,
+            wire::DataV1Delivery::Reliable => wire::DataDelivery::Ordered,
+            _ => return Err(invalid),
+        };
+        let profile = bootstrap
+            .select_byte_record(Direction::EdgeToClient)
+            .map_err(|_| invalid.clone())?;
+        return Ok((
+            Action::Subscription(wire::ControlSubscription {
+                room: subscription.source_room.clone(),
+                publication_id: subscription.publication_id.clone(),
+                profile_id: profile.id,
+                settings: spec.settings,
+                binding_id,
+                data_delivery: Some(delivery.into()),
+            }),
+            if binding_id.is_none() {
+                Some(Attachment::WebByte(wire::WebByteInstance {
+                    stream_id: parameters.stream_id.ok_or(invalid)?,
+                    primary: parameters.rtp_ssrc,
+                }))
+            } else {
+                None
+            },
+        ));
+    }
     let (binding, direction) = match spec.declaration.as_ref() {
         Some(Declaration::Publication(publication)) => {
             let binding = match publication.kind.as_ref() {
@@ -74,6 +169,7 @@ fn intent(
                 profile_id: profile.id,
                 settings: spec.settings,
                 binding_id,
+                data_delivery: None,
             })
         }
         _ => return Err(invalid),
@@ -166,8 +262,20 @@ impl NativeState {
             bootstrap,
             control,
             sequence: 0,
+            session_refresh: None,
+            lookups: lookup::Lookups::default(),
+            lookup_work_pending: false,
+            selectors: selectors::Reads::default(),
         });
         Ok(())
+    }
+
+    pub(crate) fn web_byte_receivers(&self) -> bool {
+        self.web.as_ref().is_some_and(|web| {
+            web.bootstrap
+                .select_byte_record(Direction::EdgeToClient)
+                .is_ok()
+        })
     }
 
     pub(super) fn uses_web_resource(&self, resource: &Resource) -> bool {
@@ -175,9 +283,19 @@ impl NativeState {
             && matches!(
                 resource,
                 Resource::Publication {
-                    kind: wire::TrackKind::Audio | wire::TrackKind::Video,
+                    kind: wire::TrackKind::Audio | wire::TrackKind::Video | wire::TrackKind::Data,
                     ..
                 } | Resource::Reception(_)
+                    | Resource::ByteReception(_)
+                    | Resource::SubscriptionSelector(_)
+            )
+    }
+
+    pub(super) fn uses_web_lookup(&self, resource: &Resource) -> bool {
+        self.web.is_some()
+            && matches!(
+                resource,
+                Resource::LogicalReception(_) | Resource::LogicalData(_)
             )
     }
 
@@ -186,6 +304,9 @@ impl NativeState {
         resource: &Resource,
         spec: &wire::ResourceSpec,
     ) -> Result<bool, SignalingError> {
+        if self.uses_web_lookup(resource) {
+            return Ok(true);
+        }
         if let Some(web) = &self.web
             && self.uses_web_resource(resource)
         {
@@ -196,14 +317,36 @@ impl NativeState {
         }
     }
 
+    pub(crate) fn refresh_web_session(&mut self, now: Duration) {
+        if let Some(web) = &mut self.web {
+            web.control.cancel_ownership();
+            web.lookups.reset(0, now);
+            web.selectors.pause(now);
+            web.session_refresh = Some(now);
+        }
+    }
+
     pub(crate) fn control_deadline(&self) -> Option<Duration> {
-        self.catalog_control()?.next_deadline()
+        self.catalog_control()?
+            .next_deadline()
+            .into_iter()
+            .chain(self.web.as_ref().and_then(|web| web.session_refresh))
+            .chain(self.web.as_ref().and_then(|web| web.lookups.deadline()))
+            .chain(self.web.as_ref().and_then(|web| web.selectors.deadline()))
+            .chain(
+                self.web
+                    .as_ref()
+                    .filter(|web| web.lookup_work_pending)
+                    .map(|_| Duration::ZERO),
+            )
+            .min()
     }
 
     pub(crate) fn poll_web(&mut self, now: Duration) -> Result<Option<Vec<u8>>, SignalingError> {
         if self.web.is_none() || self.terminal {
             return Ok(None);
         }
+        let lookup_work_pending = self.stage_web_lookups(now)?;
         // Retirements are independent of ordered state and take precedence over new work.
         for _ in 0..codec::MAX_RECORDS {
             let retirement = self
@@ -261,6 +404,9 @@ impl NativeState {
                     .open_resource()
                     .map_err(|_| SignalingError::Invalid("Web resource capacity"))?
             };
+            if matches!(resource, Resource::SubscriptionSelector(_)) {
+                web.selectors.remove(reference);
+            }
             if let Some(spec) = &spec {
                 let (action, attachment) = intent(&web.bootstrap, spec, previous)?;
                 web.control
@@ -286,13 +432,39 @@ impl NativeState {
             .web
             .as_mut()
             .ok_or(SignalingError::Invalid("missing Web resources"))?;
-        let Some(output) = web.control.poll(now).map_err(|_| SignalingError::Encode)? else {
+        web.lookup_work_pending = lookup_work_pending;
+        if web.session_refresh.is_some_and(|at| at <= now) {
+            web.control
+                .request_ownership(web.generation, now)
+                .map_err(|_| SignalingError::Encode)?;
+            web.session_refresh = None;
+        }
+        let earliest = [
+            web.control.next_deadline(),
+            web.lookups.deadline(),
+            web.selectors.deadline(),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(lane, due)| Some((due?, lane)))
+        .min();
+        let payload = match earliest {
+            Some((due, 1)) if due <= now => web.lookups.poll(now)?,
+            Some((due, 2)) if due <= now => web.selectors.poll(now)?,
+            Some((due, 0)) if due <= now => web
+                .control
+                .poll(now)
+                .map_err(|_| SignalingError::Encode)?
+                .map(|output| output.payload),
+            _ => None,
+        };
+        let Some(payload) = payload else {
             return Ok(None);
         };
         let sequence = web.sequence;
         web.sequence = sequence.wrapping_add(1);
         let packet = SctpResourceRtp::new(ResourceSender::Client, MAX_CONTROL_BYTES)
-            .and_then(|profile| profile.packet(sequence, 0, &output.payload))
+            .and_then(|profile| profile.packet(sequence, 0, &payload))
             .ok_or(SignalingError::Encode)?;
         Ok(Some(packet))
     }
@@ -302,6 +474,9 @@ impl NativeState {
         packet: &[u8],
         now: Duration,
     ) -> Result<Vec<Change>, SignalingError> {
+        if self.terminal {
+            return Ok(Vec::new());
+        }
         let Some(web) = &mut self.web else {
             return Ok(Vec::new());
         };
@@ -310,26 +485,76 @@ impl NativeState {
         else {
             return Ok(Vec::new());
         };
-        let (reference, revision, outcome) = match web.control.receive(web.generation, payload, now)
+        if let Ok(result) = wire::datagram::decode_source_lookup_result(payload, MAX_CONTROL_BYTES)
         {
-            Some(Update::Resource(result)) => (result.resource, result.revision, result.outcome),
-            Some(Update::ResourceRefused(refusal)) => (
-                refusal.resource,
-                refusal.revision,
-                Some(Outcome::Failure(wire::Failure {
-                    code: if refusal.reason() == wire::resource_refusal::Reason::Capacity {
-                        wire::FailureCode::CapacityExceeded.into()
-                    } else {
-                        wire::FailureCode::InvalidConfiguration.into()
-                    },
-                    diagnostic: String::new(),
-                })),
-            ),
-            Some(Update::Catalog { room, problem }) => {
-                return Ok(alloc::vec![Change::CatalogPage { room, problem }]);
-            }
-            _ => return Ok(Vec::new()),
-        };
+            let Some((reference, outcome)) = web.lookups.receive(result, now) else {
+                return Ok(Vec::new());
+            };
+            return Ok(self
+                .receive_web_lookup(reference, outcome)?
+                .into_iter()
+                .collect());
+        }
+        if let Ok(result) = wire::datagram::decode_selector_page_result(payload, MAX_CONTROL_BYTES)
+        {
+            let Some((reference, revision, outcome)) = web.selectors.accept(result, now) else {
+                return Ok(Vec::new());
+            };
+            return Ok(self
+                .receive_selector_page(reference, revision, outcome, now)?
+                .into_iter()
+                .collect());
+        }
+        let (reference, revision, outcome) =
+            match web.control.receive_web(web.generation, payload, now) {
+                Some(Update::Resource(result)) => {
+                    (result.resource, result.revision, result.outcome)
+                }
+                Some(Update::ResourceRefused(refusal)) => (
+                    refusal.resource,
+                    refusal.revision,
+                    Some(Outcome::Failure(wire::Failure {
+                        code: if refusal.reason() == wire::resource_refusal::Reason::Capacity {
+                            wire::FailureCode::CapacityExceeded.into()
+                        } else {
+                            wire::FailureCode::InvalidConfiguration.into()
+                        },
+                        diagnostic: String::new(),
+                    })),
+                ),
+                Some(Update::Session {
+                    authorization,
+                    closed,
+                    successor,
+                }) => {
+                    web.session_refresh = now.checked_add(SESSION_RECHECK);
+                    let grant = authorization.revision;
+                    let session = wire::SessionState {
+                        authorization: Some(authorization),
+                        closed,
+                        diagnostic: String::new(),
+                        successor_receipt: successor
+                            .map(crate::lite_control::SuccessorProof::into_receipt),
+                    };
+                    let changed = self.observe_session(session)?;
+                    let web = self.web.as_mut().expect("Web control");
+                    web.lookups.reset(grant, now);
+                    let mut changes = Vec::new();
+                    if changed {
+                        changes.push(Change::Session);
+                    }
+                    if closed.is_none() {
+                        for (reference, revision) in web.selectors.authorize(grant, now) {
+                            changes.extend(self.reset_web_selector(reference, revision, None)?);
+                        }
+                    }
+                    return Ok(changes);
+                }
+                Some(Update::Catalog { room, problem }) => {
+                    return Ok(alloc::vec![Change::CatalogPage { room, problem }]);
+                }
+                _ => return Ok(Vec::new()),
+            };
         let Some(owned) = self
             .owned
             .get(&reference)
@@ -340,6 +565,16 @@ impl NativeState {
         use wire::confirmed_state::Value;
         let mut rejection = None;
         let value = match outcome {
+            Some(Outcome::Selector(_))
+                if !owned.retiring
+                    && matches!(owned.resource, Resource::SubscriptionSelector(_)) =>
+            {
+                web.selectors.install(reference, revision, now);
+                return Ok(self
+                    .reset_web_selector(reference, revision, None)?
+                    .into_iter()
+                    .collect());
+            }
             Some(Outcome::Live(live)) if live.binding_id == reference && !owned.retiring => {
                 let track = live
                     .track
@@ -380,12 +615,17 @@ impl NativeState {
             })),
             Some(Outcome::Gone(failure)) => {
                 web.control.forget_gone(reference);
+                web.selectors.remove(reference);
                 let reason = if failure.code() == wire::FailureCode::PermissionDenied {
                     wire::AbsenceReason::PermissionRevoked
                 } else {
                     wire::AbsenceReason::SourceEnded
                 };
-                rejection = Some(failure);
+                if !matches!(owned.resource, Resource::ByteReception(_))
+                    || failure.code() != wire::FailureCode::ResourceGone
+                {
+                    rejection = Some(failure);
+                }
                 Some(Value::Absent(wire::AbsentState {
                     reason: reason.into(),
                 }))

@@ -1195,15 +1195,6 @@ impl SourceFanout {
         }
     }
 
-    pub(crate) fn repair_is_queued(
-        &mut self,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> bool {
-        self.data_repairs(target)
-            .is_some_and(|repairs| repairs.is_queued(request))
-    }
-
     pub(crate) fn claim_live_repair(
         &mut self,
         expectations: &Expectations,
@@ -1261,6 +1252,7 @@ impl SourceFanout {
         self.enqueue_known_repair(now, target, request, sequence, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue_network_repair(
         &mut self,
         expectations: &Expectations,

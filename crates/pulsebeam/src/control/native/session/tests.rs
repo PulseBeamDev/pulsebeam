@@ -69,6 +69,158 @@ fn selector_declarations_are_bounded_and_retire_without_media_work() {
     ));
 }
 
+#[test]
+fn web_selector_pages_resume_only_the_exact_authorized_cut() {
+    use crate::{
+        control::{lifecycle::SelectorPage, topology::NamedTrack},
+        entity::{ParticipantId, RoomId, TrackId, TrackKind},
+    };
+    use wire::control_selector_page_result::Outcome;
+
+    const BUDGET: usize = wire::datagram::MAX_CONTROL_BYTES;
+    let resource = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
+    let mut session = NativeSession::default();
+    session.use_web_resource_wire(1.try_into().unwrap(), 2.try_into().unwrap());
+    session.identify(ProjectId::new(), ConnectionId::new());
+    session
+        .authorization(900, 1, ResourcePermissions::RoomBound)
+        .unwrap();
+    let spec = wire::ResourceSpec {
+        declaration: Some(wire::resource_spec::Declaration::SubscriptionSelector(
+            wire::SubscriptionSelectorSpec::default(),
+        )),
+        settings: Some(wire::ResourceSettings {
+            enabled: Some(true),
+            receive: None,
+        }),
+    };
+    let desired = wire::ResourceRequest {
+        generation: 1,
+        intent: Some(wire::ControlIntent {
+            resource,
+            revision: 1,
+            action: Some(wire::control_intent::Action::Selector(
+                wire::ControlSelector {
+                    spec: Some(wire::SubscriptionSelectorSpec::default()),
+                    enabled: Some(true),
+                },
+            )),
+        }),
+        attachment: None,
+    };
+    let (command, result) = session
+        .apply_control_intent(desired.clone(), 100, |_, binding| {
+            assert!(binding.is_none());
+            Ok(spec)
+        })
+        .unwrap();
+    assert!(command.is_none());
+    assert!(matches!(
+        result.as_ref().and_then(|result| result.outcome.as_ref()),
+        Some(wire::control_result::Outcome::Selector(_))
+    ));
+    assert_eq!(
+        session
+            .apply_control_intent(desired, 100, |_, _| panic!(
+                "replayed selector was reapplied"
+            ))
+            .unwrap()
+            .1,
+        result
+    );
+    assert!(!session.rows[&Key::Owned(resource)].dirty);
+    let first = wire::ControlSelectorPageRequest {
+        request: 1,
+        grant_revision: 1,
+        resource,
+        revision: 1,
+        cut: 0,
+        offset: 0,
+    };
+    let read = |session: &NativeSession, request: wire::ControlSelectorPageRequest| {
+        let result = session.selector_page(request, 100, BUDGET)?;
+        let bytes = wire::datagram::encode_selector_page_result(&result, BUDGET).unwrap();
+        wire::datagram::decode_selector_page_result(&bytes, BUDGET)
+            .unwrap()
+            .outcome
+    };
+    assert_eq!(read(&session, first.clone()), Some(Outcome::Pending(true)));
+    let claimant = ConnectionId::new();
+    let source = |index: u32| {
+        let label = format!("camera-with-a-long-track-label-{index:04}");
+        let name = NamedTrack {
+            room: RoomId::new("room-with-a-longer-discovery-room-id").unwrap(),
+            participant: ParticipantId::new("publisher-with-a-long-participant-id").unwrap(),
+            kind: TrackKind::Video,
+            track: TrackId::new(&label).unwrap(),
+        };
+        (name, claimant.fixture_publication(TrackKind::Video, &label))
+    };
+    session
+        .refresh_selector(100, |_, _, _, _| {
+            Some(SelectorPage {
+                sources: (0..24).map(source).collect(),
+                empty_confirmed: true,
+                next: None,
+            })
+        })
+        .unwrap();
+    let Some(Outcome::Page(page)) = read(&session, first.clone()) else {
+        panic!("expected first page")
+    };
+    assert_eq!(page.total, 24);
+    assert!(
+        !page.matches.is_empty() && page.matches.len() < validation::MAX_SELECTOR_SLICE_MATCHES
+    );
+    let continuation = wire::ControlSelectorPageRequest {
+        request: 2,
+        cut: page.cut,
+        offset: page.matches.len() as u32,
+        ..first.clone()
+    };
+    let mut matches = page.matches;
+    let mut next = continuation.clone();
+    while matches.len() < 24 {
+        let Some(Outcome::Page(page)) = read(&session, next.clone()) else {
+            panic!("expected continuation")
+        };
+        assert_eq!(page.offset, next.offset);
+        assert_eq!(page.cut, next.cut);
+        matches.extend(page.matches);
+        next.offset = matches.len() as u32;
+        next.request += 1;
+    }
+    assert!(matches.iter().map(|address| &address.track_id).is_sorted());
+    session.selector_source_changed(resource);
+    session
+        .refresh_selector(100, |_, _, _, _| {
+            Some(SelectorPage {
+                sources: vec![source(1)],
+                empty_confirmed: true,
+                next: None,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        read(&session, continuation.clone()),
+        Some(Outcome::Restart(true))
+    );
+    session
+        .authorization(900, 2, ResourcePermissions::Denied)
+        .unwrap();
+    assert_eq!(read(&session, continuation.clone()), None);
+    assert_eq!(
+        read(
+            &session,
+            wire::ControlSelectorPageRequest {
+                grant_revision: 2,
+                ..continuation
+            }
+        ),
+        Some(Outcome::Refused(wire::FailureCode::PermissionDenied.into()))
+    );
+}
+
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_overflow() {
     use crate::{
@@ -386,6 +538,33 @@ fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
         session.successor_receipt(receipt(3, 520)),
         Err(OutputError::InvalidObservation)
     ));
+}
+
+#[test]
+fn resource_wire_keeps_successor_proofs_off_ordered_state() {
+    let mut session = NativeSession::default();
+    session.use_web_resource_wire(1.try_into().unwrap(), 1.try_into().unwrap());
+    session
+        .authorization(900, 1, ResourcePermissions::RoomBound)
+        .unwrap();
+    let receipt = wire::SuccessorReceipt {
+        proof: vec![1],
+        expires_at_unix_seconds: 400,
+    };
+    session.successor_receipt(receipt.clone()).unwrap();
+    assert_eq!(session.current_successor_receipt(399), Some(&receipt));
+    assert!(session.current_successor_receipt(400).is_none());
+    session
+        .authorization(1200, 2, ResourcePermissions::RoomBound)
+        .unwrap();
+    assert!(session.session_state().unwrap().successor_receipt.is_none());
+    let row = &session.rows[&Key::Session];
+    assert!(row.represented && !row.dirty && row.ticket.is_none());
+    session
+        .close(wire::CloseReason::ParticipantReplaced)
+        .unwrap();
+    assert!(!session.rows[&Key::Session].dirty);
+    assert!(session.current_successor_receipt(399).is_none());
 }
 
 #[test]
@@ -2808,6 +2987,129 @@ fn denied_logical_subscription_never_resolves_or_prepares_even_in_another_room()
 }
 
 #[test]
+fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
+    use crate::entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackId, TrackKind};
+    use crate::track::{DataLane, TrackMeta};
+    use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
+    use wire::control_source_lookup_result::Outcome;
+
+    let mut model = NativeSession::default();
+    model.use_web_resource_wire(1.try_into().unwrap(), 1.try_into().unwrap());
+    let room = RoomId::new("room").unwrap();
+    let publisher = ParticipantId::new("publisher").unwrap();
+    let grant = Grant::new(
+        vec!["room".into()],
+        vec![Action::Subscribe],
+        Some("publisher".into()),
+        Some(GrantKind::Data),
+        Some("label".into()),
+    )
+    .unwrap();
+    model
+        .authorization(
+            100,
+            1,
+            ResourcePermissions::Grants {
+                joined_room: Some(room),
+                grants: GrantSet::new(vec![grant]).unwrap(),
+            },
+        )
+        .unwrap();
+    let connection = ConnectionId::new();
+    let track = Track::native_data_publication(
+        TrackMeta {
+            room: ProjectRoomKey::fixture(room),
+            id: connection.fixture_publication(TrackKind::Data, "label"),
+            origin: publisher,
+            connection_id: connection,
+            track_id: Some(TrackId::new("label").unwrap()),
+        },
+        DataLane::Ordered,
+        Some(core::num::NonZeroU64::MIN),
+        None,
+        false,
+    );
+    let request = |grant_revision, track_id: &str| wire::ControlSourceLookupRequest {
+        request: 7,
+        grant_revision,
+        source: Some(wire::LogicalSourceAddress {
+            room: "room".into(),
+            participant_id: "publisher".into(),
+            kind: wire::TrackKind::Data.into(),
+            track_id: track_id.into(),
+        }),
+    };
+    let resolved = super::super::ResolvedSource {
+        track: &track,
+        publisher: &publisher,
+    };
+    assert!(!model.permissions.can_discover_source(&resolved));
+    let found = model
+        .lookup_web_source(request(1, "label"), 99, |_| Some(resolved))
+        .unwrap();
+    assert_eq!(found.request, 7);
+    assert_eq!(found.grant_revision, 1);
+    assert!(matches!(found.outcome, Some(Outcome::Track(track)) if track.track_id == "label"));
+    assert_eq!(
+        model
+            .lookup_web_source(request(1, "label"), 99, |_| None)
+            .unwrap()
+            .outcome,
+        Some(Outcome::Absent(true))
+    );
+    for (label, now) in [("other", 99), ("label", 100)] {
+        let refused = model
+            .lookup_web_source(request(1, label), now, |_| {
+                panic!("unauthorized lookup resolved its source")
+            })
+            .unwrap();
+        assert_eq!(
+            refused.outcome,
+            Some(Outcome::Refused(wire::FailureCode::PermissionDenied.into()))
+        );
+    }
+    model
+        .authorization(200, 2, ResourcePermissions::Denied)
+        .unwrap();
+    assert!(
+        model
+            .lookup_web_source(request(1, "label"), 101, |_| panic!(
+                "stale grant reached resolution"
+            ))
+            .is_none()
+    );
+    assert!(
+        !model
+            .rows
+            .keys()
+            .any(|key| matches!(key, Key::Owned(_) | Key::Publication(_)))
+    );
+    assert!(model.take_preparation().unwrap().is_none());
+    let spec = wire::ResourceSpec {
+        settings: Some(wire::ResourceSettings {
+            enabled: Some(true),
+            receive: None,
+        }),
+        declaration: Some(wire::resource_spec::Declaration::LogicalSubscription(
+            wire::LogicalSubscriptionSpec {
+                source: request(2, "label").source,
+            },
+        )),
+    };
+    assert!(
+        input(&mut model, vec![present(1, 1, spec)])
+            .unwrap()
+            .is_empty()
+    );
+    let rejected = &model.rows[&Key::Owned(1)];
+    assert!(rejected.owned.is_none());
+    assert_eq!(
+        rejected.value.rejection.as_ref().unwrap().code(),
+        wire::FailureCode::InvalidConfiguration
+    );
+}
+
+#[test]
 fn logical_subscription_resolves_without_discover_and_tracks_replacement() {
     use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
     use crate::track::{DataLane, TrackMeta};
@@ -3384,14 +3686,20 @@ fn logical_subscription_keeps_one_reservation_across_scoped_receiver_replacement
     let compile = |model: &mut NativeSession, track: &Track| {
         let work = model.take_preparation().unwrap().unwrap();
         let command = model
-            .prepare_execution_in_room(&work, 100, None, |room, id| {
-                assert_eq!(room, "source-room");
-                assert_eq!(id, track.id());
-                Some(super::super::ResolvedSource {
-                    track,
-                    publisher: &publisher,
-                })
-            })
+            .prepare_execution_in_room(
+                &work,
+                100,
+                None,
+                |room, id| {
+                    assert_eq!(room, "source-room");
+                    assert_eq!(id, track.id());
+                    Some(super::super::ResolvedSource {
+                        track,
+                        publisher: &publisher,
+                    })
+                },
+                &branches,
+            )
             .unwrap()
             .unwrap();
         assert!(matches!(

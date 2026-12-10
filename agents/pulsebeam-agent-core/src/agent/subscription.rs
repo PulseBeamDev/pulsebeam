@@ -590,10 +590,10 @@ fn receiver_outcome(
             let error = logical_execution_error(active, resource);
             let execution = match &state.execution {
                 _ if error.is_some() => PublicationExecution::Failed,
-                Some(wire::logical_subscription_state::Execution::Installed(_))
-                    if matches!(resource, Resource::LogicalReception(slot)
-                        if super::native::receiver_track(active, slot).is_some())
-                        || super::native::logical_payload_ready(active, resource) =>
+                _ if super::native::logical_payload_ready(active, resource)
+                    || matches!((&state.execution, resource),
+                        (Some(wire::logical_subscription_state::Execution::Installed(_)), Resource::LogicalReception(slot))
+                            if super::native::receiver_track(active, slot).is_some()) =>
                 {
                     PublicationExecution::Installed
                 }

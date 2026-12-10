@@ -104,7 +104,10 @@ ENDPOINT_MEDIA_CASES = {
     "temporal_switch": "tests::video::selected_fabric_temporal_dd_reaches_local_native_decoder",
     "pli_loss": "tests::video::stable_receiver_decodes_after_the_first_pli_response_is_lost_test",
     "late_join": "tests::video::a_pli_starts_late_subscription_without_natural_keyframe_repeats_test",
-    "opus_lifetime": "tests::native_state::native_state_data_lifetimes_route_and_retire_exact_receivers",
+    "opus_lifetime": "tests::native_state::native_opus_resource_lifetime",
+    "opus_lifetime_same_shard": "tests::native_state::native_opus_resource_lifetime_same_shard",
+    "byte_lifetime_cross_shard": "tests::native_state::bytes::byte_record_lifetimes_cross_shard",
+    "byte_lifetime_same_shard": "tests::native_state::bytes::byte_record_lifetimes_same_shard",
 }
 
 [py_test(

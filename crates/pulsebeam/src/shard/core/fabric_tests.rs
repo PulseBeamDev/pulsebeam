@@ -1263,75 +1263,6 @@ impl FabricRtpFixture {
         received
     }
 
-    pub(crate) fn install_peer_publisher_probe(
-        &mut self,
-        publisher: crate::route::fabric::DataPublisher,
-        now: Instant,
-    ) -> (
-        crate::link::wan_host::SendFixture,
-        crate::route::fabric::CompiledPublisherSend,
-    ) {
-        use crate::route::fabric::{CompiledPublisherSend, LiveNextHop, PublisherSendChange};
-        use pulsebeam_core::fabric::wan::Window;
-        let ssrc = std::num::NonZeroU32::MIN;
-        let window = Window::new(Profile::Data, 0, 0, ssrc, 0).unwrap();
-        let expires_at = now + std::time::Duration::from_secs(2);
-        let (fixture, peer, tx) = crate::link::wan_host::SendFixture::new(window, expires_at);
-        let lifetime = tx.cutoff();
-        let route = CompiledPublisherSend {
-            publisher: publisher.into(),
-            shard: self.execution.shard_id,
-            next: LiveNextHop {
-                peer,
-                key: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-            },
-            tx,
-        };
-        assert!(
-            self.execution
-                .update_publisher_send(PublisherSendChange::Install {
-                    route: route.clone(),
-                    lifetime
-                })
-        );
-        (fixture, route)
-    }
-
-    pub(crate) fn probe_peer_publisher_lookup(
-        &mut self,
-        route: crate::route::fabric::CompiledPublisherSend,
-        unit: crate::route::fabric::local::DataExpectation,
-        request: crate::route::fabric::local::RepairRequest,
-    ) -> pulsebeam_runtime::sync::oneshot::Receiver<
-        Option<crate::route::fabric::relay::LocatedRepair>,
-    > {
-        use crate::route::fabric::{
-            PublisherObservation,
-            local::PropagationOutcome,
-            relay::{PeerRepairLookup, PublisherRepairLookup},
-        };
-        self.execution
-            .observe_publisher_data_expectation(PublisherObservation {
-                route: route.clone(),
-                unit,
-                outcome: PropagationOutcome::Confirmed,
-            });
-        let (mut writer, reader) = crate::shard_update::new_shard_update(self.execution.shard_id);
-        let reply = writer.stage_relay_repair_lookup(
-            1,
-            PeerRepairLookup::Publisher(PublisherRepairLookup {
-                route,
-                request,
-                branch: std::num::NonZeroU64::MIN,
-            }),
-        );
-        writer.publish().unwrap();
-        let mut updates =
-            crate::shard::updates::ShardUpdateApplication::new(self.execution.shard_id, reader);
-        assert_eq!(updates.apply(&mut self.execution, 1), 1);
-        reply
-    }
-
     pub(crate) fn sample_data_publisher_anchor(
         &mut self,
         publisher: crate::route::fabric::DataPublisher,
@@ -1431,53 +1362,6 @@ impl FabricRtpFixture {
             .attach_fabric_ingress(source, publisher, ingress)
     }
 
-    pub(crate) fn attach_data(
-        &mut self,
-        parameters: pulsebeam_proto::state::SctpDataV1Parameters,
-        publish: pulsebeam_rtc::DataChannelInstallation,
-        subscribe: pulsebeam_rtc::DataChannelInstallation,
-    ) {
-        use crate::participant::data_fabric::PreparedSctp;
-        use pulsebeam_proto::data_control::SubscriberBinding;
-        use pulsebeam_proto::data_endpoint::Endpoint;
-
-        let prepared =
-            |installation| PreparedSctp::from_negotiation(parameters, installation).unwrap();
-        let FixtureRtpBinding {
-            track,
-            source: old_source,
-            ..
-        } = self.binding();
-        assert!(self.execution.runtime.retire_fabric_source(old_source));
-        assert!(
-            self.execution
-                .stage_fabric_data_publisher(track, self.publisher, prepared(subscribe), None)
-                .is_none()
-        );
-        let (handle, source) = self
-            .execution
-            .stage_fabric_data_publisher(track, self.publisher, prepared(publish), None)
-            .unwrap();
-        let branch = self
-            .execution
-            .install_fabric_branch(track, handle, self.receiver, self.emission)
-            .unwrap();
-        self.binding = Some(FixtureRtpBinding {
-            track,
-            source: handle,
-            branch,
-        });
-        assert!(self.execution.attach_fabric_data_egress(
-            branch,
-            self.receiver,
-            prepared(subscribe).bind(Endpoint::Subscriber(SubscriberBinding {
-                source,
-                branch: std::num::NonZeroU64::MIN,
-            })),
-            None,
-        ));
-    }
-
     pub(crate) fn bind_publisher_mailbox(&mut self, now: Instant) -> FixtureRemoteRtp {
         use crate::route::{NodeRouteAddress, RouteId, fabric::ShardBinding};
         use crate::shard_update::CompiledRoute;
@@ -1548,18 +1432,6 @@ impl FabricRtpFixture {
         self.publisher_execution().flush_stream_buffers(now, 64)
     }
 
-    pub(crate) fn fire_fabric_control_timers(&mut self, now: Instant) {
-        self.execution
-            .fire_timers(now, |_, _| panic!("unexpected shard frame"));
-    }
-
-    pub(crate) fn has_fabric_control_work(&self) -> bool {
-        self.execution
-            .runtime
-            .next_fabric_data_propagation()
-            .is_some()
-    }
-
     pub(crate) fn publisher_with_sink(
         &mut self,
     ) -> (
@@ -1611,42 +1483,6 @@ impl FabricRtpFixture {
             }
         }
         None
-    }
-
-    pub(crate) fn apply_data_subscription_plan(
-        &mut self,
-        track: &crate::track::Track,
-        reference: u64,
-    ) {
-        use crate::participant::ParticipantEffect;
-        let connection = self.receiver().connection_id;
-        let subscriber = self.receiver().participant_id;
-        assert!(std::iter::from_fn(|| self.execution.pipeline.pop_shard_event()).any(|event| matches!(event,
-            ShardEvent::OwnedSubscriptionSet { connection_id, request }
-            if connection_id == connection && request.reference == reference && request.track == track.id()
-                && request.source_room == track.meta().room && request.subscriber == subscriber && request.enabled)));
-        assert!(self.execution.apply_participant_effect(
-            connection,
-            ParticipantEffect::TrackCandidateAdded {
-                track: Box::new(track.clone()),
-            }
-        ));
-        self.execution
-            .apply_fabric_interests(&FabricInterests::fixture(
-                track.id(),
-                Vec::new(),
-                vec![connection],
-            ));
-        self.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: track.id(),
-            plan: Some(TrackPlan::default()),
-        });
-        assert!(self.execution.apply_participant_effect(
-            connection,
-            ParticipantEffect::TrackSubscribed {
-                publication_id: track.id()
-            }
-        ));
     }
 
     pub(crate) fn flush_receiver_feedback(&mut self) {

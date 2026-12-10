@@ -160,6 +160,7 @@ async fn native_platform_smoke() -> TestResult<()> {
     let cold = format!("import('./contracts/cold-media.js').then(m => m.coldMedia({cold_config}))");
     let cold_only = std::env::var_os("PULSEBEAM_COLD_MEDIA_ONLY").is_some();
     let catalog_only = std::env::var_os("PULSEBEAM_CATALOG_ONLY").is_some();
+    let bytes_only = std::env::var_os("PULSEBEAM_SCTP_BYTES_ONLY").is_some();
     let catalog_config = serde_json::json!({
         "endpoint": destination.endpoint(), "room": room.as_str(),
         "senderToken": &sender, "catalogToken": &catalog.token,
@@ -167,6 +168,7 @@ async fn native_platform_smoke() -> TestResult<()> {
     let focused_catalog =
         format!("import('./contracts/catalog.js').then(m => m.focusedCatalog({catalog_config}))");
     let live = include_str!("contracts/live-agent-contract.js")
+        .replace("__BYTES_ONLY__", if bytes_only { "true" } else { "false" })
         .replace("__DESTINATION_ENDPOINT__", &destination.endpoint())
         .replace("__SENDER_TOKEN__", &sender)
         .replace("__RECEIVER_TOKEN__", &receiver)
@@ -182,6 +184,10 @@ async fn native_platform_smoke() -> TestResult<()> {
         let _: () = evaluate_json(&bidi, &context, LOAD).await?;
         if catalog_only {
             assert!(evaluate_json::<bool>(&bidi, &context, &focused_catalog).await?);
+            return Ok(());
+        }
+        if bytes_only {
+            assert!(evaluate_json::<bool>(&bidi, &context, &live).await?);
             return Ok(());
         }
         assert!(evaluate_json::<bool>(&bidi, &context, &cold).await?);

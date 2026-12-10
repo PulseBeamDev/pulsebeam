@@ -709,6 +709,60 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
 }
 
 #[test]
+fn payload_reservation_skips_both_bootstrap_control_identities() {
+    let (mut agent, _, _) = connected(crate::TopicRegistrations::default());
+    let session = agent.active.legacy_fixture_mut();
+    let mut bootstrap_ids = IdGenerator::new();
+    let ordered = bootstrap_ids.channel();
+    let datagram = bootstrap_ids.channel();
+    session.signaling_channel = ordered;
+    session.web_resource_channel = Some(datagram);
+    session.next_stream = 2;
+    session.data_preparations.insert(
+        ordered,
+        Ok(crate::PreparedDataChannel {
+            stream_id: 0,
+            negotiated: true,
+            ordered: true,
+            reliability: DataChannelReliability::Reliable,
+            association_max_channels: Some(3),
+        }),
+    );
+    let mut effects = VecDeque::new();
+    let resource = Resource::Publication {
+        kind: state::TrackKind::Data,
+        track_id: "events".into(),
+    };
+    assert!(
+        payload(
+            session,
+            &resource,
+            crate::TopicChannel::Publisher(crate::TopicPublisher {
+                topic: "events".into(),
+                mode: crate::TopicMode::Lossy,
+            }),
+            None,
+            (state::DataV1Delivery::Unreliable, false),
+            &mut IdGenerator::new(),
+            &mut effects,
+        )
+        .is_none()
+    );
+    let Some(Effect::Rtc(RtcEffect::CreateDataChannel {
+        channel,
+        specification,
+        ..
+    })) = effects.pop_front()
+    else {
+        panic!("payload reservation must request a carrier instance");
+    };
+    assert_ne!(channel, ordered);
+    assert_ne!(channel, datagram);
+    assert_eq!(specification.negotiated_id, Some(2));
+    assert_eq!(session.payload_resources[&resource], channel);
+}
+
+#[test]
 fn quic_reserves_nonreused_payload_ids_without_rtc_effects() {
     let (mut agent, _, _) = connected(crate::TopicRegistrations::default());
     let session = agent.active.legacy_fixture_mut();

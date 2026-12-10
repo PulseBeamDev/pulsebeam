@@ -373,6 +373,13 @@ impl Agent {
         {
             pending.accepted = true;
             pending.catalog_disclosure = disclosure;
+            if let Some(web) = active
+                .legacy_mut()
+                .filter(|legacy| legacy.web_resource_channel.is_some())
+            {
+                web.state.refresh_web_session(self.data_now);
+                self.request_reconciliation();
+            }
             self.commit_renewal();
         } else if response.status == 412 {
             // Only the controller's monotonic precondition fence permits rebasing an unknown request.

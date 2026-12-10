@@ -199,7 +199,7 @@ impl Edge {
         let payload = datagram::encode_ownership_result(
             &ControlOwnershipResult {
                 request,
-                successor: None,
+                ..Default::default()
             },
             BUDGET,
         )

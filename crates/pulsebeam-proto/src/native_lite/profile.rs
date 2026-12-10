@@ -120,6 +120,20 @@ pub struct RtpProfile {
 }
 
 impl RtpProfile {
+    pub fn sctp_byte_record(id: u32, direction: Direction) -> Self {
+        Self {
+            id,
+            direction,
+            format: PayloadFormat::ByteRecord { clock_rate: 90_000 },
+            payload_type: crate::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
+            rtx_payload_type: None,
+            header_extensions: Vec::new(),
+            extension_form: ExtensionForm::OneByte,
+            rtcp_mode: RtcpMode::Compound,
+            feedback: Vec::new(),
+        }
+    }
+
     pub fn same_envelope(&self, other: &Self) -> bool {
         self.direction == other.direction
             && self.format == other.format
@@ -240,6 +254,12 @@ impl RtpProfile {
 
     fn validate_for(&self, carrier: ResourceCarrier) -> Result<(), InvalidProfile> {
         let data = matches!(self.format, PayloadFormat::ByteRecord { .. });
+        if carrier == ResourceCarrier::Web && data {
+            return (self.id != 0
+                && self.same_envelope(&Self::sctp_byte_record(self.id, self.direction)))
+            .then_some(())
+            .ok_or(InvalidProfile);
+        }
         let video = match &self.format {
             PayloadFormat::Media { codec } => {
                 !validation::validate_format(codec).map_err(|_| InvalidProfile)?
@@ -261,8 +281,7 @@ impl RtpProfile {
                 .feedback
                 .iter()
                 .any(|f| match (carrier, data, f.as_str()) {
-                    (ResourceCarrier::Web, true, name) => name != "nack",
-                    (ResourceCarrier::Web, false, _) => sdp::feedback_name(f).is_err(),
+                    (ResourceCarrier::Web, _, _) => sdp::feedback_name(f).is_err(),
                     (ResourceCarrier::Lite, _, CCFB) => false,
                     (ResourceCarrier::Lite, _, name) => match RtcpFeedback::try_from(name) {
                         Ok(RtcpFeedback::Nack) => false,
@@ -343,6 +362,12 @@ impl ProfileTable {
         let mut edge_to_client = Namespace::default();
         for profile in &profiles {
             profile.validate_for(carrier)?;
+            if carrier == ResourceCarrier::Web
+                && matches!(profile.format, PayloadFormat::ByteRecord { .. })
+            {
+                // SCTP byte records are separate from the PeerConnection RTP namespace.
+                continue;
+            }
             let namespace = match profile.direction {
                 Direction::ClientToEdge => &mut client_to_edge,
                 Direction::EdgeToClient => &mut edge_to_client,
@@ -407,17 +432,35 @@ impl WebResourceBootstrap {
             .ok_or(InvalidProfile)
     }
 
+    pub fn select_byte_record(&self, direction: Direction) -> Result<&RtpProfile, InvalidProfile> {
+        let expected = RtpProfile::sctp_byte_record(1, direction);
+        self.profiles
+            .iter()
+            .find(|profile| profile.same_envelope(&expected))
+            .ok_or(InvalidProfile)
+    }
+
     pub fn applied_profiles(&self) -> Result<AppliedProfiles, InvalidProfile> {
         if self.media_packet_bytes.get() <= 12 || self.profiles.len() > MAX_RTP_PROFILES {
             return Err(InvalidProfile);
         }
         let budget = NonZeroUsize::from(self.media_packet_bytes);
+        let byte_budget = NonZeroU16::new(crate::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES)
+            .map(NonZeroUsize::from)
+            .ok_or(InvalidProfile)?;
         AppliedProfiles::new(
             ResourceCarrier::Web,
             self.profiles
                 .iter()
                 .cloned()
-                .map(|profile| (profile, budget))
+                .map(|profile| {
+                    let budget = if matches!(profile.format, PayloadFormat::ByteRecord { .. }) {
+                        byte_budget
+                    } else {
+                        budget
+                    };
+                    (profile, budget)
+                })
                 .collect(),
         )
     }
@@ -481,7 +524,7 @@ impl AppliedProfiles {
                     .and_then(|settings| settings.receive.as_ref()),
                 None,
             ),
-            Action::Retire(_) => return Err(InvalidProfile),
+            Action::Retire(_) | Action::Selector(_) => return Err(InvalidProfile),
         };
         let profile = profile.ok_or(InvalidProfile)?;
         let is_data = match &profile.format {
@@ -506,13 +549,20 @@ impl AppliedProfiles {
             (ResourceCarrier::Lite, Some(Attachment::Lite(instance))) => {
                 instance.repair.is_some() == repair
             }
+            (ResourceCarrier::Web, Some(Attachment::WebByte(_))) => is_data,
             (ResourceCarrier::Web, Some(Attachment::Web(instance))) if !is_data => instance
                 .encodings
                 .iter()
                 .all(|encoding| encoding.repair.is_some() == repair),
             _ => false,
         };
-        if !attachment_matches || data_publication.is_some_and(|data| data != is_data) {
+        let wrong_delivery = match action {
+            Action::Subscription(value) => {
+                value.data_delivery.is_some() != (self.carrier == ResourceCarrier::Web && is_data)
+            }
+            _ => data_publication.is_some_and(|data| data != is_data),
+        };
+        if !attachment_matches || wrong_delivery {
             return Err(InvalidProfile);
         }
         let budget = self

@@ -558,6 +558,7 @@ fn subscription(
                 receive,
             }),
             binding_id: None,
+            data_delivery: None,
         }),
     }
 }

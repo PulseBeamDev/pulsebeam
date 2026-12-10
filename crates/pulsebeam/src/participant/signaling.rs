@@ -6,6 +6,7 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::media::ChannelId;
 
+#[cfg(test)]
 pub(crate) fn native_signaling_config() -> DataChannelConfig {
     DataChannelConfig {
         id: Some(ChannelId::from_value(0)),

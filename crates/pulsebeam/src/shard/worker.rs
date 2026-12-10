@@ -1004,13 +1004,13 @@ impl ShardWorker {
         now: Instant,
         socket: &mut pulsebeam_udp::UdpSocket,
     ) -> std::io::Result<()> {
-        let (turns, time) =
-            self.core
-                .begin_endpoint_turns(now, SHARD_PARTICIPANT_BUDGET, &self.router);
+        let turns = self
+            .core
+            .begin_endpoint_turns(now, SHARD_PARTICIPANT_BUDGET, &self.router);
         for _ in 0..turns {
             match self.core.next_endpoint() {
                 Some((Endpoint::Rtc(handle), due)) => {
-                    self.core.poll_rtc(handle, due, now, time, socket);
+                    self.core.poll_rtc(handle, due, now, socket);
                 }
                 Some((Endpoint::Quic(handle), _)) => {
                     if let Some(quic) = &mut self.quic {

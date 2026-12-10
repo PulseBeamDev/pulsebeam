@@ -955,22 +955,6 @@ impl RtcDriver {
         result
     }
 
-    pub(super) fn write_installed_binary(
-        &mut self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        bytes: &[u8],
-    ) -> Result<(), pulsebeam_rtc::WriteError> {
-        self.rtc
-            .send_installed_data(
-                self.rtc_clock.into(),
-                installation,
-                DataMessage::Binary(rtc_bytes(bytes)),
-            )
-            .map_err(|rejected| rejected.reason)?;
-        self.rtc_needs_drain = true;
-        Ok(())
-    }
-
     pub(crate) fn write_channel(&mut self, cid: ChannelId, binary: bool, bytes: &[u8]) -> bool {
         let message = if binary {
             DataMessage::Binary(rtc_bytes(bytes))

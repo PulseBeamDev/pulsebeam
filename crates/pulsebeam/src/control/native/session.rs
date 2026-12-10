@@ -254,6 +254,7 @@ pub(crate) struct NativeSession {
     publications: BTreeMap<(i32, String), u64>,
     dirty: BTreeMap<u64, Key>,
     resource_wire: Option<wire::resource::Reducer>,
+    successor: Option<wire::SuccessorReceipt>,
     reserves_web_resource_keys: bool,
     preparations: VecDeque<u64>,
     logical_bindings: BTreeMap<u64, u64>,
@@ -328,8 +329,8 @@ impl NativeSession {
     fn put(&mut self, key: Key, value: wire::ConfirmedState) -> Result<(), OutputError> {
         // A standalone resource ID is independent of its revision. Its row is
         // internal execution state, never a legacy ClientStateBatch lifetime.
-        let standalone =
-            matches!(key, Key::Owned(reference) if self.control_revision(reference).is_some());
+        let standalone = matches!(key, Key::Owned(reference) if self.control_revision(reference).is_some())
+            || matches!(key, Key::Session) && self.reserves_web_resource_keys;
         if !standalone {
             let (record, _) = Self::state_record(&key, &value, u64::MAX, 0)?;
             self.encode_batch(&wire::ServerStateBatch {
@@ -655,9 +656,7 @@ impl NativeSession {
         if changed {
             self.cancel_unsent();
         }
-        let successor_receipt = self
-            .session_state()
-            .and_then(|session| session.successor_receipt.clone());
+        let successor_receipt = self.ordered_successor();
         self.put(
             Key::Session,
             confirmed(wire::confirmed_state::Value::Session(wire::SessionState {
@@ -673,7 +672,7 @@ impl NativeSession {
         Ok(changed)
     }
 
-    fn session_state(&self) -> Option<&wire::SessionState> {
+    pub(super) fn session_state(&self) -> Option<&wire::SessionState> {
         match self.rows.get(&Key::Session)?.value.value.as_ref()? {
             wire::confirmed_state::Value::Session(session) => Some(session),
             _ => None,
@@ -687,10 +686,16 @@ impl NativeSession {
         if !self.authorization_current(unix_now) {
             return None;
         }
-        self.session_state()?
-            .successor_receipt
+        self.successor
             .as_ref()
             .filter(|receipt| unix_now < receipt.expires_at_unix_seconds)
+    }
+
+    fn ordered_successor(&self) -> Option<wire::SuccessorReceipt> {
+        self.resource_wire
+            .is_none()
+            .then(|| self.successor.clone())
+            .flatten()
     }
 
     pub(crate) fn successor_receipt(
@@ -700,7 +705,11 @@ impl NativeSession {
         let Some(mut session) = self.session_state().cloned().filter(|_| !self.closed) else {
             return Err(OutputError::InvalidObservation);
         };
-        session.successor_receipt = Some(receipt);
+        self.successor = Some(receipt);
+        if self.resource_wire.is_some() {
+            return Ok(());
+        }
+        session.successor_receipt = self.ordered_successor();
         self.put(
             Key::Session,
             confirmed(wire::confirmed_state::Value::Session(session)),
@@ -709,6 +718,7 @@ impl NativeSession {
 
     pub(crate) fn close(&mut self, reason: wire::CloseReason) -> Result<(), OutputError> {
         self.closed = true;
+        self.successor = None;
         self.lookup_cursor = 0;
         self.closed_lookup_pending = true;
         let Some(row) = self.rows.get(&Key::Session) else {
@@ -954,23 +964,18 @@ impl NativeSession {
             .map_err(|_| InputError::Capacity)?;
             return Ok(false);
         }
-        let ordered_web_media = self.reserves_web_resource_keys
+        let ordered_web_resource = self.reserves_web_resource_keys
             && input == DesiredInput::Batch
-            && match spec.declaration.as_ref() {
-                Some(wire::resource_spec::Declaration::Publication(publication)) => matches!(
-                    &publication.kind,
-                    Some(
-                        wire::publication_spec::Kind::Audio(_)
-                            | wire::publication_spec::Kind::Video(_)
-                    )
-                ),
-                Some(wire::resource_spec::Declaration::Subscription(subscription)) => matches!(
-                    subscription.kind(),
-                    wire::TrackKind::Audio | wire::TrackKind::Video
-                ),
-                _ => false,
-            };
-        let invalid = ordered_web_media
+            && matches!(
+                spec.declaration.as_ref(),
+                Some(
+                    wire::resource_spec::Declaration::Publication(_)
+                        | wire::resource_spec::Declaration::Subscription(_)
+                        | wire::resource_spec::Declaration::LogicalSubscription(_)
+                        | wire::resource_spec::Declaration::SubscriptionSelector(_)
+                )
+            );
+        let invalid = ordered_web_resource
             || validation::validate_spec_for(spec, self.binding_profile).is_err()
             || matches!(
                 spec.declaration.as_ref(),
@@ -1627,6 +1632,7 @@ impl NativeSession {
             unix_now,
             capabilities.map(crate::control::rtp::Admission::fixture),
             |_, track| source(track),
+            &DataBranchIds::default(),
         )
     }
 
@@ -1636,8 +1642,9 @@ impl NativeSession {
         unix_now: u64,
         rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
+        branches: &DataBranchIds,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
-        match self.compile_execution_in_room(work, rtp, source) {
+        match self.compile_execution_in_room(work, rtp, source, branches) {
             Ok(ExecutionCommand {
                 action:
                     ExecutionAction::Prepare {
@@ -1690,6 +1697,7 @@ impl NativeSession {
             work,
             capabilities.map(crate::control::rtp::Admission::fixture),
             |_, track| source(track),
+            &DataBranchIds::default(),
         )
     }
 
@@ -1698,6 +1706,7 @@ impl NativeSession {
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
+        branches: &DataBranchIds,
     ) -> Result<ExecutionCommand, wire::Failure> {
         use crate::control::native::PreparedResource;
         self.preparation_spec(work)
@@ -1714,7 +1723,7 @@ impl NativeSession {
         let resource = if let Some(publication) = self.prepare_publication(work, rtp)? {
             PreparedResource::Publication(publication)
         } else {
-            PreparedResource::Receiver(self.prepare_receiver(work, rtp, source)?)
+            PreparedResource::Receiver(self.prepare_receiver(work, rtp, source, branches)?)
         };
         if let Some(owned) = self
             .rows
@@ -1763,6 +1772,7 @@ impl NativeSession {
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
+        branches: &DataBranchIds,
     ) -> Result<crate::control::native::ReceiverPreparation, wire::Failure> {
         use crate::control::native::{ReceiveTransport, Receiver, ReceiverPreparation};
         let spec = self
@@ -1826,12 +1836,40 @@ impl NativeSession {
             .and_then(|row| row.owned.as_ref()?.logical_binding.as_ref())
             .filter(|binding| binding.id == work.reference && !binding.retiring)
             .and_then(|binding| binding.data_v1_offer.as_ref());
-        let (transport, policy) =
-            crate::control::native::receiver(spec, source.track, &track, rtp, data_v1_offer)
-                .map_err(|code| wire::Failure {
-                    diagnostic: "native receiver transport preparation failed".to_owned(),
-                    ..failure(code)
-                })?;
+        let web_bytes = self.reserves_web_resource_keys
+            && work.logical_owner.is_none()
+            && matches!(
+                spec.declaration.as_ref(),
+                Some(wire::resource_spec::Declaration::Subscription(subscription))
+                    if matches!(subscription.binding.as_ref().and_then(|binding| binding.transport.as_ref()),
+                        Some(wire::track_binding::Transport::SctpDataV1(_)))
+            );
+        let web_offer = if web_bytes {
+            let incarnation = source
+                .track
+                .fabric_data_source()
+                .ok_or_else(|| failure(wire::FailureCode::Incompatible))?;
+            Some(wire::DataV1ReceiverOffer {
+                source: incarnation.get(),
+                branch: branches
+                    .allocate()
+                    .map_err(|_| failure(wire::FailureCode::CapacityExceeded))?,
+                capture_clock: None,
+            })
+        } else {
+            None
+        };
+        let (transport, policy) = crate::control::native::receiver(
+            spec,
+            source.track,
+            &track,
+            rtp,
+            web_offer.as_ref().or(data_v1_offer),
+        )
+        .map_err(|code| wire::Failure {
+            diagnostic: "native receiver transport preparation failed".to_owned(),
+            ..failure(code)
+        })?;
         let plan = Receiver {
             source_room: source.track.meta().room,
             source: source.track.clone(),

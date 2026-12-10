@@ -100,9 +100,9 @@ EXECUTED_WITNESSES = {
                 predicate="exact-source-position-repaired", grade="encoded", fault="delayed-original-and-first-repair-loss"),
     ),
     "whep-opus-identified-pcm": tuple(
-        witness(path, owner, NATIVE_CASE + "native_state_data_lifetimes_route_and_retire_exact_receivers" + suffix, 36,
+        witness(path, owner, NATIVE_CASE + "native_opus_resource_lifetime" + suffix, 36,
                 source="rtc-wire", receiver="whep", codec="opus", structure="mono", predicate="source-pcm-identified")
-        for path, owner, suffix in (("same-shard", "media_fast", "_same_shard"),
+        for path, owner, suffix in (("same-shard", "endpoint_media_opus_lifetime_same_shard", "_same_shard"),
                                      ("cross-shard", "endpoint_media_opus_lifetime", ""))
     ),
     "whip-opus-encoded": tuple(

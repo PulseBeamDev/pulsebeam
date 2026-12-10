@@ -5,7 +5,10 @@
 
 use super::*;
 use data_record::{Capture, FRAGMENT_BYTES, MAX_RECORD_BYTES};
-use pulsebeam_core::fabric::{Extension, Header};
+use pulsebeam_core::fabric::{
+    Extension, ExtensionKind, Header, WireError,
+    packet::{Agreement, MAX_PACKET_BYTES},
+};
 
 pub(crate) fn data_image(record: &[u8], descriptor: Option<&[u8]>) -> Result<Vec<u8>, Error> {
     let identity = data_record::wire_identity(record).map_err(Error::Record)?;
@@ -389,7 +392,6 @@ fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
     let first = source.admit_image(&CLIENT, now, 42).unwrap();
     assert_eq!(first.sequence, 0);
     assert_eq!(first.packet.payload(), BARE);
-    assert_eq!(project(first.packet, None), Err(Error::Projection));
     let mut tuple = [3, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5, 6, 7, 10];
     for (ssrc_end, repair) in [
         (10, None),
@@ -412,14 +414,16 @@ fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
         assert_eq!(position, 0);
         assert!(received.same_content(&first.packet.as_view()));
         assert_eq!(
-            project_sctp_record(&received, None, repair),
-            Err(Error::Projection)
-        );
-        assert_eq!(
             project_record(&received, None, repair).unwrap().bytes(),
             b""
         );
-        assert_eq!(packet_descriptor(&received), CLIENT.get(13..16));
+        assert_eq!(
+            received
+                .extensions()
+                .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
+                .map(|ext| ext.value),
+            CLIENT.get(13..16)
+        );
     }
     let mut incorrectly_embedded = BARE;
     incorrectly_embedded[3] = 4;

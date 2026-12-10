@@ -45,7 +45,7 @@ impl ResourcePermissions {
         }
     }
 
-    fn can_lookup_source(&self, source: &wire::LogicalSourceAddress) -> bool {
+    pub(super) fn can_lookup_source(&self, source: &wire::LogicalSourceAddress) -> bool {
         let Some(kind) = track_kind(source.kind) else {
             return false;
         };

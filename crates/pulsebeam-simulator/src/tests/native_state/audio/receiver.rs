@@ -15,11 +15,10 @@ impl NativeAudioReceiver {
         server: IpAddr,
         source: &wire::Track,
     ) -> anyhow::Result<Self> {
-        let (mut peer, _) = WirePeer::connect_on_room(
+        let (mut peer, _) = WirePeer::connect_web_audio(
             host,
             server,
             "native-rtp-listener",
-            true,
             "native-state-receiver",
         )
         .await?;
@@ -50,7 +49,9 @@ impl NativeAudioReceiver {
             .context("applied Native receive offer")?;
         let media = client::inspect(&offer.sdp)?
             .into_iter()
-            .find(|media| media.kind == client::Kind::Audio)
+            .find(|media| {
+                media.kind == client::Kind::Audio && media.direction == client::Direction::RecvOnly
+            })
             .context("actual Native receive MID")?;
         let codec = media
             .codecs
@@ -118,7 +119,7 @@ impl NativeAudioReceiver {
             .map_err(|error| anyhow::anyhow!("actual Native receive spec: {error:?}"))?;
         assert_opus_gcm(&peer.peer, &media.mid)?;
         let sink = transceiver.receiver().attach_encoded_audio_sink()?;
-        peer.desire(30, 30, Some(spec.clone()));
+        peer.audio_desire(30, 30, Some(&spec))?;
         let mut receiver = Self {
             peer,
             sink,
@@ -126,51 +127,28 @@ impl NativeAudioReceiver {
             source: source.clone(),
             ssrc,
         };
-        receiver.state(30, wire::ExecutionStatus::Installed).await?;
+        receiver.state().await?;
         Ok(receiver)
     }
 
-    async fn state(
-        &mut self,
-        revision: u64,
-        execution: wire::ExecutionStatus,
-    ) -> anyhow::Result<()> {
-        loop {
-            let value = self.peer.confirmed(30, revision).await?;
-            anyhow::ensure!(
-                value.rejection.is_none(),
-                "Native RTP receive rejected: {value:?}"
-            );
-            let Some(wire::confirmed_state::Value::Owned(live)) = value.value else {
-                anyhow::bail!("Native RTP receiver disappeared")
-            };
-            anyhow::ensure!(
-                live.spec.as_ref() == Some(&self.spec) && live.track.as_ref() == Some(&self.source),
-                "Native receive accepted source/spec mismatch"
-            );
-            anyhow::ensure!(live.activity.is_none(), "receiver invented source activity");
-            if live.execution == execution as i32 {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                live.execution != wire::ExecutionStatus::Failed as i32,
-                "Native receiver failed: {live:?}"
-            );
-        }
+    async fn state(&mut self) -> anyhow::Result<()> {
+        let outcome = self.peer.audio_result().await?;
+        let wire::control_result::Outcome::Live(live) = outcome else {
+            anyhow::bail!("Native audio receive rejected: {outcome:?}");
+        };
+        anyhow::ensure!(
+            live.track.as_ref() == Some(&self.source)
+                && live.publication_id == self.source.publication_id
+                && live.activity.is_none(),
+            "Native receive confirmed the wrong source"
+        );
+        Ok(())
     }
 
     pub(super) async fn enabled(&mut self, revision: u64, enabled: bool) -> anyhow::Result<()> {
         self.spec.settings.as_mut().unwrap().enabled = Some(enabled);
-        self.peer.desire(30, revision, Some(self.spec.clone()));
-        self.state(
-            revision,
-            if enabled {
-                wire::ExecutionStatus::Installed
-            } else {
-                wire::ExecutionStatus::Disabled
-            },
-        )
-        .await
+        self.peer.audio_desire(30, revision, Some(&self.spec))?;
+        self.state().await
     }
 
     pub(super) fn frames(
@@ -206,22 +184,13 @@ impl NativeAudioReceiver {
         first.context("first authenticated Native Opus frame")
     }
 
-    pub(super) async fn absent(
-        &mut self,
-        revision: u64,
-        reason: wire::AbsenceReason,
-    ) -> anyhow::Result<()> {
-        loop {
-            let value = self.peer.confirmed(30, revision).await?;
-            anyhow::ensure!(value.rejection.is_none(), "Native receive absence rejected");
-            if let Some(wire::confirmed_state::Value::Absent(absent)) = value.value {
-                anyhow::ensure!(
-                    absent.reason == reason as i32,
-                    "Native receiver cutoff revision={revision}: expected={reason:?}, actual={:?}",
-                    wire::AbsenceReason::try_from(absent.reason)
-                );
-                return Ok(());
-            }
-        }
+    pub(super) async fn absent(&mut self) -> anyhow::Result<()> {
+        let outcome = self.peer.audio_result().await?;
+        anyhow::ensure!(
+            matches!(outcome, wire::control_result::Outcome::Gone(ref failure)
+                if failure.code() == wire::FailureCode::ResourceGone),
+            "Native receiver cutoff after source end: {outcome:?}"
+        );
+        Ok(())
     }
 }

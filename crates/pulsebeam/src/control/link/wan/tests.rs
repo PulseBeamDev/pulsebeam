@@ -533,7 +533,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .unwrap();
     let repaired = FabricPacket::new(
         Header {
-            sequence: repair.demand.wire_sequence(),
+            sequence: u32::try_from(repair.demand.sequence & u64::from(u32::MAX)).unwrap(),
             ..packet.header()
         },
         &[],

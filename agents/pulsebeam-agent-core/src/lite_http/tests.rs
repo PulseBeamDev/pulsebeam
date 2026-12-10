@@ -235,6 +235,7 @@ pub(crate) fn reply(connection: &ConnectionId) -> AuthenticatedOwnership<'_> {
                 proof: PROOF.to_vec(),
                 expires_at_unix_seconds: 11,
             }),
+            ..Default::default()
         },
         BUDGET,
     )

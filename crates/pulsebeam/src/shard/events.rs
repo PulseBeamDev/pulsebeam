@@ -6,7 +6,7 @@ use crate::keys::ParticipantHandle;
 use crate::keys::TrackHandle;
 #[cfg(test)]
 use crate::participant::event::FabricPublication;
-use crate::participant::event::{FabricDataPosition, FabricSubscriberFeedback, ParticipantSink};
+use crate::participant::event::ParticipantSink;
 use crate::participant::reverse::ReversePacket;
 use crate::track::{Track, TrackMeta};
 
@@ -56,10 +56,6 @@ pub enum ParticipantLifecycleEvent {
 }
 
 pub(super) enum ShardInternalEvent {
-    FabricSubscriberFeedback {
-        destination: ParticipantHandle,
-        feedback: FabricSubscriberFeedback,
-    },
     StageFabricReceiver {
         receiver: ParticipantHandle,
         work: crate::control::native::Preparation,
@@ -92,10 +88,6 @@ pub(super) enum QueuedPublication {
     Fabric {
         publisher: ParticipantHandle,
         publication: FabricPublication,
-    },
-    FabricData {
-        publisher: ParticipantHandle,
-        publication: FabricDataPosition,
     },
     DirectDataRelay {
         publisher: ParticipantHandle,
@@ -133,7 +125,6 @@ impl EventPipeline {
             key: who.handle,
             pipeline: self,
             runtime: None,
-            data_time: Default::default(),
             media_clock: None,
         }
     }
@@ -236,26 +227,10 @@ pub struct PipelineSinkRef<'a> {
     key: ParticipantHandle,
     pipeline: &'a mut EventPipeline,
     runtime: Option<&'a mut super::router::ShardRuntime>,
-    pub(super) data_time: crate::participant::data_fabric::DataTime,
     pub(super) media_clock: Option<&'a crate::clock::reference::ShardClock>,
 }
 
 impl<'a> ParticipantSink for PipelineSinkRef<'a> {
-    fn native_clock_control(
-        &mut self,
-        source: super::router::FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        now: pulsebeam_runtime::time::Instant,
-        control: pulsebeam_proto::state::NativeClockExchange,
-    ) -> Option<pulsebeam_proto::state::NativeClockExchange> {
-        let reference = self.media_clock?.estimate_at(now)?;
-        let (publisher, _) =
-            self.runtime
-                .as_deref_mut()?
-                .data_publisher_mut(source, self.key, installation)?;
-        publisher.clock_control(control, now, reference)
-    }
-
     fn media_clock(&self) -> Option<&crate::clock::reference::ShardClock> {
         self.media_clock
     }
@@ -401,33 +376,12 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    #[inline]
     #[cfg(test)]
     fn publish_fabric_packet(&mut self, publication: FabricPublication) {
         self.pipeline.push_packet(QueuedPublication::Fabric {
             publisher: self.key,
             publication,
         });
-    }
-
-    fn publish_fabric_data(
-        &mut self,
-        source: super::router::FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        bytes: &[u8],
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Result<(), crate::participant::data_fabric::Error> {
-        let (publisher, fanout) = self
-            .runtime
-            .as_deref_mut()
-            .and_then(|runtime| runtime.data_publisher_mut(source, self.key, installation))
-            .ok_or(crate::participant::data_fabric::Error::Fenced)?;
-        let publication = publisher.publish(fanout, bytes, now, self.data_time)?;
-        self.pipeline.push_packet(QueuedPublication::FabricData {
-            publisher: self.key,
-            publication,
-        });
-        Ok(())
     }
 
     fn relay_direct_data(
@@ -446,22 +400,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
                     source,
                     packet: packet.clone(),
                 });
-        }
-    }
-
-    fn settle_fabric_original_unavailable(
-        &mut self,
-        source: super::router::FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        demand: pulsebeam_proto::data_control::OriginalDemand,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        if let Some((publisher, fanout)) = self
-            .runtime
-            .as_deref_mut()
-            .and_then(|runtime| runtime.data_publisher_mut(source, self.key, installation))
-        {
-            publisher.original_unavailable(fanout, demand, now);
         }
     }
 
@@ -486,20 +424,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             source,
             input,
         });
-    }
-
-    fn observe_fabric_subscriber(&mut self, feedback: FabricSubscriberFeedback) {
-        if self.pipeline.participant_events.len() >= self.pipeline.packet_capacity {
-            return;
-        }
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Internal(
-                ShardInternalEvent::FabricSubscriberFeedback {
-                    destination: self.key,
-                    feedback,
-                },
-            ));
     }
 
     fn stage_fabric_receiver(&mut self, work: crate::control::native::Preparation) {

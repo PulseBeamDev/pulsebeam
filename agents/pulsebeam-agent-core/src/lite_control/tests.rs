@@ -35,8 +35,15 @@ fn connected() -> LiteControl {
 fn ownership_retries_exact_request_and_fences_predecessor() {
     let mut control = connected();
     let reply = |request, successor| {
-        datagram::encode_ownership_result(&ControlOwnershipResult { request, successor }, BUDGET)
-            .unwrap()
+        datagram::encode_ownership_result(
+            &ControlOwnershipResult {
+                request,
+                successor,
+                ..Default::default()
+            },
+            BUDGET,
+        )
+        .unwrap()
     };
     let proof = SuccessorReceipt {
         proof: vec![1, 9, 5],

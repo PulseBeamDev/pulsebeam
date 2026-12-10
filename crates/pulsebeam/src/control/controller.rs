@@ -4294,24 +4294,18 @@ impl ControllerActor {
                             }
                             _ => NegotiatorError::InvalidResources.into(),
                         })?;
-                    let signaling = crate::participant::signaling::native_signaling_config();
-                    resources.signaling_channel = Some(
-                        crate::participant::signaling::SignalingChannel::compile(&signaling),
-                    );
                     let resource = crate::participant::signaling::web_resource_config();
                     resources.web_resource_channel = Some(
                         crate::participant::signaling::SignalingChannel::compile(&resource),
                     );
-                    for channel in [signaling, resource] {
-                        rtc.connection
-                            .open_data_channel(at.monotonic.into(), channel)
-                            .map_err(|(reason, _)| match reason {
-                                pulsebeam_rtc::WriteError::InvalidState => {
-                                    NegotiatorError::InvalidResources.into()
-                                }
-                                _ => ControllerError::ServiceUnavailable,
-                            })?;
-                    }
+                    rtc.connection
+                        .open_data_channel(at.monotonic.into(), resource)
+                        .map_err(|(reason, _)| match reason {
+                            pulsebeam_rtc::WriteError::InvalidState => {
+                                ControllerError::from(NegotiatorError::InvalidResources)
+                            }
+                            _ => ControllerError::ServiceUnavailable,
+                        })?;
                 }
                 let answer = if native {
                     let profiles = super::rtp::web::bootstrap(
@@ -4448,18 +4442,6 @@ impl ControllerActor {
                 self.core.release_transport(address, now);
                 return Err(ControllerError::ServiceUnavailable);
             };
-            if let Some(lease) = authorization.as_ref() {
-                let initialized = lease.native_expiry().ok().and_then(|expiry| {
-                    native
-                        .model
-                        .authorization(expiry, lease.revision, lease.permissions().clone())
-                        .ok()
-                });
-                if initialized.is_none() {
-                    self.core.release_transport(address, now);
-                    return Err(ControllerError::AuthorizationRejected);
-                }
-            }
             let Ok(compiler) = rtc.connection.rtp_binding_compiler() else {
                 self.core.release_transport(address, now);
                 return Err(ControllerError::ServiceUnavailable);
@@ -4476,6 +4458,18 @@ impl ControllerActor {
             if invalid_resource_bootstrap {
                 self.core.release_transport(address, now);
                 return Err(ControllerError::ServiceUnavailable);
+            }
+            if let Some(lease) = authorization.as_ref() {
+                let initialized = lease.native_expiry().ok().and_then(|expiry| {
+                    native
+                        .model
+                        .authorization(expiry, lease.revision, lease.permissions().clone())
+                        .ok()
+                });
+                if initialized.is_none() {
+                    self.core.release_transport(address, now);
+                    return Err(ControllerError::AuthorizationRejected);
+                }
             }
             Some(native)
         } else {

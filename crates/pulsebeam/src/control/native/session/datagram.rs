@@ -25,6 +25,38 @@ impl NativeSession {
         self.reserves_web_resource_keys = true;
     }
 
+    pub(in crate::control::native) fn lookup_web_source<'a>(
+        &self,
+        request: wire::ControlSourceLookupRequest,
+        unix_now: u64,
+        resolve: impl FnOnce(&wire::LogicalSourceAddress) -> Option<super::super::ResolvedSource<'a>>,
+    ) -> Option<wire::ControlSourceLookupResult> {
+        use wire::control_source_lookup_result::Outcome;
+        if !self.reserves_web_resource_keys || self.grant_revision != request.grant_revision {
+            return None;
+        }
+        let source = request.source.as_ref()?;
+        let outcome = if !self.authorization_current(unix_now)
+            || !self.permissions.can_lookup_source(source)
+        {
+            Outcome::Refused(wire::FailureCode::PermissionDenied.into())
+        } else if let Some(resolved) = resolve(source) {
+            match track_descriptor(resolved.track) {
+                Some(track) if validation::matches_source_address(&track, source) => {
+                    Outcome::Track(track)
+                }
+                _ => Outcome::Refused(wire::FailureCode::Incompatible.into()),
+            }
+        } else {
+            Outcome::Absent(true)
+        };
+        Some(wire::ControlSourceLookupResult {
+            request: request.request,
+            grant_revision: request.grant_revision,
+            outcome: Some(outcome),
+        })
+    }
+
     pub(super) fn control_revision(&self, resource: u64) -> Option<u64> {
         self.resource_wire.as_ref()?.revision(resource)
     }
@@ -119,7 +151,27 @@ impl NativeSession {
     }
 
     pub(crate) fn control_rtp_parameters(&self, resource: u64) -> Option<&wire::RtpParameters> {
-        use wire::{publication_spec::Kind, track_binding::Transport};
+        let wire::track_binding::Transport::Rtp(parameters) = self.control_transport(resource)?
+        else {
+            return None;
+        };
+        Some(parameters)
+    }
+
+    pub(crate) fn control_sctp_parameters(
+        &self,
+        resource: u64,
+    ) -> Option<&wire::SctpDataV1Parameters> {
+        let wire::track_binding::Transport::SctpDataV1(parameters) =
+            self.control_transport(resource)?
+        else {
+            return None;
+        };
+        Some(parameters)
+    }
+
+    fn control_transport(&self, resource: u64) -> Option<&wire::track_binding::Transport> {
+        use wire::publication_spec::Kind;
         let row = self.rows.get(&Key::Owned(resource))?.owned.as_ref()?;
         let binding = match row.declaration.declaration.as_ref()? {
             Declaration::Publication(publication) => match publication.kind.as_ref()? {
@@ -130,10 +182,7 @@ impl NativeSession {
             Declaration::Subscription(subscription) => subscription.binding.as_ref()?,
             _ => return None,
         };
-        let Transport::Rtp(parameters) = binding.transport.as_ref()? else {
-            return None;
-        };
-        Some(parameters)
+        binding.transport.as_ref()
     }
 
     // The row still owns worker execution and its cutoff. Publish only the
@@ -158,6 +207,18 @@ impl NativeSession {
                         resource,
                         row.value.evaluated_revision,
                         Outcome::Failure(rejection.clone()),
+                    )
+                    .map_err(resource_output_error)?;
+            } else if matches!(
+                row.value.value.as_ref(),
+                Some(wire::confirmed_state::Value::SubscriptionSelector(_))
+            ) && authorized
+            {
+                reducer
+                    .observe(
+                        resource,
+                        row.value.evaluated_revision,
+                        Outcome::Selector(wire::control_result::SelectorAccepted {}),
                     )
                     .map_err(resource_output_error)?;
             } else if let Some(wire::confirmed_state::Value::Owned(live)) = row.value.value.as_ref()
@@ -193,7 +254,13 @@ impl NativeSession {
         Ok(reducer
             .observation(resource)
             .and_then(|message| message.result)
-            .filter(|result| authorized || !matches!(result.outcome, Some(Outcome::Live(_)))))
+            .filter(|result| {
+                authorized
+                    || !matches!(
+                        result.outcome,
+                        Some(Outcome::Live(_) | Outcome::Selector(_))
+                    )
+            }))
     }
 
     pub(super) fn sync_resource_cutoff(&mut self, resource: u64) -> Result<(), OutputError> {

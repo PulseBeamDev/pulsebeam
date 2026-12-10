@@ -58,7 +58,7 @@ async fn connect_viewer(
         subject,
         "stage",
         (true, None),
-        Some(VideoBootstrap::Vp9Receiver),
+        Some(MediaBootstrap::Vp9Receiver),
         |factory, peer| {
             let source = factory.create_video_source()?;
             let track = factory.create_video_track("vp9", &source)?;

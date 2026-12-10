@@ -1154,8 +1154,6 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     installed.send(Some(child)).unwrap();
     right.poll(now).unwrap();
     assert_eq!(active.try_recv().unwrap().unwrap(), repair);
-    let mut wrong = child;
-    wrong.demand.sequence ^= 1 << 32;
 
     let spec = WindowSpec {
         authority: parent.incarnation,
@@ -1232,7 +1230,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     let ingress = ingress.as_slice();
     #[cfg(not(feature = "transport-conformance"))]
     let ingress = &raw;
-    let original = admit_dd_fixture(ingress, u64::from(child.demand.wire_sequence()), now);
+    let original = admit_dd_fixture(ingress, position & u64::from(u32::MAX), now);
     assert!(!sender.try_send(now, expires, position ^ (1 << 32), original.clone()));
     assert!(!sender.try_send(now, expires, position - 1, original.clone()));
     let later = now + Duration::from_millis(1);
@@ -1254,8 +1252,9 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
         panic!("expected WAN repair")
     };
     assert_eq!(ingress, child.route.ingress);
-    assert!(wrong.accept_image(image.clone()).is_none());
-    let repaired = child.accept_image(image).unwrap();
+    assert_eq!(Some(image.window), child.window);
+    assert_eq!(image.position, child.demand.sequence);
+    let repaired = image.packet;
     assert!(repaired.same_content(&original));
     let output = reconstruct_dd_fixture(&repaired, Some(fragment));
     assert_eq!(output, reconstruct_dd_fixture(&original, None));

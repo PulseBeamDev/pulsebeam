@@ -63,7 +63,8 @@
     }));
   const controlConfigurations = [];
   const payloadChannels = [];
-  let receivedDataPacket = false;
+  let observeByteRecord;
+  let receivedDataPacket;
   const originalGetStats = RTCPeerConnection.prototype.getStats;
   RTCPeerConnection.prototype.getStats = () =>
     Promise.reject(new Error("connection statistics unavailable"));
@@ -74,20 +75,22 @@
     if (channel.label.startsWith("native/payload/")) {
       payloadChannels.push({ peer: this, channel });
       channel.addEventListener("message", ({ data }) => {
-        if (!(data instanceof ArrayBuffer) || data.byteLength !== 35) return;
-        const bytes = new Uint8Array(data);
-        receivedDataPacket ||=
-          bytes[0] === 99 &&
-          bytes[1] === 1 &&
-          bytes[10] === 0 &&
-          bytes[11] === 0 &&
-          bytes[12] === 0x50 &&
-          bytes[13] === 0x44 &&
-          bytes[14] === 1;
+        if (!observeByteRecord || !(data instanceof ArrayBuffer)) return;
+        const packet = new DataView(data);
+        if (
+          packet.byteLength !== 22 + observeByteRecord.length ||
+          packet.getUint8(0) !== 0x80 ||
+          packet.getUint8(1) !== (0x80 | 110) ||
+          packet.getUint32(8) === 0 ||
+          packet.getUint16(20) !== 0
+        ) return;
+        if (!observeByteRecord.every((byte, i) => byte === packet.getUint8(22 + i))) return;
+        receivedDataPacket = { channel, record: packet.getBigUint64(12) };
       });
     }
-    if (channel.label === "v1/sys/signaling") {
+    if (channel.label.startsWith("v1/sys/")) {
       controlConfigurations.push({
+        label: channel.label,
         id: channel.id,
         negotiated: channel.negotiated,
         ordered: channel.ordered,
@@ -397,6 +400,19 @@
       "admission identity",
     );
     assert(receiver.state().room === "public-web-contract", "room identity");
+    assert(
+      controlConfigurations.length === 2 &&
+        controlConfigurations.every(
+          (channel) =>
+            channel.label === "v1/sys/resource" &&
+            channel.id === 1 &&
+            channel.negotiated &&
+            !channel.ordered &&
+            channel.maxRetransmits === 0 &&
+            channel.maxPacketLifeTime === null,
+        ),
+      "each peer negotiates only the unordered zero-retransmit control channel",
+    );
     const senderConnection = sender.state().connectionId;
     const receiverConnection = receiver.state().connectionId;
     const credentialRevision = sender.state().desiredCredentialRevision + 1n;
@@ -408,7 +424,7 @@
         state.evaluatedCredentialRevision === credentialRevision &&
         state.error === undefined
       );
-    }, "browser fetch renewal acknowledgement and ordered grant");
+    }, "browser fetch renewal acknowledgement and protected grant observation");
     assert(
       sender.state().connectionId === senderConnection,
       "renewal preserves the admitted connection",
@@ -441,6 +457,7 @@
         return received;
       }, "current ordered payload delivery");
       await reading;
+      return received;
     };
     const sendOrdered = async (publisher, iterator, value) => {
       await publisher.send(Uint8Array.of(value));
@@ -482,11 +499,17 @@
       })
       .subscribe();
     await warmOrdered(steadyPublisher, steadyIterator, 0);
-    await sendOrdered(steadyPublisher, steadyIterator, 1);
+    observeByteRecord = Uint8Array.of(1);
+    await steadyPublisher.send(observeByteRecord);
+    const entry = await receiveValue(steadyIterator, 1);
+    await until(() => receivedDataPacket, "actual inbound SCTP byte-record RTP");
     assert(
-      receivedDataPacket,
-      "browser received the complete DATA FabricPacket",
+      !receivedDataPacket.channel.ordered &&
+        receivedDataPacket.channel.maxRetransmits === 0 &&
+        receivedDataPacket.record === entry.inner.sequence,
+      "unordered zero-retransmit SCTP carries the same RTP record delivered by the SDK",
     );
+    observeByteRecord = undefined;
     const steadyChannels = payloadChannels.filter(
       ({ channel }) => channel.readyState === "open",
     );
@@ -559,6 +582,23 @@
       );
       await sendOrdered(steadyPublisher, steadyIterator, lifetime + 2);
     }
+    const maximumRecord = Uint8Array.from({ length: 65_536 }, (_, i) =>
+      (i ^ (i >> 8)) & 255,
+    );
+    await steadyPublisher.send(maximumRecord);
+    let maximumDelivery;
+    const readingMaximum = steadyIterator.next().then((entry) => {
+      maximumDelivery = entry;
+    });
+    await until(() => maximumDelivery, "maximum byte record delivered over SCTP");
+    await readingMaximum;
+    assert(
+      DataEvent.Message.instanceOf(maximumDelivery) &&
+        maximumDelivery.inner.data.length === maximumRecord.length &&
+        maximumRecord.every((byte, index) => byte === maximumDelivery.inner.data[index]),
+      "stock SCTP delivers one complete 65,536-byte SDK record",
+    );
+    if (__BYTES_ONLY__) return true;
     discoveryWatch = receiver.room("public-web-contract").watch();
     await until(
       () => discoveredPublications().some((p) => p.kind.tag === "Video"),
@@ -1028,18 +1068,7 @@
         "media allocation and retirement preserve the bootstrap ICE/DTLS transport",
       );
     }
-    assert(
-      controlConfigurations.length === 2 &&
-        controlConfigurations.every(
-          (channel) =>
-            channel.id === 0 &&
-            channel.negotiated &&
-            channel.ordered &&
-            channel.maxRetransmits === null &&
-            channel.maxPacketLifeTime === null,
-        ),
-      "in-place receiver replacement keeps the two negotiated reliable ordered SID 0 channels",
-    );
+    assert(controlConfigurations.length === 2, "receiver replacement adds no control channel");
     // Keep the existing H264 witness and exercise one explicit AV1 publication
     // with the same shipping SDK and real browser decoder.
     const screens = receiver

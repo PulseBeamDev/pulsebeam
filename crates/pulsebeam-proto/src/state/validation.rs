@@ -456,7 +456,7 @@ fn validate_live_for(live: &LiveResource, profile: BindingProfile) -> Result {
     }
 }
 
-fn validate_selector(selector: &SubscriptionSelectorSpec) -> Result {
+pub(super) fn validate_selector(selector: &SubscriptionSelectorSpec) -> Result {
     if selector
         .project_id
         .as_deref()
@@ -475,7 +475,7 @@ fn validate_selector(selector: &SubscriptionSelectorSpec) -> Result {
     Ok(())
 }
 
-fn validate_selector_state(state: &SubscriptionSelectorState) -> Result {
+pub fn validate_selector_state(state: &SubscriptionSelectorState) -> Result {
     let spec = state.spec.as_ref().ok_or(ValidationError::Confirmed)?;
     validate_spec(spec)?;
     let Some(resource_spec::Declaration::SubscriptionSelector(selector)) =
@@ -575,6 +575,8 @@ fn validate_logical_subscription_for(
             (Some(data), Some(offer))
                 if offer.endpoint().is_some() && data.capture_clock == offer.capture_clock => {}
             (None, None) => {}
+            (Some(_), None)
+                if profile == BindingProfile::Rtc && subscription.execution.is_none() => {}
             _ => return Err(ValidationError::Binding),
         }
         match &subscription.execution {

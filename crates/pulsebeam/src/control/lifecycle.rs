@@ -229,6 +229,9 @@ fn is_direct_rtp(
     use pulsebeam_proto::state::codec_format::Codec;
 
     let Some(origin) = origin else { return false };
+    let native_opus = origin.native_rtc
+        && matches!(track, Track::Audio(audio)
+        if audio.format.as_ref().is_some_and(|format| matches!(format.known_codec(), Some(Codec::Opus(_)))));
     if receiver.native_rtc {
         return match track {
             Track::Audio(audio) => {
@@ -251,24 +254,34 @@ fn is_direct_rtp(
             }
         };
     }
-    origin.profile == SignalingProtocol::Whip
-        && receiver.profile == SignalingProtocol::Whep
-        && match track {
-            Track::Audio(_) => true,
-            Track::Video(video) => video.format.as_ref().is_some_and(|format| {
-                matches!(
-                    format.known_codec(),
-                    Some(Codec::H264(_) | Codec::Vp8(_) | Codec::Vp9(_))
-                )
-            }),
-            Track::Data(_) => false,
-        }
+    receiver.profile == SignalingProtocol::Whep
+        && (native_opus
+            || origin.profile == SignalingProtocol::Whip
+                && match track {
+                    Track::Audio(_) => true,
+                    Track::Video(video) => video.format.as_ref().is_some_and(|format| {
+                        matches!(
+                            format.known_codec(),
+                            Some(Codec::H264(_) | Codec::Vp8(_) | Codec::Vp9(_))
+                        )
+                    }),
+                    Track::Data(_) => false,
+                })
 }
 
 impl DesiredTrackState {
     fn direct_rtp(&self, receiver: BoundParticipantLocation) -> bool {
         is_direct_rtp(&self.track, self.origin, receiver)
     }
+    fn direct_whep_locations(&self) -> impl Iterator<Item = BoundParticipantLocation> + '_ {
+        self.bindings
+            .iter()
+            .filter_map(|subscriber| self.locations.get(subscriber).copied())
+            .filter(|location| {
+                location.profile == SignalingProtocol::Whep && self.direct_rtp(*location)
+            })
+    }
+
     fn candidate_remote_shards(&self) -> Vec<ShardId> {
         let mut shards = self
             .candidates
@@ -1935,7 +1948,8 @@ impl TrackLifecycle {
                 direct_demand: self
                     .direct_native_targets(identity, desired)
                     .next()
-                    .is_some(),
+                    .is_some()
+                    || (origin.native_rtc && desired.direct_whep_locations().next().is_some()),
                 reverse: desired.track.reverse(),
             },
         );
@@ -1978,11 +1992,9 @@ impl TrackLifecycle {
             .unwrap_or_default();
         if desired.origin.is_some() {
             let one_encoding = sources.len() == 1;
-            let whep = desired.bindings.iter().filter_map(|subscriber| {
-                let location = desired.locations.get(subscriber)?;
-                (location.profile == SignalingProtocol::Whep && desired.direct_rtp(*location))
-                    .then_some((location.connection.into(), location.shard))
-            });
+            let whep = desired
+                .direct_whep_locations()
+                .map(|location| (location.connection.into(), location.shard));
             let native = self
                 .direct_native_targets(identity, desired)
                 .filter_map(|target| {

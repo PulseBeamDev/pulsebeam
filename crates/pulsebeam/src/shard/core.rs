@@ -72,22 +72,6 @@ impl NetworkEgress for ShardNetworkEgress<'_> {
 }
 
 const FABRIC_CONTROL_TURN_BUDGET: usize = 16;
-const PUBLISHER_LOOKUP_LIMIT: usize = 32;
-const PUBLISHER_LOOKUP_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
-
-struct PendingPublisherLookup {
-    lookup: crate::route::fabric::relay::PublisherRepairLookup,
-    result: pulsebeam_runtime::sync::oneshot::Sender<
-        Option<crate::route::fabric::relay::LocatedRepair>,
-    >,
-    due: Instant,
-}
-
-enum PublisherLookupResult {
-    Located(crate::route::fabric::relay::LocatedRepair),
-    RetryAt(Instant),
-}
-
 pub(crate) struct ShardCore {
     execution: ShardExecution,
     updates: ShardUpdateApplication,
@@ -139,7 +123,6 @@ pub(crate) struct ShardExecution {
     writer_cutoffs: Vec<WriterCutoff>,
     fabric_wakes: pulsebeam_runtime::rt::EndpointWakes<ConnectionId>,
     pub(super) runtime: ShardRuntime,
-    pending_publisher_lookups: Vec<PendingPublisherLookup>,
     publisher_interests: Vec<ActivePublisherInterest>,
     udp_send_batch: GsoSendBatch,
     pipeline: EventPipeline,
@@ -776,7 +759,7 @@ impl ShardCore {
         if let Some(feedback) =
             crate::participant::event::FabricSubscriberFeedback::decode(lease, &frame.record)
         {
-            execution.observe_fabric_subscriber(key, feedback, now, Some(connection));
+            execution.observe_fabric_subscriber(key, feedback, now, connection);
         }
     }
 
@@ -882,8 +865,6 @@ impl ShardCore {
                 };
                 repaired
             } else {
-                self.execution
-                    .receive_network_repair(address, ingress, now, image);
                 return;
             }
         } else {
@@ -1097,19 +1078,12 @@ impl ShardCore {
         now: Instant,
         budget: usize,
         router: &impl IngressTransport,
-    ) -> (usize, crate::participant::data_fabric::DataTime) {
+    ) -> usize {
         self.execution.fire_timers(now, |destination, frame| {
             router.send_frame(destination, frame);
         });
         debug_assert!(self.execution.udp_send_batch.is_empty());
-        let turns = self.execution.registry.schedule.begin(now, budget);
-        let time = crate::participant::data_fabric::DataTime::from_reference(
-            self.execution
-                .global_clock
-                .as_mut()
-                .and_then(|clock| clock.now(now)),
-        );
-        (turns, time)
+        self.execution.registry.schedule.begin(now, budget)
     }
 
     pub(super) fn next_endpoint(&mut self) -> Option<(Endpoint, bool)> {
@@ -1121,10 +1095,9 @@ impl ShardCore {
         key: ParticipantHandle,
         due: bool,
         now: Instant,
-        time: crate::participant::data_fabric::DataTime,
         udp: &mut pulsebeam_udp::UdpSocket,
     ) {
-        self.execution.poll_rtc(key, due, now, time, udp);
+        self.execution.poll_rtc(key, due, now, udp);
     }
 
     pub(super) fn flush_endpoint_writes(&mut self, socket: &mut pulsebeam_udp::UdpSocket) {
@@ -1360,7 +1333,6 @@ impl ShardExecution {
             fabric_wakes: pulsebeam_runtime::rt::EndpointWakes::new(
                 const { std::num::NonZeroUsize::new(super::worker::SHARD_EVENT_CAPACITY).unwrap() },
             ),
-            pending_publisher_lookups: Vec::new(),
             runtime,
             publisher_interests: Vec::new(),
             udp_send_batch: GsoSendBatch::preallocated(),
@@ -1974,15 +1946,9 @@ impl ShardExecution {
         publisher: crate::route::fabric::DataPublisher,
     ) -> Option<u64> {
         let (participant, source) = self.data_publisher_source(publisher)?;
-        let owner = self.registry.resolve_mut(participant)?;
-        if let Some(anchor) = owner.direct_data_anchor(source) {
-            return Some(anchor);
-        }
-        let installation = owner.fabric_data_input_installation(source)?;
-        self.runtime
-            .data_publisher(source, participant, installation)?
-            .0
-            .sequence_anchor()
+        self.registry
+            .resolve_mut(participant)?
+            .direct_data_anchor(source)
     }
 
     pub(super) fn update_publisher_send(
@@ -2080,95 +2046,16 @@ impl ShardExecution {
                 let _ = request.result.send(located);
             }
             PeerRepairLookup::Publisher(lookup) => {
-                if self.pending_publisher_lookups.len() >= PUBLISHER_LOOKUP_LIMIT {
-                    let _ = request.result.send(None);
-                    return;
-                }
-                self.advance_publisher_lookup(
-                    PendingPublisherLookup {
-                        lookup,
-                        result: request.result,
-                        due: now,
-                    },
-                    now,
-                );
+                let located = lookup
+                    .route
+                    .publisher
+                    .data_publisher()
+                    .and_then(|identity| self.authorized_data_publisher_source(identity))
+                    .and_then(|(_, source)| {
+                        self.runtime.locate_publisher_repair(source, &lookup, now)
+                    });
+                let _ = request.result.send(located);
             }
-        }
-    }
-
-    fn advance_publisher_lookup(&mut self, mut pending: PendingPublisherLookup, now: Instant) {
-        if pending.result.is_closed() {
-            return;
-        }
-        match self.resolve_publisher_lookup(&pending.lookup, now) {
-            Some(PublisherLookupResult::Located(located)) => {
-                let _ = pending.result.send(Some(located));
-            }
-            Some(PublisherLookupResult::RetryAt(due)) => {
-                pending.due = due;
-                self.pending_publisher_lookups.push(pending);
-            }
-            None => {
-                let _ = pending.result.send(None);
-            }
-        }
-    }
-
-    fn resolve_publisher_lookup(
-        &mut self,
-        lookup: &crate::route::fabric::relay::PublisherRepairLookup,
-        now: Instant,
-    ) -> Option<PublisherLookupResult> {
-        use crate::{
-            participant::data_fabric::OriginalResolution,
-            route::fabric::relay::{LocatedRepair, PeerRepairLookup},
-        };
-        let (publisher, source) =
-            self.authorized_data_publisher_source(lookup.route.publisher.data_publisher()?)?;
-        if let Some(located) = self.runtime.locate_publisher_repair(source, lookup, now) {
-            return Some(PublisherLookupResult::Located(located));
-        }
-        let (window, _) = self.runtime.publisher_repair_window(source, lookup, now)?;
-        let installation = self.runtime.reliable_data_installation(source)?;
-        let result = self.resolve_data_original(
-            publisher,
-            source,
-            installation,
-            lookup.request.fragment,
-            now,
-        );
-        match result {
-            OriginalResolution::Cached {
-                sequence, expires, ..
-            } => Some(PublisherLookupResult::Located(LocatedRepair {
-                lookup: Box::new(PeerRepairLookup::Publisher(lookup.clone())),
-                sequence,
-                expires: expires.min(window),
-            })),
-            OriginalResolution::Pending | OriginalResolution::Request(_) => {
-                let due = now
-                    .checked_add(PUBLISHER_LOOKUP_RETRY)
-                    .unwrap_or(window)
-                    .min(window);
-                Some(PublisherLookupResult::RetryAt(due))
-            }
-            OriginalResolution::Unavailable
-            | OriginalResolution::Exhausted
-            | OriginalResolution::Revoked => None,
-        }
-    }
-
-    fn retry_publisher_lookups(&mut self, now: Instant) {
-        for _ in 0..FABRIC_CONTROL_TURN_BUDGET {
-            let Some(index) = self
-                .pending_publisher_lookups
-                .iter()
-                .position(|pending| pending.due <= now || pending.result.is_closed())
-            else {
-                break;
-            };
-            let pending = self.pending_publisher_lookups.swap_remove(index);
-            self.advance_publisher_lookup(pending, now);
         }
     }
 
@@ -2275,7 +2162,7 @@ impl ShardExecution {
     ) {
         use crate::route::fabric::relay::PeerRepairLookup;
         let now = Instant::now();
-        let (publisher_source, original) = match handoff.located.lookup.as_ref() {
+        let publisher_source = match handoff.located.lookup.as_ref() {
             PeerRepairLookup::Refresh(_) => return,
             PeerRepairLookup::Media(lookup) => {
                 use crate::route::fabric::relay::MediaRepairParent;
@@ -2286,13 +2173,13 @@ impl ShardExecution {
                         else {
                             return;
                         };
-                        (Some(source), None)
+                        Some(source)
                     }
-                    MediaRepairParent::Relay(_) => (None, None),
+                    MediaRepairParent::Relay(_) => None,
                 }
             }
             PeerRepairLookup::Publisher(lookup) => {
-                let Some((publisher, source)) = lookup
+                let Some((_, source)) = lookup
                     .route
                     .publisher
                     .data_publisher()
@@ -2300,24 +2187,11 @@ impl ShardExecution {
                 else {
                     return;
                 };
-                let cached = (|| {
-                    let installation = self.runtime.reliable_data_installation(source)?;
-                    self.registry
-                        .resolve_mut(publisher)?
-                        .reliable_publisher_lease(source, installation)?;
-                    let (data, fanout) =
-                        self.runtime
-                            .data_publisher(source, publisher, installation)?;
-                    let fragment = lookup.request.fragment;
-                    let (sequence, packet, expires) =
-                        data.cached_original(fanout, fragment.unit_seq, fragment.index, now)?;
-                    (sequence == handoff.located.sequence).then_some((packet, expires))
-                })();
-                (Some(source), cached)
+                Some(source)
             }
         };
         self.runtime
-            .send_peer_repair(now, handoff, publisher_source, original);
+            .send_peer_repair(now, handoff, publisher_source);
     }
 
     pub(super) fn settle_unavailable_network_repair(
@@ -3005,38 +2879,12 @@ impl ShardExecution {
         true
     }
 
-    /// Stage the source and its exact RTC installation together. Callers must
-    /// await the negotiated channel open before acknowledging the publication.
-    pub(super) fn stage_fabric_data_publisher(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        publisher: ParticipantHandle,
-        prepared: crate::participant::data_fabric::PreparedSctp,
-        clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
-    ) -> Option<(FabricSourceHandle, std::num::NonZeroU64)> {
-        use pulsebeam_proto::{data_control::PublisherBinding, data_endpoint::Endpoint};
-
-        let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
-        let Some(incarnation) = self.runtime.fabric_incarnation(source) else {
-            self.runtime.retire_fabric_source(source);
-            return None;
-        };
-        let binding = prepared.bind(Endpoint::Publisher(PublisherBinding {
-            source: incarnation,
-        }));
-        if !self.attach_fabric_data_ingress(source, publisher, binding, clock) {
-            self.runtime.retire_fabric_source(source);
-            return None;
-        }
-        Some((source, incarnation))
-    }
-
     fn observe_fabric_subscriber(
         &mut self,
         destination: ParticipantHandle,
         feedback: crate::participant::event::FabricSubscriberFeedback,
         now: Instant,
-        quic_connection: Option<crate::entity::ConnectionId>,
+        quic_connection: crate::entity::ConnectionId,
     ) {
         use crate::{
             participant::event::FabricFeedbackKind, route::fabric::local::ReceiptAcceptance,
@@ -3055,7 +2903,7 @@ impl ShardExecution {
         let Some(connection) = self.registry.connection_id(destination) else {
             return;
         };
-        if quic_connection.is_some_and(|current| current != connection) {
+        if quic_connection != connection {
             return;
         }
         match feedback.kind {
@@ -3081,20 +2929,14 @@ impl ShardExecution {
                 if receipt == ReceiptAcceptance::First {
                     metrics::counter!("fabric_data_assembly_receipts").increment(1);
                 }
-                if quic_connection.is_some() {
-                    use pulsebeam_proto::data_control::subscriber_observation::Record;
-                    if let Some(scope) = branch.scope() {
-                        self.registry.enqueue_quic_subscriber_control(
-                            destination,
-                            scope,
-                            feedback.lease,
-                            Record::ReceiptAck(feedback.lease.expectation(unit)),
-                        );
-                    }
-                } else if let Some(owner) = self.registry.resolve_mut(destination)
-                    && owner.write_fabric_receipt_ack(feedback.lease, unit)
-                {
-                    self.registry.wake_rtc(destination);
+                use pulsebeam_proto::data_control::subscriber_observation::Record;
+                if let Some(scope) = branch.scope() {
+                    self.registry.enqueue_quic_subscriber_control(
+                        destination,
+                        scope,
+                        feedback.lease,
+                        Record::ReceiptAck(feedback.lease.expectation(unit)),
+                    );
                 }
             }
             FabricFeedbackKind::Repair(request) => {
@@ -3167,19 +3009,13 @@ impl ShardExecution {
         if self.reliable_receiver_branch(destination, lease) != Some(branch) {
             return;
         }
-        if self.registry.is_quic_owner(destination) {
-            if let Some(scope) = branch.scope() {
-                self.registry.enqueue_quic_subscriber_control(
-                    destination,
-                    scope,
-                    lease,
-                    lease.repair_outcome(request, status),
-                );
-            }
-        } else if let Some(receiver) = self.registry.resolve_mut(destination)
-            && receiver.write_fabric_repair_outcome(lease, request, status)
-        {
-            self.registry.wake_rtc(destination);
+        if let Some(scope) = branch.scope() {
+            self.registry.enqueue_quic_subscriber_control(
+                destination,
+                scope,
+                lease,
+                lease.repair_outcome(request, status),
+            );
         }
     }
 
@@ -3188,8 +3024,6 @@ impl ShardExecution {
         receiver: ParticipantHandle,
         work: crate::control::native::Preparation,
     ) {
-        use pulsebeam_proto::data_endpoint::Endpoint;
-
         let prepared = self
             .registry
             .resolve_mut(receiver)
@@ -3204,40 +3038,31 @@ impl ShardExecution {
             // Imported candidates can bind their SCTP channels before the peer receive route.
             return;
         };
-        let branch =
-            (|| {
-                if self.runtime.fabric_incarnation(source) != Some(prepared.endpoint.source) {
+        let branch = (|| {
+            if self.runtime.fabric_incarnation(source) != Some(prepared.endpoint.source) {
+                return None;
+            }
+            let install_branch = if let Some(publisher) = self.runtime.source_origin(track) {
+                if !self.fabric_publisher_authorized(publisher, source) {
                     return None;
                 }
-                let install_branch = if let Some(publisher) = self.runtime.source_origin(track) {
-                    if !self.fabric_publisher_authorized(publisher, source) {
-                        return None;
-                    }
-                    true
-                } else {
-                    self.runtime.is_shard_fabric_source(source)
-                };
-                let branch = if install_branch {
-                    self.install_fabric_branch(track, source, receiver, Emission::DATA)?
-                } else {
-                    self.runtime.remote_fabric_branch(source, receiver)?
-                };
-                let binding = prepared
-                    .prepared
-                    .bind(Endpoint::Subscriber(prepared.endpoint));
-                let clock = prepared.capture_clock.as_ref().map(|clock| {
-                    pulsebeam_proto::data_record::Clock {
-                        id: &clock.id,
-                        epoch: clock.epoch,
-                    }
-                });
-                if self.attach_fabric_data_egress(branch, receiver, binding, clock) {
-                    Some(branch)
-                } else {
-                    self.runtime.retire_fabric_branch(branch, receiver);
-                    None
-                }
-            })();
+                true
+            } else {
+                self.runtime.is_shard_fabric_source(source)
+            };
+            let branch = if install_branch {
+                self.install_fabric_branch(track, source, receiver, Emission::DATA)?
+            } else {
+                self.runtime.remote_fabric_branch(source, receiver)?
+            };
+            let installation = ReceiverInstallation::Sctp(prepared.installation);
+            if self.runtime.bind_receiver(receiver, installation, branch) {
+                Some(branch)
+            } else {
+                self.runtime.retire_fabric_branch(branch, receiver);
+                None
+            }
+        })();
         let completed = if let Some(owner) = self.registry.resolve_mut(receiver) {
             let mut sink =
                 self.pipeline
@@ -3246,25 +3071,16 @@ impl ShardExecution {
                         connection_id: owner.connection_id,
                         handle: receiver,
                     });
-            let completed = owner.complete_native_fabric_receiver(
-                work,
-                branch.is_some(),
-                self.runtime.fabric.is_some(),
-                &mut sink,
-            );
+            let completed =
+                owner.complete_native_fabric_receiver(work, branch.is_some(), &mut sink);
             self.registry.wake_rtc(receiver);
             completed
         } else {
             false
         };
-        let Some(branch) = branch else {
-            return;
-        };
-        if !completed {
+        if !completed && let Some(branch) = branch {
             self.runtime.retire_fabric_branch(branch, receiver);
-            return;
         }
-        self.announce_shard_data_receiver(receiver, branch, work.reference);
     }
 
     fn announce_shard_data_receiver(
@@ -3302,11 +3118,9 @@ impl ShardExecution {
         let prepared = self
             .registry
             .resolve_mut(publisher)
-            .and_then(|owner| owner.prepared_native_fabric_publisher(work, publication))
-            .map(|(prepared, clock)| (prepared, clock.cloned()));
+            .and_then(|owner| owner.prepared_native_fabric_publisher(work, publication));
         let mut reserved = false;
-        let mut direct = None;
-        let source = prepared.and_then(|(prepared, clock)| {
+        let source = prepared.and_then(|()| {
             if self.runtime.track_handle(publication).is_some() {
                 return None;
             }
@@ -3314,25 +3128,13 @@ impl ShardExecution {
                 .runtime
                 .install_track(publication, None, Some(publisher), None);
             reserved = true;
-            if self.runtime.fabric.is_some() {
-                let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
-                let expiry = self.registry.resolve_mut(publisher)?.authorization_expiry();
-                let incarnation = self.runtime.fabric_incarnation(source)?;
-                direct = Some((
-                    self.runtime
-                        .direct_data_publisher(track, incarnation, expiry)?,
-                    source,
-                ));
-                return Some(incarnation);
-            }
-            let clock = clock
-                .as_ref()
-                .map(|clock| pulsebeam_proto::data_record::Clock {
-                    id: &clock.id,
-                    epoch: clock.epoch,
-                });
-            self.stage_fabric_data_publisher(track, publisher, prepared, clock)
-                .map(|(_, incarnation)| incarnation)
+            let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
+            let expiry = self.registry.resolve_mut(publisher)?.authorization_expiry();
+            let incarnation = self.runtime.fabric_incarnation(source)?;
+            let actor = self
+                .runtime
+                .direct_data_publisher(track, incarnation, expiry)?;
+            Some((incarnation, actor, source))
         });
         let completed = if let Some(owner) = self.registry.resolve_mut(publisher) {
             let mut sink =
@@ -3342,13 +3144,8 @@ impl ShardExecution {
                         connection_id: owner.connection_id,
                         handle: publisher,
                     });
-            let completed = owner.complete_native_fabric_publisher(
-                work,
-                publication,
-                source,
-                direct,
-                &mut sink,
-            );
+            let completed =
+                owner.complete_native_fabric_publisher(work, publication, source, &mut sink);
             if completed
                 && let Some((meta, incarnation, encoding, source)) =
                     owner.native_data_direct_source(work.reference)
@@ -3370,62 +3167,6 @@ impl ShardExecution {
         if reserved && !completed {
             self.runtime.retire_track(publication);
         }
-    }
-
-    fn attach_fabric_data_ingress(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        binding: crate::participant::data_fabric::InstalledBinding,
-        clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
-    ) -> bool {
-        let pulsebeam_proto::data_endpoint::Endpoint::Publisher(endpoint) = binding.endpoint else {
-            return false;
-        };
-        if !self
-            .runtime
-            .local_fabric_publication(source, publisher)
-            .is_some_and(|publication| publication.kind() == crate::entity::TrackKind::Data)
-            || self.runtime.fabric_incarnation(source) != Some(endpoint.source)
-        {
-            return false;
-        }
-        self.runtime
-            .bind_data_publisher(source, publisher, binding, clock)
-            && self
-                .registry
-                .resolve_mut(publisher)
-                .is_some_and(|owner| owner.attach_fabric_data_source(source, binding))
-    }
-
-    fn resolve_data_original(
-        &mut self,
-        publisher: ParticipantHandle,
-        source: FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        fragment: crate::route::fabric::local::RepairFragment,
-        now: Instant,
-    ) -> crate::participant::data_fabric::OriginalResolution {
-        use crate::participant::data_fabric::OriginalResolution;
-        let Some(owner) = self.registry.resolve_mut(publisher) else {
-            return OriginalResolution::Revoked;
-        };
-        let Some((owned, endpoint)) = owner.authorize_fabric_original_request(source, installation)
-        else {
-            return OriginalResolution::Revoked;
-        };
-        let Some((data, fanout)) = self
-            .runtime
-            .data_publisher_mut(source, publisher, installation)
-        else {
-            return OriginalResolution::Revoked;
-        };
-        let result = data.request_original(fanout, fragment.unit_seq, fragment.index, now);
-        if let OriginalResolution::Request(request) = result {
-            owner.send_fabric_original_request(owned, endpoint, request);
-            self.registry.wake_rtc(publisher);
-        }
-        result
     }
 
     fn resolve_quic_data_original(
@@ -3499,48 +3240,6 @@ impl ShardExecution {
         true
     }
 
-    fn accept_reliable_data_admission(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        admission: crate::participant::data_fabric::ReliableAdmission,
-        now: Instant,
-    ) -> bool {
-        if now >= admission.expires
-            || !self.fabric_publisher_authorized(publisher, source)
-            || self
-                .registry
-                .resolve_mut(publisher)
-                .and_then(|owner| owner.reliable_publisher_lease(source, admission.installation))
-                .is_none()
-        {
-            return false;
-        }
-        let unix_now = self.fabric_unix_time();
-        let registry = &mut self.registry;
-        let accepted = self.runtime.accept_local_data_expectation(
-            source,
-            publisher,
-            admission,
-            now,
-            |bindings, branch, destination| {
-                registry
-                    .reliable_receiver(bindings, destination, branch, unix_now)
-                    .map(|lease| lease.endpoint.branch)
-            },
-        );
-        if !accepted {
-            return false;
-        }
-        if admission.acknowledge
-            && let Some(owner) = registry.resolve_mut(publisher)
-            && owner.acknowledge_fabric_admission(source, admission)
-        {
-            self.registry.wake_rtc(publisher);
-        }
-        true
-    }
-
     #[cfg(test)]
     pub(super) fn offer_fabric(
         &mut self,
@@ -3593,45 +3292,6 @@ impl ShardExecution {
         }
         self.refresh_after_fabric_offer(source, now, &report);
         Ok(report)
-    }
-
-    fn offer_fabric_data_position(
-        &mut self,
-        publisher: ParticipantHandle,
-        now: Instant,
-        publication: crate::participant::event::FabricDataPosition,
-    ) {
-        let source = publication.source;
-        if !self.fabric_publisher_authorized(publisher, source)
-            || self
-                .registry
-                .resolve_mut(publisher)
-                .and_then(|owner| owner.fabric_data_input_installation(source))
-                != Some(publication.installation)
-            || self
-                .runtime
-                .data_publisher(source, publisher, publication.installation)
-                .is_none_or(|(data, fanout)| {
-                    data.sequence_anchor().is_none()
-                        || fanout.endpoint_data(publication.sequence).is_none()
-                })
-        {
-            return;
-        }
-        if let Some(admission) = publication.reliable
-            && !self.accept_reliable_data_admission(source, publisher, admission, now)
-        {
-            return;
-        }
-        if let Ok(report) = self.runtime.offer_fabric_data(publisher, now, &publication) {
-            self.drain_after_data_offer(
-                now,
-                source,
-                publication.sequence,
-                publication.reliable,
-                &report,
-            );
-        }
     }
 
     fn drain_after_data_offer<I>(
@@ -4128,85 +3788,12 @@ impl ShardExecution {
         Ok(admitted)
     }
 
-    pub(super) fn attach_fabric_data_egress(
-        &mut self,
-        branch: FabricLocalBranch,
-        destination: ParticipantHandle,
-        binding: crate::participant::data_fabric::InstalledBinding,
-        clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
-    ) -> bool {
-        let pulsebeam_proto::data_endpoint::Endpoint::Subscriber(endpoint) = binding.endpoint
-        else {
-            return false;
-        };
-        if self.runtime.fabric_incarnation(branch.source()) != Some(endpoint.source)
-            || self
-                .runtime
-                .fabric_handoff_owner(branch, destination)
-                .is_none()
-        {
-            return false;
-        }
-        let installation = ReceiverInstallation::Sctp(binding.channel.association);
-        let Some(output) = crate::participant::data_fabric::Output::from_subscriber(binding, clock)
-        else {
-            return false;
-        };
-        if !self
-            .runtime
-            .bind_receiver(destination, installation, branch)
-        {
-            return false;
-        }
-        if self
-            .registry
-            .resolve_mut(destination)
-            .is_some_and(|owner| owner.attach_fabric_data_output(output))
-        {
-            true
-        } else {
-            self.runtime.retire_receiver(destination, installation);
-            false
-        }
-    }
-
     fn drain_fabric_data(&mut self, source: FabricSourceHandle, now: Instant) {
         let branches: [_; crate::route::fabric::local::MAX_BRANCHES] = {
             let mut iter = self.runtime.fabric_destinations(source);
             std::array::from_fn(|_| iter.next())
         };
         for (branch, destination) in branches.into_iter().flatten() {
-            self.drain_fabric_data_branch(branch, destination, now);
-        }
-    }
-
-    fn receive_network_repair(
-        &mut self,
-        address: crate::route::NodeRouteAddress,
-        ingress: pulsebeam_link::FabricIngress,
-        now: Instant,
-        image: crate::route::fabric::NetworkPacket,
-    ) {
-        let Some((child, branch, destination)) =
-            self.runtime.network_repair_target(address, ingress, now)
-        else {
-            return;
-        };
-        let Some(packet) = child.accept_image(image) else {
-            return;
-        };
-        if let Some(ReceiverInstallation::Sctp(installation)) = self
-            .runtime
-            .subscriber_bindings
-            .installation(branch, destination)
-            && self
-                .registry
-                .resolve_mut(destination)
-                .is_some_and(|receiver| {
-                    receiver.matches_network_repair(installation, child, &packet)
-                })
-            && self.runtime.offer_network_repair(child, now, packet)
-        {
             self.drain_fabric_data_branch(branch, destination, now);
         }
     }
@@ -4242,16 +3829,11 @@ impl ShardExecution {
         let Some(receiver) = self.registry.resolve_mut(destination) else {
             return;
         };
-        let lease = receiver.reliable_subscriber_installation(installation);
-        let current_branch = lease.and_then(|lease| {
-            (self.runtime.fabric_incarnation(branch.source()) == Some(lease.endpoint.source))
-                .then_some(lease.endpoint.branch)
-        });
         let Some(handoff) = self.runtime.admit_fabric_data(
             branch,
             destination,
             now,
-            current_branch,
+            None,
             |_, packet, repair, _| {
                 #[cfg(feature = "sim")]
                 let stale = matches!(owner, FabricOwner::Shard(_))
@@ -4259,9 +3841,8 @@ impl ShardExecution {
                         packet.payload(),
                         receiver.connection_id,
                     );
-                let written = receiver
-                    .write_fabric_data(installation, packet, repair.map(|repair| repair.fragment))
-                    .is_ok();
+                let written =
+                    repair.is_none() && receiver.write_peer_rtp_data(installation, packet);
                 #[cfg(feature = "sim")]
                 if written && stale {
                     crate::sim_metrics::record_stale_shard_data_write();
@@ -4272,13 +3853,6 @@ impl ShardExecution {
             return;
         };
         if handoff.written {
-            if let Some((request, lease)) = handoff.completed.zip(lease) {
-                receiver.write_fabric_repair_outcome(
-                    lease,
-                    request,
-                    pulsebeam_proto::data_control::RepairStatus::HandedOff,
-                );
-            }
             self.registry.wake_rtc(destination);
         } else {
             record_routing_drop("packet", "fabric_data", "local");
@@ -4549,28 +4123,11 @@ impl ShardExecution {
                     }
                     continue;
                 }
-                QueuedPublication::FabricData {
-                    publisher,
-                    publication,
-                } => {
-                    self.offer_fabric_data_position(publisher, now, publication);
-                    continue;
-                }
                 #[cfg(test)]
                 QueuedPublication::Fabric {
                     publisher,
                     publication,
                 } => {
-                    if let Some(admission) = publication.reliable
-                        && !self.accept_reliable_data_admission(
-                            publication.source,
-                            publisher,
-                            admission,
-                            now,
-                        )
-                    {
-                        continue;
-                    }
                     let _ = self.offer_fabric_publication(publisher, now, publication);
                     continue;
                 }
@@ -4657,12 +4214,6 @@ impl ShardExecution {
                     self.pipeline.push_shard_event(ev);
                 }
                 ParticipantEvent::Internal(ev) => match ev {
-                    crate::shard::events::ShardInternalEvent::FabricSubscriberFeedback {
-                        destination,
-                        feedback,
-                    } => {
-                        self.observe_fabric_subscriber(destination, feedback, now(), None);
-                    }
                     crate::shard::events::ShardInternalEvent::StageLocalRtpReceiver {
                         receiver,
                         reference,
@@ -4993,7 +4544,7 @@ impl ShardExecution {
         use crate::{
             participant::data_fabric::OriginalResolution, route::fabric::ShardDataRepairImage,
         };
-        let Some((source, publisher, installation, route, count)) =
+        let Some((source, publisher, route, count)) =
             self.runtime.resolve_shard_data_repair(now, repair)
         else {
             return;
@@ -5003,12 +4554,7 @@ impl ShardExecution {
             return;
         }
         let fragment = repair.request.fragment;
-        let resolution = match installation {
-            Some(installation) => {
-                self.resolve_data_original(publisher, source, installation, fragment, now)
-            }
-            None => self.resolve_quic_data_original(publisher, source, fragment, now),
-        };
+        let resolution = self.resolve_quic_data_original(publisher, source, fragment, now);
         let OriginalResolution::Cached { sequence, expires } = resolution else {
             return;
         };
@@ -5199,12 +4745,6 @@ impl ShardExecution {
                     .map(|(expires, ..)| expires),
             )
             .chain(
-                self.pending_publisher_lookups
-                    .iter()
-                    .map(|lookup| lookup.due)
-                    .min(),
-            )
-            .chain(
                 self.runtime
                     .next_publisher_data_expectation()
                     .map(|(deadline, _)| deadline),
@@ -5283,22 +4823,6 @@ impl ShardExecution {
                     continue;
                 }
                 let resolution = match owner {
-                    crate::shard::router::FabricRepairSource::Publisher(
-                        publisher,
-                        installation,
-                    ) => {
-                        if self.fabric_publisher_authorized(publisher, source) {
-                            self.resolve_data_original(
-                                publisher,
-                                source,
-                                installation,
-                                request.fragment,
-                                now,
-                            )
-                        } else {
-                            OriginalResolution::Revoked
-                        }
-                    }
                     crate::shard::router::FabricRepairSource::QuicPublisher(publisher) => {
                         if self.fabric_publisher_authorized(publisher, source) {
                             self.resolve_quic_data_original(
@@ -5412,7 +4936,6 @@ impl ShardExecution {
                 self.runtime.tick_shard_data_notice(source, now);
             }
         }
-        self.retry_publisher_lookups(now);
         self.expire_network_repairs(now);
         self.advance_fabric_repairs(now, &send);
         use crate::{
@@ -5478,27 +5001,6 @@ impl ShardExecution {
                                 }
                             });
                     }
-                    FabricDeliveryTarget::Publisher(publisher, installation) => {
-                        let authorized = self.fabric_publisher_authorized(publisher, source);
-                        let registry = &mut self.registry;
-                        self.runtime
-                            .tick_fabric_delivery_report(source, now, |report| {
-                                let Some(owner) =
-                                    registry.resolve_mut(publisher).filter(|_| authorized)
-                                else {
-                                    return ExpectationWrite::Revoked;
-                                };
-                                let written = owner.write_fabric_delivery_report(
-                                    source,
-                                    installation,
-                                    report,
-                                );
-                                if written == ExpectationWrite::Queued {
-                                    registry.wake_rtc(publisher);
-                                }
-                                written
-                            });
-                    }
                 }
                 continue;
             }
@@ -5526,42 +5028,26 @@ impl ShardExecution {
                     if !authorized {
                         return ExpectationWrite::Revoked;
                     }
-                    if registry.is_quic_owner(destination) {
-                        let Some(lease) = registry
-                            .reliable_receiver(bindings, destination, branch, unix_now)
-                            .filter(|lease| lease.endpoint.branch == incarnation)
-                        else {
-                            return ExpectationWrite::Revoked;
-                        };
-                        use pulsebeam_proto::data_control::subscriber_observation::Record;
-                        let Some(scope) = branch.scope() else {
-                            return ExpectationWrite::Revoked;
-                        };
-                        return if registry.enqueue_quic_subscriber_control(
-                            destination,
-                            scope,
-                            lease,
-                            Record::Expectation(lease.expectation(unit)),
-                        ) {
-                            ExpectationWrite::Queued
-                        } else {
-                            ExpectationWrite::Backpressured
-                        };
-                    }
-                    let Some(ReceiverInstallation::Sctp(installation)) =
-                        bindings.installation(branch, destination)
+                    let Some(lease) = registry
+                        .reliable_receiver(bindings, destination, branch, unix_now)
+                        .filter(|lease| lease.endpoint.branch == incarnation)
                     else {
                         return ExpectationWrite::Revoked;
                     };
-                    let Some(receiver) = registry.resolve_mut(destination) else {
+                    let Some(scope) = branch.scope() else {
                         return ExpectationWrite::Revoked;
                     };
-                    let written =
-                        receiver.write_fabric_expectation(installation, unit, incarnation);
-                    if written == ExpectationWrite::Queued {
-                        registry.wake_rtc(destination);
+                    use pulsebeam_proto::data_control::subscriber_observation::Record;
+                    if registry.enqueue_quic_subscriber_control(
+                        destination,
+                        scope,
+                        lease,
+                        Record::Expectation(lease.expectation(unit)),
+                    ) {
+                        ExpectationWrite::Queued
+                    } else {
+                        ExpectationWrite::Backpressured
                     }
-                    written
                 },
             );
             if let Some(PropagationStep::Settled { outcome, .. }) = step {
@@ -5589,7 +5075,6 @@ impl ShardExecution {
         key: ParticipantHandle,
         due: bool,
         now: Instant,
-        time: crate::participant::data_fabric::DataTime,
         udp: &mut pulsebeam_udp::UdpSocket,
     ) {
         let Some(participant) = self.registry.resolve_mut(key) else {
@@ -5612,7 +5097,6 @@ impl ShardExecution {
         };
         Self::poll_direct_refreshes(&mut self.runtime, participant, now);
         let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
-        sink.data_time = time;
         sink.media_clock = self.global_clock.as_ref();
         let direct_deadline = participant.drain_direct_rtp(now);
         let deadline = participant
@@ -6186,14 +5670,14 @@ mod wrong_owner_tests {
             .unwrap();
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
-            let (turns, time) = core.begin_endpoint_turns(wall_now, 256, &router);
+            let turns = core.begin_endpoint_turns(wall_now, 256, &router);
             assert_eq!(turns, 1);
             assert_eq!(
                 core.next_endpoint(),
                 Some((Endpoint::Rtc(new_handle), false))
             );
             assert_eq!(core.next_endpoint(), None);
-            core.poll_rtc(new_handle, false, wall_now, time, &mut udp);
+            core.poll_rtc(new_handle, false, wall_now, &mut udp);
             core.flush_endpoint_writes(&mut udp);
             let deadline = core.next_timer_deadline().unwrap();
             assert!(deadline >= wall_now);

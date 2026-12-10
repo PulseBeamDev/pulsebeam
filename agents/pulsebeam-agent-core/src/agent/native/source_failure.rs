@@ -45,7 +45,7 @@ impl Agent {
         resource: &Resource,
         confirmed: &state::ConfirmedState,
     ) -> Result<(), AgentError> {
-        let Resource::LogicalData(source) = resource else {
+        let (Resource::LogicalData(source) | Resource::ByteReception(source)) = resource else {
             return Ok(());
         };
         let replacement = match &confirmed.value {

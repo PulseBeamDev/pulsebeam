@@ -38,13 +38,6 @@ pub(crate) struct Demand {
     pub(crate) expires: Instant,
 }
 
-impl Demand {
-    pub(crate) fn wire_sequence(self) -> u32 {
-        let [a, b, c, d, ..] = self.sequence.to_le_bytes();
-        u32::from_le_bytes([a, b, c, d])
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Interest {
     pub(crate) parent: super::LiveNetworkChild,
@@ -93,14 +86,6 @@ impl RepairChild {
                 }
                 _ => false,
             }
-    }
-
-    pub(crate) fn accept_image(
-        self,
-        image: super::NetworkPacket,
-    ) -> Option<super::local::OwnedPacket> {
-        (self.window == Some(image.window) && image.position == self.demand.sequence)
-            .then_some(image.packet)
     }
 }
 
@@ -236,6 +221,7 @@ impl RepairIngress {
     /// The caller supplies the identity of a validated DATA record, not its
     /// wire SSRC or a unit inferred from ordering. Only this route's exact
     /// pending demand can claim the packet.
+    #[cfg(test)]
     pub(crate) fn claim(
         &mut self,
         ingress: FabricIngress,
@@ -256,6 +242,7 @@ impl RepairIngress {
         Some(entry.demand)
     }
 
+    #[cfg(test)]
     pub(crate) fn release(&mut self, route: RepairRoute, demand: Demand, now: Instant) -> bool {
         let Some(entry) = self
             .current(route, demand, now)

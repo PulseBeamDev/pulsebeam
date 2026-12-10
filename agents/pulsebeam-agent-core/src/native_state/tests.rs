@@ -367,6 +367,405 @@ fn audio_parameters(cname: String) -> wire::RtpParameters {
 }
 
 #[test]
+fn web_session_retries_and_fences_old_queries_and_ordered_grants() {
+    use core::{
+        num::{NonZeroU16, NonZeroU64},
+        time::Duration,
+    };
+    use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+    use pulsebeam_proto::native_lite::WebResourceBootstrap;
+    use wire::datagram;
+
+    let mut client = NativeState::new(32 * 1024, participant()).unwrap();
+    client
+        .enable_web(
+            1,
+            WebResourceBootstrap {
+                generation: NonZeroU64::new(17).unwrap(),
+                media_packet_bytes: NonZeroU16::new(1200).unwrap(),
+                profiles: Vec::new(),
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+    let client_rtp = SctpResourceRtp::new(ResourceSender::Client, 1024).unwrap();
+    let edge_rtp = SctpResourceRtp::new(ResourceSender::Edge, 1024).unwrap();
+    let query = |client: &mut NativeState, now| {
+        let packet = client.poll_web(now).unwrap().unwrap();
+        datagram::decode_ownership_request(client_rtp.payload(&packet).unwrap(), 1024)
+            .unwrap()
+            .request
+    };
+    let receipt = wire::SuccessorReceipt {
+        proof: vec![1, 2, 3],
+        expires_at_unix_seconds: 300,
+    };
+    let reply = |client: &mut NativeState, request, now, closed: Option<i32>| {
+        let body = datagram::encode_ownership_result(
+            &wire::ControlOwnershipResult {
+                request,
+                successor: closed.is_none().then(|| receipt.clone()),
+                authorization: Some(wire::Authorization {
+                    revision: 2,
+                    expires_at_unix_seconds: 400,
+                }),
+                closed,
+            },
+            1024,
+        )
+        .unwrap();
+        client
+            .receive_web(&edge_rtp.packet(0, 0, &body).unwrap(), now)
+            .unwrap()
+    };
+    client
+        .apply(&frame(vec![session(9, 999, None)], false))
+        .unwrap();
+    assert!(client.session().is_none());
+    client.refresh_web_session(Duration::ZERO);
+    let first = query(&mut client, Duration::ZERO);
+    let retry = client.control_deadline().unwrap();
+    assert_eq!(query(&mut client, retry), first);
+
+    client.refresh_web_session(retry);
+    let current = query(&mut client, retry);
+    assert_ne!(first, current);
+    assert!(reply(&mut client, first, retry, None).is_empty());
+    let lite_result = datagram::encode_ownership_result(
+        &wire::ControlOwnershipResult {
+            request: current,
+            ..Default::default()
+        },
+        1024,
+    )
+    .unwrap();
+    assert!(
+        client
+            .receive_web(&edge_rtp.packet(0, 0, &lite_result).unwrap(), retry)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reply(&mut client, current, retry, None),
+        vec![Change::Session]
+    );
+    let session = client.session().unwrap();
+    assert_eq!(session.authorization.as_ref().unwrap().revision, 2);
+    assert_eq!(session.successor_receipt.as_ref(), Some(&receipt));
+    assert!(reply(&mut client, current, retry, None).is_empty());
+    let refresh = client.control_deadline().unwrap();
+    assert!(refresh > retry);
+    let latest = query(&mut client, refresh);
+    assert_ne!(latest, current);
+
+    let reason = wire::CloseReason::ParticipantReplaced.into();
+    assert_eq!(
+        reply(&mut client, 0, refresh, Some(reason)),
+        vec![Change::Session]
+    );
+    assert_eq!(client.session().unwrap().closed, Some(reason));
+    assert!(reply(&mut client, latest, refresh, None).is_empty());
+    assert!(client.poll_web(refresh).unwrap().is_none());
+}
+
+#[test]
+fn web_selector_commits_only_a_completed_current_cut() {
+    use core::{
+        num::{NonZeroU16, NonZeroU64},
+        time::Duration,
+    };
+    use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+    use pulsebeam_proto::native_lite::WebResourceBootstrap;
+    use wire::{control_selector_page_result::Outcome, datagram};
+
+    let mut client = NativeState::new(32 * 1024, participant()).unwrap();
+    let now = Duration::ZERO;
+    client
+        .enable_web(
+            1,
+            WebResourceBootstrap {
+                generation: NonZeroU64::MIN,
+                media_packet_bytes: NonZeroU16::new(1200).unwrap(),
+                profiles: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    let out = SctpResourceRtp::new(ResourceSender::Client, 1024).unwrap();
+    let input = SctpResourceRtp::new(ResourceSender::Edge, 1024).unwrap();
+    let apply = |client: &mut NativeState, payload: &[u8], now| {
+        client
+            .receive_web(&input.packet(0, 0, payload).unwrap(), now)
+            .unwrap()
+    };
+    client.refresh_web_session(now);
+    let packet = client.poll_web(now).unwrap().unwrap();
+    let request = datagram::decode_ownership_request(out.payload(&packet).unwrap(), 1024).unwrap();
+    let session = datagram::encode_ownership_result(
+        &wire::ControlOwnershipResult {
+            request: request.request,
+            authorization: Some(wire::Authorization {
+                revision: 9,
+                expires_at_unix_seconds: 300,
+            }),
+            ..Default::default()
+        },
+        1024,
+    )
+    .unwrap();
+    apply(&mut client, &session, now);
+
+    let resource = Resource::SubscriptionSelector(5);
+    client
+        .stage(
+            resource.clone(),
+            Some(wire::ResourceSpec {
+                settings: Some(wire::ResourceSettings {
+                    enabled: Some(true),
+                    receive: None,
+                }),
+                declaration: Some(wire::resource_spec::Declaration::SubscriptionSelector(
+                    wire::SubscriptionSelectorSpec::default(),
+                )),
+            }),
+        )
+        .unwrap();
+    assert!(client.next_frame().unwrap().is_none());
+    let packet = client.poll_web(now).unwrap().unwrap();
+    let desired = datagram::decode_resource_request(out.payload(&packet).unwrap(), 1024).unwrap();
+    assert!(desired.attachment.is_none());
+    let desired = desired.intent.unwrap();
+    assert!(matches!(
+        desired.action,
+        Some(wire::control_intent::Action::Selector(_))
+    ));
+    let result = datagram::encode_resource_observation(
+        &wire::ResourceObservation {
+            generation: 1,
+            result: Some(wire::ControlResult {
+                resource: desired.resource,
+                revision: desired.revision,
+                version: 1,
+                outcome: Some(wire::control_result::Outcome::Selector(
+                    wire::control_result::SelectorAccepted {},
+                )),
+            }),
+        },
+        1024,
+    )
+    .unwrap();
+    assert_eq!(apply(&mut client, &result, now).len(), 1);
+    assert!(client.selector_snapshot(5).unwrap().matches.is_empty());
+
+    let query = |client: &mut NativeState, now| {
+        let packet = client.poll_web(now).unwrap().unwrap();
+        datagram::decode_selector_page_request(out.payload(&packet).unwrap(), 1024).unwrap()
+    };
+    let answer = |client: &mut NativeState, request, grant_revision, outcome, now| {
+        let payload = datagram::encode_selector_page_result(
+            &wire::ControlSelectorPageResult {
+                request,
+                grant_revision,
+                outcome: Some(outcome),
+            },
+            1024,
+        )
+        .unwrap();
+        apply(client, &payload, now)
+    };
+    let page = |cut, offset, track: &str| {
+        Outcome::Page(wire::ControlSelectorPage {
+            cut,
+            offset,
+            total: 2,
+            status: wire::SelectorMatchStatus::Complete.into(),
+            matches: vec![wire::LogicalSourceAddress {
+                room: "room".into(),
+                participant_id: "peer".into(),
+                track_id: track.into(),
+                kind: wire::TrackKind::Video.into(),
+            }],
+        })
+    };
+    let first = query(&mut client, now);
+    assert_eq!(
+        (
+            first.resource,
+            first.revision,
+            first.grant_revision,
+            first.cut,
+            first.offset
+        ),
+        (desired.resource, desired.revision, 9, 0, 0)
+    );
+    let retry = client.control_deadline().unwrap();
+    assert_eq!(query(&mut client, retry), first);
+    assert!(answer(&mut client, first.request, 8, page(11, 0, "discard"), retry).is_empty());
+    assert!(answer(&mut client, first.request, 9, page(11, 0, "discard"), retry).is_empty());
+    assert!(client.selector_snapshot(5).unwrap().matches.is_empty());
+    let second = query(&mut client, retry);
+    assert_eq!((second.cut, second.offset), (11, 1));
+    assert!(
+        answer(
+            &mut client,
+            second.request,
+            9,
+            Outcome::Restart(true),
+            retry
+        )
+        .is_empty()
+    );
+    let after = client.control_deadline().unwrap();
+    let fresh = query(&mut client, after);
+    assert_eq!((fresh.cut, fresh.offset), (0, 0));
+    assert!(answer(&mut client, second.request, 9, page(11, 1, "stale"), after).is_empty());
+    assert!(answer(&mut client, fresh.request, 9, page(12, 0, "a"), after).is_empty());
+    let final_page = query(&mut client, after);
+    assert_eq!((final_page.cut, final_page.offset), (12, 1));
+    assert_eq!(
+        answer(&mut client, final_page.request, 9, page(12, 1, "b"), after).len(),
+        1
+    );
+    assert_eq!(
+        client
+            .selector_snapshot(5)
+            .unwrap()
+            .matches
+            .iter()
+            .map(|row| row.track_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    client.stage(resource, None).unwrap();
+    assert!(client.next_frame().unwrap().is_none());
+    assert!(client.selector_snapshot(5).is_none());
+}
+
+#[test]
+fn web_exact_lookup_never_enters_ordered_state_and_fences_retirement() {
+    use core::{
+        num::{NonZeroU16, NonZeroU64},
+        time::Duration,
+    };
+    use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+    use pulsebeam_proto::native_lite::WebResourceBootstrap;
+    use wire::{control_source_lookup_result::Outcome, datagram};
+
+    let mut client = NativeState::new(32 * 1024, participant()).unwrap();
+    client
+        .enable_web(
+            1,
+            WebResourceBootstrap {
+                generation: NonZeroU64::MIN,
+                media_packet_bytes: NonZeroU16::new(1200).unwrap(),
+                profiles: Vec::new(),
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+    let out = SctpResourceRtp::new(ResourceSender::Client, 1024).unwrap();
+    let input = SctpResourceRtp::new(ResourceSender::Edge, 1024).unwrap();
+    client.refresh_web_session(Duration::ZERO);
+    let packet = client.poll_web(Duration::ZERO).unwrap().unwrap();
+    let request = datagram::decode_ownership_request(out.payload(&packet).unwrap(), 1024).unwrap();
+    let session = datagram::encode_ownership_result(
+        &wire::ControlOwnershipResult {
+            request: request.request,
+            authorization: Some(wire::Authorization {
+                revision: 9,
+                expires_at_unix_seconds: 300,
+            }),
+            ..Default::default()
+        },
+        1024,
+    )
+    .unwrap();
+    client
+        .receive_web(&input.packet(0, 0, &session).unwrap(), Duration::ZERO)
+        .unwrap();
+
+    let resource = Resource::LogicalData(crate::TrackSelector {
+        room: "room".into(),
+        participant_id: "peer".into(),
+        track_id: "payload".into(),
+    });
+    let address = wire::LogicalSourceAddress {
+        room: "room".into(),
+        participant_id: "peer".into(),
+        track_id: "payload".into(),
+        kind: wire::TrackKind::Data.into(),
+    };
+    client
+        .stage(
+            resource.clone(),
+            Some(wire::ResourceSpec {
+                settings: Some(wire::ResourceSettings {
+                    enabled: Some(true),
+                    receive: None,
+                }),
+                declaration: Some(wire::resource_spec::Declaration::LogicalSubscription(
+                    wire::LogicalSubscriptionSpec {
+                        source: Some(address.clone()),
+                    },
+                )),
+            }),
+        )
+        .unwrap();
+    assert!(client.next_frame().unwrap().is_none());
+    let lookup = |client: &mut NativeState, now| {
+        let packet = client.poll_web(now).unwrap().unwrap();
+        datagram::decode_source_lookup_request(out.payload(&packet).unwrap(), 1024).unwrap()
+    };
+    let sent = lookup(&mut client, Duration::ZERO);
+    assert_eq!(sent.grant_revision, 9);
+    assert_eq!(sent.source, Some(address));
+    let retry = client.control_deadline().unwrap();
+    assert_eq!(lookup(&mut client, retry), sent);
+
+    let track = |participant: &str| wire::Track {
+        room_id: "room".into(),
+        participant_id: participant.into(),
+        track_id: "payload".into(),
+        publication_id: "exact".into(),
+        kind: Some(wire::track::Kind::Data(wire::DataTrack {
+            delivery: wire::DataDelivery::Ordered.into(),
+            byte_record: true,
+            ..Default::default()
+        })),
+    };
+    let reply = |client: &mut NativeState, request, grant_revision, participant, now| {
+        let data = datagram::encode_source_lookup_result(
+            &wire::ControlSourceLookupResult {
+                request,
+                grant_revision,
+                outcome: Some(Outcome::Track(track(participant))),
+            },
+            1024,
+        )
+        .unwrap();
+        client
+            .receive_web(&input.packet(0, 0, &data).unwrap(), now)
+            .unwrap()
+    };
+    assert!(reply(&mut client, sent.request, 8, "peer", retry).is_empty());
+    assert!(reply(&mut client, sent.request, 9, "different", retry).is_empty());
+    assert_eq!(reply(&mut client, sent.request, 9, "peer", retry).len(), 1);
+    assert_eq!(
+        client.logical_offer(&resource).unwrap().1.source,
+        Some(track("peer"))
+    );
+    assert!(reply(&mut client, sent.request, 9, "peer", retry).is_empty());
+    let refresh = client.control_deadline().unwrap();
+    let latest = lookup(&mut client, refresh);
+    assert_ne!(latest.request, sent.request);
+    client.stage(resource.clone(), None).unwrap();
+    assert!(client.next_frame().unwrap().is_none());
+    assert!(client.poll_web(refresh).unwrap().is_none());
+    assert!(reply(&mut client, latest.request, 9, "peer", refresh).is_empty());
+    assert!(client.logical_offer(&resource).is_none());
+}
+
+#[test]
 fn web_publication_keeps_exact_binding_and_fences_delayed_ready() {
     use core::{
         num::{NonZeroU16, NonZeroU64},

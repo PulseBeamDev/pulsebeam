@@ -452,8 +452,14 @@ impl Association {
         events.commit(&mut self.events);
         self.future_events += usize::from(CHANNEL_NOTIFICATIONS);
         let channel = DataChannelId::from_value(stream.0);
-        if receive_budget.is_some() {
-            self.socket.set_receive_budget(stream, receive_budget);
+        if let Some(message_cap) = receive_budget {
+            // dcSCTP charges partial payload across all messages on the stream.
+            // Reordered fragments can belong to different legal RTP packets.
+            const PARTIAL_PACKET_BUDGET: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+            self.socket.set_receive_budget(
+                stream,
+                Some(message_cap.saturating_mul(PARTIAL_PACKET_BUDGET)),
+            );
         }
         self.pending_installations.insert(
             stream,

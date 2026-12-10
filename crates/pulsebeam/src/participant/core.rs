@@ -22,7 +22,6 @@ use crate::entity::{self, PublicationKey, TrackKind};
 use crate::id::ShardId;
 use crate::keys::TrackHandle;
 use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
-use crate::participant::data_fabric::{self, Lease as FabricDataLease};
 use crate::participant::downstream::SlotConfig;
 use crate::participant::effect::ParticipantEffect;
 use crate::participant::event::ParticipantSink;
@@ -309,7 +308,6 @@ pub struct Connection {
     /// frame reaches its fanout without hashing a room, a publisher or a
     /// topic — the identity it would otherwise have to reassemble on every
     /// packet.
-    fabric_data: HashMap<crate::media::ChannelId, FabricDataLease>,
     native_data: native_data::NativeData,
     native_execution: native_data::NativeExecution,
     native_preparation_budget: usize,
@@ -384,7 +382,6 @@ impl Connection {
             last_slow_poll: now,
             last_keyframe_request: HashMap::new(),
             pending_keyframe_requests: HashSet::new(),
-            fabric_data: HashMap::new(),
             native_data: native_data::NativeData::default(),
             native_execution: native_data::NativeExecution::default(),
             native_preparation_budget: NATIVE_PREPARATION_BUDGET,
@@ -397,7 +394,8 @@ impl Connection {
             .downstream
             .video
             .set_simulator_subscriber(cfg.participant_id);
-        if participant.negotiated.signaling_channel.is_some()
+        if (participant.negotiated.signaling_channel.is_some()
+            || participant.negotiated.web_resource_channel.is_some())
             && participant.native_handoff.is_none()
         {
             participant.disconnect(DisconnectReason::SignalingOutput);
@@ -1590,468 +1588,23 @@ impl Connection {
         self.transport.queue_fabric_rtp(leg, scope, source, packet)
     }
 
-    pub(crate) fn matches_network_repair(
-        &self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        child: crate::route::fabric::network_repair::RepairChild,
-        packet: &crate::route::fabric::local::OwnedPacket,
-    ) -> bool {
-        self.connection_id == child.receiver
-            && self
-                .reliable_subscriber_installation(installation)
-                .is_some_and(|lease| {
-                    lease.endpoint.source == child.route.source
-                        && lease.endpoint.branch == child.route.branch
-                })
-            && self
-                .fabric_data_output(installation)
-                .is_some_and(|output| output.matches_repair(packet, child.demand.request.fragment))
-    }
-
-    fn fabric_data_output(
-        &self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-    ) -> Option<&data_fabric::Output> {
-        match self.fabric_data.get(&installation.channel())? {
-            FabricDataLease::Output(output) if output.installation == installation => Some(output),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn write_fabric_data(
+    pub(crate) fn write_peer_rtp_data(
         &mut self,
         installation: pulsebeam_rtc::DataChannelInstallation,
         packet: pulsebeam_core::fabric::BorrowedPacket<'_>,
-        repair: Option<crate::route::fabric::local::RepairFragment>,
-    ) -> Result<(), data_fabric::WriteError> {
-        let Some(FabricDataLease::Output(output)) = self.fabric_data.get(&installation.channel())
-        else {
-            return Err(data_fabric::WriteError::Binding);
-        };
-        if output.installation != installation {
-            return Err(data_fabric::WriteError::Binding);
+    ) -> bool {
+        if !self.fabric_io_authorized() || !self.native_receivers.fabric_can_write(installation) {
+            return false;
         }
-        if !self.fabric_io_authorized()
-            || (self
-                .native_receivers
-                .channels
-                .contains_key(&installation.channel())
-                && !self.native_receivers.fabric_can_write(installation))
-        {
-            return Err(data_fabric::WriteError::Binding);
-        }
-        if let Some(writer) = self.peer_rtp_writer(installation) {
-            if repair.is_some() {
-                return Err(data_fabric::WriteError::Binding);
-            }
-            return self
-                .transport
+        self.peer_rtp_writer(installation).is_some_and(|writer| {
+            self.transport
                 .write_rtp_data(writer, packet.header(), packet.payload())
-                .map_err(data_fabric::WriteError::Sctp);
-        }
-        if repair.is_some()
-            && self
-                .reliable_subscriber_installation(installation)
-                .is_none()
-        {
-            return Err(data_fabric::WriteError::Binding);
-        }
-        output.write(&mut self.transport, packet, repair)
-    }
-
-    pub(crate) fn attach_fabric_data_output(&mut self, output: data_fabric::Output) -> bool {
-        if !self.can_stage_fabric_data(output.installation, false) {
-            return false;
-        }
-        self.fabric_data.insert(
-            output.installation.channel(),
-            FabricDataLease::Output(output),
-        );
-        true
-    }
-
-    fn can_stage_fabric_data(
-        &self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        publisher: bool,
-    ) -> bool {
-        let cid = installation.channel();
-        self.fabric_io_authorized()
-            && !self
-                .negotiated
-                .signaling_channel
-                .iter()
-                .chain(&self.negotiated.web_resource_channel)
-                .any(|channel| channel.designates(cid))
-            && (!self.owns_data_channel(cid)
-                || if publisher {
-                    self.native_data.staging_fabric_installation(installation)
-                } else {
-                    self.native_receivers
-                        .staging_fabric_installation(installation)
-                })
-            && !self.fabric_data.contains_key(&cid)
-            && (matches!(
-                self.transport.data_channel_installation(installation),
-                Some(pulsebeam_rtc::DataChannelInstallationState::Pending)
-            ) || self.transport.supports_fabric_data(installation))
-    }
-
-    pub(crate) fn attach_fabric_data_source(
-        &mut self,
-        source: FabricSourceHandle,
-        binding: data_fabric::InstalledBinding,
-    ) -> bool {
-        if !self.can_stage_fabric_data(binding.channel.association, true)
-            || self.fabric_data.values().any(
-                |entry| matches!(entry, FabricDataLease::Input(input) if input.source == source),
-            )
-        {
-            return false;
-        }
-        let Some(input) = data_fabric::Input::from_publisher(source, binding) else {
-            return false;
-        };
-        self.fabric_data
-            .insert(input.installation.channel(), FabricDataLease::Input(input));
-        true
-    }
-
-    pub(crate) fn fabric_data_source_authorized(&self, source: FabricSourceHandle) -> bool {
-        self.fabric_io_authorized()
-            && (self.direct_data_anchor(source).is_some()
-                || self.fabric_data_input_installation(source).is_some())
-    }
-
-    pub(crate) fn fabric_data_input_installation(
-        &self,
-        source: FabricSourceHandle,
-    ) -> Option<pulsebeam_rtc::DataChannelInstallation> {
-        if !self.fabric_io_authorized() {
-            return None;
-        }
-        self.fabric_data.values().find_map(|entry| match entry {
-            FabricDataLease::Input(input)
-                if input.source == source
-                    && self.transport.supports_fabric_data(input.installation) =>
-            {
-                Some(input.installation)
-            }
-            _ => None,
+                .is_ok()
         })
     }
 
-    fn retire_fabric_data(
-        &mut self,
-        cid: crate::media::ChannelId,
-        events: &mut impl ParticipantSink,
-    ) {
-        if let Some(entry) = self.fabric_data.remove(&cid) {
-            let _ = self
-                .transport
-                .cancel_data_channel_installation(entry.installation());
-            if let FabricDataLease::Input(input) = entry {
-                events.fence_fabric_source(input.source);
-            }
-        }
-    }
-
-    fn receive_fabric_data(
-        &mut self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        message: &DataMessage,
-        now: Instant,
-        events: &mut impl ParticipantSink,
-    ) -> bool {
-        let cid = installation.channel();
-        let Some(entry) = self.fabric_data.get(&cid) else {
-            return false;
-        };
-        if entry.installation() != installation {
-            return true;
-        }
-        if !self.fabric_io_authorized()
-            || !self.transport.supports_fabric_data(entry.installation())
-        {
-            self.retire_fabric_data(cid, events);
-            return true;
-        }
-        if self.native_data.channels.contains_key(&cid) && !self.native_data.can_write(cid) {
-            return true;
-        }
-        if let DataMessage::Binary(bytes) = message
-            && let Some(FabricDataLease::Input(input)) = self.fabric_data.get(&cid)
-        {
-            if input.reliable_endpoint.is_some() && !self.native_data.can_write(cid) {
-                return true;
-            }
-            match events.publish_fabric_data(input.source, input.installation, bytes, now) {
-                Ok(()) => (),
-                Err(data_fabric::Error::SourceConflict) => {
-                    self.retire_fabric_data(cid, events);
-                }
-                Err(_) => {}
-            }
-        }
-        true
-    }
-
-    pub(crate) fn reliable_publisher_lease(
-        &self,
-        source: FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-    ) -> Option<(u64, pulsebeam_proto::data_control::PublisherBinding)> {
-        let cid = installation.channel();
-        let &owned = self.native_data.channels.get(&cid)?;
-        let FabricDataLease::Input(input) = self.fabric_data.get(&cid)? else {
-            return None;
-        };
-        if input.source != source
-            || input.installation != installation
-            || !self.fabric_source_authorized(source)
-            || !self.native_data.can_write(cid)
-            || !self.transport.supports_fabric_data(installation)
-        {
-            return None;
-        }
-        Some((owned, input.reliable_endpoint?))
-    }
-
-    pub(crate) fn authorize_fabric_original_request(
-        &mut self,
-        source: FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-    ) -> Option<(u64, pulsebeam_proto::data_control::PublisherBinding)> {
-        self.observe_native_terminal();
-        self.reliable_publisher_lease(source, installation)
-    }
-
-    pub(crate) fn send_fabric_original_request(
-        &mut self,
-        owned: u64,
-        endpoint: pulsebeam_proto::data_control::PublisherBinding,
-        request: pulsebeam_proto::data_control::OriginalDemand,
-    ) {
-        use pulsebeam_proto::data_control::publisher_observation::Record;
-        if let Ok(control) =
-            data_fabric::publisher_observation(owned, endpoint, Record::RequestOriginal(request))
-        {
-            self.write_fabric_control(control);
-        }
-    }
-
-    fn receive_original_unavailable(
-        &mut self,
-        frame: pulsebeam_proto::state::OwnedDataControl,
-        now: Instant,
-        events: &mut impl ParticipantSink,
-    ) {
-        let Some(cid) = self.native_data.publication_channel(frame.owned) else {
-            return;
-        };
-        let Some(FabricDataLease::Input(input)) = self.fabric_data.get(&cid) else {
-            return;
-        };
-        let Some((owned, endpoint)) =
-            self.reliable_publisher_lease(input.source, input.installation)
-        else {
-            return;
-        };
-        if owned != frame.owned {
-            return;
-        }
-        let Some(demand) = data_fabric::decode_original_unavailable(endpoint, &frame.record) else {
-            return;
-        };
-        events.settle_fabric_original_unavailable(input.source, input.installation, demand, now);
-    }
-
-    pub(crate) fn acknowledge_fabric_admission(
-        &mut self,
-        source: FabricSourceHandle,
-        admission: data_fabric::ReliableAdmission,
-    ) -> bool {
-        self.observe_native_terminal();
-        let Some((owned, endpoint)) = self.reliable_publisher_lease(source, admission.installation)
-        else {
-            return false;
-        };
-        data_fabric::publisher_admission_observation(owned, endpoint, admission.unit.unit_seq)
-            .is_ok_and(|control| self.write_fabric_control(control))
-    }
-
-    pub(crate) fn write_fabric_delivery_report(
-        &mut self,
-        source: FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        report: crate::route::fabric::local::DeliveryReport,
-    ) -> crate::route::fabric::local::ExpectationWrite {
-        use crate::route::fabric::local::ExpectationWrite;
-        self.observe_native_terminal();
-        let Some((owned, endpoint)) = self.reliable_publisher_lease(source, installation) else {
-            return ExpectationWrite::Revoked;
-        };
-        let record = data_fabric::publisher_delivery_record(endpoint, report);
-        let Ok(control) = data_fabric::publisher_observation(owned, endpoint, record) else {
-            return ExpectationWrite::Revoked;
-        };
-        if self.write_fabric_control(control) {
-            ExpectationWrite::Queued
-        } else {
-            ExpectationWrite::Backpressured
-        }
-    }
-
-    pub(crate) fn write_fabric_expectation(
-        &mut self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        unit: crate::route::fabric::local::DataExpectation,
-        incarnation: std::num::NonZeroU64,
-    ) -> crate::route::fabric::local::ExpectationWrite {
-        use crate::route::fabric::local::ExpectationWrite;
-        use pulsebeam_proto::data_control::subscriber_observation::Record;
-
-        self.observe_native_terminal();
-        let Some(lease) = self
-            .reliable_subscriber_installation(installation)
-            .filter(|lease| lease.endpoint.branch == incarnation)
-        else {
-            return ExpectationWrite::Revoked;
-        };
-        if self.write_fabric_subscriber_control(lease, unit, Record::Expectation) {
-            ExpectationWrite::Queued
-        } else {
-            ExpectationWrite::Backpressured
-        }
-    }
-
-    pub(crate) fn write_fabric_receipt_ack(
-        &mut self,
-        lease: data_fabric::SubscriberLease,
-        unit: crate::route::fabric::local::DataExpectation,
-    ) -> bool {
-        self.observe_native_terminal();
-        self.reliable_subscriber_lease(lease.owned) == Some(lease)
-            && self.write_fabric_subscriber_control(
-                lease,
-                unit,
-                pulsebeam_proto::data_control::subscriber_observation::Record::ReceiptAck,
-            )
-    }
-
-    fn write_fabric_subscriber_control(
-        &mut self,
-        lease: data_fabric::SubscriberLease,
-        unit: crate::route::fabric::local::DataExpectation,
-        observation: impl FnOnce(
-            pulsebeam_proto::data_control::Expectation,
-        )
-            -> pulsebeam_proto::data_control::subscriber_observation::Record,
-    ) -> bool {
-        self.write_fabric_subscriber_observation(lease, observation(lease.expectation(unit)))
-    }
-
-    pub(crate) fn write_fabric_repair_outcome(
-        &mut self,
-        lease: data_fabric::SubscriberLease,
-        request: crate::route::fabric::local::RepairRequest,
-        status: pulsebeam_proto::data_control::RepairStatus,
-    ) -> bool {
-        self.observe_native_terminal();
-        self.reliable_subscriber_lease(lease.owned) == Some(lease)
-            && self
-                .write_fabric_subscriber_observation(lease, lease.repair_outcome(request, status))
-    }
-
-    fn write_fabric_subscriber_observation(
-        &mut self,
-        lease: data_fabric::SubscriberLease,
-        record: pulsebeam_proto::data_control::subscriber_observation::Record,
-    ) -> bool {
-        lease
-            .observation(record)
-            .is_ok_and(|control| self.write_fabric_control(control))
-    }
-
-    fn write_fabric_control(&mut self, control: pulsebeam_proto::state::NativeDataControl) -> bool {
-        let Some(cid) = self
-            .native_channel_id()
-            .filter(|_| self.native_handoff.is_some())
-        else {
-            return false;
-        };
-        if !self.fabric_io_authorized() || self.transport.signaling_pending() {
-            return false;
-        }
-        let Ok(bytes) = pulsebeam_proto::state::codec::encode_data_control(&control) else {
-            return false;
-        };
-        self.transport.write_channel(cid, true, &bytes)
-    }
-
-    fn receive_native_clock_control(
-        &mut self,
-        frame: pulsebeam_proto::state::NativeClockControl,
-        now: Instant,
-        events: &mut impl ParticipantSink,
-    ) {
-        use pulsebeam_proto::state::{
-            NativeClockControl,
-            codec::{ClockDirection, encode_clock_control},
-        };
-        if !self.fabric_io_authorized() || self.native_handoff.is_none() {
-            return;
-        }
-        let Some(control) = frame.exchange else {
-            return;
-        };
-        let Some(FabricDataLease::Input(input)) = self
-            .native_data
-            .publication_channel(control.owned)
-            .and_then(|cid| self.fabric_data.get(&cid))
-        else {
-            return;
-        };
-        if let Some(response) =
-            events.native_clock_control(input.source, input.installation, now, control)
-            && let Some(channel) = self.native_channel_id()
-            && !self.transport.signaling_pending()
-            && let Ok(bytes) = encode_clock_control(
-                &NativeClockControl {
-                    exchange: Some(response),
-                },
-                ClockDirection::ServerToClient,
-            )
-        {
-            let _ = self.transport.write_channel(channel, true, &bytes);
-        }
-    }
-
-    pub(crate) fn receive_fabric_control(
-        &mut self,
-        frame: pulsebeam_proto::state::NativeDataControl,
-        now: Instant,
-        events: &mut impl ParticipantSink,
-    ) {
-        use super::event::FabricSubscriberFeedback;
-        use pulsebeam_proto::state::native_data_control::Endpoint;
-        if !self.fabric_io_authorized() {
-            return;
-        }
-        let frame = match frame.endpoint {
-            Some(Endpoint::Subscriber(frame)) => frame,
-            Some(Endpoint::Publisher(frame)) => {
-                self.receive_original_unavailable(frame, now, events);
-                return;
-            }
-            None => return,
-        };
-        let Some(lease) = self.reliable_subscriber_lease(frame.owned) else {
-            return;
-        };
-        if let Some(feedback) = FabricSubscriberFeedback::decode(lease, &frame.record) {
-            events.observe_fabric_subscriber(feedback);
-        }
+    pub(crate) fn fabric_data_source_authorized(&self, source: FabricSourceHandle) -> bool {
+        self.fabric_io_authorized() && self.direct_data_anchor(source).is_some()
     }
 
     pub(crate) fn prepare_whip_rtp_ingress(
@@ -2453,12 +2006,6 @@ impl Connection {
                     }
                     return;
                 }
-                if let Some(entry) = self.fabric_data.get(&cid) {
-                    if !self.transport.supports_fabric_data(entry.installation()) {
-                        self.retire_fabric_data(cid, events);
-                    }
-                    return;
-                }
                 if self.owns_data_channel(cid) {
                     self.native_data_opened(cid, cfg, events);
                     return;
@@ -2478,14 +2025,6 @@ impl Connection {
                 self.evaluate_native_preparations(events);
             }
             Event::DataChannel(DataChannelEvent::InstallationFailed { installation }) => {
-                let cid = installation.channel();
-                if self
-                    .fabric_data
-                    .get(&cid)
-                    .is_some_and(|entry| entry.installation() == installation)
-                {
-                    self.retire_fabric_data(cid, events);
-                }
                 self.native_data_installation_failed(installation);
                 self.evaluate_native_preparations(events);
             }
@@ -2493,9 +2032,6 @@ impl Connection {
                 if Some(cid) == self.native_channel_id() || Some(cid) == self.web_resource_channel {
                     self.disconnect(DisconnectReason::SignalingClosed);
                     return;
-                }
-                if self.fabric_data.contains_key(&cid) {
-                    self.retire_fabric_data(cid, events);
                 }
                 if self.owns_data_channel(cid) {
                     self.native_data_closed(cid, events);
@@ -2521,13 +2057,11 @@ impl Connection {
                     }
                     return;
                 }
-                if self.receive_direct_data(installation, &message, events)
-                    || self.receive_fabric_data(installation, &message, now, events)
-                {
+                if self.receive_direct_data(installation, &message, events) {
                     return;
                 }
                 if Some(channel) == self.native_channel_id() {
-                    self.handle_native_signaling_message(now, message, events);
+                    self.handle_native_signaling_message(message);
                 }
             }
             _ => {
@@ -2536,29 +2070,11 @@ impl Connection {
         }
     }
 
-    fn handle_native_signaling_message(
-        &mut self,
-        now: Instant,
-        message: DataMessage,
-        events: &mut impl ParticipantSink,
-    ) {
+    fn handle_native_signaling_message(&mut self, message: DataMessage) {
         let DataMessage::Binary(bytes) = message else {
             self.disconnect(DisconnectReason::SignalingClosed);
             return;
         };
-        use pulsebeam_proto::state::codec::{ClockDirection, decode_clock_control_frame};
-        if let Some(control) = decode_clock_control_frame(&bytes, ClockDirection::ClientToServer) {
-            if let Ok(control) = control {
-                self.receive_native_clock_control(control, now, events);
-            }
-            return;
-        }
-        if let Some(control) = pulsebeam_proto::state::codec::decode_data_control_frame(&bytes) {
-            if let Ok(control) = control {
-                self.receive_fabric_control(control, now, events);
-            }
-            return;
-        }
         if let Some(handoff) = &self.native_handoff
             && !handoff.input(bytes)
         {
@@ -2874,7 +2390,6 @@ impl Connection {
         self.disconnect_reason = Some(reason);
         self.media_ingress.clear();
         self.fenced_fabric_sources.clear();
-        self.fabric_data.clear();
         self.stream_writer.discard();
         self.transport.disconnect();
     }

@@ -10,6 +10,7 @@ use pulsebeam_rtc_simulation::{
 use pulsebeam_testdata::{QualityAudioSource, quality_corpus_audio};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod control;
 mod receiver;
 
 const MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
@@ -287,29 +288,16 @@ async fn silence(
 }
 
 impl WirePeer {
-    async fn audio_state(
-        &mut self,
-        revision: u64,
-        execution: wire::ExecutionStatus,
-        expected: &wire::ResourceSpec,
-        activity: wire::MediaActivity,
-    ) -> anyhow::Result<wire::Track> {
+    async fn audio_state(&mut self, activity: wire::MediaActivity) -> anyhow::Result<wire::Track> {
         loop {
-            let value = self.confirmed(20, revision).await?;
-            anyhow::ensure!(value.rejection.is_none(), "audio rejected: {value:?}");
-            let Some(wire::confirmed_state::Value::Owned(live)) = value.value else {
-                anyhow::bail!("audio source absent")
+            let outcome = self.audio_result().await?;
+            let wire::control_result::Outcome::Live(live) = outcome else {
+                anyhow::bail!("expected live publication: {outcome:?}");
             };
-            anyhow::ensure!(
-                live.spec.as_ref() == Some(expected),
-                "accepted audio spec differs from prepared declaration"
-            );
-            anyhow::ensure!(
-                live.execution == execution as i32,
-                "unexpected audio execution"
-            );
+            let track = live.track.context("source descriptor")?;
+            anyhow::ensure!(track.publication_id == live.publication_id);
             if live.activity == Some(activity as i32) {
-                return live.track.context("source descriptor");
+                return Ok(track);
             }
         }
     }
@@ -353,7 +341,9 @@ impl WirePeer {
             .context("applied audio offer")?;
         let media = client::inspect(&offer.sdp)?
             .into_iter()
-            .find(|media| media.kind == client::Kind::Audio)
+            .find(|media| {
+                media.kind == client::Kind::Audio && media.direction == client::Direction::SendOnly
+            })
             .context("actual audio MID")?;
         let selected = media
             .codecs
@@ -424,15 +414,8 @@ impl WirePeer {
             .context("observed publication")?
             .clone();
         let spec = declaration(&binding)?;
-        self.desire(20, 20, Some(spec.clone()));
-        let id = self
-            .audio_state(
-                20,
-                wire::ExecutionStatus::Installed,
-                &spec,
-                wire::MediaActivity::Idle,
-            )
-            .await?;
+        self.audio_desire(20, 20, Some(&spec))?;
+        let id = self.audio_state(wire::MediaActivity::Idle).await?;
         anyhow::ensure!(
             id.track_id == "microphone"
                 && id.participant_id == participant
@@ -443,14 +426,7 @@ impl WirePeer {
         let mut native =
             receiver::NativeAudioReceiver::connect(self._host.clone(), server, &id).await?;
         anyhow::ensure!(
-            self.audio_state(
-                20,
-                wire::ExecutionStatus::Installed,
-                &spec,
-                wire::MediaActivity::Active
-            )
-            .await?
-                == id,
+            self.audio_state(wire::MediaActivity::Active).await? == id,
             "Native demand changed source"
         );
         assert_opus_gcm(&self.peer, &media.mid)?;
@@ -484,14 +460,7 @@ impl WirePeer {
         assert_decoded_opus(first)?;
         native.enabled(31, false).await?;
         anyhow::ensure!(
-            self.audio_state(
-                20,
-                wire::ExecutionStatus::Installed,
-                &spec,
-                wire::MediaActivity::Idle
-            )
-            .await?
-                == id,
+            self.audio_state(wire::MediaActivity::Idle).await? == id,
             "last Native receiver did not remove demand"
         );
         drain_in_flight(|| native.sink.try_next_frame().is_some()).await;
@@ -500,14 +469,7 @@ impl WirePeer {
             .context("Native demand-off receive window")?;
         native.enabled(32, true).await?;
         anyhow::ensure!(
-            self.audio_state(
-                20,
-                wire::ExecutionStatus::Installed,
-                &spec,
-                wire::MediaActivity::Active
-            )
-            .await?
-                == id,
+            self.audio_state(wire::MediaActivity::Active).await? == id,
             "Native receive resume changed source"
         );
 
@@ -530,6 +492,8 @@ impl WirePeer {
         .await?;
         let rtp_receiver = receive.receiver();
         let mut sink = rtp_receiver.attach_encoded_audio_sink()?;
+        let whep_mid = receive.mid().context("WHEP receive MID")?;
+        wait_sdp_dtls(&receiver, whep_mid.as_bytes()).await?;
         // The explicit WHEP binding selects an already-active source.
         push(&source, 20).await?;
         let mut frames = 0;
@@ -592,16 +556,9 @@ impl WirePeer {
 
         let mut disabled = spec.clone();
         disabled.settings.as_mut().unwrap().enabled = Some(false);
-        self.desire(20, 21, Some(disabled.clone()));
+        self.audio_desire(20, 21, Some(&disabled))?;
         anyhow::ensure!(
-            self.audio_state(
-                21,
-                wire::ExecutionStatus::Disabled,
-                &disabled,
-                wire::MediaActivity::Idle
-            )
-            .await?
-                == id,
+            self.audio_state(wire::MediaActivity::Idle).await? == id,
             "disable changed identity"
         );
         drain_in_flight(|| {
@@ -613,16 +570,9 @@ impl WirePeer {
         })
         .await
         .context("disabled source receive window")?;
-        self.desire(20, 22, Some(spec.clone()));
+        self.audio_desire(20, 22, Some(&spec))?;
         anyhow::ensure!(
-            self.audio_state(
-                22,
-                wire::ExecutionStatus::Installed,
-                &spec,
-                wire::MediaActivity::Active
-            )
-            .await?
-                == id,
+            self.audio_state(wire::MediaActivity::Active).await? == id,
             "resume changed identity"
         );
         push(&source, 10).await?;
@@ -631,11 +581,12 @@ impl WirePeer {
             "resumed source did not deliver"
         );
         native.frames(1)?;
-        self.desire(20, 23, None);
-        let absent = self.confirmed(20, 23).await?;
+        self.audio_desire(20, 23, None)?;
         anyhow::ensure!(
-            absent.rejection.is_none()
-                && matches!(absent.value, Some(wire::confirmed_state::Value::Absent(_))),
+            matches!(
+                self.audio_result().await?,
+                wire::control_result::Outcome::Retired(_)
+            ),
             "audio cutoff did not complete"
         );
         drain_in_flight(|| {
@@ -647,9 +598,11 @@ impl WirePeer {
         })
         .await
         .context("retired source receive window")?;
-        native.absent(34, wire::AbsenceReason::SourceEnded).await?;
-        native.peer.desire(30, 35, None);
-        native.absent(35, wire::AbsenceReason::Gone).await?;
+        native.absent().await?;
+        anyhow::ensure!(
+            legacy_enqueues() == before,
+            "Native Opus to WHEP used a compiled local route"
+        );
         native.peer.peer.close()?;
         receiver.close()?;
         Ok(())

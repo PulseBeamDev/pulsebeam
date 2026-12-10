@@ -951,20 +951,13 @@ fn begin_admission(
             generation,
             data_channels,
         }) => {
-            assert_eq!(data_channels.len(), 2);
-            assert_eq!(data_channels[1].label, "v1/sys/resource");
-            assert_eq!(data_channels[1].negotiated_id, Some(1));
-            assert!(!data_channels[1].ordered);
-            assert_eq!(
-                data_channels[1].reliability,
-                DataChannelReliability::MaxRetransmits(0)
-            );
-            assert_eq!(data_channels[0].label, "v1/sys/signaling");
-            assert_eq!(data_channels[0].negotiated_id, Some(0));
-            assert!(data_channels[0].ordered);
+            assert_eq!(data_channels.len(), 1);
+            assert_eq!(data_channels[0].label, "v1/sys/resource");
+            assert_eq!(data_channels[0].negotiated_id, Some(1));
+            assert!(!data_channels[0].ordered);
             assert_eq!(
                 data_channels[0].reliability,
-                DataChannelReliability::Reliable
+                DataChannelReliability::MaxRetransmits(0)
             );
             generation
         }
@@ -2505,9 +2498,8 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
             data_channels,
             ..
         }) => {
-            assert_eq!(data_channels.len(), 2);
-            assert_eq!(data_channels[0].negotiated_id, Some(0));
-            assert_eq!(data_channels[1].negotiated_id, Some(1));
+            assert_eq!(data_channels.len(), 1);
+            assert_eq!(data_channels[0].negotiated_id, Some(1));
             generation
         }
         effect => panic!("expected replacement offer, got {effect:?}"),

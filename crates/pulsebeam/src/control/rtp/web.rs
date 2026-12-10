@@ -73,6 +73,73 @@ pub(crate) fn resolve_media(
     })
 }
 
+pub(crate) fn resolve_bytes(
+    profile: &RtpProfile,
+    intent: &wire::ControlIntent,
+    attachment: Option<&wire::WebByteInstance>,
+    installed: Option<&wire::SctpDataV1Parameters>,
+) -> Result<wire::ResourceSpec, wire::FailureCode> {
+    use wire::{
+        FailureCode::InvalidConfiguration as Invalid, control_intent::Action,
+        resource_spec::Declaration,
+    };
+    let action = intent.action.as_ref().ok_or(Invalid)?;
+    let (direction, delivery, settings) = match action {
+        Action::Publication(value) => {
+            (Direction::ClientToEdge, value.data_delivery, value.settings)
+        }
+        Action::Subscription(value) => {
+            (Direction::EdgeToClient, value.data_delivery, value.settings)
+        }
+        Action::Retire(_) | Action::Selector(_) => return Err(Invalid),
+    };
+    if !profile.same_envelope(&RtpProfile::sctp_byte_record(profile.id, direction)) {
+        return Err(Invalid);
+    }
+    let delivery = delivery.ok_or(Invalid)?;
+    let mode = match wire::DataDelivery::try_from(delivery).map_err(|_| Invalid)? {
+        wire::DataDelivery::Latest => wire::DataV1Delivery::Latest,
+        wire::DataDelivery::Lossy => wire::DataV1Delivery::Unreliable,
+        wire::DataDelivery::Ordered => wire::DataV1Delivery::Reliable,
+        _ => return Err(Invalid),
+    };
+    let parameters = match (attachment, installed) {
+        (Some(instance), None) => wire::SctpDataV1Parameters {
+            stream_id: Some(instance.stream_id),
+            channel_incarnation: u64::from(instance.primary),
+            delivery: mode.into(),
+            packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
+            rtp_ssrc: instance.primary,
+        },
+        (None, Some(current)) if current.delivery == i32::from(mode) => *current,
+        _ => return Err(Invalid),
+    };
+    let binding = Some(wire::TrackBinding {
+        transport: Some(wire::track_binding::Transport::SctpDataV1(parameters)),
+    });
+    let declaration = match action {
+        Action::Publication(publication) => Declaration::Publication(wire::PublicationSpec {
+            track_id: publication.name.clone(),
+            kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
+                delivery,
+                binding,
+                capture_clock: None,
+            })),
+        }),
+        Action::Subscription(subscription) => Declaration::Subscription(wire::SubscriptionSpec {
+            publication_id: subscription.publication_id.clone(),
+            source_room: subscription.room.clone(),
+            kind: wire::TrackKind::Data.into(),
+            binding,
+        }),
+        Action::Retire(_) | Action::Selector(_) => return Err(Invalid),
+    };
+    Ok(wire::ResourceSpec {
+        settings,
+        declaration: Some(declaration),
+    })
+}
+
 pub(crate) fn bootstrap(
     connection: crate::entity::ConnectionId,
     templates: Vec<RtpTemplate>,
@@ -147,6 +214,13 @@ pub(crate) fn bootstrap(
         }
         profile.id = u32::try_from(profiles.len().saturating_add(1)).map_err(|_| InvalidProfile)?;
         profiles.push(profile);
+    }
+    for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
+        if profiles.len() == MAX_RTP_PROFILES {
+            return Err(InvalidProfile);
+        }
+        let id = u32::try_from(profiles.len().saturating_add(1)).map_err(|_| InvalidProfile)?;
+        profiles.push(RtpProfile::sctp_byte_record(id, direction));
     }
     let bootstrap = WebResourceBootstrap {
         generation,

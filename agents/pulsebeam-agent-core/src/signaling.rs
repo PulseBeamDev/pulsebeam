@@ -1,7 +1,5 @@
 use crate::MediaSlot;
 
-pub(crate) const SIGNALING_LABEL: &str = "v1/sys/signaling";
-
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SignalingError {
     #[error("signaling message is malformed")]

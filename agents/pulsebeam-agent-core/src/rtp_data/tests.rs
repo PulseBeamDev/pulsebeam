@@ -204,6 +204,21 @@ fn rtp_reorder_settles_one_gap_without_more_input_and_cannot_reopen_it() {
     let packets = fragments(stream, 100, 1, b"abcdef");
     let next_record = fragments(stream, 103, 2, b"xy");
     for push in [Receiver::push, push_typed] {
+        let mut repaired = receiver(stream);
+        push(&mut repaired, NOW, NOW, &packets[0]).unwrap();
+        assert!(decoded(&mut repaired, NOW).record.is_none());
+        assert_eq!(repaired.deadline(), None, "no observed hole yet");
+        push(&mut repaired, NOW, NOW, &packets[2]).unwrap();
+        assert_eq!(repaired.deadline(), Some(HOLD));
+        let before_expiry = HOLD - Duration::from_nanos(1);
+        push(&mut repaired, before_expiry, before_expiry, &packets[1]).unwrap();
+        assert!(decoded(&mut repaired, before_expiry).record.is_none());
+        assert_eq!(
+            decoded(&mut repaired, before_expiry).record.unwrap().bytes,
+            b"abcdef"
+        );
+        assert_eq!(repaired.deadline(), None);
+
         let mut rx = receiver(stream);
         push(&mut rx, NOW, NOW, &packets[0]).unwrap();
         assert!(decoded(&mut rx, NOW).record.is_none());
@@ -220,6 +235,32 @@ fn rtp_reorder_settles_one_gap_without_more_input_and_cannot_reopen_it() {
         assert!(matches!(rx.poll(HOLD).unwrap(), Step::Pending));
         push(&mut rx, HOLD, HOLD, &next_record[0]).unwrap();
         assert_eq!(decoded(&mut rx, HOLD).record.unwrap().bytes, b"xy");
+    }
+}
+
+#[test]
+fn contiguous_projected_sequence_cannot_hide_a_missing_fragment() {
+    let stream = ByteStream::new(15, 103, 24).unwrap();
+    let mut packets = fragments(stream, 100, 1, b"abcdef");
+    packets[2][2..4].copy_from_slice(&101_u16.to_be_bytes());
+    for push in [Receiver::push, push_typed] {
+        let mut rx = receiver(stream);
+        push(&mut rx, NOW, NOW, &packets[0]).unwrap();
+        assert!(decoded(&mut rx, NOW).record.is_none());
+        push(&mut rx, NOW, NOW, &packets[2]).unwrap();
+        assert_eq!(
+            decoded(&mut rx, NOW),
+            Assembly {
+                discontinuity: true,
+                record: None
+            }
+        );
+        assert_eq!(rx.deadline(), None);
+        let next = fragments(stream, 102, 2, b"");
+        push(&mut rx, NOW, NOW, &next[0]).unwrap();
+        let record = decoded(&mut rx, NOW).record.unwrap();
+        assert_eq!((record.sequence, record.timestamp), (2, 44));
+        assert!(record.bytes.is_empty());
     }
 }
 

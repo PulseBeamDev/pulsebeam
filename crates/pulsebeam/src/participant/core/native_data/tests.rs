@@ -74,11 +74,8 @@ impl NativeParticipant {
         bytes: &[u8],
         sink: &mut impl ParticipantSink,
     ) {
-        self.endpoint.handle_native_signaling_message(
-            Instant::now(),
-            DataMessage::Binary(bytes.to_vec().into()),
-            sink,
-        );
+        self.endpoint
+            .handle_native_signaling_message(DataMessage::Binary(bytes.to_vec().into()));
         self.pump(sink);
     }
 

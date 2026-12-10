@@ -1,10 +1,7 @@
 use std::{net::IpAddr, rc::Rc, time::Duration};
 
 use anyhow::Context;
-use pulsebeam_proto::{
-    data_endpoint::FABRIC_PACKET,
-    state::{self as wire, codec, validation},
-};
+use pulsebeam_proto::state::{self as wire, codec, validation};
 use pulsebeam_rtc_simulation::{
     DataChannel, DataChannelConfiguration, DataChannelEvent, DataChannelMessage,
     DataChannelMessageKind, DataChannelSendResult, DataChannelState, IceGatheringState,
@@ -21,6 +18,7 @@ use super::common::{
 
 mod audio;
 pub(super) mod av1;
+mod bytes;
 pub(in crate::tests) mod sdp;
 pub(super) mod spatial_vp9;
 
@@ -28,7 +26,7 @@ pub(in crate::tests) struct WirePeer {
     media: Option<pulsebeam_agent_core::client_sdp::Context>,
     peer: PeerConnection,
     control: DataChannel,
-    payload: [DataChannel; 3],
+    web_audio: Option<audio::control::WebAudio>,
     gathered: bool,
     initial_complete: bool,
     connection: String,
@@ -40,7 +38,9 @@ pub(in crate::tests) struct WirePeer {
 
 pub(in crate::tests) const DATA_ROOM: &str = "native-state-wire";
 
-enum VideoBootstrap<'a> {
+enum MediaBootstrap<'a> {
+    AudioResources,
+    Ownership,
     External {
         input: &'a pulsebeam_rtc_simulation::EncodedVideoInput,
         remap_payload_types: bool,
@@ -84,24 +84,6 @@ async fn bind_logical_video(
 }
 
 impl WirePeer {
-    async fn connect(
-        ip: IpAddr,
-        server: IpAddr,
-        subject: &str,
-        audio: bool,
-    ) -> anyhow::Result<(Self, String)> {
-        Self::connect_on(NativeHost::bind(ip)?, server, subject, audio).await
-    }
-
-    async fn connect_on(
-        host: NativeHost,
-        server: IpAddr,
-        subject: &str,
-        audio: bool,
-    ) -> anyhow::Result<(Self, String)> {
-        Self::connect_on_room(host, server, subject, audio, DATA_ROOM).await
-    }
-
     pub(super) async fn connect_owned(
         host: NativeHost,
         server: IpAddr,
@@ -122,7 +104,7 @@ impl WirePeer {
             subject,
             room,
             (false, receipt),
-            None,
+            Some(MediaBootstrap::Ownership),
             |_, _| Ok(()),
         )
         .await?;
@@ -133,11 +115,10 @@ impl WirePeer {
         &self.connection
     }
 
-    async fn connect_on_room(
+    async fn connect_web_audio(
         host: NativeHost,
         server: IpAddr,
         subject: &str,
-        audio: bool,
         room: &str,
     ) -> anyhow::Result<(Self, String)> {
         Self::connect_with_peer(
@@ -145,9 +126,17 @@ impl WirePeer {
             (server, 7070).into(),
             subject,
             room,
-            (audio, None),
-            None,
-            |_, _| Ok(()),
+            (true, None),
+            Some(MediaBootstrap::AudioResources),
+            |_, peer| {
+                use pulsebeam_rtc_simulation::{
+                    MediaType, RtpTransceiverDirectionValue, RtpTransceiverInit,
+                };
+                let mut init = RtpTransceiverInit::default();
+                init.set_direction(RtpTransceiverDirectionValue::Inactive);
+                peer.add_transceiver(MediaType::Audio, &init)?;
+                Ok(())
+            },
         )
         .await
     }
@@ -158,16 +147,16 @@ impl WirePeer {
         subject: &str,
         room: &str,
         (media, successor): (bool, Option<&[u8]>),
-        bootstrap: Option<VideoBootstrap<'_>>,
+        bootstrap: Option<MediaBootstrap<'_>>,
         prepare: impl FnOnce(&PeerConnectionFactory, &PeerConnection) -> anyhow::Result<()>,
     ) -> anyhow::Result<(Self, String)> {
         let (_runtime, lease) = host.runtime()?;
         let factory = host.raw_peer_factory(match &bootstrap {
-            Some(VideoBootstrap::External { input, .. }) => Some(input.encoder_factory()),
-            Some(VideoBootstrap::Stock | VideoBootstrap::Vp9Receiver) => {
+            Some(MediaBootstrap::External { input, .. }) => Some(input.encoder_factory()),
+            Some(MediaBootstrap::Stock | MediaBootstrap::Vp9Receiver) => {
                 Some(pulsebeam_rtc_simulation::VideoEncoderFactoryHandle::builtin()?)
             }
-            None => None,
+            Some(MediaBootstrap::AudioResources | MediaBootstrap::Ownership) | None => None,
         })?;
         let mut configuration: pulsebeam_rtc_simulation::RtcConfiguration = PeerConfiguration {
             always_negotiate_data_channels: true,
@@ -181,11 +170,12 @@ impl WirePeer {
         let mut dependencies = pulsebeam_rtc_simulation::PeerConnectionDependencies::default();
         if let Some(bootstrap) = &bootstrap {
             let trials = match bootstrap {
-                VideoBootstrap::Vp9Receiver => "WebRTC-DependencyDescriptorAdvertised/Enabled/",
-                VideoBootstrap::External { .. } => {
+                MediaBootstrap::AudioResources | MediaBootstrap::Ownership => "",
+                MediaBootstrap::Vp9Receiver => "WebRTC-DependencyDescriptorAdvertised/Enabled/",
+                MediaBootstrap::External { .. } => {
                     "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/"
                 }
-                VideoBootstrap::Stock => concat!(
+                MediaBootstrap::Stock => concat!(
                     "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/",
                     "WebRTC-DependencyDescriptorAdvertised/Enabled/",
                 ),
@@ -194,33 +184,37 @@ impl WirePeer {
                 dependencies.field_trials(pulsebeam_rtc_simulation::FieldTrials::parse(trials)?);
         }
         let peer = factory.create_peer_connection_with_dependencies(configuration, dependencies)?;
-        let control = peer.create_data_channel(
-            "v1/sys/signaling",
-            DataChannelConfiguration {
-                negotiated: true,
-                id: Some(0),
-                ..Default::default()
-            },
-        )?;
-        let channel = |id| {
+        let resource_control = matches!(
+            bootstrap,
+            Some(MediaBootstrap::AudioResources | MediaBootstrap::Ownership)
+        );
+        let control = if resource_control {
+            use pulsebeam_core::rtp_wire::resource::{SCTP_RESOURCE_CHANNEL, SCTP_RESOURCE_LABEL};
             peer.create_data_channel(
-                "",
+                SCTP_RESOURCE_LABEL,
                 DataChannelConfiguration {
                     negotiated: true,
-                    id: Some(id),
+                    id: Some(i32::from(SCTP_RESOURCE_CHANNEL)),
                     ordered: false,
                     max_retransmits: Some(0),
-                    protocol: b"pulsebeam.data.v1".to_vec(),
                     ..Default::default()
                 },
-            )
+            )?
+        } else {
+            peer.create_data_channel(
+                "v1/sys/signaling",
+                DataChannelConfiguration {
+                    negotiated: true,
+                    id: Some(0),
+                    ..Default::default()
+                },
+            )?
         };
-        let payload = [channel(1)?, channel(2)?, channel(3)?];
         let mut result = Self {
             media: None,
             peer,
             control,
-            payload,
+            web_audio: None,
             gathered: false,
             initial_complete: false,
             connection: String::new(),
@@ -236,7 +230,7 @@ impl WirePeer {
             .context("native offer")?;
         if matches!(
             bootstrap,
-            Some(VideoBootstrap::External {
+            Some(MediaBootstrap::External {
                 remap_payload_types: true,
                 ..
             })
@@ -358,6 +352,28 @@ impl WirePeer {
         while result.control.state() != DataChannelState::Open {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        match bootstrap {
+            Some(MediaBootstrap::AudioResources) => {
+                result.web_audio = Some(audio::control::WebAudio::new(serde_json::from_value(
+                    body["resources"].clone(),
+                )?));
+                return Ok((result, participant));
+            }
+            Some(MediaBootstrap::Ownership) => {
+                let ownership = result.current_ownership(successor.is_none()).await?;
+                anyhow::ensure!(
+                    ownership.authorization
+                        == Some(wire::Authorization {
+                            expires_at_unix_seconds: i64::try_from(expiry)?,
+                            revision: 1,
+                        }),
+                    "initial ownership grant"
+                );
+                result.successor_receipt = ownership.successor.map(|receipt| receipt.proof);
+                return Ok((result, participant));
+            }
+            _ => {}
+        }
         let mut grant = None;
         while !result.initial_complete {
             if let Some(batch) = result.batch()? {
@@ -387,6 +403,57 @@ impl WirePeer {
         Ok((result, participant))
     }
 
+    async fn current_ownership(
+        &self,
+        require_successor: bool,
+    ) -> anyhow::Result<wire::ControlOwnershipResult> {
+        use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+        use wire::datagram::{self, MAX_CONTROL_BYTES};
+
+        let request = datagram::encode_ownership_request(
+            &wire::ControlOwnershipRequest { request: 1 },
+            MAX_CONTROL_BYTES,
+        )
+        .map_err(|err| anyhow::anyhow!("ownership request: {err:?}"))?;
+        let client = SctpResourceRtp::new(ResourceSender::Client, MAX_CONTROL_BYTES).unwrap();
+        let edge = SctpResourceRtp::new(ResourceSender::Edge, MAX_CONTROL_BYTES).unwrap();
+        for sequence in 0..10 {
+            let packet = client
+                .packet(sequence, 0, &request)
+                .context("ownership RTP packet")?;
+            anyhow::ensure!(
+                self.control.send(DataChannelMessage::binary(packet))
+                    == DataChannelSendResult::Sent
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            while tokio::time::Instant::now() < deadline {
+                while let Some(event) = self.control.try_next_event() {
+                    let DataChannelEvent::Message(message) = event else {
+                        continue;
+                    };
+                    anyhow::ensure!(message.kind == DataChannelMessageKind::Binary);
+                    let payload = edge
+                        .payload(&message.bytes)
+                        .context("ownership result RTP")?;
+                    if let Ok(result) =
+                        datagram::decode_ownership_result(payload, MAX_CONTROL_BYTES)
+                    {
+                        anyhow::ensure!(result.closed.is_none(), "terminal ownership result");
+                        if result.request == 1
+                            && result.authorization.is_some()
+                            && (!require_successor || result.successor.is_some())
+                        {
+                            return Ok(result);
+                        }
+                    }
+                }
+                anyhow::ensure!(self.control.state() == DataChannelState::Open);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        anyhow::bail!("ownership result deadline")
+    }
+
     async fn logical_when(
         &mut self,
         revision: u64,
@@ -405,10 +472,6 @@ impl WirePeer {
                 return Ok(*state);
             }
         }
-    }
-
-    fn prepare_receiver(&self, source_revision: u64, revision: u64, channel: u32) {
-        self.report_prepared_receiver(source_revision, revision, payload_binding(channel));
     }
 
     fn report_prepared_receiver(
@@ -430,55 +493,6 @@ impl WirePeer {
                 )),
             }),
         });
-    }
-
-    async fn ended(&mut self, reference: u64, revision: u64) -> anyhow::Result<()> {
-        loop {
-            let value = self.confirmed(reference, revision).await?;
-            anyhow::ensure!(
-                value.rejection.is_none(),
-                "terminal receiver rejection: {value:?}"
-            );
-            if let Some(wire::confirmed_state::Value::Absent(absent)) = value.value {
-                anyhow::ensure!(
-                    absent.reason == wire::AbsenceReason::SourceEnded as i32,
-                    "wrong terminal cause"
-                );
-                return Ok(());
-            }
-        }
-    }
-
-    async fn payload(&self, channel: usize) -> anyhow::Result<Vec<u8>> {
-        loop {
-            while let Some(event) = self.payload[channel].try_next_event() {
-                if let DataChannelEvent::Message(message) = event {
-                    anyhow::ensure!(
-                        message.kind == DataChannelMessageKind::Binary,
-                        "non-binary payload"
-                    );
-                    return Ok(message.bytes.to_vec());
-                }
-            }
-            anyhow::ensure!(
-                self.payload[channel].state() != DataChannelState::Closed,
-                "payload channel closed"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    }
-
-    async fn closed(&self, channel: usize) {
-        while self.payload[channel].state() != DataChannelState::Closed {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    }
-
-    fn send_payload(&self, channel: usize, frame: Vec<u8>) {
-        assert_eq!(
-            self.payload[channel].send(DataChannelMessage::binary(frame)),
-            DataChannelSendResult::Sent
-        );
     }
 
     fn observe(&mut self, event: PeerConnectionEvent) {
@@ -621,300 +635,14 @@ impl WirePeer {
     }
 }
 
-fn payload_binding(channel: u32) -> wire::TrackBinding {
-    wire::TrackBinding {
-        transport: Some(wire::track_binding::Transport::SctpDataV1(
-            wire::SctpDataV1Parameters {
-                stream_id: Some(channel),
-                packet_format: FABRIC_PACKET,
-                channel_incarnation: u64::from(channel),
-                rtp_ssrc: 3,
-                delivery: wire::DataV1Delivery::Latest as i32,
-            },
-        )),
-    }
-}
-
-fn publication(channel: u32, enabled: bool) -> wire::ResourceSpec {
-    wire::ResourceSpec {
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(enabled),
-            receive: None,
-        }),
-        declaration: Some(wire::resource_spec::Declaration::Publication(
-            wire::PublicationSpec {
-                track_id: "camera-updates".into(),
-                kind: Some(wire::publication_spec::Kind::Data(wire::DataPublication {
-                    capture_clock: None,
-                    delivery: wire::DataDelivery::Latest as i32,
-                    binding: Some(payload_binding(channel)),
-                })),
-            },
-        )),
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Published {
-    track: wire::Track,
-    incarnation: u64,
-}
-
-fn live(value: wire::ConfirmedState, spec: &wire::ResourceSpec, participant: &str) -> Published {
-    assert!(value.rejection.is_none());
-    let Some(wire::confirmed_state::Value::Owned(live)) = value.value else {
-        panic!("expected admitted resource: {value:?}")
-    };
-    assert_eq!(live.spec.as_ref(), Some(spec));
-    assert_eq!(live.participant.unwrap().participant_id, participant);
-    assert_eq!(
-        live.execution,
-        if spec.settings.as_ref().unwrap().enabled == Some(true) {
-            wire::ExecutionStatus::Installed
-        } else {
-            wire::ExecutionStatus::Disabled
-        } as i32
-    );
-    let track = live.track.unwrap();
-    assert_eq!(track.participant_id, participant);
-    assert_eq!(track.track_id, "camera-updates");
-    assert_eq!(
-        track.kind,
-        Some(wire::track::Kind::Data(wire::DataTrack {
-            byte_record: false,
-            capture_clock: None,
-            delivery: wire::DataDelivery::Latest as i32,
-            record_dd: false,
-        }))
-    );
-    assert!(!track.publication_id.is_empty());
-    let incarnation = live
-        .data_v1_source
-        .expect("installed DATA source incarnation");
-    assert_ne!(incarnation, 0);
-    Published { track, incarnation }
-}
-
-fn subscription(source: &Published, enabled: bool) -> wire::ResourceSpec {
-    wire::ResourceSpec {
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(enabled),
-            receive: None,
-        }),
-        declaration: Some(wire::resource_spec::Declaration::LogicalSubscription(
-            wire::LogicalSubscriptionSpec {
-                source: Some(wire::LogicalSourceAddress {
-                    room: DATA_ROOM.into(),
-                    participant_id: source.track.participant_id.clone(),
-                    kind: wire::TrackKind::Data as i32,
-                    track_id: source.track.track_id.clone(),
-                }),
-            },
-        )),
-    }
-}
-
-fn payload_scope() -> pulsebeam_core::rtp_wire::BareRtp {
-    use pulsebeam_proto::data_endpoint::{SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES};
-    pulsebeam_core::rtp_wire::BareRtp::new(3, SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES)
-        .unwrap()
-}
-
-fn message(sequence: u16, payload: u8) -> Vec<u8> {
-    let scope = payload_scope();
-    let mut image = Vec::with_capacity(scope.wire_budget());
-    assert!(scope.write(sequence, 0, true, &[payload], &mut image));
-    image
-}
-
-fn assert_payload(wire: &[u8], sequence: u16, payload: u8) {
-    let packet = payload_scope().parse(wire).unwrap();
-    assert_eq!(
-        (packet.sequence(), packet.payload()),
-        (sequence, [payload].as_slice())
-    );
-}
-
-async fn install_receiver(
-    peer: &mut WirePeer,
-    source: &Published,
-    desired_revision: u64,
-    report_revision: u64,
-    channel: u32,
-) -> anyhow::Result<wire::LogicalSubscriptionState> {
-    let offer = peer
-        .logical_when(desired_revision, |state| {
-            state.source.as_ref() == Some(&source.track) && state.data_v1.is_some()
-        })
-        .await?;
-    assert_eq!(offer.data_v1.as_ref().unwrap().source, source.incarnation);
-    assert!(offer.execution.is_none());
-    peer.prepare_receiver(offer.source_revision, report_revision, channel);
-    let installed =
-        wire::logical_subscription_state::Execution::Installed(payload_binding(channel));
-    let settled = peer
-        .logical_when(desired_revision, |state| state.execution.is_some())
-        .await?;
-    assert_eq!(settled.source_revision, offer.source_revision);
-    assert_eq!(settled.execution, Some(installed));
-    Ok(settled)
-}
-
-#[derive(Debug)]
-enum PeerStep {
-    ReceiverConnected,
-    Source(Published),
-    Ready,
-    Delivered,
-    Retired,
-}
-
-async fn run_publisher(
-    ip: IpAddr,
-    server: IpAddr,
-    cross_shard: bool,
-    tx: tokio::sync::mpsc::Sender<PeerStep>,
-    mut rx: tokio::sync::mpsc::Receiver<PeerStep>,
-) -> anyhow::Result<()> {
-    // The DATA receiver reserves partition zero. The publisher's second
-    // partition must differ from the later audio listener's first partition.
-    anyhow::ensure!(matches!(rx.recv().await, Some(PeerStep::ReceiverConnected)));
-    let (mut peer, participant) = WirePeer::connect(ip, server, "publisher", true).await?;
-    let spec = publication(1, true);
-    peer.desire(1, 1, Some(spec.clone()));
-    let first = live(peer.confirmed(1, 1).await?, &spec, &participant);
-    peer.send_payload(0, message(0, 42));
-    let disabled = publication(1, false);
-    peer.desire(1, 2, Some(disabled.clone()));
-    assert_eq!(
-        live(peer.confirmed(1, 2).await?, &disabled, &participant),
-        first
-    );
-    peer.desire(1, 3, Some(spec.clone()));
-    assert_eq!(
-        live(peer.confirmed(1, 3).await?, &spec, &participant),
-        first
-    );
-    tx.send(PeerStep::Source(first.clone())).await?;
-    assert!(matches!(rx.recv().await, Some(PeerStep::Ready)));
-    peer.send_payload(0, message(1, 43));
-    assert!(matches!(rx.recv().await, Some(PeerStep::Ready)));
-    peer.send_payload(0, message(2, 44));
-    assert!(matches!(rx.recv().await, Some(PeerStep::Delivered)));
-    peer.desire(1, 4, None);
-    let removed = peer.confirmed(1, 4).await?;
-    assert!(removed.rejection.is_none());
-    assert!(
-        matches!(removed.value, Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason == wire::AbsenceReason::Removed as i32)
-    );
-    peer.desire(1, 5, None);
-    let gone = peer.confirmed(1, 5).await?;
-    assert!(gone.rejection.is_none());
-    assert!(
-        matches!(gone.value, Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason == wire::AbsenceReason::Gone as i32)
-    );
-    peer.closed(0).await;
-    tx.send(PeerStep::Retired).await?;
-    assert!(matches!(rx.recv().await, Some(PeerStep::Retired)));
-    let spec = publication(2, true);
-    peer.desire(6, 6, Some(spec.clone()));
-    let second = live(peer.confirmed(6, 6).await?, &spec, &participant);
-    assert_ne!(first.track.publication_id, second.track.publication_id);
-    assert_ne!(first.incarnation, second.incarnation);
-    tx.send(PeerStep::Source(second.clone())).await?;
-    assert!(matches!(rx.recv().await, Some(PeerStep::Ready)));
-    peer.send_payload(1, message(0, 46));
-    assert!(matches!(rx.recv().await, Some(PeerStep::Delivered)));
-    peer.payload[1].close()?;
-    peer.ended(6, 6).await?;
-    tx.send(PeerStep::Retired).await?;
-    assert!(matches!(rx.recv().await, Some(PeerStep::Retired)));
-    assert_eq!(peer.control.state(), DataChannelState::Open);
-    peer.prove_audio_publication(server, &participant, cross_shard)
-        .await
-        .context("real Native RTP source lifecycle")?;
-    peer.peer.close()?;
-    Ok(())
-}
-
-async fn run_receiver(
-    ip: IpAddr,
-    server: IpAddr,
-    tx: tokio::sync::mpsc::Sender<PeerStep>,
-    mut rx: tokio::sync::mpsc::Receiver<PeerStep>,
-) -> anyhow::Result<()> {
-    let (mut peer, _) = WirePeer::connect(ip, server, "receiver", false).await?;
-    tx.send(PeerStep::ReceiverConnected).await?;
-    let Some(PeerStep::Source(first)) = rx.recv().await else {
-        anyhow::bail!("first source not announced");
-    };
-    let spec = subscription(&first, true);
-    peer.desire(1, 1, Some(spec.clone()));
-    let first_binding = install_receiver(&mut peer, &first, 1, 2, 1).await?;
-    tx.send(PeerStep::Ready).await?;
-    assert_payload(&peer.payload(0).await?, 1, 43);
-
-    let disabled = subscription(&first, false);
-    peer.desire(1, 3, Some(disabled.clone()));
-    let state = peer
-        .logical_when(3, |state| {
-            state.source.is_none() && state.execution.is_none()
-        })
-        .await?;
-    assert_eq!(state.spec, Some(disabled));
-    peer.closed(0).await;
-
-    peer.desire(1, 4, Some(spec.clone()));
-    let resumed = install_receiver(&mut peer, &first, 4, 5, 2).await?;
-    assert_eq!(resumed.spec, Some(spec));
-    assert!(resumed.source_revision > first_binding.source_revision);
-    assert_ne!(
-        resumed.data_v1.as_ref().unwrap().branch,
-        first_binding.data_v1.unwrap().branch
-    );
-    tx.send(PeerStep::Ready).await?;
-    assert_payload(&peer.payload(1).await?, 2, 44);
-    tx.send(PeerStep::Delivered).await?;
-
-    peer.logical_when(4, |state| {
-        state.source.is_none() && state.execution.is_none()
-    })
-    .await?;
-    peer.closed(1).await;
-    assert!(matches!(rx.recv().await, Some(PeerStep::Retired)));
-    tx.send(PeerStep::Retired).await?;
-    let Some(PeerStep::Source(second)) = rx.recv().await else {
-        anyhow::bail!("replacement source not announced");
-    };
-    let replacement = install_receiver(&mut peer, &second, 4, 6, 3).await?;
-    assert!(replacement.source_revision > resumed.source_revision);
-    assert_ne!(
-        replacement.data_v1.unwrap().branch,
-        resumed.data_v1.unwrap().branch
-    );
-    tx.send(PeerStep::Ready).await?;
-    assert_payload(&peer.payload(2).await?, 0, 46);
-    tx.send(PeerStep::Delivered).await?;
-    peer.logical_when(4, |state| {
-        state.source.is_none() && state.execution.is_none()
-    })
-    .await?;
-    peer.closed(2).await;
-    assert!(matches!(rx.recv().await, Some(PeerStep::Retired)));
-    tx.send(PeerStep::Retired).await?;
-    assert_eq!(peer.control.state(), DataChannelState::Open);
-    peer.peer.close()?;
-    Ok(())
+#[test]
+fn native_opus_resource_lifetime() {
+    prove_native_opus_resource_lifetime(DEFAULT_SIM_SHARDS);
 }
 
 #[test]
-fn native_state_data_lifetimes_route_and_retire_exact_receivers() {
-    prove_native_state_data_lifetimes(DEFAULT_SIM_SHARDS);
-}
-
-#[test]
-fn native_state_data_lifetimes_route_and_retire_exact_receivers_same_shard() {
-    prove_native_state_data_lifetimes(1);
+fn native_opus_resource_lifetime_same_shard() {
+    prove_native_opus_resource_lifetime(1);
 }
 
 #[test]
@@ -925,7 +653,7 @@ fn plain_rtc_install_witness() -> anyhow::Result<()> {
     })
 }
 
-fn prove_native_state_data_lifetimes(shards: usize) {
+fn prove_native_opus_resource_lifetime(shards: usize) {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|seed| seed.parse().unwrap())
         .unwrap_or(1);
@@ -945,26 +673,26 @@ fn prove_native_state_data_lifetimes(shards: usize) {
             .await
             .map_err(Into::into)
     });
-    let (pub_tx, viewer_rx) = tokio::sync::mpsc::channel(1);
-    let (viewer_tx, pub_rx) = tokio::sync::mpsc::channel(1);
-    sim.client(subnet_ip(subnet, 2), async move {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            run_publisher(subnet_ip(subnet, 2), server, shards > 1, pub_tx, pub_rx),
-        )
+    let publisher = subnet_ip(subnet, 2);
+    sim.client(publisher, async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut peer, participant) = WirePeer::connect_web_audio(
+                NativeHost::bind(publisher)?,
+                server,
+                "publisher",
+                DATA_ROOM,
+            )
+            .await?;
+            peer.prove_audio_publication(server, &participant, shards > 1)
+                .await?;
+            anyhow::ensure!(peer.control.state() == DataChannelState::Open);
+            peer.peer.close()?;
+            anyhow::Ok(())
+        })
         .await
-        .context("native StateBatch publisher deadline")??;
-        Ok(())
-    });
-    sim.client(subnet_ip(subnet, 3), async move {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            run_receiver(subnet_ip(subnet, 3), server, viewer_tx, viewer_rx),
-        )
-        .await
-        .context("native StateBatch receiver deadline")??;
+        .context("Web Opus resource lifetime deadline")??;
         Ok(())
     });
     run_sim_or_timeout(&mut sim, Duration::from_secs(30))
-        .expect("native StateBatch/SCTP proof failed");
+        .expect("Web Opus resource lifetime proof");
 }

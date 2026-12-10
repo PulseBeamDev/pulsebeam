@@ -366,9 +366,8 @@ pub(crate) fn joining(topics: crate::TopicRegistrations) -> (Agent, Generation, 
     else {
         panic!("offer")
     };
-    assert_eq!(data_channels.len(), 2);
-    assert_eq!(data_channels[0].negotiated_id, Some(0));
-    assert_eq!(data_channels[1].negotiated_id, Some(1));
+    assert_eq!(data_channels.len(), 1);
+    assert_eq!(data_channels[0].negotiated_id, Some(1));
     let channel = ChannelId::new(400).unwrap();
     agent
         .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
