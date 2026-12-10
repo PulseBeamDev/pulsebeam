@@ -5,6 +5,7 @@ use alloc::{
     vec::Vec,
 };
 use core::time::Duration;
+use pulsebeam_core::rtp_wire::resource::{SCTP_RESOURCE_CHANNEL, SCTP_RESOURCE_LABEL};
 
 use crate::native_state::NativeState;
 use serde::{Deserialize, Serialize};
@@ -248,6 +249,7 @@ struct LegacySession {
     authorization_expires_at: Option<i64>,
     reliable_data_enabled: bool,
     signaling_channel: ChannelId,
+    web_resource_channel: Option<ChannelId>,
     data_preparations: BTreeMap<ChannelId, Result<crate::PreparedDataChannel, String>>,
     capabilities: crate::BootstrapCapabilities,
     media_preparation:
@@ -305,13 +307,17 @@ impl LegacySession {
             resource_uri,
             state,
             signaling_channel,
-            capabilities,
+            web_resource_channel: None,
             coordinates: BTreeMap::new(),
             bootstrap_slots: BTreeMap::new(),
             bootstrap_anchor: None,
             payloads: BTreeMap::new(),
             payload_resources: BTreeMap::new(),
-            next_stream: 1,
+            next_stream: if capabilities.web_resources.is_some() {
+                u32::from(SCTP_RESOURCE_CHANNEL).saturating_add(1)
+            } else {
+                1
+            },
             reusable_streams: BTreeSet::new(),
             media_leases: BTreeMap::new(),
             media_retirement: None,
@@ -325,6 +331,7 @@ impl LegacySession {
             reliable_data_enabled: false,
             data_preparations: BTreeMap::new(),
             media_preparation: None,
+            capabilities,
         }
     }
 }
@@ -371,6 +378,7 @@ struct NativeResponse {
     room_id: Option<String>,
     participant_id: String,
     answer: String,
+    resources: Option<pulsebeam_proto::native_lite::WebResourceBootstrap>,
 }
 
 struct Attempt {
@@ -1989,12 +1997,20 @@ impl Agent {
             self.update_attempt_state();
             return;
         }
-        let data_channels = vec![DataChannelSpec {
-            label: signaling::SIGNALING_LABEL.to_string(),
-            ordered: true,
-            reliability: DataChannelReliability::Reliable,
-            negotiated_id: Some(0),
-        }];
+        let data_channels = vec![
+            DataChannelSpec {
+                label: signaling::SIGNALING_LABEL.to_string(),
+                ordered: true,
+                reliability: DataChannelReliability::Reliable,
+                negotiated_id: Some(0),
+            },
+            DataChannelSpec {
+                label: SCTP_RESOURCE_LABEL.to_string(),
+                ordered: false,
+                reliability: DataChannelReliability::MaxRetransmits(0),
+                negotiated_id: Some(SCTP_RESOURCE_CHANNEL),
+            },
+        ];
         self.effects.push_back(Effect::Rtc(RtcEffect::CreateOffer {
             generation,
             data_channels,
@@ -2646,6 +2662,24 @@ impl Agent {
             );
             return Ok(());
         }
+        let has_web_channel = self
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.resources.as_ref())
+            .is_some_and(|resources| {
+                resources
+                    .data_channels
+                    .iter()
+                    .any(|binding| binding.label == SCTP_RESOURCE_LABEL)
+            });
+        if candidate.capabilities.web_resources.is_some() != has_web_channel {
+            self.emit_untracked_delete(candidate.resource_uri, candidate.credential.token);
+            self.fail_uncertain_admission(
+                credential_revision,
+                Failure::protocol("native resource bootstrap does not match the local channel"),
+            );
+            return Ok(());
+        }
         let capabilities = candidate.capabilities.clone();
         self.accept_create();
         if let Some(attempt) = self.attempt.as_mut() {
@@ -2711,6 +2745,13 @@ impl Agent {
                 .flatten()
             })
             .chain(receipt)
+            .chain(
+                self.active
+                    .as_ref()
+                    .and_then(Session::legacy)
+                    .filter(|session| !session.signaling_terminal)
+                    .and_then(|session| session.state.web_deadline()),
+            )
             .min();
         if self.data_expiry.map(|(_, deadline)| deadline) == due {
             return;
@@ -2756,6 +2797,15 @@ impl Agent {
                     }
                     for channel in rtp_due {
                         self.progress_rtp_receiver(channel, None);
+                    }
+                    if self
+                        .active
+                        .as_ref()
+                        .and_then(Session::legacy)
+                        .and_then(|session| session.state.web_deadline())
+                        .is_some_and(|ready| ready <= self.data_now)
+                    {
+                        self.request_reconciliation();
                     }
                     if self.pending_signal.is_none()
                         && self
@@ -2972,6 +3022,7 @@ impl Agent {
                         .and_then(Session::legacy)
                         .is_some_and(|active| {
                             active.signaling_channel == channel
+                                || active.web_resource_channel == Some(channel)
                                 || active.payloads.contains_key(&channel)
                         })
                 {
@@ -2989,7 +3040,8 @@ impl Agent {
                         .and_then(Session::legacy)
                         .is_some_and(|active| {
                             active.generation == generation
-                                && active.signaling_channel == channel
+                                && (active.signaling_channel == channel
+                                    || active.web_resource_channel == Some(channel))
                                 && !active.signaling_terminal
                         });
                 if let Some(attempt) = self
@@ -3105,6 +3157,12 @@ impl Agent {
                     active.generation.get(),
                     generation.get(),
                 ) {
+                    return Ok(());
+                }
+                if active.web_resource_channel == Some(channel) {
+                    let changes = active.state.receive_web(&payload, self.data_now)?;
+                    self.apply_native_changes(changes)?;
+                    self.schedule_data_expiry();
                     return Ok(());
                 }
                 if active.signaling_channel != channel {
@@ -3236,7 +3294,7 @@ impl Agent {
             .into_iter()
             .map(|binding| (binding.slot.clone(), Some(binding)))
             .collect();
-        let state = NativeState::new(
+        let mut state = NativeState::new(
             native::STATE_MEMORY_BYTES,
             candidate
                 .room_id
@@ -3246,6 +3304,9 @@ impl Agent {
                     room_id: room_id.clone(),
                 }),
         )?;
+        if let Some(bootstrap) = &candidate.capabilities.web_resources {
+            state.enable_web(attempt.generation.get(), bootstrap.clone(), self.data_now)?;
+        }
         let reliable_data_enabled = candidate
             .capabilities
             .data_delivery
@@ -3263,6 +3324,10 @@ impl Agent {
             candidate.capabilities,
             candidate.resource_uri,
         );
+        session.web_resource_channel = resources
+            .data_channels
+            .iter()
+            .find_map(|binding| (binding.label == SCTP_RESOURCE_LABEL).then_some(binding.channel));
         session.create_receipts = Some(admission.accepted_receipts());
         session.coordinates = coordinates;
         session.bootstrap_slots = bootstrap_slots;
@@ -3699,6 +3764,15 @@ impl Agent {
         if !self.selectors.contains_match(owner, source, &active.state) {
             return None;
         }
+        if active.web_resource_channel.is_some() && source.kind == SelectorTrackKind::Audio {
+            let address = source.address();
+            let selector = crate::TrackSelector {
+                room: address.room,
+                participant_id: address.participant_id,
+                track_id: address.track_id,
+            };
+            return self.audio_observation_target(&selector);
+        }
         let kind = match source.kind {
             SelectorTrackKind::Audio => pulsebeam_proto::state::TrackKind::Audio,
             SelectorTrackKind::Video => pulsebeam_proto::state::TrackKind::Video,
@@ -3783,11 +3857,29 @@ impl Agent {
                 self.notifications.push_back(Notification::SnapshotChanged);
             }
         }
+        if let Some(channel) = active.web_resource_channel {
+            match active.state.poll_web(self.data_now) {
+                Ok(Some(payload)) => self.effects.push_back(signal_effect(
+                    false,
+                    self.ids.operation(),
+                    active.generation,
+                    channel,
+                    payload,
+                )),
+                Ok(None) => {}
+                Err(error) => {
+                    self.fail_terminal(Failure::protocol(error.to_string()));
+                    return;
+                }
+            }
+        }
         if self.signal_retry.is_some() {
+            self.schedule_data_expiry();
             return;
         }
         if let Some(pending) = self.pending_signal.as_mut() {
             if !pending.retrying {
+                self.schedule_data_expiry();
                 return;
             }
             pending.operation = self.ids.operation();
@@ -3799,6 +3891,7 @@ impl Agent {
                 pending.channel,
                 pending.payload.clone(),
             ));
+            self.schedule_data_expiry();
             return;
         }
         let (payload, retryable) = match active.state.next_frame() {
@@ -3820,7 +3913,10 @@ impl Agent {
                     );
                     return;
                 }
-                None => return,
+                None => {
+                    self.schedule_data_expiry();
+                    return;
+                }
             },
             Err(error) => {
                 self.fail_terminal(Failure::protocol(error.to_string()));
@@ -3829,6 +3925,7 @@ impl Agent {
         };
         let (generation, channel) = (active.generation, active.signaling_channel);
         self.send_native_signal(generation, channel, payload, retryable);
+        self.schedule_data_expiry();
     }
 
     fn send_native_signal(
@@ -4239,11 +4336,15 @@ fn validate_offer(
             "negotiated media coordinates do not match the SDP offer",
         ));
     }
-    let expected_labels = BTreeSet::new();
     let mut actual_labels = BTreeSet::new();
     let mut channels = BTreeSet::new();
     let _ = channels.insert(resources.signaling_channel);
     for binding in &resources.data_channels {
+        if binding.label != SCTP_RESOURCE_LABEL {
+            return Err(AgentError::InvalidOffer(
+                "unexpected bootstrap data channel",
+            ));
+        }
         if !actual_labels.insert(binding.label.clone()) {
             return Err(AgentError::InvalidOffer(
                 "data channel label is mapped more than once",
@@ -4254,11 +4355,6 @@ fn validate_offer(
                 "data channel is mapped more than once",
             ));
         }
-    }
-    if actual_labels != expected_labels {
-        return Err(AgentError::InvalidOffer(
-            "data channel mapping does not match topic registrations",
-        ));
     }
     Ok(())
 }
@@ -4348,6 +4444,11 @@ fn parse_create_response(
     pulsebeam_proto::state::validation::validate_capabilities(&body.rtp_capabilities)
         .map_err(|_| "create response contains invalid RTP capabilities".to_string())?;
     let data_delivery = supported_data_delivery(&body.data_delivery)?;
+    if let Some(resources) = &body.resources {
+        resources
+            .applied_profiles()
+            .map_err(|_| "create response contains invalid resource profiles".to_string())?;
+    }
     validate_answer(&body.answer)?;
     if let Some(room) = body.room_id.as_deref() {
         crate::validate_room_name(room)
@@ -4362,6 +4463,7 @@ fn parse_create_response(
             capabilities: crate::BootstrapCapabilities {
                 rtp: body.rtp_capabilities,
                 data_delivery,
+                web_resources: body.resources,
             },
             resource_uri,
             room_id: body.room_id,

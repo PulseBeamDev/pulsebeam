@@ -114,12 +114,15 @@ impl Readiness {
 
 pub(crate) struct ControllerHandoff {
     input: mailbox::Receiver<Vec<u8>>,
+    datagrams: mailbox::Receiver<Vec<u8>>,
     facts: mailbox::Receiver<Fact>,
     opened: mailbox::Receiver<Opened>,
     progress: mailbox::Receiver<SignalingProgress>,
     commands: mailbox::Sender<ExecutionCommand>,
     output: mailbox::Sender<SignalingOutput>,
+    datagram_output: mailbox::Sender<Vec<u8>>,
     next_input: Option<Vec<u8>>,
+    next_datagram: Option<Vec<u8>>,
     next_fact: Option<Fact>,
     next_opened: Option<Opened>,
     next_progress: Option<SignalingProgress>,
@@ -128,11 +131,13 @@ pub(crate) struct ControllerHandoff {
 
 pub(crate) struct EndpointHandoff {
     input: mailbox::Sender<Vec<u8>>,
+    datagrams: mailbox::Sender<Vec<u8>>,
     facts: mailbox::Sender<Fact>,
     opened: mailbox::Sender<Opened>,
     progress: mailbox::Sender<SignalingProgress>,
     commands: mailbox::Receiver<ExecutionCommand>,
     output: mailbox::Receiver<SignalingOutput>,
+    datagram_output: mailbox::Receiver<Vec<u8>>,
     first_opened: Option<ChannelId>,
     next_command: Option<ExecutionCommand>,
     signal: Signal,
@@ -142,13 +147,16 @@ pub(crate) fn pair(
     connection: ConnectionId,
     readiness: mailbox::Sender<ConnectionId>,
 ) -> (ControllerHandoff, EndpointHandoff) {
-    let (input_tx, input_rx) = mailbox::bounded(const { NonZeroUsize::new(INPUT_FRAMES).unwrap() });
+    let capacity = const { NonZeroUsize::new(INPUT_FRAMES).unwrap() };
+    let (input_tx, input_rx) = mailbox::bounded(capacity);
+    let (datagram_tx, datagram_rx) = mailbox::bounded(capacity);
     let (facts_tx, facts_rx) = mailbox::bounded(const { NonZeroUsize::new(FACTS).unwrap() });
     let (opened_tx, opened_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let (progress_tx, progress_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let (commands_tx, commands_rx) =
         mailbox::bounded(const { NonZeroUsize::new(COMMANDS).unwrap() });
     let (output_tx, output_rx) = mailbox::bounded(NonZeroUsize::MIN);
+    let (datagram_output_tx, datagram_output_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let signal = Signal::new(Readiness {
         state: 0.into(),
         connection,
@@ -156,12 +164,15 @@ pub(crate) fn pair(
     });
     let controller = ControllerHandoff {
         input: input_rx,
+        datagrams: datagram_rx,
         facts: facts_rx,
         opened: opened_rx,
         progress: progress_rx,
         commands: commands_tx,
         output: output_tx,
+        datagram_output: datagram_output_tx,
         next_input: None,
+        next_datagram: None,
         next_fact: None,
         next_opened: None,
         next_progress: None,
@@ -169,11 +180,13 @@ pub(crate) fn pair(
     };
     let endpoint = EndpointHandoff {
         input: input_tx,
+        datagrams: datagram_tx,
         facts: facts_tx,
         opened: opened_tx,
         progress: progress_tx,
         commands: commands_rx,
         output: output_rx,
+        datagram_output: datagram_output_rx,
         first_opened: None,
         next_command: None,
         signal,
@@ -205,6 +218,12 @@ impl ControllerHandoff {
         self.next_input
             .take()
             .or_else(|| self.input.try_recv().ok())
+    }
+
+    pub(crate) fn datagram(&mut self) -> Option<Vec<u8>> {
+        self.next_datagram
+            .take()
+            .or_else(|| self.datagrams.try_recv().ok())
     }
 
     pub(crate) fn fact(&mut self) -> Option<Fact> {
@@ -253,6 +272,13 @@ impl ControllerHandoff {
         })
     }
 
+    pub(crate) fn output_datagram(&self, bytes: Vec<u8>) -> bool {
+        !self.failed()
+            && !bytes.is_empty()
+            && bytes.len() <= pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
+            && self.datagram_output.try_send(bytes).is_ok()
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.signal.failed()
     }
@@ -268,10 +294,11 @@ impl ControllerHandoff {
         self.next_progress = self.progress();
         self.next_fact = self.fact();
         self.next_input = self.input();
+        self.next_datagram = self.datagram();
         if self.next_opened.is_some()
             || self.next_progress.is_some()
             || self.next_fact.is_some()
-            || (input_ready && self.next_input.is_some())
+            || (input_ready && (self.next_input.is_some() || self.next_datagram.is_some()))
         {
             self.signal.notify()
         } else {
@@ -330,7 +357,7 @@ impl EndpointHandoff {
     pub(crate) fn input_datagram(&self, bytes: &[u8]) -> bool {
         if !bytes.is_empty()
             && bytes.len() <= pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
-            && self.input.try_send(bytes.to_vec()).is_ok()
+            && self.datagrams.try_send(bytes.to_vec()).is_ok()
         {
             return self.signal.notify();
         }
@@ -392,6 +419,13 @@ impl EndpointHandoff {
             return None;
         }
         self.output.try_recv().ok()
+    }
+
+    pub(crate) fn output_datagram(&mut self) -> Option<Vec<u8>> {
+        if self.failed() {
+            return None;
+        }
+        self.datagram_output.try_recv().ok()
     }
 
     pub(crate) fn failed(&self) -> bool {

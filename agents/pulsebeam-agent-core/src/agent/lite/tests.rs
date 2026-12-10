@@ -296,6 +296,7 @@ fn settings_wait_for_exact_live_binding_and_revocation_fences_it() {
         wire::control_result::Outcome::Live(wire::ControlLive {
             publication_id: "pub_voice".into(),
             binding_id: 17,
+            ..Default::default()
         }),
     );
     assert!(control.receive(1, &live, NOW).is_some());

@@ -52,6 +52,7 @@ pub use session::{
     DataChannelConfigError, DataChannelPriority, DataMessage, DataReliability, InboundMediaInfo,
     LocalCandidate, LocalIceCredentials, MediaDirection, MediaKind, MediaPayloadBitrate,
     MediaSectionKind, OfferedMediaSection, PacketFeedbackKind, PlayoutDelay, PlayoutDelayError,
-    RtpExtensionInfo, SdpAnswer, SdpOffer, SenderInfo, SessionInfo, UnknownExtensionPolicy,
+    RtpExtensionInfo, RtpTemplate, SdpAnswer, SdpOffer, SenderInfo, SessionInfo,
+    UnknownExtensionPolicy,
 };
 pub use time::ConnectionEntropy;

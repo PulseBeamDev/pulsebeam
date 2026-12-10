@@ -84,7 +84,65 @@ fn web_template_uses_only_the_applied_rtp_envelope() {
     assert!(selected.validate().is_err()); // not a Lite template
     applied.mid = "different".into();
     applied.encodings.clear();
-    assert_eq!(profile(&applied), Ok(selected));
+    assert_eq!(profile(&applied), Ok(selected.clone()));
+
+    let selected = RtpProfile {
+        header_extensions: vec![RtpHeaderExtensionParameters {
+            id: 3,
+            uri: MID_URI.into(),
+        }],
+        ..selected
+    };
+    let mut instance = crate::state::WebRtpInstance {
+        mid: "cold".into(),
+        cname: "physical".into(),
+        encodings: vec![crate::state::web_rtp_instance::Encoding {
+            primary: 41,
+            repair: Some(42),
+            rid: None,
+            scalability_mode: None,
+        }],
+    };
+    let attached = selected.attach_web_media(&instance).unwrap();
+    assert_eq!(attached.mid, "cold");
+    assert_eq!(attached.encodings[0].rtx_ssrc, Some(42));
+    assert_eq!(attached.rtcp.as_ref().unwrap().cname, "physical");
+    assert_eq!(profile(&attached), Ok(selected.clone()));
+    assert_eq!(
+        crate::state::WebRtpInstance::try_from(&attached),
+        Ok(instance.clone())
+    );
+    let mut browser = WebResourceBootstrap {
+        generation: 1_u64.try_into().unwrap(),
+        media_packet_bytes: 1216_u16.try_into().unwrap(),
+        profiles: vec![RtpProfile {
+            payload_type: 45,
+            rtx_payload_type: Some(46),
+            ..selected.clone()
+        }],
+    };
+    assert!(browser.applied_profiles().is_ok());
+    let prepared = browser.profiles[0].attach_web_media(&instance).unwrap();
+    assert_eq!(
+        browser.select_media(Direction::ClientToEdge, &prepared),
+        Ok(&browser.profiles[0])
+    );
+    assert!(
+        browser
+            .select_media(Direction::EdgeToClient, &prepared)
+            .is_err()
+    );
+    browser.profiles[0].rtx_payload_type = Some(64);
+    assert!(browser.applied_profiles().is_err());
+    assert!(
+        browser
+            .select_media(Direction::ClientToEdge, &prepared)
+            .is_err()
+    );
+    for repair in [None, Some(0), Some(41)] {
+        instance.encodings[0].repair = repair;
+        assert!(selected.attach_web_media(&instance).is_err());
+    }
 }
 
 #[test]

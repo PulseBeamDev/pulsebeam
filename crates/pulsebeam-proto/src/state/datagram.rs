@@ -24,6 +24,14 @@ use super::{
 };
 
 pub const MAX_CONTROL_BYTES: usize = 1024;
+
+// Until the ordered owner is removed, its references and Web datagram
+// resource keys must never alias in the shared execution table.
+pub const WEB_RESOURCE_KEY_BIT: u64 = 1 << 63;
+
+pub fn is_web_resource_key(key: u64) -> bool {
+    key > WEB_RESOURCE_KEY_BIT
+}
 pub const MAX_CATALOG_ROWS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,6 +123,40 @@ pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
         })
 }
 
+impl TryFrom<&super::RtpParameters> for WebRtpInstance {
+    type Error = Error;
+
+    fn try_from(parameters: &super::RtpParameters) -> Result<Self, Self::Error> {
+        if !(1..=3).contains(&parameters.encodings.len()) {
+            return Err(Error::Structure);
+        }
+        let instance = Self {
+            mid: parameters.mid.clone(),
+            cname: parameters
+                .rtcp
+                .as_ref()
+                .ok_or(Error::Structure)?
+                .cname
+                .clone(),
+            encodings: parameters
+                .encodings
+                .iter()
+                .map(|encoding| {
+                    Ok(super::web_rtp_instance::Encoding {
+                        primary: encoding.ssrc.ok_or(Error::Structure)?,
+                        repair: encoding.rtx_ssrc,
+                        rid: (!encoding.rid.is_empty()).then(|| encoding.rid.clone()),
+                        scalability_mode: encoding.scalability_mode.clone(),
+                    })
+                })
+                .collect::<Result<_, Error>>()?,
+        };
+        valid_web_instance(&instance)
+            .then_some(instance)
+            .ok_or(Error::Structure)
+    }
+}
+
 fn valid_web_instance(instance: &WebRtpInstance) -> bool {
     is_application_name(&instance.mid)
         && valid_cname(&instance.cname)
@@ -134,6 +176,10 @@ fn valid_web_instance(instance: &WebRtpInstance) -> bool {
                         .map_or(instance.encodings.len() == 1, |rid| {
                             rid.len() <= 16 && is_application_name(rid)
                         })
+                    && encoding
+                        .scalability_mode
+                        .as_deref()
+                        .is_none_or(|mode| super::RtpScalabilityMode::try_from(mode).is_ok())
                     && instance.encodings.iter().take(index).all(|previous| {
                         encoding.primary != previous.primary
                             && Some(encoding.primary) != previous.repair
@@ -328,7 +374,18 @@ fn valid_result(result: &ControlResult) -> bool {
         && result.version != 0
         && match &result.outcome {
             Some(Outcome::Live(live)) => {
-                valid_publication_id(&live.publication_id) && live.binding_id != 0
+                valid_publication_id(&live.publication_id)
+                    && live.binding_id != 0
+                    && live.track.as_ref().is_none_or(|track| {
+                        track.publication_id == live.publication_id && validate_track(track).is_ok()
+                    })
+                    && live.activity.is_none_or(|activity| {
+                        live.track.is_some()
+                            && matches!(
+                                super::MediaActivity::try_from(activity),
+                                Ok(super::MediaActivity::Active | super::MediaActivity::Idle)
+                            )
+                    })
             }
             Some(Outcome::Retired(_)) => true,
             Some(Outcome::Failure(failure) | Outcome::Gone(failure)) => valid_failure(failure),
@@ -438,6 +495,7 @@ mod tests {
             primary,
             repair: Some(repair),
             rid: Some(rid.into()),
+            scalability_mode: Some("L1T1".into()),
         };
         let web = WebRtpInstance {
             mid: "cold".into(),
@@ -530,6 +588,7 @@ mod tests {
         let live = Outcome::Live(ControlLive {
             publication_id: "id".into(),
             binding_id: 11,
+            ..Default::default()
         });
         let denied = Failure {
             code: FailureCode::PermissionDenied.into(),
@@ -699,18 +758,21 @@ mod tests {
                 r.outcome = Some(Outcome::Live(ControlLive {
                     publication_id: "".into(),
                     binding_id: 11,
+                    ..Default::default()
                 }));
             },
             |r| {
                 r.outcome = Some(Outcome::Live(ControlLive {
                     publication_id: "x".repeat(129),
                     binding_id: 11,
+                    ..Default::default()
                 }));
             },
             |r| {
                 r.outcome = Some(Outcome::Live(ControlLive {
                     publication_id: "id".into(),
                     binding_id: 0,
+                    ..Default::default()
                 }));
             },
             |r| {

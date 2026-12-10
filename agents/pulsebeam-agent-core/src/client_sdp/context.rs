@@ -1,8 +1,8 @@
 use super::identity_history::IdentityHistory;
 use super::sdp::{self, Document, Transport};
 use super::{
-    Allocation, Binding, Bindings, Capabilities, Codec, Encoding, Error, Kind, Limits, MediaOwner,
-    Preparation, RtcpMode, RtcpParameters, RuntimeEncoding,
+    Allocation, Binding, Bindings, Capabilities, Codec, Direction, Encoding, Error, Kind, Limits,
+    MediaOwner, Preparation, RtcpMode, RtcpParameters, RuntimeEncoding,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,6 +66,7 @@ pub struct Context {
     accepted: Accepted,
     pending: Option<(CandidateId, Accepted)>,
     bootstrap_reservations: Option<BTreeSet<String>>,
+    audio_template: Option<String>,
     identities: IdentityHistory,
     next_identity: u32,
     next_candidate: u64,
@@ -91,9 +92,24 @@ impl Context {
         {
             return Err(Error::Malformed("bootstrap alignment"));
         }
+        let mut audio_template = None;
         for (offer, answer) in local.media.iter().zip(&remote.media) {
             if answer.section.rtcp.reduced_size && !offer.section.rtcp.reduced_size {
                 return Err(Error::Envelope(answer.section.mid.clone()));
+            }
+            if offer.section.kind == Kind::Audio
+                && offer.section.direction == Direction::Inactive
+                && !offer.section.stopped
+            {
+                if answer.section.direction != Direction::Inactive
+                    || answer.section.stopped
+                    || !offer.signaled.is_empty()
+                    || !answer.signaled.is_empty()
+                    || audio_template.is_some()
+                {
+                    return Err(Error::Envelope(answer.section.mid.clone()));
+                }
+                audio_template = Some(answer.section.mid.clone());
             }
         }
         let local_transport = active_transport(&local)?;
@@ -133,6 +149,7 @@ impl Context {
             },
             pending: None,
             bootstrap_reservations: None,
+            audio_template,
             identities,
             next_identity: seed,
             next_candidate: 0,
@@ -677,6 +694,17 @@ impl Context {
                 media.transport = self.remote_transport.clone();
                 continue;
             }
+            if self.audio_template.as_deref() == Some(mid.as_str()) {
+                if request.is_some()
+                    || media.section.direction != Direction::Inactive
+                    || media.section.stopped
+                    || !media.signaled.is_empty()
+                {
+                    return Err(Error::Envelope(mid));
+                }
+                *media = prior.ok_or_else(|| Error::Envelope(mid))?;
+                continue;
+            }
             if media.section.stopped {
                 if request.is_some() {
                     return Err(Error::Envelope(mid));
@@ -795,7 +823,20 @@ impl Context {
             let reduced_size = prior
                 .as_ref()
                 .filter(|p| !p.section.stopped)
-                .is_some_and(|p| p.section.rtcp.reduced_size);
+                .map(|p| p.section.rtcp.reduced_size)
+                .unwrap_or_else(|| {
+                    self.accepted.document.media.iter().any(|template| {
+                        !template.section.stopped
+                            && template.section.kind == media.section.kind
+                            && template.section.rtcp.reduced_size
+                            && (template.section.direction == Direction::Inactive
+                                || template.section.direction == media.section.direction.inverse())
+                            && template.section.codecs.iter().any(|applied| {
+                                applied.payload_type == codec.payload_type
+                                    && retain_codec_envelope(codec.clone(), applied).is_some()
+                            })
+                    })
+                });
             self.check_rtcp_mode(reduced_size)?;
             if reduced_size && !media.section.rtcp.reduced_size {
                 return Err(Error::Envelope(mid.clone()));

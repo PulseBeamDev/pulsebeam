@@ -367,6 +367,183 @@ fn audio_parameters(cname: String) -> wire::RtpParameters {
 }
 
 #[test]
+fn web_publication_keeps_exact_binding_and_fences_delayed_ready() {
+    use core::{
+        num::{NonZeroU16, NonZeroU64},
+        time::Duration,
+    };
+    use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+    use pulsebeam_proto::native_lite::{
+        Direction, ExtensionForm, ResourceCarrier, RtpProfile, WebResourceBootstrap,
+    };
+    use wire::{
+        control_intent::Action, control_result::Outcome, datagram, resource_spec::Declaration,
+    };
+
+    let parameters = audio_parameters("carrier".into());
+    let profile = RtpProfile::from_applied_media(
+        17,
+        Direction::ClientToEdge,
+        ResourceCarrier::Web,
+        ExtensionForm::OneByte,
+        &parameters,
+    )
+    .unwrap();
+    let format = parameters.codec.as_ref().unwrap().format.clone();
+    let spec = |enabled| wire::ResourceSpec {
+        settings: Some(wire::ResourceSettings {
+            enabled: Some(enabled),
+            receive: None,
+        }),
+        declaration: Some(Declaration::Publication(wire::PublicationSpec {
+            track_id: "voice".into(),
+            kind: Some(wire::publication_spec::Kind::Audio(
+                wire::AudioPublication {
+                    binding: Some(wire::TrackBinding {
+                        transport: Some(wire::track_binding::Transport::Rtp(parameters.clone())),
+                    }),
+                },
+            )),
+        })),
+    };
+    let resource = Resource::Publication {
+        kind: wire::TrackKind::Audio,
+        track_id: "voice".into(),
+    };
+    let mut client = NativeState::new(32 * 1024, participant()).unwrap();
+    client
+        .apply(&frame(vec![session(1, 999, None)], false))
+        .unwrap();
+    let generation = NonZeroU64::new(17).unwrap();
+    client
+        .enable_web(
+            1,
+            WebResourceBootstrap {
+                generation,
+                media_packet_bytes: NonZeroU16::new(1200).unwrap(),
+                profiles: vec![profile],
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+    let client_rtp = SctpResourceRtp::new(ResourceSender::Client, 1024).unwrap();
+    let edge_rtp = SctpResourceRtp::new(ResourceSender::Edge, 1024).unwrap();
+    let poll = |client: &mut NativeState, now| {
+        let packet = client.poll_web(now).unwrap().unwrap();
+        datagram::decode_resource_request(client_rtp.payload(&packet).unwrap(), 1024).unwrap()
+    };
+    let reply =
+        |client: &mut NativeState, intent: &wire::ControlIntent, epoch, version, outcome| {
+            let body = datagram::encode_resource_observation(
+                &wire::ResourceObservation {
+                    generation: epoch,
+                    result: Some(wire::ControlResult {
+                        resource: intent.resource,
+                        revision: intent.revision,
+                        version,
+                        outcome: Some(outcome),
+                    }),
+                },
+                1024,
+            )
+            .unwrap();
+            client
+                .receive_web(&edge_rtp.packet(0, 0, &body).unwrap(), Duration::ZERO)
+                .unwrap()
+        };
+    client.stage(resource.clone(), Some(spec(true))).unwrap();
+    assert!(client.next_frame().unwrap().is_none());
+    let first = poll(&mut client, Duration::ZERO);
+    assert_eq!(
+        first.attachment,
+        Some(wire::resource_request::Attachment::Web(
+            wire::WebRtpInstance::try_from(&parameters).unwrap()
+        ))
+    );
+    let request = first.intent.unwrap();
+    assert!(datagram::is_web_resource_key(request.resource));
+    let retry_at = client.web_deadline().unwrap();
+    assert!(client.poll_web(Duration::from_millis(1)).unwrap().is_none());
+    assert_eq!(poll(&mut client, retry_at).intent, Some(request.clone()));
+    let live = |activity| {
+        Outcome::Live(wire::ControlLive {
+            binding_id: request.resource,
+            publication_id: "exact".into(),
+            track: Some(wire::Track {
+                publication_id: "exact".into(),
+                track_id: "voice".into(),
+                room_id: "room".into(),
+                participant_id: "self".into(),
+                kind: Some(wire::track::Kind::Audio(wire::AudioTrack {
+                    format: format.clone(),
+                })),
+            }),
+            activity: Some(activity as i32),
+        })
+    };
+    assert!(
+        reply(
+            &mut client,
+            &request,
+            18,
+            1,
+            live(wire::MediaActivity::Idle)
+        )
+        .is_empty()
+    );
+    assert!(client.eligible(&resource).is_none());
+    assert_eq!(
+        reply(
+            &mut client,
+            &request,
+            17,
+            1,
+            live(wire::MediaActivity::Idle)
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        client.eligible(&resource).unwrap().activity(),
+        wire::MediaActivity::Idle
+    );
+    client.stage(resource.clone(), Some(spec(false))).unwrap();
+    let warm = poll(&mut client, retry_at);
+    let intent = warm.intent.unwrap();
+    assert_eq!(warm.attachment, None);
+    assert!(
+        matches!(intent.action, Some(Action::Publication(value)) if value.binding_id == Some(request.resource) && value.profile_id == 17)
+    );
+    assert!(client.eligible(&resource).is_none());
+    client.stage(resource.clone(), None).unwrap();
+    let retire = poll(&mut client, retry_at).intent.unwrap();
+    assert!(matches!(retire.action, Some(Action::Retire(_))));
+    assert!(
+        reply(
+            &mut client,
+            &request,
+            17,
+            2,
+            live(wire::MediaActivity::Active)
+        )
+        .is_empty()
+    );
+    assert!(client.eligible(&resource).is_none());
+    assert_eq!(
+        reply(
+            &mut client,
+            &retire,
+            17,
+            3,
+            Outcome::Retired(wire::control_result::Retired {})
+        )
+        .len(),
+        1
+    );
+    assert!(!client.owned.contains_key(&request.resource));
+}
+
+#[test]
 fn bounded_batches_emit_current_targets_for_mixed_resources() {
     for long in [false, true] {
         let mut client = NativeState::new(1024 * 1024, participant()).unwrap();

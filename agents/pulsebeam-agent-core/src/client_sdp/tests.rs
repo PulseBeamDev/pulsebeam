@@ -1338,6 +1338,40 @@ fn removed_capabilities_and_transport_changes_do_not_overwrite_accepted_state() 
 }
 
 #[test]
+fn bootstrap_audio_template_cannot_become_a_binding() {
+    let with_template = |sdp: String| {
+        format!(
+            "{}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:template\r\na=inactive\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=extmap:1 {MID}\r\n",
+            sdp.replace("BUNDLE data", "BUNDLE data template"),
+        )
+    };
+    let offer = with_template(bootstrap());
+    let answer = with_template(remote());
+    let mut context = Context::new(&offer, &answer, caps(), 100, Limits::default()).unwrap();
+    assert_eq!(
+        context
+            .prepare(
+                &offer,
+                &[Preparation {
+                    payload_type: 111,
+                    ..request("template", true, false)
+                }]
+            )
+            .unwrap_err(),
+        Error::Envelope("template".into()),
+    );
+    assert_eq!(
+        context
+            .prepare(&offer.replace("a=inactive", "a=sendonly"), &[])
+            .unwrap_err(),
+        Error::Envelope("template".into()),
+    );
+    let candidate = context.prepare(&offer, &[]).unwrap();
+    assert_eq!(candidate.bindings(), &Bindings::default());
+    assert!(candidate.answer().contains("a=rtpmap:111 opus/48000/2"));
+}
+
+#[test]
 fn inactivation_retains_identity_and_stopped_mid_reuse_allocates_fresh_identity() {
     let mut generator = context();
     let actual = offer("v", "recvonly", "");

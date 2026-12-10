@@ -384,6 +384,9 @@ struct NativeResponse<'a> {
     #[schema(value_type = String)]
     connection_id: ConnectionId,
     answer: &'a str,
+    #[schema(value_type = Object)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resources: Option<&'a pulsebeam_proto::native_lite::WebResourceBootstrap>,
 }
 
 impl<'a> NativeResponse<'a> {
@@ -392,6 +395,7 @@ impl<'a> NativeResponse<'a> {
         connection_id: ConnectionId,
         rtp_capabilities: &'a pulsebeam_proto::state::RtpCapabilities,
         answer: &'a str,
+        resources: Option<&'a pulsebeam_proto::native_lite::WebResourceBootstrap>,
     ) -> Self {
         Self {
             profile: pulsebeam_proto::state::PROFILE,
@@ -408,6 +412,7 @@ impl<'a> NativeResponse<'a> {
             participant_id: authorization.participant_id,
             connection_id,
             answer,
+            resources,
         }
     }
 }
@@ -566,7 +571,8 @@ fn native_message(
     if offer.len() > MAX_NATIVE_SDP_BYTES {
         return Err(ApiError::PayloadTooLarge);
     }
-    let offer = preflight_offer(offer, SignalingProtocol::State)?;
+    let offer = super::negotiator::Negotiator::parse_native_web_offer(offer)
+        .map_err(controller::ControllerError::from)?;
     let rtp_capabilities = crate::control::rtp::bootstrap_capabilities(&offer);
     let state = native_participant_state(authorization, wall_now, Some(rtp_capabilities.clone()))?;
     Ok((
@@ -1485,6 +1491,7 @@ mod tests {
             message.state.connection_id,
             &capabilities,
             "v=0\r\n",
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -1501,6 +1508,7 @@ mod tests {
                 message.state.connection_id,
                 &capabilities,
                 &escaped,
+                None,
             )
             .validate(),
             Err(creation::Error::TooLarge)

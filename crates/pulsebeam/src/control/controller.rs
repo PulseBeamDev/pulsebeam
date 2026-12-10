@@ -532,6 +532,10 @@ struct PendingMaterialization {
 
 enum StagedAnswer {
     Sdp(String),
+    Web {
+        answer: String,
+        resources: Box<pulsebeam_proto::native_lite::WebResourceBootstrap>,
+    },
     Lite(Box<pulsebeam_proto::native_lite::Bootstrap>),
     Quic,
 }
@@ -589,8 +593,9 @@ impl RtcAdmissionProjection<'_> {
         &'a self,
         pending: &'a PendingMaterialization,
     ) -> Result<creation::PreparedCreation<'a>, OwnedAdmissionError> {
-        let answer = match &pending.answer {
-            StagedAnswer::Sdp(answer) => answer,
+        let (answer, resources) = match &pending.answer {
+            StagedAnswer::Sdp(answer) => (answer, None),
+            StagedAnswer::Web { answer, resources } => (answer, Some(resources.as_ref())),
             StagedAnswer::Lite(bootstrap) => {
                 return creation::CreationResponse::lite(self.location, bootstrap)
                     .validate()
@@ -611,6 +616,7 @@ impl RtcAdmissionProjection<'_> {
                 pending.connection_id(),
                 capabilities,
                 answer,
+                resources,
             )
         } else {
             creation::CreationResponse::sdp(self.location, answer)
@@ -4285,16 +4291,35 @@ impl ControllerActor {
                     resources.signaling_channel = Some(
                         crate::participant::signaling::SignalingChannel::compile(&signaling),
                     );
-                    rtc.connection
-                        .open_data_channel(at.monotonic.into(), signaling)
-                        .map_err(|(reason, _)| match reason {
-                            pulsebeam_rtc::WriteError::InvalidState => {
-                                NegotiatorError::InvalidResources.into()
-                            }
-                            _ => ControllerError::ServiceUnavailable,
-                        })?;
+                    let resource = crate::participant::signaling::web_resource_config();
+                    resources.web_resource_channel = Some(
+                        crate::participant::signaling::SignalingChannel::compile(&resource),
+                    );
+                    for channel in [signaling, resource] {
+                        rtc.connection
+                            .open_data_channel(at.monotonic.into(), channel)
+                            .map_err(|(reason, _)| match reason {
+                                pulsebeam_rtc::WriteError::InvalidState => {
+                                    NegotiatorError::InvalidResources.into()
+                                }
+                                _ => ControllerError::ServiceUnavailable,
+                            })?;
+                    }
                 }
-                Ok((rtc.into(), StagedAnswer::Sdp(answer), resources))
+                let answer = if native {
+                    let profiles = super::rtp::web::bootstrap(
+                        state.connection_id,
+                        std::mem::take(&mut rtc.rtp_templates),
+                    )
+                    .map_err(|_| NegotiatorError::InvalidResources)?;
+                    StagedAnswer::Web {
+                        answer,
+                        resources: Box::new(profiles),
+                    }
+                } else {
+                    StagedAnswer::Sdp(answer)
+                };
+                Ok((rtc.into(), answer, resources))
             },
         )
     }
@@ -4433,12 +4458,15 @@ impl ControllerActor {
                 return Err(ControllerError::ServiceUnavailable);
             };
             native.attach_rtp_compiler(compiler);
-            if let StagedAnswer::Lite(bootstrap) = &answer
-                && bootstrap
+            let invalid_resource_bootstrap = match &answer {
+                StagedAnswer::Lite(bootstrap) => bootstrap
                     .control
                     .resource_generation()
-                    .is_none_or(|epoch| native.use_lite(epoch, &bootstrap.profiles).is_err())
-            {
+                    .is_none_or(|epoch| native.use_lite(epoch, &bootstrap.profiles).is_err()),
+                StagedAnswer::Web { resources, .. } => native.use_web(resources).is_err(),
+                _ => false,
+            };
+            if invalid_resource_bootstrap {
                 self.core.release_transport(address, now);
                 return Err(ControllerError::ServiceUnavailable);
             }
@@ -4615,7 +4643,7 @@ impl ControllerActor {
             }
         }
         Ok(match pending.answer {
-            StagedAnswer::Sdp(answer) => answer,
+            StagedAnswer::Sdp(answer) | StagedAnswer::Web { answer, .. } => answer,
             StagedAnswer::Lite(_) | StagedAnswer::Quic => String::new(),
         })
     }
@@ -7522,10 +7550,11 @@ mod replacement_tests {
             let http_ticket = pending.owned.as_ref().unwrap().ticket.clone();
             let http_participant = pending.participant;
             let http_connection = pending.connection_id();
-            let StagedAnswer::Sdp(expected_answer) = &pending.answer else {
-                panic!("expected an SDP answer");
+            let StagedAnswer::Web { answer, resources } = &pending.answer else {
+                panic!("expected a Native Web answer");
             };
-            let expected_answer = expected_answer.clone();
+            let expected_answer = answer.clone();
+            let expected_resources = serde_json::to_value(resources).unwrap();
             assert_eq!(pending.profile, SignalingProtocol::State);
             assert!(pending.authorization.is_some());
             assert!(pending.native.is_some());
@@ -7600,6 +7629,7 @@ mod replacement_tests {
                 serde_json::to_value(crate::control::rtp::capabilities()).unwrap()
             );
             assert_eq!(state["answer"], expected_answer);
+            assert_eq!(state["resources"], expected_resources);
             assert!(
                 str0m::change::SdpAnswer::from_sdp_string(state["answer"].as_str().unwrap())
                     .is_ok()

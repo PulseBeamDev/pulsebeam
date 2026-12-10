@@ -18,6 +18,20 @@ pub(crate) fn native_signaling_config() -> DataChannelConfig {
     }
 }
 
+pub(crate) fn web_resource_config() -> DataChannelConfig {
+    use pulsebeam_core::rtp_wire::resource::{SCTP_RESOURCE_CHANNEL, SCTP_RESOURCE_LABEL};
+
+    DataChannelConfig {
+        id: Some(ChannelId::from_value(SCTP_RESOURCE_CHANNEL)),
+        label: SCTP_RESOURCE_LABEL.into(),
+        protocol: "".into(),
+        ordered: false,
+        reliability: DataReliability::MaxRetransmits(0),
+        priority: DataChannelPriority::LOW,
+        negotiated: true,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SignalingChannel {
     channel: Option<ChannelId>,

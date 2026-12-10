@@ -182,6 +182,7 @@ fn live(resource: u64, publication_id: &str) -> ControlResult {
         outcome: Some(Outcome::Live(ControlLive {
             publication_id: publication_id.into(),
             binding_id: 77,
+            ..Default::default()
         })),
     }
 }

@@ -22,10 +22,9 @@ fn use_lite(actor: &mut ControllerActor, connection: ConnectionId) {
 }
 
 fn send(endpoint: &handoff::EndpointHandoff, request: &wire::ControlCatalogRequest) {
-    assert!(
-        endpoint
-            .input(datagram::encode_catalog_request(request, datagram::MAX_CONTROL_BYTES).unwrap())
-    );
+    assert!(endpoint.input_datagram(
+        &datagram::encode_catalog_request(request, datagram::MAX_CONTROL_BYTES).unwrap()
+    ));
 }
 
 fn receive(

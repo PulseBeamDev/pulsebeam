@@ -333,6 +333,8 @@ pub struct Connection {
     native_handoff: Option<EndpointHandoff>,
     native_terminal: bool,
     native_channel: Option<crate::media::ChannelId>,
+    web_resource_channel: Option<crate::media::ChannelId>,
+    web_resource_sequence: u16,
     renewal_pending: bool,
     authorization_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     authorization_revision: u64,
@@ -374,6 +376,8 @@ impl Connection {
             native_handoff,
             native_terminal: false,
             native_channel: None,
+            web_resource_channel: None,
+            web_resource_sequence: 0,
             renewal_pending: false,
             authorization_expiry: cfg.authorization_expiry,
             authorization_revision: u64::from(cfg.authorization_expiry.is_some()),
@@ -937,6 +941,7 @@ impl Connection {
                 return Some(next);
             }
             work_budget = work_budget.saturating_sub(1);
+            self.poll_web_resource();
             // Offer control before media draining can exhaust this turn. Drain RTC after
             // each batch so continuous control churn cannot starve packet service either.
             let mut control_progress = false;
@@ -1675,8 +1680,9 @@ impl Connection {
             && !self
                 .negotiated
                 .signaling_channel
-                .as_ref()
-                .is_some_and(|channel| channel.designates(cid))
+                .iter()
+                .chain(&self.negotiated.web_resource_channel)
+                .any(|channel| channel.designates(cid))
             && (!self.owns_data_channel(cid)
                 || if publisher {
                     self.native_data.staging_fabric_installation(installation)
@@ -2414,6 +2420,19 @@ impl Connection {
             }) => {
                 if let Some(channel) = self
                     .negotiated
+                    .web_resource_channel
+                    .as_ref()
+                    .filter(|channel| channel.designates(cid))
+                {
+                    if channel.matches(cid, &cfg) {
+                        self.web_resource_channel = Some(cid);
+                    } else {
+                        self.disconnect(DisconnectReason::SignalingInput);
+                    }
+                    return;
+                }
+                if let Some(channel) = self
+                    .negotiated
                     .signaling_channel
                     .as_ref()
                     .filter(|channel| channel.designates(cid))
@@ -2471,7 +2490,7 @@ impl Connection {
                 self.evaluate_native_preparations(events);
             }
             Event::DataChannel(DataChannelEvent::Closed { channel: cid }) => {
-                if Some(cid) == self.native_channel_id() {
+                if Some(cid) == self.native_channel_id() || Some(cid) == self.web_resource_channel {
                     self.disconnect(DisconnectReason::SignalingClosed);
                     return;
                 }
@@ -2487,6 +2506,21 @@ impl Connection {
                 installation,
                 message,
             }) => {
+                if Some(channel) == self.web_resource_channel {
+                    use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+                    if let DataMessage::Binary(bytes) = message
+                        && let Some(payload) = SctpResourceRtp::new(
+                            ResourceSender::Client,
+                            pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES,
+                        )
+                        .and_then(|profile| profile.payload(&bytes))
+                        && let Some(handoff) = &self.native_handoff
+                        && !handoff.input_datagram(payload)
+                    {
+                        self.disconnect(DisconnectReason::SignalingInput);
+                    }
+                    return;
+                }
                 if self.receive_direct_data(installation, &message, events)
                     || self.receive_fabric_data(installation, &message, now, events)
                 {
@@ -2767,6 +2801,30 @@ impl Connection {
                 None => self.transport.defer_fabric_sender_report(report),
                 _ => (),
             }
+        }
+    }
+
+    fn poll_web_resource(&mut self) {
+        use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+        let Some(channel) = self.web_resource_channel else {
+            return;
+        };
+        let Some(payload) = self
+            .native_handoff
+            .as_mut()
+            .and_then(|handoff| handoff.output_datagram())
+        else {
+            return;
+        };
+        let sequence = self.web_resource_sequence;
+        self.web_resource_sequence = sequence.wrapping_add(1);
+        if let Some(packet) = SctpResourceRtp::new(
+            ResourceSender::Edge,
+            pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES,
+        )
+        .and_then(|profile| profile.packet(sequence, 0, &payload))
+        {
+            self.transport.write_channel(channel, true, &packet);
         }
     }
 

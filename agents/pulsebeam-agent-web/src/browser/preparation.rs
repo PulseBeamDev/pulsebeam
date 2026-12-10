@@ -87,7 +87,11 @@ fn create_media(
         let transceiver = add_transceiver(
             &peer.connection,
             if video { "video" } else { "audio" },
-            sending,
+            if sending {
+                RtcRtpTransceiverDirection::Sendonly
+            } else {
+                RtcRtpTransceiverDirection::Recvonly
+            },
         )
         .map_err(|_| Error::Observation)?;
         peer.transceivers

@@ -541,6 +541,7 @@ impl Agent {
             crate::BootstrapCapabilities {
                 rtp,
                 data_delivery: alloc::vec::Vec::new(),
+                web_resources: None,
             },
             bootstrap.resource_uri.clone(),
         );

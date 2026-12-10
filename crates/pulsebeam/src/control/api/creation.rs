@@ -132,6 +132,7 @@ impl<'a> CreationResponse<'a> {
         connection: ConnectionId,
         capabilities: &'a RtpCapabilities,
         answer: &'a str,
+        resources: Option<&'a pulsebeam_proto::native_lite::WebResourceBootstrap>,
     ) -> Self {
         Self {
             location,
@@ -140,6 +141,7 @@ impl<'a> CreationResponse<'a> {
                 connection,
                 capabilities,
                 answer,
+                resources,
             )),
         }
     }

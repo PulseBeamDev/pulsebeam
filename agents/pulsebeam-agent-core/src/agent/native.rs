@@ -966,7 +966,21 @@ fn source_room_for_track(
             return Some(selector.room.clone());
         }
     }
-    None
+    if session.web_resource_channel.is_some() {
+        session
+            .state
+            .source(track)
+            .map(|source| source.room_id.clone())
+            .or_else(|| {
+                desired
+                    .rtp_sources
+                    .iter()
+                    .find(|source| source.publication_id == track)
+                    .map(|source| source.room.clone())
+            })
+    } else {
+        None
+    }
 }
 
 fn data_v1_delivery(mode: crate::TopicMode, reliable: bool) -> Option<state::DataV1Delivery> {
@@ -1335,18 +1349,29 @@ pub(super) fn reconcile(
             wanted.insert(resource, publication(&value.track_id, value.active, kind));
         }
     }
+    let web = session.web_resource_channel.is_some();
     for video in &desired.video {
         let slot = MediaSlot::RemoteVideo(video.slot);
         let receive = Some(video_receive(video));
-        if let Some(selector) = &video.selector {
+        let track = if let Some(selector) = &video.selector {
             let spec = logical_subscription(selector, state::TrackKind::Video, receive);
-            let resource = Resource::LogicalReception(slot.clone());
-            reconcile_logical_media(session, &mut media, &slot, &resource, &spec, ids)?;
-            wanted.insert(resource, spec);
-            continue;
-        }
+            let lookup = Resource::LogicalReception(slot.clone());
+            if !web {
+                reconcile_logical_media(session, &mut media, &slot, &lookup, &spec, ids)?;
+            }
+            wanted.insert(lookup, spec);
+            if !web {
+                continue;
+            }
+            let Some(source) = selected(session, selector, state::TrackKind::Video) else {
+                continue;
+            };
+            source.to_owned()
+        } else {
+            video.publication_id.clone()
+        };
+        let track = &track;
         let resource = Resource::Reception(slot.clone());
-        let track = &video.publication_id;
         if session.state.binding_profile() == state::validation::BindingProfile::Quic {
             let disclosed = desired
                 .rtp_sources
@@ -1460,6 +1485,26 @@ pub(super) fn reconcile(
         occupied.insert(index);
         Ok::<_, SignalingError>(index)
     };
+    if web {
+        for selector in &desired.audio.selected {
+            let index = match named.get(selector) {
+                Some(index) => *index,
+                None => free(&mut occupied)?,
+            };
+            let slot = MediaSlot::RemoteAudio(index);
+            let lookup = Resource::LogicalReception(slot);
+            wanted.insert(
+                lookup,
+                logical_subscription(selector, state::TrackKind::Audio, audio_options()),
+            );
+            if let Some(source) = selected(session, selector, state::TrackKind::Audio)
+                && !assigned.iter().any(|(_, id)| id == source)
+            {
+                audio.remove(source);
+                assigned.push((index, source.to_owned()));
+            }
+        }
+    }
     for id in audio {
         assigned.push((free(&mut occupied)?, id));
     }
@@ -1508,16 +1553,18 @@ pub(super) fn reconcile(
             }
         }
     }
-    for selector in &desired.audio.selected {
-        let index = match named.get(selector) {
-            Some(index) => *index,
-            None => free(&mut occupied)?,
-        };
-        let slot = MediaSlot::RemoteAudio(index);
-        let resource = Resource::LogicalReception(slot.clone());
-        let spec = logical_subscription(selector, state::TrackKind::Audio, audio_options());
-        reconcile_logical_media(session, &mut media, &slot, &resource, &spec, ids)?;
-        wanted.insert(resource, spec);
+    if !web {
+        for selector in &desired.audio.selected {
+            let index = match named.get(selector) {
+                Some(index) => *index,
+                None => free(&mut occupied)?,
+            };
+            let slot = MediaSlot::RemoteAudio(index);
+            let resource = Resource::LogicalReception(slot.clone());
+            let spec = logical_subscription(selector, state::TrackKind::Audio, audio_options());
+            reconcile_logical_media(session, &mut media, &slot, &resource, &spec, ids)?;
+            wanted.insert(resource, spec);
+        }
     }
     let mut data = BTreeMap::new();
     for publisher in desired.topics.publishers.iter().filter(|_| joined) {
@@ -2954,6 +3001,10 @@ impl Agent {
             .ok_or(SignalingError::Invalid("inactive Session"))?
             .state
             .apply_batch(batch)?;
+        self.apply_native_changes(changes)
+    }
+
+    pub(super) fn apply_native_changes(&mut self, changes: Vec<Change>) -> Result<(), AgentError> {
         let progress = !changes.is_empty();
         let mut discovery_changed = false;
         for change in changes {
@@ -3182,6 +3233,11 @@ impl Agent {
                                 self.resources.end_audio_source_observations(source);
                             }
                             if matches!(resource, Resource::Reception(_)) {
+                                if active.web_resource_channel.is_some()
+                                    && !active.state.retaining(&resource)
+                                {
+                                    lease.retired = true;
+                                }
                                 if active
                                     .media_preparation
                                     .as_ref()
@@ -3220,7 +3276,9 @@ impl Agent {
                         } else {
                             &mut self.snapshot.video_mapping
                         };
-                        let track = if matches!(resource, Resource::LogicalReception(_)) {
+                        let track = if active.web_resource_channel.is_some()
+                            || matches!(resource, Resource::LogicalReception(_))
+                        {
                             receiver_track(active, slot)
                         } else {
                             active

@@ -187,6 +187,7 @@ pub struct AcceptedConnection {
     pub connection: RtcConnection,
     pub answer: SdpAnswer,
     pub session: SessionInfo,
+    pub rtp_templates: Vec<crate::RtpTemplate>,
 }
 
 impl RtcConnection {
@@ -1723,6 +1724,7 @@ impl RtcConnection {
             connection,
             answer: negotiated.answer,
             session: negotiated.session,
+            rtp_templates: negotiated.rtp_templates,
         })
     }
 

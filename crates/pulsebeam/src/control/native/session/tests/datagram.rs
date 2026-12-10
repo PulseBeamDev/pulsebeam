@@ -18,6 +18,34 @@ fn datagrams(capacity: usize) -> NativeSession {
     model
 }
 
+#[test]
+fn web_datagrams_and_ordered_state_do_not_share_resource_keys() {
+    let mut model = session();
+    model.use_web_resource_wire(NonZeroU64::MIN, NonZeroUsize::MIN);
+    let reserved = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
+    assert!(matches!(
+        model.apply_control_intent(request(present(1, 1, "ordered", true)), NOW, |_, _| {
+            panic!("ordered resource key must not reach datagram execution");
+        }),
+        Err(InputError::Resource(Refusal::Structure))
+    ));
+    let record = wire::ClientStateRecord {
+        owned: reserved,
+        desired: Some(wire::DesiredState {
+            revision: reserved + 1,
+            value: Some(wire::desired_state::Value::Absent(true)),
+        }),
+        execution: None,
+    };
+    assert!(matches!(
+        input(&mut model, vec![record]),
+        Err(InputError::Revision)
+    ));
+    assert!(apply(&mut model, present(reserved, 1, "datagram", true)).is_none());
+    assert!(model.rows.contains_key(&Key::Owned(reserved)));
+    assert!(!model.rows[&Key::Owned(reserved)].dirty);
+}
+
 fn request(intent: wire::ControlIntent) -> wire::ResourceRequest {
     wire::ResourceRequest {
         generation: 1,
@@ -178,6 +206,7 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
         Some(Outcome::Live(wire::ControlLive {
             publication_id: b_publication,
             binding_id: SECOND,
+            ..Default::default()
         }))
     );
 

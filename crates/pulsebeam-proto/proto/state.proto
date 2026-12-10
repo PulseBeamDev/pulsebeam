@@ -988,6 +988,8 @@ message ControlResult {
 message ControlLive {
   string publication_id = 1; // Opaque canonical publication ID, 1..128 UTF-8 bytes.
   uint64 binding_id = 2; // Nonzero exact ready binding.
+  Track track = 3; // Admitted source metadata, when the carrier projects media state.
+  optional MediaActivity activity = 4; // Publication demand, not packet progress.
 }
 
 // Actual Lite RTP instance facts. The directional profile carries the codec,
@@ -1019,6 +1021,7 @@ message WebRtpInstance {
     fixed32 primary = 1;
     optional fixed32 repair = 2;
     optional string rid = 3;
+    optional string scalability_mode = 4;
   }
 }
 

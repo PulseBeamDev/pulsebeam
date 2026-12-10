@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
-    num::NonZeroUsize,
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -120,6 +120,25 @@ pub struct RtpProfile {
 }
 
 impl RtpProfile {
+    pub fn same_envelope(&self, other: &Self) -> bool {
+        self.direction == other.direction
+            && self.format == other.format
+            && self.payload_type == other.payload_type
+            && self.rtx_payload_type == other.rtx_payload_type
+            && self.header_extensions.len() == other.header_extensions.len()
+            && self
+                .header_extensions
+                .iter()
+                .all(|ext| other.header_extensions.contains(ext))
+            && self.extension_form == other.extension_form
+            && self.rtcp_mode == other.rtcp_mode
+            && self.feedback.len() == other.feedback.len()
+            && self
+                .feedback
+                .iter()
+                .all(|item| other.feedback.contains(item))
+    }
+
     pub fn from_applied_media(
         id: u32,
         direction: Direction,
@@ -132,12 +151,14 @@ impl RtpProfile {
         if applied.extmap_allow_mixed.unwrap_or(false) != (extension_form == ExtensionForm::Mixed) {
             return Err(InvalidProfile);
         }
+        let mut format = codec.format.clone().ok_or(InvalidProfile)?;
+        format
+            .parameters
+            .sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let profile = Self {
             id,
             direction,
-            format: PayloadFormat::Media {
-                codec: codec.format.clone().ok_or(InvalidProfile)?,
-            },
+            format: PayloadFormat::Media { codec: format },
             payload_type: u8::try_from(codec.payload_type.ok_or(InvalidProfile)?)
                 .map_err(|_| InvalidProfile)?,
             rtx_payload_type: codec
@@ -158,6 +179,61 @@ impl RtpProfile {
         Ok(profile)
     }
 
+    pub fn attach_web_media(
+        &self,
+        instance: &crate::state::WebRtpInstance,
+    ) -> Result<crate::state::RtpParameters, InvalidProfile> {
+        use crate::state::{
+            RtcpParameters, RtpCodecParameters, RtpEncodingParameters, RtpParameters, TrackKind,
+        };
+
+        self.validate_for(ResourceCarrier::Web)?;
+        let PayloadFormat::Media { codec } = &self.format else {
+            return Err(InvalidProfile);
+        };
+        if !(1..=4).contains(&instance.encodings.len())
+            || instance
+                .encodings
+                .iter()
+                .any(|e| e.primary == 0 || e.repair == Some(0))
+        {
+            return Err(InvalidProfile);
+        }
+        let kind = if validation::validate_format(codec).map_err(|_| InvalidProfile)? {
+            TrackKind::Audio
+        } else {
+            TrackKind::Video
+        };
+        let parameters = RtpParameters {
+            mid: instance.mid.clone(),
+            codec: Some(RtpCodecParameters {
+                payload_type: Some(u32::from(self.payload_type)),
+                rtx_payload_type: self.rtx_payload_type.map(u32::from),
+                feedback: self.feedback.clone(),
+                format: Some(codec.clone()),
+            }),
+            header_extensions: self.header_extensions.clone(),
+            encodings: instance
+                .encodings
+                .iter()
+                .map(|encoding| RtpEncodingParameters {
+                    ssrc: Some(encoding.primary),
+                    rtx_ssrc: encoding.repair,
+                    rid: encoding.rid.clone().unwrap_or_default(),
+                    scalability_mode: encoding.scalability_mode.clone(),
+                })
+                .collect(),
+            rtcp: Some(RtcpParameters {
+                cname: instance.cname.clone(),
+                reduced_size: self.rtcp_mode == RtcpMode::ReducedSize,
+            }),
+            extmap_allow_mixed: Some(self.extension_form == ExtensionForm::Mixed),
+        };
+        validation::validate_rtp(&parameters, kind, self.direction == Direction::ClientToEdge)
+            .map_err(|_| InvalidProfile)?;
+        Ok(parameters)
+    }
+
     pub fn validate(&self) -> Result<(), InvalidProfile> {
         self.validate_for(ResourceCarrier::Lite)
     }
@@ -173,9 +249,11 @@ impl RtpProfile {
         };
         if self.id == 0
             || !valid_payload_type(self.payload_type)
-            || self
-                .rtx_payload_type
-                .is_some_and(|pt| !(96..=127).contains(&pt) || pt == self.payload_type)
+            || self.rtx_payload_type.is_some_and(|pt| {
+                !valid_payload_type(pt)
+                    || (carrier == ResourceCarrier::Lite && pt < 96)
+                    || pt == self.payload_type
+            })
             || !matches!(self.rtcp_mode, RtcpMode::Compound | RtcpMode::ReducedSize)
             || !bounded_feedback(&self.feedback)
             || carrier == ResourceCarrier::Lite && !self.feedback.iter().any(|f| f == CCFB)
@@ -298,6 +376,51 @@ impl ProfileTable {
 pub enum ResourceCarrier {
     Lite,
     Web,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebResourceBootstrap {
+    pub generation: NonZeroU64,
+    pub media_packet_bytes: NonZeroU16,
+    pub profiles: Vec<RtpProfile>,
+}
+
+impl WebResourceBootstrap {
+    pub fn select_media(
+        &self,
+        direction: Direction,
+        parameters: &crate::state::RtpParameters,
+    ) -> Result<&RtpProfile, InvalidProfile> {
+        let form = if parameters.extmap_allow_mixed == Some(true) {
+            ExtensionForm::Mixed
+        } else if parameters.header_extensions.iter().any(|ext| ext.id > 14) {
+            ExtensionForm::TwoByte
+        } else {
+            ExtensionForm::OneByte
+        };
+        let applied =
+            RtpProfile::from_applied_media(1, direction, ResourceCarrier::Web, form, parameters)?;
+        self.profiles
+            .iter()
+            .find(|profile| profile.same_envelope(&applied))
+            .ok_or(InvalidProfile)
+    }
+
+    pub fn applied_profiles(&self) -> Result<AppliedProfiles, InvalidProfile> {
+        if self.media_packet_bytes.get() <= 12 || self.profiles.len() > MAX_RTP_PROFILES {
+            return Err(InvalidProfile);
+        }
+        let budget = NonZeroUsize::from(self.media_packet_bytes);
+        AppliedProfiles::new(
+            ResourceCarrier::Web,
+            self.profiles
+                .iter()
+                .cloned()
+                .map(|profile| (profile, budget))
+                .collect(),
+        )
+    }
 }
 
 /// Immutable templates from this connection's applied bootstrap, with the

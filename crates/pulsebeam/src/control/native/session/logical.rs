@@ -52,7 +52,10 @@ impl NativeSession {
         let (Some(spec), Some(source)) = (&state.spec, &state.source) else {
             return Ok(());
         };
-        if owned.retired
+        if (self.reserves_web_resource_keys
+            && observed_address(spec)
+                .is_some_and(|address| address.kind() != wire::TrackKind::Data))
+            || owned.retired
             || state.source_revision != report.source_revision
             || matches!(state.execution, Some(Execution::Failure(_)))
             || !self.authorization_current(unix_now)

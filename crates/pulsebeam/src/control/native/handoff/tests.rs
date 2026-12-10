@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn datagram_pressure_never_consumes_ordered_capacity() {
+    let connection = ConnectionId::new();
+    let (ready, mut notices) = mailbox::bounded(NonZeroUsize::MIN);
+    let (mut controller, mut endpoint) = pair(connection, ready);
+    assert!(controller.output_datagram(vec![1]));
+    assert!(!controller.output_datagram(vec![2]));
+    assert!(
+        controller
+            .output(SignalingOutput {
+                sequence: 1,
+                cid: ChannelId::from_value(0),
+                bytes: vec![3],
+                deadline: Instant::now(),
+            })
+            .is_ok()
+    );
+    assert_eq!(endpoint.output().unwrap().bytes, [3]);
+    assert_eq!(endpoint.output_datagram().as_deref(), Some([1].as_slice()));
+    assert!(endpoint.output_datagram().is_none());
+    for _ in 0..INPUT_FRAMES {
+        assert!(endpoint.input_datagram(&[7]));
+    }
+    assert!(endpoint.input_datagram(&[9]));
+    assert!(endpoint.input([8]));
+    assert!(!controller.failed());
+    assert_eq!(notices.try_recv().unwrap(), connection);
+    assert_eq!(controller.input().as_deref(), Some([8].as_slice()));
+    assert!(controller.rearm());
+    assert_eq!(notices.try_recv().unwrap(), connection);
+    for _ in 0..INPUT_FRAMES {
+        assert_eq!(controller.datagram().as_deref(), Some([7].as_slice()));
+    }
+    assert!(controller.datagram().is_none());
+}
+
+#[test]
 fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
     let recorder = crate::shard::recorder::ShardRecorder::new();
     metrics::with_local_recorder(&recorder, || {

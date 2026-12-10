@@ -2,6 +2,8 @@
 
 use crate::packet::RtpPacket;
 
+pub mod resource;
+
 pub const RTP_HEADER_BYTES: usize = 12;
 
 /// Primary RTP for an installed profile without extensions or mixer sources.

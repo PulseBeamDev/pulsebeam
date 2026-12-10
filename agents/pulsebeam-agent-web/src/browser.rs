@@ -1773,7 +1773,8 @@ impl RuntimeInner {
                 let Some(preferences) = browser_video_codec_preferences(false, codec)? else {
                     continue;
                 };
-                let transceiver = add_transceiver(&connection, "video", false)?;
+                let transceiver =
+                    add_transceiver(&connection, "video", RtcRtpTransceiverDirection::Recvonly)?;
                 set_codec_preferences(&transceiver, &preferences)?;
                 transceivers.push((MediaSlot::RemoteVideo(slot), transceiver));
             }
@@ -1781,13 +1782,16 @@ impl RuntimeInner {
                 let Some(preferences) = browser_video_codec_preferences(true, codec)? else {
                     continue;
                 };
-                let transceiver = add_transceiver(&connection, "video", true)?;
+                let transceiver =
+                    add_transceiver(&connection, "video", RtcRtpTransceiverDirection::Sendonly)?;
                 set_codec_preferences(&transceiver, &preferences)?;
                 transceivers.push((
                     MediaSlot::LocalVideo(format!("bootstrap-{codec}")),
                     transceiver,
                 ));
             }
+            // An applied audio envelope, never a logical slot or reserve.
+            add_transceiver(&connection, "audio", RtcRtpTransceiverDirection::Inactive)?;
             Ok::<_, String>(transceivers)
         })();
         let Ok(transceivers) = reserved else {
@@ -2642,14 +2646,10 @@ fn set_codec_preferences(transceiver: &RtcRtpTransceiver, codecs: &Array) -> Res
 fn add_transceiver(
     connection: &RtcPeerConnection,
     kind: &str,
-    send: bool,
+    direction: RtcRtpTransceiverDirection,
 ) -> Result<RtcRtpTransceiver, String> {
     let init = RtcRtpTransceiverInit::new();
-    init.set_direction(if send {
-        RtcRtpTransceiverDirection::Sendonly
-    } else {
-        RtcRtpTransceiverDirection::Recvonly
-    });
+    init.set_direction(direction);
     let method: Function = Reflect::get(connection.as_ref(), &JsValue::from_str("addTransceiver"))
         .map_err(js_message)?
         .dyn_into()

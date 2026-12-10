@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 pub(super) mod lite;
 pub(crate) mod policy;
+pub(super) mod web;
 
 use pulsebeam_proto::state::{self as wire, validation};
 #[cfg(test)]

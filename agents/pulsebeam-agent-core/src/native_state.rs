@@ -11,6 +11,8 @@ use pulsebeam_proto::{
 
 use crate::{MediaSlot, SignalingError, TrackSelector, session_effect};
 
+mod web;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Resource {
     Publication {
@@ -263,6 +265,7 @@ impl ParticipantKey {
 
 pub(crate) struct NativeState {
     profile: validation::BindingProfile,
+    web: Option<web::WebResources>,
     revision: u64,
     subscription_grant: u64,
     targets: BTreeMap<Resource, Target>,
@@ -316,6 +319,7 @@ impl NativeState {
         }
         Ok(Self {
             profile,
+            web: None,
             revision: 0,
             subscription_grant: 0,
             targets: BTreeMap::new(),
@@ -379,12 +383,14 @@ impl NativeState {
             if !resource.matches_spec(spec) {
                 return Err(SignalingError::Invalid("resource correlation"));
             }
-            // Reserve representability with the largest revision/ref encodings.
-            self.encode_batch(&wire::ClientStateBatch {
-                records: alloc::vec![desired_record(u64::MAX, u64::MAX, Some(spec.clone()))],
-                ..Default::default()
-            })
-            .map_err(|_| SignalingError::Encode)?;
+            if !self.check_web_spec(&resource, spec)? {
+                // Reserve representability with the largest revision/ref encodings.
+                self.encode_batch(&wire::ClientStateBatch {
+                    records: alloc::vec![desired_record(u64::MAX, u64::MAX, Some(spec.clone()))],
+                    ..Default::default()
+                })
+                .map_err(|_| SignalingError::Encode)?;
+            }
         }
         let old = self.targets.get(&resource);
         if old.is_some_and(|old| {
@@ -698,12 +704,19 @@ impl NativeState {
                             core::ops::Bound::Excluded(cursor),
                             core::ops::Bound::Unbounded,
                         ))
-                        .next()
+                        .find(|resource| !self.uses_web_resource(resource))
                 })
-                .or_else(|| self.dirty.first())
+                .or_else(|| {
+                    self.dirty
+                        .iter()
+                        .find(|resource| !self.uses_web_resource(resource))
+                })
                 .cloned();
             let retirement = if self.prefer_retirement || resource.is_none() {
-                self.retiring.first().copied()
+                self.retiring
+                    .first()
+                    .copied()
+                    .filter(|reference| !wire::datagram::is_web_resource_key(*reference))
             } else {
                 None
             };
@@ -804,43 +817,14 @@ impl NativeState {
                 }
                 break;
             }
-            let previous = self.owned.get(&reference);
-            let sent = spec
-                .or_else(|| previous.map(|owned| owned.sent.clone()))
-                .ok_or(SignalingError::Invalid("missing retirement declaration"))?;
-            let next = Owned {
-                resource: resource.clone(),
-                sent_revision: revision,
-                declared_grant: previous
-                    .map_or(self.subscription_grant, |owned| owned.declared_grant),
-                sent,
-                confirmed: previous.and_then(|owned| owned.confirmed.clone()),
-                selector_revision: previous.map_or(0, |owned| owned.selector_revision),
-                selector_assembly: None,
-                execution: previous.and_then(|owned| owned.execution.clone()),
-                reported_offer: previous.and_then(|owned| owned.reported_offer),
-                retiring: retirement.is_some(),
-            };
-            let old_bytes = previous.map_or(0, Owned::retained_bytes);
-            if let Err(error) = self.account(old_bytes, next.retained_bytes()) {
+            if let Err(error) =
+                self.mark_desired_sent(reference, revision, &resource, spec, retirement.is_some())
+            {
                 batch.records.pop();
                 if batch.records.is_empty() && batch.catalog_records.is_empty() {
                     return Err(error);
                 }
                 break;
-            }
-            self.owned.insert(reference, next);
-            self.revision = revision;
-            self.prefer_retirement = retirement.is_none();
-            self.prefer_execution = true;
-            if retirement.is_some() {
-                self.retiring.remove(&reference);
-            } else {
-                self.cursor = Some(resource.clone());
-                if let Some(target) = self.targets.get_mut(&resource) {
-                    target.reference = Some(reference);
-                }
-                self.dirty.remove(&resource);
             }
         }
         if !self.catalog_first {
@@ -853,6 +837,48 @@ impl NativeState {
         self.encode_batch(&batch)
             .map(Some)
             .map_err(|_| SignalingError::Encode)
+    }
+
+    fn mark_desired_sent(
+        &mut self,
+        reference: u64,
+        revision: u64,
+        resource: &Resource,
+        spec: Option<wire::ResourceSpec>,
+        retiring: bool,
+    ) -> Result<(), SignalingError> {
+        let previous = self.owned.get(&reference);
+        let sent = spec
+            .or_else(|| previous.map(|owned| owned.sent.clone()))
+            .ok_or(SignalingError::Invalid("missing retirement declaration"))?;
+        let next = Owned {
+            resource: resource.clone(),
+            sent_revision: revision,
+            declared_grant: previous.map_or(self.subscription_grant, |owned| owned.declared_grant),
+            sent,
+            confirmed: previous.and_then(|owned| owned.confirmed.clone()),
+            selector_revision: previous.map_or(0, |owned| owned.selector_revision),
+            selector_assembly: None,
+            execution: previous.and_then(|owned| owned.execution.clone()),
+            reported_offer: previous.and_then(|owned| owned.reported_offer),
+            retiring: retiring,
+        };
+        let old_bytes = previous.map_or(0, Owned::retained_bytes);
+        self.account(old_bytes, next.retained_bytes())?;
+        self.owned.insert(reference, next);
+        self.revision = revision;
+        self.prefer_retirement = !retiring;
+        self.prefer_execution = true;
+        if retiring {
+            self.retiring.remove(&reference);
+        } else {
+            self.cursor = Some(resource.clone());
+            if let Some(target) = self.targets.get_mut(resource) {
+                target.reference = Some(reference);
+            }
+            self.dirty.remove(resource);
+        }
+        Ok(())
     }
 
     #[cfg(test)]

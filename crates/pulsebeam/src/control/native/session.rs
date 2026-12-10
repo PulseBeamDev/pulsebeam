@@ -257,6 +257,7 @@ pub(crate) struct NativeSession {
     publications: BTreeMap<(i32, String), u64>,
     dirty: BTreeMap<u64, Key>,
     resource_wire: Option<wire::resource::Reducer>,
+    reserves_web_resource_keys: bool,
     preparations: VecDeque<u64>,
     logical_bindings: BTreeMap<u64, u64>,
     logical_retirements: VecDeque<u64>,
@@ -894,7 +895,11 @@ impl NativeSession {
                 .map(|desired| desired.revision)
                 .or_else(|| record.execution.as_ref().map(|report| report.revision))
                 .ok_or(InputError::Revision)?;
-            if self.closed || revision <= self.last_revision {
+            if self.closed
+                || revision <= self.last_revision
+                || (self.reserves_web_resource_keys
+                    && reference >= wire::datagram::WEB_RESOURCE_KEY_BIT)
+            {
                 return Err(InputError::Revision);
             }
             self.last_revision = revision;
@@ -994,7 +999,24 @@ impl NativeSession {
             .map_err(|_| InputError::Capacity)?;
             return Ok(false);
         }
-        let invalid = validation::validate_spec_for(spec, self.binding_profile).is_err()
+        let ordered_web_media = self.reserves_web_resource_keys
+            && input == DesiredInput::Batch
+            && match spec.declaration.as_ref() {
+                Some(wire::resource_spec::Declaration::Publication(publication)) => matches!(
+                    &publication.kind,
+                    Some(
+                        wire::publication_spec::Kind::Audio(_)
+                            | wire::publication_spec::Kind::Video(_)
+                    )
+                ),
+                Some(wire::resource_spec::Declaration::Subscription(subscription)) => matches!(
+                    subscription.kind(),
+                    wire::TrackKind::Audio | wire::TrackKind::Video
+                ),
+                _ => false,
+            };
+        let invalid = ordered_web_media
+            || validation::validate_spec_for(spec, self.binding_profile).is_err()
             || matches!(
                 spec.declaration.as_ref(),
                 Some(wire::resource_spec::Declaration::Subscription(subscription))

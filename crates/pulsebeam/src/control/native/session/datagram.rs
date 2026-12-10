@@ -16,6 +16,15 @@ impl NativeSession {
         self.resource_wire = Some(Reducer::new(generation, capacity));
     }
 
+    pub(in crate::control) fn use_web_resource_wire(
+        &mut self,
+        generation: NonZeroU64,
+        capacity: NonZeroUsize,
+    ) {
+        self.use_resource_wire(generation, capacity);
+        self.reserves_web_resource_keys = true;
+    }
+
     pub(super) fn control_revision(&self, resource: u64) -> Option<u64> {
         self.resource_wire.as_ref()?.revision(resource)
     }
@@ -50,6 +59,9 @@ impl NativeSession {
         }
         let intent = request.intent.as_ref().ok_or(InputError::Revision)?;
         let resource = intent.resource;
+        if self.reserves_web_resource_keys && !wire::datagram::is_web_resource_key(resource) {
+            return Err(InputError::Resource(Refusal::Structure));
+        }
         let revision = intent.revision;
         let key = Key::Owned(resource);
         let owned = self.rows.get(&key).and_then(|row| row.owned.as_ref());
@@ -94,6 +106,19 @@ impl NativeSession {
     }
 
     pub(crate) fn control_media_instance(&self, resource: u64) -> Option<wire::LiteRtpInstance> {
+        let parameters = self.control_rtp_parameters(resource)?;
+        let [encoding] = parameters.encodings.as_slice() else {
+            return None;
+        };
+        Some(wire::LiteRtpInstance {
+            mid: parameters.mid.clone(),
+            primary: encoding.ssrc?,
+            repair: encoding.rtx_ssrc,
+            cname: parameters.rtcp.as_ref()?.cname.clone(),
+        })
+    }
+
+    pub(crate) fn control_rtp_parameters(&self, resource: u64) -> Option<&wire::RtpParameters> {
         use wire::{publication_spec::Kind, track_binding::Transport};
         let row = self.rows.get(&Key::Owned(resource))?.owned.as_ref()?;
         let binding = match row.declaration.declaration.as_ref()? {
@@ -108,15 +133,7 @@ impl NativeSession {
         let Transport::Rtp(parameters) = binding.transport.as_ref()? else {
             return None;
         };
-        let [encoding] = parameters.encodings.as_slice() else {
-            return None;
-        };
-        Some(wire::LiteRtpInstance {
-            mid: parameters.mid.clone(),
-            primary: encoding.ssrc?,
-            repair: encoding.rtx_ssrc,
-            cname: parameters.rtcp.as_ref()?.cname.clone(),
-        })
+        Some(parameters)
     }
 
     // The row still owns worker execution and its cutoff. Publish only the
@@ -153,6 +170,8 @@ impl NativeSession {
                             Outcome::Live(wire::ControlLive {
                                 publication_id: track.publication_id.clone(),
                                 binding_id: resource,
+                                track: self.reserves_web_resource_keys.then(|| track.clone()),
+                                activity: live.activity.filter(|_| self.reserves_web_resource_keys),
                             })
                         })
                     }

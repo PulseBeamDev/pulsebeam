@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 mod bootstrap;
 mod profile;
-pub use profile::{AppliedProfiles, ResourceCarrier};
+pub use profile::{AppliedProfiles, ResourceCarrier, WebResourceBootstrap};
 #[cfg(test)]
 mod tests;
 

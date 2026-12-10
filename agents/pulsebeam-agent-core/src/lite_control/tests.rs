@@ -134,6 +134,7 @@ fn live() -> Outcome {
     Outcome::Live(ControlLive {
         publication_id: "canonical".into(),
         binding_id: 11,
+        ..Default::default()
     })
 }
 

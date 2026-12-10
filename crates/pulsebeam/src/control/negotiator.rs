@@ -78,6 +78,7 @@ pub struct NegotiatedResources {
     media: Vec<NegotiatedMedia>,
     pub(crate) local_ufrag: String,
     pub(crate) signaling_channel: Option<SignalingChannel>,
+    pub(crate) web_resource_channel: Option<SignalingChannel>,
     pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
 }
 
@@ -88,6 +89,7 @@ impl NegotiatedResources {
             media: Vec::new(),
             local_ufrag: "test".to_owned(),
             signaling_channel: None,
+            web_resource_channel: None,
             native_handoff: None,
         }
     }
@@ -223,9 +225,20 @@ impl Negotiator {
     }
 
     pub(super) fn parse_offer(offer: String) -> Result<ValidatedOffer, NegotiatorError> {
+        Self::parse_offer_with_audio_template(offer, false)
+    }
+
+    pub(super) fn parse_native_web_offer(offer: String) -> Result<ValidatedOffer, NegotiatorError> {
+        Self::parse_offer_with_audio_template(offer, true)
+    }
+
+    fn parse_offer_with_audio_template(
+        offer: String,
+        allow_audio_template: bool,
+    ) -> Result<ValidatedOffer, NegotiatorError> {
         let offer =
             ValidatedOffer::parse(SdpOffer::new(offer)).map_err(NegotiatorError::from_accept)?;
-        Self::enforce_media_lines(offer.media())?;
+        Self::enforce_media_lines(offer.media(), allow_audio_template)?;
         Ok(offer)
     }
 
@@ -369,6 +382,7 @@ impl Negotiator {
                 media: Vec::new(),
                 local_ufrag,
                 signaling_channel: None,
+                web_resource_channel: None,
                 native_handoff: None,
             },
         ))
@@ -390,6 +404,9 @@ impl Negotiator {
                 MediaSectionKind::Application => continue,
             };
             let direction = Direction::from(section.direction);
+            if kind == MediaKind::Audio && direction == Direction::Inactive {
+                continue;
+            }
             if !matches!(direction, Direction::SendOnly | Direction::RecvOnly) {
                 return Err(NegotiatorError::InvalidResources);
             }
@@ -442,15 +459,27 @@ impl Negotiator {
             media,
             local_ufrag,
             signaling_channel: None,
+            web_resource_channel: None,
             native_handoff: None,
         })
     }
 
-    fn enforce_media_lines(media: &[OfferedMediaSection]) -> Result<(), NegotiatorError> {
+    fn enforce_media_lines(
+        media: &[OfferedMediaSection],
+        allow_audio_template: bool,
+    ) -> Result<(), NegotiatorError> {
         let (mut video_recv, mut video_send, mut audio_recv, mut audio_send, mut application) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut audio_template = false;
         for section in media.iter().filter(|section| !section.disabled) {
             let dir = Direction::from(section.direction);
+            if allow_audio_template
+                && section.kind == MediaSectionKind::Audio
+                && dir == Direction::Inactive
+                && !std::mem::replace(&mut audio_template, true)
+            {
+                continue;
+            }
             if matches!(dir, Direction::SendRecv | Direction::Inactive)
                 && section.kind != MediaSectionKind::Application
             {
@@ -626,6 +655,34 @@ mod tests {
             )
             .unwrap();
         answer
+    }
+
+    #[test]
+    fn inactive_audio_template_is_native_web_only_and_not_a_media_resource() {
+        let offer = |templates| {
+            let mut rtc = with_candidate(RtcConfig::new().build(std::time::Instant::now()));
+            let mut change = rtc.sdp_api();
+            change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+            for _ in 0..templates {
+                change.add_media(MediaKind::Audio, Direction::Inactive, None, None, None);
+            }
+            change.apply().unwrap().0.to_sdp_string()
+        };
+        let single = offer(1);
+        assert!(Negotiator::parse_offer(single.clone()).is_err());
+        assert!(Negotiator::parse_native_web_offer(offer(2)).is_err());
+        let (_, answer, resources) = negotiator()
+            .answer_validated(
+                Negotiator::parse_native_web_offer(single).unwrap(),
+                test_credentials(),
+                ReceiveTime::now(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(resources.media.len(), 1);
+        let audio = answer.split_once("m=audio ").unwrap().1;
+        assert!(audio.contains("a=inactive\r\n"));
+        assert!(!audio.contains("a=ssrc:"));
     }
 
     #[test]

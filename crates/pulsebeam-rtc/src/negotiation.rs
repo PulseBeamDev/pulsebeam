@@ -50,6 +50,7 @@ const MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 pub(crate) struct NegotiationResult {
     pub(crate) answer: SdpAnswer,
     pub(crate) session: SessionInfo,
+    pub(crate) rtp_templates: Vec<crate::RtpTemplate>,
     pub(crate) facts: NegotiatedSessionFacts,
 }
 
@@ -403,6 +404,111 @@ struct SectionBuild {
     rfc8888: bool,
 }
 
+impl SectionBuild {
+    fn answer_ccfb(&self, feedback: [Option<PacketFeedbackKind>; 2]) -> bool {
+        let [outbound, inbound] = feedback;
+        self.rfc8888
+            && ((self.facts.direction.allows_send()
+                && outbound == Some(PacketFeedbackKind::Rfc8888))
+                || (self.facts.direction.allows_receive()
+                    && inbound == Some(PacketFeedbackKind::Rfc8888)))
+    }
+
+    fn answer_payload_feedback(
+        &self,
+        codec: &crate::CodecInfo,
+        feedback: [Option<PacketFeedbackKind>; 2],
+    ) -> impl Iterator<Item = &'static str> {
+        let twcc = (self.facts.direction == Direction::Inactive
+            && self.facts.kind == SectionKind::Audio
+            && self
+                .facts
+                .extensions
+                .iter()
+                .any(|ext| TWCC_URIS.contains(&ext.uri.as_str())))
+            || feedback.contains(&Some(PacketFeedbackKind::TransportWide));
+        [
+            (codec.nack, "nack"),
+            (codec.pli, "nack pli"),
+            (codec.fir, "ccm fir"),
+            (codec.twcc && twcc, "transport-cc"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, name)| enabled.then_some(name))
+    }
+
+    fn append_rtp_templates(
+        &self,
+        raw: &[String],
+        config: &ConnectionConfig,
+        feedback: [Option<PacketFeedbackKind>; 2],
+        templates: &mut Vec<crate::RtpTemplate>,
+    ) -> Result<(), NegotiationError> {
+        let facts = &self.facts;
+        if !self.explicit_capabilities || facts.disabled || facts.kind == SectionKind::Application {
+            return Ok(());
+        }
+        let directions = match facts.direction {
+            Direction::SendOnly => &[Direction::SendOnly][..],
+            Direction::ReceiveOnly => &[Direction::ReceiveOnly],
+            Direction::Bidirectional => &[Direction::SendOnly, Direction::ReceiveOnly],
+            Direction::Inactive if inactive_audio_template(self, config) => {
+                &[Direction::SendOnly, Direction::ReceiveOnly]
+            }
+            Direction::Inactive => return Ok(()),
+        };
+        for codec in &facts.codecs {
+            let name = match codec.profile {
+                crate::CodecProfile::Opus => "opus",
+                crate::CodecProfile::H264 { .. } => "h264",
+                crate::CodecProfile::Av1 { .. } => "av1",
+                crate::CodecProfile::Vp8 => "vp8",
+                crate::CodecProfile::Vp9 { .. } => "vp9",
+                _ => return Err(NegotiationError::unsupported()),
+            };
+            let payload_feedback = self
+                .answer_payload_feedback(codec, feedback)
+                .chain(self.answer_ccfb(feedback).then_some("ack ccfb"))
+                .map(str::to_owned)
+                .collect();
+            let codec = crate::RtpCodec {
+                payload_type: codec.payload_type,
+                repair_payload_type: codec.retransmission_payload_type,
+                parameters: crate::RtpCodecParameters {
+                    name: name.to_owned(),
+                    clock_rate: codec.clock_rate,
+                    channels: codec.channels.map(u16::from),
+                    fmtp: codec_fmtp(raw, codec.payload_type)?,
+                    feedback: payload_feedback,
+                },
+            };
+            for &direction in directions {
+                let extensions = facts
+                    .extensions
+                    .iter()
+                    .filter(|ext| match direction {
+                        Direction::SendOnly => ext.direction.allows_send(),
+                        Direction::ReceiveOnly => ext.direction.allows_receive(),
+                        _ => false,
+                    })
+                    .map(|ext| crate::RtpExtensionMapping {
+                        id: ext.id,
+                        uri: ext.uri.clone(),
+                    })
+                    .collect();
+                templates.push(crate::RtpTemplate {
+                    direction,
+                    codec: codec.clone(),
+                    extensions,
+                    allow_mixed_extensions: facts.allow_mixed_extensions,
+                    reduced_size_rtcp: facts.rtcp_reduced_size,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NegotiationError(AcceptError);
 
@@ -749,9 +855,19 @@ fn negotiate_validated(
         .assert_consistency()
         .map_err(|_| NegotiationError(AcceptError::CryptographicFailure))?;
 
+    let mut rtp_templates = Vec::new();
+    for (section, raw) in builds.iter().zip(&raw.sections) {
+        section.append_rtp_templates(
+            raw,
+            config,
+            [feedback, inbound_feedback],
+            &mut rtp_templates,
+        )?;
+    }
     Ok(NegotiationResult {
         answer: SdpAnswer::new(answer_text),
         session,
+        rtp_templates,
         facts: NegotiatedSessionFacts {
             local_ice,
             local_candidates: local_candidates.into_boxed_slice(),
@@ -779,6 +895,23 @@ struct InitialMedia {
     sections: Vec<SectionBuild>,
     session: SessionInfo,
     inbound_feedback: Option<PacketFeedbackKind>,
+}
+
+fn inactive_audio_template(section: &SectionBuild, config: &ConnectionConfig) -> bool {
+    section.facts.kind == SectionKind::Audio
+        && section.facts.direction == Direction::Inactive
+        && !section.facts.disabled
+        && section.twcc
+        && section
+            .facts
+            .extensions
+            .iter()
+            .any(|ext| TWCC_URIS.contains(&ext.uri.as_str()))
+        && section.facts.ssrcs.is_empty()
+        && config
+            .rtp_capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.feedback == PacketFeedbackKind::TransportWide)
 }
 
 // Section-local facts have already passed the syntax/profile checks. This is
@@ -825,6 +958,9 @@ fn lower_initial_media(
         && builds
             .iter()
             .any(|section| section.facts.kind != SectionKind::Application)
+        && !builds
+            .iter()
+            .any(|section| inactive_audio_template(section, config))
     {
         return Err(NegotiationError(AcceptError::MissingPacketFeedback));
     }
@@ -862,11 +998,14 @@ fn lower_initial_media(
         return Err(NegotiationError(AcceptError::MissingPacketFeedback));
     }
     for section in &mut builds {
+        // An inactive template has no feedback runtime; keep its negotiated
+        // mapping so libwebrtc can offer it again on a fresh audio MID.
+        let template = inactive_audio_template(section, config);
         section.facts.extensions = std::mem::take(&mut section.facts.extensions)
             .into_vec()
             .into_iter()
             .filter_map(|mut extension| {
-                if TWCC_URIS.contains(&extension.uri.as_str()) {
+                if TWCC_URIS.contains(&extension.uri.as_str()) && !template {
                     let send = feedback == Some(PacketFeedbackKind::TransportWide)
                         && section.facts.direction.allows_send()
                         && extension.direction.allows_send();
@@ -2103,28 +2242,12 @@ fn format_answer_section(
         }
     }
     if section.explicit_capabilities && !disabled {
-        if section.rfc8888
-            && ((section.facts.direction.allows_send()
-                && feedback[0] == Some(PacketFeedbackKind::Rfc8888))
-                || (section.facts.direction.allows_receive()
-                    && feedback[1] == Some(PacketFeedbackKind::Rfc8888)))
-        {
+        if section.answer_ccfb(feedback) {
             output.push_str("a=rtcp-fb:* ack ccfb\r\n");
         }
         for codec in &section.facts.codecs {
-            let selected = |kind| feedback.contains(&Some(kind));
-            for (allowed, name) in [
-                (codec.nack, "nack"),
-                (codec.pli, "nack pli"),
-                (codec.fir, "ccm fir"),
-                (
-                    codec.twcc && selected(PacketFeedbackKind::TransportWide),
-                    "transport-cc",
-                ),
-            ] {
-                if allowed {
-                    output.push_str(&format!("a=rtcp-fb:{} {name}\r\n", codec.payload_type));
-                }
+            for name in section.answer_payload_feedback(codec, feedback) {
+                output.push_str(&format!("a=rtcp-fb:{} {name}\r\n", codec.payload_type));
             }
         }
     }

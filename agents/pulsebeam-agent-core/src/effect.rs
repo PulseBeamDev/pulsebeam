@@ -85,6 +85,7 @@ impl core::fmt::Debug for QuicAdmit {
 pub struct BootstrapCapabilities {
     pub rtp: pulsebeam_proto::state::RtpCapabilities,
     pub data_delivery: Vec<pulsebeam_proto::state::DataDelivery>,
+    pub web_resources: Option<pulsebeam_proto::native_lite::WebResourceBootstrap>,
 }
 
 impl BootstrapCapabilities {
@@ -282,6 +283,7 @@ pub fn negotiated_slot_bindings(
         mid: Option<String>,
         kind: Option<MediaKind>,
         direction: Option<MediaDirection>,
+        inactive: bool,
     }
 
     let mut sections = Vec::<Section>::new();
@@ -300,6 +302,7 @@ pub fn negotiated_slot_bindings(
                 mid: None,
                 kind,
                 direction: session_direction,
+                inactive: false,
             });
         } else if let Some(mid) = line.strip_prefix("a=mid:") {
             let section = sections
@@ -312,6 +315,16 @@ pub fn negotiated_slot_bindings(
             let direction = match line {
                 "a=sendonly" => Some(MediaDirection::SendOnly),
                 "a=recvonly" => Some(MediaDirection::ReceiveOnly),
+                "a=inactive"
+                    if sections
+                        .last()
+                        .is_some_and(|section| section.kind == Some(MediaKind::Audio)) =>
+                {
+                    if let Some(section) = sections.last_mut() {
+                        section.inactive = true;
+                    }
+                    None
+                }
                 "a=sendrecv" | "a=inactive" => {
                     if sections.last().is_none_or(|section| section.kind.is_none()) {
                         None
@@ -331,7 +344,7 @@ pub fn negotiated_slot_bindings(
 
     let rtp_count = sections
         .iter()
-        .filter(|section| section.kind.is_some())
+        .filter(|section| section.kind.is_some() && !section.inactive)
         .count();
     let mut bindings = Vec::new();
     let mut bound_indices = alloc::collections::BTreeSet::new();
@@ -346,6 +359,9 @@ pub fn negotiated_slot_bindings(
         let kind = section
             .kind
             .ok_or("negotiated MID is not an RTP media section")?;
+        if section.inactive {
+            return Err("inactive SDP template cannot have a slot binding");
+        }
         let direction = section
             .direction
             .ok_or("SDP RTP media section has no direction")?;

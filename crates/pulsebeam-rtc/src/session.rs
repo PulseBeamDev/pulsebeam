@@ -111,6 +111,15 @@ pub struct CodecInfo {
     pub(crate) fir: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RtpTemplate {
+    pub direction: MediaDirection,
+    pub codec: crate::RtpCodec,
+    pub extensions: Vec<crate::RtpExtensionMapping>,
+    pub allow_mixed_extensions: bool,
+    pub reduced_size_rtcp: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketFeedbackKind {
     TransportWide,

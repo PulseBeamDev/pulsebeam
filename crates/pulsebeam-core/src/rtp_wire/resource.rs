@@ -1,0 +1,69 @@
+use super::{BareRtp, RTP_HEADER_BYTES};
+
+pub const SCTP_RESOURCE_CHANNEL: u16 = 1;
+pub const SCTP_RESOURCE_LABEL: &str = "v1/sys/resource";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResourceSender {
+    Client,
+    Edge,
+}
+
+/// One complete control payload in one RTP packet on the authenticated SCTP
+/// channel. Only the matching direction's primary is accepted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SctpResourceRtp(BareRtp);
+
+impl SctpResourceRtp {
+    pub fn new(sender: ResourceSender, max_payload_bytes: usize) -> Option<Self> {
+        let ssrc = match sender {
+            ResourceSender::Client => 1,
+            ResourceSender::Edge => 2,
+        };
+        let wire_bytes = u16::try_from(max_payload_bytes.checked_add(RTP_HEADER_BYTES)?).ok()?;
+        Some(Self(BareRtp::new(ssrc, 111, wire_bytes)?))
+    }
+
+    pub fn packet(self, sequence: u16, timestamp: u32, payload: &[u8]) -> Option<Vec<u8>> {
+        if payload.is_empty() || payload.len() > self.0.payload_budget() {
+            return None;
+        }
+        let mut packet = Vec::with_capacity(payload.len().checked_add(RTP_HEADER_BYTES)?);
+        self.0
+            .write(sequence, timestamp, true, payload, &mut packet)
+            .then_some(packet)
+    }
+
+    pub fn payload(self, bytes: &[u8]) -> Option<&[u8]> {
+        let packet = self.0.parse(bytes).ok()?;
+        (packet.marker() && packet.padding_len() == 0 && !packet.payload().is_empty())
+            .then_some(packet.payload())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_direction_and_bounded_unpadded_packet() {
+        let client = SctpResourceRtp::new(ResourceSender::Client, 1024).unwrap();
+        let edge = SctpResourceRtp::new(ResourceSender::Edge, 1024).unwrap();
+        let body = [0x42; 1024];
+        let packet = client.packet(u16::MAX, 1, &body).unwrap();
+        assert_eq!(packet.len(), 1036);
+        assert_eq!(client.payload(&packet), Some(body.as_slice()));
+        assert!(edge.payload(&packet).is_none());
+        assert!(client.packet(0, 2, &[0; 1025]).is_none());
+        assert!(client.packet(0, 2, &[]).is_none());
+
+        let mut packet = edge.packet(0, 2, &[42]).unwrap();
+        assert_eq!(edge.payload(&packet), Some([42].as_slice()));
+        let [first, ..] = packet.as_mut_slice() else {
+            panic!()
+        };
+        *first |= 0x20;
+        packet.push(1);
+        assert!(edge.payload(&packet).is_none());
+    }
+}

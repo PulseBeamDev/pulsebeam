@@ -31,6 +31,7 @@ fn live() -> ControlLive {
     ControlLive {
         publication_id: "exact_source".into(),
         binding_id: 1,
+        ..Default::default()
     }
 }
 

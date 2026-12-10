@@ -136,6 +136,13 @@ struct ResourceImage {
 }
 
 impl LiteControl {
+    pub(crate) fn web() -> Self {
+        Self {
+            last_resource: datagram::WEB_RESOURCE_KEY_BIT,
+            ..Self::default()
+        }
+    }
+
     /// Attach a fresh physical binding, never a predecessor or a reused
     /// generation. `catalog_scope` attests the exact authorized catalog scope
     /// (including subject and grants). Reuse it only if authorization is known
@@ -197,6 +204,16 @@ impl LiteControl {
         let id = next_serial(&mut self.last_resource)?;
         self.resources.insert(id, Resource::default());
         Ok(id)
+    }
+
+    pub(crate) fn forget_gone(&mut self, id: u64) {
+        if self
+            .resources
+            .get(&id)
+            .is_some_and(|resource| resource.gone)
+        {
+            self.resources.remove(&id);
+        }
     }
 
     /// Previously submitted live desire needing fresh RTP preparation. The host
