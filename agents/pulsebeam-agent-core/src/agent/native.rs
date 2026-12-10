@@ -2000,66 +2000,63 @@ fn allocate_media(
     if session.media_retirement.is_some() || session.media_allocation.is_some() {
         return;
     }
-    loop {
-        let next = session.media_capacity.retry().or_else(|| {
-            session
-                .media_wanted
-                .iter()
-                .find(|(slot, want)| {
-                    !session.media_leases.contains_key(*slot)
-                        && matching_block(session, slot, want).is_none()
-                        && !session.media_capacity.contains(slot)
-                })
-                .map(|(slot, want)| (slot.clone(), want.clone()))
-        });
-        let Some((slot, want)) = next else {
-            return;
-        };
-        let allocation = want.allocation.clone();
-        let reserved = session
-            .bootstrap_slots
-            .values()
-            .find(|reserved| {
-                session.bootstrap_anchor.as_deref() != Some(reserved.mid.as_str())
-                    && reserved.kind == allocation.slot.kind()
-                    && reserved.direction == allocation.slot.direction()
-                    && prepared_binding(session, &reserved.slot).is_some_and(|binding| {
-                        binding_matches_format(
-                            binding,
-                            allocation.format.as_ref(),
-                            allocation.video_codec,
-                        )
-                    })
+    let next = session.media_capacity.retry().or_else(|| {
+        session
+            .media_wanted
+            .iter()
+            .find(|(slot, want)| {
+                !session.media_leases.contains_key(*slot)
+                    && matching_block(session, slot, want).is_none()
+                    && !session.media_capacity.contains(slot)
             })
-            .cloned();
-        let operation = ids.operation();
-        let generation = session.generation;
-        let effect = if let Some(reserved) = &reserved {
-            session.bootstrap_slots.remove(&reserved.slot);
-            if let Some(Ok(prepared)) = &mut session.media_preparation {
-                prepared.remove(&reserved.slot);
-            }
-            RtcEffect::ClaimBootstrapMedia {
-                generation,
-                operation,
-                reserved: reserved.clone(),
-                allocation,
-            }
-        } else {
-            RtcEffect::AllocateMedia {
-                generation,
-                operation,
-                allocations: vec![allocation],
-            }
-        };
-        effects.push_back(Effect::Rtc(effect));
-        session.media_allocation = Some(MediaAllocation {
-            operation,
-            reserved,
-            wanted: [(slot, want)].into(),
-        });
+            .map(|(slot, want)| (slot.clone(), want.clone()))
+    });
+    let Some((slot, want)) = next else {
         return;
-    }
+    };
+    let allocation = want.allocation.clone();
+    let reserved = session
+        .bootstrap_slots
+        .values()
+        .find(|reserved| {
+            session.bootstrap_anchor.as_deref() != Some(reserved.mid.as_str())
+                && reserved.kind == allocation.slot.kind()
+                && reserved.direction == allocation.slot.direction()
+                && prepared_binding(session, &reserved.slot).is_some_and(|binding| {
+                    binding_matches_format(
+                        binding,
+                        allocation.format.as_ref(),
+                        allocation.video_codec,
+                    )
+                })
+        })
+        .cloned();
+    let operation = ids.operation();
+    let generation = session.generation;
+    let effect = if let Some(reserved) = &reserved {
+        session.bootstrap_slots.remove(&reserved.slot);
+        if let Some(Ok(prepared)) = &mut session.media_preparation {
+            prepared.remove(&reserved.slot);
+        }
+        RtcEffect::ClaimBootstrapMedia {
+            generation,
+            operation,
+            reserved: reserved.clone(),
+            allocation,
+        }
+    } else {
+        RtcEffect::AllocateMedia {
+            generation,
+            operation,
+            allocations: vec![allocation],
+        }
+    };
+    effects.push_back(Effect::Rtc(effect));
+    session.media_allocation = Some(MediaAllocation {
+        operation,
+        reserved,
+        wanted: [(slot, want)].into(),
+    });
 }
 
 pub(super) fn receiver_track<'a>(

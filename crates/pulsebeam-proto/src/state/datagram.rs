@@ -14,9 +14,10 @@ use crate::catalog::MAX_CATALOG_CURSOR_BYTES;
 
 use super::{
     ControlCatalogRequest, ControlCatalogResult, ControlIntent, ControlOwnershipRequest,
-    ControlOwnershipResult, ControlResult, Failure, FailureCode, LiteMediaIntent, ResourceSettings,
-    control_catalog_page, control_catalog_record, control_catalog_result, control_intent,
-    control_result, resource_settings,
+    ControlOwnershipResult, ControlResult, Failure, FailureCode, LiteMediaIntent, LiteRtpInstance,
+    ResourceObservation, ResourceRequest, ResourceSettings, WebRtpInstance, control_catalog_page,
+    control_catalog_record, control_catalog_result, control_intent, control_result,
+    resource_request, resource_settings,
     validation::{
         is_application_name, valid_successor_receipt, validate_participant, validate_track,
     },
@@ -60,6 +61,79 @@ pub fn decode_lite_media_intent(
     max_rtp_payload: usize,
 ) -> Result<LiteMediaIntent, Error> {
     decode(payload, max_rtp_payload, valid_lite_media_intent)
+}
+
+pub fn encode_resource_request(request: &ResourceRequest, budget: usize) -> Result<Vec<u8>, Error> {
+    encode(request, budget, valid_resource_request)
+}
+
+pub fn decode_resource_request(payload: &[u8], budget: usize) -> Result<ResourceRequest, Error> {
+    decode(payload, budget, valid_resource_request)
+}
+
+pub fn encode_resource_observation(
+    observation: &ResourceObservation,
+    budget: usize,
+) -> Result<Vec<u8>, Error> {
+    encode(observation, budget, valid_resource_observation)
+}
+
+pub fn decode_resource_observation(
+    payload: &[u8],
+    budget: usize,
+) -> Result<ResourceObservation, Error> {
+    decode(payload, budget, valid_resource_observation)
+}
+
+fn valid_resource_observation(observation: &ResourceObservation) -> bool {
+    observation.generation != 0 && observation.result.as_ref().is_some_and(valid_result)
+}
+
+pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
+    use control_intent::Action;
+    use resource_request::Attachment;
+
+    request.generation != 0
+        && request.intent.as_ref().is_some_and(|intent| {
+            valid_intent(intent)
+                && match (&intent.action, &request.attachment) {
+                    (_, None) => true,
+                    (Some(Action::Retire(_)), Some(_)) => false,
+                    (_, Some(Attachment::Lite(instance))) => valid_lite_instance(instance),
+                    (_, Some(Attachment::Web(instance))) => valid_web_instance(instance),
+                }
+        })
+}
+
+fn valid_web_instance(instance: &WebRtpInstance) -> bool {
+    is_application_name(&instance.mid)
+        && valid_cname(&instance.cname)
+        && (1..=3).contains(&instance.encodings.len())
+        && instance
+            .encodings
+            .iter()
+            .enumerate()
+            .all(|(index, encoding)| {
+                encoding.primary != 0
+                    && encoding
+                        .repair
+                        .is_none_or(|rtx| rtx != 0 && rtx != encoding.primary)
+                    && encoding
+                        .rid
+                        .as_ref()
+                        .map_or(instance.encodings.len() == 1, |rid| {
+                            rid.len() <= 16 && is_application_name(rid)
+                        })
+                    && instance.encodings.iter().take(index).all(|previous| {
+                        encoding.primary != previous.primary
+                            && Some(encoding.primary) != previous.repair
+                            && encoding.repair != Some(previous.primary)
+                            && encoding
+                                .repair
+                                .is_none_or(|rtx| Some(rtx) != previous.repair)
+                            && encoding.rid != previous.rid
+                    })
+            })
 }
 
 pub fn encode_catalog_request(
@@ -210,18 +284,20 @@ fn valid_intent(intent: &ControlIntent) -> bool {
 fn valid_lite_media_intent(request: &LiteMediaIntent) -> bool {
     request.intent.as_ref().is_some_and(|intent| {
         valid_intent(intent) && !matches!(intent.action, Some(control_intent::Action::Retire(_)))
-    }) && request.instance.as_ref().is_some_and(|instance| {
-        is_application_name(&instance.mid)
-            && instance.primary != 0
-            && instance
-                .repair
-                .is_none_or(|ssrc| ssrc != 0 && ssrc != instance.primary)
-            && (1..=64).contains(&instance.cname.len())
-            && !instance
-                .cname
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-    })
+    }) && request.instance.as_ref().is_some_and(valid_lite_instance)
+}
+
+fn valid_lite_instance(instance: &LiteRtpInstance) -> bool {
+    is_application_name(&instance.mid)
+        && instance.primary != 0
+        && instance
+            .repair
+            .is_none_or(|ssrc| ssrc != 0 && ssrc != instance.primary)
+        && valid_cname(&instance.cname)
+}
+
+fn valid_cname(cname: &str) -> bool {
+    (1..=64).contains(&cname.len()) && !cname.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn valid_subscription_settings(settings: &ResourceSettings) -> bool {
@@ -321,6 +397,69 @@ mod tests {
         VideoReceiveOptions, control_intent::Action, control_result::Outcome,
         resource_settings::Receive,
     };
+
+    #[test]
+    fn shared_request_is_bounded_canonical_and_disjoint_from_legacy_messages() {
+        use super::super::web_rtp_instance::Encoding;
+        use resource_request::Attachment;
+
+        let mut request = ResourceRequest {
+            generation: 1,
+            intent: Some(decode_intent(RETIRE, MAX_CONTROL_BYTES).unwrap()),
+            attachment: None,
+        };
+        let expected = [0xb0, 1, 1, 0xba, 1, 6, 8, 9, 16, 4, 42, 0];
+        assert_eq!(
+            encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_resource_request(&expected, expected.len()),
+            Ok(request.clone())
+        );
+        assert!(decode_intent(&expected, MAX_CONTROL_BYTES).is_err());
+        assert_eq!(
+            decode_resource_request(&expected, 11),
+            Err(Error::FrameSize)
+        );
+        assert!(
+            decode_resource_request(
+                &[expected.as_slice(), &[0xb0, 1, 1]].concat(),
+                MAX_CONTROL_BYTES
+            )
+            .is_err()
+        );
+
+        let encoding = |primary, repair, rid: &str| Encoding {
+            primary,
+            repair: Some(repair),
+            rid: Some(rid.into()),
+        };
+        let web = WebRtpInstance {
+            mid: "cold".into(),
+            cname: "observed".into(),
+            encodings: vec![encoding(11, 12, "l"), encoding(21, 22, "h")],
+        };
+        request.attachment = Some(Attachment::Web(web));
+        assert_eq!(
+            encode_resource_request(&request, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+        request.intent = Some(decode_intent(PUBLISH, MAX_CONTROL_BYTES).unwrap());
+        let attached = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            decode_resource_request(&attached, MAX_CONTROL_BYTES),
+            Ok(request.clone())
+        );
+        let Some(Attachment::Web(web)) = &mut request.attachment else {
+            panic!()
+        };
+        web.encodings.push(encoding(12, 32, "x"));
+        assert_eq!(
+            encode_resource_request(&request, MAX_CONTROL_BYTES),
+            Err(Error::Structure)
+        );
+    }
 
     const PUBLISH: &[u8] = &[
         0x08, 9, 0x10, 2, 0x1a, 11, 0x0a, 1, b'p', 0x10, 7, 0x1a, 2, 0x08, 0, 0x20, 11,

@@ -39,6 +39,115 @@ fn byte_record(id: u32, direction: Direction) -> RtpProfile {
 }
 
 #[test]
+fn web_template_uses_only_the_applied_rtp_envelope() {
+    let PayloadFormat::Media { codec } = media(1, Direction::ClientToEdge).format else {
+        panic!()
+    };
+    let mut applied = crate::state::RtpParameters {
+        extmap_allow_mixed: Some(true),
+        mid: "reserved".into(),
+        codec: Some(crate::state::RtpCodecParameters {
+            payload_type: Some(109),
+            rtx_payload_type: Some(110),
+            format: Some(codec),
+            feedback: vec!["transport-cc".into()],
+        }),
+        header_extensions: vec![RtpHeaderExtensionParameters {
+            id: 16,
+            uri: "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01".into(),
+        }],
+        encodings: vec![crate::state::RtpEncodingParameters {
+            ssrc: Some(7),
+            rtx_ssrc: Some(9),
+            ..Default::default()
+        }],
+        rtcp: Some(crate::state::RtcpParameters {
+            cname: "reserved".into(),
+            reduced_size: true,
+        }),
+    };
+    let profile = |applied| {
+        RtpProfile::from_applied_media(
+            1,
+            Direction::ClientToEdge,
+            ResourceCarrier::Web,
+            ExtensionForm::Mixed,
+            applied,
+        )
+    };
+    let selected = profile(&applied).unwrap();
+    assert_eq!(selected.payload_type, 109);
+    assert_eq!(selected.rtx_payload_type, Some(110));
+    assert_eq!(selected.feedback, ["transport-cc"]);
+    assert_eq!(selected.header_extensions, applied.header_extensions);
+    assert_eq!(selected.rtcp_mode, RtcpMode::ReducedSize);
+    assert!(selected.validate().is_err()); // not a Lite template
+    applied.mid = "different".into();
+    applied.encodings.clear();
+    assert_eq!(profile(&applied), Ok(selected));
+}
+
+#[test]
+fn applied_profiles_hold_direction_carrier_format_and_packet_budget() {
+    use crate::state::{
+        ControlIntent, ControlPublication, LiteRtpInstance, ResourceRequest, ResourceSettings,
+        control_intent::Action, resource_request::Attachment,
+    };
+    use std::num::NonZeroUsize;
+
+    let budget = NonZeroUsize::new(1152).unwrap();
+    let upload = media(1, Direction::ClientToEdge);
+    let profiles = AppliedProfiles::new(
+        ResourceCarrier::Lite,
+        vec![
+            (upload.clone(), budget),
+            (media(2, Direction::EdgeToClient), budget),
+        ],
+    )
+    .unwrap();
+    let mut request = ResourceRequest {
+        generation: 1,
+        intent: Some(ControlIntent {
+            resource: 1,
+            revision: 1,
+            action: Some(Action::Publication(ControlPublication {
+                name: "voice".into(),
+                profile_id: 1,
+                settings: Some(ResourceSettings {
+                    enabled: Some(true),
+                    receive: None,
+                }),
+                ..ControlPublication::default()
+            })),
+        }),
+        attachment: Some(Attachment::Lite(LiteRtpInstance {
+            mid: "cold".into(),
+            primary: 7,
+            repair: Some(8),
+            cname: "applied".into(),
+        })),
+    };
+    assert_eq!(profiles.resolve(&request), Ok((&upload, budget)));
+    let web = AppliedProfiles::new(ResourceCarrier::Web, vec![(upload, budget)]).unwrap();
+    assert!(web.resolve(&request).is_err());
+    let Some(Attachment::Lite(instance)) = &mut request.attachment else {
+        panic!()
+    };
+    instance.repair = None;
+    assert!(profiles.resolve(&request).is_err());
+    request.attachment = None;
+    let Some(Action::Publication(value)) = request
+        .intent
+        .as_mut()
+        .and_then(|intent| intent.action.as_mut())
+    else {
+        panic!()
+    };
+    value.profile_id = 2;
+    assert!(profiles.resolve(&request).is_err());
+}
+
+#[test]
 fn exact_profiles_round_trip_without_reinterpreting_direction()
 -> Result<(), Box<dyn std::error::Error>> {
     let upload = media(17, Direction::ClientToEdge);

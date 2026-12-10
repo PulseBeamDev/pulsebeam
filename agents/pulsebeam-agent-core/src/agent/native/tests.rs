@@ -366,24 +366,7 @@ fn allocation_claims_a_compatible_bootstrap_mid_without_an_offer() {
     let mut want = media_want(active, resource, &slot, None).unwrap();
     want.allocation.video_codec = Some(crate::VideoCodecRequirement::H264);
     active.media_wanted.insert(slot.clone(), want.clone());
-    let av1_slot = MediaSlot::LocalVideo("before-camera".into());
-    let mut unavailable = media_want(
-        active,
-        Resource::Publication {
-            kind: state::TrackKind::Video,
-            track_id: "before-camera".into(),
-        },
-        &av1_slot,
-        None,
-    )
-    .unwrap();
-    unavailable.allocation.video_codec = Some(crate::VideoCodecRequirement::Av1);
-    active
-        .media_wanted
-        .insert(av1_slot.clone(), unavailable.clone());
     allocate_media(active, &mut agent.ids, &mut agent.effects);
-    let blocked = matching_block(active, &av1_slot, &unavailable).unwrap();
-    assert_eq!(blocked.error.code, crate::ffi::ErrorCode::Unsupported);
     let Some(Effect::Rtc(RtcEffect::ClaimBootstrapMedia {
         generation: actual,
         operation,

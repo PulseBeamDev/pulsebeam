@@ -142,23 +142,49 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
             generation: 1,
             resource,
         },
-        BindingChange::Prepare(replacement),
-    ]: [BindingChange; 2] = agent
+    ]: [BindingChange; 1] = agent
         .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
         .unwrap()
         .try_into()
         .unwrap()
     else {
-        panic!("replacement must not inherit the prepared binding")
+        panic!("replacement must wait for the exact cutoff")
     };
     assert_eq!(resource, target.resource());
-    assert_eq!(target.target(), replacement.target());
-    assert_ne!(resource, replacement.resource());
     assert!(control.binding_prepared(&target, instance, NOW).is_err());
     let retire = control.poll(NOW).unwrap().unwrap();
     let retire = datagram::decode_intent(&retire.payload, BUDGET).unwrap();
     assert_eq!((retire.resource, retire.revision), (resource, 2));
     assert!(matches!(retire.action, Some(Action::Retire(_))));
+    assert!(
+        agent
+            .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+            .unwrap()
+            .is_empty()
+    );
+    let confirmed = datagram::encode_result(
+        &wire::ControlResult {
+            resource,
+            revision: retire.revision,
+            version: 1,
+            outcome: Some(wire::control_result::Outcome::Retired(
+                wire::control_result::Retired {},
+            )),
+        },
+        BUDGET,
+    )
+    .unwrap();
+    assert!(control.receive(1, &confirmed, NOW).is_some());
+    let [BindingChange::Prepare(replacement)]: [BindingChange; 1] = agent
+        .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
+        .unwrap()
+        .try_into()
+        .unwrap()
+    else {
+        panic!("replacement must prepare after cutoff")
+    };
+    assert_eq!(target.target(), replacement.target());
+    assert_ne!(resource, replacement.resource());
     control.connect(2, BUDGET, NonZeroU64::new(1), NOW).unwrap();
     let [BindingChange::Prepare(reconnected)]: [BindingChange; 1] = agent
         .reconcile_lite(&mut control, 2, ROOM, "me", &profiles, NOW)

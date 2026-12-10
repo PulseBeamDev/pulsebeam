@@ -18,8 +18,8 @@ use catalog::Query;
 pub use catalog::{CatalogProblem, CatalogSnapshot, CatalogView};
 use pulsebeam_proto::state::{
     ControlIntent, ControlOwnershipRequest, ControlResult, LiteMediaIntent, LiteRtpInstance,
-    SuccessorReceipt, control_intent::Action, control_result::Outcome, datagram,
-    validation::is_application_name,
+    ResourceRequest, SuccessorReceipt, control_intent::Action, control_result::Outcome, datagram,
+    resource_request::Attachment, validation::is_application_name,
 };
 
 /// Simultaneously active, reserved, or retiring resource lifetimes.
@@ -101,6 +101,7 @@ impl fmt::Debug for SuccessorProof {
 #[derive(Debug, Default)]
 pub struct LiteControl {
     generation: u64,
+    shared_resources: bool,
     budget: Option<usize>,
     last_resource: u64,
     resources: BTreeMap<u64, Resource>,
@@ -121,6 +122,7 @@ struct OwnershipQuery {
 struct Resource {
     revision: u64,
     retiring: bool,
+    gone: bool,
     sent: Option<ResourceImage>,
     managed: Option<managed::Managed>,
 }
@@ -150,11 +152,24 @@ impl LiteControl {
             return Err(Error::Budget);
         }
         self.detach();
+        self.shared_resources = false;
         self.generation = generation;
         self.budget = Some(max_rtp_payload.min(datagram::MAX_CONTROL_BYTES));
         self.catalog_serial = 0;
         self.ownership_serial = 0;
         self.reset_catalog(catalog_scope, now);
+        Ok(())
+    }
+
+    pub fn connect_shared(
+        &mut self,
+        generation: u64,
+        max_rtp_payload: usize,
+        catalog_scope: Option<NonZeroU64>,
+        now: Duration,
+    ) -> Result<(), Error> {
+        self.connect(generation, max_rtp_payload, catalog_scope, now)?;
+        self.shared_resources = true;
         Ok(())
     }
 
@@ -174,7 +189,7 @@ impl LiteControl {
         self.ownership = None;
         self.resources.retain(|_, resource| {
             resource.sent = None;
-            !resource.retiring && resource.managed.is_none()
+            !resource.retiring && !resource.gone && resource.managed.is_none()
         });
         for query in self.queries.values_mut() {
             query.reset(None, false);
@@ -213,6 +228,29 @@ impl LiteControl {
         instance: Option<LiteRtpInstance>,
         now: Duration,
     ) -> Result<(), Error> {
+        self.submit_resource(generation, intent, instance.map(Attachment::Lite), now)
+    }
+
+    pub fn submit_shared(
+        &mut self,
+        generation: u64,
+        intent: ControlIntent,
+        attachment: Option<Attachment>,
+        now: Duration,
+    ) -> Result<(), Error> {
+        if !self.shared_resources {
+            return Err(Error::Generation);
+        }
+        self.submit_resource(generation, intent, attachment, now)
+    }
+
+    fn submit_resource(
+        &mut self,
+        generation: u64,
+        intent: ControlIntent,
+        attachment: Option<Attachment>,
+        now: Duration,
+    ) -> Result<(), Error> {
         let budget = self.budget_for(generation).ok_or(Error::Generation)?;
         if matches!(intent.action, Some(Action::Retire(_))) {
             return Err(Error::Retirement);
@@ -221,14 +259,23 @@ impl LiteControl {
             .resources
             .get_mut(&intent.resource)
             .ok_or(Error::UnknownResource)?;
-        if resource.retiring {
+        if resource.retiring || resource.gone {
             return Err(Error::Retiring);
         }
         if intent.revision < resource.revision {
             return Err(Error::Revision);
         }
         let revision = intent.revision;
-        let bytes = if let Some(instance) = instance {
+        let bytes = if self.shared_resources {
+            datagram::encode_resource_request(
+                &ResourceRequest {
+                    generation,
+                    intent: Some(intent),
+                    attachment,
+                },
+                budget,
+            )
+        } else if let Some(Attachment::Lite(instance)) = attachment {
             datagram::encode_lite_media_intent(
                 &LiteMediaIntent {
                     intent: Some(intent),
@@ -257,16 +304,25 @@ impl LiteControl {
             self.resources.remove(&id);
             return Ok(());
         };
-        let bytes = datagram::encode_intent(
-            &ControlIntent {
-                resource: id,
-                revision,
-                action: Some(Action::Retire(
-                    pulsebeam_proto::state::control_intent::Retire {},
-                )),
-            },
-            budget,
-        )
+        let intent = ControlIntent {
+            resource: id,
+            revision,
+            action: Some(Action::Retire(
+                pulsebeam_proto::state::control_intent::Retire {},
+            )),
+        };
+        let bytes = if self.shared_resources {
+            datagram::encode_resource_request(
+                &ResourceRequest {
+                    generation: self.generation,
+                    intent: Some(intent),
+                    attachment: None,
+                },
+                budget,
+            )
+        } else {
+            datagram::encode_intent(&intent, budget)
+        }
         .map_err(Error::Codec)?;
         resource.install(revision, bytes, now)?;
         resource.retiring = true;
@@ -394,7 +450,15 @@ impl LiteControl {
             self.ownership = None;
             return Some(Update::Ownership(result.successor.map(SuccessorProof)));
         }
-        if let Ok(result) = datagram::decode_result(payload, budget) {
+        let result = if self.shared_resources {
+            datagram::decode_resource_observation(payload, budget)
+                .ok()
+                .filter(|message| message.generation == generation)
+                .and_then(|message| message.result)
+        } else {
+            datagram::decode_result(payload, budget).ok()
+        };
+        if let Some(result) = result {
             let resource = self.resources.get_mut(&result.resource)?;
             let image = resource.sent.as_mut()?;
             if result.revision != resource.revision
@@ -414,7 +478,17 @@ impl LiteControl {
                 return None;
             }
             image.version = result.version;
-            image.retry.deadline = None;
+            if self.shared_resources {
+                resource.gone |= matches!(result.outcome, Some(Outcome::Gone(_)));
+                image.retry.attempts = FAST_RETRY.len().saturating_add(1);
+            }
+            image.retry.deadline = if self.shared_resources
+                && !matches!(result.outcome, Some(Outcome::Retired(_) | Outcome::Gone(_)))
+            {
+                now.checked_add(RESOURCE_RECHECK)
+            } else {
+                None
+            };
             if matches!(result.outcome, Some(Outcome::Retired(_))) {
                 self.resources.remove(&result.resource);
             }

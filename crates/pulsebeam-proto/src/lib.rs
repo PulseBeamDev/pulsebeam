@@ -161,6 +161,7 @@ pub mod state {
     pub mod datagram;
     mod format;
     pub use format::*;
+    pub mod resource;
     pub mod sdp;
     pub mod validation;
 }

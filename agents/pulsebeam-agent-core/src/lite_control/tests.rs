@@ -10,6 +10,8 @@ use pulsebeam_proto::state::{
     track,
 };
 
+mod shared;
+
 const BUDGET: usize = datagram::MAX_CONTROL_BYTES;
 const ROOM: &str = "library";
 

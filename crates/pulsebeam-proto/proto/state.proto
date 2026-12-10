@@ -1005,6 +1005,34 @@ message LiteRtpInstance {
   string cname = 4;
 }
 
+// Shared resource wire. Generation is the authenticated physical control
+// generation, not a resource identity or an authorization credential.
+message ResourceRequest {
+  uint64 generation = 22;
+  ControlIntent intent = 23;
+  oneof attachment {
+    LiteRtpInstance lite = 24;
+    WebRtpInstance web = 25;
+  }
+}
+
+message WebRtpInstance {
+  string mid = 1;
+  string cname = 2;
+  repeated Encoding encodings = 3;
+
+  message Encoding {
+    fixed32 primary = 1;
+    optional fixed32 repair = 2;
+    optional string rid = 3;
+  }
+}
+
+message ResourceObservation {
+  uint64 generation = 26;
+  ControlResult result = 27;
+}
+
 // Request the current HTTPS ownership successor proof. This is not a media
 // receipt. Retry with the same correlation ID; the proof itself can rotate.
 message ControlOwnershipRequest {

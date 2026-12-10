@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
+    num::NonZeroUsize,
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -119,7 +120,50 @@ pub struct RtpProfile {
 }
 
 impl RtpProfile {
+    pub fn from_applied_media(
+        id: u32,
+        direction: Direction,
+        carrier: ResourceCarrier,
+        extension_form: ExtensionForm,
+        applied: &crate::state::RtpParameters,
+    ) -> Result<Self, InvalidProfile> {
+        let codec = applied.codec.as_ref().ok_or(InvalidProfile)?;
+        let rtcp = applied.rtcp.as_ref().ok_or(InvalidProfile)?;
+        if applied.extmap_allow_mixed.unwrap_or(false) != (extension_form == ExtensionForm::Mixed) {
+            return Err(InvalidProfile);
+        }
+        let profile = Self {
+            id,
+            direction,
+            format: PayloadFormat::Media {
+                codec: codec.format.clone().ok_or(InvalidProfile)?,
+            },
+            payload_type: u8::try_from(codec.payload_type.ok_or(InvalidProfile)?)
+                .map_err(|_| InvalidProfile)?,
+            rtx_payload_type: codec
+                .rtx_payload_type
+                .map(u8::try_from)
+                .transpose()
+                .map_err(|_| InvalidProfile)?,
+            header_extensions: applied.header_extensions.clone(),
+            extension_form,
+            rtcp_mode: if rtcp.reduced_size {
+                RtcpMode::ReducedSize
+            } else {
+                RtcpMode::Compound
+            },
+            feedback: codec.feedback.clone(),
+        };
+        profile.validate_for(carrier)?;
+        Ok(profile)
+    }
+
     pub fn validate(&self) -> Result<(), InvalidProfile> {
+        self.validate_for(ResourceCarrier::Lite)
+    }
+
+    fn validate_for(&self, carrier: ResourceCarrier) -> Result<(), InvalidProfile> {
+        let data = matches!(self.format, PayloadFormat::ByteRecord { .. });
         let video = match &self.format {
             PayloadFormat::Media { codec } => {
                 !validation::validate_format(codec).map_err(|_| InvalidProfile)?
@@ -134,22 +178,28 @@ impl RtpProfile {
                 .is_some_and(|pt| !(96..=127).contains(&pt) || pt == self.payload_type)
             || !matches!(self.rtcp_mode, RtcpMode::Compound | RtcpMode::ReducedSize)
             || !bounded_feedback(&self.feedback)
-            || !self.feedback.iter().any(|f| f == CCFB)
-            || self.feedback.iter().any(|f| {
-                f != CCFB
-                    && match RtcpFeedback::try_from(f.as_str()) {
+            || carrier == ResourceCarrier::Lite && !self.feedback.iter().any(|f| f == CCFB)
+            || self
+                .feedback
+                .iter()
+                .any(|f| match (carrier, data, f.as_str()) {
+                    (ResourceCarrier::Web, true, name) => name != "nack",
+                    (ResourceCarrier::Web, false, _) => sdp::feedback_name(f).is_err(),
+                    (ResourceCarrier::Lite, _, CCFB) => false,
+                    (ResourceCarrier::Lite, _, name) => match RtcpFeedback::try_from(name) {
                         Ok(RtcpFeedback::Nack) => false,
                         Ok(RtcpFeedback::NackPli | RtcpFeedback::CcmFir) => !video,
                         _ => true,
-                    }
-            })
+                    },
+                })
         {
             return Err(InvalidProfile);
         }
-        self.validate_extensions()
+        let webrtc_media = carrier == ResourceCarrier::Web && !data;
+        self.validate_extensions(webrtc_media, carrier == ResourceCarrier::Lite)
     }
 
-    fn validate_extensions(&self) -> Result<(), InvalidProfile> {
+    fn validate_extensions(&self, webrtc_media: bool, lite: bool) -> Result<(), InvalidProfile> {
         if self.header_extensions.len() > 16 {
             return Err(InvalidProfile);
         }
@@ -158,7 +208,7 @@ impl RtpProfile {
             if !(1..=255).contains(&extension.id)
                 || (self.extension_form == ExtensionForm::OneByte && extension.id > 14)
                 || sdp::extension_uri(&extension.uri).is_err()
-                || TWCC_URIS.contains(&extension.uri.as_str())
+                || !webrtc_media && TWCC_URIS.contains(&extension.uri.as_str())
                 || maps.by_id.contains_key(&extension.id)
                 || maps.by_uri.contains_key(extension.uri.as_str())
             {
@@ -166,7 +216,7 @@ impl RtpProfile {
             }
             maps.insert(extension.id, &extension.uri)?;
         }
-        if !maps.by_uri.contains_key(MID_URI) {
+        if lite && !maps.by_uri.contains_key(MID_URI) {
             return Err(InvalidProfile);
         }
         Ok(())
@@ -193,7 +243,14 @@ impl RtpProfile {
 pub struct ProfileTable(Vec<RtpProfile>);
 
 impl ProfileTable {
-    pub fn new(mut profiles: Vec<RtpProfile>) -> Result<Self, InvalidProfile> {
+    pub fn new(profiles: Vec<RtpProfile>) -> Result<Self, InvalidProfile> {
+        Self::for_carrier(profiles, ResourceCarrier::Lite)
+    }
+
+    fn for_carrier(
+        mut profiles: Vec<RtpProfile>,
+        carrier: ResourceCarrier,
+    ) -> Result<Self, InvalidProfile> {
         if profiles.len() > MAX_RTP_PROFILES {
             return Err(InvalidProfile);
         }
@@ -207,7 +264,7 @@ impl ProfileTable {
         let mut client_to_edge = Namespace::default();
         let mut edge_to_client = Namespace::default();
         for profile in &profiles {
-            profile.validate()?;
+            profile.validate_for(carrier)?;
             let namespace = match profile.direction {
                 Direction::ClientToEdge => &mut client_to_edge,
                 Direction::EdgeToClient => &mut edge_to_client,
@@ -234,6 +291,113 @@ impl ProfileTable {
     pub fn for_direction(&self, direction: Direction) -> impl Iterator<Item = &RtpProfile> {
         self.iter()
             .filter(move |profile| profile.direction == direction)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResourceCarrier {
+    Lite,
+    Web,
+}
+
+/// Immutable templates from this connection's applied bootstrap, with the
+/// plaintext packet budgets after carrier protection and framing overhead.
+/// The bootstrap compiler supplies the applied profiles, not capabilities.
+pub struct AppliedProfiles {
+    carrier: ResourceCarrier,
+    table: ProfileTable,
+    budgets: BTreeMap<u32, NonZeroUsize>,
+}
+
+impl AppliedProfiles {
+    pub fn new(
+        carrier: ResourceCarrier,
+        templates: Vec<(RtpProfile, NonZeroUsize)>,
+    ) -> Result<Self, InvalidProfile> {
+        let (profiles, budgets): (Vec<_>, BTreeMap<_, _>) = templates
+            .into_iter()
+            .map(|(profile, budget)| {
+                let id = profile.id;
+                (profile, (id, budget))
+            })
+            .unzip();
+        Ok(Self {
+            carrier,
+            table: ProfileTable::for_carrier(profiles, carrier)?,
+            budgets,
+        })
+    }
+
+    pub fn resolve(
+        &self,
+        request: &crate::state::ResourceRequest,
+    ) -> Result<(&RtpProfile, NonZeroUsize), InvalidProfile> {
+        use crate::state::{
+            control_intent::Action, resource_request::Attachment, resource_settings::Receive,
+        };
+
+        if !crate::state::datagram::valid_resource_request(request) {
+            return Err(InvalidProfile);
+        }
+        let action = request
+            .intent
+            .as_ref()
+            .and_then(|intent| intent.action.as_ref())
+            .ok_or(InvalidProfile)?;
+        let (profile, receive, data_publication) = match action {
+            Action::Publication(value) => (
+                self.table.get(value.profile_id, Direction::ClientToEdge),
+                None,
+                Some(value.data_delivery.is_some()),
+            ),
+            Action::Subscription(value) => (
+                self.table.get(value.profile_id, Direction::EdgeToClient),
+                value
+                    .settings
+                    .as_ref()
+                    .and_then(|settings| settings.receive.as_ref()),
+                None,
+            ),
+            Action::Retire(_) => return Err(InvalidProfile),
+        };
+        let profile = profile.ok_or(InvalidProfile)?;
+        let is_data = match &profile.format {
+            PayloadFormat::ByteRecord { .. } if receive.is_none() => true,
+            PayloadFormat::Media { codec } => {
+                let audio = validation::validate_format(codec).map_err(|_| InvalidProfile)?;
+                if data_publication.is_none()
+                    && !matches!(
+                        (audio, receive),
+                        (true, Some(Receive::Audio(_))) | (false, Some(Receive::Video(_)))
+                    )
+                {
+                    return Err(InvalidProfile);
+                }
+                false
+            }
+            _ => return Err(InvalidProfile),
+        };
+        let repair = profile.rtx_payload_type.is_some();
+        let attachment_matches = match (self.carrier, &request.attachment) {
+            (_, None) => true,
+            (ResourceCarrier::Lite, Some(Attachment::Lite(instance))) => {
+                instance.repair.is_some() == repair
+            }
+            (ResourceCarrier::Web, Some(Attachment::Web(instance))) if !is_data => instance
+                .encodings
+                .iter()
+                .all(|encoding| encoding.repair.is_some() == repair),
+            _ => false,
+        };
+        if !attachment_matches || data_publication.is_some_and(|data| data != is_data) {
+            return Err(InvalidProfile);
+        }
+        let budget = self
+            .budgets
+            .get(&profile.id)
+            .copied()
+            .ok_or(InvalidProfile)?;
+        Ok((profile, budget))
     }
 }
 
