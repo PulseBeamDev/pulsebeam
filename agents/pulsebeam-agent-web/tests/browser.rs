@@ -153,6 +153,12 @@ async fn native_platform_smoke() -> TestResult<()> {
         "web-catalog-observer",
         expires_at,
     )?;
+    let cold_config = serde_json::json!({
+        "endpoint": destination.endpoint(), "room": room.as_str(),
+        "senderToken": &sender, "receiverToken": &receiver,
+    });
+    let cold = format!("import('./contracts/cold-media.js').then(m => m.coldMedia({cold_config}))");
+    let cold_only = std::env::var_os("PULSEBEAM_COLD_MEDIA_ONLY").is_some();
     let live = include_str!("contracts/live-agent-contract.js")
         .replace("__DESTINATION_ENDPOINT__", &destination.endpoint())
         .replace("__SENDER_TOKEN__", &sender)
@@ -165,6 +171,12 @@ async fn native_platform_smoke() -> TestResult<()> {
     run_browser_test(managed_driver(browser), |driver| async move {
         let bidi = driver.bidi().await?;
         let context = bidi.browsing_context().top_level().await?;
+        navigate(&bidi, &context, fixture.url("tests/uniffi-fixture.html")).await?;
+        let _: () = evaluate_json(&bidi, &context, LOAD).await?;
+        assert!(evaluate_json::<bool>(&bidi, &context, &cold).await?);
+        if cold_only {
+            return Ok(());
+        }
         navigate(&bidi, &context, fixture.url("tests/uniffi-fixture.html")).await?;
         let _: () = evaluate_json(&bidi, &context, LOAD).await?;
         let video: serde_json::Value = evaluate_json(&bidi, &context, &live)
