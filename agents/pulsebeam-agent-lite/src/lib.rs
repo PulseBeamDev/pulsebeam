@@ -4,7 +4,7 @@
 //! the UDP facts to the signaling owner. Use [`bindings::Bindings`] to own
 //! the exact media instances of an established session.
 
-use std::{net::SocketAddr, time::Instant};
+use std::{net::SocketAddr, num::NonZeroU64, time::Instant};
 
 use pulsebeam_proto::native_lite::{
     AssociationRole, Bootstrap, ControlBinding, DirectionalCapabilities, InvalidAssociationFacts,
@@ -27,6 +27,7 @@ pub struct ClientSession {
     pub rtc: RtcConnection,
     pub control: UdpRtpControlStream,
     pub profiles: NegotiatedProfiles,
+    pub resource_generation: NonZeroU64,
 }
 
 /// One client attempt, with fresh ICE credentials and DTLS identity. For a
@@ -65,6 +66,10 @@ impl ClientAttempt {
         at: Instant,
     ) -> Result<ClientSession, BootstrapError> {
         answer.validate()?;
+        let resource_generation = answer
+            .control
+            .resource_generation()
+            .ok_or(InvalidBootstrap::Control)?;
         let profiles = NegotiatedProfiles::check(answer.profiles, offered)?;
         let (rtc, control) = self.connect(
             answer.association,
@@ -76,6 +81,7 @@ impl ClientAttempt {
             rtc,
             control,
             profiles,
+            resource_generation,
         })
     }
 

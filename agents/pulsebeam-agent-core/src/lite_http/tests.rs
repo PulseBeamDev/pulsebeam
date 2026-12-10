@@ -222,7 +222,9 @@ fn rejects_redirects_cross_origin_locations_and_invalid_answers() {
 pub(crate) fn reply(connection: &ConnectionId) -> AuthenticatedOwnership<'_> {
     let mut control = LiteControl::default();
     let now = std::time::Duration::ZERO;
-    control.connect(1, BUDGET, None, now).unwrap();
+    control
+        .connect_shared(1, core::num::NonZeroU64::MIN, BUDGET, None, now)
+        .unwrap();
     control.request_ownership(1, now).unwrap();
     let sent = control.poll(now).unwrap().unwrap();
     let query = datagram::decode_ownership_request(&sent.payload, BUDGET).unwrap();

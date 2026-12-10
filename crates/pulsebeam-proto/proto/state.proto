@@ -990,14 +990,8 @@ message ControlLive {
   uint64 binding_id = 2; // Nonzero exact ready binding.
 }
 
-// Lite's cold-slot attachment carries only actual RTP instance facts. Format,
-// packet types, extensions, feedback and direction come from the intent's
-// bootstrap profile. A warm operation sends the standalone intent alone.
-message LiteMediaIntent {
-  ControlIntent intent = 16;
-  LiteRtpInstance instance = 17;
-}
-
+// Actual Lite RTP instance facts. The directional profile carries the codec,
+// packet types, extension mapping and feedback.
 message LiteRtpInstance {
   string mid = 1;
   fixed32 primary = 2;
@@ -1031,6 +1025,21 @@ message WebRtpInstance {
 message ResourceObservation {
   uint64 generation = 26;
   ControlResult result = 27;
+}
+
+// A request rejected before entering the ledger has no observation version.
+message ResourceRefusal {
+  uint64 generation = 28;
+  uint64 resource = 29;
+  uint64 revision = 30;
+  Reason reason = 31;
+
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE = 1;
+    CHANGED = 2;
+    CAPACITY = 3;
+  }
 }
 
 // Request the current HTTPS ownership successor proof. This is not a media

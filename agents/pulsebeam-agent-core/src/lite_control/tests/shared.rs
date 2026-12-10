@@ -8,7 +8,9 @@ use std::num::NonZeroUsize;
 #[test]
 fn missed_observation_rechecks_the_exact_revision_without_reapplying() {
     let mut client = LiteControl::default();
-    client.connect_shared(1, BUDGET, None, at(0)).unwrap();
+    client
+        .connect_shared(1, NonZeroU64::MIN, BUDGET, None, at(0))
+        .unwrap();
     let voice = client.open_resource().unwrap();
     let sibling = client.open_resource().unwrap();
     client
@@ -88,11 +90,59 @@ fn missed_observation_rechecks_the_exact_revision_without_reapplying() {
 }
 
 #[test]
+fn pre_evaluation_refusal_does_not_supply_an_observation_version() {
+    use pulsebeam_proto::state::resource_refusal::Reason;
+
+    let mut client = connected();
+    let id = client.open_resource().unwrap();
+    client.submit_shared(1, intent(id, 2), None, at(0)).unwrap();
+    let _ = offer(&mut client, 0);
+    let refusal = |generation, revision, reason: Reason| {
+        datagram::encode_resource_refusal(
+            &ResourceRefusal {
+                generation,
+                resource: id,
+                revision,
+                reason: reason.into(),
+            },
+            BUDGET,
+        )
+        .unwrap()
+    };
+    assert!(
+        client
+            .receive(1, &refusal(epoch(2).get(), 2, Reason::Capacity), at(1))
+            .is_none()
+    );
+    assert!(
+        client
+            .receive(1, &refusal(epoch(1).get(), 1, Reason::Stale), at(1))
+            .is_none()
+    );
+    let rejected = refusal(epoch(1).get(), 2, Reason::Capacity);
+    assert!(matches!(
+        client.receive(1, &rejected, at(1)),
+        Some(Update::ResourceRefused(_))
+    ));
+    assert!(client.next_deadline().is_none());
+    assert!(client.receive(1, &rejected, at(2)).is_none());
+    client.submit_shared(1, intent(id, 3), None, at(3)).unwrap();
+    let _ = offer(&mut client, 3);
+    let accepted = result(id, 3, 1, live());
+    assert!(matches!(
+        client.receive(1, &accepted, at(4)),
+        Some(Update::Resource(_))
+    ));
+}
+
+#[test]
 fn retirement_fences_delayed_ready_before_writer_confirmation() {
     let mut client = LiteControl::default();
-    client.connect_shared(1, BUDGET, None, at(0)).unwrap();
+    client
+        .connect_shared(1, NonZeroU64::MIN, BUDGET, None, at(0))
+        .unwrap();
     let id = client.open_resource().unwrap();
-    client.submit(1, intent(id, 1), None, at(0)).unwrap();
+    client.submit_shared(1, intent(id, 1), None, at(0)).unwrap();
     let _ = offer(&mut client, 0);
     client.retire_resource(id, 2, at(1)).unwrap();
     let bytes = offer(&mut client, 1).payload;

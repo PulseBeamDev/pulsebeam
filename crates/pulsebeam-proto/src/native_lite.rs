@@ -32,6 +32,15 @@ pub struct ControlBinding {
     pub mid_extension_id: u8,
 }
 
+impl ControlBinding {
+    /// Connection-local wire epoch derived from the authenticated answer's
+    /// protected edge identities. The carrier still authenticates each packet.
+    pub fn resource_generation(&self) -> Option<core::num::NonZeroU64> {
+        let [primary, repair] = self.edge;
+        core::num::NonZeroU64::new((u64::from(primary) << u32::BITS) | u64::from(repair))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssociationRole {

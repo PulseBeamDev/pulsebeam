@@ -46,6 +46,8 @@ pub(crate) enum InputError {
     Revision,
     #[error("retained control work exhausted")]
     Capacity,
+    #[error("resource request refused: {0:?}")]
+    Resource(wire::resource::Refusal),
     #[error("native execution command failed: {0}")]
     Output(#[from] OutputError),
 }
@@ -254,7 +256,7 @@ pub(crate) struct NativeSession {
     order: BTreeMap<u64, Key>,
     publications: BTreeMap<(i32, String), u64>,
     dirty: BTreeMap<u64, Key>,
-    control_intents: BTreeMap<u64, datagram::ControlEntry>,
+    resource_wire: Option<wire::resource::Reducer>,
     preparations: VecDeque<u64>,
     logical_bindings: BTreeMap<u64, u64>,
     logical_retirements: VecDeque<u64>,
@@ -329,7 +331,7 @@ impl NativeSession {
         // A standalone resource ID is independent of its revision. Its row is
         // internal execution state, never a legacy ClientStateBatch lifetime.
         let standalone =
-            matches!(key, Key::Owned(reference) if self.control_intents.contains_key(&reference));
+            matches!(key, Key::Owned(reference) if self.control_revision(reference).is_some());
         if !standalone {
             let (record, _) = Self::state_record(&key, &value, u64::MAX, 0)?;
             self.encode_batch(&wire::ServerStateBatch {
@@ -1446,9 +1448,10 @@ impl NativeSession {
                 } else {
                     if row.value.evaluated_revision >= owned.target.revision
                         || self
-                            .control_intents
-                            .get(&reference)
-                            .is_some_and(|entry| entry.revision() != owned.target.revision)
+                            .resource_wire
+                            .as_ref()
+                            .and_then(|reducer| reducer.revision(reference))
+                            .is_some_and(|revision| revision != owned.target.revision)
                         || !matches!(
                             owned.target.value,
                             Some(wire::desired_state::Value::Present(_))
@@ -1510,7 +1513,7 @@ impl NativeSession {
             owned.active = None;
         }
         self.queue_preparation(work.owned());
-        self.collect(&key);
+        self.collect(&key)?;
         Ok(())
     }
 
@@ -2112,7 +2115,7 @@ impl NativeSession {
         self.release_receiver_failure(work.owned())?;
         self.release_label(work.owned());
         if self.control_revision(work.owned()).is_some() {
-            self.collect(&Key::Owned(work.owned()));
+            self.collect(&Key::Owned(work.owned()))?;
         }
         Ok(true)
     }
@@ -2154,7 +2157,7 @@ impl NativeSession {
                 owned.receiver_failure = None;
             }
         }
-        self.collect(&key);
+        self.collect(&key)?;
         Ok(())
     }
 
@@ -2366,7 +2369,7 @@ impl NativeSession {
         self.put(key.clone(), value)?;
         self.release_label(reference);
         if self.control_revision(reference).is_some() {
-            self.collect(&key);
+            self.collect(&key)?;
         }
         Ok(())
     }
@@ -2701,7 +2704,7 @@ impl NativeSession {
                     }
                 }
             }
-            self.collect(&key);
+            self.collect(&key)?;
         }
         if initial_progress && !self.initial_complete {
             self.initial_deadline = Some(progress_deadline(progress.at));
@@ -2709,11 +2712,7 @@ impl NativeSession {
         Ok(true)
     }
 
-    fn collect(&mut self, key: &Key) {
-        let control = match key {
-            Key::Owned(reference) => self.control_intents.get_mut(reference),
-            _ => None,
-        };
+    fn collect(&mut self, key: &Key) -> Result<(), OutputError> {
         let remove = self.rows.get(key).is_some_and(|row| {
             !row.dirty
                 && row.discovered_tracks == 0
@@ -2728,10 +2727,10 @@ impl NativeSession {
                         && owned.execution_bytes == 0
                 })
         });
+        if remove && let Key::Owned(reference) = key {
+            self.sync_resource_cutoff(*reference)?;
+        }
         if remove && let Some(row) = self.rows.remove(key) {
-            if let Some(entry) = control {
-                entry.collect(&row);
-            }
             self.order.remove(&row.ordinal);
             if let Some(ticket) = row.ticket {
                 self.dirty.remove(&ticket);
@@ -2754,6 +2753,7 @@ impl NativeSession {
                 .saturating_add(owned_bytes);
             self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
         }
+        Ok(())
     }
 }
 

@@ -181,7 +181,7 @@ impl NativeSession {
                 .checked_sub(1)
                 .ok_or(OutputError::InvalidObservation)?;
             self.reconcile_participant(&owner)?;
-            self.collect(&owner);
+            self.collect(&owner)?;
         }
         Ok(())
     }
@@ -220,7 +220,7 @@ impl NativeSession {
                     self.dirty.remove(&ticket);
                 }
             }
-            self.collect(key);
+            self.collect(key)?;
         }
         Ok(())
     }

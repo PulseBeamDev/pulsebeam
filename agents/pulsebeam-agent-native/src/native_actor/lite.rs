@@ -21,7 +21,10 @@ use pulsebeam_proto::{
         ByteRecordCapability, CCFB, Direction, DirectionCapabilities, DirectionalCapabilities,
         ExtensionForm,
     },
-    state::{ControlResult, RtcpMode, RtpCapabilities, validation::BYTE_RECORD_CLOCK_RATE},
+    state::{
+        ControlResult, ResourceRefusal, RtcpMode, RtpCapabilities,
+        validation::BYTE_RECORD_CLOCK_RATE,
+    },
 };
 use pulsebeam_rtc::{ConnectionEntropy, Event};
 use pulsebeam_runtime::rand::{Rng, RngCore};
@@ -102,6 +105,15 @@ where
                 });
                 self.reconcile_lite(generation);
             }
+            Some(CarrierEvent::Refused(generation, refusal)) => {
+                self.core.external(|core| {
+                    core.observe_lite_data_publication_refusal(
+                        &executor.control,
+                        generation,
+                        refusal,
+                    );
+                });
+            }
             None => (),
         }
         more
@@ -157,6 +169,7 @@ enum CarrierEvent {
     Lifecycle(LiteEvent),
     Reconcile(Generation),
     Resource(Generation, ControlResult, bool),
+    Refused(Generation, ResourceRefusal),
 }
 
 #[derive(Default)]
@@ -578,6 +591,7 @@ impl Carrier {
             Ownership(Option<SuccessorProof>),
             Reconcile,
             Resource(ControlResult, bool),
+            Refused(ResourceRefusal),
         }
         match udp::drive(
             &mut self.socket,
@@ -593,6 +607,7 @@ impl Carrier {
                     let ready = bindings.live(result.resource).is_some();
                     Some(Observed::Resource(result, ready))
                 }
+                (_, Some(Update::ResourceRefused(refusal))) => Some(Observed::Refused(refusal)),
                 _ => None,
             },
         )? {
@@ -623,6 +638,9 @@ impl Carrier {
                 Some(CarrierEvent::Resource(self.generation, result, ready)),
                 true,
             )),
+            udp::Turn::Observed(Observed::Refused(refusal)) => {
+                Ok((Some(CarrierEvent::Refused(self.generation, refusal)), true))
+            }
             udp::Turn::Yield => Ok((None, true)),
             udp::Turn::Idle(next) => {
                 self.deadline = next.map(Instant::from_std);

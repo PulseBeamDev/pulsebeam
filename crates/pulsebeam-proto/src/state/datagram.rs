@@ -14,10 +14,10 @@ use crate::catalog::MAX_CATALOG_CURSOR_BYTES;
 
 use super::{
     ControlCatalogRequest, ControlCatalogResult, ControlIntent, ControlOwnershipRequest,
-    ControlOwnershipResult, ControlResult, Failure, FailureCode, LiteMediaIntent, LiteRtpInstance,
-    ResourceObservation, ResourceRequest, ResourceSettings, WebRtpInstance, control_catalog_page,
-    control_catalog_record, control_catalog_result, control_intent, control_result,
-    resource_request, resource_settings,
+    ControlOwnershipResult, ControlResult, Failure, FailureCode, LiteRtpInstance,
+    ResourceObservation, ResourceRefusal, ResourceRequest, ResourceSettings, WebRtpInstance,
+    control_catalog_page, control_catalog_record, control_catalog_result, control_intent,
+    control_result, resource_request, resource_settings,
     validation::{
         is_application_name, valid_successor_receipt, validate_participant, validate_track,
     },
@@ -33,34 +33,24 @@ pub enum Error {
     Structure,
 }
 
-pub fn encode_intent(intent: &ControlIntent, max_rtp_payload: usize) -> Result<Vec<u8>, Error> {
+#[cfg(test)]
+fn encode_intent(intent: &ControlIntent, max_rtp_payload: usize) -> Result<Vec<u8>, Error> {
     encode(intent, max_rtp_payload, valid_intent)
 }
 
-pub fn decode_intent(payload: &[u8], max_rtp_payload: usize) -> Result<ControlIntent, Error> {
+#[cfg(test)]
+fn decode_intent(payload: &[u8], max_rtp_payload: usize) -> Result<ControlIntent, Error> {
     decode(payload, max_rtp_payload, valid_intent)
 }
 
-pub fn encode_result(result: &ControlResult, max_rtp_payload: usize) -> Result<Vec<u8>, Error> {
+#[cfg(test)]
+fn encode_result(result: &ControlResult, max_rtp_payload: usize) -> Result<Vec<u8>, Error> {
     encode(result, max_rtp_payload, valid_result)
 }
 
-pub fn decode_result(payload: &[u8], max_rtp_payload: usize) -> Result<ControlResult, Error> {
+#[cfg(test)]
+fn decode_result(payload: &[u8], max_rtp_payload: usize) -> Result<ControlResult, Error> {
     decode(payload, max_rtp_payload, valid_result)
-}
-
-pub fn encode_lite_media_intent(
-    request: &LiteMediaIntent,
-    max_rtp_payload: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(request, max_rtp_payload, valid_lite_media_intent)
-}
-
-pub fn decode_lite_media_intent(
-    payload: &[u8],
-    max_rtp_payload: usize,
-) -> Result<LiteMediaIntent, Error> {
-    decode(payload, max_rtp_payload, valid_lite_media_intent)
 }
 
 pub fn encode_resource_request(request: &ResourceRequest, budget: usize) -> Result<Vec<u8>, Error> {
@@ -83,6 +73,26 @@ pub fn decode_resource_observation(
     budget: usize,
 ) -> Result<ResourceObservation, Error> {
     decode(payload, budget, valid_resource_observation)
+}
+
+pub fn encode_resource_refusal(refusal: &ResourceRefusal, budget: usize) -> Result<Vec<u8>, Error> {
+    encode(refusal, budget, valid_resource_refusal)
+}
+
+pub fn decode_resource_refusal(payload: &[u8], budget: usize) -> Result<ResourceRefusal, Error> {
+    decode(payload, budget, valid_resource_refusal)
+}
+
+fn valid_resource_refusal(refusal: &ResourceRefusal) -> bool {
+    refusal.generation != 0
+        && refusal.resource != 0
+        && refusal.revision != 0
+        && matches!(
+            super::resource_refusal::Reason::try_from(refusal.reason),
+            Ok(super::resource_refusal::Reason::Stale
+                | super::resource_refusal::Reason::Changed
+                | super::resource_refusal::Reason::Capacity)
+        )
 }
 
 fn valid_resource_observation(observation: &ResourceObservation) -> bool {
@@ -279,12 +289,6 @@ fn valid_intent(intent: &ControlIntent) -> bool {
             Some(Action::Retire(_)) => true,
             None => false,
         }
-}
-
-fn valid_lite_media_intent(request: &LiteMediaIntent) -> bool {
-    request.intent.as_ref().is_some_and(|intent| {
-        valid_intent(intent) && !matches!(intent.action, Some(control_intent::Action::Retire(_)))
-    }) && request.instance.as_ref().is_some_and(valid_lite_instance)
 }
 
 fn valid_lite_instance(instance: &LiteRtpInstance) -> bool {
@@ -744,29 +748,34 @@ mod tests {
 
     #[test]
     fn lite_attachment_is_one_cold_intent_and_carries_no_profile_mapping() {
-        let mut cold = LiteMediaIntent {
+        use resource_request::Attachment;
+        let mut cold = ResourceRequest {
+            generation: 1,
             intent: Some(decode_intent(PUBLISH, MAX_CONTROL_BYTES).unwrap()),
-            instance: Some(crate::state::LiteRtpInstance {
+            attachment: Some(Attachment::Lite(LiteRtpInstance {
                 mid: "track".into(),
                 primary: 42,
                 repair: Some(43),
                 cname: "endpoint".into(),
-            }),
+            })),
         };
-        let encoded = encode_lite_media_intent(&cold, MAX_CONTROL_BYTES).unwrap();
+        let encoded = encode_resource_request(&cold, MAX_CONTROL_BYTES).unwrap();
         assert_eq!(
-            decode_lite_media_intent(&encoded, encoded.len()).unwrap(),
+            decode_resource_request(&encoded, encoded.len()).unwrap(),
             cold
         );
         assert_eq!(
-            decode_lite_media_intent(&encoded, encoded.len() - 1),
+            decode_resource_request(&encoded, encoded.len() - 1),
             Err(Error::FrameSize)
         );
         assert!(decode_intent(&encoded, MAX_CONTROL_BYTES).is_err());
-        assert!(decode_lite_media_intent(PUBLISH, MAX_CONTROL_BYTES).is_err());
-        cold.instance.as_mut().unwrap().repair = Some(42);
+        assert!(decode_resource_request(PUBLISH, MAX_CONTROL_BYTES).is_err());
+        let Some(Attachment::Lite(instance)) = &mut cold.attachment else {
+            panic!()
+        };
+        instance.repair = Some(42);
         assert_eq!(
-            encode_lite_media_intent(&cold, MAX_CONTROL_BYTES),
+            encode_resource_request(&cold, MAX_CONTROL_BYTES),
             Err(Error::Structure)
         );
     }

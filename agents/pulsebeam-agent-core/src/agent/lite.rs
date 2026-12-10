@@ -138,15 +138,63 @@ impl Agent {
         result: wire::ControlResult,
         ready: bool,
     ) {
-        use wire::control_result::Outcome;
+        let Some(outcome) = result.outcome else {
+            return;
+        };
+        if matches!(outcome, wire::control_result::Outcome::Live(_)) && !ready {
+            return;
+        }
+        self.record_lite_data_publication(
+            control,
+            generation,
+            DataPublication {
+                resource: result.resource,
+                revision: result.revision,
+                version: Some(result.version),
+                outcome,
+            },
+        );
+    }
+
+    pub fn observe_lite_data_publication_refusal(
+        &mut self,
+        control: &LiteControl,
+        generation: Generation,
+        refusal: wire::ResourceRefusal,
+    ) {
+        use wire::resource_refusal::Reason;
+        let code = match refusal.reason() {
+            Reason::Capacity => wire::FailureCode::CapacityExceeded,
+            Reason::Stale | Reason::Changed => wire::FailureCode::InvalidConfiguration,
+            Reason::Unspecified => return,
+        };
+        self.record_lite_data_publication(
+            control,
+            generation,
+            DataPublication {
+                resource: refusal.resource,
+                revision: refusal.revision,
+                version: None,
+                outcome: wire::control_result::Outcome::Failure(wire::Failure {
+                    code: code.into(),
+                    ..wire::Failure::default()
+                }),
+            },
+        );
+    }
+
+    fn record_lite_data_publication(
+        &mut self,
+        control: &LiteControl,
+        generation: Generation,
+        observed: DataPublication,
+    ) {
         let Some((LiteResource::DataPublication(track), owner)) =
-            control.owned_target(generation.get(), result.resource)
+            control.owned_target(generation.get(), observed.resource)
         else {
             return;
         };
-        if self.resources.data_publication_owner(track) != Some(owner)
-            || (matches!(result.outcome, Some(Outcome::Live(_))) != ready)
-        {
+        if self.resources.data_publication_owner(track) != Some(owner) {
             return;
         }
         let Some(Session::Lite(lite)) = self
@@ -157,18 +205,12 @@ impl Agent {
             return;
         };
         if lite.data_publications.get(&owner).is_some_and(|entry| {
-            entry.resource > result.resource
-                || (entry.resource == result.resource && entry.result.version >= result.version)
+            (entry.resource, entry.revision, entry.version)
+                >= (observed.resource, observed.revision, observed.version)
         }) {
             return;
         }
-        lite.data_publications.insert(
-            owner,
-            DataPublication {
-                resource: result.resource,
-                result,
-            },
-        );
+        lite.data_publications.insert(owner, observed);
         self.bump_snapshot();
     }
 

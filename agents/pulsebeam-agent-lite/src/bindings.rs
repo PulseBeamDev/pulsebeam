@@ -174,8 +174,9 @@ impl Bindings {
         elapsed: Duration,
     ) -> Result<(), Error> {
         self.check_control_ready()?;
-        control.connect(
+        control.connect_shared(
             self.generation.get(),
+            self.session.resource_generation,
             MAX_CONTROL_BYTES,
             catalog_scope,
             elapsed,

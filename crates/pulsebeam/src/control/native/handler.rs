@@ -1,8 +1,11 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    num::{NonZeroU64, NonZeroUsize},
+};
 
 use pulsebeam_proto::{
-    native_lite::ProfileTable,
-    state::{self as wire, datagram, validation::BindingProfile},
+    native_lite::{AppliedProfiles, ProfileTable, ResourceCarrier},
+    state::{self as wire, datagram, resource::Refusal, validation::BindingProfile},
 };
 use pulsebeam_runtime::time::Instant;
 
@@ -21,6 +24,7 @@ use crate::{
 const FACT_BUDGET: usize = 32;
 const PREPARATION_BUDGET: usize = 32;
 const PENDING_COMMANDS: usize = 64;
+const RESOURCE_LIFETIMES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 pub(in crate::control) struct StateProtocolHandler {
     pub(in crate::control) participant: ParticipantId,
@@ -30,9 +34,14 @@ pub(in crate::control) struct StateProtocolHandler {
     pub(in crate::control) successor_refresh: Option<pulsebeam_runtime::time::Instant>,
     capabilities: Option<wire::RtpCapabilities>,
     compiler: Option<pulsebeam_rtc::RtpBindingCompiler>,
-    lite_profiles: Option<ProfileTable>,
+    lite_resources: Option<LiteResources>,
     lite_catalog_request: Option<wire::ControlCatalogRequest>,
     commands: VecDeque<ExecutionCommand>,
+}
+
+struct LiteResources {
+    generation: NonZeroU64,
+    profiles: AppliedProfiles,
 }
 
 impl StateProtocolHandler {
@@ -73,7 +82,7 @@ impl StateProtocolHandler {
             successor_refresh: None,
             capabilities,
             compiler: None,
-            lite_profiles: None,
+            lite_resources: None,
             lite_catalog_request: None,
             commands: VecDeque::new(),
         })
@@ -92,12 +101,32 @@ impl StateProtocolHandler {
         self.compiler = Some(compiler);
     }
 
-    pub(in crate::control) fn use_lite(&mut self, profiles: ProfileTable) {
-        self.lite_profiles = Some(profiles);
+    pub(in crate::control) fn use_lite(
+        &mut self,
+        generation: NonZeroU64,
+        profiles: &ProfileTable,
+    ) -> Result<(), OutputError> {
+        let budget = NonZeroUsize::new(pulsebeam_core::fabric::MAX_WAN_RTP_BYTES)
+            .ok_or(OutputError::InvalidObservation)?;
+        let profiles = AppliedProfiles::new(
+            ResourceCarrier::Lite,
+            profiles
+                .iter()
+                .cloned()
+                .map(|profile| (profile, budget))
+                .collect(),
+        )
+        .map_err(|_| OutputError::InvalidObservation)?;
+        self.model.use_resource_wire(generation, RESOURCE_LIFETIMES);
+        self.lite_resources = Some(LiteResources {
+            generation,
+            profiles,
+        });
+        Ok(())
     }
 
     fn receive_lite(&mut self, bytes: &[u8], unix_now: u64) -> Result<bool, InputError> {
-        let Some(profiles) = &self.lite_profiles else {
+        let Some(lite) = &self.lite_resources else {
             return Ok(false);
         };
         let budget = datagram::MAX_CONTROL_BYTES;
@@ -113,41 +142,61 @@ impl StateProtocolHandler {
             self.lite_catalog_request = Some(request);
             return Ok(false);
         }
-        let (intent, instance) =
-            if let Ok(value) = datagram::decode_lite_media_intent(bytes, budget) {
-                let Some(intent) = value.intent else {
-                    return Ok(false);
-                };
-                (intent, value.instance)
-            } else if let Ok(intent) = datagram::decode_intent(bytes, budget) {
-                (intent, None)
-            } else {
-                return Ok(false);
-            };
-        let resource = intent.resource;
-        let resolved = instance
-            .clone()
-            .or_else(|| self.model.control_media_instance(resource));
+        let Ok(request) = datagram::decode_resource_request(bytes, budget) else {
+            return Ok(false);
+        };
+        if request.generation != lite.generation.get() {
+            return Ok(false);
+        }
+        let Some(intent) = request.intent.as_ref() else {
+            return Ok(false);
+        };
+        let (resource, revision) = (intent.resource, intent.revision);
+        let installed = self.model.control_media_instance(resource);
         let (command, result) =
             match self
                 .model
-                .apply_control_intent(intent, instance, unix_now, |intent, binding| {
-                    let instance = resolved
-                        .as_ref()
-                        .ok_or(wire::FailureCode::InvalidConfiguration)?;
-                    // A warm edit must name the exact installed binding.
+                .apply_control_intent(request, unix_now, |request, binding| {
+                    use wire::{
+                        FailureCode::InvalidConfiguration as Invalid, control_intent::Action,
+                        resource_request::Attachment,
+                    };
+                    let intent = request.intent.as_ref().ok_or(Invalid)?;
                     let named = match intent.action.as_ref() {
-                        Some(wire::control_intent::Action::Publication(value)) => value.binding_id,
-                        Some(wire::control_intent::Action::Subscription(value)) => value.binding_id,
+                        Some(Action::Publication(value)) => value.binding_id,
+                        Some(Action::Subscription(value)) => value.binding_id,
                         _ => None,
                     };
-                    if binding.is_some() && named.and_then(std::num::NonZeroU64::new) != binding {
-                        return Err(wire::FailureCode::InvalidConfiguration);
-                    }
-                    crate::control::rtp::lite::resolve_media(profiles, intent, instance)
+                    let (profile, _) = lite.profiles.resolve(request).map_err(|_| Invalid)?;
+                    let instance = match (binding, named, &request.attachment) {
+                        (None, None, Some(Attachment::Lite(cold))) => cold,
+                        (Some(current), Some(named), None) if current.get() == named => {
+                            installed.as_ref().ok_or(Invalid)?
+                        }
+                        _ => return Err(Invalid),
+                    };
+                    crate::control::rtp::lite::resolve_media(profile, intent, instance)
                 }) {
                 Ok(applied) => applied,
-                Err(InputError::Revision) => return Ok(false),
+                Err(InputError::Resource(refusal)) => {
+                    use wire::resource_refusal::Reason;
+                    let reason = match refusal {
+                        Refusal::Stale => Reason::Stale,
+                        Refusal::Changed => Reason::Changed,
+                        Refusal::Capacity => Reason::Capacity,
+                        Refusal::Generation | Refusal::Structure | Refusal::Settling => {
+                            return Ok(false);
+                        }
+                    };
+                    let refusal = wire::ResourceRefusal {
+                        generation: lite.generation.get(),
+                        resource,
+                        revision,
+                        reason: reason.into(),
+                    };
+                    return Ok(datagram::encode_resource_refusal(&refusal, budget)
+                        .is_ok_and(|bytes| self.output_lite_payload(revision, bytes)));
+                }
                 Err(error) => return Err(error),
             };
         if let Some(command) = command {
@@ -173,10 +222,16 @@ impl StateProtocolHandler {
     }
 
     fn output_lite(&self, result: wire::ControlResult) -> bool {
-        let Ok(bytes) = datagram::encode_result(&result, datagram::MAX_CONTROL_BYTES) else {
+        let Some(lite) = &self.lite_resources else {
             return false;
         };
-        self.output_lite_payload(result.version, bytes)
+        let version = result.version;
+        let observation = wire::ResourceObservation {
+            generation: lite.generation.get(),
+            result: Some(result),
+        };
+        datagram::encode_resource_observation(&observation, datagram::MAX_CONTROL_BYTES)
+            .is_ok_and(|bytes| self.output_lite_payload(version, bytes))
     }
 
     fn output_lite_payload(&self, sequence: u64, bytes: Vec<u8>) -> bool {
@@ -193,12 +248,14 @@ impl StateProtocolHandler {
             .is_ok()
     }
 
-    fn output_lite_resource(&self, reference: u64, unix_now: u64) -> bool {
-        self.lite_profiles.is_some()
-            && self
-                .model
-                .control_result(reference, unix_now)
-                .is_some_and(|result| self.output_lite(result))
+    fn output_lite_resource(&mut self, reference: u64, unix_now: u64) -> Result<bool, OutputError> {
+        if self.lite_resources.is_none() {
+            return Ok(false);
+        }
+        Ok(self
+            .model
+            .control_result(reference, unix_now)?
+            .is_some_and(|result| self.output_lite(result)))
     }
 
     fn retain(&mut self, command: ExecutionCommand) -> Result<(), OutputError> {
@@ -255,7 +312,7 @@ impl StateProtocolHandler {
             }
         }
         let _ = self.handoff.input();
-        if self.lite_profiles.is_some() || self.model.terminal_sent() {
+        if self.lite_resources.is_some() || self.model.terminal_sent() {
             if !self.handoff.rearm_for(false) {
                 return Err(OutputError::Capacity.into());
             }
@@ -311,7 +368,7 @@ impl StateProtocolHandler {
                 Fact::Completion(completion) => {
                     let reference = completion.work.owned();
                     self.model.observe_completion(completion)?;
-                    wake |= self.output_lite_resource(reference, unix_now);
+                    wake |= self.output_lite_resource(reference, unix_now)?;
                 }
                 Fact::Deferral(deferral) => self.model.observe_deferral(deferral)?,
                 Fact::Resource(observation) => {
@@ -334,7 +391,7 @@ impl StateProtocolHandler {
                     if let Some(command) = self.model.observe_resource(observation)? {
                         self.retain(command)?;
                     }
-                    wake |= self.output_lite_resource(reference, unix_now);
+                    wake |= self.output_lite_resource(reference, unix_now)?;
                 }
             }
         }
@@ -348,7 +405,7 @@ impl StateProtocolHandler {
         if self.commands.len() < PREPARATION_BUDGET
             && let Some(bytes) = self.handoff.input()
         {
-            if self.lite_profiles.is_some() {
+            if self.lite_resources.is_some() {
                 wake |= self.receive_lite(&bytes, unix_now)?;
             } else {
                 for command in self.model.receive_input(&bytes, unix_now)? {
@@ -395,11 +452,11 @@ impl StateProtocolHandler {
             )? {
                 self.retain(command)?;
             } else {
-                wake |= self.output_lite_resource(work.owned(), unix_now);
+                wake |= self.output_lite_resource(work.owned(), unix_now)?;
             }
         }
         wake |= self.flush_commands(unix_now)?;
-        if self.lite_profiles.is_none() {
+        if self.lite_resources.is_none() {
             self.model.poll()?;
             if let Some(output) = self.model.take_output() {
                 match self.handoff.output(output) {

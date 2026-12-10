@@ -150,6 +150,28 @@ impl Reducer {
         })
     }
 
+    pub fn revision(&self, resource: u64) -> Option<u64> {
+        self.entries.get(&resource).map(Entry::revision)
+    }
+
+    pub fn applying(&self, resource: u64) -> Option<Operation> {
+        let entry = self.entries.get(&resource)?;
+        matches!(entry.stage, Stage::Applying).then_some(Operation {
+            generation: self.generation,
+            resource,
+            version: entry.version,
+        })
+    }
+
+    pub fn cutoff(&self, resource: u64) -> Option<Operation> {
+        let entry = self.entries.get(&resource)?;
+        matches!(entry.stage, Stage::Cutting(_)).then_some(Operation {
+            generation: self.generation,
+            resource,
+            version: entry.version,
+        })
+    }
+
     /// Record readiness only when the exact carrier, grant and match are ready.
     /// An incomplete check leaves the operation pending.
     pub fn ready(&mut self, operation: Operation, live: ControlLive, readiness: Readiness) -> bool {
@@ -177,6 +199,34 @@ impl Reducer {
         }
         entry.stage = Stage::Evaluated(outcome);
         true
+    }
+
+    /// Project an authoritative owner fact after the carrier, grant and match
+    /// have been checked. The owner must serialize these facts with cutoff.
+    pub fn observe(
+        &mut self,
+        resource: u64,
+        revision: u64,
+        outcome: Outcome,
+    ) -> Result<(), Refusal> {
+        let Some(entry) = self.entries.get_mut(&resource) else {
+            return Ok(());
+        };
+        if entry.revision() != revision {
+            return Ok(());
+        }
+        if !matches!(outcome, Outcome::Live(_) | Outcome::Failure(_)) {
+            return Err(Refusal::Structure);
+        }
+        match &entry.stage {
+            Stage::Applying => (),
+            Stage::Evaluated(previous) if *previous != outcome => {
+                entry.version = entry.next_version()?;
+            }
+            _ => return Ok(()),
+        }
+        entry.stage = Stage::Evaluated(outcome);
+        Ok(())
     }
 
     /// Fence pending completion before requesting a spontaneous writer cutoff.

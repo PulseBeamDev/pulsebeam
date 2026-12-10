@@ -4433,8 +4433,14 @@ impl ControllerActor {
                 return Err(ControllerError::ServiceUnavailable);
             };
             native.attach_rtp_compiler(compiler);
-            if let StagedAnswer::Lite(bootstrap) = &answer {
-                native.use_lite(bootstrap.profiles.clone());
+            if let StagedAnswer::Lite(bootstrap) = &answer
+                && bootstrap
+                    .control
+                    .resource_generation()
+                    .is_none_or(|epoch| native.use_lite(epoch, &bootstrap.profiles).is_err())
+            {
+                self.core.release_transport(address, now);
+                return Err(ControllerError::ServiceUnavailable);
             }
             Some(native)
         } else {

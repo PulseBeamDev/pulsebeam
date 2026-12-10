@@ -1,5 +1,3 @@
-use std::num::NonZeroU64;
-
 use pulsebeam_proto::{
     native_lite::{
         CCFB, Direction, DirectionalCapabilities, ExtensionForm, InvalidProfile, PayloadFormat,
@@ -204,27 +202,20 @@ fn byte_record_format() -> wire::CodecFormat {
 }
 
 pub(crate) fn resolve_media(
-    table: &ProfileTable,
+    profile: &RtpProfile,
     intent: &wire::ControlIntent,
     instance: &wire::LiteRtpInstance,
-) -> Result<(wire::ResourceSpec, NonZeroU64), wire::FailureCode> {
+) -> Result<wire::ResourceSpec, wire::FailureCode> {
     use wire::{
         FailureCode::InvalidConfiguration as Invalid, control_intent::Action,
         resource_spec::Declaration,
     };
-    let (direction, id, settings) = match intent.action.as_ref() {
-        Some(Action::Publication(value)) => {
-            (Direction::ClientToEdge, value.profile_id, &value.settings)
-        }
-        Some(Action::Subscription(value)) => {
-            (Direction::EdgeToClient, value.profile_id, &value.settings)
-        }
+    let settings = match intent.action.as_ref() {
+        Some(Action::Publication(value)) => value.settings,
+        Some(Action::Subscription(value)) => value.settings,
         _ => return Err(Invalid),
     };
-    let profile = table.get(id, direction).ok_or(Invalid)?;
-    if profile.rtx_payload_type.is_some() != instance.repair.is_some()
-        || instance.mid == pulsebeam_rtc::CONTROL_MID
-    {
+    if instance.mid == pulsebeam_rtc::CONTROL_MID {
         return Err(Invalid);
     }
     let (kind, codec) = match &profile.format {
@@ -295,11 +286,8 @@ pub(crate) fn resolve_media(
         }),
         _ => return Err(Invalid),
     };
-    Ok((
-        wire::ResourceSpec {
-            settings: *settings,
-            declaration: Some(declaration),
-        },
-        NonZeroU64::new(intent.resource).ok_or(Invalid)?,
-    ))
+    Ok(wire::ResourceSpec {
+        settings,
+        declaration: Some(declaration),
+    })
 }

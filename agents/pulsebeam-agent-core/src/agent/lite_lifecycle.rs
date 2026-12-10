@@ -2,7 +2,7 @@ use core::num::NonZeroU64;
 
 use super::*;
 use crate::{LiteEffect, LiteEvent, lite_control::SuccessorProof, lite_http};
-use pulsebeam_proto::{native_lite::Create, state::ControlResult};
+use pulsebeam_proto::{native_lite::Create, state::control_result::Outcome};
 
 pub(super) struct Installed {
     pub(super) scope: SessionScope,
@@ -14,7 +14,9 @@ pub(super) struct Installed {
 
 pub(super) struct DataPublication {
     pub(super) resource: u64,
-    pub(super) result: ControlResult,
+    pub(super) revision: u64,
+    pub(super) version: Option<u64>,
+    pub(super) outcome: Outcome,
 }
 
 impl Installed {

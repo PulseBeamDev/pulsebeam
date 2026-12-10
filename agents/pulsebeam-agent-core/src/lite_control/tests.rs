@@ -2,7 +2,7 @@ use super::*;
 use pulsebeam_proto::state::{
     ControlCatalogPage, ControlCatalogRecord, ControlCatalogRequest, ControlCatalogResult,
     ControlLive, ControlOwnershipResult, ControlPublication, Failure, FailureCode, Participant,
-    ResourceSettings, Track,
+    ResourceObservation, ResourceSettings, Track,
     control_catalog_page::{Complete, Progress},
     control_catalog_record::Value,
     control_catalog_result::Outcome as CatalogOutcome,
@@ -15,6 +15,10 @@ mod shared;
 const BUDGET: usize = datagram::MAX_CONTROL_BYTES;
 const ROOM: &str = "library";
 
+fn epoch(generation: u64) -> NonZeroU64 {
+    NonZeroU64::new(100 + generation).unwrap()
+}
+
 fn at(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
@@ -22,7 +26,7 @@ fn at(ms: u64) -> Duration {
 fn connected() -> LiteControl {
     let mut control = LiteControl::default();
     control
-        .connect(1, BUDGET, NonZeroU64::new(1), at(0))
+        .connect_shared(1, epoch(1), BUDGET, NonZeroU64::new(1), at(0))
         .unwrap();
     control
 }
@@ -55,7 +59,7 @@ fn ownership_retries_exact_request_and_fences_predecessor() {
     assert_eq!(accepted.into_receipt(), proof);
     assert!(control.receive(1, &first, at(152)).is_none());
     control
-        .connect(2, BUDGET, NonZeroU64::new(1), at(153))
+        .connect_shared(2, epoch(2), BUDGET, NonZeroU64::new(1), at(153))
         .unwrap();
     assert_eq!(
         control.request_ownership(1, at(154)),
@@ -101,12 +105,25 @@ fn offer(control: &mut LiteControl, ms: u64) -> Transmission {
 }
 
 fn result(id: u64, rev: u64, version: u64, outcome: Outcome) -> Vec<u8> {
-    datagram::encode_result(
-        &ControlResult {
-            resource: id,
-            revision: rev,
-            version,
-            outcome: Some(outcome),
+    observation(1, id, rev, version, outcome)
+}
+
+fn observation(
+    generation: u64,
+    resource: u64,
+    revision: u64,
+    version: u64,
+    outcome: Outcome,
+) -> Vec<u8> {
+    datagram::encode_resource_observation(
+        &ResourceObservation {
+            generation: epoch(generation).get(),
+            result: Some(ControlResult {
+                resource,
+                revision,
+                version,
+                outcome: Some(outcome),
+            }),
         },
         BUDGET,
     )
@@ -178,9 +195,9 @@ fn lost_cold_intent_uses_immutable_fast_retries_then_paced_recheck() {
         .submit(1, intent(one, 1), Some(instance(17)), at(0))
         .unwrap();
     let first = offer(&mut control, 0).payload;
-    let decoded = datagram::decode_lite_media_intent(&first, BUDGET).unwrap();
+    let decoded = datagram::decode_resource_request(&first, BUDGET).unwrap();
     assert_eq!(decoded.intent, Some(intent(one, 1)));
-    assert_eq!(decoded.instance, Some(instance(17)));
+    assert_eq!(decoded.attachment, Some(Attachment::Lite(instance(17))));
     assert_eq!(control.next_deadline(), Some(at(150)));
     assert_eq!(
         control.submit(1, intent(one, 1), Some(instance(18)), at(10)),
@@ -208,16 +225,18 @@ fn lost_cold_intent_uses_immutable_fast_retries_then_paced_recheck() {
     ));
     assert!(control.receive(1, &rejected, at(22)).is_none());
     assert!(control.poll(at(149)).unwrap().is_none());
-    for ms in [150, 450, 1050, 6050] {
+    for ms in [150, 450, 1050] {
         assert_eq!(control.next_deadline(), Some(at(ms)));
         assert_eq!(offer(&mut control, ms).payload, first);
     }
+    assert_ne!(offer(&mut control, 5022).payload, first);
+    assert_eq!(offer(&mut control, 6050).payload, first);
     assert!(
         control
             .receive(1, &result(one, 1, 3, live()), at(6051))
             .is_some()
     );
-    assert!(control.next_deadline().is_none());
+    assert_eq!(control.next_deadline(), Some(at(10022)));
 }
 
 #[test]
@@ -242,8 +261,10 @@ fn exact_revision_version_and_retirement_fence_reordered_results() {
     value.binding_id = Some(11);
     control.submit(1, warm.clone(), None, at(1)).unwrap();
     assert_eq!(
-        datagram::decode_intent(&offer(&mut control, 1).payload, BUDGET),
-        Ok(warm.clone())
+        datagram::decode_resource_request(&offer(&mut control, 1).payload, BUDGET)
+            .unwrap()
+            .intent,
+        Some(warm.clone())
     );
     warm.revision = 3;
     control.submit(1, warm, None, at(2)).unwrap();
@@ -281,7 +302,11 @@ fn exact_revision_version_and_retirement_fence_reordered_results() {
     );
     let retire = offer(&mut control, 7).payload;
     assert!(matches!(
-        datagram::decode_intent(&retire, BUDGET).unwrap().action,
+        datagram::decode_resource_request(&retire, BUDGET)
+            .unwrap()
+            .intent
+            .unwrap()
+            .action,
         Some(Action::Retire(_))
     ));
     assert!(
@@ -323,10 +348,12 @@ fn reconnect_requires_new_resource_attachment_and_abandons_old_retirement() {
     control.disconnect(1);
     assert!(control.next_deadline().is_none());
     assert_eq!(
-        control.connect(1, BUDGET, None, at(1)),
+        control.connect_shared(1, epoch(1), BUDGET, None, at(1)),
         Err(Error::Generation)
     );
-    control.connect(2, BUDGET, None, at(2)).unwrap();
+    control
+        .connect_shared(2, epoch(2), BUDGET, None, at(2))
+        .unwrap();
     control.disconnect(1);
     assert_eq!(
         control.resources_to_rebind().collect::<Vec<_>>(),
@@ -355,10 +382,10 @@ fn reconnect_requires_new_resource_attachment_and_abandons_old_retirement() {
     );
     assert!(
         control
-            .receive(2, &result(replay, 7, 1, live()), at(3))
+            .receive(2, &observation(2, replay, 7, 1, live()), at(3))
             .is_some()
     );
-    assert!(control.next_deadline().is_none());
+    assert_eq!(control.next_deadline(), Some(at(5003)));
 }
 
 #[test]
@@ -447,7 +474,7 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
     );
 
     control
-        .connect(2, BUDGET, NonZeroU64::new(1), at(15_003))
+        .connect_shared(2, epoch(2), BUDGET, NonZeroU64::new(1), at(15_003))
         .unwrap();
     let view = control.catalog(ROOM).unwrap();
     assert!(view.stale);
@@ -540,7 +567,9 @@ fn catalog_scope_change_revocation_and_server_denial_clear_visibility() {
     assert!(control.catalog(ROOM).unwrap().completed.is_none());
     control.disconnect(1);
     control.set_catalog_scope(1, None, at(15_005)).unwrap();
-    control.connect(2, BUDGET, None, at(15_006)).unwrap();
+    control
+        .connect_shared(2, epoch(2), BUDGET, None, at(15_006))
+        .unwrap();
     assert!(control.next_deadline().is_none());
     assert_eq!(
         control.set_catalog_scope(1, NonZeroU64::new(2), at(15_007)),
@@ -554,7 +583,7 @@ fn catalog_scope_change_revocation_and_server_denial_clear_visibility() {
     assert!(c.cursor.is_empty());
     control.receive(2, &complete(&c), at(15_009)).unwrap();
     control
-        .connect(3, BUDGET, NonZeroU64::new(4), at(15_010))
+        .connect_shared(3, epoch(3), BUDGET, NonZeroU64::new(4), at(15_010))
         .unwrap();
     assert!(control.catalog(ROOM).unwrap().completed.is_none());
 }
@@ -633,7 +662,9 @@ fn even_empty_catalog_pages_spend_the_cut_budget() {
 #[test]
 fn capacity_and_payload_budget_are_enforced_without_enqueuing_invalid_work() {
     let mut control = LiteControl::default();
-    control.connect(1, 16, NonZeroU64::new(1), at(0)).unwrap();
+    control
+        .connect_shared(1, epoch(1), 16, NonZeroU64::new(1), at(0))
+        .unwrap();
     let id = control.open_resource().unwrap();
     assert_eq!(
         control.submit(1, intent(id, 1), Some(instance(3)), at(0)),

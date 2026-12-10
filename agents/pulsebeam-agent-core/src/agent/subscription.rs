@@ -249,10 +249,10 @@ impl Agent {
                     let super::Session::Lite(lite) = active else {
                         return None;
                     };
-                    Some(&lite.data_publications.get(&owner)?.result)
+                    lite.data_publications.get(&owner)
                 });
             let revision = result.map_or(0, |result| result.revision);
-            (revisions, outcome) = match result.and_then(|result| result.outcome.as_ref()) {
+            (revisions, outcome) = match result.map(|result| &result.outcome) {
                 Some(Outcome::Live(_)) => (
                     (revision, Some(revision), None),
                     (

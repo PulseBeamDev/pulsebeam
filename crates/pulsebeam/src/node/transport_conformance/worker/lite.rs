@@ -27,7 +27,7 @@ use pulsebeam_proto::{
     },
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
-use pulsebeam_rtc::{BoundedRtp, ConnectionEntropy, Event, RtpWrite};
+use pulsebeam_rtc::{BoundedRtp, CloseReason, ConnectionEntropy, Event, RtpWrite};
 use pulsebeam_runtime::{
     rand::RngCore,
     time::{Instant, sleep, timeout},
@@ -35,11 +35,19 @@ use pulsebeam_runtime::{
 
 use super::{DATA, ROOM, config};
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum JoinCheck {
+    Ordinary,
+    ReplayPost,
+    RefuseFingerprint,
+}
+
 struct Peer {
     agent: Agent,
     desired: DesiredState,
     control: LiteControl,
     carriers: BTreeMap<Generation, Carrier>,
+    last_physical_delete: Option<HttpRequest>,
     clock_origin: Instant,
 }
 
@@ -58,10 +66,10 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
         .build()?;
-    let mut tx = Peer::join(&http, endpoint, SOURCE, true).await?;
-    let mut rx = Peer::join(&http, endpoint, SINK, false).await?;
+    let mut tx = Peer::join(&http, endpoint, SOURCE, JoinCheck::ReplayPost).await?;
+    let mut rx = Peer::join(&http, endpoint, SINK, JoinCheck::Ordinary).await?;
     let voice_source = tx
-        .install("voice", AdapterConfig::MediaSender, |desired| {
+        .install("voice", AdapterConfig::MediaSender, true, |desired| {
             desired.publications.push(PublicationIntent {
                 slot: "voice".into(),
                 kind: MediaKind::Audio,
@@ -77,6 +85,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
                 first_sequence: 1,
                 max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
             }),
+            false,
             |desired| {
                 desired.topics.publishers.push(TopicPublisher {
                     topic: "bytes".into(),
@@ -94,6 +103,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .install(
             "listen",
             AdapterConfig::MediaReceiver(voice_receive),
+            false,
             |desired| {
                 desired.audio.selected.push(TrackSelector {
                     room: ROOM.into(),
@@ -114,6 +124,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
                 buffered_bytes: 80_000,
                 assembly_lifetime: Duration::from_secs(2),
             }),
+            false,
             |desired| {
                 desired.topics.subscribers.push(TopicSubscriber {
                     room: ROOM.into(),
@@ -135,8 +146,12 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
 
     rx.query_ownership().await?;
     let predecessor = rx.agent.snapshot().connection_id.clone();
+    let old_delete = rx
+        .last_physical_delete
+        .clone()
+        .context("missing predecessor Location")?;
     rx.command(AgentCommand::Reconnect)?;
-    rx.lifecycle(&http, false, true).await?;
+    rx.lifecycle(&http, JoinCheck::Ordinary, true).await?;
     ensure!(rx.agent.snapshot().connection == ConnectionState::Connected);
     ensure!(rx.agent.snapshot().connection_id != predecessor && rx.carriers.len() == 1);
     ensure!(
@@ -144,6 +159,19 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
             .catalog(ROOM)
             .is_some_and(|view| view.stale && view.collecting.is_none())
     );
+    let new_delete = rx
+        .last_physical_delete
+        .as_ref()
+        .context("missing successor Location")?;
+    ensure!(old_delete.uri != new_delete.uri);
+    let replay_status = execute(&http, &old_delete).await?.status;
+    // A completed drain can already have removed the old authorization context.
+    // The successor must answer on its own protected binding in either case.
+    ensure!(
+        matches!(replay_status, 204 | 410),
+        "unexpected predecessor DELETE status: {replay_status}"
+    );
+    rx.query_ownership().await?;
     rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
 
@@ -197,8 +225,8 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
             "missing exact authoritative cutoff: {retired:?}"
         );
         let gone = tx
-            .replay_retired(wire::LiteMediaIntent {
-                intent: Some(wire::ControlIntent {
+            .replay_retired(
+                wire::ControlIntent {
                     resource,
                     revision: 3,
                     action: Some(Action::Publication(wire::ControlPublication {
@@ -211,9 +239,9 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
                         binding_id: None,
                         data_delivery: mode,
                     })),
-                }),
-                instance: Some(installed.instance),
-            })
+                },
+                installed.instance,
+            )
             .await?;
         ensure!(
             matches!(gone.outcome, Some(Outcome::Gone(failure)) if failure.code() == wire::FailureCode::ResourceGone)
@@ -221,6 +249,13 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     }
     rx.leave(&http).await?;
     tx.leave(&http).await?;
+    Peer::join(
+        &http,
+        endpoint,
+        "lite-wrong-fingerprint",
+        JoinCheck::RefuseFingerprint,
+    )
+    .await?;
     #[cfg(target_os = "linux")]
     verify_owned_byte_publication(endpoint, certificate).await?;
     Ok(())
@@ -279,12 +314,13 @@ impl Peer {
         http: &reqwest::Client,
         endpoint: &str,
         name: &str,
-        replay: bool,
+        check: JoinCheck,
     ) -> Result<Box<Self>> {
         let mut peer = Box::new(Self {
             agent: Agent::new_lite(config(endpoint, name)?.session)?,
             control: LiteControl::default(),
             carriers: BTreeMap::new(),
+            last_physical_delete: None,
             desired: DesiredState {
                 connected: true,
                 revision: 1,
@@ -293,18 +329,24 @@ impl Peer {
             clock_origin: Instant::now(),
         });
         peer.command(AgentCommand::Join(ROOM.into()))?;
-        peer.lifecycle(http, replay, false).await?;
-        ensure!(peer.agent.snapshot().connection == ConnectionState::Connected);
+        peer.lifecycle(http, check, false).await?;
+        let expected = if check == JoinCheck::RefuseFingerprint {
+            ConnectionState::Disconnected
+        } else {
+            ConnectionState::Connected
+        };
+        ensure!(peer.agent.snapshot().connection == expected);
         Ok(peer)
     }
 
     async fn lifecycle(
         &mut self,
         http: &reqwest::Client,
-        replay: bool,
+        check: JoinCheck,
         replacing: bool,
     ) -> Result<()> {
         let mut prepared = None;
+        let mut refused_fingerprint = false;
         while let Some(effect) = self.agent.next_effect() {
             match effect {
                 Effect::Lite(LiteEffect::Prepare { generation }) => {
@@ -334,7 +376,26 @@ impl Peer {
                         "unexpected Lite HTTP status {}",
                         response.status
                     );
-                    if replay && request.method == HttpMethod::Post {
+                    if request.method == HttpMethod::Post {
+                        let location = response
+                            .headers
+                            .iter()
+                            .find(|header| header.name == "location")
+                            .context("Lite bootstrap lacks a Location")?;
+                        let uri = reqwest::Url::parse(&request.uri)?.join(&location.value)?;
+                        let auth = request
+                            .headers
+                            .iter()
+                            .find(|header| header.name.eq_ignore_ascii_case("authorization"))
+                            .context("Lite bootstrap lacks Authorization")?;
+                        self.last_physical_delete = Some(HttpRequest {
+                            method: HttpMethod::Delete,
+                            uri: uri.into(),
+                            headers: vec![auth.clone()],
+                            body: Vec::new(),
+                        });
+                    }
+                    if check == JoinCheck::ReplayPost && request.method == HttpMethod::Post {
                         let repeated = execute(http, &request).await?;
                         ensure!(
                             repeated.status == response.status
@@ -365,11 +426,23 @@ impl Peer {
                     ensure!(prepared_generation == generation);
                     let now = Instant::now();
                     let connection = bootstrap.connection_id.clone();
-                    let session = Box::new(attempt.establish(
-                        (*bootstrap).try_into()?,
-                        &capabilities,
-                        now.into(),
-                    )?);
+                    let mut answer: pulsebeam_proto::native_lite::Bootstrap =
+                        (*bootstrap).try_into()?;
+                    if check == JoinCheck::RefuseFingerprint {
+                        use pulsebeam_proto::native_lite::{AssociationRole, UdpAssociation};
+                        let (ufrag, password, mut fingerprint, candidates) =
+                            answer.association.into_parameters();
+                        let [first, ..] = &mut fingerprint;
+                        *first ^= 1;
+                        answer.association = UdpAssociation::new(
+                            AssociationRole::Edge,
+                            ufrag,
+                            password,
+                            fingerprint,
+                            candidates,
+                        )?;
+                    }
+                    let session = Box::new(attempt.establish(answer, &capabilities, now.into())?);
                     let mut carrier = Carrier {
                         socket,
                         connection: connection.clone(),
@@ -379,7 +452,7 @@ impl Peer {
                             session,
                         ),
                     };
-                    timeout(Duration::from_secs(4), async {
+                    let rejected = timeout(Duration::from_secs(4), async {
                         loop {
                             let turn = udp::drive(
                                 &mut carrier.socket,
@@ -390,7 +463,18 @@ impl Peer {
                                 |_, _, event, _| matches!(event, Event::Connected).then_some(()),
                             )?;
                             match turn {
-                                udp::Turn::Observed(()) => return Ok::<_, anyhow::Error>(()),
+                                udp::Turn::Observed(()) => {
+                                    ensure!(
+                                        check != JoinCheck::RefuseFingerprint,
+                                        "wrong fingerprint established protected Lite control"
+                                    );
+                                    return Ok::<_, anyhow::Error>(false);
+                                }
+                                udp::Turn::Closed(CloseReason::TransportFailure)
+                                    if check == JoinCheck::RefuseFingerprint =>
+                                {
+                                    return Ok(true);
+                                }
                                 udp::Turn::Closed(reason) => {
                                     anyhow::bail!("Lite RTC closed before ready: {reason:?}")
                                 }
@@ -401,7 +485,12 @@ impl Peer {
                         }
                     })
                     .await
-                    .context("Lite secure path did not connect")??;
+                    .context("Lite secure path did not settle")??;
+                    if rejected {
+                        refused_fingerprint = true;
+                        self.command(AgentCommand::Disconnect)?;
+                        continue;
+                    }
                     carrier.bindings.check_control_ready()?;
                     ensure!(self.carriers.insert(generation, carrier).is_none());
                     self.event(HostEvent::Lite(LiteEvent::Ready {
@@ -452,6 +541,7 @@ impl Peer {
                 other => anyhow::bail!("unexpected effect in live Lite lifecycle: {other:?}"),
             }
         }
+        ensure!(check != JoinCheck::RefuseFingerprint || refused_fingerprint);
         Ok(())
     }
 
@@ -584,14 +674,14 @@ impl Peer {
         )?
         .token;
         self.command(AgentCommand::RenewAuthorization(token))?;
-        self.lifecycle(http, false, false).await?;
+        self.lifecycle(http, JoinCheck::Ordinary, false).await?;
         ensure!(self.carrier(self.active()?)?.grant == NonZeroU64::new(2));
         Ok(())
     }
 
     async fn leave(&mut self, http: &reqwest::Client) -> Result<()> {
         self.command(AgentCommand::Disconnect)?;
-        self.lifecycle(http, false, false).await?;
+        self.lifecycle(http, JoinCheck::Ordinary, false).await?;
         ensure!(
             self.agent.snapshot().connection == ConnectionState::Disconnected
                 && self.carriers.is_empty()
@@ -635,6 +725,7 @@ impl Peer {
         &mut self,
         name: &str,
         config: AdapterConfig,
+        lose_result: bool,
         change: impl FnOnce(&mut DesiredState),
     ) -> Result<Installed> {
         let mut changes = self.change_desired(change)?;
@@ -664,7 +755,21 @@ impl Peer {
         let (target, instance) = prepared.into_parts();
         self.control
             .binding_prepared(&target, instance.clone(), self.control_time(at))?;
+        let lost = if lose_result {
+            let lost = self.discard_result(resource).await?;
+            ensure!(matches!(lost.outcome, Some(Outcome::Live(_))));
+            ensure!(self.bindings()?.live(resource).is_none());
+            Some(lost)
+        } else {
+            None
+        };
         let result = self.await_result(resource, 1).await?;
+        if let Some(lost) = lost {
+            ensure!(
+                result == lost,
+                "protected retry reexecuted instead of replaying the exact evaluation"
+            );
+        }
         let live = self
             .bindings()?
             .live(resource)
@@ -729,18 +834,77 @@ impl Peer {
         .await?
     }
 
+    async fn discard_result(&mut self, resource: u64) -> Result<wire::ControlResult> {
+        let active = self.active()?;
+        let carrier = self
+            .carriers
+            .get_mut(&active)
+            .context("missing Lite carrier")?;
+        let epoch = carrier.bindings.session().resource_generation.get();
+        let mut detached = LiteControl::default();
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let now = Instant::now();
+                carrier.bindings.offer_control(
+                    &mut self.control,
+                    now.into(),
+                    now.saturating_duration_since(self.clock_origin),
+                )?;
+                let turn = udp::drive(
+                    &mut carrier.socket,
+                    &mut carrier.bindings,
+                    &mut detached,
+                    now.into(),
+                    self.clock_origin.into(),
+                    |bindings, _, event, _| {
+                        let bytes = bindings.session().control.receive_payload(&event)?;
+                        let message = datagram::decode_resource_observation(
+                            bytes,
+                            datagram::MAX_CONTROL_BYTES,
+                        )
+                        .ok()?;
+                        message.result.filter(|result| {
+                            message.generation == epoch
+                                && result.resource == resource
+                                && result.revision == 1
+                        })
+                    },
+                )?;
+                match turn {
+                    udp::Turn::Observed(lost) => return Ok(lost),
+                    udp::Turn::Closed(reason) => {
+                        anyhow::bail!("Lite RTC closed while losing result: {reason:?}")
+                    }
+                    udp::Turn::Idle(_) | udp::Turn::Yield => sleep(Duration::from_millis(1)).await,
+                }
+            }
+        })
+        .await
+        .context("no protected Lite evaluation to discard")?
+    }
+
     async fn replay_retired(
         &mut self,
-        replay: wire::LiteMediaIntent,
+        intent: wire::ControlIntent,
+        instance: wire::LiteRtpInstance,
     ) -> Result<wire::ControlResult> {
-        let intent = replay.intent.as_ref().context("missing retired intent")?;
         let key = (intent.resource, intent.revision);
         let budget = datagram::MAX_CONTROL_BYTES;
-        let bytes = datagram::encode_lite_media_intent(&replay, budget)
-            .map_err(|error| anyhow!("encode retired Lite intent: {error:?}"))?;
+        let generation = self.bindings()?.session().resource_generation.get();
+        let bytes = datagram::encode_resource_request(
+            &wire::ResourceRequest {
+                generation,
+                intent: Some(intent),
+                attachment: Some(wire::resource_request::Attachment::Lite(instance)),
+            },
+            budget,
+        )
+        .map_err(|error| anyhow!("encode retired Lite intent: {error:?}"))?;
         self.exchange_datagram(bytes, |payload| {
-            let result = datagram::decode_result(payload, budget).ok()?;
-            ((result.resource, result.revision) == key).then_some(result)
+            let reply = datagram::decode_resource_observation(payload, budget).ok()?;
+            reply.result.filter(|result| {
+                reply.generation == generation && (result.resource, result.revision) == key
+            })
         })
         .await
     }

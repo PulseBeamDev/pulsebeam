@@ -1,13 +1,30 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use super::*;
 use crate::control::native::ExecutionCompletion;
 use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackId, TrackKind};
 use crate::participant::policy::{PublicationExecution, ResourceObservation};
 use crate::track::{DataLane, TrackMeta};
-use wire::{control_intent::Action, control_result::Outcome};
+use wire::{
+    control_intent::Action, control_result::Outcome, resource::Refusal,
+    resource_request::Attachment,
+};
 
 const NOW: u64 = 100;
+
+fn datagrams(capacity: usize) -> NativeSession {
+    let mut model = session();
+    model.use_resource_wire(NonZeroU64::MIN, NonZeroUsize::new(capacity).unwrap());
+    model
+}
+
+fn request(intent: wire::ControlIntent) -> wire::ResourceRequest {
+    wire::ResourceRequest {
+        generation: 1,
+        intent: Some(intent),
+        attachment: None,
+    }
+}
 
 fn present(resource: u64, revision: u64, name: &str, enabled: bool) -> wire::ControlIntent {
     wire::ControlIntent {
@@ -31,24 +48,17 @@ fn retire(resource: u64, revision: u64) -> wire::ControlIntent {
     }
 }
 
-fn apply(
-    model: &mut NativeSession,
-    intent: wire::ControlIntent,
-    binding: u64,
-) -> Option<wire::ControlResult> {
+fn apply(model: &mut NativeSession, intent: wire::ControlIntent) -> Option<wire::ControlResult> {
     let (command, result) = model
-        .apply_control_intent(intent, None, NOW, |intent, attached| {
+        .apply_control_intent(request(intent), NOW, |request, attached| {
+            let intent = request.intent.as_ref().unwrap();
             let Some(Action::Publication(value)) = &intent.action else {
                 panic!("publication fixture");
             };
-            let id = NonZeroU64::new(binding).unwrap();
-            assert!(attached.is_none_or(|existing| existing == id));
-            Ok((
-                publication(
-                    &value.name,
-                    value.settings.as_ref().unwrap().enabled.unwrap(),
-                ),
-                id,
+            assert!(attached.is_none_or(|existing| existing.get() == intent.resource));
+            Ok(publication(
+                &value.name,
+                value.settings.as_ref().unwrap().enabled.unwrap(),
             ))
         })
         .unwrap();
@@ -61,7 +71,7 @@ fn reoffer(
     intent: wire::ControlIntent,
 ) -> (Option<ExecutionCommand>, Option<wire::ControlResult>) {
     model
-        .apply_control_intent(intent, None, NOW, |_, _| {
+        .apply_control_intent(request(intent), NOW, |_, _| {
             panic!("replay, retirement or consumed lifetime")
         })
         .unwrap()
@@ -110,45 +120,47 @@ fn complete_publication(
 
 #[test]
 fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
-    let mut model = session();
+    let mut model = datagrams(8);
     let a = present(1, 12, "first", true);
     const SECOND: u64 = u64::MAX;
     let b = present(SECOND, 12, "second", true);
-    assert_eq!(apply(&mut model, a.clone(), 501), None);
+    assert_eq!(apply(&mut model, a.clone()), None);
     let held = model.take_preparation().unwrap().unwrap();
     // Hold the first ready-to-submit command. It must not gate resource 2.
     let command = model.compile_execution(&held, None, |_| None).unwrap();
-    assert_eq!(apply(&mut model, b.clone(), 502), None);
+    assert_eq!(apply(&mut model, b.clone()), None);
     for rejected in [
         present(1, 11, "first", true),
         present(SECOND, 11, "second", true),
         present(1, 12, "first", false),
     ] {
         assert!(matches!(
-            model.apply_control_intent(rejected, None, NOW, |_, _| panic!("must not resolve")),
-            Err(InputError::Revision)
+            model.apply_control_intent(request(rejected), NOW, |_, _| panic!("must not resolve")),
+            Err(InputError::Resource(Refusal::Stale | Refusal::Changed))
         ));
     }
     assert!(matches!(
         model.apply_control_intent(
-            a.clone(),
-            Some(wire::LiteRtpInstance {
-                mid: "changed".into(),
-                primary: 17,
-                repair: None,
-                cname: "client".into()
-            }),
+            wire::ResourceRequest {
+                attachment: Some(Attachment::Lite(wire::LiteRtpInstance {
+                    mid: "changed".into(),
+                    primary: 17,
+                    repair: None,
+                    cname: "client".into()
+                })),
+                ..request(a.clone())
+            },
             NOW,
             |_, _| panic!("a replay cannot replace attachment facts"),
         ),
-        Err(InputError::Revision)
+        Err(InputError::Resource(Refusal::Changed))
     ));
     assert!(model.command_current(&command, NOW).unwrap());
     let independent = model.take_preparation().unwrap().unwrap();
     assert_eq!((independent.reference, independent.revision), (SECOND, 12));
-    assert!(model.control_result(1, NOW).is_none());
+    assert!(model.control_result(1, NOW).unwrap().is_none());
     let b_publication = complete_publication(&mut model, independent, "second", true);
-    let b_result = model.control_result(SECOND, NOW).unwrap();
+    let b_result = model.control_result(SECOND, NOW).unwrap().unwrap();
     assert_eq!(b_result.resource, SECOND);
     assert!(
         drain(&mut model)
@@ -165,13 +177,14 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
         b_result.outcome,
         Some(Outcome::Live(wire::ControlLive {
             publication_id: b_publication,
-            binding_id: 502,
+            binding_id: SECOND,
         }))
     );
 
     // The handler may have lost that result. The exact replay neither resolves
     // a slot nor enqueues an execution command and returns the same version.
     let version = model.version;
+    let b_version = b_result.version;
     let retained = model.retained_bytes;
     let (command, replay) = reoffer(&mut model, b.clone());
     assert!(command.is_none());
@@ -195,7 +208,7 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
         .unwrap();
     let ended = reoffer(&mut model, b).1.unwrap();
     assert_eq!(ended.revision, 12);
-    assert!(ended.version > version);
+    assert!(ended.version > b_version);
     assert!(
         matches!(ended.outcome, Some(Outcome::Gone(error)) if error.code() == wire::FailureCode::ResourceGone)
     );
@@ -203,20 +216,17 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
 
 #[test]
 fn supersession_and_retirement_fence_delayed_execution_facts() {
-    let mut model = session();
-    apply(&mut model, present(7, 12, "camera", true), 900);
+    let mut model = datagrams(8);
+    apply(&mut model, present(7, 12, "camera", true));
     let old = model.take_preparation().unwrap().unwrap();
     let command = model.compile_execution(&old, None, |_| None).unwrap();
     assert!(model.command_current(&command, NOW).unwrap());
-    assert_eq!(
-        apply(&mut model, present(7, 13, "camera", false), 900),
-        None
-    );
+    assert_eq!(apply(&mut model, present(7, 13, "camera", false)), None);
     assert!(model.preparation_spec(&old).is_none());
     // The old command had already been admitted. Its success cannot confirm the
     // replacement, and still releases the preparation lane for that resource.
     complete_publication(&mut model, old, "camera", true);
-    assert!(model.control_result(7, NOW).is_none());
+    assert!(model.control_result(7, NOW).unwrap().is_none());
     let newer = model.take_preparation().unwrap().unwrap();
     assert_eq!((newer.reference, newer.revision), (7, 13));
     assert!(model.preparation_spec(&newer).is_some());
@@ -231,10 +241,15 @@ fn supersession_and_retirement_fence_delayed_execution_facts() {
     let sequence = model.execution_sequence;
     assert!(matches!(reoffer(&mut model, retirement), (None, None)));
     let latest = retire(7, 15);
-    assert!(matches!(reoffer(&mut model, latest.clone()), (None, None)));
+    assert!(matches!(
+        model.apply_control_intent(request(latest.clone()), NOW, |_, _| panic!(
+            "cutoff pending"
+        )),
+        Err(InputError::Resource(Refusal::Settling))
+    ));
     assert_eq!(model.execution_sequence, sequence);
     complete_publication(&mut model, newer, "camera", false);
-    assert!(model.control_result(7, NOW).is_none());
+    assert!(model.control_result(7, NOW).unwrap().is_none());
     assert!(model.take_preparation().unwrap().is_none());
     model
         .observe_resource(ResourceObservation::Released { binding: 7 })
@@ -255,7 +270,7 @@ fn supersession_and_retirement_fence_delayed_execution_facts() {
 
 #[test]
 fn retirement_before_install_remembers_the_lifetime_without_an_execution_row() {
-    let mut model = session();
+    let mut model = datagrams(8);
     let retire = retire(u64::MAX, 2);
     let (command, result) = reoffer(&mut model, retire.clone());
     assert!(command.is_none());
@@ -267,12 +282,11 @@ fn retirement_before_install_remembers_the_lifetime_without_an_execution_row() {
     assert_eq!(reoffer(&mut model, retire).1, result);
     assert!(matches!(
         model.apply_control_intent(
-            present(u64::MAX, 1, "late", true),
-            None,
+            request(present(u64::MAX, 1, "late", true)),
             NOW,
             |_, _| panic!("stale")
         ),
-        Err(InputError::Revision)
+        Err(InputError::Resource(Refusal::Stale))
     ));
     assert!(
         matches!(reoffer(&mut model, present(u64::MAX, 3, "late", true)), (None, Some(result))
@@ -285,14 +299,14 @@ fn retirement_before_install_remembers_the_lifetime_without_an_execution_row() {
 
 #[test]
 fn typed_resolution_failure_fences_superseded_preparation_without_touching_the_binding() {
-    let mut model = session();
-    apply(&mut model, present(4, 1, "camera", true), 710);
+    let mut model = datagrams(8);
+    apply(&mut model, present(4, 1, "camera", true));
     let old = model.take_preparation().unwrap().unwrap();
     let command = model.compile_execution(&old, None, |_| None).unwrap();
     let bad = present(4, 2, "camera", false);
     let (cutoff, result) = model
-        .apply_control_intent(bad.clone(), None, NOW, |_, binding| {
-            assert_eq!(binding.unwrap().get(), 710);
+        .apply_control_intent(request(bad.clone()), NOW, |_, binding| {
+            assert_eq!(binding.unwrap().get(), 4);
             Err(wire::FailureCode::Incompatible)
         })
         .unwrap();
@@ -304,12 +318,12 @@ fn typed_resolution_failure_fences_superseded_preparation_without_touching_the_b
     assert!(!model.command_current(&command, NOW).unwrap());
     assert!(model.take_preparation().unwrap().is_none());
     assert_eq!(reoffer(&mut model, bad).1, result);
-    assert!(apply(&mut model, present(4, 3, "camera", true), 710).is_none());
+    assert!(apply(&mut model, present(4, 3, "camera", true)).is_none());
     let corrected = model.take_preparation().unwrap().unwrap();
     assert_eq!(corrected.revision, 3);
     complete_publication(&mut model, corrected, "camera", true);
-    let ready = model.control_result(4, NOW).unwrap();
-    assert!(matches!(ready.outcome, Some(Outcome::Live(live)) if live.binding_id == 710));
+    let ready = model.control_result(4, NOW).unwrap().unwrap();
+    assert!(matches!(ready.outcome, Some(Outcome::Live(live)) if live.binding_id == 4));
 }
 
 #[test]
@@ -317,14 +331,14 @@ fn revocation_supersedes_a_refused_edit_only_after_cutoff() {
     use super::permissions::{permissions, settle_sweep};
     use pulsebeam_core::auth::grants::Action as GrantAction;
 
-    let mut model = session();
+    let mut model = datagrams(8);
     assert!(settle_sweep(&mut model).is_empty());
-    apply(&mut model, present(4, 1, "camera", true), 710);
+    apply(&mut model, present(4, 1, "camera", true));
     let work = model.take_preparation().unwrap().unwrap();
     complete_publication(&mut model, work, "camera", true);
     let edit = present(4, 2, "camera", false);
     let (_, refused) = model
-        .apply_control_intent(edit.clone(), None, NOW, |_, _| {
+        .apply_control_intent(request(edit.clone()), NOW, |_, _| {
             Err(wire::FailureCode::Incompatible)
         })
         .unwrap();
@@ -359,16 +373,15 @@ fn revocation_supersedes_a_refused_edit_only_after_cutoff() {
 
 #[test]
 fn full_history_rejects_unseen_lifetimes_without_forgetting_retirements() {
-    let mut model = session();
+    let mut model = datagrams(1);
     let known = retire(7, 9);
     let ready = reoffer(&mut model, known.clone()).1;
-    model.charge(model.retained_bytes, STATE_BYTES).unwrap();
     assert!(matches!(
-        model.apply_control_intent(retire(8, 1), None, NOW, |_, _| panic!("retirement")),
-        Err(InputError::Capacity)
+        model.apply_control_intent(request(retire(8, 1)), NOW, |_, _| panic!("retirement")),
+        Err(InputError::Resource(Refusal::Capacity))
     ));
     assert_eq!(reoffer(&mut model, known).1, ready);
-    assert!(!model.control_intents.contains_key(&8));
+    assert!(model.control_revision(8).is_none());
     assert!(model.publications.is_empty());
     assert_eq!(model.execution_sequence, 0);
 }

@@ -81,7 +81,13 @@ fn agent() -> Agent {
 fn control(generation: u64) -> LiteControl {
     let mut control = LiteControl::default();
     control
-        .connect(generation, BUDGET, NonZeroU64::new(1), NOW)
+        .connect_shared(
+            generation,
+            NonZeroU64::new(generation).unwrap(),
+            BUDGET,
+            NonZeroU64::new(1),
+            NOW,
+        )
         .unwrap();
     control
 }
@@ -123,8 +129,11 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
         .binding_prepared(&target, instance.clone(), NOW)
         .unwrap();
     let offered = control.poll(NOW).unwrap().unwrap();
-    let cold = datagram::decode_lite_media_intent(&offered.payload, BUDGET).unwrap();
-    assert_eq!(cold.instance, Some(instance.clone()));
+    let cold = datagram::decode_resource_request(&offered.payload, BUDGET).unwrap();
+    assert_eq!(
+        cold.attachment,
+        Some(wire::resource_request::Attachment::Lite(instance.clone()))
+    );
     let Some(Action::Publication(publish)) = cold.intent.and_then(|intent| intent.action) else {
         panic!("expected publication")
     };
@@ -153,7 +162,10 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
     assert_eq!(resource, target.resource());
     assert!(control.binding_prepared(&target, instance, NOW).is_err());
     let retire = control.poll(NOW).unwrap().unwrap();
-    let retire = datagram::decode_intent(&retire.payload, BUDGET).unwrap();
+    let retire = datagram::decode_resource_request(&retire.payload, BUDGET)
+        .unwrap()
+        .intent
+        .unwrap();
     assert_eq!((retire.resource, retire.revision), (resource, 2));
     assert!(matches!(retire.action, Some(Action::Retire(_))));
     assert!(
@@ -162,14 +174,17 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
             .unwrap()
             .is_empty()
     );
-    let confirmed = datagram::encode_result(
-        &wire::ControlResult {
-            resource,
-            revision: retire.revision,
-            version: 1,
-            outcome: Some(wire::control_result::Outcome::Retired(
-                wire::control_result::Retired {},
-            )),
+    let confirmed = datagram::encode_resource_observation(
+        &wire::ResourceObservation {
+            generation: 1,
+            result: Some(wire::ControlResult {
+                resource,
+                revision: retire.revision,
+                version: 1,
+                outcome: Some(wire::control_result::Outcome::Retired(
+                    wire::control_result::Retired {},
+                )),
+            }),
         },
         BUDGET,
     )
@@ -185,7 +200,15 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
     };
     assert_eq!(target.target(), replacement.target());
     assert_ne!(resource, replacement.resource());
-    control.connect(2, BUDGET, NonZeroU64::new(1), NOW).unwrap();
+    control
+        .connect_shared(
+            2,
+            NonZeroU64::new(2).unwrap(),
+            BUDGET,
+            NonZeroU64::new(1),
+            NOW,
+        )
+        .unwrap();
     let [BindingChange::Prepare(reconnected)]: [BindingChange; 1] = agent
         .reconcile_lite(&mut control, 2, ROOM, "me", &profiles, NOW)
         .unwrap()
@@ -253,12 +276,15 @@ fn settings_wait_for_exact_live_binding_and_revocation_fences_it() {
     );
     assert!(control.poll(NOW).unwrap().is_none());
     let answer = |revision, version, outcome| {
-        datagram::encode_result(
-            &wire::ControlResult {
-                resource,
-                revision,
-                version,
-                outcome: Some(outcome),
+        datagram::encode_resource_observation(
+            &wire::ResourceObservation {
+                generation: 1,
+                result: Some(wire::ControlResult {
+                    resource,
+                    revision,
+                    version,
+                    outcome: Some(outcome),
+                }),
             },
             BUDGET,
         )
@@ -280,7 +306,10 @@ fn settings_wait_for_exact_live_binding_and_revocation_fences_it() {
             .is_empty()
     );
     let warm =
-        datagram::decode_intent(&control.poll(NOW).unwrap().unwrap().payload, BUDGET).unwrap();
+        datagram::decode_resource_request(&control.poll(NOW).unwrap().unwrap().payload, BUDGET)
+            .unwrap()
+            .intent
+            .unwrap();
     assert_eq!((warm.resource, warm.revision), (resource, 2));
     let Some(Action::Publication(publish)) = warm.action else {
         panic!("expected warm publication")
@@ -396,7 +425,15 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
     assert_eq!(subscribe.binding_id, Some(8));
     assert_eq!(subscribed.receive_mode, Some(TopicMode::Lossy));
 
-    control.connect(2, BUDGET, NonZeroU64::new(1), NOW).unwrap();
+    control
+        .connect_shared(
+            2,
+            NonZeroU64::new(2).unwrap(),
+            BUDGET,
+            NonZeroU64::new(1),
+            NOW,
+        )
+        .unwrap();
     assert!(control.catalog(ROOM).is_some_and(|view| view.stale));
     assert_eq!(agent.lite_targets(ROOM, "me", &profiles, &control).len(), 2);
     control

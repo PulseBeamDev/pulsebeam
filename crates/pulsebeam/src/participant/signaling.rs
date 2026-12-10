@@ -131,7 +131,12 @@ impl SignalingWriter {
             let DataMessage::Binary(bytes) = &message else {
                 return SignalingWrite::Expired;
             };
-            match stream.write_payload(rtc, at.into(), bytes, usize::MAX) {
+            match stream.write_payload(
+                rtc,
+                at.into(),
+                bytes,
+                usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES),
+            ) {
                 Ok(()) => return SignalingWrite::Admitted(SignalingProgress { sequence, cid, at }),
                 Err(WriteError::RtpTooLarge) => return SignalingWrite::Expired,
                 Err(_) => message,

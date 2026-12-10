@@ -104,7 +104,13 @@ fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
     agent.command(AgentCommand::Join("room".into())).unwrap();
     let mut control = LiteControl::default();
     control
-        .connect(GEN, BUDGET, NonZeroU64::new(1), NOW)
+        .connect_shared(
+            GEN,
+            session.resource_generation,
+            BUDGET,
+            NonZeroU64::new(1),
+            NOW,
+        )
         .unwrap();
     (
         Bindings::new(NonZeroU64::new(GEN).unwrap(), Box::new(session)),
@@ -118,7 +124,7 @@ fn superseded_binding_cannot_consume_successor_control_due_now() {
     let at = Instant::now();
     let (mut predecessor, _, mut control) = setup(at);
     control
-        .connect(GEN + 1, BUDGET, NonZeroU64::new(1), NOW)
+        .connect_shared(GEN + 1, NonZeroU64::MIN, BUDGET, NonZeroU64::new(1), NOW)
         .unwrap();
     control.request_ownership(GEN + 1, NOW).unwrap();
 
@@ -186,7 +192,14 @@ fn observe(
     result: &ControlResult,
     now: Instant,
 ) -> bool {
-    let encoded = datagram::encode_result(result, BUDGET).unwrap();
+    let encoded = datagram::encode_resource_observation(
+        &pulsebeam_proto::state::ResourceObservation {
+            generation: bindings.session().resource_generation.get(),
+            result: Some(result.clone()),
+        },
+        BUDGET,
+    )
+    .unwrap();
     let Some(Update::Resource(result)) = control.receive(GEN, &encoded, NOW) else {
         return false;
     };
@@ -262,10 +275,12 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert!(!observe(&mut bindings, &mut control, &result, at));
     let cold = control.poll(NOW).unwrap().unwrap();
     assert_eq!(
-        datagram::decode_lite_media_intent(&cold.payload, BUDGET)
+        datagram::decode_resource_request(&cold.payload, BUDGET)
             .unwrap()
-            .instance,
-        Some(actual.clone())
+            .attachment,
+        Some(pulsebeam_proto::state::resource_request::Attachment::Lite(
+            actual.clone()
+        ))
     );
     assert!(matches!(
         bindings.observe_result(GEN - 1, &result, at),
@@ -322,6 +337,29 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     ));
 
     replace_topics(&mut agent, 4, topic);
+    assert!(
+        agent
+            .reconcile_lite(
+                &mut control,
+                GEN,
+                "room",
+                "alice",
+                bindings.session().profiles.table(),
+                NOW
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(control.poll(NOW).unwrap().is_some());
+    let cutoff = ControlResult {
+        resource: id,
+        revision: 2,
+        version: 2,
+        outcome: Some(Outcome::Retired(
+            pulsebeam_proto::state::control_result::Retired {},
+        )),
+    };
+    assert!(!observe(&mut bindings, &mut control, &cutoff, at)); // install already fenced locally
     let next = reconcile(&bindings, &agent, &mut control);
     let BindingChange::Prepare(new) = &next else {
         panic!("expected new lifetime");

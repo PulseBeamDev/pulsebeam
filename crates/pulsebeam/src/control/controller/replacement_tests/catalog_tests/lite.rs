@@ -14,7 +14,11 @@ fn use_lite(actor: &mut ControllerActor, connection: ConnectionId) {
         .get_mut(&connection)
         .unwrap()
         .handler
-        .use_lite(pulsebeam_proto::native_lite::ProfileTable::new(Vec::new()).unwrap());
+        .use_lite(
+            NonZeroU64::MIN,
+            &pulsebeam_proto::native_lite::ProfileTable::new(Vec::new()).unwrap(),
+        )
+        .unwrap();
 }
 
 fn send(endpoint: &handoff::EndpointHandoff, request: &wire::ControlCatalogRequest) {
