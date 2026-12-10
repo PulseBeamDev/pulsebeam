@@ -520,6 +520,18 @@ struct TrackRuntime {
     subscriptions: Vec<LocalSubscription>,
 }
 
+impl TrackRuntime {
+    fn publication_actor(
+        &mut self,
+        control: &crate::fabric::Control,
+    ) -> Option<&crate::fabric::PublicationActor> {
+        if self.publication_actor.is_none() {
+            self.publication_actor = Some(control.publication_actor(self.id)?);
+        }
+        self.publication_actor.as_ref()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InstalledTrackPlan {
     pub remote: Vec<crate::shard_update::CompiledRoute>,
@@ -771,7 +783,6 @@ impl ShardRuntime {
     pub(super) fn attach_direct_publisher(
         &mut self,
         source: FabricSourceHandle,
-        dedicated: bool,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<crate::fabric::RefreshSignal>,
     ) -> Option<()> {
@@ -782,18 +793,22 @@ impl ShardRuntime {
         let track = self.tracks.get_mut(bound.track)?;
         let control = self.fabric.as_ref()?;
         let profile = bound.fanout.emission().profile();
-        bound.direct_publisher = if dedicated && control.supports_publication_actors() {
-            if track.publication_actor.is_none() {
-                track.publication_actor = Some(control.publication_actor(track.id)?);
-            }
-            track
-                .publication_actor
-                .as_ref()?
-                .publisher(profile, expiry, refresh)
-        } else {
-            control.publisher(track.id, profile, expiry, refresh)
-        };
+        bound.direct_publisher = track
+            .publication_actor(control)?
+            .publisher(profile, expiry, refresh);
         bound.direct_publisher.as_ref().map(|_| ())
+    }
+
+    pub(super) fn direct_data_publisher(
+        &mut self,
+        track: TrackHandle,
+        incarnation: NonZeroU64,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> Option<crate::fabric::Publisher> {
+        self.tracks
+            .get_mut(track)?
+            .publication_actor(self.fabric.as_ref()?)?
+            .data_publisher(incarnation, expiry)
     }
 
     pub(super) fn direct_source(

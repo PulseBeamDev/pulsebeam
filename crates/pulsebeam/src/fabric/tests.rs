@@ -50,13 +50,11 @@ fn turn(service: &mut ManagedService<Driver>) {
 
 #[test]
 fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
-    let (control, driver) = channel();
+    let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
     let (slow_sink, mut slow) = control.subscriber(ConnectionId::new(), None);
     let (fast_sink, mut fast) = control.subscriber(ConnectionId::new(), None);
-    let publisher = control
-        .publisher(publication(), Profile::H264, None, None)
-        .unwrap();
+    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
     let source = publisher.source();
     control
         .try_install(&source, &slow_sink, grant(&source, &slow_sink))
@@ -114,7 +112,7 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
 
 #[test]
 fn encodings_share_one_actor_but_retire_independently() {
-    let (mut control, _unpolled_legacy) = channel();
+    let mut control = Control::new();
     let mut spawned = control.capture_publication_actor();
     let actor = control.publication_actor(publication()).unwrap();
     let mut driver = ManagedService::without_socket(spawned.try_recv().unwrap());
@@ -162,11 +160,9 @@ fn encodings_share_one_actor_but_retire_independently() {
 
 #[test]
 fn partial_fanout_freezes_eligibility_and_respects_revocation() {
-    let (control, driver) = channel();
+    let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let publisher = control
-        .publisher(publication(), Profile::H264, None, None)
-        .unwrap();
+    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
     let source = publisher.source();
     let mut branches = (0..=FANOUT_BATCH)
         .map(|_| {
@@ -203,11 +199,9 @@ fn partial_fanout_freezes_eligibility_and_respects_revocation() {
 
 #[test]
 fn duplicate_and_late_revocation_never_fence_the_successor() {
-    let (control, driver) = channel();
+    let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let publisher = control
-        .publisher(publication(), Profile::H264, None, None)
-        .unwrap();
+    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
     let source = publisher.source();
     let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None);
     assert!(
@@ -255,9 +249,7 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
     assert!(!source.is_live());
     assert!(!replacement.is_live());
     assert!(control.try_install(&source, &sink, grant.clone()).is_none());
-    let successor = control
-        .publisher(source.0.publication, Profile::H264, None, None)
-        .unwrap();
+    let successor = actor.publisher(Profile::H264, None, None).unwrap();
     assert_ne!(successor.source().0.key, source.0.key);
     let pending = control
         .try_install(&successor.source(), &sink, grant)
@@ -269,11 +261,38 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
 }
 
 #[test]
-fn lifecycle_full_refuses_installs_but_retires_the_source() {
-    let (control, mut driver) = channel();
-    let publisher = control
-        .publisher(publication(), Profile::H264, None, None)
+fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
+    let (control, actor, driver) = Control::fixture(publication());
+    let mut service = ManagedService::without_socket(driver);
+    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
+    let source = publisher.source();
+    let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None);
+    let authority = control
+        .try_install(&source, &sink, grant(&source, &sink))
         .unwrap();
+    publisher.publish(packet(1, None));
+    turn(&mut service);
+    let held = subscriber.try_receive().unwrap();
+    for position in 2..=u32::try_from(PUBLICATION_RING.get() + 2).unwrap() {
+        publisher.publish(packet(position, None));
+    }
+    assert!(matches!(
+        publisher.ingress.try_send(Ingress {
+            source,
+            packet: packet(100, None)
+        }),
+        Err(TrySendError::Full(_))
+    ));
+    authority.revoke();
+    assert!(!held.authority.is_live());
+    turn(&mut service);
+    assert!(subscriber.try_receive().is_none());
+}
+
+#[test]
+fn lifecycle_full_refuses_installs_but_retires_the_source() {
+    let (control, actor, mut driver) = Control::fixture(publication());
+    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
     let source = publisher.source();
     let (sink, _subscriber) = control.subscriber(ConnectionId::new(), None);
     let grant = grant(&source, &sink);
@@ -287,7 +306,7 @@ fn lifecycle_full_refuses_installs_but_retires_the_source() {
     assert!(control.try_install(&source, &sink, grant).is_none());
     drop(publisher);
     assert!(!installed.is_live());
-    assert!(control.lifecycle.dirty.load(Ordering::Acquire));
+    assert!(actor.lifecycle.dirty.load(Ordering::Acquire));
     driver.sweep();
     assert!(driver.sources.is_empty());
 }
@@ -301,11 +320,9 @@ fn one_delivery_wakes_a_parked_subscriber() {
         }
     }
 
-    let (control, driver) = channel();
+    let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let publisher = control
-        .publisher(publication(), Profile::H264, None, None)
-        .unwrap();
+    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
     let (sink, mut sub) = control.subscriber(ConnectionId::new(), None);
     control
         .try_install(
@@ -330,11 +347,9 @@ fn one_delivery_wakes_a_parked_subscriber() {
 
 #[test]
 fn credible_late_dd_invalidates_held_evidence_without_rewinding() {
-    let (control, driver) = channel();
+    let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let publisher = control
-        .publisher(publication(), Profile::H264, None, None)
-        .unwrap();
+    let publisher = actor.publisher(Profile::H264, None, None).unwrap();
     let (sink, mut sub) = control.subscriber(ConnectionId::new(), None);
     control
         .try_install(

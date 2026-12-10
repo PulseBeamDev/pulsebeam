@@ -161,7 +161,8 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let mut rx = Endpoint::new(Direction::RecvOnly, output);
     let incoming = tx.connect(input);
     let outgoing = rx.connect(output);
-    let (control, driver) = fabric::channel();
+    let publication = PublicationKey::Data(PublicationId::mint());
+    let (control, actor, driver) = fabric::Control::fixture(publication);
     let mut fabric = ManagedService::without_socket(driver);
     let turn = |service: &mut ManagedService<fabric::Driver>| {
         assert!(
@@ -171,9 +172,8 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         );
     };
     let connection = entity::ConnectionId::new();
-    let publication = PublicationKey::Data(PublicationId::mint());
-    let publisher = control
-        .data_publisher(publication, std::num::NonZeroU64::MIN, None)
+    let publisher = actor
+        .data_publisher(std::num::NonZeroU64::MIN, None)
         .unwrap();
     let (sink, mut subscriber) = control.subscriber(connection, None);
     let authority = control

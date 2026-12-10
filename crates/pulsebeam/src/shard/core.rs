@@ -2837,12 +2837,10 @@ impl ShardExecution {
         let primary = ingress.primary_ssrc();
         use pulsebeam_core::fabric::Profile;
         let profile = emission.profile();
-        let (whip, web_rtc) = self
+        let whip = self
             .registry
             .resolve_mut(publisher)
-            .map_or((false, false), |owner| {
-                (owner.is_whip(), owner.is_native_web_rtc())
-            });
+            .is_some_and(|owner| owner.is_whip());
         let refresh = if emission.selects_dd_encoding()
             || matches!(profile, Profile::H264 | Profile::Av1)
             || (whip && profile.is_video())
@@ -2871,10 +2869,10 @@ impl ShardExecution {
                 profile,
                 Profile::Opus | Profile::H264 | Profile::Av1 | Profile::ByteRecord
             ) || profile == Profile::Vp9 && emission.selects_dd_encoding();
-        let dedicated = direct
-            && (web_rtc || whip && matches!(profile, Profile::H264 | Profile::Opus))
-            && self.runtime.fabric.is_some();
-        if direct && let Some(owner) = self.registry.resolve_mut(publisher) {
+        if direct
+            && self.runtime.fabric.is_some()
+            && let Some(owner) = self.registry.resolve_mut(publisher)
+        {
             let channel = profile
                 .is_video()
                 .then(|| {
@@ -2887,12 +2885,7 @@ impl ShardExecution {
                 let (signal, inbox) = channel.unzip();
                 if self
                     .runtime
-                    .attach_direct_publisher(
-                        source,
-                        dedicated,
-                        owner.authorization_expiry(),
-                        signal,
-                    )
+                    .attach_direct_publisher(source, owner.authorization_expiry(), signal)
                     .is_some()
                     && let Some(inbox) = inbox
                 {
@@ -2900,7 +2893,10 @@ impl ShardExecution {
                 }
             }
         }
-        if dedicated && self.runtime.direct_source(source).is_none() {
+        if direct && self.runtime.fabric.is_some() && self.runtime.direct_source(source).is_none() {
+            if let Some(owner) = self.registry.resolve_mut(publisher) {
+                owner.detach_fabric_media_source(source);
+            }
             self.runtime.retire_fabric_source(source);
             return None;
         }
@@ -3318,12 +3314,13 @@ impl ShardExecution {
                 .runtime
                 .install_track(publication, None, Some(publisher), None);
             reserved = true;
-            if let Some(fabric) = self.runtime.fabric.clone() {
+            if self.runtime.fabric.is_some() {
                 let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
                 let expiry = self.registry.resolve_mut(publisher)?.authorization_expiry();
                 let incarnation = self.runtime.fabric_incarnation(source)?;
                 direct = Some((
-                    fabric.data_publisher(publication, incarnation, expiry)?,
+                    self.runtime
+                        .direct_data_publisher(track, incarnation, expiry)?,
                     source,
                 ));
                 return Some(incarnation);

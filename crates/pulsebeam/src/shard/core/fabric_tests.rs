@@ -461,7 +461,6 @@ pub(crate) struct DirectRtpFixture {
     execution: ShardExecution,
     receiver: ParticipantHandle,
     driver: pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
-    _unpolled_legacy: Option<crate::fabric::Driver>,
     grants: crate::route::fabric::subscriber::Interests,
     publication: PublicationKey,
     source: crate::fabric::Source,
@@ -487,7 +486,7 @@ impl DirectRtpFixture {
             origin.handle, receiver,
             "arena-local handles must alias for this witness"
         );
-        let (mut control, legacy_driver) = crate::fabric::channel();
+        let mut control = crate::fabric::Control::new();
         let mut spawned = control.capture_publication_actor();
         origin.execution.runtime.fabric = Some(control.clone());
         execution.runtime.fabric = Some(control);
@@ -526,26 +525,12 @@ impl DirectRtpFixture {
                 _ => continue,
             }
         };
-        let (driver, unpolled_legacy) = if origin
-            .execution
-            .registry
-            .resolve_mut(origin.handle)
-            .is_some_and(|owner| {
-                owner.is_native_web_rtc()
-                    || owner.is_whip()
-                        && matches!(emission.profile(), Profile::H264 | Profile::Opus)
-            }) {
-            // The global service is deliberately never driven for this witness.
-            (spawned.try_recv().unwrap(), Some(legacy_driver))
-        } else {
-            (legacy_driver, None)
-        };
+        let driver = spawned.try_recv().unwrap();
         Self {
             origin,
             execution,
             receiver,
             driver: pulsebeam_runtime::rt::ManagedService::without_socket(driver),
-            _unpolled_legacy: unpolled_legacy,
             grants: Default::default(),
             publication,
             source,

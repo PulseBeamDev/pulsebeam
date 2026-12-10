@@ -126,8 +126,12 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .await?;
     ensure!(voice_sink.publication == voice_source.publication);
     ensure!(byte_sink.publication == byte_source.publication);
-    verify_opus(&mut tx, &mut rx, &voice_source, &voice_sink).await?;
-    verify_byte_record(&mut tx, &mut rx, byte_source.resource, byte_sink.resource).await?;
+    verify_opus(&mut tx, &mut rx, &voice_source, &voice_sink)
+        .await
+        .context("qualify the installed Lite Opus route")?;
+    verify_byte_record(&mut tx, &mut rx, byte_source.resource, byte_sink.resource)
+        .await
+        .context("qualify the installed Lite byte route")?;
 
     rx.query_ownership().await?;
     let predecessor = rx.agent.snapshot().connection_id.clone();

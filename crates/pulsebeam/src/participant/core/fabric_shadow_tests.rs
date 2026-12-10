@@ -609,7 +609,11 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
     let mut subscriber_control =
         fabric_native_control(&mut receiver, now, subscriber.clock.monotonic);
     let mut shard = FabricRtpFixture::new(config, receiver, Profile::Data, None);
-    let fabric = (!reliable).then(crate::fabric::channel);
+    let fabric = (!reliable).then(|| {
+        let mut control = crate::fabric::Control::new();
+        let captured = control.capture_publication_actor();
+        (control, captured)
+    });
     if let Some((fabric, _)) = &fabric {
         shard.set_fabric(fabric.clone());
     }
@@ -704,7 +708,8 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
         }),
         None
     );
-    if let Some(fabric) = fabric {
+    if let Some((fabric, mut captured)) = fabric {
+        let driver = captured.try_recv().unwrap();
         let (reference, _, _) = prepare_fabric_test_subscription(
             &mut shard,
             &mut subscriber_control,
@@ -734,7 +739,7 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
             &mut subscriber_control,
             &track,
             (&mut subscriber, subscriber_channel.unwrap(), reference),
-            fabric,
+            (fabric, driver),
             (source, sctp),
             |shard, sequence, bytes| {
                 let mut wire = Vec::with_capacity(scope.wire_budget());
@@ -1047,7 +1052,8 @@ fn exercise_direct_data_match(
     } else {
         NonZeroU64::MIN
     };
-    let wrong = fabric.data_publisher(id, wrong_incarnation, None).unwrap();
+    let wrong_actor = fabric.publication_actor(id).unwrap();
+    let wrong = wrong_actor.data_publisher(wrong_incarnation, None).unwrap();
     assert!(!shard.receiver().install_direct_rtp(
         &fabric,
         &wrong.source(),

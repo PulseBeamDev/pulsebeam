@@ -799,17 +799,10 @@ impl NodeBuilder {
         let mut shard_executor = DataExecutor::with_additional_services(
             shard_runtime,
             shutdown.clone(),
-            PUBLICATIONS_PER_WORKER + 1,
+            PUBLICATIONS_PER_WORKER,
         )
         .await?;
-        let (fabric, fabric_driver) = crate::fabric::channel();
-        shard_executor
-            .spawn_on(shard_count, 0, move || {
-                Ok(pulsebeam_runtime::rt::ManagedService::without_socket(
-                    fabric_driver,
-                ))
-            })
-            .await?;
+        let fabric = crate::fabric::Control::new();
         #[cfg(all(test, feature = "transport-conformance"))]
         if let Some(control) = self.runtime_control
             && let Some(handle) = shard_executor.migration_handle()

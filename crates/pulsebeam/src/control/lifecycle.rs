@@ -3237,8 +3237,8 @@ mod tests {
                 .placements
                 .contains_key(&(identity, ShardId::new(1)))
         );
-        let (fabric, _service) = crate::fabric::channel();
-        let publisher = fabric.publisher(publication, profile, None, None).unwrap();
+        let (_fabric, actor, _service) = crate::fabric::Control::fixture(publication);
+        let publisher = actor.publisher(profile, None, None).unwrap();
         let encoding = RtpSourceEncoding {
             primary: 1_u32.into(),
             rid: None,
