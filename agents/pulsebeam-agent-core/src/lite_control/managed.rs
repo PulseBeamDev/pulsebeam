@@ -90,6 +90,17 @@ impl Managed {
 }
 
 impl LiteControl {
+    pub(crate) fn owned_target(
+        &self,
+        generation: u64,
+        id: u64,
+    ) -> Option<(&LiteResource, crate::TrackOwner)> {
+        self.budget_for(generation)?;
+        let resource = self.resources.get(&id).filter(|item| !item.retiring)?;
+        let target = &resource.managed.as_ref()?.target;
+        Some((&target.resource, target.owner()?))
+    }
+
     /// One reconciler for all managed resources. The edge, not this call, grants
     /// readiness. Provision the returned changes on this generation and call
     /// `binding_prepared` only on an actual ready instance. Call again when

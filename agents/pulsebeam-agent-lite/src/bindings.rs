@@ -485,12 +485,16 @@ impl Bindings {
         self.slots.get(&resource)?.live()
     }
 
+    pub fn live_resources(&self) -> impl Iterator<Item = (u64, LiveBinding<'_>)> {
+        self.slots
+            .iter()
+            .filter_map(|(&resource, slot)| Some((resource, slot.live()?)))
+    }
+
     /// Find the currently admitted instance, never an outstanding preparation.
     pub fn live_target(&self, target: &LiteResource) -> Option<(u64, LiveBinding<'_>)> {
-        self.slots.iter().find_map(|(&resource, slot)| {
-            let live = slot.live()?;
-            (live.preparation.target() == target).then_some((resource, live))
-        })
+        self.live_resources()
+            .find(|(_, live)| live.preparation.target() == target)
     }
 
     /// Correlate a normalized inbound primary, using the generation of the

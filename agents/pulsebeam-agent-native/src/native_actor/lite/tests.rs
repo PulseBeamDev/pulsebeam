@@ -76,7 +76,13 @@ impl Edge {
             &create.capabilities.client_to_edge,
             &create.capabilities.edge_to_client,
         ] {
-            assert!(direction.rtp.codecs.is_empty() && direction.byte_record.is_none());
+            assert!(direction.rtp.codecs.is_empty());
+            assert!(
+                direction
+                    .byte_record
+                    .as_ref()
+                    .is_some_and(|data| data.rtx_supported)
+            );
         }
         let socket = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await

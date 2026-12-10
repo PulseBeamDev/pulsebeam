@@ -8,9 +8,9 @@ use pulsebeam_proto::{
     state::{self as wire, control_intent::Action, track::Kind, validation::formats_equivalent},
 };
 
-use super::{Agent, Transport};
+use super::{Agent, Session, Transport, lite_lifecycle::DataPublication};
 use crate::{
-    MediaKind, MediaSlot, TopicMode, TrackOwner, TrackSelector, VideoCodecRequirement,
+    Generation, MediaKind, MediaSlot, TopicMode, TrackOwner, TrackSelector, VideoCodecRequirement,
     lite_control::{BindingChange, Error, LiteControl},
 };
 
@@ -41,6 +41,10 @@ enum Declaration {
 }
 
 impl LiteTarget {
+    pub(crate) fn owner(&self) -> Option<TrackOwner> {
+        self.owner
+    }
+
     pub fn direction(&self) -> Direction {
         match self.action {
             Declaration::Publication(_) => Direction::ClientToEdge,
@@ -110,6 +114,67 @@ impl LiteTarget {
 }
 
 impl Agent {
+    /// Project a matched control result after the host has installed or fenced
+    /// its exact local binding. This state is observational, not send authority.
+    pub fn observe_lite_data_publication(
+        &mut self,
+        control: &LiteControl,
+        generation: Generation,
+        result: wire::ControlResult,
+        ready: bool,
+    ) {
+        use wire::control_result::Outcome;
+        let Some((LiteResource::DataPublication(track), owner)) =
+            control.owned_target(generation.get(), result.resource)
+        else {
+            return;
+        };
+        if self.resources.data_publication_owner(track) != Some(owner)
+            || (matches!(result.outcome, Some(Outcome::Live(_))) != ready)
+        {
+            return;
+        }
+        let Some(Session::Lite(lite)) = self
+            .active
+            .as_mut()
+            .filter(|active| active.generation == generation && !active.signaling_terminal)
+        else {
+            return;
+        };
+        if lite.data_publications.get(&owner).is_some_and(|entry| {
+            entry.resource > result.resource
+                || (entry.resource == result.resource && entry.result.version >= result.version)
+        }) {
+            return;
+        }
+        lite.data_publications.insert(
+            owner,
+            DataPublication {
+                resource: result.resource,
+                result,
+            },
+        );
+        self.bump_snapshot();
+    }
+
+    pub fn retire_lite_data_publications(&mut self, control: &LiteControl, generation: Generation) {
+        let Some(Session::Lite(lite)) = self
+            .active
+            .as_mut()
+            .filter(|active| active.generation == generation)
+        else {
+            return;
+        };
+        let before = lite.data_publications.len();
+        lite.data_publications.retain(|owner, entry| {
+            matches!(control.owned_target(generation.get(), entry.resource),
+                Some((LiteResource::DataPublication(track), current)) if current == *owner && self.resources.data_publication_owner(track) == Some(*owner))
+        });
+        if lite.data_publications.len() != before {
+            self.bump_snapshot();
+        }
+    }
+
     /// Catalog queries are demand, not readiness. The carrier can prepare a
     /// known pinned source while any of these rooms is still being paged.
     pub fn lite_catalog_rooms(&self) -> BTreeSet<&str> {

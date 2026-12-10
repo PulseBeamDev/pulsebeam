@@ -237,10 +237,59 @@ impl Agent {
             .data_publication(owner)
             .ok_or(crate::TrackResourceError::Released)?;
         let intent_revision = self.resources.intent_revision(owner).unwrap_or(0);
-        let (evaluated_revision, accepted_revision, rejected_revision) =
-            publication_revisions(self, track_id);
-        let (admission, admission_pending, error, execution, execution_error) =
-            publication_outcome(self, track_id);
+        let revisions;
+        let outcome;
+        if self.transport == super::Transport::Lite {
+            use wire::control_result::Outcome;
+            let result = self
+                .active
+                .as_ref()
+                .filter(|active| !active.signaling_terminal)
+                .and_then(|active| {
+                    let super::Session::Lite(lite) = active else {
+                        return None;
+                    };
+                    Some(&lite.data_publications.get(&owner)?.result)
+                });
+            let revision = result.map_or(0, |result| result.revision);
+            (revisions, outcome) = match result.and_then(|result| result.outcome.as_ref()) {
+                Some(Outcome::Live(_)) => (
+                    (revision, Some(revision), None),
+                    (
+                        PublicationAdmissionStatus::Admitted,
+                        false,
+                        None,
+                        PublicationExecution::Installed,
+                        None,
+                    ),
+                ),
+                Some(Outcome::Failure(failure) | Outcome::Gone(failure)) => (
+                    (revision, None, Some(revision)),
+                    (
+                        PublicationAdmissionStatus::Rejected,
+                        false,
+                        Some(super::publication::publication_failure(failure)),
+                        PublicationExecution::Unavailable,
+                        None,
+                    ),
+                ),
+                _ => (
+                    (0, None, None),
+                    (
+                        PublicationAdmissionStatus::Pending,
+                        true,
+                        None,
+                        PublicationExecution::Unavailable,
+                        None,
+                    ),
+                ),
+            };
+        } else {
+            revisions = publication_revisions(self, track_id);
+            outcome = publication_outcome(self, track_id);
+        }
+        let (evaluated_revision, accepted_revision, rejected_revision) = revisions;
+        let (admission, admission_pending, error, execution, execution_error) = outcome;
         Ok(DataPublicationState {
             observation_revision: 0,
             intent_revision,

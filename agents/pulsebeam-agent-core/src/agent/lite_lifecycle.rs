@@ -2,13 +2,19 @@ use core::num::NonZeroU64;
 
 use super::*;
 use crate::{LiteEffect, LiteEvent, lite_control::SuccessorProof, lite_http};
-use pulsebeam_proto::native_lite::Create;
+use pulsebeam_proto::{native_lite::Create, state::ControlResult};
 
 pub(super) struct Installed {
     pub(super) scope: SessionScope,
     pub(super) http: lite_http::Session,
     grant: Option<NonZeroU64>,
     successor: Option<SuccessorProof>,
+    pub(super) data_publications: BTreeMap<TrackOwner, DataPublication>,
+}
+
+pub(super) struct DataPublication {
+    pub(super) resource: u64,
+    pub(super) result: ControlResult,
 }
 
 impl Installed {
@@ -230,6 +236,7 @@ impl Agent {
                 http: created.session,
                 grant: None,
                 successor: None,
+                data_publications: BTreeMap::new(),
             }));
         }
         self.effects

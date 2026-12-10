@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     num::NonZeroU64,
     pin::Pin,
     time::{SystemTime, UNIX_EPOCH},
@@ -6,12 +7,21 @@ use std::{
 
 use agent_core::{
     ConnectionId, FailureClass, Generation, LiteAssociation, LiteBootstrap, LiteEffect, LiteEvent,
-    lite_control::{LiteControl, SuccessorProof, Update},
+    TopicMode,
+    lite_control::{BindingChange, LiteControl, SuccessorProof, Update},
 };
-use pulsebeam_agent_lite::{ClientAttempt, bindings::Bindings, udp};
+use pulsebeam_agent_lite::{
+    ClientAttempt,
+    bindings::{AdapterConfig, Bindings},
+    byte_record, udp,
+};
+use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
-    native_lite::{DirectionCapabilities, DirectionalCapabilities, ExtensionForm},
-    state::{RtcpMode, RtpCapabilities},
+    native_lite::{
+        ByteRecordCapability, CCFB, Direction, DirectionCapabilities, DirectionalCapabilities,
+        ExtensionForm,
+    },
+    state::{ControlResult, RtcpMode, RtpCapabilities, validation::BYTE_RECORD_CLOCK_RATE},
 };
 use pulsebeam_rtc::{ConnectionEntropy, Event};
 use pulsebeam_runtime::rand::{Rng, RngCore};
@@ -22,8 +32,7 @@ use super::{
 };
 
 impl Agent {
-    /// Start the Linux Native Lite conformance actor. This variant exercises
-    /// connection lifecycle only and does not offer application media profiles.
+    /// Start the Linux Native Lite conformance actor.
     #[doc(hidden)]
     pub async fn spawn_lite_conformance(
         config: Config,
@@ -61,6 +70,10 @@ where
     F: FnMut() -> Result<(R, O), Error>,
 {
     pub(super) fn lite_effect(&mut self, effect: LiteEffect) {
+        if let LiteEffect::Reconcile { generation } = effect {
+            self.reconcile_lite(generation);
+            return;
+        }
         if let Some(event) = self
             .lite
             .as_mut()
@@ -75,10 +88,37 @@ where
             return false;
         };
         let (event, more) = executor.progress(self.clock_origin);
-        if let Some(event) = event {
-            self.accept(HostEvent::Lite(event));
+        match event {
+            Some(CarrierEvent::Lifecycle(event)) => self.accept(HostEvent::Lite(event)),
+            Some(CarrierEvent::Reconcile(generation)) => self.reconcile_lite(generation),
+            Some(CarrierEvent::Resource(generation, result, ready)) => {
+                self.core.external(|core| {
+                    core.observe_lite_data_publication(
+                        &executor.control,
+                        generation,
+                        result,
+                        ready,
+                    );
+                });
+                self.reconcile_lite(generation);
+            }
+            None => (),
         }
         more
+    }
+
+    fn reconcile_lite(&mut self, generation: Generation) {
+        let Some(executor) = &mut self.lite else {
+            return;
+        };
+        let origin = self.clock_origin;
+        if let Err(error) = self
+            .core
+            .external(|core| executor.reconcile(core, generation, origin))
+        {
+            let event = executor.lost(generation, FailureClass::Protocol, &error);
+            self.accept(HostEvent::Lite(event));
+        }
     }
 }
 
@@ -110,6 +150,13 @@ struct Carrier {
     deadline: Option<Instant>,
     grant: Option<NonZeroU64>,
     ownership: Ownership,
+    rooms: BTreeSet<String>,
+}
+
+enum CarrierEvent {
+    Lifecycle(LiteEvent),
+    Reconcile(Generation),
+    Resource(Generation, ControlResult, bool),
 }
 
 #[derive(Default)]
@@ -217,8 +264,6 @@ impl Executor {
                     return Some(self.lost(generation, FailureClass::Protocol, &error));
                 }
             }
-            // Resource projection will use the exact, ready, granted carrier
-            // and its LiteControl here. This adapter only qualifies lifecycle.
             LiteEffect::Reconcile { .. } => (),
             LiteEffect::Fence { generation } => self.fence(generation),
             LiteEffect::Close { generation } => {
@@ -273,7 +318,105 @@ impl Executor {
         LiteEvent::Lost { generation, class }
     }
 
-    fn progress(&mut self, origin: Instant) -> (Option<LiteEvent>, bool) {
+    fn reconcile(
+        &mut self,
+        agent: &mut agent_core::Agent,
+        generation: Generation,
+        origin: Instant,
+    ) -> Result<(), Error> {
+        let Some(carrier) = self
+            .carrier
+            .as_mut()
+            .filter(|carrier| carrier.generation == generation && carrier.grant.is_some())
+        else {
+            return Ok(());
+        };
+        let snapshot = agent.snapshot();
+        let (Some(room), Some(participant)) = (
+            snapshot.room_id.as_deref(),
+            snapshot.participant_id.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(origin);
+        let rooms: BTreeSet<_> = agent
+            .lite_catalog_rooms()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for room in carrier.rooms.difference(&rooms) {
+            self.control.close_catalog(room);
+        }
+        for room in rooms.difference(&carrier.rooms) {
+            self.control
+                .open_catalog(room, elapsed)
+                .map_err(rtc_error)?;
+        }
+        carrier.rooms = rooms;
+        let changes = agent
+            .reconcile_lite(
+                &mut self.control,
+                generation.get(),
+                room,
+                participant,
+                carrier.bindings.session().profiles.table(),
+                elapsed,
+            )
+            .map_err(rtc_error)?;
+        for change in changes {
+            match change {
+                BindingChange::Prepare(preparation) => {
+                    carrier
+                        .bindings
+                        .apply(BindingChange::Prepare(preparation.clone()))
+                        .map_err(rtc_error)?;
+                    let config = match preparation.direction() {
+                        Direction::ClientToEdge => {
+                            let mut sequence = [0; 2];
+                            self.entropy.fill_bytes(&mut sequence);
+                            AdapterConfig::ByteSender(byte_record::SendConfig {
+                                first_sequence: u16::from_be_bytes(sequence) & 0x7fff,
+                                max_udp_bytes: MAX_UDP_PAYLOAD_BYTES.into(),
+                            })
+                        }
+                        Direction::EdgeToClient => {
+                            AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
+                                // The admitted mode is supplied by Preparation.
+                                mode: TopicMode::Lossy,
+                                reorder_delay: Duration::from_millis(60),
+                                reorder_distance: 128,
+                                buffered_packets: 128,
+                                buffered_bytes: 96 * 1024,
+                                assembly_lifetime: Duration::from_secs(4),
+                            })
+                        }
+                    };
+                    let (prepared, instance) = carrier
+                        .bindings
+                        .prepare_allocated(
+                            &preparation,
+                            carrier.connection.as_str(),
+                            || Some(self.entropy.next_u32()),
+                            now.into_std(),
+                            config,
+                        )
+                        .map_err(rtc_error)?
+                        .into_parts();
+                    self.control
+                        .binding_prepared(&prepared, instance, elapsed)
+                        .map_err(rtc_error)?;
+                }
+                change @ BindingChange::Retire { .. } => {
+                    carrier.bindings.apply(change).map_err(rtc_error)?;
+                }
+            }
+        }
+        agent.retire_lite_data_publications(&self.control, generation);
+        Ok(())
+    }
+
+    fn progress(&mut self, origin: Instant) -> (Option<CarrierEvent>, bool) {
         let Some(carrier) = &mut self.carrier else {
             return (None, false);
         };
@@ -286,7 +429,12 @@ impl Executor {
                 } else {
                     FailureClass::Transient
                 };
-                (Some(self.lost(generation, class, &error)), false)
+                (
+                    Some(CarrierEvent::Lifecycle(
+                        self.lost(generation, class, &error),
+                    )),
+                    false,
+                )
             }
         }
     }
@@ -303,7 +451,11 @@ async fn prepare(entropy: ConnectionEntropy) -> Result<(Prepared, LiteAssociatio
             ..Default::default()
         },
         extension_forms: vec![ExtensionForm::OneByte],
-        byte_record: None,
+        byte_record: Some(ByteRecordCapability {
+            clock_rate: BYTE_RECORD_CLOCK_RATE,
+            feedback: vec![CCFB.into(), "nack".into()],
+            rtx_supported: true,
+        }),
     };
     Ok((
         Prepared {
@@ -345,6 +497,7 @@ impl Prepared {
             deadline: Some(now),
             grant: None,
             ownership: Ownership::default(),
+            rooms: BTreeSet::new(),
         })
     }
 }
@@ -396,13 +549,16 @@ impl Carrier {
         &mut self,
         control: &mut LiteControl,
         origin: Instant,
-    ) -> Result<(Option<LiteEvent>, bool), udp::Error> {
+    ) -> Result<(Option<CarrierEvent>, bool), udp::Error> {
         let now = Instant::now();
         if let Some(grant) = self.grant {
             if self.ownership.expires.is_some_and(|due| due <= now) {
                 self.ownership.expires = None;
                 self.ownership.refresh = Some(now);
-                return Ok((Some(self.successor(grant, None)), true));
+                return Ok((
+                    Some(CarrierEvent::Lifecycle(self.successor(grant, None))),
+                    true,
+                ));
             }
             if self.ownership.refresh.is_some_and(|due| due <= now) {
                 self.ownership.refresh = None;
@@ -420,6 +576,8 @@ impl Carrier {
         enum Observed {
             Connected,
             Ownership(Option<SuccessorProof>),
+            Reconcile,
+            Resource(ControlResult, bool),
         }
         match udp::drive(
             &mut self.socket,
@@ -427,9 +585,14 @@ impl Carrier {
             control,
             now.into_std(),
             origin.into_std(),
-            |_, _, event, update| match (event, update) {
+            |bindings, _, event, update| match (event, update) {
                 (Event::Connected, _) if !self.ready => Some(Observed::Connected),
                 (_, Some(Update::Ownership(proof))) => Some(Observed::Ownership(proof)),
+                (_, Some(Update::Catalog { .. })) => Some(Observed::Reconcile),
+                (_, Some(Update::Resource(result))) => {
+                    let ready = bindings.live(result.resource).is_some();
+                    Some(Observed::Resource(result, ready))
+                }
                 _ => None,
             },
         )? {
@@ -437,20 +600,29 @@ impl Carrier {
                 self.bindings.check_control_ready()?;
                 self.ready = true;
                 Ok((
-                    Some(LiteEvent::Ready {
+                    Some(CarrierEvent::Lifecycle(LiteEvent::Ready {
                         generation: self.generation,
                         connection: self.connection.clone(),
-                    }),
+                    })),
                     true,
                 ))
             }
             udp::Turn::Observed(Observed::Ownership(proof)) => {
                 let result = self.ownership.observe(self.grant, proof, now);
                 Ok((
-                    result.map(|(grant, proof)| self.successor(grant, proof)),
+                    result.map(|(grant, proof)| {
+                        CarrierEvent::Lifecycle(self.successor(grant, proof))
+                    }),
                     true,
                 ))
             }
+            udp::Turn::Observed(Observed::Reconcile) => {
+                Ok((Some(CarrierEvent::Reconcile(self.generation)), true))
+            }
+            udp::Turn::Observed(Observed::Resource(result, ready)) => Ok((
+                Some(CarrierEvent::Resource(self.generation, result, ready)),
+                true,
+            )),
             udp::Turn::Yield => Ok((None, true)),
             udp::Turn::Idle(next) => {
                 self.deadline = next.map(Instant::from_std);

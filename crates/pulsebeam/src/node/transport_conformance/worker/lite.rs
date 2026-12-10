@@ -216,7 +216,49 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         );
     }
     rx.leave(&http).await?;
-    tx.leave(&http).await
+    tx.leave(&http).await?;
+    #[cfg(target_os = "linux")]
+    verify_owned_byte_publication(endpoint, certificate).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_owned_byte_publication(endpoint: &str, certificate: &[u8]) -> Result<()> {
+    use pulsebeam_agent_core::ffi::{PublicationAdmissionStatus, PublicationExecution};
+    let root = reqwest::Certificate::from_der(certificate)?;
+    let config = config(endpoint, "lite-native-owner")?;
+    let native = pulsebeam_agent_native::Agent::spawn_lite_conformance(config, Some(root)).await?;
+    native.join(ROOM.into())?;
+    let track = native.data("owned-bytes".into(), TopicMode::Lossy)?;
+    for _ in 0..2 {
+        let publication = track.publish()?;
+        let updates = publication
+            .updates()
+            .map_err(|_| anyhow!("Lite publication observer limit"))?;
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let state = updates
+                    .next()
+                    .map_err(|_| anyhow!("concurrent Lite publication observation"))?
+                    .await
+                    .context("Lite publication observer closed")?;
+                ensure!(
+                    state.error.is_none(),
+                    "Lite publication rejected: {:?}",
+                    state.error
+                );
+                if state.admission == PublicationAdmissionStatus::Admitted {
+                    ensure!(state.execution == PublicationExecution::Installed);
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await
+        .context("owned Lite publication never acquired an exact binding")??;
+        publication.close()?;
+    }
+    native.close().await?;
+    Ok(())
 }
 
 struct Installed {
