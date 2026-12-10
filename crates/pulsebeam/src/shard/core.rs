@@ -2864,6 +2864,7 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
+        let dedicated = whip && profile == Profile::H264 && self.runtime.fabric.is_some();
         if (whip
             || matches!(
                 profile,
@@ -2884,13 +2885,22 @@ impl ShardExecution {
                 let (signal, inbox) = channel.unzip();
                 if self
                     .runtime
-                    .attach_direct_publisher(source, owner.authorization_expiry(), signal)
+                    .attach_direct_publisher(
+                        source,
+                        dedicated,
+                        owner.authorization_expiry(),
+                        signal,
+                    )
                     .is_some()
                     && let Some(inbox) = inbox
                 {
                     owner.bind_direct_refresh(primary, inbox);
                 }
             }
+        }
+        if dedicated && self.runtime.direct_source(source).is_none() {
+            self.runtime.retire_fabric_source(source);
+            return None;
         }
         Some(source)
     }

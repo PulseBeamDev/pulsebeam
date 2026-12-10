@@ -41,6 +41,7 @@ mod history;
 use history::History;
 
 const INGRESS_RING: NonZeroUsize = ring_for(256, 1);
+const PUBLICATION_RING: NonZeroUsize = ring_for(32, 2);
 const LIFECYCLE_RING: NonZeroUsize = ring_for(128, 1);
 // The RTC edge can hold one packet outside the inbox for deferred admission.
 const SINK_RING: NonZeroUsize = ring_for(32, 2);
@@ -68,13 +69,18 @@ pub(crate) fn channel() -> (Control, Driver) {
     let (ingress, packets) = pulsebeam_queue::bounded(INGRESS_RING);
     let (lifecycle, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
     let fabric = Arc::new(Fabric::default());
+    let lifecycle = Arc::new(LifecycleSender {
+        fabric: fabric.clone(),
+        queue: lifecycle,
+        dirty: Arc::new(AtomicBool::new(false)),
+    });
     (
         Control {
             ingress,
-            lifecycle: Arc::new(LifecycleSender {
-                fabric: fabric.clone(),
-                queue: lifecycle,
-            }),
+            lifecycle: lifecycle.clone(),
+            launcher: None,
+            #[cfg(test)]
+            test_launch: None,
         },
         Driver {
             fabric,
@@ -83,6 +89,8 @@ pub(crate) fn channel() -> (Control, Driver) {
             sources: BTreeMap::new(),
             sweep: None,
             fanout: None,
+            exact: None,
+            dirty: lifecycle.dirty.clone(),
         },
     )
 }
@@ -94,7 +102,6 @@ pub(crate) fn channel() -> (Control, Driver) {
 )]
 struct Fabric {
     closed: AtomicBool,
-    dirty: AtomicBool,
     next: AtomicU64,
 }
 
@@ -142,10 +149,78 @@ impl Gate {
 )]
 pub(crate) struct Control {
     ingress: Sender<Ingress>,
+    launcher: Option<pulsebeam_runtime::rt::ServiceLauncher>,
+    #[cfg(test)]
+    test_launch: Option<Sender<Driver>>,
     lifecycle: Arc<LifecycleSender>,
 }
 
 impl Control {
+    pub(crate) fn with_launcher(
+        mut self,
+        launcher: pulsebeam_runtime::rt::ServiceLauncher,
+    ) -> Self {
+        self.launcher = Some(launcher);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_publication_actor(&mut self) -> Receiver<Driver> {
+        let (tx, rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        self.test_launch = Some(tx);
+        rx
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one exclusive service lifetime per admitted source"
+    )]
+    pub(crate) fn publication_actor(
+        &self,
+        publication: PublicationKey,
+        profile: Profile,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        refresh: Option<RefreshSignal>,
+    ) -> Option<Publisher> {
+        #[cfg(test)]
+        if self.launcher.is_none() && self.test_launch.is_none() {
+            return self.publisher(publication, profile, expiry, refresh);
+        }
+        let (ingress, packets) = pulsebeam_queue::bounded(PUBLICATION_RING);
+        let (queue, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
+        let fabric = &self.lifecycle.fabric;
+        let lifecycle = Arc::new(LifecycleSender {
+            fabric: fabric.clone(),
+            queue,
+            dirty: Arc::new(AtomicBool::new(false)),
+        });
+        let publisher = Self::create_publisher_on(
+            publication,
+            SourceFormat::Rtp(profile),
+            expiry,
+            refresh,
+            ingress,
+            lifecycle,
+        )?;
+        let driver = Driver {
+            fabric: fabric.clone(),
+            packets,
+            changes,
+            sources: BTreeMap::new(),
+            sweep: None,
+            fanout: None,
+            exact: Some(publisher.source()),
+            dirty: publisher.lifecycle.dirty.clone(),
+        };
+        #[cfg(test)]
+        if let Some(queue) = &self.test_launch {
+            queue.try_send(driver).ok()?;
+            return Some(publisher);
+        }
+        self.launcher.as_ref()?.try_launch(driver).ok()?;
+        Some(publisher)
+    }
+
     pub(crate) fn publisher(
         &self,
         publication: PublicationKey,
@@ -179,7 +254,29 @@ impl Control {
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
-        let fabric = &self.lifecycle.fabric;
+        Self::create_publisher_on(
+            publication,
+            format,
+            expiry,
+            refresh,
+            self.ingress.clone(),
+            self.lifecycle.clone(),
+        )
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "creates the scoped origin and queue capabilities"
+    )]
+    fn create_publisher_on(
+        publication: PublicationKey,
+        format: SourceFormat,
+        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        refresh: Option<RefreshSignal>,
+        ingress: Sender<Ingress>,
+        lifecycle: Arc<LifecycleSender>,
+    ) -> Option<Publisher> {
+        let fabric = &lifecycle.fabric;
         if fabric.closed.load(Ordering::Acquire) {
             return None;
         }
@@ -191,9 +288,10 @@ impl Control {
                 expiry,
                 refresh,
                 gate: Gate::new(fabric.clone()),
+                lifecycle: Arc::downgrade(&lifecycle),
             })),
-            ingress: self.ingress.clone(),
-            lifecycle: self.lifecycle.clone(),
+            ingress,
+            lifecycle,
         })
     }
 
@@ -242,6 +340,7 @@ impl Control {
         {
             return None;
         }
+        let lifecycle = source.0.lifecycle.upgrade()?;
         let authority = Match(Arc::new(Authority {
             id: fabric.allocate()?,
             source: source.clone(),
@@ -249,9 +348,9 @@ impl Control {
             grant,
             state: AtomicU8::new(InstallState::Pending as u8),
             install_wake: sink.install_wake.clone(),
-            lifecycle: Arc::downgrade(&self.lifecycle),
+            lifecycle: Arc::downgrade(&lifecycle),
         }));
-        self.lifecycle
+        lifecycle
             .queue
             .try_send(Change::Install {
                 authority: authority.clone(),
@@ -276,6 +375,7 @@ struct Origin {
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     refresh: Option<RefreshSignal>,
     gate: Gate,
+    lifecycle: Weak<LifecycleSender>,
 }
 
 enum SourceFormat {
@@ -526,11 +626,7 @@ impl Match {
         match self.0.state.load(Ordering::Acquire) {
             n if n == InstallState::Installed as u8 => InstallState::Installed,
             n if n == InstallState::Revoked as u8 => InstallState::Revoked,
-            n if n == InstallState::Pending as u8
-                && !self.0.source.0.gate.fabric.closed.load(Ordering::Acquire) =>
-            {
-                InstallState::Pending
-            }
+            n if n == InstallState::Pending as u8 && self.owners_live() => InstallState::Pending,
             _ => InstallState::Refused,
         }
     }
@@ -625,6 +721,8 @@ struct LifecycleSender {
     )]
     fabric: Arc<Fabric>,
     queue: Sender<Change>,
+    #[allow(clippy::disallowed_types, reason = "exact queue overflow cleanup hint")]
+    dirty: Arc<AtomicBool>,
 }
 
 impl LifecycleSender {
@@ -635,7 +733,7 @@ impl LifecycleSender {
     }
 
     fn request_sweep(&self) {
-        if !self.fabric.dirty.swap(true, Ordering::AcqRel) {
+        if !self.dirty.swap(true, Ordering::AcqRel) {
             // Already-full also wakes the driver. The dirty flag is separate
             // from this hint, so cleanup cannot be dropped by congestion.
             let _ = self.queue.try_send(Change::Sweep);
@@ -684,10 +782,10 @@ impl Fanout {
             .matches
             .range((start, std::ops::Bound::Unbounded))
         {
-            if *budget == 0 {
+            let Some(remaining) = budget.checked_sub(1) else {
                 return false;
-            }
-            *budget -= 1;
+            };
+            *budget = remaining;
             self.through = Some(key);
             if route.ordinal.get() <= self.frontier && route.authority.is_live() {
                 let _ = route.out.try_send(Delivery {
@@ -734,6 +832,12 @@ pub(crate) struct Driver {
     sources: BTreeMap<SourceKey, Publication>,
     sweep: Option<(Option<SourceKey>, SourceKey)>,
     fanout: Option<Fanout>,
+    exact: Option<Source>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "inspect the exact overflow cleanup hint"
+    )]
+    dirty: Arc<AtomicBool>,
 }
 
 impl Driver {
@@ -758,11 +862,11 @@ impl Driver {
     }
 
     fn install(&mut self, authority: Match, out: Sender<Delivery>) {
-        if authority.install_state() != InstallState::Pending {
-            return;
-        }
         if !authority.owners_live() {
             authority.finish_install(InstallState::Refused);
+            return;
+        }
+        if authority.install_state() != InstallState::Pending {
             return;
         }
         let source = &authority.0.source;
@@ -799,7 +903,7 @@ impl Driver {
     }
 
     fn sweep(&mut self) {
-        if self.sweep.is_none() && self.fabric.dirty.swap(false, Ordering::AcqRel) {
+        if self.sweep.is_none() && self.dirty.swap(false, Ordering::AcqRel) {
             self.sweep = self.sources.last_key_value().map(|(&end, _)| (None, end));
         }
         for _ in 0..SWEEP_BATCH {
@@ -882,6 +986,9 @@ impl Driver {
 
 impl Service for Driver {
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.exact.as_ref().is_some_and(|source| !source.is_live()) {
+            return Poll::Ready(Ok(()));
+        }
         for _ in 0..LIFECYCLE_BATCH {
             let Ok(change) = self.changes.try_recv() else {
                 break;
@@ -905,7 +1012,7 @@ impl Service for Driver {
         let ingress = pin!(self.packets.readable()).poll(cx);
         if self.fanout.is_some()
             || self.sweep.is_some()
-            || self.fabric.dirty.load(Ordering::Acquire)
+            || self.dirty.load(Ordering::Acquire)
             || lifecycle == Poll::Ready(true)
             || ingress == Poll::Ready(true)
         {
@@ -919,7 +1026,16 @@ impl Service for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        self.fabric.closed.store(true, Ordering::Release);
+        if let Some(source) = &self.exact {
+            source.0.gate.close();
+            while let Ok(change) = self.changes.try_recv() {
+                if let Change::Install { authority, .. } = change {
+                    authority.finish_install(InstallState::Refused);
+                }
+            }
+        } else {
+            self.fabric.closed.store(true, Ordering::Release);
+        }
     }
 }
 

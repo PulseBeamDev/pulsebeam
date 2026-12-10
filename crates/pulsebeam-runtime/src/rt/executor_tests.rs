@@ -60,7 +60,7 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
         .send(Command::Start {
             id: 7,
             slot: source_slots.clone().try_acquire_owned().unwrap(),
-            ready,
+            ready: Some(ready),
             factory: Box::new(move || {
                 Ok(Box::pin(ManagedService::new(
                     Probe {
@@ -237,7 +237,7 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
         source
             .send(Command::Start {
                 id: 0,
-                ready,
+                ready: Some(ready),
                 slot: source_slots.clone().try_acquire_owned().unwrap(),
                 factory: Box::new(move || {
                     Ok(Box::pin(
@@ -314,7 +314,7 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     source
         .send(Command::Start {
             id: 0,
-            ready,
+            ready: Some(ready),
             slot: slots.clone().try_acquire_owned().unwrap(),
             factory: Box::new(move || {
                 Ok(Box::pin(ManagedService::new(
@@ -409,7 +409,7 @@ async fn continuously_ready_services_share_a_worker_and_keep_timers_and_control_
         commands
             .send(Command::Start {
                 id,
-                ready,
+                ready: Some(ready),
                 slot: slots.clone().try_acquire_owned().unwrap(),
                 factory: Box::new(move || {
                     let service = Hot {
@@ -563,6 +563,8 @@ async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
             thread: None,
         }],
         local: JoinSet::new(),
+        local_launchers: HashMap::new(),
+        scoped_ids: Arc::new(std::sync::atomic::AtomicUsize::new(SCOPED_ID_START)),
         coordinator: None,
         shutdown: CancellationToken::new(),
     };
@@ -583,6 +585,62 @@ async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
         Ok(Command::Start { id: 0, .. })
     ));
     assert!(incoming.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
+    struct Scoped {
+        started: Option<oneshot::Sender<String>>,
+        release: oneshot::Receiver<()>,
+    }
+    impl Service for Scoped {
+        fn poll_service(
+            &mut self,
+            _io: &mut ManagedIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(started) = self.started.take() {
+                started
+                    .send(std::thread::current().name().unwrap().to_owned())
+                    .unwrap();
+            }
+            Pin::new(&mut self.release)
+                .poll(cx)
+                .map(|result| result.map_err(io::Error::other))
+        }
+    }
+
+    let mut executor = DataExecutor::new(
+        ExecutionConfig::new(Profile::Adaptive, 2, 1),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let launcher = executor.service_launcher(1, 1).unwrap();
+    let (notice, started) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    launcher
+        .try_launch(Scoped {
+            started: Some(notice),
+            release: wait,
+        })
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), started)
+            .await
+            .unwrap()
+            .unwrap(),
+        "pb-data-1"
+    );
+    assert_eq!(launcher.slots.available_permits(), 1);
+    release.send(()).unwrap();
+    let permit = tokio::time::timeout(Duration::from_secs(1), launcher.slots.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(permit);
+    assert!(!executor.shutdown.is_cancelled());
+    executor.finish().await.unwrap();
 }
 
 #[tokio::test]

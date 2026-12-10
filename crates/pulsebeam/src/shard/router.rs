@@ -770,6 +770,7 @@ impl ShardRuntime {
     pub(super) fn attach_direct_publisher(
         &mut self,
         source: FabricSourceHandle,
+        dedicated: bool,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<crate::fabric::RefreshSignal>,
     ) -> Option<()> {
@@ -778,12 +779,13 @@ impl ShardRuntime {
             return None;
         }
         let publication = self.tracks.get(bound.track)?.id;
-        bound.direct_publisher = self.fabric.as_ref()?.publisher(
-            publication,
-            bound.fanout.emission().profile(),
-            expiry,
-            refresh,
-        );
+        let control = self.fabric.as_ref()?;
+        let profile = bound.fanout.emission().profile();
+        bound.direct_publisher = if dedicated {
+            control.publication_actor(publication, profile, expiry, refresh)
+        } else {
+            control.publisher(publication, profile, expiry, refresh)
+        };
         bound.direct_publisher.as_ref().map(|_| ())
     }
 

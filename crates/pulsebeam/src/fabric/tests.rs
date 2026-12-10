@@ -239,7 +239,7 @@ fn lifecycle_full_refuses_installs_but_retires_the_source() {
     assert!(control.try_install(&source, &sink, grant).is_none());
     drop(publisher);
     assert!(!installed.is_live());
-    assert!(driver.fabric.dirty.load(Ordering::Acquire));
+    assert!(control.lifecycle.dirty.load(Ordering::Acquire));
     driver.sweep();
     assert!(driver.sources.is_empty());
 }

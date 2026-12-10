@@ -116,6 +116,102 @@ struct Pending {
 #[cfg(not(feature = "sim"))]
 type Factory = Box<dyn FnOnce() -> io::Result<ServiceFuture> + Send>;
 const CONTROL_CAPACITY: usize = 64;
+const SCOPED_ID_START: usize = 1 << (usize::BITS - 1);
+
+type LocalFactory = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = io::Result<()>>>> + Send>;
+type LocalStart = (LocalFactory, OwnedSemaphorePermit);
+
+/// Bounded launch capability for socketless lifetimes on one data worker.
+#[derive(Clone)]
+pub struct ServiceLauncher {
+    slots: std::sync::Arc<Semaphore>,
+    target: LaunchTarget,
+}
+
+#[derive(Clone)]
+enum LaunchTarget {
+    Local(mpsc::Sender<LocalStart>),
+    #[cfg(not(feature = "sim"))]
+    Worker {
+        commands: mpsc::Sender<Command>,
+        ids: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    },
+}
+
+impl ServiceLauncher {
+    pub fn try_launch<S: Service + Send>(&self, service: S) -> io::Result<()> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(io::Error::other)?;
+        match &self.target {
+            LaunchTarget::Local(commands) => commands
+                .try_send((
+                    Box::new(move || Box::pin(ManagedService::without_socket(service))),
+                    slot,
+                ))
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "service launch unavailable")
+                }),
+            #[cfg(not(feature = "sim"))]
+            LaunchTarget::Worker { commands, ids } => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let permit = commands.try_reserve().map_err(|_| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "service launch unavailable")
+                })?;
+                let id = ids
+                    .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+                    .map_err(|_| io::Error::other("service identity exhausted"))?;
+                permit.send(Command::Start {
+                    id,
+                    factory: Box::new(move || {
+                        Ok(Box::pin(ManagedService::without_socket(service)))
+                    }),
+                    slot,
+                    ready: None,
+                });
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn run_local_services(
+    mut starts: mpsc::Receiver<LocalStart>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let mut tasks = JoinSet::new();
+    let mut accepting = true;
+    let result = loop {
+        if !accepting && tasks.is_empty() {
+            break Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break Ok(()),
+            Some(result) = tasks.join_next() => match result {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => break Err(error),
+                Err(error) => break Err(io::Error::other(error)),
+            },
+            start = starts.recv(), if accepting => match start {
+                Some((factory, slot)) => {
+                    tasks.spawn_local(async move {
+                        let _slot = slot;
+                        factory().await
+                    });
+                }
+                None => accepting = false,
+            }
+        }
+    };
+    if result.is_err() {
+        shutdown.cancel();
+    }
+    tasks.shutdown().await;
+    result
+}
 
 struct MoveRequest {
     stamp: MoveStamp,
@@ -143,7 +239,7 @@ enum Command {
         id: usize,
         factory: Factory,
         slot: OwnedSemaphorePermit,
-        ready: oneshot::Sender<io::Result<()>>,
+        ready: Option<oneshot::Sender<io::Result<()>>>,
     },
     Arrive(Arrival),
     Move(MoveRequest),
@@ -311,7 +407,7 @@ async fn worker_loop(
                 } else {
                     departure.owner.retire();
                     if let Err(error) = departure.result { break Err(error); }
-                    if !shutdown.is_cancelled() {
+                    if id < SCOPED_ID_START && !shutdown.is_cancelled() {
                         break Err(io::Error::other("managed service exited before node shutdown"));
                     }
                 }
@@ -327,15 +423,27 @@ async fn worker_loop(
                 #[cfg(not(feature = "sim"))]
                 Some(Command::Start {id, factory, slot, ready}) => {
                     if residents.contains_key(&id) || retired.contains_key(&id) {
-                        let _ = ready.send(Err(io::Error::other("duplicate service identity")));
-                        continue;
+                        let error = io::Error::other("duplicate service identity");
+                        if let Some(ready) = ready {
+                            let _ = ready.send(Err(error));
+                            continue;
+                        }
+                        break Err(error);
                     }
                     match factory() {
                         Ok(future) => {
                             install(Runnable::initial(id, worker, future, slot), &mut residents, &mut tasks, &shutdown);
-                            let _ = ready.send(Ok(()));
+                            if let Some(ready) = ready {
+                                let _ = ready.send(Ok(()));
+                            }
                         }
-                        Err(error) => { let _ = ready.send(Err(error)); }
+                        Err(error) => {
+                            if let Some(ready) = ready {
+                                let _ = ready.send(Err(error));
+                            } else {
+                                break Err(error);
+                            }
+                        }
                     }
                 }
                 Some(Command::Arrive(mut arrival)) => {
@@ -434,6 +542,9 @@ pub struct DataExecutor {
     control: Option<MigrationHandle>,
     workers: Vec<Worker>,
     local: JoinSet<io::Result<()>>,
+    local_launchers: HashMap<usize, ServiceLauncher>,
+    #[cfg(not(feature = "sim"))]
+    scoped_ids: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     coordinator: Option<tokio::task::JoinHandle<io::Result<()>>>,
     shutdown: CancellationToken,
 }
@@ -473,6 +584,9 @@ impl DataExecutor {
             control: None,
             workers: Vec::new(),
             local: JoinSet::new(),
+            local_launchers: HashMap::new(),
+            #[cfg(not(feature = "sim"))]
+            scoped_ids: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(SCOPED_ID_START)),
             coordinator: None,
             shutdown,
         };
@@ -621,6 +735,43 @@ impl DataExecutor {
         Ok(())
     }
 
+    pub fn service_launcher(
+        &mut self,
+        worker: usize,
+        local_capacity: usize,
+    ) -> io::Result<ServiceLauncher> {
+        self.check_worker(worker)?;
+        #[cfg(not(feature = "sim"))]
+        if let Some(worker) = self.workers.get(worker) {
+            return Ok(ServiceLauncher {
+                slots: worker.slots.clone(),
+                target: LaunchTarget::Worker {
+                    commands: worker.commands.clone(),
+                    ids: self.scoped_ids.clone(),
+                },
+            });
+        }
+        if !(1..=Semaphore::MAX_PERMITS).contains(&local_capacity) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid service capacity",
+            ));
+        }
+        Ok(self
+            .local_launchers
+            .entry(worker)
+            .or_insert_with(|| {
+                let (starts, receiver) = mpsc::channel(CONTROL_CAPACITY);
+                self.local
+                    .spawn_local(run_local_services(receiver, self.shutdown.clone()));
+                ServiceLauncher {
+                    slots: std::sync::Arc::new(Semaphore::new(local_capacity)),
+                    target: LaunchTarget::Local(starts),
+                }
+            })
+            .clone())
+    }
+
     fn check_worker(&self, worker: usize) -> io::Result<()> {
         if worker < self.worker_count() {
             Ok(())
@@ -634,7 +785,7 @@ impl DataExecutor {
 
     fn check_identity(&self, id: usize) -> io::Result<()> {
         // Identity remains reserved when the service leaves its initial worker.
-        if self.started.contains(&id) {
+        if id >= SCOPED_ID_START || self.started.contains(&id) {
             Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "duplicate service identity",
@@ -667,7 +818,7 @@ impl DataExecutor {
                 id,
                 factory,
                 slot,
-                ready,
+                ready: Some(ready),
             })
             .await
             .map_err(|_| io::Error::other("data worker stopped"))?;

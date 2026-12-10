@@ -795,8 +795,13 @@ impl NodeBuilder {
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(profile = %shard_runtime.profile, workers = data_threads, shards = shard_count, "starting node runtime");
-        let mut shard_executor =
-            DataExecutor::with_additional_services(shard_runtime, shutdown.clone(), 1).await?;
+        const PUBLICATIONS_PER_WORKER: usize = 1024;
+        let mut shard_executor = DataExecutor::with_additional_services(
+            shard_runtime,
+            shutdown.clone(),
+            PUBLICATIONS_PER_WORKER + 1,
+        )
+        .await?;
         let (fabric, fabric_driver) = crate::fabric::channel();
         shard_executor
             .spawn_on(shard_count, 0, move || {
@@ -976,7 +981,11 @@ impl NodeBuilder {
                     .context("configuring shard QUIC endpoint")
             }).transpose()?;
             let controller = controller_command_tx.clone();
-            let fabric = fabric.clone();
+            let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
+                .context("missing dataplane workers")?;
+            let fabric = fabric.clone().with_launcher(
+                shard_executor.service_launcher(worker, PUBLICATIONS_PER_WORKER)?,
+            );
 
             let launch =
                 move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
@@ -1004,8 +1013,6 @@ impl NodeBuilder {
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
                 };
 
-            let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
-                .context("missing dataplane workers")?;
             shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
 
             shard_contexts.push(ShardContext {
