@@ -337,10 +337,10 @@ fn configured_cut_requires_current_evidence_from_each_owner() {
     };
     let second = ready(b, &answer, soon);
     let finalized = empty(b, local.scope, soon);
-    for (case, observation, revision, deadline, scan_cost) in [
-        ("missing", None, None, later, 2),
-        ("current answer", Some(second), Some(catalog), soon, 3),
-        ("finalized empty", Some(finalized), Some(absent), soon, 2),
+    for (case, observation, revision, scan_cost) in [
+        ("missing", None, None, 2),
+        ("current answer", Some(second), Some(catalog), 3),
+        ("finalized empty", Some(finalized), Some(absent), 2),
     ] {
         let responders = Responders::at_cut(
             &local,
@@ -360,7 +360,6 @@ fn configured_cut_requires_current_evidence_from_each_owner() {
             "{case}"
         );
         assert_eq!(responders.cut().partial(), partial, "{case}");
-        assert_eq!(responders.fresh_until(), Some(deadline), "{case}");
         assert_eq!(responders.scan_cost(), scan_cost, "{case}");
     }
 

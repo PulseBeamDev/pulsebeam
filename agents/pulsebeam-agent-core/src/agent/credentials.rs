@@ -7,6 +7,7 @@ pub(super) struct Renewal {
     pub operation: Option<OperationId>,
     pub expected_revision: u64,
     pub accepted: bool,
+    pub catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
     pub retry: Option<TimerId>,
     pub attempts: u8,
     pub uncertain: bool,
@@ -233,6 +234,7 @@ impl Agent {
                 operation: None,
                 expected_revision,
                 accepted: false,
+                catalog_disclosure: None,
                 retry: None,
                 attempts: 0,
                 uncertain: false,
@@ -342,6 +344,18 @@ impl Agent {
             if !crate::lite_http::direct_response(lite.http.location(), response));
         let lite = matches!(active, Session::Lite(_));
         let observed = active.authorization_revision;
+        let disclosure = match active {
+            Session::Lite(lite) if !wrong_location => {
+                parse_catalog_disclosure(response, &lite.scope.participant_id)
+            }
+            Session::Legacy(session)
+                if session.web_resource_channel.is_some()
+                    && crate::lite_http::direct_response(&session.resource_uri, response) =>
+            {
+                parse_catalog_disclosure(response, &session.participant_id)
+            }
+            _ => None,
+        };
         let Some(pending) = active
             .pending_renewal
             .as_mut()
@@ -358,6 +372,7 @@ impl Agent {
             && authorization_etag(response) == Some(pending.expected_revision)
         {
             pending.accepted = true;
+            pending.catalog_disclosure = disclosure;
             self.commit_renewal();
         } else if response.status == 412 {
             // Only the controller's monotonic precondition fence permits rebasing an unknown request.
@@ -490,7 +505,18 @@ impl Agent {
             active.credential = renewal.credential;
             if let Some(legacy) = active.legacy_mut() {
                 legacy.state.accept_subscription_grant(revision);
+                if legacy.web_resource_channel.is_some() {
+                    let exact = legacy
+                        .state
+                        .session()
+                        .and_then(|session| session.authorization.as_ref())
+                        .is_some_and(|grant| grant.revision == renewal.expected_revision);
+                    self.disclose_web_catalog(renewal.catalog_disclosure.filter(|_| exact));
+                }
             } else {
+                if let Session::Lite(lite) = active {
+                    lite.catalog_disclosure = renewal.catalog_disclosure;
+                }
                 active.authorization_revision = renewal.expected_revision;
                 let generation = active.generation;
                 self.lite_authorization(generation, NonZeroU64::new(renewal.expected_revision));

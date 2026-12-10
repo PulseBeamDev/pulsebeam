@@ -16,6 +16,7 @@ use std::{collections::BTreeMap, fmt, num::NonZeroU64, time::Duration};
 
 use catalog::Query;
 pub use catalog::{CatalogProblem, CatalogSnapshot, CatalogView};
+pub use pulsebeam_core::disclosure::CatalogDisclosure;
 use pulsebeam_proto::state::{
     ControlIntent, ControlOwnershipRequest, ControlResult, LiteRtpInstance, ResourceRefusal,
     ResourceRequest, SuccessorReceipt, control_intent::Action, control_result::Outcome, datagram,
@@ -107,6 +108,7 @@ pub struct LiteControl {
     last_resource: u64,
     resources: BTreeMap<u64, Resource>,
     catalog_scope: Option<NonZeroU64>,
+    catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
     catalog_serial: u64,
     queries: BTreeMap<String, Query>,
     ownership_serial: u64,
@@ -318,6 +320,47 @@ impl LiteControl {
         Ok(())
     }
 
+    /// Set the current authenticated HTTPS grant on the exact carrier. A numeric
+    /// revision enables page requests but never proves a predecessor's cache is visible.
+    pub fn authorize_catalog(
+        &mut self,
+        generation: u64,
+        revision: Option<NonZeroU64>,
+        disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
+        now: Duration,
+    ) -> Result<(), Error> {
+        if generation != self.generation || generation == 0 {
+            return Err(Error::Generation);
+        }
+        if self.catalog_scope == revision
+            && (revision.is_none() || self.catalog_disclosure == disclosure)
+        {
+            return Ok(());
+        }
+        let retain = self
+            .catalog_disclosure
+            .as_ref()
+            .zip(disclosure.as_ref())
+            .filter(|(previous, current)| previous.same_partition(current))
+            .map(|(_, current)| &current.scope);
+        let start = (self.budget.is_some() && revision.is_some()).then_some(now);
+        for query in self.queries.values_mut() {
+            query.conceal();
+            if revision.is_some() {
+                query.disclose(start, retain);
+            }
+        }
+        self.catalog_scope = revision;
+        if revision.is_some() {
+            self.catalog_disclosure = disclosure;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn catalog_scope(&self) -> Option<NonZeroU64> {
+        self.catalog_scope
+    }
+
     /// Renew or revoke verified catalog scope, even while disconnected. Results
     /// of earlier authorization callbacks cannot alter a successor's cache.
     pub fn set_catalog_scope(
@@ -357,6 +400,10 @@ impl LiteControl {
         let start = (self.budget.is_some() && self.catalog_scope.is_some()).then_some(now);
         self.queries.insert(room.to_owned(), Query::new(start));
         Ok(())
+    }
+
+    pub(crate) fn retain_catalog(&mut self, retain: impl Fn(&str) -> bool) {
+        self.queries.retain(|room, _| retain(room));
     }
 
     pub fn close_catalog(&mut self, room: &str) {
@@ -487,6 +534,12 @@ impl LiteControl {
                 } else {
                     None
                 };
+            if let Some(Outcome::Live(live)) = &result.outcome
+                && let Some(track) = &live.track
+                && let Some(query) = self.queries.get_mut(&track.room_id)
+            {
+                query.hint(now);
+            }
             if matches!(result.outcome, Some(Outcome::Retired(_))) {
                 self.resources.remove(&result.resource);
             }
@@ -496,7 +549,7 @@ impl LiteControl {
         let (room, query) = self
             .queries
             .iter_mut()
-            .find(|(_, query)| query.expects(&result))?;
+            .find(|(room, query)| query.expects(room, &result))?;
         let problem = query.apply(room, result, now, budget, &mut self.catalog_serial);
         Some(Update::Catalog {
             room: room.clone(),

@@ -397,6 +397,20 @@ fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
     let first = catalog_request(&first_offer);
     assert!(first.cursor.is_empty());
     assert_eq!(offer(&mut control, 150).payload, first_offer.payload);
+    let mismatched_room = ControlCatalogRequest {
+        room: "other-room".into(),
+        ..first.clone()
+    };
+    let empty_elsewhere = catalog_result(
+        &mismatched_room,
+        CatalogOutcome::Page(pulsebeam_proto::state::ControlCatalogPage {
+            room: mismatched_room.room.clone(),
+            view_revision: 99,
+            records: Vec::new(),
+            progress: Some(Progress::Complete(Complete {})),
+        }),
+    );
+    assert!(control.receive(1, &empty_elsewhere, at(150)).is_none());
     let part = page(
         &first,
         7,
@@ -442,6 +456,58 @@ fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
     assert!(view.collecting.is_none());
     assert_eq!(view.completed.unwrap().records, [presence("writer"), track]);
     assert_eq!(control.next_deadline(), Some(at(15_152)));
+}
+
+#[test]
+fn resource_hint_only_schedules_a_paced_catalog_recheck() {
+    let mut control = connected();
+    control.open_catalog(ROOM, at(0)).unwrap();
+    let first = catalog_request(&offer(&mut control, 0));
+    control
+        .receive(
+            1,
+            &page(
+                &first,
+                7,
+                vec![presence("writer")],
+                Progress::Complete(Complete {}),
+            ),
+            at(1),
+        )
+        .unwrap();
+    let resource = control.open_resource().unwrap();
+    control
+        .submit(1, intent(resource, 1), Some(instance(10)), at(2))
+        .unwrap();
+    offer(&mut control, 2);
+    let changed = result(
+        resource,
+        1,
+        1,
+        Outcome::Live(ControlLive {
+            publication_id: "canonical".into(),
+            binding_id: 11,
+            track: Some(Track {
+                room_id: ROOM.into(),
+                participant_id: "writer".into(),
+                publication_id: "canonical".into(),
+                track_id: "log".into(),
+                kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
+                    delivery: pulsebeam_proto::state::DataDelivery::Lossy.into(),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        }),
+    );
+    control.receive(1, &changed, at(3)).unwrap();
+    assert!(control.receive(1, &changed, at(4)).is_none());
+    let view = control.catalog(ROOM).unwrap().completed.unwrap();
+    assert_eq!(view.records, [presence("writer")]);
+    assert!(control.poll(at(1002)).unwrap().is_none());
+    let refreshed = catalog_request(&offer(&mut control, 1003));
+    assert_ne!(first.query, refreshed.query);
+    assert!(refreshed.cursor.is_empty());
 }
 
 #[test]
@@ -587,6 +653,69 @@ fn catalog_scope_change_revocation_and_server_denial_clear_visibility() {
         .connect_shared(3, epoch(3), BUDGET, NonZeroU64::new(4), at(15_010))
         .unwrap();
     assert!(control.catalog(ROOM).unwrap().completed.is_none());
+}
+
+#[test]
+fn successor_reveals_only_attested_rows_after_repeated_fences() {
+    use pulsebeam_core::{
+        disclosure::CatalogDisclosure,
+        grants::{Action, Grant, GrantSet},
+    };
+    let proof = |participant: Option<&str>| CatalogDisclosure {
+        project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID.as_bytes(),
+        subject: "viewer".into(),
+        scope: GrantSet::new(vec![
+            Grant::new(
+                vec![ROOM.into()],
+                vec![Action::Discover],
+                participant.map(String::from),
+                None,
+                None,
+            )
+            .unwrap(),
+        ])
+        .unwrap()
+        .discover_scope(),
+    };
+    let mut control = LiteControl::default();
+    control
+        .connect_shared(1, epoch(1), BUDGET, None, at(0))
+        .unwrap();
+    control
+        .authorize_catalog(1, NonZeroU64::new(1), Some(proof(None)), at(0))
+        .unwrap();
+    control.open_catalog(ROOM, at(0)).unwrap();
+    let first = catalog_request(&offer(&mut control, 0));
+    let old = page(
+        &first,
+        7,
+        vec![presence("visible"), presence("hidden")],
+        Progress::Complete(Complete {}),
+    );
+    control.receive(1, &old, at(1)).unwrap();
+    control.authorize_catalog(1, None, None, at(2)).unwrap();
+    control.disconnect(1);
+    assert!(control.catalog(ROOM).unwrap().completed.is_none());
+    control
+        .connect_shared(2, epoch(2), BUDGET, None, at(3))
+        .unwrap();
+    control.disconnect(2);
+    control
+        .connect_shared(3, epoch(3), BUDGET, None, at(4))
+        .unwrap();
+    assert!(control.catalog(ROOM).unwrap().completed.is_none());
+    assert_eq!(
+        control.authorize_catalog(2, NonZeroU64::new(1), Some(proof(None)), at(4)),
+        Err(Error::Generation)
+    );
+    control
+        .authorize_catalog(3, NonZeroU64::new(1), Some(proof(Some("visible"))), at(4))
+        .unwrap();
+    let snapshot = control.catalog(ROOM).unwrap();
+    assert!(snapshot.stale && snapshot.collecting.is_none());
+    assert_eq!(snapshot.completed.unwrap().records, [presence("visible")]);
+    assert!(catalog_request(&offer(&mut control, 4)).cursor.is_empty());
+    assert!(control.receive(1, &old, at(5)).is_none());
 }
 
 #[test]

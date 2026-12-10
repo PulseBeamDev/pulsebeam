@@ -1,8 +1,10 @@
 use super::{Error, Retry, next_serial};
+use pulsebeam_core::grants::{DiscoverScope, TrackKind};
 use pulsebeam_proto::state::{
     ControlCatalogPage, ControlCatalogRecord, ControlCatalogRequest, ControlCatalogResult, Failure,
     FailureCode, control_catalog_page::Progress, control_catalog_result::Outcome, datagram,
 };
+use pulsebeam_proto::state::{control_catalog_record::Value, track};
 use std::time::Duration;
 
 const RECHECK: Duration = Duration::from_secs(15);
@@ -10,9 +12,7 @@ const RESTART: Duration = Duration::from_secs(1);
 // Bound both stored rows and work, even for a scan returning only empty pages.
 pub(super) const MAX_PAGES: usize = 64;
 
-/// Rows from one exact query and view revision, never a merge of cuts. Unlike
-/// CatalogAssembler's legacy watch records, Lite rows are whole protobuf
-/// records; no participant entry or fragment is reconstructed here.
+/// Whole rows from one exact query and view revision, never a merge of cuts.
 #[derive(Debug, PartialEq)]
 pub struct CatalogView {
     pub view_revision: u64,
@@ -30,7 +30,7 @@ pub struct CatalogSnapshot<'a> {
     pub collecting: Option<&'a CatalogView>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CatalogProblem {
     Rejected(Failure),
     InvalidCut,
@@ -41,6 +41,7 @@ pub enum CatalogProblem {
 #[derive(Debug)]
 pub(super) struct Query {
     completed: Option<CatalogView>,
+    hidden: Option<CatalogView>,
     stale: bool,
     collecting: Option<CatalogView>,
     pages: usize,
@@ -60,6 +61,7 @@ impl Query {
     pub(super) fn new(start: Option<Duration>) -> Self {
         Self {
             completed: None,
+            hidden: None,
             stale: false,
             collecting: None,
             pages: 0,
@@ -79,11 +81,69 @@ impl Query {
         self.pending = None;
     }
 
+    pub(super) fn conceal(&mut self) {
+        let mut view = self.completed.take();
+        if let Some(collecting) = self.collecting.take() {
+            if let Some(old) = &mut view {
+                for row in collecting.records {
+                    if let Some(previous) = old
+                        .records
+                        .iter_mut()
+                        .find(|previous| same_row(previous, &row))
+                    {
+                        *previous = row;
+                    } else if old.records.len() < MAX_PAGES * datagram::MAX_CATALOG_ROWS {
+                        old.records.push(row);
+                    }
+                }
+            } else {
+                view = Some(collecting);
+            }
+        }
+        if view.is_some() {
+            self.hidden = view;
+        }
+        self.reset(None, true);
+    }
+
+    pub(super) fn disclose(&mut self, start: Option<Duration>, scope: Option<&DiscoverScope>) {
+        self.reset(start, true);
+        if let Some((mut view, scope)) = self.hidden.take().zip(scope) {
+            view.records.retain(|row| match &row.value {
+                Some(Value::Participant(row)) => {
+                    scope.allows_presence(&row.room_id, &row.participant_id)
+                }
+                Some(Value::Track(row)) => {
+                    let kind = match row.kind {
+                        Some(track::Kind::Audio(_)) => TrackKind::Audio,
+                        Some(track::Kind::Video(_)) => TrackKind::Video,
+                        Some(track::Kind::Data(_)) => TrackKind::Data,
+                        None => return false,
+                    };
+                    scope.allows_track(&row.room_id, &row.participant_id, kind, &row.track_id)
+                }
+                None => false,
+            });
+            if !view.records.is_empty() {
+                self.completed = Some(view);
+                self.stale = true;
+            }
+        }
+    }
+
     pub(super) fn snapshot(&self) -> CatalogSnapshot<'_> {
         CatalogSnapshot {
             completed: self.completed.as_ref(),
             stale: self.stale,
             collecting: self.collecting.as_ref(),
+        }
+    }
+
+    pub(super) fn hint(&mut self, now: Duration) {
+        if self.pending.is_none()
+            && let Some(start) = &mut self.start
+        {
+            *start = (*start).min(now.saturating_add(RESTART));
         }
     }
 
@@ -116,7 +176,10 @@ impl Query {
         Ok(payload)
     }
 
-    pub(super) fn expects(&self, result: &ControlCatalogResult) -> bool {
+    pub(super) fn expects(&self, room: &str, result: &ControlCatalogResult) -> bool {
+        if matches!(&result.outcome, Some(Outcome::Page(page)) if page.room != room) {
+            return false;
+        }
         self.pending.as_ref().is_some_and(|request| {
             request.query == result.query
                 && request.request == result.request
@@ -169,11 +232,10 @@ impl Query {
         budget: usize,
         serial: &mut u64,
     ) -> Option<CatalogProblem> {
-        if page.room != room
-            || self
-                .collecting
-                .as_ref()
-                .is_some_and(|view| view.view_revision != page.view_revision)
+        if self
+            .collecting
+            .as_ref()
+            .is_some_and(|view| view.view_revision != page.view_revision)
         {
             return Some(CatalogProblem::InvalidCut);
         }
@@ -215,6 +277,16 @@ impl Query {
             None => return Some(CatalogProblem::InvalidCut),
         }
         None
+    }
+}
+
+fn same_row(a: &ControlCatalogRecord, b: &ControlCatalogRecord) -> bool {
+    match (&a.value, &b.value) {
+        (Some(Value::Participant(a)), Some(Value::Participant(b))) => {
+            a.participant_id == b.participant_id
+        }
+        (Some(Value::Track(a)), Some(Value::Track(b))) => a.publication_id == b.publication_id,
+        _ => false,
     }
 }
 

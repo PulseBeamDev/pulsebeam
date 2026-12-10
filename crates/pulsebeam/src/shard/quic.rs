@@ -87,6 +87,7 @@ pub(super) struct Installed {
     output: Option<SignalingOutput>,
     admissions: VecDeque<(u64, u64)>,
     data_control_staged: bool,
+    catalog_staged: bool,
     failed: bool,
 }
 
@@ -111,6 +112,7 @@ impl Installed {
             output: None,
             admissions: VecDeque::new(),
             data_control_staged: false,
+            catalog_staged: false,
             failed: false,
         }
     }
@@ -500,7 +502,18 @@ impl Session {
             match input {
                 Ok(Read::Pending) => {}
                 Ok(Read::Frame(frame)) if frame.kind == Kind::ClientState => {
-                    if !installed.handoff.input(frame.body) {
+                    use pulsebeam_proto::state::datagram;
+                    let accepted = if datagram::decode_catalog_request(
+                        &frame.body,
+                        datagram::MAX_CONTROL_BYTES,
+                    )
+                    .is_ok()
+                    {
+                        installed.handoff.input_datagram(&frame.body)
+                    } else {
+                        installed.handoff.input(frame.body)
+                    };
+                    if !accepted {
                         return false;
                     }
                 }
@@ -529,6 +542,7 @@ impl Session {
                 _ => return false,
             }
             if !installed.data_control_staged
+                && !installed.catalog_staged
                 && installed.output.is_none()
                 && let Some(output) = installed.handoff.output()
             {
@@ -545,6 +559,20 @@ impl Session {
                 installed.output = Some(output);
             }
             if !installed.data_control_staged
+                && !installed.catalog_staged
+                && installed.output.is_none()
+                && let Some(page) = installed.handoff.output_datagram()
+            {
+                if peer
+                    .offer_control_authorized(Kind::ServerState, &page, Some(SendScope::Session))
+                    .is_err()
+                {
+                    return false;
+                }
+                installed.catalog_staged = true;
+            }
+            if !installed.data_control_staged
+                && !installed.catalog_staged
                 && installed.output.is_none()
                 && let Some((scope, frame)) = installed.next_data_control(self.serial, core)
             {
@@ -589,13 +617,14 @@ impl Session {
                     return false;
                 };
                 self.data_runnable = true;
-                installed.output.take().is_some_and(|output| {
-                    installed.handoff.progress(SignalingProgress {
-                        sequence: output.sequence,
-                        cid: output.cid,
-                        at: now,
+                std::mem::take(&mut installed.catalog_staged)
+                    || installed.output.take().is_some_and(|output| {
+                        installed.handoff.progress(SignalingProgress {
+                            sequence: output.sequence,
+                            cid: output.cid,
+                            at: now,
+                        })
                     })
-                })
             }
             Ok(Write::Admitted {
                 kind: Kind::DataControl,

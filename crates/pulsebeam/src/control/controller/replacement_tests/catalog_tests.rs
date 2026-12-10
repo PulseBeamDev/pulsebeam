@@ -7,181 +7,13 @@ use crate::control::native::{
     ResourcePermissions, handoff,
 };
 use crate::participant::policy::ReceiverExecution;
-use crate::participant::signaling::{SignalingOutput, SignalingProgress};
-use pulsebeam_proto::{
-    catalog::{CatalogAssembler, CatalogPageSnapshot},
-    state::{self as wire, codec},
-};
+use crate::participant::signaling::SignalingProgress;
+use pulsebeam_proto::state::{self as wire, codec};
 
 fn service_catalog(actor: &mut ControllerActor) {
     let mut catalog = std::mem::take(&mut actor.catalog);
     catalog.service(actor);
     actor.catalog = catalog;
-}
-
-fn receive_page(
-    actor: &mut ControllerActor,
-    endpoint: &mut handoff::EndpointHandoff,
-    id: u64,
-    minimum: u64,
-) -> CatalogPageSnapshot {
-    receive_page_with_reset(actor, endpoint, id, minimum, None)
-}
-
-fn receive_page_with_reset(
-    actor: &mut ControllerActor,
-    endpoint: &mut handoff::EndpointHandoff,
-    id: u64,
-    minimum: u64,
-    reset: Option<u64>,
-) -> CatalogPageSnapshot {
-    receive_page_driven(actor, endpoint, id, minimum, reset, service_catalog)
-}
-
-fn receive_page_driven(
-    actor: &mut ControllerActor,
-    endpoint: &mut handoff::EndpointHandoff,
-    id: u64,
-    minimum: u64,
-    reset: Option<u64>,
-    drive: impl Fn(&mut ControllerActor),
-) -> CatalogPageSnapshot {
-    let mut reader = PageReader::new(id, minimum, reset);
-    for _ in 0..128 {
-        actor.service_native_connections();
-        drive(actor);
-        if let Some(page) = reader.poll(endpoint) {
-            return page;
-        }
-    }
-    panic!("bounded catalog work did not converge")
-}
-
-struct PageReader {
-    id: u64,
-    revision: u64,
-    assembler: Option<CatalogAssembler>,
-    reset: Option<u64>,
-}
-
-impl PageReader {
-    fn new(id: u64, minimum: u64, reset: Option<u64>) -> Self {
-        Self {
-            id,
-            revision: minimum.saturating_sub(1),
-            assembler: None,
-            reset,
-        }
-    }
-
-    fn poll(&mut self, endpoint: &mut handoff::EndpointHandoff) -> Option<CatalogPageSnapshot> {
-        let output = endpoint.output()?;
-        self.consume(endpoint, output)
-    }
-
-    fn drain(
-        &mut self,
-        actor: &mut ControllerActor,
-        endpoint: &mut handoff::EndpointHandoff,
-    ) -> Option<CatalogPageSnapshot> {
-        for _ in 0..128 {
-            actor.service_native_connections();
-            let output = endpoint.output()?;
-            if let Some(page) = self.consume(endpoint, output) {
-                return Some(page);
-            }
-        }
-        panic!("Native catalog output exceeded the fixture drain budget")
-    }
-
-    fn consume(
-        &mut self,
-        endpoint: &mut handoff::EndpointHandoff,
-        output: SignalingOutput,
-    ) -> Option<CatalogPageSnapshot> {
-        let batch = codec::decode_server(&output.bytes).unwrap();
-        assert!(output.bytes.len() <= codec::MAX_FRAME_SIZE);
-        assert!(
-            batch
-                .records
-                .len()
-                .saturating_add(batch.catalog_records.len())
-                <= codec::MAX_RECORDS
-        );
-        let mut latest = None;
-        for record in batch.catalog_records {
-            match record.response.unwrap() {
-                wire::catalog_server_record::Response::Page(page) if page.watch_id == self.id => {
-                    if page.revision > self.revision {
-                        self.revision = page.revision;
-                        self.assembler = Some(
-                            CatalogAssembler::new(self.id, "catalog-source".into(), self.revision)
-                                .unwrap(),
-                        );
-                    }
-                    if page.revision != self.revision {
-                        continue;
-                    }
-                    if let Some(assembler) = &mut self.assembler {
-                        assembler.push_record(page).unwrap();
-                        if let Some(page) = assembler.finish_page().unwrap() {
-                            latest = Some(page);
-                            self.assembler = None;
-                        }
-                    }
-                }
-                wire::catalog_server_record::Response::Error(error) => {
-                    assert_eq!(
-                        self.reset.take(),
-                        Some(error.watch_id),
-                        "unexpected catalog failure: {error:?}"
-                    );
-                    assert_eq!(
-                        error.failure.unwrap().code(),
-                        wire::FailureCode::ResourceGone
-                    );
-                }
-                _ => {}
-            }
-        }
-        assert!(endpoint.progress(SignalingProgress {
-            sequence: output.sequence,
-            cid: output.cid,
-            at: pulsebeam_runtime::time::Instant::now()
-        }));
-        if latest.is_some() {
-            assert!(
-                self.reset.is_none(),
-                "stale continuation was not invalidated"
-            );
-        }
-        latest
-    }
-}
-fn request(endpoint: &handoff::EndpointHandoff, id: u64, cursor: Vec<u8>) {
-    request_limit(endpoint, id, cursor, 70);
-}
-
-fn request_limit(
-    endpoint: &handoff::EndpointHandoff,
-    id: u64,
-    cursor: Vec<u8>,
-    participant_limit: u32,
-) {
-    let batch = wire::ClientStateBatch {
-        catalog_records: vec![wire::CatalogClientRecord {
-            command: Some(wire::catalog_client_record::Command::Open(
-                wire::CatalogPageRequest {
-                    watch_id: id,
-                    room: "catalog-source".into(),
-                    participant_limit,
-                    cursor,
-                },
-            )),
-        }],
-        ..Default::default()
-    };
-    assert!(endpoint.input(codec::encode_client(&batch).unwrap()));
 }
 
 fn source_permissions(allow: &[&str]) -> ResourcePermissions {
@@ -205,16 +37,18 @@ fn authorize(
         .core
         .registry
         .update_authorization(&participant, connection, lease.clone());
+    let native = &mut actor
+        .native_connections
+        .get_mut(&connection)
+        .unwrap()
+        .handler;
     assert!(
-        actor
-            .native_connections
-            .get_mut(&connection)
-            .unwrap()
-            .handler
+        native
             .model
             .authorization(i64::MAX, lease.revision, lease.permissions().clone())
             .unwrap()
     );
+    assert!(native.handoff.schedule());
 }
 
 fn install_receiver(
@@ -433,30 +267,10 @@ fn publish_catalog_audio_at(
     track
 }
 
-fn next_catalog_frame(
-    actor: &mut ControllerActor,
-    endpoint: &mut handoff::EndpointHandoff,
-    reader: &mut PageReader,
-) -> SignalingOutput {
-    for _ in 0..128 {
-        actor.service_native_connections();
-        service_catalog(actor);
-        if let Some(output) = endpoint.output() {
-            let batch = codec::decode_server(&output.bytes).unwrap();
-            if !batch.catalog_records.is_empty() {
-                // One empty cut or one publisher fits in one production frame.
-                assert_eq!(batch.catalog_records.len(), 1);
-                return output;
-            }
-            assert!(reader.consume(endpoint, output).is_none());
-        }
-    }
-    panic!("catalog cut was not emitted")
-}
-
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
     use std::{fs, path::PathBuf};
+    use wire::{control_catalog_page::Progress, control_catalog_record::Value, datagram};
 
     let replay = std::env::var_os("PULSEBEAM_CATALOG_REPLAY_DIR").map(PathBuf::from);
     let schedule = replay.as_ref().map_or_else(
@@ -467,8 +281,9 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = RoomId::new("catalog-source").unwrap();
     let room_key = ProjectRoomKey { project, room };
-    let (_, _, _, mut endpoint) = register_viewer(&mut actor, project);
-    let mut reader = PageReader::new(1, 1, None);
+    let (_, connection, _, mut endpoint) = register_viewer(&mut actor, project);
+    lite::use_lite(&mut actor, connection);
+    let mut request = lite::first_request();
     let mut frame = None;
     let mut track = None;
     let mut initial = None;
@@ -477,14 +292,16 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
         match action {
             "init" => {
                 if let Some(dir) = &replay {
-                    assert!(endpoint.input(fs::read(dir.join("open.frame")).unwrap()));
-                } else {
-                    request(&endpoint, 1, Vec::new());
+                    request = datagram::decode_catalog_request(
+                        &fs::read(dir.join("open.frame")).unwrap(),
+                        datagram::MAX_CONTROL_BYTES,
+                    )
+                    .unwrap();
                 }
             }
             "initial_page_1" | "query_page_1" => {
                 assert!(frame.is_none());
-                frame = Some(next_catalog_frame(&mut actor, &mut endpoint, &mut reader));
+                frame = Some(lite::exchange(&mut actor, &mut endpoint, &request));
             }
             "publish_first" => {
                 assert!(frame.is_some() && initial.is_none() && track.is_none());
@@ -500,28 +317,24 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
                 );
             }
             "initial_page_2" | "query_page_2" => {
-                let output = frame.take().expect("staged cut");
-                let bytes = output.bytes.clone();
-                let page = reader.consume(&mut endpoint, output).expect("complete cut");
-                assert!(!page.partial && !page.has_more && page.next_cursor.is_empty());
+                let (bytes, outcome) = frame.take().expect("staged cut");
+                let page = lite::page(outcome);
+                assert!(matches!(page.progress, Some(Progress::Complete(_))));
                 if action == "initial_page_2" {
-                    assert!(track.is_some() && page.entries.is_empty());
-                    initial = Some(page.revision);
+                    assert!(track.is_some() && page.records.is_empty());
+                    initial = Some(page.view_revision);
                 } else {
-                    assert!(page.revision > initial.unwrap());
-                    let [entry] = page.entries.as_slice() else {
-                        panic!("expected exactly one publisher")
+                    assert!(page.view_revision > initial.unwrap());
+                    let [presence, publication] = page.records.as_slice() else {
+                        panic!("expected exactly one publisher and one publication")
                     };
-                    let [visible] = entry.tracks.as_slice() else {
-                        panic!("expected exactly one publication")
-                    };
-                    let track = track.as_ref().unwrap();
-                    assert_eq!(
-                        entry.participant.as_ref().unwrap().participant_id,
-                        "publisher"
+                    assert!(
+                        matches!(&presence.value, Some(Value::Participant(row)) if row.participant_id == "publisher")
                     );
-                    assert_eq!(visible.publication_id, track.id().as_str());
-                    current = Some(page.revision);
+                    assert!(
+                        matches!(&publication.value, Some(Value::Track(row)) if row.publication_id == track.as_ref().unwrap().id().as_str())
+                    );
+                    current = Some(page.view_revision);
                 }
                 if let Some(dir) = &replay {
                     fs::write(dir.join(format!("{action}.frame")), bytes).unwrap();
@@ -529,14 +342,13 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
             }
             "periodic_requery" => {
                 assert!(initial.is_some() && frame.is_none());
-                // No other controller input after the add: withholding the timer
-                // must leave the original cut visible.
-                pulsebeam_runtime::time::sleep(Duration::from_millis(4999)).await;
+                // The server must not retain the read or emit an unsolicited page.
+                actor.service_native_connections();
                 service_catalog(&mut actor);
                 assert!(!actor.catalog.has_work());
-                assert!(reader.drain(&mut actor, &mut endpoint).is_none());
-                pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-                service_catalog(&mut actor);
+                assert!(endpoint.output().is_none());
+                request.request = request.request.checked_add(1).unwrap();
+                request.query = request.request;
             }
             _ => panic!("unmapped catalog action {action}"),
         }
@@ -552,56 +364,61 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn catalog_output_overflow_fences_only_its_watch() {
-    use pulsebeam_proto::catalog::MAX_CATALOG_PAGE_RECORDS;
-    use wire::catalog_server_record::Response;
-
+async fn catalog_query_capacity_refuses_only_excess_work() {
+    use wire::{control_catalog_page::Progress, datagram};
     let (mut actor, _receivers) = actor_with_receivers(1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
-    let (_, connection, _, endpoint) = register_viewer(&mut actor, project);
-    for id in 1..=2 {
-        request(&endpoint, id, Vec::new());
+    let (_, connection, _, mut endpoint) = register_viewer(&mut actor, project);
+    lite::use_lite(&mut actor, connection);
+    let request = |id| wire::ControlCatalogRequest {
+        query: id,
+        request: id,
+        ..lite::first_request()
+    };
+    for id in 1..=8 {
+        lite::send(&endpoint, &request(id));
         actor.service_native_connections();
     }
-    let catalog = &mut actor
-        .native_connections
-        .get_mut(&connection)
-        .unwrap()
-        .handler
-        .model
-        .catalog;
-    let page = |watch_id, revision, complete| wire::CatalogPageRecord {
-        watch_id,
-        room: "catalog-source".into(),
-        revision,
-        complete,
-        ..Default::default()
-    };
-    catalog.replace(1, 1, vec![page(1, 1, true)]).unwrap();
-    let mut held = wire::ServerStateBatch::default();
-    catalog.append(&mut held);
-    assert_eq!(held.catalog_records.len(), 1);
-    catalog.replace(1, 2, vec![page(1, 2, true)]).unwrap();
-    catalog.replace(2, 1, vec![page(2, 1, true)]).unwrap();
-    let oversized = vec![page(1, 3, false); MAX_CATALOG_PAGE_RECORDS + 1];
-    catalog.replace(1, 3, oversized).unwrap();
-    assert!(!catalog.contains(1) && catalog.contains(2));
-    catalog.restore_unsent(held.catalog_records).unwrap();
-    catalog.replace(1, 4, vec![page(1, 4, true)]).unwrap();
-    let mut output = wire::ServerStateBatch::default();
-    catalog.append(&mut output);
-    let [error, healthy] = output.catalog_records.as_slice() else {
-        panic!("overflow must drop held and queued pages without dropping its sibling")
-    };
+    assert!(endpoint.output().is_none());
+    lite::send(&endpoint, &request(1));
+    actor.service_native_connections();
     assert!(
-        matches!(error.response.as_ref(), Some(Response::Error(error))
-        if error.watch_id == 1 && error.failure.as_ref().unwrap().code() == wire::FailureCode::CapacityExceeded)
+        endpoint.output().is_none(),
+        "an identical retry must not consume a slot"
     );
-    assert_eq!(
-        healthy.response.as_ref(),
-        Some(&Response::Page(page(2, 1, true)))
+
+    let extra = request(9);
+    lite::send(&endpoint, &extra);
+    actor.service_native_connections();
+    lite::failure(
+        lite::receive(&mut endpoint, &extra).1,
+        wire::FailureCode::CapacityExceeded,
     );
-    assert!(!catalog.pending());
+
+    let mut complete = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        service_catalog(&mut actor);
+        while let Some(output) = endpoint.output() {
+            let reply = datagram::decode_catalog_result(&output.bytes, datagram::MAX_CONTROL_BYTES)
+                .unwrap();
+            assert_eq!(reply.query, reply.request);
+            let page = lite::page(reply.outcome.unwrap());
+            assert!(matches!(page.progress, Some(Progress::Complete(_))));
+            assert!(complete.insert(reply.request));
+        }
+        if complete.len() == 8 {
+            break;
+        }
+    }
+    assert!(
+        !complete.is_empty(),
+        "refusing extra work must not close admitted reads"
+    );
+    // Lite may drop concurrent replies at the carrier. Lost results are read again.
+    for id in (1..=9).filter(|id| !complete.contains(id)) {
+        let retry = lite::page(lite::exchange(&mut actor, &mut endpoint, &request(id)).1);
+        assert!(matches!(retry.progress, Some(Progress::Complete(_))));
+    }
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -799,10 +616,15 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
         Instant::now(),
     );
     let cadence = Duration::from_millis(150);
-    request_limit(&endpoint, 1, vec![], 2);
-    let partial = receive_page(&mut viewer, &mut endpoint, 1, 1);
-    assert!(partial.partial && partial.next_cursor.is_empty());
-    assert_eq!(partial.entries[0].tracks[0].publication_id, b.id().as_str());
+    lite::use_lite(&mut viewer, connection);
+    let request = lite::first_request();
+    lite::send(&endpoint, &request);
+    viewer.service_native_connections();
+    service_catalog(&mut viewer);
+    assert!(
+        endpoint.output().is_none(),
+        "local rows cannot prove remote coverage"
+    );
 
     let mut held = None;
     for _ in 0..12 {
@@ -834,49 +656,62 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
     viewer_stream.directions().1.send(held).await.unwrap();
     sleep(cadence).await;
     viewer.drive_provisioned_peers(Instant::now());
-    let replaced = receive_page(&mut viewer, &mut endpoint, 1, partial.revision + 1);
-    assert!(replaced.partial && replaced.next_cursor.is_empty());
-    assert_eq!(
-        replaced.entries[0].tracks[0].publication_id,
-        b.id().as_str()
+    service_catalog(&mut viewer);
+    lite::failure(
+        lite::receive(&mut endpoint, &request).1,
+        wire::FailureCode::ResourceGone,
     );
-
-    for _ in 0..14 {
+    let mut request = wire::ControlCatalogRequest {
+        query: 2,
+        request: 2,
+        ..request
+    };
+    lite::send(&endpoint, &request);
+    let mut publications = Vec::new();
+    let mut cut = None;
+    let mut complete = false;
+    for _ in 0..32 {
+        viewer.service_native_connections();
+        service_catalog(&mut viewer);
+        if let Some(output) = endpoint.output() {
+            use wire::{control_catalog_page::Progress, control_catalog_record::Value};
+            let result = wire::datagram::decode_catalog_result(
+                &output.bytes,
+                wire::datagram::MAX_CONTROL_BYTES,
+            )
+            .unwrap();
+            if (result.query, result.request) == (request.query, request.request) {
+                let page = lite::page(result.outcome.unwrap());
+                assert_eq!(*cut.get_or_insert(page.view_revision), page.view_revision);
+                publications.extend(page.records.into_iter().filter_map(
+                    |record| match record.value {
+                        Some(Value::Track(track)) => Some(track.publication_id),
+                        _ => None,
+                    },
+                ));
+                match page.progress.unwrap() {
+                    Progress::Complete(_) => {
+                        complete = true;
+                        break;
+                    }
+                    Progress::NextCursor(cursor) => {
+                        request.request += 1;
+                        request.cursor = cursor;
+                        lite::send(&endpoint, &request);
+                    }
+                }
+            }
+        }
         sleep(cadence).await;
         viewer.drive_provisioned_peers(Instant::now());
         cross(&mut viewer_stream, &mut owner_stream, false).await;
         owner.drive_provisioned_peers(Instant::now());
         cross(&mut owner_stream, &mut viewer_stream, false).await;
-        viewer.service_native_connections();
-        service_catalog(&mut viewer);
     }
-    let page = receive_page(&mut viewer, &mut endpoint, 1, replaced.revision + 1);
-    assert!(!page.partial && !page.next_cursor.is_empty());
-    let accepted: Vec<_> = page
-        .entries
-        .iter()
-        .map(|row| {
-            assert_eq!(row.tracks.len(), 1);
-            row.tracks[0].publication_id.as_str()
-        })
-        .collect();
-    assert_eq!(accepted, [a.id().as_str(), b.id().as_str()]);
-    request_limit(&endpoint, 2, page.next_cursor, 2);
-    for _ in 0..10 {
-        viewer.service_native_connections();
-        service_catalog(&mut viewer);
-        sleep(cadence).await;
-        viewer.drive_provisioned_peers(Instant::now());
-        cross(&mut viewer_stream, &mut owner_stream, false).await;
-        owner.drive_provisioned_peers(Instant::now());
-        cross(&mut owner_stream, &mut viewer_stream, false).await;
-    }
-    let continued = receive_page(&mut viewer, &mut endpoint, 2, 1);
-    assert!(!continued.partial && continued.next_cursor.is_empty());
-    assert_eq!(continued.entries.len(), 1);
+    assert!(complete, "current authorized owners must complete the read");
     assert_eq!(
-        continued.entries[0].tracks[0].publication_id,
-        c.id().as_str()
+        publications,
+        [a.id().as_str(), b.id().as_str(), c.id().as_str()]
     );
 }
 
@@ -909,7 +744,7 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
         project,
         room: RoomId::new("catalog-source").unwrap(),
     };
-    let (_, _, _, mut endpoint) = register_viewer(&mut viewer, project);
+    let (_, connection, _, mut endpoint) = register_viewer(&mut viewer, project);
     for index in 0..101 {
         publish_catalog_audio_at(
             &mut earlier,
@@ -922,15 +757,63 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
     publish_catalog_audio_at(&mut later, room, "z", 0, connection_id(150));
     let (mut viewer_to_earlier, mut earlier_stream) = connect(&mut viewer, &mut earlier);
     let (mut viewer_to_later, mut later_stream) = connect(&mut viewer, &mut later);
-    request_limit(&endpoint, 1, vec![], 100);
-    let partial = receive_page(&mut viewer, &mut endpoint, 1, 1);
-    assert!(partial.partial && partial.next_cursor.is_empty());
+    lite::use_lite(&mut viewer, connection);
+    let mut request = lite::first_request();
+    lite::send(&endpoint, &request);
     let cadence = Duration::from_millis(150);
-    let started = Instant::now();
-    let mut reader = PageReader::new(1, partial.revision + 1, None);
-    let mut first = None;
-    let mut continuation = None;
-    for _ in 0..240 {
+    let mut participants = Vec::new();
+    let mut revision = None;
+    let mut complete = false;
+    for _ in 0..300 {
+        viewer.service_native_connections();
+        service_catalog(&mut viewer);
+        if let Some(output) = endpoint.output() {
+            use wire::{control_catalog_page::Progress, control_catalog_record::Value, datagram};
+            let result =
+                datagram::decode_catalog_result(&output.bytes, datagram::MAX_CONTROL_BYTES)
+                    .unwrap();
+            assert_eq!(
+                (result.query, result.request),
+                (request.query, request.request)
+            );
+            let page = lite::page(result.outcome.unwrap());
+            assert_eq!(
+                *revision.get_or_insert(page.view_revision),
+                page.view_revision
+            );
+            participants.extend(
+                page.records
+                    .into_iter()
+                    .filter_map(|record| match record.value {
+                        Some(Value::Participant(participant)) => Some(participant.participant_id),
+                        _ => None,
+                    }),
+            );
+            match page.progress.unwrap() {
+                Progress::Complete(_) => {
+                    complete = true;
+                    break;
+                }
+                Progress::NextCursor(cursor) => {
+                    let revalidate = request.request == 1;
+                    if revalidate {
+                        // A continuation may not rely on the old owner windows.
+                        sleep(Duration::from_secs(11)).await;
+                    }
+                    request.request += 1;
+                    request.cursor = cursor;
+                    lite::send(&endpoint, &request);
+                    if revalidate {
+                        viewer.service_native_connections();
+                        service_catalog(&mut viewer);
+                        assert!(
+                            endpoint.output().is_none(),
+                            "expired owner windows cannot complete a read"
+                        );
+                    }
+                }
+            }
+        }
         sleep(cadence).await;
         let now = Instant::now();
         viewer.drive_provisioned_peers(now);
@@ -940,43 +823,14 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
         later.drive_provisioned_peers(now);
         cross(&mut earlier_stream, &mut viewer_to_earlier, false).await;
         cross(&mut later_stream, &mut viewer_to_later, false).await;
-        viewer.service_native_connections();
-        service_catalog(&mut viewer);
-        let Some(page) = reader.drain(&mut viewer, &mut endpoint) else {
-            continue;
-        };
-        if page.partial {
-            assert!(first.is_none() && page.entries.is_empty() && page.next_cursor.is_empty());
-        } else if first.is_none() {
-            assert!(now.duration_since(started) > Duration::from_secs(10));
-            assert!(!page.next_cursor.is_empty());
-            request_limit(&endpoint, 2, page.next_cursor.clone(), 100);
-            first = Some(page);
-            reader = PageReader::new(2, 1, None);
-        } else {
-            continuation = Some(page);
-            break;
-        }
     }
-    let page = first.expect("healthy responders must complete the large page");
-    let participants: Vec<_> = page
-        .entries
-        .iter()
-        .map(|entry| entry.participant.as_ref().unwrap().participant_id.clone())
-        .collect();
+    assert!(complete, "fresh windows over the same cut must converge");
     assert_eq!(
         participants,
-        (0..100).map(|i| format!("a{i:03}")).collect::<Vec<_>>()
-    );
-    let continued = continuation.expect("the same owner cut must accept a continuation");
-    assert!(continued.next_cursor.is_empty());
-    assert_eq!(
-        continued
-            .entries
-            .iter()
-            .map(|entry| entry.participant.as_ref().unwrap().participant_id.as_str())
-            .collect::<Vec<_>>(),
-        ["a100", "z"]
+        (0..101)
+            .map(|i| format!("a{i:03}"))
+            .chain(["z".to_owned()])
+            .collect::<Vec<_>>()
     );
 }
 
@@ -1033,14 +887,20 @@ async fn unavailable_configured_catalog_owner_is_not_covered_by_a_gateway() {
     assert!(actor.provisioned_peers.is_empty());
 
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
-    let (_, _, _, mut endpoint) = register_viewer(&mut actor, project);
-    request(&endpoint, 1, Vec::new());
-    let page = receive_page_driven(&mut actor, &mut endpoint, 1, 1, None, |actor| {
-        let mut catalog = std::mem::take(&mut actor.catalog);
-        catalog.service(actor);
-        actor.catalog = catalog;
-    });
-    assert!(page.partial && page.entries.is_empty() && page.next_cursor.is_empty());
+    let (_, connection, _, mut endpoint) = register_viewer(&mut actor, project);
+    lite::use_lite(&mut actor, connection);
+    let request = lite::first_request();
+    lite::send(&endpoint, &request);
+    actor.service_native_connections();
+    service_catalog(&mut actor);
+    assert!(endpoint.output().is_none());
+    pulsebeam_runtime::time::sleep(Duration::from_secs(5)).await;
+    service_catalog(&mut actor);
+    lite::failure(
+        lite::receive(&mut endpoint, &request).1,
+        wire::FailureCode::ResourceGone,
+    );
+    assert!(actor.catalog.current_future_interests().next().is_none());
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -1125,9 +985,12 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
         .unwrap(),
     };
     authorize(&mut viewer, participant, connection, &lease);
-    request(&endpoint, 1, Vec::new());
-    let partial = receive_page(&mut viewer, &mut endpoint, 1, 1);
-    assert!(partial.partial && partial.next_cursor.is_empty());
+    lite::use_lite(&mut viewer, connection);
+    let request = |id| wire::ControlCatalogRequest {
+        query: id,
+        request: id,
+        ..lite::first_request()
+    };
 
     async fn pump(
         actors: [&mut ControllerActor; 3],
@@ -1146,68 +1009,92 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
         link((&mut viewer, west), (&mut parent, first)),
         link((&mut parent, first), (&mut owner, east)),
     ];
-    let mut pages = PageReader::new(1, partial.revision + 1, None);
-    let converge = |viewer: &mut ControllerActor,
-                    endpoint: &mut handoff::EndpointHandoff,
-                    pages: &mut PageReader,
-                    want_partial,
-                    want_rows| {
+    fn poll(
+        viewer: &mut ControllerActor,
+        endpoint: &mut handoff::EndpointHandoff,
+        request: &wire::ControlCatalogRequest,
+    ) -> Option<wire::control_catalog_result::Outcome> {
+        viewer.service_native_connections();
         service_catalog(viewer);
-        pages
-            .drain(viewer, endpoint)
-            .filter(|page| page.partial == want_partial && page.entries.len() == want_rows)
-    };
-    let mut eventual = None;
-    for _ in 0..70 {
+        endpoint.output().map(|output| {
+            let result = wire::datagram::decode_catalog_result(
+                &output.bytes,
+                wire::datagram::MAX_CONTROL_BYTES,
+            )
+            .unwrap();
+            assert_eq!(
+                (result.query, result.request),
+                (request.query, request.request)
+            );
+            result.outcome.unwrap()
+        })
+    }
+
+    let initial = request(1);
+    lite::send(&endpoint, &initial);
+    let mut empty = None;
+    for _ in 0..50 {
         pump([&mut viewer, &mut parent, &mut owner], &mut routes).await;
-        eventual = converge(&mut viewer, &mut endpoint, &mut pages, false, 0);
-        if eventual.is_some() {
+        if let Some(result) = poll(&mut viewer, &mut endpoint, &initial) {
+            empty = Some(lite::page(result));
             break;
         }
     }
-    assert!(
-        eventual.is_some(),
-        "an explicit empty owner read must complete the cut"
-    );
+    let empty = empty.expect("an explicit empty owner read must complete the cut");
+    assert!(empty.records.is_empty());
+    assert!(matches!(
+        empty.progress,
+        Some(wire::control_catalog_page::Progress::Complete(_))
+    ));
+
     let track = publish_catalog_audio(&mut owner, room);
-    for _ in 0..100 {
+    let assert_current = |result| {
+        let page = lite::page(result);
+        assert!(matches!(
+            page.progress,
+            Some(wire::control_catalog_page::Progress::Complete(_))
+        ));
+        assert!(page.records.iter().any(|record| matches!(&record.value,
+            Some(wire::control_catalog_record::Value::Track(row)) if row.publication_id == track.id().as_str()
+        )));
+    };
+    let changed = request(2);
+    lite::send(&endpoint, &changed);
+    let mut current = None;
+    for _ in 0..50 {
         pump([&mut viewer, &mut parent, &mut owner], &mut routes).await;
-        eventual = converge(&mut viewer, &mut endpoint, &mut pages, false, 1);
-        if eventual.is_some() {
+        if let Some(result) = poll(&mut viewer, &mut endpoint, &changed) {
+            current = Some(result);
             break;
         }
     }
-    assert_eq!(
-        eventual.unwrap().entries[0].tracks[0].publication_id,
-        track.id().as_str()
-    );
+    assert_current(current.expect("fresh query must see the peer-only publication"));
 
     drop(routes);
     sleep(Duration::from_secs(6)).await;
-    let mut fallback = converge(&mut viewer, &mut endpoint, &mut pages, true, 0);
-    for _ in 0..5 {
-        if fallback.is_some() {
-            break;
-        }
-        fallback = converge(&mut viewer, &mut endpoint, &mut pages, true, 0);
-    }
-    assert!(fallback.is_some_and(|page| page.next_cursor.is_empty()));
+    let disconnected = request(3);
+    lite::send(&endpoint, &disconnected);
+    assert!(poll(&mut viewer, &mut endpoint, &disconnected).is_none());
+    sleep(Duration::from_secs(5)).await;
+    lite::failure(
+        poll(&mut viewer, &mut endpoint, &disconnected).expect("bounded read must end"),
+        wire::FailureCode::ResourceGone,
+    );
     let mut alternate = [
         link((&mut viewer, west), (&mut standby, second)),
         link((&mut standby, second), (&mut owner, east)),
     ];
+    let restored = request(4);
+    lite::send(&endpoint, &restored);
     let mut recovered = None;
-    for _ in 0..100 {
+    for _ in 0..50 {
         pump([&mut viewer, &mut standby, &mut owner], &mut alternate).await;
-        recovered = converge(&mut viewer, &mut endpoint, &mut pages, false, 1);
-        if recovered.is_some() {
+        if let Some(result) = poll(&mut viewer, &mut endpoint, &restored) {
+            recovered = Some(result);
             break;
         }
     }
-    assert_eq!(
-        recovered.unwrap().entries[0].tracks[0].publication_id,
-        track.id().as_str()
-    );
+    assert_current(recovered.expect("reread through standby must see the publication"));
     assert!(
         viewer.receipt_trust.is_none()
             && parent.receipt_trust.is_none()
@@ -1245,22 +1132,21 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
         actor.catalog = catalog;
     };
 
-    request(&endpoint, 1, Vec::new());
-    let partial = receive_page_driven(&mut actor, &mut endpoint, 1, 1, None, |actor| {
-        drive(actor, &[]);
-    });
-    assert!(partial.partial && partial.entries.is_empty() && partial.next_cursor.is_empty());
+    lite::use_lite(&mut actor, connection);
+    let request = lite::first_request();
+    lite::send(&endpoint, &request);
+    actor.service_native_connections();
+    drive(&mut actor, &[]);
+    assert!(endpoint.output().is_none());
     let interest = actor.catalog.current_future_interests().next().unwrap();
     assert!(
         interest
             == (CurrentFuture {
-                watch_id: 1,
+                watch_id: request.request,
                 scope: read_scope
             })
     );
     assert_eq!(actor.catalog.current_future_interests().count(), 1);
-    drive(&mut actor, &[]);
-    assert!(!actor.catalog.has_work());
 
     let interval = Duration::from_secs(5);
     let reply = responders::Reply {
@@ -1270,37 +1156,9 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
             interest: NonZeroU64::MIN,
             changed_at: NonZeroU64::MIN,
         },
-        fresh_until: Instant::now().checked_add(interval * 2).unwrap(),
+        fresh_until: Instant::now().checked_add(interval).unwrap(),
         view: &remote,
     };
-    // No change notification: the periodic reconciliation must find readiness.
-    pulsebeam_runtime::time::sleep(interval).await;
-    let complete = receive_page_driven(
-        &mut actor,
-        &mut endpoint,
-        1,
-        partial.revision + 1,
-        None,
-        |actor| drive(actor, &[Ready(reply)]),
-    );
-    assert!(!complete.partial);
-    assert!(
-        matches!(complete.entries.as_slice(), [entry] if entry.tracks.iter().any(|visible| visible.publication_id == track.id().as_str()))
-    );
-
-    pulsebeam_runtime::time::sleep(interval).await;
-    let expired = receive_page_driven(
-        &mut actor,
-        &mut endpoint,
-        1,
-        complete.revision + 1,
-        None,
-        |actor| drive(actor, &[Ready(reply)]),
-    );
-    assert!(expired.partial && expired.entries.is_empty() && expired.next_cursor.is_empty());
-
-    drive(&mut actor, &[Ready(reply)]);
-    assert!(!actor.catalog.has_work());
     let stale_interest = CurrentFuture {
         scope: responders::ReadScope {
             authorization: read_scope.authorization + 1,
@@ -1309,10 +1167,27 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
         ..interest
     };
     assert!(!actor.catalog.notify_gap(stale_interest));
-    assert!(!actor.catalog.has_work());
-    assert!(actor.catalog.notify_gap(interest));
     assert!(actor.catalog.notify(interest));
-    assert!(actor.catalog.has_work());
+    drive(&mut actor, &[Ready(reply)]);
+    let complete = lite::page(lite::receive(&mut endpoint, &request).1);
+    assert!(matches!(
+        complete.progress,
+        Some(wire::control_catalog_page::Progress::Complete(_))
+    ));
+    assert!(complete.records.iter().any(|row| matches!(&row.value, Some(wire::control_catalog_record::Value::Track(value)) if value.publication_id == track.id().as_str())));
+    assert!(!actor.catalog.notify(interest));
+
+    pulsebeam_runtime::time::sleep(interval).await;
+    let next = wire::ControlCatalogRequest {
+        query: 2,
+        request: 2,
+        ..request
+    };
+    lite::send(&endpoint, &next);
+    actor.service_native_connections();
+    drive(&mut actor, &[Ready(reply)]);
+    assert!(endpoint.output().is_none());
+
     let renewed = responders::Reply {
         declaration: responders::DeclarationId {
             changed_at: NonZeroU64::new(2).unwrap(),
@@ -1321,26 +1196,23 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
         fresh_until: Instant::now().checked_add(interval).unwrap(),
         ..reply
     };
+    assert!(actor.catalog.notify(CurrentFuture {
+        watch_id: next.request,
+        ..interest
+    }));
     drive(&mut actor, &[Ready(renewed)]);
-    assert!(!actor.catalog.notify(interest));
+    let recovered = lite::page(lite::receive(&mut endpoint, &next).1);
+    assert!(matches!(
+        recovered.progress,
+        Some(wire::control_catalog_page::Progress::Complete(_))
+    ));
+    assert!(recovered.view_revision > complete.view_revision);
+    assert_eq!(recovered.records, complete.records);
     assert_eq!(actor.catalog.current_future_interests().count(), 0);
-    assert!(
-        !actor.native_connections[&connection]
-            .handler
-            .model
-            .catalog
-            .contains(1)
-    );
-    request(&endpoint, 2, Vec::new());
-    let recovered = receive_page_driven(&mut actor, &mut endpoint, 2, 1, Some(1), |actor| {
-        drive(actor, &[Ready(renewed)]);
-    });
-    assert!(!recovered.partial);
-    assert_eq!(recovered.entries, complete.entries);
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watches() {
+async fn catalog_paginates_presence_independently_of_known_source_subscription() {
     let (mut actor, _receivers) = actor_with_receivers(1);
     // Match the legacy project used by the Native unit-test source-room resolver.
     let project = crate::entity::ProjectId::from_bytes([
@@ -1409,59 +1281,85 @@ async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watche
         track_id: Some(crate::entity::TrackId::new("events").unwrap()),
     });
     let (participant, connection, mut lease, mut endpoint) = register_viewer(&mut actor, project);
-    request(&endpoint, 1, Vec::new());
-    actor.service_native_connections();
-    service_catalog(&mut actor);
-    assert!(
-        !actor.native_connections[&connection]
-            .handler
-            .model
-            .catalog
-            .pending(),
-        "one turn must inspect no more than 64 candidates"
-    );
     actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track.clone())));
-    let first = receive_page(&mut actor, &mut endpoint, 1, 2);
-    assert_eq!(
-        first
-            .entries
-            .iter()
-            .map(|entry| entry.participant.as_ref().unwrap().participant_id.clone())
-            .collect::<Vec<_>>(),
-        ordered[..70]
-    );
-    assert!(first.entries.iter().all(|entry| entry.tracks.is_empty()));
-    assert!(first.has_more);
-    assert_eq!(first.next_cursor.len(), 32);
-    request(&endpoint, 2, first.next_cursor.clone());
-    let second = receive_page(&mut actor, &mut endpoint, 2, 1);
-    assert_eq!(
-        second
-            .entries
-            .iter()
-            .map(|entry| entry.participant.as_ref().unwrap().participant_id.clone())
-            .collect::<Vec<_>>(),
-        ordered[70..]
-    );
-    assert!(second.entries.iter().any(|entry| {
-        entry
-            .tracks
-            .iter()
-            .any(|visible| visible.publication_id == track.id().as_str())
-    }));
-    assert!(!second.has_more);
-    assert!(second.next_cursor.is_empty());
+    // Establish a named receiver before the first catalog cut exists.
     install_receiver(&mut actor, &mut endpoint, &track);
-    pulsebeam_runtime::time::sleep(Duration::from_secs(5)).await;
-    let reconciled = receive_page(&mut actor, &mut endpoint, 1, first.revision + 1);
-    assert_eq!(reconciled.entries, first.entries);
-    let removed = first.entries[0]
-        .participant
-        .as_ref()
+    actor
+        .native_connections
+        .get_mut(&connection)
         .unwrap()
-        .participant_id
-        .parse::<ParticipantId>()
+        .handler
+        .use_web(&pulsebeam_proto::native_lite::WebResourceBootstrap {
+            generation: std::num::NonZeroU64::MIN,
+            media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
+            profiles: Vec::new(),
+        })
         .unwrap();
+
+    use wire::{
+        control_catalog_page::Progress, control_catalog_record::Value,
+        control_catalog_result::Outcome, datagram,
+    };
+    fn read(
+        actor: &mut ControllerActor,
+        endpoint: &mut handoff::EndpointHandoff,
+        request: &wire::ControlCatalogRequest,
+    ) -> Outcome {
+        lite::send(endpoint, request);
+        for _ in 0..64 {
+            actor.service_native_connections();
+            service_catalog(actor);
+            if let Some(payload) = endpoint.output_datagram() {
+                let result =
+                    datagram::decode_catalog_result(&payload, datagram::MAX_CONTROL_BYTES).unwrap();
+                assert_eq!(
+                    (result.query, result.request),
+                    (request.query, request.request)
+                );
+                return result.outcome.unwrap();
+            }
+        }
+        panic!("catalog request did not resolve");
+    }
+    let first_request = |query| wire::ControlCatalogRequest {
+        query,
+        request: query,
+        ..lite::first_request()
+    };
+    let collect = |actor: &mut ControllerActor,
+                   endpoint: &mut handoff::EndpointHandoff,
+                   mut request: wire::ControlCatalogRequest| {
+        let mut participants = Vec::new();
+        let mut publications = Vec::new();
+        let mut cut = None;
+        for _ in 0..32 {
+            let page = lite::page(read(actor, endpoint, &request));
+            assert_eq!(*cut.get_or_insert(page.view_revision), page.view_revision);
+            assert!(page.records.len() <= datagram::MAX_CATALOG_ROWS);
+            for record in page.records {
+                match record.value.unwrap() {
+                    Value::Participant(row) => participants.push(row.participant_id),
+                    Value::Track(row) => publications.push(row.publication_id),
+                }
+            }
+            match page.progress.unwrap() {
+                Progress::Complete(_) => return (participants, publications),
+                Progress::NextCursor(cursor) => {
+                    request.request += 1;
+                    request.cursor = cursor;
+                }
+            }
+        }
+        panic!("catalog cut did not complete");
+    };
+    let (present, publications) = collect(&mut actor, &mut endpoint, first_request(1));
+    assert_eq!(present, ordered);
+    assert_eq!(publications, [track.id().as_str()]);
+    let first = lite::page(read(&mut actor, &mut endpoint, &first_request(40)));
+    let Progress::NextCursor(old_cursor) = first.progress.unwrap() else {
+        panic!("presence set must span pages");
+    };
+    let removed = ordered.remove(0).parse::<ParticipantId>().unwrap();
     let incarnation = actor
         .core
         .registry
@@ -1473,100 +1371,39 @@ async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watche
         .registry
         .remove_incarnation(&removed, incarnation)
         .unwrap();
-    let changed = receive_page_with_reset(
-        &mut actor,
-        &mut endpoint,
-        1,
-        reconciled.revision + 1,
-        Some(2),
-    );
-    assert_eq!(changed.entries.len(), 70);
-    assert!(
-        changed
-            .entries
-            .iter()
-            .all(|entry| entry.participant.as_ref().unwrap().participant_id != removed.as_str())
-    );
-    let close = wire::ClientStateBatch {
-        catalog_records: vec![wire::CatalogClientRecord {
-            command: Some(wire::catalog_client_record::Command::Close(
-                wire::CatalogWatchClose { watch_id: 1 },
-            )),
-        }],
-        ..Default::default()
+    let continuation = wire::ControlCatalogRequest {
+        request: 41,
+        cursor: old_cursor,
+        ..first_request(40)
     };
-    assert!(endpoint.input(codec::encode_client(&close).unwrap()));
-    actor.service_native_connections();
-    assert!(
-        !actor.native_connections[&connection]
-            .handler
-            .model
-            .catalog
-            .contains(1)
+    lite::failure(
+        read(&mut actor, &mut endpoint, &continuation),
+        wire::FailureCode::ResourceGone,
     );
-    request(&endpoint, 3, changed.next_cursor.clone());
-    receive_page(&mut actor, &mut endpoint, 3, 1);
+    assert_eq!(
+        collect(&mut actor, &mut endpoint, first_request(50)).0,
+        ordered
+    );
+
     lease.revision = 2;
     lease.permissions = source_permissions(&["subscribe"]);
     authorize(&mut actor, participant, connection, &lease);
-    let mut denied = false;
-    for _ in 0..32 {
-        actor.service_native_connections();
-        service_catalog(&mut actor);
-        if let Some(output) = endpoint.output() {
-            let batch = codec::decode_server(&output.bytes).unwrap();
-            assert!(batch.records.iter().all(|record| !matches!(
-                record.key.as_ref().and_then(|key| key.key.as_ref()),
-                Some(wire::resource_key::Key::Owned(1))
-            )));
-            for record in batch.catalog_records {
-                let Some(wire::catalog_server_record::Response::Error(error)) = record.response
-                else {
-                    panic!("revocation exposed queued catalog metadata");
-                };
-                assert_eq!(error.watch_id, 3);
-                assert_eq!(
-                    error.failure.unwrap().code,
-                    wire::FailureCode::PermissionDenied as i32
-                );
-                denied = true;
-            }
-            assert!(endpoint.progress(SignalingProgress {
-                sequence: output.sequence,
-                cid: output.cid,
-                at: pulsebeam_runtime::time::Instant::now()
-            }));
-        }
-        if denied {
-            break;
-        }
-    }
-    assert!(denied, "revocation did not terminate its watch");
+    lite::failure(
+        read(&mut actor, &mut endpoint, &first_request(100)),
+        wire::FailureCode::PermissionDenied,
+    );
     assert!(
         endpoint.command().is_none(),
         "Discover loss must not retire the receiver"
-    );
-    assert!(
-        !actor.native_connections[&connection]
-            .handler
-            .model
-            .catalog
-            .contains(3)
     );
 
     lease.revision = 3;
     lease.permissions = source_permissions(&["discover", "subscribe"]);
     authorize(&mut actor, participant, connection, &lease);
-    request(&endpoint, 4, Vec::new());
-    let first_restored = receive_page(&mut actor, &mut endpoint, 4, 1);
-    request(&endpoint, 5, first_restored.next_cursor.clone());
-    let restored = receive_page(&mut actor, &mut endpoint, 5, 1);
-    assert!(restored.entries.iter().any(|entry| {
-        entry
-            .tracks
-            .iter()
-            .any(|visible| visible.publication_id == track.id().as_str())
-    }));
+    assert_eq!(
+        collect(&mut actor, &mut endpoint, first_request(120)).1,
+        [track.id().as_str()]
+    );
     assert!(
         endpoint.command().is_none(),
         "restoring Discover must not recreate the receiver"
@@ -1581,45 +1418,25 @@ async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watche
     };
     assert_eq!(scope.binding, 1);
     assert_eq!(scope.authorization, 4);
-    let output = endpoint.output().unwrap();
-    let batch = codec::decode_server(&output.bytes).unwrap();
-    assert!(batch.records.iter().all(|record| !matches!(
-        record.key.as_ref().and_then(|key| key.key.as_ref()),
-        Some(wire::resource_key::Key::Owned(1))
-    )));
-    assert!(endpoint.progress(SignalingProgress {
-        sequence: output.sequence,
-        cid: output.cid,
-        at: pulsebeam_runtime::time::Instant::now(),
-    }));
+    if let Some(output) = endpoint.output() {
+        let batch = codec::decode_server(&output.bytes).unwrap();
+        assert!(batch.records.iter().all(|record| !matches!(
+            record.key.as_ref().and_then(|key| key.key.as_ref()),
+            Some(wire::resource_key::Key::Owned(1))
+        )));
+        assert!(endpoint.progress(SignalingProgress {
+            sequence: output.sequence,
+            cid: output.cid,
+            at: pulsebeam_runtime::time::Instant::now(),
+        }));
+    }
     assert!(endpoint.fact(handoff::Fact::Resource(
         crate::participant::policy::ResourceObservation::Released { binding: 1 }
     )));
     actor.service_native_connections();
-    let output = endpoint.output().unwrap();
-    let batch = codec::decode_server(&output.bytes).unwrap();
-    assert!(batch.records.iter().any(|record| {
-        record.key.as_ref().and_then(|key| key.key.as_ref())
-            == Some(&wire::resource_key::Key::Owned(1))
-            && record.confirmed.as_ref().is_some_and(|confirmed| {
-                matches!(&confirmed.value,
-            Some(wire::confirmed_state::Value::Absent(absent))
-                if absent.reason == wire::AbsenceReason::PermissionRevoked as i32)
-            })
-    }));
-    assert!(endpoint.progress(SignalingProgress {
-        sequence: output.sequence,
-        cid: output.cid,
-        at: pulsebeam_runtime::time::Instant::now(),
-    }));
-    pulsebeam_runtime::time::sleep(Duration::from_secs(5)).await;
-    let updated = receive_page_with_reset(
-        &mut actor,
-        &mut endpoint,
-        4,
-        first_restored.revision + 1,
-        Some(5),
+    assert_eq!(
+        collect(&mut actor, &mut endpoint, first_request(160)).0,
+        ordered
     );
-    assert_eq!(updated.entries, first_restored.entries);
     assert!(endpoint.command().is_none());
 }

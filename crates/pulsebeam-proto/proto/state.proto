@@ -36,52 +36,12 @@ message LogicalSourceAddress {
   string track_id = 4; // Case-sensitive [A-Za-z0-9_-]{1,36}.
 }
 
-// One connection-local, never-reused nonzero watch ID owns an immutable room,
-// page size and cursor scope. Reopening that exact scope may be idempotent; a
-// changed scope needs a new ID. Close is terminal for the ID. Participants are
-// ordered by ascending participant_id UTF-8 bytes. Cursor bytes are opaque
-// continuation state bound by the server to this room/order and expiry.
-message CatalogPageRequest {
-  uint64 watch_id = 1;
-  string room = 2;
-  uint32 participant_limit = 3; // 1..500; omitted means 100.
-  bytes cursor = 4;
-}
-
 message CatalogParticipantEntry {
   Participant participant = 1;
   // Complete authorized list, including the empty list for presence-only entries.
   repeated Track tracks = 2;
   reserved 3;
   reserved "data_recipient_id";
-}
-
-// Each record carries a bounded slice of one encoded complete entry. Fragments
-// share revision and count; receivers expose nothing until all pieces validate.
-// Updates are complete full-page revisions, not deltas. Assemble each revision
-// privately with a new CatalogAssembler before replacing the prior snapshot.
-message CatalogParticipantFragment {
-  uint64 watch_id = 1;
-  uint64 revision = 2;
-  uint32 participant_index = 3;
-  uint32 fragment_index = 4;
-  uint32 fragment_count = 5;
-  string participant_id = 6;
-  bytes entry_chunk = 7;
-}
-
-message CatalogPageRecord {
-  uint64 watch_id = 1;
-  string room = 2;
-  uint64 revision = 3;
-  // True only on the final record after every entry for this page revision.
-  bool complete = 4;
-  bool has_more = 5;
-  bytes next_cursor = 6;
-  int64 cursor_expires_at_unix_seconds = 7;
-  repeated CatalogParticipantFragment fragments = 8;
-  // Some expected owners did not supply fresh scoped coverage. No continuation.
-  bool partial = 9;
 }
 
 // ============================================================================
@@ -91,24 +51,8 @@ message CatalogPageRecord {
 // Complete values applied individually in reliable stream order, not a map-wide
 // transaction. Send promptly; coalesce unsent updates by key. No batch ACK/cursor.
 message ClientStateBatch {
-  reserved 4, 5, 6; // Standalone Native controls, never mixed into a State batch.
-  // Resource and catalog records share one 16-record, 4096-byte frame budget.
+  reserved 3 to 6; // Catalog and standalone controls never mix into State.
   repeated ClientStateRecord records = 1;
-  repeated CatalogClientRecord catalog_records = 3;
-}
-
-// Directional catalog control, separate from owned resource proposals.
-message CatalogClientRecord {
-  reserved 1; // Open without the coverage-aware page contract.
-  oneof command {
-    CatalogPageRequest open = 3;
-    CatalogWatchClose close = 2;
-  }
-}
-
-// Terminal for this connection-local watch ID; a replacement scope uses a new ID.
-message CatalogWatchClose {
-  uint64 watch_id = 1;
 }
 
 message ClientStateRecord {
@@ -149,8 +93,7 @@ message LogicalReceiverReport {
 }
 
 message ServerStateBatch {
-  reserved 4, 5, 6; // Standalone Native controls, never mixed into a State batch.
-  // Resource and catalog records share one 16-record, 4096-byte frame budget.
+  reserved 3 to 6; // Catalog and standalone controls never mix into State.
   repeated ServerStateRecord records = 1;
 
   // True exactly once after every initially visible key has been represented
@@ -158,7 +101,6 @@ message ServerStateBatch {
   // continue normally; this is enumeration completeness, not an atomic snapshot,
   // catch-up barrier, acknowledgment or application convergence.
   bool initial_complete = 2;
-  repeated CatalogServerRecord catalog_records = 3;
 }
 
 // A standalone Native control-channel message for a negotiated Reliable DATA_V1
@@ -201,20 +143,6 @@ message NativeClockReply {
   uint64 nonce = 1;
   sint64 received_nanos = 2;
   sint64 sent_nanos = 3;
-}
-
-// Directional catalog response. An error is not a page fragment.
-message CatalogServerRecord {
-  reserved 1; // Page without the coverage-aware contract.
-  oneof response {
-    CatalogPageRecord page = 3;
-    CatalogWatchError error = 2;
-  }
-}
-
-message CatalogWatchError {
-  uint64 watch_id = 1;
-  Failure failure = 2;
 }
 
 // Keys are connection-scoped typed identities, never generic writable paths.

@@ -46,33 +46,85 @@ pub(crate) fn drain_batches(
     batches
 }
 
+pub(crate) fn catalog_requests(
+    agent: &mut Agent,
+    generation: Generation,
+    channel: ChannelId,
+) -> Vec<state::ControlCatalogRequest> {
+    use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+    use state::datagram::{MAX_CONTROL_BYTES, decode_catalog_request};
+
+    let rtp = SctpResourceRtp::new(ResourceSender::Client, MAX_CONTROL_BYTES).unwrap();
+    let mut requests = Vec::new();
+    while let Some(effect) = agent.next_effect_after_turn() {
+        if let Effect::DataChannel(DataChannelEffect::Send {
+            operation,
+            generation: actual_generation,
+            channel: actual_channel,
+            payload,
+            ..
+        }) = effect
+        {
+            assert_eq!(actual_generation, generation);
+            if actual_channel == channel {
+                requests.push(
+                    decode_catalog_request(rtp.payload(&payload).unwrap(), MAX_CONTROL_BYTES)
+                        .unwrap(),
+                );
+            } else {
+                codec::decode_client(&payload).unwrap();
+            }
+            acknowledge_send(agent, generation, actual_channel, operation);
+        }
+    }
+    requests
+}
+
 pub(crate) fn catalog_page(
     agent: &mut Agent,
     generation: Generation,
     channel: ChannelId,
-    watch_id: u64,
-    room: &str,
+    request: &state::ControlCatalogRequest,
+) -> Vec<u8> {
+    let result = state::ControlCatalogResult {
+        query: request.query,
+        request: request.request,
+        outcome: Some(state::control_catalog_result::Outcome::Page(
+            state::ControlCatalogPage {
+                room: request.room.clone(),
+                view_revision: 1,
+                records: Vec::new(),
+                progress: Some(state::control_catalog_page::Progress::Complete(
+                    Default::default(),
+                )),
+            },
+        )),
+    };
+    let payload =
+        state::datagram::encode_catalog_result(&result, state::datagram::MAX_CONTROL_BYTES)
+            .unwrap();
+    observe_catalog_frame(agent, generation, channel, &payload);
+    payload
+}
+
+pub(crate) fn observe_catalog_frame(
+    agent: &mut Agent,
+    generation: Generation,
+    channel: ChannelId,
+    payload: &[u8],
 ) {
+    use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+
+    let payload = SctpResourceRtp::new(ResourceSender::Edge, state::datagram::MAX_CONTROL_BYTES)
+        .unwrap()
+        .packet(0, 0, payload)
+        .unwrap();
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Message {
             generation,
             channel,
             binary: true,
-            payload: codec::encode_server(&state::ServerStateBatch {
-                catalog_records: vec![state::CatalogServerRecord {
-                    response: Some(state::catalog_server_record::Response::Page(
-                        state::CatalogPageRecord {
-                            watch_id,
-                            room: room.into(),
-                            revision: 1,
-                            complete: true,
-                            ..Default::default()
-                        },
-                    )),
-                }],
-                ..Default::default()
-            })
-            .unwrap(),
+            payload,
         }))
         .unwrap();
 }

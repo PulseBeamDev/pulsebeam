@@ -4020,6 +4020,22 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 break receipt.proof;
             }
         };
+        if delivery == DataV1Delivery::Unreliable {
+            use pulsebeam_proto::state::{ControlCatalogRequest, control_catalog_page::Progress, control_catalog_record::Value, control_catalog_result::Outcome, datagram};
+            let request = ControlCatalogRequest { query: 5, request: 8, room: "stage".into(), cursor: Vec::new() };
+            let payload = datagram::encode_catalog_request(&request, datagram::MAX_CONTROL_BYTES)
+                .map_err(|error| anyhow::anyhow!("catalog request: {error:?}"))?;
+            client.send(&mut control, Kind::ClientState, &payload, Phase::Admitted).await?;
+            loop {
+                let frame = client.receive(&mut control, Kind::ServerState, Phase::Admitted).await?;
+                let Ok(result) = datagram::decode_catalog_result(&frame.body, datagram::MAX_CONTROL_BYTES) else { continue; };
+                ensure!((result.query, result.request) == (request.query, request.request));
+                let Some(Outcome::Page(page)) = result.outcome else { anyhow::bail!("catalog request was refused"); };
+                ensure!(matches!(page.progress, Some(Progress::Complete(_))));
+                ensure!(page.records.iter().any(|row| matches!(&row.value, Some(Value::Participant(participant)) if participant.participant_id == "alice")));
+                break;
+            }
+        }
         // A well-formed envelope for an uninstalled resource must not terminate the association.
         use pulsebeam_proto::state::{
             NativeDataControl, OwnedDataControl, codec, native_data_control::Endpoint,

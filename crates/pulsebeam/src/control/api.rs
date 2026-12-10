@@ -676,6 +676,11 @@ async fn patch_native(
         .as_secs();
     let principal = authenticate_bearer(headers, &state.key_registry, now)?;
     let expected_revision = grant_precondition(headers)?;
+    let disclosure = creation::disclosure_header(&creation::catalog_disclosure(
+        principal.project_id(),
+        principal.participant_id(),
+        principal.grants(),
+    ));
     let connection_id = connection_id.parse().map_err(|_| ApiError::NotFound)?;
     to_bytes(request.into_body(), 0).await.map_err(|_| {
         ApiError::BadRequest("native grant replacement requires an empty body".to_owned())
@@ -699,7 +704,15 @@ async fn patch_native(
             TrySendError::Closed(_) => ApiError::ServiceUnavailable,
         })?;
     let revision: u64 = receive.await.map_err(|_| ApiError::ServiceUnavailable)??;
-    Ok((StatusCode::NO_CONTENT, [(ETAG, grant_etag(revision)?)]).into_response())
+    let mut headers = HeaderMap::new();
+    headers.insert(ETAG, grant_etag(revision)?);
+    if let Some(disclosure) = disclosure {
+        headers.insert(
+            pulsebeam_core::disclosure::CATALOG_DISCLOSURE_HEADER,
+            disclosure,
+        );
+    }
+    Ok((StatusCode::NO_CONTENT, headers).into_response())
 }
 
 #[utoipa::path(
@@ -1165,7 +1178,16 @@ pub(crate) fn cors() -> tower_http::cors::CorsLayer {
             hyper::header::ACCEPT,
             hyper::header::HeaderName::from_static("idempotency-key"),
         ])
-        .expose_headers([LOCATION, ETAG, RETRY_AFTER, ALLOW, ACCEPT_POST])
+        .expose_headers([
+            LOCATION,
+            ETAG,
+            RETRY_AFTER,
+            ALLOW,
+            ACCEPT_POST,
+            axum::http::HeaderName::from_static(
+                pulsebeam_core::disclosure::CATALOG_DISCLOSURE_HEADER,
+            ),
+        ])
         .max_age(std::time::Duration::from_secs(86400))
 }
 
@@ -1772,6 +1794,11 @@ mod tests {
                 .as_secs(),
         )
         .unwrap();
+        let disclosure = creation::catalog_disclosure(
+            observed.project_id(),
+            observed.participant_id(),
+            observed.grants(),
+        );
         let responder = pulsebeam_runtime::task::spawn(async move {
             for result in [
                 Ok(2),
@@ -1823,6 +1850,19 @@ mod tests {
             assert_eq!(
                 response.headers().get(ETAG).map(|v| v.to_str().unwrap()),
                 tag
+            );
+            let advertised = response
+                .headers()
+                .get(pulsebeam_core::disclosure::CATALOG_DISCLOSURE_HEADER)
+                .map(|value| {
+                    serde_json::from_slice::<pulsebeam_core::disclosure::CatalogDisclosure>(
+                        value.as_bytes(),
+                    )
+                    .unwrap()
+                });
+            assert_eq!(
+                advertised.as_ref(),
+                (status == StatusCode::NO_CONTENT).then_some(&disclosure)
             );
             let body = to_bytes(response.into_body(), MAX_NATIVE_BODY_BYTES)
                 .await

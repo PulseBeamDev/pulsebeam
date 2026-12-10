@@ -11,7 +11,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hyper::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, LOCATION};
-use pulsebeam_core::auth::VerifiedAuthorization;
+use pulsebeam_core::{
+    auth::VerifiedAuthorization,
+    disclosure::{CATALOG_DISCLOSURE_HEADER, CatalogDisclosure, MAX_CATALOG_DISCLOSURE_BYTES},
+    grants::GrantSet,
+    identity::{ParticipantId, ProjectId},
+};
 use pulsebeam_proto::state::RtpCapabilities;
 
 use super::NativeResponse;
@@ -97,6 +102,7 @@ pub(crate) fn require_identity(headers: &HeaderMap) -> Result<(), PreflightError
 const NATIVE_PREFIX: &[u8] = b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-encoding: identity\r\nlocation: ";
 const SDP_PREFIX: &[u8] = b"HTTP/1.1 201 Created\r\ncontent-type: application/sdp\r\ncontent-encoding: identity\r\nlocation: ";
 const SEPARATOR: &[u8] = b"\r\n\r\n";
+const DISCLOSURE_LINE: &[u8] = b"\r\npulsebeam-catalog-disclosure: ";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Error {
@@ -117,6 +123,7 @@ enum CreationBody<'a> {
 
 pub(crate) struct CreationResponse<'a> {
     location: &'a HeaderValue,
+    disclosure: Option<CatalogDisclosure>,
     body: CreationBody<'a>,
 }
 
@@ -136,6 +143,13 @@ impl<'a> CreationResponse<'a> {
     ) -> Self {
         Self {
             location,
+            disclosure: resources.map(|_| {
+                catalog_disclosure(
+                    authorization.project_id,
+                    &authorization.participant_id,
+                    &authorization.grants,
+                )
+            }),
             body: CreationBody::Native(NativeResponse::new(
                 authorization,
                 connection,
@@ -149,9 +163,15 @@ impl<'a> CreationResponse<'a> {
     pub(crate) fn lite(
         location: &'a HeaderValue,
         bootstrap: &'a pulsebeam_proto::native_lite::Bootstrap,
+        authorization: &'a VerifiedAuthorization,
     ) -> Self {
         Self {
             location,
+            disclosure: Some(catalog_disclosure(
+                authorization.project_id,
+                &authorization.participant_id,
+                &authorization.grants,
+            )),
             body: CreationBody::Lite(bootstrap),
         }
     }
@@ -162,6 +182,7 @@ impl<'a> CreationResponse<'a> {
     ) -> Self {
         Self {
             location,
+            disclosure: None,
             body: CreationBody::Quic(bootstrap),
         }
     }
@@ -169,6 +190,7 @@ impl<'a> CreationResponse<'a> {
     pub(crate) fn sdp(location: &'a HeaderValue, answer: &'a str) -> Self {
         Self {
             location,
+            disclosure: None,
             body: CreationBody::Sdp(answer),
         }
     }
@@ -201,6 +223,10 @@ impl<'a> CreationResponse<'a> {
             CreationBody::Sdp(_) => SDP_PREFIX,
         })?;
         writer.write_all(self.location.as_bytes())?;
+        if let Some(disclosure) = self.disclosure.as_ref().and_then(disclosure_header) {
+            writer.write_all(DISCLOSURE_LINE)?;
+            writer.write_all(disclosure.as_bytes())?;
+        }
         writer.write_all(SEPARATOR)?;
         match &self.body {
             CreationBody::Native(response) => {
@@ -275,6 +301,28 @@ impl<W: Write> Write for LimitedWriter<W> {
     }
 }
 
+pub(super) fn catalog_disclosure(
+    project: ProjectId,
+    subject: &ParticipantId,
+    grants: &GrantSet,
+) -> CatalogDisclosure {
+    CatalogDisclosure {
+        project: *project.as_bytes(),
+        subject: subject.as_str().to_owned(),
+        scope: grants.discover_scope(),
+    }
+}
+
+pub(super) fn disclosure_header(disclosure: &CatalogDisclosure) -> Option<HeaderValue> {
+    let bytes = serde_json::to_vec(disclosure).ok()?;
+    if bytes.len() > MAX_CATALOG_DISCLOSURE_BYTES {
+        return None;
+    }
+    let mut header = HeaderValue::from_bytes(&bytes).ok()?;
+    header.set_sensitive(true);
+    Some(header)
+}
+
 pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
     if result.as_ref().len() > MAX_RESULT_BYTES {
         return Err(Error::InvalidImage);
@@ -288,14 +336,21 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
         return Err(Error::InvalidImage);
     };
     let location_start = prefix.len();
-    let location_end = encoded
+    let headers_end = encoded
         .get(location_start..)
         .ok_or(Error::InvalidImage)?
         .windows(SEPARATOR.len())
         .position(|bytes| bytes == SEPARATOR)
         .and_then(|offset| location_start.checked_add(offset))
         .ok_or(Error::InvalidImage)?;
-    let body_start = location_end
+    let suffix = encoded
+        .get(location_start..headers_end)
+        .ok_or(Error::InvalidImage)?;
+    let disclosure = suffix
+        .windows(DISCLOSURE_LINE.len())
+        .position(|bytes| bytes == DISCLOSURE_LINE);
+    let location_end = disclosure.map_or(headers_end, |offset| location_start + offset);
+    let body_start = headers_end
         .checked_add(SEPARATOR.len())
         .ok_or(Error::InvalidImage)?;
     if body_start == encoded.len() {
@@ -307,6 +362,14 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
         HeaderValue::from_maybe_shared(encoded.slice(location_start..location_end))
             .map_err(|_| Error::InvalidImage)?,
     );
+    if disclosure.is_some() {
+        let mut header = HeaderValue::from_maybe_shared(
+            encoded.slice(location_end + DISCLOSURE_LINE.len()..headers_end),
+        )
+        .map_err(|_| Error::InvalidImage)?;
+        header.set_sensitive(true);
+        headers.insert(CATALOG_DISCLOSURE_HEADER, header);
+    }
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     if prefix == NATIVE_PREFIX {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

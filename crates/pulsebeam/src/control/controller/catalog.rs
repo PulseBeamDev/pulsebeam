@@ -1,19 +1,19 @@
 use super::*;
 use crate::entity::{ParticipantId, ProjectId, RoomId};
-use pulsebeam_proto::{catalog as limits, prelude::Message, state as wire};
+use pulsebeam_proto::{catalog as limits, state as wire};
 use pulsebeam_runtime::time::Instant;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     num::NonZeroU64,
     ops::Bound::{Excluded, Unbounded},
 };
 
 use neighbor::client;
-use responders::RoomRead as _;
 
-mod lite;
+mod cursor;
 pub(super) mod neighbor;
 pub(super) mod owner;
+mod page;
 pub(super) mod responders;
 
 #[cfg(test)]
@@ -25,11 +25,7 @@ const CANDIDATE_WORK: usize = 64;
 const CURSOR_LIFETIME: Duration = Duration::from_secs(60);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const ORDERING_VERSION: u8 = 1;
-const ENDPOINT_CURSORS: usize = 64;
-const SERVER_CURSORS: usize = 4096;
 type WatchKey = (ConnectionId, u64);
-type Token = [u8; 32];
-type Endpoint = (ProjectId, ParticipantId);
 
 #[derive(Clone, PartialEq, Eq)]
 struct CatalogCut {
@@ -38,24 +34,12 @@ struct CatalogCut {
     coverage: responders::Cut,
 }
 
-impl CatalogCut {
-    fn require_current(&self, current: &Self) -> Result<(), wire::FailureCode> {
-        if self == current {
-            Ok(())
-        } else {
-            Err(wire::FailureCode::ResourceGone)
-        }
-    }
-}
-
 #[derive(Clone, PartialEq, Eq)]
 struct Scope {
     project: ProjectId,
     endpoint: ParticipantId,
     room: String,
-    limit: u32,
-    ordering_version: u8,
-    query: Option<u64>,
+    query: u64,
 }
 
 #[derive(Clone)]
@@ -65,124 +49,9 @@ struct Position {
     view_revision: u64,
 }
 
-struct Continuation {
-    scope: Scope,
-    cut: CatalogCut,
-    position: Position,
-    expires: Instant,
-    sequence: u64,
-}
-
-#[derive(Default)]
-struct Cursors {
-    values: HashMap<Token, Continuation>,
-    expiry: BTreeSet<(Instant, u64, Token)>,
-    endpoints: HashMap<Endpoint, BTreeSet<(Instant, u64, Token)>>,
-    sequence: u64,
-}
-
-impl Cursors {
-    fn remove(&mut self, token: Token) {
-        if let Some(value) = self.values.remove(&token) {
-            self.expiry.remove(&(value.expires, value.sequence, token));
-            let endpoint = (value.scope.project, value.scope.endpoint);
-            if let Some(tokens) = self.endpoints.get_mut(&endpoint) {
-                tokens.remove(&(value.expires, value.sequence, token));
-                if tokens.is_empty() {
-                    self.endpoints.remove(&endpoint);
-                }
-            }
-        }
-    }
-
-    fn lookup(
-        &mut self,
-        scope: &Scope,
-        token: &[u8],
-        now: Instant,
-    ) -> Result<&Continuation, wire::FailureCode> {
-        let token: Token = token
-            .try_into()
-            .map_err(|_| wire::FailureCode::InvalidConfiguration)?;
-        let value = self
-            .values
-            .get(&token)
-            .ok_or(wire::FailureCode::InvalidConfiguration)?;
-        if value.expires <= now {
-            self.remove(token);
-            return Err(wire::FailureCode::InvalidConfiguration);
-        }
-        if &value.scope != scope {
-            return Err(wire::FailureCode::InvalidConfiguration);
-        }
-        // Returning a borrow requires looking up again after the expiry removal.
-        self.values
-            .get(&token)
-            .ok_or(wire::FailureCode::InvalidConfiguration)
-    }
-
-    fn issue(
-        &mut self,
-        scope: Scope,
-        cut: CatalogCut,
-        position: Position,
-        now: Instant,
-        entropy: &mut impl rand::CryptoRng,
-    ) -> Result<Token, wire::FailureCode> {
-        let endpoint = (scope.project, scope.endpoint);
-        if let Some(tokens) = self.endpoints.get(&endpoint)
-            && tokens.len() >= ENDPOINT_CURSORS
-            && let Some((_, _, token)) = tokens.first().copied()
-        {
-            self.remove(token);
-        }
-        if self.values.len() >= SERVER_CURSORS
-            && let Some((_, _, token)) = self.expiry.first().copied()
-        {
-            self.remove(token);
-        }
-        let expires = now
-            .checked_add(CURSOR_LIFETIME)
-            .ok_or(wire::FailureCode::CapacityExceeded)?;
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or(wire::FailureCode::CapacityExceeded)?;
-        let sequence = self.sequence;
-        for _ in 0..4 {
-            let mut token = [0; 32];
-            entropy.fill_bytes(&mut token);
-            if self.values.contains_key(&token) {
-                continue;
-            }
-            self.values.insert(
-                token,
-                Continuation {
-                    scope,
-                    cut,
-                    position,
-                    expires,
-                    sequence,
-                },
-            );
-            self.expiry.insert((expires, sequence, token));
-            self.endpoints
-                .entry(endpoint)
-                .or_default()
-                .insert((expires, sequence, token));
-            return Ok(token);
-        }
-        Err(wire::FailureCode::CapacityExceeded)
-    }
-}
-
 struct Build {
     scanned: Option<String>,
-    selected: Option<String>,
-    participants: u32,
-    bytes: usize,
-    records: Vec<wire::CatalogPageRecord>,
-    lite_rows: Vec<wire::ControlCatalogRecord>,
+    rows: Vec<wire::ControlCatalogRecord>,
     row_offset: usize,
 }
 
@@ -196,66 +65,44 @@ pub(super) struct CurrentFuture {
 
 struct Watch {
     participant: ParticipantId,
-    request: wire::CatalogPageRequest,
     scope: Option<Scope>,
     after: Option<String>,
     revision: u64,
     cut: Option<CatalogCut>,
-    refreshed_at: Option<Instant>,
-    published_until: Option<Instant>,
     build: Option<Build>,
     interest: Option<responders::ReadScope>,
     gap: bool,
-    prior: Option<CatalogCut>,
     remote: Option<RemoteScan>,
-    lite: Option<lite::Query>,
+    page: page::Query,
 }
 
 struct RemoteScan {
     round: NonZeroU64,
     after: Option<ParticipantId>,
-    started: Instant,
     missing_since: Option<Instant>,
     revision_changed: bool,
     waiting: bool,
-    refresh: bool,
 }
 
 impl Watch {
-    fn new(participant: ParticipantId, request: wire::CatalogPageRequest) -> Self {
+    fn new(participant: ParticipantId, page: page::Query) -> Self {
         Self {
             participant,
-            request,
             scope: None,
             after: None,
             revision: 0,
             cut: None,
-            refreshed_at: None,
-            published_until: None,
             build: None,
             interest: None,
             gap: false,
-            prior: None,
             remote: None,
-            lite: None,
+            page,
         }
-    }
-
-    fn is_live(&self, controller: &ControllerActor, key: WatchKey) -> bool {
-        controller
-            .native_connections
-            .get(&key.0)
-            .is_some_and(|native| {
-                self.lite.is_some() || native.handler.model.catalog.contains(key.1)
-            })
     }
 
     fn demand(&self, watch_id: u64, peer: responders::Peer) -> Option<client::Demand> {
         let remote = self.remote.as_ref()?;
-        let pinned = self.prior.as_ref().or_else(|| {
-            self.build.as_ref()?;
-            self.cut.as_ref().filter(|cut| !cut.coverage.partial())
-        });
+        let pinned = self.build.as_ref().and(self.cut.as_ref());
         let revision = pinned.and_then(|cut| {
             cut.coverage.peers.iter().find_map(|(id, read)| {
                 if *id == peer
@@ -289,7 +136,7 @@ impl Watch {
 #[derive(Default)]
 pub(super) struct CatalogRuntime {
     watches: BTreeMap<WatchKey, Watch>,
-    cursors: Cursors,
+    page_cursors: Option<cursor::Codec>,
     stamp: (u64, u64),
     reconcile_at: Option<Instant>,
     cursor: Option<WatchKey>,
@@ -445,42 +292,10 @@ pub(super) fn reject_query(
     request: &wire::ControlCatalogRequest,
     code: wire::FailureCode,
 ) {
-    lite::send(controller, connection, request, lite::failure(code));
+    page::send(controller, connection, request, page::failure(code));
 }
 
 impl CatalogRuntime {
-    pub(super) fn sync(
-        &mut self,
-        connection: ConnectionId,
-        participant: ParticipantId,
-        requests: Vec<wire::CatalogPageRequest>,
-    ) {
-        let removed: Vec<_> = self
-            .watches
-            .range((connection, 0)..=(connection, u64::MAX))
-            .filter(|(_, watch)| {
-                watch.lite.is_none()
-                    && !requests
-                        .iter()
-                        .any(|request| request.watch_id == watch.request.watch_id)
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        for key in removed {
-            self.watches.remove(&key);
-            self.regional.remove(&key);
-        }
-        for request in requests {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                self.watches.entry((connection, request.watch_id))
-            {
-                entry.insert(Watch::new(participant, request));
-                self.active = true;
-                self.again = true;
-            }
-        }
-    }
-
     pub(super) fn remove_connection(&mut self, connection: ConnectionId) {
         let keys: Vec<_> = self
             .watches
@@ -528,12 +343,7 @@ impl CatalogRuntime {
         rooms
     }
 
-    fn begin_remote(
-        &mut self,
-        watch: &mut Watch,
-        now: Instant,
-        refresh: bool,
-    ) -> Result<(), wire::FailureCode> {
+    fn begin_remote(&mut self, watch: &mut Watch) -> Result<(), wire::FailureCode> {
         let round = self
             .remote_serial
             .checked_add(1)
@@ -543,11 +353,9 @@ impl CatalogRuntime {
         watch.remote = Some(RemoteScan {
             round,
             after: watch.page_start()?,
-            started: now,
             missing_since: None,
             revision_changed: false,
             waiting: false,
-            refresh,
         });
         Ok(())
     }
@@ -588,7 +396,9 @@ impl CatalogRuntime {
             .get(&(interest.scope.viewer, interest.watch_id))?;
         if watch.interest != Some(interest.scope)
             || watch.gap
-            || !watch.is_live(controller, (interest.scope.viewer, interest.watch_id))
+            || !controller
+                .native_connections
+                .contains_key(&interest.scope.viewer)
         {
             return None;
         }
@@ -615,7 +425,6 @@ impl CatalogRuntime {
                 .get_mut(&(interest.scope.viewer, interest.watch_id))
             && watch.interest == Some(interest.scope)
         {
-            watch.gap |= watch.prior.is_some();
             if let Some(read) = &mut watch.remote {
                 read.revision_changed = true;
             }
@@ -706,14 +515,8 @@ impl CatalogRuntime {
             let Some(mut watch) = self.watches.remove(&key) else {
                 continue;
             };
-            if !watch.is_live(controller, key)
-                || watch.lite.as_ref().is_some_and(|lite| lite.expired(now))
-            {
+            if !controller.native_connections.contains_key(&key.0) {
                 self.regional.remove(&key);
-                continue;
-            }
-            if watch.lite.as_ref().is_some_and(lite::Query::idle) {
-                self.watches.insert(key, watch);
                 continue;
             }
             match self.advance(
@@ -727,21 +530,13 @@ impl CatalogRuntime {
                 Ok(()) => {
                     self.incomplete |= watch.build.is_some()
                         && !watch.remote.as_ref().is_some_and(|remote| remote.waiting);
-                    self.watches.insert(key, watch);
+                    if !watch.page.finished() {
+                        self.watches.insert(key, watch);
+                    }
                 }
                 Err(code) => {
                     self.regional.remove(&key);
-                    if watch.lite.is_some() {
-                        lite::settle(controller, key, &mut watch, lite::failure(code), now);
-                        self.watches.insert(key, watch);
-                        continue;
-                    }
-                    if let Some(native) = controller.native_connections.get_mut(&key.0) {
-                        let result = native.handler.model.fail_catalog(key.1, code);
-                        if result.is_err() || !native.handler.handoff.schedule() {
-                            controller.remove_incarnation(watch.participant, key.0);
-                        }
-                    }
+                    page::send(controller, key.0, &watch.page.request, page::failure(code));
                 }
             }
         }
@@ -768,10 +563,8 @@ impl CatalogRuntime {
         let scope = Scope {
             project: lease.authority.project_id,
             endpoint: watch.participant,
-            room: watch.request.room.clone(),
-            limit: watch.request.participant_limit,
-            ordering_version: ORDERING_VERSION,
-            query: watch.lite.as_ref().map(|lite| lite.request.query),
+            room: watch.page.request.room.clone(),
+            query: watch.page.request.query,
         };
         let room = RoomId::new(&scope.room).map_err(|_| wire::FailureCode::InvalidConfiguration)?;
         let room_scope = ProjectRoomKey {
@@ -785,90 +578,55 @@ impl CatalogRuntime {
         };
         let local = owner::RoomQuery::authorized(controller, read_scope, lease.permissions())?;
         let now = Instant::now();
-        if let Some(lite) = &mut watch.lite {
-            if let Some(outcome) = lite.replay(
-                controller,
-                now,
-                &local,
-                watch.cut.as_ref(),
-                watch.published_until,
-            ) {
-                lite::send(controller, key.0, &lite.request, outcome);
-                return Ok(());
-            }
-            if now.duration_since(lite.started) >= RECONCILE_INTERVAL {
-                return Err(wire::FailureCode::InternalFailure);
-            }
+        if now.duration_since(watch.page.started) >= RECONCILE_INTERVAL {
+            return Err(wire::FailureCode::ResourceGone);
         }
         if watch.scope.is_none() {
-            if !watch.request.cursor.is_empty() {
-                let value = self
-                    .cursors
-                    .lookup(&scope, &watch.request.cursor, now)
-                    .map_err(|code| {
-                        if watch.lite.is_some() {
-                            wire::FailureCode::ResourceGone
-                        } else {
-                            code
-                        }
-                    })?;
-                watch.after.clone_from(&value.position.after);
-                watch.prior = Some(value.cut.clone());
-                if let Some(lite) = &mut watch.lite {
-                    watch.revision = value.position.view_revision;
-                    lite.row_offset = value.position.rows;
-                }
-            } else if watch.lite.is_some() {
+            if watch.page.request.cursor.is_empty() {
                 self.view_serial = self
                     .view_serial
                     .checked_add(1)
                     .ok_or(wire::FailureCode::CapacityExceeded)?;
                 watch.revision = self.view_serial;
+            } else {
+                let resume = self
+                    .page_cursors
+                    .as_ref()
+                    .ok_or(wire::FailureCode::ResourceGone)?
+                    .open(
+                        &scope,
+                        key.0.as_bytes(),
+                        lease.revision,
+                        &watch.page.request.cursor,
+                        now,
+                    )?;
+                watch.after.clone_from(&resume.position.after);
+                watch.revision = resume.position.view_revision;
+                watch.page.row_offset = resume.position.rows;
+                watch.page.resume = Some(resume);
             }
-            watch.scope = Some(scope.clone());
+            watch.scope = Some(scope);
         } else if watch.scope.as_ref() != Some(&scope) {
             return Err(wire::FailureCode::InvalidConfiguration);
         }
-        if watch.prior.as_ref().is_some_and(|prior| {
-            prior.connection != key.0
-                || prior.authorization != lease.revision
-                || prior.coverage.local != local.revision()
-        }) {
-            return Err(wire::FailureCode::ResourceGone);
-        }
         if watch.interest != Some(read_scope) {
-            watch.interest = Some(read_scope);
-            watch.gap = false;
-            if self.regional.contains(&key) {
-                self.begin_remote(watch, now, false)?;
+            if watch.interest.is_some() {
+                return Err(wire::FailureCode::ResourceGone);
             }
+            watch.interest = Some(read_scope);
         }
         if !expected.is_empty() && watch.remote.is_none() && self.regional.len() < REGIONAL_WATCHES
         {
-            self.begin_remote(watch, now, false)?;
+            self.begin_remote(watch)?;
             self.regional.insert(key);
         }
-        if watch.gap {
-            return Err(wire::FailureCode::ResourceGone);
-        }
-        let timed_refresh = watch.after.is_none()
-            && watch.build.is_none()
-            && watch
-                .refreshed_at
-                .is_some_and(|last| now.duration_since(last) >= RECONCILE_INTERVAL);
-        if watch
-            .remote
-            .as_ref()
-            .is_some_and(|read| read.revision_changed)
+        if watch.gap
+            || watch
+                .remote
+                .as_ref()
+                .is_some_and(|read| read.revision_changed)
         {
-            if watch.lite.is_some() {
-                return Err(wire::FailureCode::ResourceGone);
-            }
-            watch.build = None;
-            watch.published_until = None;
-            self.begin_remote(watch, now, false)?;
-        } else if timed_refresh && watch.remote.as_ref().is_some_and(|remote| !remote.refresh) {
-            self.begin_remote(watch, now, true)?;
+            return Err(wire::FailureCode::ResourceGone);
         }
         let remote = regional_observations(controller, key.1, watch, read_scope, expected, now);
         let responders = responders::Responders::at_cut(
@@ -883,10 +641,15 @@ impl CatalogRuntime {
             coverage: responders.cut().clone(),
         };
         let partial = cut.coverage.partial();
-        let assembling = watch
-            .remote
-            .as_ref()
-            .is_some_and(|read| now.duration_since(read.started) < RECONCILE_INTERVAL);
+        if let Some(resume) = &watch.page.resume {
+            resume.require_current(
+                self.page_cursors
+                    .as_ref()
+                    .ok_or(wire::FailureCode::ResourceGone)?,
+                now,
+                (!partial).then_some(&cut),
+            )?;
+        }
         if partial
             && let Some(build) = &watch.build
             && let Some(old) = &watch.cut
@@ -908,158 +671,47 @@ impl CatalogRuntime {
             read.waiting = true;
             return Ok(());
         }
-        if watch.lite.is_some() && partial {
-            if let Some(previous) = watch.prior.as_ref().or(watch.cut.as_ref())
+        if partial {
+            if let Some(previous) = &watch.cut
                 && (previous.authorization != cut.authorization
                     || previous.coverage.local != cut.coverage.local
                     || !declarations_match(controller, previous, room_scope, now))
             {
                 return Err(wire::FailureCode::ResourceGone);
             }
-            if self.regional.contains(&key) {
-                return Ok(());
-            }
-            return Err(wire::FailureCode::InternalFailure);
-        }
-        if let Some(prior) = &watch.prior
-            && let Err(stale) = prior.require_current(&cut)
-        {
-            if watch.cut.is_none()
-                && partial
-                && assembling
-                && declarations_match(controller, prior, room_scope, now)
-            {
-                return Ok(());
-            }
-            return Err(stale);
-        }
-        let refresh = match watch.remote.as_ref() {
-            Some(read) => read.refresh,
-            None => timed_refresh,
-        };
-        if refresh
-            && partial
-            && assembling
-            && watch.published_until.is_some_and(|deadline| now < deadline)
-            && watch.cut.as_ref().is_some_and(|old| {
-                old.coverage.local == cut.coverage.local
-                    && !old.coverage.partial()
-                    && declarations_match(controller, old, room_scope, now)
-            })
-        {
-            // Declarations alone cannot extend a published page's freshness.
-            return Ok(());
-        }
-        let changed = watch.cut.as_ref() != Some(&cut);
-        if changed && watch.lite.is_some() && watch.cut.is_some() {
-            return Err(wire::FailureCode::ResourceGone);
-        }
-        if changed
-            && watch
-                .remote
-                .as_ref()
-                .is_some_and(|read| Some(read.after) != watch.page_start().ok())
-        {
-            // A buffered suffix of the old build cannot serve a new page cut.
-            self.begin_remote(watch, now, false)?;
-            watch.build = None;
-            self.again = true;
-            return Ok(());
+            return if self.regional.contains(&key) {
+                Ok(())
+            } else {
+                Err(wire::FailureCode::InternalFailure)
+            };
         }
         if let Some(read) = &mut watch.remote {
             read.waiting = false;
             read.missing_since = None;
-            read.refresh = false;
         }
-        if changed || refresh {
-            if watch.lite.is_none() {
-                watch.revision = watch
-                    .revision
-                    .checked_add(1)
-                    .ok_or(wire::FailureCode::CapacityExceeded)?;
+        if watch.cut.as_ref() != Some(&cut) {
+            if watch.cut.is_some() {
+                return Err(wire::FailureCode::ResourceGone);
             }
             watch.cut = Some(cut);
             watch.build = Some(Build {
                 scanned: watch.after.clone(),
-                selected: None,
-                participants: 0,
-                bytes: 0,
-                records: Vec::new(),
-                lite_rows: Vec::new(),
-                row_offset: watch.lite.as_ref().map_or(0, |lite| lite.row_offset),
+                rows: Vec::new(),
+                row_offset: watch.page.row_offset,
             });
         }
-        let Some(build) = watch.build.as_mut() else {
-            return Ok(());
-        };
-        let fresh_until = responders.fresh_until();
-        if let Some(lite) = &mut watch.lite {
-            match lite.scan(build, &responders, candidates, watch.revision)? {
-                lite::Scan::Wait => return Ok(()),
-                lite::Scan::Refill => {
-                    Self::refill(watch)?;
-                    return Ok(());
-                }
-                lite::Scan::Page(next) => {
-                    watch.published_until = fresh_until;
-                    return self.finish_lite(controller, key, watch, next, now);
-                }
-            }
+        let build = watch
+            .build
+            .as_mut()
+            .ok_or(wire::FailureCode::InternalFailure)?;
+        match watch
+            .page
+            .scan(build, &responders, candidates, watch.revision)?
+        {
+            page::Scan::Wait => Ok(()),
+            page::Scan::Refill => Self::refill(watch),
+            page::Scan::Page(next) => self.finish_page(controller, key, watch, next, now),
         }
-        let scan_cost = responders.scan_cost();
-        while *candidates >= scan_cost {
-            *candidates = candidates.saturating_sub(scan_cost);
-            let owner::Candidate { canonical, entry } =
-                match responders.next(build.scanned.as_deref())? {
-                    responders::ReadStep::Row(candidate) => candidate,
-                    responders::ReadStep::Exhausted => {
-                        watch.published_until = fresh_until;
-                        return self.finish(controller, key, watch, false);
-                    }
-                    responders::ReadStep::Refill => {
-                        Self::refill(watch)?;
-                        return Ok(());
-                    }
-                };
-            build.scanned = Some(canonical.clone());
-            let Some(entry) = entry else {
-                continue;
-            };
-            if build.participants == scope.limit {
-                watch.published_until = fresh_until;
-                return self.finish(controller, key, watch, true);
-            }
-            let metadata = limits::CatalogPageMetadata {
-                watch_id: key.1,
-                room: scope.room.clone(),
-                revision: watch.revision,
-                complete: true,
-                partial,
-                has_more: !partial,
-                next_cursor: if partial { Vec::new() } else { vec![0; 32] },
-                cursor_expires_at_unix_seconds: if partial { 0 } else { i64::MAX },
-            };
-            let records = limits::fragment_entry(&metadata, build.participants, &entry)
-                .map_err(|_| wire::FailureCode::CapacityExceeded)?;
-            let bytes = records.iter().fold(0usize, |total, record| {
-                total.saturating_add(record.encoded_len())
-            });
-            if build.bytes.saturating_add(bytes) > limits::MAX_CATALOG_PAGE_BYTES
-                || build.records.len().saturating_add(records.len())
-                    > limits::MAX_CATALOG_PAGE_RECORDS
-            {
-                if build.records.is_empty() {
-                    return Err(wire::FailureCode::CapacityExceeded);
-                }
-                watch.published_until = fresh_until;
-                return self.finish(controller, key, watch, true);
-            }
-            build.bytes = build.bytes.saturating_add(bytes);
-            build.records.extend(records);
-            build.selected = Some(canonical);
-            build.participants = build.participants.saturating_add(1);
-        }
-        Ok(())
     }
 
     fn refill(watch: &mut Watch) -> Result<(), wire::FailureCode> {
@@ -1075,90 +727,6 @@ impl CatalogRuntime {
             .transpose()
             .map_err(|_| wire::FailureCode::InternalFailure)?;
         read.waiting = true;
-        Ok(())
-    }
-
-    fn finish(
-        &mut self,
-        controller: &mut ControllerActor,
-        key: WatchKey,
-        watch: &mut Watch,
-        more: bool,
-    ) -> Result<(), wire::FailureCode> {
-        let mut build = watch
-            .build
-            .take()
-            .ok_or(wire::FailureCode::InternalFailure)?;
-        let now = Instant::now();
-        let cut = watch
-            .cut
-            .as_ref()
-            .ok_or(wire::FailureCode::InternalFailure)?;
-        let partial = cut.coverage.partial();
-        let more = more && !partial;
-        let (cursor, expiry) = if more {
-            let scope = watch
-                .scope
-                .clone()
-                .ok_or(wire::FailureCode::InternalFailure)?;
-            let after = build.selected.ok_or(wire::FailureCode::CapacityExceeded)?;
-            let token = self.cursors.issue(
-                scope,
-                cut.clone(),
-                Position {
-                    after: Some(after),
-                    rows: 0,
-                    view_revision: 0,
-                },
-                now,
-                &mut controller.ownership_entropy,
-            )?;
-            let expiry = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .checked_add(60)
-                .and_then(|value| i64::try_from(value).ok())
-                .ok_or(wire::FailureCode::CapacityExceeded)?;
-            (token.to_vec(), expiry)
-        } else {
-            (Vec::new(), 0)
-        };
-        if build.records.is_empty() {
-            build.records.push(wire::CatalogPageRecord {
-                watch_id: key.1,
-                room: watch.request.room.clone(),
-                revision: watch.revision,
-                complete: false,
-                partial,
-                has_more: false,
-                next_cursor: Vec::new(),
-                cursor_expires_at_unix_seconds: 0,
-                fragments: Vec::new(),
-            });
-        }
-        for record in &mut build.records {
-            record.complete = false;
-            record.has_more = more;
-            record.next_cursor.clone_from(&cursor);
-            record.cursor_expires_at_unix_seconds = expiry;
-        }
-        if let Some(record) = build.records.last_mut() {
-            record.complete = true;
-        }
-        let native = controller
-            .native_connections
-            .get_mut(&key.0)
-            .ok_or(wire::FailureCode::ResourceGone)?;
-        native
-            .handler
-            .model
-            .replace_catalog(key.1, watch.revision, build.records)
-            .map_err(|_| wire::FailureCode::CapacityExceeded)?;
-        if !native.handler.handoff.schedule() {
-            return Err(wire::FailureCode::CapacityExceeded);
-        }
-        watch.refreshed_at = Some(now);
         Ok(())
     }
 }

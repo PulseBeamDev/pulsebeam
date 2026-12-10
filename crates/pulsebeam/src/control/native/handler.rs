@@ -35,7 +35,7 @@ pub(in crate::control) struct StateProtocolHandler {
     capabilities: Option<wire::RtpCapabilities>,
     compiler: Option<pulsebeam_rtc::RtpBindingCompiler>,
     datagram_resources: Option<DatagramResources>,
-    lite_catalog_request: Option<wire::ControlCatalogRequest>,
+    catalog_request: Option<wire::ControlCatalogRequest>,
     commands: VecDeque<ExecutionCommand>,
 }
 
@@ -84,7 +84,7 @@ impl StateProtocolHandler {
             capabilities,
             compiler: None,
             datagram_resources: None,
-            lite_catalog_request: None,
+            catalog_request: None,
             commands: VecDeque::new(),
         })
     }
@@ -151,10 +151,14 @@ impl StateProtocolHandler {
     }
 
     fn receive_datagram(&mut self, bytes: &[u8], unix_now: u64) -> Result<bool, InputError> {
+        let budget = datagram::MAX_CONTROL_BYTES;
+        if let Ok(request) = datagram::decode_catalog_request(bytes, budget) {
+            self.catalog_request = Some(request);
+            return Ok(false);
+        }
         let Some(lite) = &self.datagram_resources else {
             return Ok(false);
         };
-        let budget = datagram::MAX_CONTROL_BYTES;
         if lite.carrier == ResourceCarrier::Lite
             && let Ok(request) = datagram::decode_ownership_request(bytes, budget)
         {
@@ -164,12 +168,6 @@ impl StateProtocolHandler {
             };
             return Ok(datagram::encode_ownership_result(&result, budget)
                 .is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes)));
-        }
-        if lite.carrier == ResourceCarrier::Lite
-            && let Ok(request) = datagram::decode_catalog_request(bytes, budget)
-        {
-            self.lite_catalog_request = Some(request);
-            return Ok(false);
         }
         let Ok(request) = datagram::decode_resource_request(bytes, budget) else {
             return Ok(false);
@@ -262,20 +260,24 @@ impl StateProtocolHandler {
         Ok(result.is_some_and(|result| self.output_resource_result(result)))
     }
 
-    pub(in crate::control) fn take_lite_catalog_request(
+    pub(in crate::control) fn take_catalog_request(
         &mut self,
     ) -> Option<wire::ControlCatalogRequest> {
-        self.lite_catalog_request.take()
+        self.catalog_request.take()
     }
 
-    pub(in crate::control) fn output_lite_catalog(
+    pub(in crate::control) fn output_catalog_page(
         &self,
         result: &wire::ControlCatalogResult,
     ) -> bool {
         let Ok(bytes) = datagram::encode_catalog_result(result, datagram::MAX_CONTROL_BYTES) else {
             return false;
         };
-        self.output_datagram_payload(result.request, bytes)
+        if self.model.uses_quic() {
+            self.handoff.output_datagram(bytes)
+        } else {
+            self.output_datagram_payload(result.request, bytes)
+        }
     }
 
     fn output_resource_result(&self, result: wire::ControlResult) -> bool {
@@ -469,7 +471,7 @@ impl StateProtocolHandler {
         // One bounded wire batch per quantum, without making essential facts wait for input space.
         if self.commands.len() < PREPARATION_BUDGET {
             if let Some(bytes) = self.handoff.datagram()
-                && self.datagram_resources.is_some()
+                && (self.datagram_resources.is_some() || self.model.uses_quic())
             {
                 wake |= self.receive_datagram(&bytes, unix_now)?;
             }
@@ -544,8 +546,7 @@ impl StateProtocolHandler {
                 || self.model.preparation_pending(unix_now)
                 || self.model.lookup_refresh_pending()
                 || self.model.selector_scan_pending(unix_now)
-                || self.model.logical_retirement_pending()
-                || self.model.catalog.pending() && self.model.needs_poll())
+                || self.model.logical_retirement_pending())
             && !self.handoff.schedule()
         {
             return Err(OutputError::Capacity.into());

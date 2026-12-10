@@ -104,6 +104,7 @@ pub enum LiteEffect {
     Authorization {
         generation: Generation,
         revision: Option<NonZeroU64>,
+        disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
     },
     /// Run the existing Lite resource projection at this reconciliation boundary.
     Reconcile { generation: Generation },

@@ -5,7 +5,7 @@ use crate::ffi::{
 };
 use crate::tests::{
     RunReconciliation,
-    native_connection::{self, connected, observe},
+    native_connection::{self, connected, observe, observe_catalog_frame},
 };
 use crate::{ResourceCommand, ResourceResult, TopicMode, TrackSelector, TrackSpec};
 use pulsebeam_proto::state::{self, codec};
@@ -236,11 +236,12 @@ fn rejected_first_data_subscription_is_not_an_execution_failure() {
 
 #[test]
 fn closing_live_catalog_preserves_independently_owned_subscription() {
-    let (mut agent, generation, channel, owner, _) = receiver(true);
+    let (mut agent, generation, _, owner, _) = receiver(true);
     let before = agent.data_subscription_state(owner).unwrap();
     assert_eq!(before.admission, Admission::Admitted);
     assert_eq!(before.execution, Execution::Installed);
     let topics = agent.snapshot().topics.clone();
+    let catalog = agent.enable_shared_catalog(generation);
     let replay = std::env::var_os("PULSEBEAM_CATALOG_REPLAY_DIR").map(std::path::PathBuf::from);
     let room = if replay.is_some() {
         "catalog-source"
@@ -250,38 +251,24 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
     let watch = agent
         .catalog_watch(room.into(), Default::default())
         .unwrap();
-    let opened = native_connection::drain_batches(&mut agent, generation, channel);
-    assert!(opened.iter().all(|batch| batch.records.is_empty()));
-    let commands: Vec<_> = opened
-        .iter()
-        .flat_map(|batch| batch.catalog_records.iter().cloned())
-        .collect();
-    let [
-        state::CatalogClientRecord {
-            command: Some(state::catalog_client_record::Command::Open(request)),
-        },
-    ] = commands.as_slice()
-    else {
-        panic!("one catalog open, got {commands:?}");
+    let requests = native_connection::catalog_requests(&mut agent, generation, catalog);
+    let [request] = requests.as_slice() else {
+        panic!("one catalog request, got {requests:?}");
     };
     assert_eq!(request.room, room);
     let late = if let Some(dir) = &replay {
-        let [open] = opened.as_slice() else {
-            panic!("expected one open frame")
-        };
-        let open = codec::encode_client(open).unwrap();
+        let open =
+            state::datagram::encode_catalog_request(request, state::datagram::MAX_CONTROL_BYTES)
+                .unwrap();
         let path = dir.join("open.frame");
         if !path.exists() {
             std::fs::write(path, open).unwrap();
             return;
         }
         assert_eq!(std::fs::read(path).unwrap(), open);
-        Some(replay_catalog_watch(
-            &mut agent, generation, channel, watch, dir,
-        ))
+        replay_catalog_watch(&mut agent, generation, catalog, watch, dir)
     } else {
-        native_connection::catalog_page(&mut agent, generation, channel, request.watch_id, room);
-        None
+        native_connection::catalog_page(&mut agent, generation, catalog, request)
     };
     assert_eq!(
         agent.catalog_watch_state(watch).unwrap().status,
@@ -291,22 +278,12 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
     let final_state = agent.close_catalog_watch(watch).unwrap();
     assert_eq!(final_state.status, crate::ffi::WatchStatus::Closed);
     assert!(final_state.page.is_none());
-    if let Some(payload) = late {
-        observe_catalog_frame(&mut agent, generation, channel, payload);
-        assert!(
-            agent.catalog_watch_state(watch).is_none(),
-            "late page reopened a released watch"
-        );
-    }
-    let closed = native_connection::drain_batches(&mut agent, generation, channel);
-    assert!(closed.iter().all(|batch| batch.records.is_empty()));
-    let commands: Vec<_> = closed
-        .into_iter()
-        .flat_map(|batch| batch.catalog_records)
-        .collect();
-    assert!(matches!(commands.as_slice(), [state::CatalogClientRecord {
-        command: Some(state::catalog_client_record::Command::Close(close)),
-    }] if close.watch_id == request.watch_id));
+    observe_catalog_frame(&mut agent, generation, catalog, &late);
+    assert!(
+        agent.catalog_watch_state(watch).is_none(),
+        "late page reopened a released watch"
+    );
+    assert!(native_connection::catalog_requests(&mut agent, generation, catalog).is_empty());
     assert_eq!(agent.data_subscription_state(owner).unwrap(), before);
     assert_eq!(agent.snapshot().topics, topics);
     assert_eq!(agent.snapshot().generation, Some(generation));
@@ -314,22 +291,6 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
         agent.snapshot().connection,
         crate::ConnectionState::Connected
     );
-}
-
-fn observe_catalog_frame(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-    payload: Vec<u8>,
-) {
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel,
-            binary: true,
-            payload,
-        }))
-        .unwrap();
 }
 
 fn replay_catalog_watch(
@@ -363,17 +324,39 @@ fn replay_catalog_watch(
     {
         match action {
             "init" | "initial_page_1" | "publish_first" | "lose_wake" | "coalesce_wake"
-            | "periodic_requery" | "query_page_1" => {}
+            | "query_page_1" => {}
+            "periodic_requery" => {
+                assert!(native_connection::catalog_requests(agent, generation, channel).is_empty());
+                let (timer, deadline) = agent.data_expiry.expect("periodic catalog recheck");
+                assert_eq!(
+                    deadline - agent.data_now,
+                    std::time::Duration::from_secs(15)
+                );
+                agent
+                    .handle(HostEvent::Timer(crate::TimerEvent::Fired { timer }))
+                    .unwrap();
+                let requests = native_connection::catalog_requests(agent, generation, channel);
+                let [request] = requests.as_slice() else {
+                    panic!("one periodic reread")
+                };
+                let page = state::datagram::decode_catalog_result(
+                    &read("query_page_2.frame"),
+                    state::datagram::MAX_CONTROL_BYTES,
+                )
+                .unwrap();
+                assert_eq!((request.query, request.request), (page.query, page.request));
+                assert!(request.cursor.is_empty());
+            }
             "initial_page_2" | "query_page_2" => {
                 let payload = read(&format!("{action}.frame"));
                 if action == "query_page_2" {
                     let wrong_generation = agent.ids.generation();
                     assert_ne!(wrong_generation, generation);
-                    observe_catalog_frame(agent, wrong_generation, channel, payload.clone());
+                    observe_catalog_frame(agent, wrong_generation, channel, &payload);
                     assert_eq!(agent.catalog_watch_state(watch).unwrap(), visible);
                     recovered = Some(payload.clone());
                 }
-                observe_catalog_frame(agent, generation, channel, payload);
+                observe_catalog_frame(agent, generation, channel, &payload);
                 let state = agent.catalog_watch_state(watch).unwrap();
                 assert_eq!(state.status, WatchStatus::Live);
                 assert_eq!(state.room, "catalog-source");
@@ -397,7 +380,12 @@ fn replay_catalog_watch(
                     assert_eq!(source.track_id, "events");
                     assert_eq!(source.kind, CatalogPublicationKind::Audio);
                     // A delayed old snapshot in this scope must not replace the current cut.
-                    observe_catalog_frame(agent, generation, channel, read("initial_page_2.frame"));
+                    observe_catalog_frame(
+                        agent,
+                        generation,
+                        channel,
+                        &read("initial_page_2.frame"),
+                    );
                     assert_eq!(agent.catalog_watch_state(watch).unwrap(), state);
                     fs::write(
                         dir.join("client-cut.txt"),

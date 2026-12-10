@@ -29,6 +29,7 @@ test-utils = []
 
 [dependencies]
 arrayvec = "0.7.6"
+pulsebeam-auth = { version = "0.1.0", path = "../pulsebeam-auth" }
 thiserror = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -37,7 +38,6 @@ futures = { version = "0.3", optional = true }
 http = { version = "^1" }
 data-encoding = "2.11.1"
 ed25519-dalek = "2.2.0"
-pulsebeam-auth = { version = "0.1.0", path = "../pulsebeam-auth" }
 serde.workspace = true
 serde_json = "1.0.150"
 sha3 = "0.12.0"

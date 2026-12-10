@@ -18,7 +18,6 @@ pub enum ValidationError {
     Format,
     Failure,
     Capability,
-    Catalog,
 }
 
 type Result<T = ()> = core::result::Result<T, ValidationError>;
@@ -42,13 +41,7 @@ pub(super) fn validate_client_batch_for(
     batch: &ClientStateBatch,
     profile: BindingProfile,
 ) -> Result {
-    if batch
-        .records
-        .len()
-        .saturating_add(batch.catalog_records.len())
-        > codec::MAX_RECORDS
-        || batch.records.is_empty() && batch.catalog_records.is_empty()
-    {
+    if batch.records.len() > codec::MAX_RECORDS || batch.records.is_empty() {
         return Err(ValidationError::Batch);
     }
     let mut previous = 0;
@@ -79,21 +72,6 @@ pub(super) fn validate_client_batch_for(
         // Invalid configuration gets a scoped evaluation rejection, not a
         // malformed-envelope failure.
     }
-    for record in &batch.catalog_records {
-        match record.command.as_ref() {
-            Some(catalog_client_record::Command::Open(request)) => {
-                crate::catalog::validate_request(
-                    request.watch_id,
-                    &request.room,
-                    request.participant_limit,
-                    &request.cursor,
-                )
-                .map_err(|_| ValidationError::Catalog)?;
-            }
-            Some(catalog_client_record::Command::Close(close)) if close.watch_id != 0 => {}
-            _ => return Err(ValidationError::Catalog),
-        }
-    }
     Ok(())
 }
 
@@ -105,12 +83,8 @@ pub(super) fn validate_server_batch_for(
     batch: &ServerStateBatch,
     profile: BindingProfile,
 ) -> Result {
-    if batch
-        .records
-        .len()
-        .saturating_add(batch.catalog_records.len())
-        > codec::MAX_RECORDS
-        || batch.records.is_empty() && batch.catalog_records.is_empty() && !batch.initial_complete
+    if batch.records.len() > codec::MAX_RECORDS
+        || batch.records.is_empty() && !batch.initial_complete
     {
         return Err(ValidationError::Batch);
     }
@@ -126,19 +100,6 @@ pub(super) fn validate_server_batch_for(
             .as_ref()
             .ok_or(ValidationError::Confirmed)?;
         validate_confirmed(key, confirmed, profile)?;
-    }
-    for record in &batch.catalog_records {
-        match record.response.as_ref() {
-            Some(catalog_server_record::Response::Page(page)) => {
-                crate::catalog::validate_page_record(page).map_err(|_| ValidationError::Catalog)?;
-            }
-            Some(catalog_server_record::Response::Error(error))
-                if error.watch_id != 0 && error.failure.is_some() =>
-            {
-                validate_failure(error.failure.as_ref().ok_or(ValidationError::Catalog)?)?;
-            }
-            _ => return Err(ValidationError::Catalog),
-        }
     }
     Ok(())
 }

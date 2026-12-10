@@ -308,6 +308,20 @@ impl GrantSet {
         (!grants.is_empty()).then_some(SubscribeScope(GrantSet(grants)))
     }
 
+    /// Project only the predicates that authorize disclosure of catalog rows.
+    pub fn discover_scope(&self) -> DiscoverScope {
+        DiscoverScope(GrantSet(
+            self.0
+                .iter()
+                .filter(|grant| grant.allow.contains(&Action::Discover))
+                .map(|grant| Grant {
+                    allow: vec![Action::Discover],
+                    ..grant.clone()
+                })
+                .collect(),
+        ))
+    }
+
     /// Preflight a catalog scope without authorizing any participant or track.
     pub fn may_discover(&self, room: &str) -> bool {
         valid_scope(room)
@@ -487,6 +501,48 @@ fn compatible<T: PartialEq>(requested: Option<T>, granted: Option<T>) -> bool {
     match (requested, granted) {
         (Some(requested), Some(granted)) => requested == granted,
         _ => true,
+    }
+}
+
+/// Discover predicates conveyed by an authenticated server. This value is not a credential.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct DiscoverScope(GrantSet);
+
+impl DiscoverScope {
+    pub fn allows_presence(&self, room: &str, participant: &str) -> bool {
+        self.0
+            .allows(Action::Discover, room, Some(participant), None, None)
+    }
+
+    pub fn allows_track(
+        &self,
+        room: &str,
+        participant: &str,
+        kind: TrackKind,
+        label: &str,
+    ) -> bool {
+        self.0.allows(
+            Action::Discover,
+            room,
+            Some(participant),
+            Some(kind),
+            Some(label),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for DiscoverScope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let grants = GrantSet::deserialize(deserializer)?;
+        if grants
+            .0
+            .iter()
+            .any(|grant| grant.allow != [Action::Discover])
+        {
+            return Err(de::Error::custom("expected Discover-only grants"));
+        }
+        Ok(Self(grants))
     }
 }
 

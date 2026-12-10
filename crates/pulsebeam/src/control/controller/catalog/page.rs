@@ -1,4 +1,5 @@
 use super::*;
+use pulsebeam_proto::prelude::Message;
 use wire::{
     control_catalog_page::{Complete, Progress},
     control_catalog_record::Value,
@@ -14,8 +15,8 @@ pub(super) struct Query {
     pub(super) row_offset: usize,
     work_left: usize,
     advanced: bool,
-    reply: Option<(Instant, Outcome)>,
-    resend: bool,
+    pub(super) resume: Option<cursor::Resume>,
+    finished: bool,
 }
 
 pub(super) enum Scan {
@@ -25,44 +26,8 @@ pub(super) enum Scan {
 }
 
 impl Query {
-    pub(super) fn expired(&self, now: Instant) -> bool {
-        self.reply
-            .as_ref()
-            .is_some_and(|(sent, _)| now.duration_since(*sent) >= CURSOR_LIFETIME)
-    }
-
-    pub(super) fn idle(&self) -> bool {
-        self.reply.is_some() && !self.resend
-    }
-
-    fn can_continue(&self, request: &wire::ControlCatalogRequest) -> bool {
-        self.request.room == request.room
-            && matches!(&self.reply, Some((_, Outcome::Page(page)))
-                if matches!(&page.progress, Some(Progress::NextCursor(cursor)) if *cursor == request.cursor))
-    }
-
-    pub(super) fn replay(
-        &mut self,
-        controller: &ControllerActor,
-        now: Instant,
-        local: &owner::RoomQuery<'_>,
-        cut: Option<&CatalogCut>,
-        fresh_until: Option<Instant>,
-    ) -> Option<Outcome> {
-        let (_, reply) = self.reply.as_mut()?;
-        let scope = local.scope();
-        if matches!(reply, Outcome::Page(_))
-            && !cut.is_some_and(|cut| {
-                cut.authorization == scope.authorization
-                    && cut.coverage.local == local.revision()
-                    && fresh_until.is_none_or(|until| now < until)
-                    && declarations_match(controller, cut, scope.room, now)
-            })
-        {
-            *reply = failure(wire::FailureCode::ResourceGone);
-        }
-        self.resend = false;
-        Some(reply.clone())
+    pub(super) fn finished(&self) -> bool {
+        self.finished
     }
 
     pub(super) fn scan(
@@ -96,8 +61,8 @@ impl Query {
                 let rows = std::iter::once(Value::Participant(participant))
                     .chain(entry.tracks.into_iter().map(Value::Track));
                 for (index, value) in rows.enumerate().skip(offset) {
-                    if !push_row(&self.request, view_revision, &mut build.lite_rows, value)? {
-                        if build.lite_rows.is_empty() {
+                    if !push_row(&self.request, view_revision, &mut build.rows, value)? {
+                        if build.rows.is_empty() {
                             return Err(wire::FailureCode::CapacityExceeded);
                         }
                         // A continuation may resume within a participant, never within a row.
@@ -161,7 +126,7 @@ fn push_row(
             room: request.room.clone(),
             view_revision,
             records: std::mem::take(records),
-            progress: Some(Progress::NextCursor(vec![0; size_of::<Token>()])),
+            progress: Some(Progress::NextCursor(vec![0; cursor::MAX_BYTES])),
         }),
     );
     let fits = result.encoded_len() <= MAX_CONTROL_BYTES;
@@ -197,30 +162,11 @@ pub(super) fn send(
 ) {
     let result = response(request, outcome);
     if let Some(native) = controller.native_connections.get(&connection)
-        && native.handler.output_lite_catalog(&result)
+        && native.handler.output_catalog_page(&result)
         && native.handler.handoff.wake_endpoint()
     {
         controller.wake_native_endpoint(connection);
     }
-}
-
-pub(super) fn settle(
-    controller: &mut ControllerActor,
-    key: WatchKey,
-    watch: &mut Watch,
-    outcome: Outcome,
-    now: Instant,
-) {
-    let Some(lite) = &mut watch.lite else {
-        return;
-    };
-    lite.reply = Some((now, outcome.clone()));
-    lite.resend = false;
-    watch.build = None;
-    watch.interest = None;
-    watch.remote = None;
-    watch.prior = None;
-    send(controller, key.0, &lite.request, outcome);
 }
 
 impl CatalogRuntime {
@@ -231,57 +177,31 @@ impl CatalogRuntime {
         request: &wire::ControlCatalogRequest,
     ) -> Result<(), wire::FailureCode> {
         let key = (connection, request.request);
-        if let Some(watch) = self.watches.get_mut(&key) {
-            let lite = watch
-                .lite
-                .as_mut()
-                .filter(|lite| &lite.request == request)
-                .ok_or(wire::FailureCode::InvalidConfiguration)?;
-            lite.resend = lite.reply.is_some();
-        } else {
-            let slots = self.watches.range((connection, 0)..=(connection, u64::MAX));
-            let prior = slots.clone().find_map(|(key, watch)| {
-                let lite = watch
-                    .lite
-                    .as_ref()
-                    .filter(|lite| lite.request.query == request.query)?;
-                Some((*key, lite))
-            });
-            if let Some((key, prior)) = prior {
-                if !prior.can_continue(request) {
-                    return Err(wire::FailureCode::ResourceGone);
-                }
-                // Keep only the retry state for the one current page in a query.
-                self.watches.remove(&key);
-            } else if slots.clone().count() >= QUERY_SLOTS {
-                let evict = slots
-                    .filter_map(|(key, watch)| {
-                        let (at, _) = watch.lite.as_ref()?.reply.as_ref()?;
-                        Some((*at, *key))
-                    })
-                    .min()
-                    .ok_or(wire::FailureCode::CapacityExceeded)?
-                    .1;
-                self.watches.remove(&evict);
+        if let Some(watch) = self.watches.get(&key) {
+            if &watch.page.request != request {
+                return Err(wire::FailureCode::InvalidConfiguration);
             }
-            let mut watch = Watch::new(
+        } else {
+            if self
+                .watches
+                .range((connection, 0)..=(connection, u64::MAX))
+                .count()
+                >= QUERY_SLOTS
+            {
+                return Err(wire::FailureCode::CapacityExceeded);
+            }
+            let watch = Watch::new(
                 participant,
-                wire::CatalogPageRequest {
-                    watch_id: request.request,
-                    room: request.room.clone(),
-                    participant_limit: 0,
-                    cursor: request.cursor.clone(),
+                Query {
+                    request: request.clone(),
+                    started: Instant::now(),
+                    row_offset: 0,
+                    work_left: CANDIDATE_WORK,
+                    advanced: false,
+                    resume: None,
+                    finished: false,
                 },
             );
-            watch.lite = Some(Query {
-                request: request.clone(),
-                started: Instant::now(),
-                row_offset: 0,
-                work_left: CANDIDATE_WORK,
-                advanced: false,
-                reply: None,
-                resend: false,
-            });
             self.watches.insert(key, watch);
         }
         self.active = true;
@@ -289,7 +209,7 @@ impl CatalogRuntime {
         Ok(())
     }
 
-    pub(super) fn finish_lite(
+    pub(super) fn finish_page(
         &mut self,
         controller: &mut ControllerActor,
         key: WatchKey,
@@ -306,10 +226,15 @@ impl CatalogRuntime {
                 .cut
                 .clone()
                 .ok_or(wire::FailureCode::InternalFailure)?;
-            let token =
-                self.cursors
-                    .issue(scope, cut, position, now, &mut controller.ownership_entropy)?;
-            Progress::NextCursor(token.to_vec())
+            if self.page_cursors.is_none() {
+                self.page_cursors =
+                    Some(cursor::Codec::new(now, &mut controller.ownership_entropy)?);
+            }
+            let cursors = self
+                .page_cursors
+                .as_mut()
+                .ok_or(wire::FailureCode::InternalFailure)?;
+            Progress::NextCursor(cursors.issue(&scope, &cut, &position, now)?)
         } else {
             Progress::Complete(Complete {})
         };
@@ -318,13 +243,14 @@ impl CatalogRuntime {
             .take()
             .ok_or(wire::FailureCode::InternalFailure)?;
         let outcome = Outcome::Page(wire::ControlCatalogPage {
-            room: watch.request.room.clone(),
+            room: watch.page.request.room.clone(),
             view_revision: watch.revision,
-            records: build.lite_rows,
+            records: build.rows,
             progress: Some(progress),
         });
         self.regional.remove(&key);
-        settle(controller, key, watch, outcome, now);
+        watch.page.finished = true;
+        send(controller, key.0, &watch.page.request, outcome);
         Ok(())
     }
 }

@@ -11,9 +11,9 @@ has to check that the pages belong together.
 
 | Model boundary | Labels and projection |
 | --- | --- |
-| Server cut and page output (`control/native/session/catalog.rs`) | `initial_page_1` stages page 1 of empty revision 1. `publish_first` creates revision 2 between pages. `initial_page_2` finishes the original cut, not the latest server revision. `query_page_1` and `query_page_2` carry the fresh cut. |
+| Model cut and page output | `initial_page_1` stages page 1 of empty revision 1. `publish_first` creates revision 2 between pages. `initial_page_2` finishes the original cut, not the latest server revision. `query_page_1` and `query_page_2` carry the fresh cut. |
 | Application notification and retry | `lose_wake` drops the one pending notification; `coalesce_wake` absorbs it into the in-flight initial read. `deliver_wake` can request a fresh read. `periodic_requery` starts a read independently of the wake and is not a page or a commit. |
-| Client assembly (`agents/pulsebeam-agent-core/src/catalog.rs`) | `offer_mixed_revision`, `offer_partial_cut`, `offer_stale_generation` and `offer_stale_revision` exercise the input to replacement. A rejected candidate leaves both the visible view and pending read unchanged. Only a coherent, complete, non-regressing current-generation pair replaces `Live`. |
+| Model client assembly | `offer_mixed_revision`, `offer_partial_cut`, `offer_stale_generation` and `offer_stale_revision` exercise the input to replacement. A rejected candidate leaves both the visible view and pending read unchanged. Only a coherent, complete, non-regressing current-generation pair replaces `Live`. |
 | Scope invalidation and recovery | `overflow`, `disconnect`, `lose_coverage` and `revoke` clear both `Live` and staging and fence old pages with a new logical generation. `reconnect` and `restore_coverage` mean permission and complete coverage are available again and a fresh read can start. Overflow represents discard and reopen while still permitted. |
 
 A generation stands for a logical watch lifetime in the current connection and
@@ -51,15 +51,14 @@ original empty cut with the publisher still absent from the client view.
 ```
 
 The contract extracts the same qualified TLC witness and feeds its action IDs
-into the existing controller and native-agent witnesses. It sends the agent's
-Open to the controller through the Native state codec and delivers the real
-server frames to the agent's control-channel handler. Each small production cut
-fits in one frame: model page 1 maps to staging that frame and page 2 to
-committing it. The first publication is installed between initial staging and
-commit. The original empty revision stays visible until the periodic reread
+into the existing controller and native-agent witnesses. It sends the agent's first-page request to the controller and delivers the
+server's catalog result through the agent's Web control-channel handler. Each
+small cut fits in one datagram: model page 1 maps to staging that result and
+page 2 to delivering it. The first publication is installed between staging and
+delivery. The server does not push a replacement. The agent's periodic reread
 commits the exact publication ID from the current server cut at a newer
-revision. Separate owner checks cover fragmented replacements and coverage,
-which this small scoped replay does not model as a distributed run.
+revision. Separate owner checks cover continuations and authorized coverage,
+which this small replay does not exercise over a distributed transport.
 
 Use `catalog_watch_replay.json` and `proof_receipt.json` from the test outputs
 as the missed-change input for regional fault discovery. The replay JSON

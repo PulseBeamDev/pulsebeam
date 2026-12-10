@@ -462,7 +462,7 @@ fn web_publication_keeps_exact_binding_and_fences_delayed_ready() {
     );
     let request = first.intent.unwrap();
     assert!(datagram::is_web_resource_key(request.resource));
-    let retry_at = client.web_deadline().unwrap();
+    let retry_at = client.control_deadline().unwrap();
     assert!(client.poll_web(Duration::from_millis(1)).unwrap().is_none());
     assert_eq!(poll(&mut client, retry_at).intent, Some(request.clone()));
     let live = |activity| {

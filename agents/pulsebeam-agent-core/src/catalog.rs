@@ -1,32 +1,28 @@
+use crate::lite_control::{CatalogProblem, CatalogSnapshot, LiteControl};
 use crate::{
-    Generation, TrackOwner,
+    TrackOwner,
     ffi::{
         CatalogPage, CatalogParticipantInfo, CatalogPublicationInfo, CatalogPublicationKind,
         ErrorCode, ErrorInfo, WatchConfig, WatchState, WatchStatus,
     },
 };
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use pulsebeam_proto::{
-    catalog::{self, CatalogAssembler},
-    state as wire,
-};
+use core::time::Duration;
+use pulsebeam_core::{disclosure::CatalogDisclosure, grants::TrackKind};
+use pulsebeam_proto::{catalog, state as wire};
 
 const MAX_WATCHES: usize = 8;
 
 struct Watch {
     state: WatchState,
-    wire: Option<u64>,
-    assembler: Option<CatalogAssembler>,
-    assembling_revision: u64,
-    committed_revision: u64,
+    hidden: Option<WatchState>,
 }
 
 #[derive(Default)]
 pub(crate) struct Catalogs {
     watches: BTreeMap<TrackOwner, Watch>,
-    generation: Option<Generation>,
-    next_id: u64,
-    pending: BTreeMap<u64, wire::CatalogClientRecord>,
+    disclosure: Option<CatalogDisclosure>,
+    web_epoch: u64,
 }
 
 impl Catalogs {
@@ -36,7 +32,7 @@ impl Catalogs {
         room: String,
         config: WatchConfig,
     ) -> Result<WatchState, ErrorInfo> {
-        let limit = catalog::validate_request(1, &room, config.limit, &config.cursor)
+        let limit = catalog::validate_request(&room, config.limit, &config.cursor)
             .map_err(|_| ErrorInfo::new(ErrorCode::InvalidArgument, "invalid catalog scope"))?;
         if room.contains('*') {
             return Err(ErrorInfo::new(
@@ -69,10 +65,7 @@ impl Catalogs {
             owner,
             Watch {
                 state: state.clone(),
-                wire: None,
-                assembler: None,
-                assembling_revision: 0,
-                committed_revision: 0,
+                hidden: None,
             },
         );
         Ok(state)
@@ -84,242 +77,303 @@ impl Catalogs {
 
     pub(crate) fn close(&mut self, owner: TrackOwner) -> Option<WatchState> {
         let mut watch = self.watches.remove(&owner)?;
-        if let Some(id) = watch.wire {
-            let unsent = self.pending.remove(&id).is_some_and(|record| {
-                matches!(
-                    record.command,
-                    Some(wire::catalog_client_record::Command::Open(_))
-                )
-            });
-            if !unsent {
-                self.pending.insert(
-                    id,
-                    wire::CatalogClientRecord {
-                        command: Some(wire::catalog_client_record::Command::Close(
-                            wire::CatalogWatchClose { watch_id: id },
-                        )),
-                    },
-                );
-            }
-        }
         watch.state.close();
         watch.state.observation_revision = watch.state.observation_revision.saturating_add(1);
         Some(watch.state)
     }
 
-    pub(crate) fn disconnect(&mut self) {
-        self.generation = None;
-        self.pending.clear();
-        for watch in self.watches.values_mut() {
-            if matches!(watch.state.status, WatchStatus::Live | WatchStatus::Partial) {
+    pub(crate) fn disconnect(&mut self) -> Vec<TrackOwner> {
+        self.web_epoch = self.web_epoch.saturating_add(1);
+        let mut hidden = Vec::new();
+        for (&owner, watch) in &mut self.watches {
+            if watch.state.page.is_some() {
                 watch.state.observation_revision =
                     watch.state.observation_revision.saturating_add(1);
                 watch.state.status = WatchStatus::Stale;
+                hidden.push(owner);
+                if self.disclosure.is_some() {
+                    watch.hidden = Some(watch.state.clone());
+                }
             }
             watch.state.page = None;
-            watch.wire = None;
-            watch.assembler = None;
-            watch.assembling_revision = 0;
-            watch.committed_revision = 0;
         }
+        hidden
     }
 
-    pub(crate) fn reconcile(
+    pub(crate) fn disclose_web(
         &mut self,
-        generation: Generation,
-        state: &mut crate::native_state::NativeState,
-    ) -> Result<(), crate::SignalingError> {
-        if self.generation != Some(generation) {
-            self.disconnect();
-            self.generation = Some(generation);
-            self.next_id = 0;
-        }
-        for watch in self
-            .watches
-            .values_mut()
-            .filter(|watch| watch.wire.is_none())
-        {
-            self.next_id = self
-                .next_id
-                .checked_add(1)
-                .ok_or(crate::SignalingError::Encode)?;
-            let id = self.next_id;
-            watch.wire = Some(id);
-            self.pending.insert(
-                id,
-                wire::CatalogClientRecord {
-                    command: Some(wire::catalog_client_record::Command::Open(
-                        wire::CatalogPageRequest {
-                            watch_id: id,
-                            room: watch.state.room.clone(),
-                            participant_limit: watch.state.limit,
-                            cursor: watch.state.cursor.clone(),
-                        },
-                    )),
-                },
-            );
-        }
-        while let Some((_, record)) = self.pending.pop_first() {
-            state.queue_catalog(record)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn apply(
-        &mut self,
-        record: wire::CatalogServerRecord,
-    ) -> Option<(TrackOwner, WatchState)> {
-        let id = match record.response.as_ref()? {
-            wire::catalog_server_record::Response::Page(page) => page.watch_id,
-            wire::catalog_server_record::Response::Error(error) => error.watch_id,
-        };
-        let owner = *self
-            .watches
-            .iter()
-            .find(|(_, watch)| watch.wire == Some(id))?
-            .0;
-        let watch = self.watches.get_mut(&owner)?;
-        let mut status = WatchStatus::Failed;
-        let failure = match record.response? {
-            wire::catalog_server_record::Response::Error(error) => error
-                .failure
-                .as_ref()
-                .map(|failure| {
-                    let code = match failure.code() {
-                        wire::FailureCode::InvalidConfiguration => ErrorCode::InvalidArgument,
-                        wire::FailureCode::PermissionDenied => ErrorCode::PermissionDenied,
-                        wire::FailureCode::Incompatible | wire::FailureCode::Unsupported => {
-                            ErrorCode::Unsupported
-                        }
-                        wire::FailureCode::CapacityExceeded => {
-                            status = WatchStatus::ResetRequired;
-                            ErrorCode::CapacityExceeded
-                        }
-                        wire::FailureCode::ResourceGone => {
-                            status = WatchStatus::ResetRequired;
-                            ErrorCode::Closed
-                        }
-                        _ => ErrorCode::Internal,
-                    };
-                    ErrorInfo::new(code, "Catalog watch failed")
-                })
-                .unwrap_or_else(|| ErrorInfo::new(ErrorCode::Internal, "invalid catalog failure")),
-            wire::catalog_server_record::Response::Page(page) => {
-                if page.revision <= watch.committed_revision
-                    || page.revision < watch.assembling_revision
-                {
-                    return None;
-                }
-                let before = watch.state.observation_revision;
-                match Self::assemble(watch, page) {
-                    Ok(()) => {
-                        return (watch.state.observation_revision != before)
-                            .then(|| (owner, watch.state.clone()));
-                    }
-                    Err(error) => {
-                        status = WatchStatus::ResetRequired;
-                        error
-                    }
-                }
+        current: Option<CatalogDisclosure>,
+    ) -> Vec<(TrackOwner, WatchState)> {
+        let retained_scope = self
+            .disclosure
+            .as_ref()
+            .zip(current.as_ref())
+            .filter(|(previous, current)| previous.same_partition(current))
+            .map(|(_, current)| &current.scope);
+        let mut changed = Vec::new();
+        for (&owner, watch) in &mut self.watches {
+            let cached = watch.hidden.take();
+            if matches!(watch.state.status, WatchStatus::Live | WatchStatus::Partial) {
+                continue;
             }
-        };
-        let mut watch = self.watches.remove(&owner)?;
-        self.pending.insert(
-            id,
-            wire::CatalogClientRecord {
-                command: Some(wire::catalog_client_record::Command::Close(
-                    wire::CatalogWatchClose { watch_id: id },
-                )),
-            },
-        );
-        watch.state.page = None;
-        watch.state.status = status;
-        watch.state.error = Some(failure);
-        watch.state.observation_revision = watch.state.observation_revision.saturating_add(1);
-        Some((owner, watch.state))
-    }
-
-    fn assemble(watch: &mut Watch, page: wire::CatalogPageRecord) -> Result<(), ErrorInfo> {
-        let invalid = || ErrorInfo::new(ErrorCode::Internal, "invalid catalog page");
-        if page.revision > watch.assembling_revision {
-            watch.assembler = Some(
-                CatalogAssembler::new(page.watch_id, watch.state.room.clone(), page.revision)
-                    .map_err(|_| invalid())?,
-            );
-            watch.assembling_revision = page.revision;
-        }
-        let assembler = watch.assembler.as_mut().ok_or_else(invalid)?;
-        assembler.push_record(page).map_err(|_| invalid())?;
-        let Some(page) = assembler.finish_page().map_err(|_| invalid())? else {
-            return Ok(());
-        };
-        if page.entries.len() > usize::try_from(watch.state.limit).map_err(|_| invalid())? {
-            return Err(invalid());
-        }
-        let participants = page
-            .entries
-            .into_iter()
-            .map(|entry| {
-                let participant = entry.participant.ok_or_else(invalid)?;
-                let publications = entry
-                    .tracks
-                    .into_iter()
-                    .map(|track| {
-                        let effective_format = crate::ffi::EffectiveMediaFormat::from_track(&track);
-                        let kind = match track.kind.ok_or_else(invalid)? {
-                            wire::track::Kind::Audio(_) => CatalogPublicationKind::Audio,
-                            wire::track::Kind::Video(_) => CatalogPublicationKind::Video,
-                            wire::track::Kind::Data(data) => CatalogPublicationKind::Data {
-                                delivery: match wire::DataDelivery::try_from(data.delivery)
-                                    .map_err(|_| invalid())?
-                                {
-                                    wire::DataDelivery::Latest => crate::ffi::TopicMode::Latest,
-                                    wire::DataDelivery::Lossy => crate::ffi::TopicMode::Lossy,
-                                    wire::DataDelivery::Ordered => crate::ffi::TopicMode::Ordered,
-                                    _ => return Err(invalid()),
-                                },
-                            },
+            let Some((scope, page)) = retained_scope.zip(cached.and_then(|cached| cached.page))
+            else {
+                continue;
+            };
+            let room = &watch.state.room;
+            let participants: Vec<_> = page
+                .participants
+                .iter()
+                .filter_map(|participant| {
+                    let mut participant = participant.clone();
+                    participant.publications.retain(|publication| {
+                        let kind = match publication.kind {
+                            CatalogPublicationKind::Audio => TrackKind::Audio,
+                            CatalogPublicationKind::Video => TrackKind::Video,
+                            CatalogPublicationKind::Data { .. } => TrackKind::Data,
                         };
-                        Ok(CatalogPublicationInfo {
-                            id: track.publication_id,
-                            track_id: track.track_id,
-                            kind,
-                            effective_format,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, ErrorInfo>>()?;
-                Ok(CatalogParticipantInfo {
-                    id: participant.participant_id,
-                    publications,
+                        scope.allows_track(room, &participant.id, kind, &publication.track_id)
+                    });
+                    (!participant.publications.is_empty()
+                        || scope.allows_presence(room, &participant.id))
+                    .then_some(participant)
                 })
-            })
-            .collect::<Result<Vec<_>, ErrorInfo>>()?;
-        watch.committed_revision = page.revision;
-        watch.assembler = None;
-        watch.state.status = if page.partial {
-            WatchStatus::Partial
-        } else {
-            WatchStatus::Live
-        };
-        watch.state.page = Some(
-            CatalogPage {
-                revision: page.revision,
-                participants,
-                has_more: page.has_more,
-                next_cursor: page.next_cursor,
-                cursor_expires_at_unix_seconds: page.cursor_expires_at_unix_seconds,
+                .collect();
+            if participants.is_empty() {
+                continue;
             }
-            .shared(),
-        );
-        watch.state.observation_revision = watch
-            .state
-            .observation_revision
-            .checked_add(1)
-            .ok_or_else(|| {
-                ErrorInfo::new(ErrorCode::CapacityExceeded, "catalog revision exhausted")
-            })?;
+            watch.state.page = Some(
+                CatalogPage {
+                    revision: page.revision,
+                    participants,
+                    has_more: false,
+                    next_cursor: Vec::new(),
+                    cursor_expires_at_unix_seconds: 0,
+                }
+                .shared(),
+            );
+            watch.state.status = WatchStatus::Stale;
+            watch.state.observation_revision = watch.state.observation_revision.saturating_add(1);
+            changed.push((owner, watch.state.clone()));
+        }
+        self.disclosure = current;
+        changed
+    }
+
+    pub(crate) fn reconcile_shared(
+        &self,
+        control: &mut LiteControl,
+        now: Duration,
+    ) -> Result<(), crate::SignalingError> {
+        control.retain_catalog(|room| self.watches.values().any(|watch| watch.state.room == room));
+        for watch in self.watches.values() {
+            control
+                .open_catalog(&watch.state.room, now)
+                .map_err(|_| crate::SignalingError::Encode)?;
+        }
         Ok(())
     }
+
+    pub(crate) fn apply_shared(
+        &mut self,
+        room: &str,
+        snapshot: CatalogSnapshot<'_>,
+        problem: Option<&CatalogProblem>,
+    ) -> Vec<(TrackOwner, WatchState)> {
+        let denied = matches!(problem, Some(CatalogProblem::Rejected(failure)) if failure.code() == wire::FailureCode::PermissionDenied);
+        let view = snapshot.collecting.or(snapshot.completed);
+        let completed = snapshot.completed.filter(|_| !snapshot.stale);
+        let completed_rows = completed.map(|view| participants(view.records.iter()));
+        let visible = if snapshot.collecting.is_some() || snapshot.stale {
+            Some(participants(
+                snapshot
+                    .completed
+                    .into_iter()
+                    .chain(snapshot.collecting)
+                    .flat_map(|view| &view.records),
+            ))
+        } else {
+            None
+        };
+        let all_rows = visible
+            .as_deref()
+            .or(completed_rows.as_deref())
+            .unwrap_or_default();
+        let epoch = self.web_epoch;
+        let mut changed = Vec::new();
+        self.watches.retain(|&owner, watch| {
+            if watch.state.room != room {
+                return true;
+            }
+            let continuation = !watch.state.cursor.is_empty();
+            let offset = if continuation {
+                completed
+                    .zip(completed_rows.as_ref())
+                    .and_then(|(view, rows)| {
+                        parse_cursor(&watch.state.cursor, room, epoch, view.view_revision)
+                            .filter(|&index| index > 0 && index < rows.len())
+                    })
+            } else {
+                Some(0)
+            };
+            let status = if denied {
+                WatchStatus::Failed
+            } else if offset.is_none() {
+                WatchStatus::ResetRequired
+            } else if continuation {
+                WatchStatus::Live
+            } else if snapshot.collecting.is_some() {
+                WatchStatus::Partial
+            } else if snapshot.stale {
+                WatchStatus::Stale
+            } else if snapshot.completed.is_some() {
+                WatchStatus::Live
+            } else {
+                WatchStatus::Loading
+            };
+            let error = match status {
+                WatchStatus::Failed => Some(ErrorInfo::new(
+                    ErrorCode::PermissionDenied,
+                    "Catalog watch failed",
+                )),
+                WatchStatus::ResetRequired => Some(ErrorInfo::new(
+                    ErrorCode::Closed,
+                    "Catalog cursor is not valid for this query",
+                )),
+                _ => None,
+            };
+            let source = if continuation {
+                completed_rows.as_deref().unwrap_or_default()
+            } else {
+                all_rows
+            };
+            let page =
+                view.filter(|_| !status.is_terminal())
+                    .zip(offset)
+                    .and_then(|(view, start)| {
+                        let view = if continuation { completed? } else { view };
+                        let end = start
+                            .saturating_add(watch.state.limit as usize)
+                            .min(source.len());
+                        let rows = source.get(start..end)?;
+                        let next_cursor = if status == WatchStatus::Live && end < source.len() {
+                            make_cursor(room, epoch, view.view_revision, end)?
+                        } else {
+                            Vec::new()
+                        };
+                        Some(
+                            CatalogPage {
+                                revision: view.view_revision,
+                                participants: rows.to_vec(),
+                                has_more: !next_cursor.is_empty(),
+                                next_cursor,
+                                cursor_expires_at_unix_seconds: 0,
+                            }
+                            .shared(),
+                        )
+                    });
+            if status == watch.state.status
+                && error == watch.state.error
+                && match (&watch.state.page, &page) {
+                    (Some(before), Some(after)) => {
+                        before.participants == after.participants
+                            && before.next_cursor == after.next_cursor
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+            {
+                return true;
+            }
+            watch.state.status = status;
+            watch.state.error = error;
+            watch.state.page = page;
+            watch.state.observation_revision = watch.state.observation_revision.saturating_add(1);
+            changed.push((owner, watch.state.clone()));
+            !status.is_terminal()
+        });
+        changed
+    }
+}
+
+fn make_cursor(room: &str, epoch: u64, revision: u64, offset: usize) -> Option<Vec<u8>> {
+    if epoch == u64::MAX {
+        return None;
+    }
+    let mut cursor = Vec::new();
+    cursor.extend_from_slice(&epoch.to_be_bytes());
+    cursor.extend_from_slice(&revision.to_be_bytes());
+    cursor.extend_from_slice(&u32::try_from(offset).ok()?.to_be_bytes());
+    cursor.extend_from_slice(room.as_bytes());
+    Some(cursor)
+}
+
+fn parse_cursor(cursor: &[u8], room: &str, epoch: u64, revision: u64) -> Option<usize> {
+    let (bound_epoch, rest) = cursor.split_first_chunk::<8>()?;
+    let (bound_revision, rest) = rest.split_first_chunk::<8>()?;
+    let (offset, bound_room) = rest.split_first_chunk::<4>()?;
+    (epoch != u64::MAX
+        && u64::from_be_bytes(*bound_epoch) == epoch
+        && u64::from_be_bytes(*bound_revision) == revision
+        && bound_room == room.as_bytes())
+    .then(|| usize::try_from(u32::from_be_bytes(*offset)).ok())
+    .flatten()
+}
+
+fn participants<'a>(
+    records: impl Iterator<Item = &'a wire::ControlCatalogRecord>,
+) -> Vec<CatalogParticipantInfo> {
+    use wire::control_catalog_record::Value;
+    let mut participants = BTreeMap::new();
+    // A page refresh can update rows, but omission means removal only after completion.
+    for record in records {
+        match &record.value {
+            Some(Value::Participant(row)) => {
+                participants
+                    .entry(row.participant_id.clone())
+                    .or_insert_with(BTreeMap::new);
+            }
+            Some(Value::Track(track)) => {
+                if let Ok(publication) = publication(track.clone()) {
+                    participants
+                        .entry(track.participant_id.clone())
+                        .or_insert_with(BTreeMap::new)
+                        .insert(publication.id.clone(), publication);
+                }
+            }
+            None => {}
+        }
+    }
+    participants
+        .into_iter()
+        .map(|(id, publications)| CatalogParticipantInfo {
+            id,
+            publications: publications.into_values().collect(),
+        })
+        .collect()
+}
+
+fn publication(track: wire::Track) -> Result<CatalogPublicationInfo, ErrorInfo> {
+    let invalid = || ErrorInfo::new(ErrorCode::Internal, "invalid catalog publication");
+    let effective_format = crate::ffi::EffectiveMediaFormat::from_track(&track);
+    let kind = match track.kind.ok_or_else(invalid)? {
+        wire::track::Kind::Audio(_) => CatalogPublicationKind::Audio,
+        wire::track::Kind::Video(_) => CatalogPublicationKind::Video,
+        wire::track::Kind::Data(data) => CatalogPublicationKind::Data {
+            delivery: match wire::DataDelivery::try_from(data.delivery).map_err(|_| invalid())? {
+                wire::DataDelivery::Latest => crate::ffi::TopicMode::Latest,
+                wire::DataDelivery::Lossy => crate::ffi::TopicMode::Lossy,
+                wire::DataDelivery::Ordered => crate::ffi::TopicMode::Ordered,
+                _ => return Err(invalid()),
+            },
+        },
+    };
+    Ok(CatalogPublicationInfo {
+        id: track.publication_id,
+        track_id: track.track_id,
+        kind,
+        effective_format,
+    })
 }
 
 #[cfg(test)]

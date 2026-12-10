@@ -2418,13 +2418,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
     let restore_match = |agent: &mut Agent, generation, channel, track_id: &str| {
         let declarations: Vec<_> = native_connection::drain_batches(agent, generation, channel)
             .into_iter()
-            .flat_map(|batch| {
-                assert!(
-                    batch.catalog_records.is_empty(),
-                    "selector does not require discovery"
-                );
-                batch.records
-            })
+            .flat_map(|batch| batch.records)
             .filter_map(|record| {
                 let desired = record.desired?;
                 let state::desired_state::Value::Present(spec) = desired.value? else {
@@ -3356,7 +3350,6 @@ fn native_state_received_before_activation_is_replayed_at_the_host_boundary() {
             binary: true,
             payload: codec::encode_server(&state::ServerStateBatch {
                 initial_complete: true,
-                catalog_records: Vec::new(),
                 records: vec![
                     grant(1),
                     confirmed(
@@ -5366,22 +5359,14 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
         let subscription = agent.video_subscription_state(receiver).unwrap();
         assert!(!subscription.closed);
         assert_eq!(subscription.selector, pinned);
-        let commands: Vec<_> = native_connection::drain_batches(&mut agent, generation, control)
-            .into_iter()
-            .flat_map(|batch| batch.catalog_records)
-            .collect();
-        let [
-            pulsebeam_proto::state::CatalogClientRecord {
-                command: Some(pulsebeam_proto::state::catalog_client_record::Command::Open(request)),
-            },
-        ] = commands.as_slice()
-        else {
-            panic!("one replay of the pinned Watch, got {commands:?}");
+        let catalog = agent.enable_shared_catalog(generation);
+        let requests = native_connection::catalog_requests(&mut agent, generation, catalog);
+        let [request] = requests.as_slice() else {
+            panic!("one replay of the pinned Watch, got {requests:?}");
         };
         assert_eq!(request.room, "main");
-        assert_eq!(request.participant_limit, 7);
         assert!(request.cursor.is_empty());
-        native_connection::catalog_page(&mut agent, generation, control, request.watch_id, "main");
+        native_connection::catalog_page(&mut agent, generation, catalog, request);
         let watch_state = agent.catalog_watch_state(watch).unwrap();
         assert_eq!(watch_state.room, "main");
         assert_eq!(watch_state.limit, 7);

@@ -7,6 +7,7 @@ use pulsebeam_proto::{native_lite::Create, state::control_result::Outcome};
 pub(super) struct Installed {
     pub(super) scope: SessionScope,
     pub(super) http: lite_http::Session,
+    pub(super) catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
     grant: Option<NonZeroU64>,
     successor: Option<SuccessorProof>,
     pub(super) data_publications: BTreeMap<TrackOwner, DataPublication>,
@@ -236,6 +237,10 @@ impl Agent {
             attempt.lite = Some(Box::new(Installed {
                 scope,
                 http: created.session,
+                catalog_disclosure: parse_catalog_disclosure(
+                    response,
+                    &created.bootstrap.participant_id,
+                ),
                 grant: None,
                 successor: None,
                 data_publications: BTreeMap::new(),
@@ -258,17 +263,22 @@ impl Agent {
         generation: Generation,
         revision: Option<NonZeroU64>,
     ) {
-        if let Some(Session::Lite(lite)) = self.active.as_mut()
+        let disclosure = if let Some(Session::Lite(lite)) = self.active.as_mut()
             && lite.scope.generation == generation
-            && lite.grant != revision
         {
-            lite.grant = revision;
-            lite.successor = None;
-        }
+            if lite.grant != revision {
+                lite.grant = revision;
+                lite.successor = None;
+            }
+            revision.and(lite.catalog_disclosure.clone())
+        } else {
+            None
+        };
         self.effects
             .push_back(Effect::Lite(LiteEffect::Authorization {
                 generation,
                 revision,
+                disclosure,
             }));
     }
 }

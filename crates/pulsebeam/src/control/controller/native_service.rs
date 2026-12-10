@@ -711,11 +711,6 @@ impl ControllerActor {
                 )
             }) {
             Ok(wake) => {
-                self.catalog.sync(
-                    connection,
-                    participant,
-                    native.model.catalog.requests().cloned().collect(),
-                );
                 for change in native.model.take_lookup_changes() {
                     if let Some(source_room) = self.source_room(connection, &change.address.room) {
                         self.source_lookup_index
@@ -736,7 +731,7 @@ impl ControllerActor {
                 if let Some(deadline) = deadline {
                     self.native_deadlines.insert((deadline, connection));
                 }
-                let catalog_request = native.take_lite_catalog_request();
+                let catalog_request = native.take_catalog_request();
                 self.native_connections.insert(
                     connection,
                     NativeService {

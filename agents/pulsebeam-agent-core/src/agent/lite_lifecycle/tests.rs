@@ -200,7 +200,8 @@ fn exact_create_is_not_ready_and_close_waits_for_both_owners() {
     let emitted = effects(&mut agent);
     assert!(emitted.contains(&Effect::Lite(LiteEffect::Authorization {
         generation,
-        revision: NonZeroU64::new(1)
+        revision: NonZeroU64::new(1),
+        disclosure: None,
     })));
     advance(&mut agent, &emitted, true);
     assert_eq!(
@@ -375,7 +376,8 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
     assert!(first.headers.contains(&header("If-Match", r#""auth-1""#)));
     assert!(emitted.contains(&Effect::Lite(LiteEffect::Authorization {
         generation: predecessor,
-        revision: None
+        revision: None,
+        disclosure: None,
     })));
     let patch_response = |etag, effective_uri| HttpResponse {
         status: 204,
@@ -414,7 +416,8 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
     assert!(
         effects(&mut agent).contains(&Effect::Lite(LiteEffect::Authorization {
             generation: predecessor,
-            revision: NonZeroU64::new(2)
+            revision: NonZeroU64::new(2),
+            disclosure: None,
         }))
     );
 

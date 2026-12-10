@@ -1,30 +1,15 @@
 use super::*;
 
-fn viewer_scope(endpoint: &str) -> Scope {
-    Scope {
-        project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
-        endpoint: ParticipantId::new(endpoint).unwrap(),
-        room: "room".into(),
-        limit: 100,
-        ordering_version: ORDERING_VERSION,
-        query: None,
-    }
-}
-
-fn position(after: impl Into<String>) -> Position {
-    Position {
-        after: Some(after.into()),
-        rows: 0,
-        view_revision: 0,
-    }
-}
-
 #[test]
-fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
-    let mut cursors = Cursors::default();
-    let mut entropy = pulsebeam_runtime::rand::seeded_rng(31);
+fn continuations_are_scoped_to_the_exact_cut_and_expire() {
     let now = Instant::now();
-    let scope = viewer_scope("viewer");
+    let mut codec = cursor::Codec::new(now, &mut pulsebeam_runtime::rand::seeded_rng(31)).unwrap();
+    let scope = Scope {
+        project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
+        endpoint: ParticipantId::new("viewer").unwrap(),
+        room: "room".into(),
+        query: 1,
+    };
     let cut = CatalogCut {
         connection: ConnectionId::new(),
         authorization: 1,
@@ -36,62 +21,45 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
             peers: Box::new([]),
         },
     };
-    let first = cursors
-        .issue(
-            scope.clone(),
-            cut.clone(),
-            position("canonical-last"),
-            now,
-            &mut entropy,
-        )
-        .unwrap();
-    let continuation = cursors.lookup(&scope, &first, now).unwrap();
+    let position = Position {
+        after: Some("canonical-last".into()),
+        rows: 5,
+        view_revision: 7,
+    };
+    let token = codec.issue(&scope, &cut, &position, now).unwrap();
+    let open = |scope: &Scope, connection: ConnectionId, authorization, now| {
+        codec.open(scope, connection.as_bytes(), authorization, &token, now)
+    };
+    let continuation = open(&scope, cut.connection, 1, now).unwrap();
+    assert_eq!(continuation.position.after, position.after);
+    assert_eq!(continuation.position.rows, 5);
+    assert_eq!(continuation.position.view_revision, 7);
     assert_eq!(
-        continuation.position.after.as_deref(),
-        Some("canonical-last")
+        continuation.require_current(&codec, now, Some(&cut)),
+        Ok(())
     );
-    assert_eq!(continuation.cut.require_current(&cut), Ok(()));
-    let mut presence_cut = cut.clone();
-    presence_cut.coverage.local.presence = 3;
-    let mut publication_cut = cut.clone();
-    publication_cut.coverage.local.publications = 4;
-    let mut responder_cut = cut.clone();
-    responder_cut.coverage.peers = Box::new([(
-        (
-            pulsebeam_core::identity::NodeId::new(),
-            std::num::NonZeroU64::MIN,
-        ),
+    let mut presence = cut.clone();
+    presence.coverage.local.presence += 1;
+    let mut publications = cut.clone();
+    publications.coverage.local.publications += 1;
+    let mut responders = cut.clone();
+    responders.coverage.peers = Box::new([(
+        (pulsebeam_core::identity::NodeId::new(), NonZeroU64::MIN),
         None,
     )]);
-    for stale in [
-        CatalogCut {
-            connection: ConnectionId::new(),
-            ..cut.clone()
-        },
-        CatalogCut {
-            authorization: 2,
-            ..cut.clone()
-        },
-        presence_cut,
-        publication_cut,
-        responder_cut,
-    ] {
+    for changed in [presence, publications, responders] {
         assert_eq!(
-            continuation.cut.require_current(&stale),
+            continuation.require_current(&codec, now, Some(&changed)),
             Err(wire::FailureCode::ResourceGone)
         );
     }
     for changed in [
         Scope {
-            ordering_version: 2,
+            query: 2,
             ..scope.clone()
         },
         Scope {
             room: "other".into(),
-            ..scope.clone()
-        },
-        Scope {
-            limit: 99,
             ..scope.clone()
         },
         Scope {
@@ -104,62 +72,23 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
         },
     ] {
         assert_eq!(
-            cursors.lookup(&changed, &first, now).err(),
-            Some(wire::FailureCode::InvalidConfiguration)
+            open(&changed, cut.connection, 1, now).err(),
+            Some(wire::FailureCode::ResourceGone)
         );
     }
     assert_eq!(
-        cursors.lookup(&scope, &[0; 31], now).err(),
-        Some(wire::FailureCode::InvalidConfiguration)
+        open(&scope, ConnectionId::new(), 1, now).err(),
+        Some(wire::FailureCode::ResourceGone)
+    );
+    assert_eq!(
+        open(&scope, cut.connection, 2, now).err(),
+        Some(wire::FailureCode::ResourceGone)
     );
     let expiry = now.checked_add(CURSOR_LIFETIME).unwrap();
     let before = expiry.checked_sub(Duration::from_millis(1)).unwrap();
-    assert!(cursors.lookup(&scope, &first, before).is_ok());
+    assert!(open(&scope, cut.connection, 1, before).is_ok());
     assert_eq!(
-        cursors.lookup(&scope, &first, expiry).err(),
-        Some(wire::FailureCode::InvalidConfiguration)
-    );
-    assert!(cursors.values.is_empty());
-    let oldest = cursors
-        .issue(
-            scope.clone(),
-            cut.clone(),
-            position("oldest"),
-            now,
-            &mut entropy,
-        )
-        .unwrap();
-    for index in 0..ENDPOINT_CURSORS {
-        cursors
-            .issue(
-                scope.clone(),
-                cut.clone(),
-                position(index.to_string()),
-                now,
-                &mut entropy,
-            )
-            .unwrap();
-    }
-    assert_eq!(cursors.values.len(), ENDPOINT_CURSORS);
-    assert_eq!(
-        cursors.lookup(&scope, &oldest, now).err(),
-        Some(wire::FailureCode::InvalidConfiguration)
-    );
-    for index in 0..SERVER_CURSORS {
-        cursors
-            .issue(
-                viewer_scope(&format!("viewer-{index}")),
-                cut.clone(),
-                position("last"),
-                now,
-                &mut entropy,
-            )
-            .unwrap();
-    }
-    assert_eq!(cursors.values.len(), SERVER_CURSORS);
-    assert_eq!(cursors.expiry.len(), SERVER_CURSORS);
-    assert_eq!(
-        cursors.endpoints.values().map(BTreeSet::len).sum::<usize>(),
-        SERVER_CURSORS
+        open(&scope, cut.connection, 1, expiry).err(),
+        Some(wire::FailureCode::ResourceGone)
     );
 }

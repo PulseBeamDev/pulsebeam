@@ -501,6 +501,7 @@ impl Peer {
                 Effect::Lite(LiteEffect::Authorization {
                     generation,
                     revision,
+                    disclosure,
                 }) => {
                     let elapsed = self.control_time(Instant::now());
                     let carrier = self
@@ -508,8 +509,12 @@ impl Peer {
                         .get_mut(&generation)
                         .context("authorization without carrier")?;
                     if self.control.is_connected(generation.get()) {
-                        self.control
-                            .set_catalog_scope(generation.get(), revision, elapsed)?;
+                        self.control.authorize_catalog(
+                            generation.get(),
+                            revision,
+                            disclosure,
+                            elapsed,
+                        )?;
                     } else {
                         carrier
                             .bindings

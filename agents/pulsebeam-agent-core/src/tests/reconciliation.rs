@@ -20,13 +20,17 @@ fn fire(agent: &mut Agent, timer: TimerId) {
 fn signaling_recovery_is_a_metadata_change_and_only_the_current_send_clears_it() {
     let (mut agent, generation, channel) = native_connection::connected(Default::default());
     agent
-        .catalog_watch(
-            "room".into(),
-            crate::ffi::WatchConfig {
-                limit: 5,
-                cursor: Vec::new(),
+        .resource(crate::ResourceCommand::ReceiveData {
+            spec: crate::TrackSpec::Data {
+                track_id: "events".into(),
+                delivery: TopicMode::Lossy,
             },
-        )
+            source: crate::TrackSelector {
+                room: "room".into(),
+                participant_id: "alice".into(),
+                track_id: "events".into(),
+            },
+        })
         .unwrap();
     let Effect::DataChannel(DataChannelEffect::Send {
         operation, payload, ..

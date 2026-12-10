@@ -31,18 +31,11 @@ macro_rules! shapes {
 }
 
 shapes! {
-    ClientStateBatch { 1 => ClientStateRecord, 3 => CatalogClientRecord },
-    CatalogClientRecord { 3 => CatalogPageRequest, 2 => CatalogWatchClose },
-    CatalogPageRequest {},
-    CatalogWatchClose {},
+    ClientStateBatch { 1 => ClientStateRecord },
     ClientStateRecord { 2 => DesiredState, 3 => ExecutionReport },
     ExecutionReport { 3 => Failure, 4 => LogicalReceiverReport },
     LogicalReceiverReport { 2 => TrackBinding, 3 => Failure },
-    ServerStateBatch { 1 => ServerStateRecord, 3 => CatalogServerRecord },
-    CatalogServerRecord { 3 => CatalogPageRecord, 2 => CatalogWatchError },
-    CatalogWatchError { 2 => Failure },
-    CatalogPageRecord { 8 => CatalogParticipantFragment },
-    CatalogParticipantFragment {},
+    ServerStateBatch { 1 => ServerStateRecord },
     ServerStateRecord { 1 => ResourceKey, 2 => ConfirmedState },
     ResourceKey { 5 => Participant },
     DesiredState { 2 => ResourceSpec },
@@ -115,7 +108,7 @@ fn message(
             Some(Shape::ClientStateBatch | Shape::ServerStateBatch)
         ) && matches!(
             field,
-            super::DATA_PUBLISHER_FIELD | super::DATA_SUBSCRIBER_FIELD | super::CLOCK_FIELD
+            3 | super::DATA_PUBLISHER_FIELD | super::DATA_SUBSCRIBER_FIELD | super::CLOCK_FIELD
         ) {
             return Err(DecodeError::Structure);
         }
@@ -160,9 +153,7 @@ fn message(
         if matches!(
             shape,
             Some(Shape::ClientStateBatch | Shape::ServerStateBatch)
-        ) && (field == 1
-            || matches!(shape, Some(Shape::ClientStateBatch) if field == 3)
-            || matches!(shape, Some(Shape::ServerStateBatch) if field == 3))
+        ) && field == 1
         {
             records = records.saturating_add(1);
             if records > super::MAX_RECORDS {

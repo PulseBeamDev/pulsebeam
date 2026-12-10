@@ -1,6 +1,5 @@
 use super::*;
 
-mod catalog_watch;
 mod datagram;
 mod discovery;
 mod permissions;
@@ -280,22 +279,10 @@ async fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membersh
     assert_eq!(first.offset, 0);
     assert!(first.revision > version.unwrap());
     commit_sent(&mut session);
-    session
-        .fail_catalog(1, wire::FailureCode::ResourceGone)
-        .unwrap();
-    let mixed = output(&mut session).unwrap();
-    assert_eq!(mixed.catalog_records.len(), 1);
-    let continuation = selector_span(&mixed);
+    let continuation = selector_span(&output(&mut session).unwrap());
     assert!(continuation.offset > 0);
-    session
-        .fail_catalog(2, wire::FailureCode::ResourceGone)
-        .unwrap();
-    let retried = output(&mut session).unwrap();
-    assert_eq!(selector_span(&retried), continuation);
-    assert_eq!(retried.catalog_records.len(), 2);
     commit_sent(&mut session);
     let selector_only = output(&mut session).unwrap();
-    assert!(selector_only.catalog_records.is_empty());
     assert!(selector_span(&selector_only).offset > continuation.offset);
     let retained = session.take_output().expect("offered continuation");
     session.restore_output(retained).unwrap();

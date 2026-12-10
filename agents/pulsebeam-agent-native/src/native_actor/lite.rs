@@ -8,7 +8,7 @@ use std::{
 use agent_core::{
     ConnectionId, FailureClass, Generation, LiteAssociation, LiteBootstrap, LiteEffect, LiteEvent,
     TopicMode,
-    lite_control::{BindingChange, LiteControl, SuccessorProof, Update},
+    lite_control::{BindingChange, CatalogDisclosure, LiteControl, SuccessorProof, Update},
 };
 use pulsebeam_agent_lite::{
     ClientAttempt,
@@ -267,12 +267,14 @@ impl Executor {
             LiteEffect::Authorization {
                 generation,
                 revision,
+                disclosure,
             } => {
                 if let Some(carrier) = self
                     .carrier
                     .as_mut()
                     .filter(|carrier| carrier.generation == generation && carrier.ready)
-                    && let Err(error) = carrier.authorize(&mut self.control, revision, origin)
+                    && let Err(error) =
+                        carrier.authorize(&mut self.control, revision, disclosure, origin)
                 {
                     return Some(self.lost(generation, FailureClass::Protocol, &error));
                 }
@@ -307,11 +309,9 @@ impl Executor {
             .as_mut()
             .filter(|carrier| carrier.generation == generation)
         {
-            // There is no attested credential + subject cache identity yet.
-            // Clear visibility before detaching, even if the next grant is also revision 1.
             let _ = self
                 .control
-                .set_catalog_scope(generation.get(), None, Duration::ZERO);
+                .authorize_catalog(generation.get(), None, None, Duration::ZERO);
             self.control.disconnect(generation.get());
             if let Err(error) = carrier.bindings.disconnect() {
                 tracing::debug!(?generation, %error, "Lite carrier fenced after RTC teardown");
@@ -520,6 +520,7 @@ impl Carrier {
         &mut self,
         control: &mut LiteControl,
         grant: Option<NonZeroU64>,
+        disclosure: Option<CatalogDisclosure>,
         origin: Instant,
     ) -> Result<(), pulsebeam_agent_lite::bindings::Error> {
         let now = Instant::now();
@@ -528,10 +529,8 @@ impl Carrier {
         if !control.is_connected(generation) {
             self.bindings.attach_control(control, None, elapsed)?;
         }
+        control.authorize_catalog(generation, grant, disclosure, elapsed)?;
         if self.grant != grant {
-            // Scope is initially empty and cleared on every fence or PATCH.
-            // The revision enables fresh queries only within this grant lifetime.
-            control.set_catalog_scope(generation, grant, elapsed)?;
             self.grant = grant;
             self.ownership.invalidate(now, grant.is_some());
         }

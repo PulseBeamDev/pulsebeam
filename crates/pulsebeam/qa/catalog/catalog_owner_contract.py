@@ -23,10 +23,10 @@ CUT = (
     WATCH + "watch_reconciles_delayed_scoped_readiness_and_expired_coverage",
 )
 CURSOR = (
-    "control::controller::catalog::tests::continuations_are_scoped_expiring_and_bounded_without_granting_authority",
+    "control::controller::catalog::tests::continuations_are_scoped_to_the_exact_cut_and_expire",
     RESPONDERS + "coverage_counts_only_fresh_distinct_expected_incarnations_and_merges_in_order",
     WATCH + "regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease",
-    WATCH + "live_catalog_uses_bounded_ordered_presence_pages_and_independent_watches",
+    WATCH + "catalog_paginates_presence_independently_of_known_source_subscription",
 )
 
 

@@ -82,6 +82,69 @@ fn intent(
 }
 
 impl NativeState {
+    pub(crate) fn catalog_control(&self) -> Option<&LiteControl> {
+        self.web
+            .as_ref()
+            .map(|web| &web.control)
+            .or(self.quic_catalog.as_ref())
+    }
+
+    pub(crate) fn catalog_control_mut(&mut self) -> Option<&mut LiteControl> {
+        self.web
+            .as_mut()
+            .map(|web| &mut web.control)
+            .or(self.quic_catalog.as_mut())
+    }
+
+    pub(crate) fn enable_quic_catalog(
+        &mut self,
+        generation: u64,
+        now: Duration,
+    ) -> Result<(), SignalingError> {
+        let mut control = LiteControl::default();
+        control
+            .connect_shared(
+                generation,
+                core::num::NonZeroU64::new(generation).ok_or(SignalingError::Encode)?,
+                MAX_CONTROL_BYTES,
+                None,
+                now,
+            )
+            .map_err(|_| SignalingError::Encode)?;
+        self.quic_catalog = Some(control);
+        Ok(())
+    }
+
+    pub(crate) fn poll_quic_catalog(
+        &mut self,
+        now: Duration,
+    ) -> Result<Option<Vec<u8>>, SignalingError> {
+        let Some(control) = &mut self.quic_catalog else {
+            return Ok(None);
+        };
+        if self.terminal {
+            return Ok(None);
+        }
+        control
+            .poll(now)
+            .map(|offer| offer.map(|offer| offer.payload))
+            .map_err(|_| SignalingError::Encode)
+    }
+
+    pub(crate) fn receive_quic_catalog(
+        &mut self,
+        generation: u64,
+        bytes: &[u8],
+        now: Duration,
+    ) -> Option<Change> {
+        let Some(Update::Catalog { room, problem }) =
+            self.quic_catalog.as_mut()?.receive(generation, bytes, now)
+        else {
+            return None;
+        };
+        Some(Change::CatalogPage { room, problem })
+    }
+
     pub(crate) fn enable_web(
         &mut self,
         generation: u64,
@@ -133,8 +196,8 @@ impl NativeState {
         }
     }
 
-    pub(crate) fn web_deadline(&self) -> Option<Duration> {
-        self.web.as_ref()?.control.next_deadline()
+    pub(crate) fn control_deadline(&self) -> Option<Duration> {
+        self.catalog_control()?.next_deadline()
     }
 
     pub(crate) fn poll_web(&mut self, now: Duration) -> Result<Option<Vec<u8>>, SignalingError> {
@@ -262,6 +325,9 @@ impl NativeState {
                     diagnostic: String::new(),
                 })),
             ),
+            Some(Update::Catalog { room, problem }) => {
+                return Ok(alloc::vec![Change::CatalogPage { room, problem }]);
+            }
             _ => return Ok(Vec::new()),
         };
         let Some(owned) = self

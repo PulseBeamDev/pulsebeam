@@ -2977,6 +2977,22 @@ impl Agent {
     }
 
     pub(super) fn apply_native(&mut self, payload: &[u8]) -> Result<(), AgentError> {
+        if self.transport == Transport::Quic
+            && state::datagram::decode_catalog_result(payload, state::datagram::MAX_CONTROL_BYTES)
+                .is_ok()
+        {
+            let change = self
+                .active
+                .as_mut()
+                .and_then(Session::legacy_mut)
+                .and_then(|active| {
+                    let generation = active.generation.get();
+                    active
+                        .state
+                        .receive_quic_catalog(generation, payload, self.data_now)
+                });
+            return self.apply_native_changes(change.into_iter().collect());
+        }
         let decoded = self
             .active
             .as_ref()
@@ -3004,17 +3020,44 @@ impl Agent {
         self.apply_native_changes(changes)
     }
 
+    pub(super) fn disclose_web_catalog(
+        &mut self,
+        disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
+    ) {
+        for (owner, state) in self.catalogs.disclose_web(disclosure) {
+            self.notify_catalog_watch(owner, state);
+        }
+    }
+
+    pub(super) fn notify_catalog_watch(
+        &mut self,
+        owner: crate::TrackOwner,
+        state: crate::ffi::WatchState,
+    ) {
+        if state.status.is_terminal() {
+            self.notifications.push_back(Notification::CatalogWatchTerminated { owner: owner.id(), state });
+        } else if !self.notifications.iter().any(|notification| matches!(notification, Notification::CatalogWatchChanged { owner: current } if *current == owner.id())) {
+            self.notifications.push_back(Notification::CatalogWatchChanged { owner: owner.id() });
+        }
+    }
+
     pub(super) fn apply_native_changes(&mut self, changes: Vec<Change>) -> Result<(), AgentError> {
         let progress = !changes.is_empty();
         let mut discovery_changed = false;
         for change in changes {
             match change {
-                Change::Catalog(record) => {
-                    if let Some((owner, state)) = self.catalogs.apply(*record) {
-                        if state.status.is_terminal() {
-                            self.notifications.push_back(Notification::CatalogWatchTerminated { owner: owner.id(), state });
-                        } else if !self.notifications.iter().any(|notification| matches!(notification, Notification::CatalogWatchChanged { owner: current } if *current == owner.id())) {
-                            self.notifications.push_back(Notification::CatalogWatchChanged { owner: owner.id() });
+                Change::CatalogPage { room, problem } => {
+                    let view = self
+                        .active
+                        .as_ref()
+                        .and_then(Session::legacy)
+                        .and_then(|active| active.state.catalog_control())
+                        .and_then(|control| control.catalog(&room));
+                    if let Some(view) = view {
+                        for (owner, state) in
+                            self.catalogs.apply_shared(&room, view, problem.as_ref())
+                        {
+                            self.notify_catalog_watch(owner, state);
                         }
                     }
                 }
@@ -3022,10 +3065,28 @@ impl Agent {
                     let Some(active) = self.active.as_mut().and_then(Session::legacy_mut) else {
                         break;
                     };
-                    let Some(session) = active.state.session() else {
+                    let Some(session) = active.state.session().cloned() else {
                         continue;
                     };
                     if let Some(grant) = &session.authorization {
+                        let generation = active.generation;
+                        let scope = core::num::NonZeroU64::new(grant.revision);
+                        if let Some(control) = active.state.catalog_control_mut()
+                            && scope > control.catalog_scope()
+                        {
+                            if control.catalog_scope().is_some() {
+                                for owner in self.catalogs.disconnect() {
+                                    self.notifications.push_back(
+                                        Notification::CatalogWatchChanged { owner: owner.id() },
+                                    );
+                                }
+                            }
+                            control
+                                .set_catalog_scope(generation.get(), scope, self.data_now)
+                                .map_err(|_| {
+                                    SignalingError::Invalid("unexpected catalog generation")
+                                })?;
+                        }
                         active.scope.authorization_revision =
                             active.scope.authorization_revision.max(grant.revision);
                         active.authorization_expires_at = Some(grant.expires_at_unix_seconds);

@@ -1505,7 +1505,10 @@ mod tests {
     fn catalog_failed_state_survives_reads_until_transfer_or_close() {
         use agent_core::ffi::{ErrorCode, WatchConfig, WatchStatus};
         use agent_core::{DataChannelEvent, HttpEffect, HttpEvent, HttpHeader, HttpResponse};
-        use pulsebeam_proto::state::{self as wire, codec};
+        use pulsebeam_core::rtp_wire::resource::{
+            ResourceSender, SCTP_RESOURCE_LABEL, SctpResourceRtp,
+        };
+        use pulsebeam_proto::state::{self as wire, codec, datagram};
 
         for close in [false, true] {
             let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
@@ -1516,6 +1519,7 @@ mod tests {
             while actor.wake_core() {}
             let generation = handle.snapshot().generation.unwrap();
             let channel = agent_core::ChannelId::new(400).unwrap();
+            let catalog_channel = agent_core::ChannelId::new(401).unwrap();
             actor.event(HostEvent::Rtc(RtcEvent::OfferCreated {
                 generation,
                 offer: "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\n"
@@ -1524,7 +1528,10 @@ mod tests {
                     reserved_mids: Vec::new(),
                     slots: Vec::new(),
                     signaling_channel: channel,
-                    data_channels: Vec::new(),
+                    data_channels: vec![agent_core::DataChannelBinding {
+                        label: SCTP_RESOURCE_LABEL.into(),
+                        channel: catalog_channel,
+                    }],
                 },
             }));
             let operation = actor
@@ -1551,7 +1558,8 @@ mod tests {
                         "participant_id": "p1",
                         "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
                         "profile": "pulsebeam.media.v1", "rtp_capabilities": {},
-                        "data_delivery": ["LATEST", "LOSSY", "ORDERED"], "answer": "answer"
+                        "data_delivery": ["LATEST", "LOSSY", "ORDERED"], "answer": "answer",
+                        "resources": { "generation": 1, "media_packet_bytes": 1200, "profiles": [] }
                     }))
                     .unwrap(),
                 },
@@ -1560,6 +1568,10 @@ mod tests {
             actor.event(HostEvent::DataChannel(DataChannelEvent::Opened {
                 generation,
                 channel,
+            }));
+            actor.event(HostEvent::DataChannel(DataChannelEvent::Opened {
+                generation,
+                channel: catalog_channel,
             }));
             actor.event(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }));
             actor.event(HostEvent::DataChannel(DataChannelEvent::Message {
@@ -1597,20 +1609,23 @@ mod tests {
                 .unwrap();
             actor.process(receiver.try_recv().unwrap());
             while actor.wake_core() {}
-            let watch_id = actor
+            let client_rtp =
+                SctpResourceRtp::new(ResourceSender::Client, datagram::MAX_CONTROL_BYTES).unwrap();
+            let request = actor
                 .host
                 .effects
                 .borrow()
                 .iter()
-                .filter_map(|effect| match effect {
+                .find_map(|effect| match effect {
                     Effect::DataChannel(agent_core::DataChannelEffect::Send {
-                        payload, ..
-                    }) => codec::decode_client(payload).ok(),
-                    _ => None,
-                })
-                .flat_map(|batch| batch.catalog_records)
-                .find_map(|record| match record.command {
-                    Some(wire::catalog_client_record::Command::Open(open)) => Some(open.watch_id),
+                        channel,
+                        payload,
+                        ..
+                    }) if *channel == catalog_channel => datagram::decode_catalog_request(
+                        client_rtp.payload(payload)?,
+                        datagram::MAX_CONTROL_BYTES,
+                    )
+                    .ok(),
                     _ => None,
                 })
                 .unwrap_or_else(|| {
@@ -1620,6 +1635,22 @@ mod tests {
                         actor.host.effects.borrow()
                     )
                 });
+            let reply = datagram::encode_catalog_result(
+                &wire::ControlCatalogResult {
+                    query: request.query,
+                    request: request.request,
+                    outcome: Some(wire::control_catalog_result::Outcome::Failure(
+                        wire::Failure {
+                            code: wire::FailureCode::PermissionDenied as i32,
+                            diagnostic: "private authority".into(),
+                        },
+                    )),
+                },
+                datagram::MAX_CONTROL_BYTES,
+            )
+            .unwrap();
+            let edge_rtp =
+                SctpResourceRtp::new(ResourceSender::Edge, datagram::MAX_CONTROL_BYTES).unwrap();
             // Pause between Core mutation and the actor turn to exercise synchronous reads.
             handle
                 .control
@@ -1627,23 +1658,9 @@ mod tests {
                 .borrow_mut()
                 .handle(HostEvent::DataChannel(DataChannelEvent::Message {
                     generation,
-                    channel,
+                    channel: catalog_channel,
                     binary: true,
-                    payload: codec::encode_server(&wire::ServerStateBatch {
-                        catalog_records: vec![wire::CatalogServerRecord {
-                            response: Some(wire::catalog_server_record::Response::Error(
-                                wire::CatalogWatchError {
-                                    watch_id,
-                                    failure: Some(wire::Failure {
-                                        code: wire::FailureCode::PermissionDenied as i32,
-                                        diagnostic: "private authority".into(),
-                                    }),
-                                },
-                            )),
-                        }],
-                        ..Default::default()
-                    })
-                    .unwrap(),
+                    payload: edge_rtp.packet(0, 0, &reply).unwrap(),
                 }))
                 .unwrap();
             let failed = handle.catalog_states();

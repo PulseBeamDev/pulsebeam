@@ -9,7 +9,10 @@ pub const MAX_COMPACT_TOKEN_LEN: usize = 8_192;
 /// Maximum UTF-8 byte length of an identifier, publication label, or room pattern.
 pub const MAX_SCOPE_BYTES: usize = 256;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod api_key;
+pub mod disclosure;
 pub mod grants;
 pub mod identity;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod keys;

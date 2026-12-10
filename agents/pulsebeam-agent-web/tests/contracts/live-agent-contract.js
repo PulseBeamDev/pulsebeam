@@ -210,14 +210,7 @@
       peer.getReceivers().some((receiver) => receiver.track === track),
     );
   const { attachMedia } = await import("/sdk/dist/internal/react.js");
-  const {
-    Agent,
-    AgentStatus,
-    WatchStatus,
-    VideoSource,
-    AudioSource,
-    DataEvent,
-  } = pulsebeam;
+  const { Agent, AgentStatus, VideoSource, AudioSource, DataEvent } = pulsebeam;
   const presentationFailures = [];
   const present = (subscription, element) =>
     attachMedia(
@@ -1134,119 +1127,16 @@
       await screenSource.close();
       screenElement.remove();
     }
-    // Real Core pages exercise the WASM projection cache without a second transport fixture.
-    const catalogAgent = new Agent({
+    const { catalogContract } = await import("/tests/contracts/catalog.js");
+    await catalogContract({
       endpoint,
-      token: "__CATALOG_TOKEN__",
+      catalogToken: "__CATALOG_TOKEN__",
+      sender,
+      room: "public-web-contract",
+      initialTrack: "camera",
+      until,
+      assert,
     });
-    const catalogWatch = catalogAgent.room("public-web-contract").watch();
-    const catalogFirst = catalogWatch.updates();
-    const catalogSecond = catalogWatch.updates();
-    let metadataPublication;
-    let deniedWatch;
-    try {
-      catalogAgent.join("public-web-contract");
-      await until(
-        () => catalogWatch.state().status === WatchStatus.Live,
-        "WASM catalog page",
-      );
-      const initial = catalogWatch.state();
-      const page = initial;
-      assert(
-        (await catalogFirst.next()).observationRevision ===
-          initial.observationRevision,
-        "first cursor observes the current state revision",
-      );
-      assert(
-        (await catalogSecond.next()).observationRevision ===
-          initial.observationRevision,
-        "second cursor observes the current page revision",
-      );
-      assert(
-        catalogWatch.state() === initial,
-        "state reads share page projection",
-      );
-      const metadata = page.participants.find(
-        (participant) => participant.id() === "web-sender",
-      );
-      assert(
-        metadata
-          ?.tracks()
-          .some((publication) => publication.trackId === "camera"),
-        "catalog contains real publication metadata",
-      );
-      const presence = page.participants.find(
-        (participant) => participant.id() === "web-catalog-observer",
-      );
-      assert(
-        presence?.tracks().length === 0,
-        "Discover-only observer has presence without publication",
-      );
-      assert(Object.isFrozen(initial), "catalog state snapshot is immutable");
-      const serializePage = (page) =>
-        JSON.stringify(
-          page.participants.map((p) => [p.id(), p.tracks()]),
-          (_, value) => (typeof value === "bigint" ? String(value) : value),
-        );
-      const retained = serializePage(page);
-      metadataPublication = sender.data("catalog-metadata").publish();
-      await until(
-        () =>
-          catalogWatch
-            .state()
-            .participants?.some((participant) =>
-              participant
-                .tracks()
-                .some(
-                  (publication) => publication.trackId === "catalog-metadata",
-                ),
-            ),
-        "WASM catalog metadata replacement",
-      );
-      const updated = await catalogFirst.next();
-      assert(
-        updated.observationRevision !== initial.observationRevision,
-        "new Core page replaces the current projection",
-      );
-      assert(
-        (await catalogSecond.next()).observationRevision ===
-          updated.observationRevision,
-        "replacement page revision is shared across cursors",
-      );
-      assert(serializePage(page) === retained, "retained page stays stable");
-      deniedWatch = catalogAgent.room("not-authorized").watch();
-      await until(
-        () => deniedWatch.state().status === WatchStatus.Failed,
-        "WASM catalog authorization failure",
-      );
-      const failed = deniedWatch.state();
-      assert(
-        failed.error.code === pulsebeam.ErrorCode.PermissionDenied &&
-          Object.isFrozen(failed.error),
-        "terminal catalog failure is classified and immutable",
-      );
-      await deniedWatch.close();
-      assert(
-        deniedWatch.state().error.code === failed.error.code,
-        "close preserves established terminal error projection",
-      );
-      await catalogWatch.close();
-      assert(
-        (await catalogFirst.next()).status === WatchStatus.Closed,
-        "watch close transfers final state",
-      );
-      assert(
-        (await catalogFirst.next()) === undefined,
-        "watch cursor terminates",
-      );
-    } finally {
-      await metadataPublication?.close();
-      await deniedWatch?.close();
-      catalogFirst.close();
-      catalogSecond.close();
-      await catalogWatch.close();
-      await catalogAgent.close();
-    }
     await attachment.close();
     assert(video.srcObject === null, "element cleanup");
     await receiver.close();

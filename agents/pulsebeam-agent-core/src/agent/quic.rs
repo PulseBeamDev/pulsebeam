@@ -519,7 +519,7 @@ impl Agent {
             self.fail_attempt(Failure::protocol("invalid QUIC RTP capabilities"));
             return Ok(());
         }
-        let state = NativeState::with_profile(
+        let mut state = NativeState::with_profile(
             native::STATE_MEMORY_BYTES,
             room.as_ref().map(|room_id| state::Participant {
                 participant_id: participant_id.clone(),
@@ -527,6 +527,7 @@ impl Agent {
             }),
             validation::BindingProfile::Quic,
         )?;
+        state.enable_quic_catalog(generation.get(), self.data_now)?;
         let join_revision = attempt.join_revision;
         let mut session = LegacySession::new(
             generation,

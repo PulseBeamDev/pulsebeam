@@ -15,13 +15,13 @@ from proof_receipt import proof_identity, require, write_receipt
 
 SERVER_REPLAY = WATCH + "empty_catalog_recovers_a_lost_first_publisher_wake"
 SERVER_CONTROLS = (
-    WATCH + "catalog_output_overflow_fences_only_its_watch",
-    WATCH + "live_catalog_uses_bounded_ordered_presence_pages_and_independent_watches",
+    WATCH + "catalog_query_capacity_refuses_only_excess_work",
+    WATCH + "lite::lite_catalog_retries_and_paginates_one_coherent_cut",
 )
 AGENT_REPLAY = "agent::subscription::tests::closing_live_catalog_preserves_independently_owned_subscription"
 AGENT_CONTROLS = (
-    "catalog::tests::partial_is_not_live_and_terminal_errors_fence_committed_and_staged_pages",
-    "catalog::tests::atomic_replacements_ignore_stale_fragments_and_share_the_published_page",
+    "lite_control::tests::catalog_continuation_retries_one_page_and_commits_only_the_exact_cut",
+    "lite_control::tests::catalog_scope_change_revocation_and_server_denial_clear_visibility",
 )
 WIRE = ("open.frame", "initial_page_2.frame", "query_page_2.frame")
 
@@ -78,10 +78,10 @@ def main():
                                                       output / "missed-wake-recovery.cfg")} | {
             "server-unit-tests": sha256(args.server), "agent-core-unit-tests": sha256(args.agent),
         },
-        features=("native-state-wire-handoff", "paused-controller-clock"),
+        features=("shared-catalog-datagrams", "paused-controller-clock"),
         tools={"tlc": "2.19 (5a47802)", "runner": "Rust libtest exact witnesses"},
         properties=("MissedWakeCurrentPublication", "CoherentRevision", "ClosePreservesReceiver",
-                    "OverflowFencesWatch", "StalePartialAndWrongGenerationFence", "RevokedWatchFence"),
+                    "ExcessQueryRefused", "ExactCutAndWrongGenerationFence", "RevokedWatchFence"),
     )
     write_receipt(output, identity,
                   domain="One complete scoped cut and the first publication on the production native catalog path",

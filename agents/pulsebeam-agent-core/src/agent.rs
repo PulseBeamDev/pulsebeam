@@ -351,6 +351,7 @@ enum AttemptStage {
 }
 
 struct Candidate {
+    catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
     credential: Credential,
     connection_id: crate::ConnectionId,
     capabilities: crate::BootstrapCapabilities,
@@ -2281,6 +2282,7 @@ impl Agent {
                     physical.rtp_receiver = None;
                 }
             }
+            self.hide_catalog();
         }
         self.pending_signal = None;
         self.cancel_signal_retry();
@@ -2750,7 +2752,7 @@ impl Agent {
                     .as_ref()
                     .and_then(Session::legacy)
                     .filter(|session| !session.signaling_terminal)
-                    .and_then(|session| session.state.web_deadline()),
+                    .and_then(|session| session.state.control_deadline()),
             )
             .min();
         if self.data_expiry.map(|(_, deadline)| deadline) == due {
@@ -2802,7 +2804,7 @@ impl Agent {
                         .active
                         .as_ref()
                         .and_then(Session::legacy)
-                        .and_then(|session| session.state.web_deadline())
+                        .and_then(|session| session.state.control_deadline())
                         .is_some_and(|ready| ready <= self.data_now)
                     {
                         self.request_reconciliation();
@@ -3335,7 +3337,11 @@ impl Agent {
         session.reliable_data_enabled = reliable_data_enabled;
         session.data_preparations = attempt.data_preparations;
         session.media_preparation = attempt.media_preparation;
+        let web_catalog = session.web_resource_channel.is_some();
         self.activate_session(Session::Legacy(Box::new(session)), attempt.join_revision);
+        if web_catalog {
+            self.disclose_web_catalog(candidate.catalog_disclosure);
+        }
         for payload in attempt.early_signaling {
             self.handle_data_channel(DataChannelEvent::Message {
                 generation: attempt.generation,
@@ -3360,6 +3366,7 @@ impl Agent {
         if let Some(mut previous) = self.active.replace(session)
             && previous.generation != generation
         {
+            self.hide_catalog();
             self.settle_session_senders(&mut previous);
             if let Some(renewal) = previous.pending_renewal.take() {
                 self.cancel_credential_work(renewal);
@@ -3627,7 +3634,21 @@ impl Agent {
                 "catalog owner identity exhausted",
             )
         })?;
-        self.catalogs.open(owner, room, config)?;
+        self.catalogs.open(owner, room.clone(), config)?;
+        let view = self
+            .active
+            .as_ref()
+            .and_then(Session::legacy)
+            .filter(|active| !active.signaling_terminal)
+            .and_then(|active| active.state.catalog_control())
+            .and_then(|control| control.catalog(&room));
+        if let Some(view) =
+            view.filter(|view| view.completed.is_some() || view.collecting.is_some())
+        {
+            for (owner, state) in self.catalogs.apply_shared(&room, view, None) {
+                self.notify_catalog_watch(owner, state);
+            }
+        }
         self.request_reconciliation();
         Ok(owner)
     }
@@ -3806,6 +3827,35 @@ impl Agent {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn enable_shared_catalog(&mut self, generation: Generation) -> ChannelId {
+        use pulsebeam_proto::native_lite::WebResourceBootstrap;
+        use std::num::{NonZeroU16, NonZeroU64};
+
+        let channel = self.ids.channel();
+        let active = self.active.legacy_fixture_mut();
+        active.web_resource_channel = Some(channel);
+        active
+            .state
+            .enable_web(
+                generation.get(),
+                WebResourceBootstrap {
+                    generation: NonZeroU64::MIN,
+                    media_packet_bytes: NonZeroU16::new(1200).unwrap(),
+                    profiles: Vec::new(),
+                },
+                self.data_now,
+            )
+            .unwrap();
+        active
+            .state
+            .catalog_control_mut()
+            .unwrap()
+            .set_catalog_scope(generation.get(), Some(NonZeroU64::MIN), self.data_now)
+            .unwrap();
+        channel
+    }
+
     fn reconcile_current(&mut self) {
         if self.snapshot.terminal_failure.is_some() || self.closing.is_some() {
             return;
@@ -3829,11 +3879,13 @@ impl Agent {
         else {
             return;
         };
-        if let Err(error) = self
-            .catalogs
-            .reconcile(active.generation, &mut active.state)
-            .and_then(|()| self.selectors.reconcile(&mut active.state))
-        {
+        let catalog = active
+            .state
+            .catalog_control_mut()
+            .map_or(Ok(()), |control| {
+                self.catalogs.reconcile_shared(control, self.data_now)
+            });
+        if let Err(error) = catalog.and_then(|()| self.selectors.reconcile(&mut active.state)) {
             self.fail_terminal(Failure::protocol(error.to_string()));
             return;
         }
@@ -3893,6 +3945,19 @@ impl Agent {
             ));
             self.schedule_data_expiry();
             return;
+        }
+        match active.state.poll_quic_catalog(self.data_now) {
+            Ok(Some(payload)) => {
+                let (generation, channel) = (active.generation, active.signaling_channel);
+                self.send_native_signal(generation, channel, payload, false);
+                self.schedule_data_expiry();
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.fail_terminal(Failure::protocol(error.to_string()));
+                return;
+            }
         }
         let (payload, retryable) = match active.state.next_frame() {
             Ok(Some(payload)) => (payload, true),
@@ -3993,8 +4058,15 @@ impl Agent {
         }
     }
 
+    fn hide_catalog(&mut self) {
+        for owner in self.catalogs.disconnect() {
+            self.notifications
+                .push_back(Notification::CatalogWatchChanged { owner: owner.id() });
+        }
+    }
+
     fn begin_close(&mut self) {
-        self.catalogs.disconnect();
+        self.hide_catalog();
         self.admission_denial = None;
         if self.closing.is_some() {
             return;
@@ -4135,7 +4207,7 @@ impl Agent {
     fn finish_disconnected(&mut self) {
         agent_log!(self, Info, "agent session disconnected");
         self.joined_successor = None;
-        self.catalogs.disconnect();
+        self.hide_catalog();
         self.active = None;
         self.attempt = None;
         self.retry = None;
@@ -4458,6 +4530,7 @@ fn parse_create_response(
         .map_err(|_| "create response contains invalid participant ID".to_string())?;
     Ok((
         Candidate {
+            catalog_disclosure: parse_catalog_disclosure(response, &body.participant_id),
             credential,
             connection_id,
             capabilities: crate::BootstrapCapabilities {
@@ -4471,6 +4544,23 @@ fn parse_create_response(
         },
         body.answer,
     ))
+}
+
+fn parse_catalog_disclosure(
+    response: &HttpResponse,
+    subject: &str,
+) -> Option<pulsebeam_core::disclosure::CatalogDisclosure> {
+    use pulsebeam_core::disclosure::{
+        CATALOG_DISCLOSURE_HEADER, CatalogDisclosure, MAX_CATALOG_DISCLOSURE_BYTES,
+    };
+    let header = unique_header(response, CATALOG_DISCLOSURE_HEADER)
+        .ok()
+        .flatten()?;
+    if header.len() > MAX_CATALOG_DISCLOSURE_BYTES {
+        return None;
+    }
+    let disclosure: CatalogDisclosure = serde_json::from_str(header).ok()?;
+    (disclosure.subject == subject).then_some(disclosure)
 }
 
 fn supported_data_delivery(

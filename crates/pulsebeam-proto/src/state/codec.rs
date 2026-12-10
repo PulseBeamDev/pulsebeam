@@ -10,7 +10,18 @@ use super::{
 };
 
 #[cfg(test)]
-mod catalog_tests;
+#[test]
+fn retired_ordered_catalog_field_is_rejected_before_decoding() {
+    let field = [0x1a, 0];
+    assert!(matches!(
+        preflight::check_client(&field),
+        Err(DecodeError::Structure)
+    ));
+    assert!(matches!(
+        preflight::check_server(&field),
+        Err(DecodeError::Structure)
+    ));
+}
 mod preflight;
 
 pub const MAX_FRAME_SIZE: usize = 4096;

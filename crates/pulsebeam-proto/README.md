@@ -9,12 +9,11 @@ must account for every producer and consumer before switching endpoints.
 
 HTTP bootstrap selects `pulsebeam.media.v1` once. Each binary message on
 negotiated channel 0 is one raw protobuf `ClientStateBatch` or `ServerStateBatch`,
-with no encoding prefix or compression. `state::codec` enforces 1..4,096 bytes and at most 16 combined resource and
-catalog records, with structural preflight before generated decoding. Catalog
-open/close commands and page/error responses use directional batch fields.
-The native State server supports bounded live catalog delivery; SDK catalog
-observation is not yet exposed. Use `encode_client`/`decode_client` for owned desired proposals and
-execution reports, and `encode_server`/`decode_server` for authoritative observations. Their record
+with no encoding prefix or compression. `state::codec` enforces 1..4,096 bytes
+and at most 16 resource records, with structural preflight before generated
+decoding. Use `encode_client`/`decode_client` for owned desired proposals and
+execution reports, and `encode_server`/`decode_server` for authoritative
+observations. Their record
 types share resource values, not an envelope that permits either direction.
 `state::validation::validate_spec` checks resource configuration separately:
 a valid desired envelope with an invalid configuration requires a scoped
@@ -58,16 +57,16 @@ Only safely ignorable descriptions may rely on this behavior. A requirement
 whose omission would be unsafe, such as mandatory encryption, needs explicit
 negotiated support before use; adding an optional field is not negotiation.
 Unsupported profiles are rejected during HTTP bootstrap.
-Future compression requires an explicitly supported profile, not per-message
-negotiation. The RFC288 catalog schema and bounded codec cover exact logical
-source addresses, scoped page metadata and atomic participant-entry fragments
-without an envelope variant. Server catalog selection rechecks current authority
-and streams bounded live pages through the shared State batch budgets. Logical selectors and catalog records use the same application participant ID
-(`sub`) in an explicit room. There is no legacy codec export or fallback decoder. The signaling
-data-channel label is unchanged; it does not select a different wire protocol.
 
-Live scoped catalogs use separate directional batch records, not owned
-forwarding resources.
+## Catalog reads
+
+`state::datagram` encodes catalog requests and results separately from State
+batches. A result echoes the exact query and request and carries whole records
+from one view revision, an opaque continuation or explicit completion, or a
+failure. The server rechecks current Discover authority and owner coverage for
+each page. Only explicit completion establishes absence. A lost response or
+invalid continuation does not establish absence. Catalog reads do not own
+forwarding resources or grant permission to subscribe.
 
 ## Prepared media reception and failure
 

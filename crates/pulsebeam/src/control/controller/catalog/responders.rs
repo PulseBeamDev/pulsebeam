@@ -99,7 +99,6 @@ impl Cut {
 pub(super) struct Responders<'a> {
     views: Vec<&'a dyn RoomRead>,
     cut: Cut,
-    fresh_until: Option<Instant>,
 }
 
 impl<'a> Responders<'a> {
@@ -111,7 +110,6 @@ impl<'a> Responders<'a> {
     ) -> Result<Self, wire::FailureCode> {
         let mut peers = BTreeMap::new();
         let mut views = vec![local];
-        let mut fresh_until: Option<Instant> = None;
         for (node, epoch) in expected {
             if let Some((previous, _)) = peers.insert(node, (epoch, None))
                 && previous != epoch
@@ -130,18 +128,15 @@ impl<'a> Responders<'a> {
             if *expected_epoch != epoch || scope != local.scope() {
                 continue;
             }
-            let (revision, deadline) = match observation {
+            let revision = match observation {
                 #[cfg(test)]
                 Observation::Gap { .. } => return Err(wire::FailureCode::ResourceGone),
                 Observation::Ready(reply) if reply.fresh_until > now => {
                     views.push(reply.view);
-                    (
-                        ReadyRevision::Catalog {
-                            declaration: reply.declaration,
-                            catalog: reply.view.revision(),
-                        },
-                        reply.fresh_until,
-                    )
+                    ReadyRevision::Catalog {
+                        declaration: reply.declaration,
+                        catalog: reply.view.revision(),
+                    }
                 }
                 Observation::Empty {
                     stream,
@@ -149,17 +144,13 @@ impl<'a> Responders<'a> {
                     changed_at,
                     fresh_until,
                     ..
-                } if fresh_until > now => (
-                    ReadyRevision::Empty {
-                        stream,
-                        interest,
-                        changed_at,
-                    },
-                    fresh_until,
-                ),
+                } if fresh_until > now => ReadyRevision::Empty {
+                    stream,
+                    interest,
+                    changed_at,
+                },
                 _ => continue,
             };
-            fresh_until = Some(fresh_until.map_or(deadline, |current| current.min(deadline)));
             if slot.replace(revision).is_some() {
                 return Err(wire::FailureCode::ResourceGone);
             }
@@ -170,7 +161,6 @@ impl<'a> Responders<'a> {
             .collect();
         Ok(Self {
             views,
-            fresh_until,
             cut: Cut {
                 local: local.revision(),
                 peers,
@@ -180,10 +170,6 @@ impl<'a> Responders<'a> {
 
     pub(super) fn cut(&self) -> &Cut {
         &self.cut
-    }
-
-    pub(super) fn fresh_until(&self) -> Option<Instant> {
-        self.fresh_until
     }
 
     pub(super) fn scan_cost(&self) -> usize {

@@ -1,6 +1,5 @@
 use super::{RoomAuthorizationError, TokenId, grants};
 use crate::identity::{ParticipantId, ProjectId, RoomId};
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPrincipal {
     pub(super) project_id: ProjectId,
@@ -25,6 +24,10 @@ impl VerifiedPrincipal {
 
     pub fn expiry(&self) -> AuthorizationExpiry {
         self.expiry
+    }
+
+    pub fn grants(&self) -> &grants::GrantSet {
+        &self.grants
     }
 
     pub fn authorize_room(

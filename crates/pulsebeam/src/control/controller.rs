@@ -597,9 +597,16 @@ impl RtcAdmissionProjection<'_> {
             StagedAnswer::Sdp(answer) => (answer, None),
             StagedAnswer::Web { answer, resources } => (answer, Some(resources.as_ref())),
             StagedAnswer::Lite(bootstrap) => {
-                return creation::CreationResponse::lite(self.location, bootstrap)
-                    .validate()
-                    .map_err(OwnedAdmissionError::Image);
+                let Some(lease) = pending.authorization.as_ref() else {
+                    pulsebeam_runtime::fatal!("owned Lite creation lost verified authorization");
+                };
+                return creation::CreationResponse::lite(
+                    self.location,
+                    bootstrap,
+                    &lease.authority,
+                )
+                .validate()
+                .map_err(OwnedAdmissionError::Image);
             }
             StagedAnswer::Quic => return Err(ControllerError::ServiceUnavailable.into()),
         };

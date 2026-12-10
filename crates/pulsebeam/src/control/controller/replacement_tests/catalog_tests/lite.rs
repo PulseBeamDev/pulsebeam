@@ -8,7 +8,7 @@ use wire::{
     datagram,
 };
 
-fn use_lite(actor: &mut ControllerActor, connection: ConnectionId) {
+pub(super) fn use_lite(actor: &mut ControllerActor, connection: ConnectionId) {
     actor
         .native_connections
         .get_mut(&connection)
@@ -21,13 +21,13 @@ fn use_lite(actor: &mut ControllerActor, connection: ConnectionId) {
         .unwrap();
 }
 
-fn send(endpoint: &handoff::EndpointHandoff, request: &wire::ControlCatalogRequest) {
+pub(super) fn send(endpoint: &handoff::EndpointHandoff, request: &wire::ControlCatalogRequest) {
     assert!(endpoint.input_datagram(
         &datagram::encode_catalog_request(request, datagram::MAX_CONTROL_BYTES).unwrap()
     ));
 }
 
-fn receive(
+pub(super) fn receive(
     endpoint: &mut handoff::EndpointHandoff,
     request: &wire::ControlCatalogRequest,
 ) -> (Vec<u8>, Outcome) {
@@ -42,7 +42,7 @@ fn receive(
     (output.bytes, result.outcome.unwrap())
 }
 
-fn exchange(
+pub(super) fn exchange(
     actor: &mut ControllerActor,
     endpoint: &mut handoff::EndpointHandoff,
     request: &wire::ControlCatalogRequest,
@@ -53,14 +53,14 @@ fn exchange(
     receive(endpoint, request)
 }
 
-fn page(outcome: Outcome) -> wire::ControlCatalogPage {
+pub(super) fn page(outcome: Outcome) -> wire::ControlCatalogPage {
     let Outcome::Page(page) = outcome else {
         panic!("unexpected {outcome:?}");
     };
     page
 }
 
-fn failure(outcome: Outcome, expected: wire::FailureCode) {
+pub(super) fn failure(outcome: Outcome, expected: wire::FailureCode) {
     assert!(matches!(outcome, Outcome::Failure(failure) if failure.code() == expected));
 }
 
@@ -71,7 +71,7 @@ fn source_room(project: crate::entity::ProjectId) -> ProjectRoomKey {
     }
 }
 
-fn first_request() -> wire::ControlCatalogRequest {
+pub(super) fn first_request() -> wire::ControlCatalogRequest {
     wire::ControlCatalogRequest {
         query: 1,
         request: 1,
@@ -103,20 +103,12 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
         actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track)));
     }
     let mut request = first_request();
-    let (first_bytes, first) = exchange(&mut actor, &mut endpoint, &request);
-    let changed = wire::ControlCatalogRequest {
-        query: 5,
-        ..request.clone()
-    };
-    failure(
-        exchange(&mut actor, &mut endpoint, &changed).1,
-        wire::FailureCode::InvalidConfiguration,
-    );
-    // Treat the first result as lost. Repeating the same datagram does not mint
-    // a new view, re-scan rows, or allocate a different continuation token.
-    let (retry_bytes, _) = exchange(&mut actor, &mut endpoint, &request);
-    assert_eq!(retry_bytes, first_bytes);
-    let mut page_one = page(first);
+    // Treat the first response as lost; the retried request has to scan without a retained reply.
+    let first = page(exchange(&mut actor, &mut endpoint, &request).1);
+    assert!(actor.catalog.current_future_interests().next().is_none());
+    let mut page_one = page(exchange(&mut actor, &mut endpoint, &request).1);
+    assert_eq!(page_one.records, first.records);
+    assert!(page_one.view_revision > first.view_revision);
     assert!(matches!(page_one.progress, Some(Progress::NextCursor(_))));
     let view = page_one.view_revision;
     let mut publications = BTreeSet::new();
@@ -145,11 +137,8 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
     assert!(complete);
     assert_eq!(publications, expected);
     assert_eq!(participants, BTreeSet::from(["publisher".to_owned()]));
-    // A delayed retry cannot replace a page that already consumed its cursor.
-    failure(
-        exchange(&mut actor, &mut endpoint, &first_request()).1,
-        wire::FailureCode::ResourceGone,
-    );
+    // The server retains no response history. The reader discards this old request identity.
+    assert!(page(exchange(&mut actor, &mut endpoint, &first_request()).1).view_revision > view);
     let mut first = wire::ControlCatalogRequest {
         query: 20,
         request: 20,
@@ -175,9 +164,16 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
         exchange(&mut actor, &mut endpoint, &continuation).1,
         wire::FailureCode::ResourceGone,
     );
+    continuation.query = 20;
+    let mut modified = continuation.clone();
+    *modified.cursor.last_mut().unwrap() ^= 1;
+    failure(
+        exchange(&mut actor, &mut endpoint, &modified).1,
+        wire::FailureCode::ResourceGone,
+    );
     first.query = 21;
     first.request = 21;
-    read_cursor(&mut actor, &mut endpoint, &first);
+    let previous_view = page(exchange(&mut actor, &mut endpoint, &first).1).view_revision;
     publish_catalog_audio_at(&mut actor, room, "new-publisher", 1, connection_id(81));
     continuation.query = 20;
     continuation.request = 31;
@@ -185,16 +181,30 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
         exchange(&mut actor, &mut endpoint, &continuation).1,
         wire::FailureCode::ResourceGone,
     );
-    failure(
-        exchange(&mut actor, &mut endpoint, &first).1,
-        wire::FailureCode::ResourceGone,
-    );
+    assert!(page(exchange(&mut actor, &mut endpoint, &first).1).view_revision > previous_view);
 
     let successor = connection_id(201);
     first.query = 22;
     first.request = 22;
     continuation.query = first.query;
     continuation.request = 32;
+    continuation.cursor = read_cursor(&mut actor, &mut endpoint, &first);
+    sleep(Duration::from_secs(60)).await;
+    failure(
+        exchange(&mut actor, &mut endpoint, &continuation).1,
+        wire::FailureCode::ResourceGone,
+    );
+    continuation.cursor = read_cursor(&mut actor, &mut endpoint, &first);
+    let mut renewed = lease.clone();
+    renewed.revision = lease.revision.checked_add(1).unwrap();
+    actor
+        .core
+        .registry
+        .update_authorization(&participant, connection, renewed);
+    failure(
+        exchange(&mut actor, &mut endpoint, &continuation).1,
+        wire::FailureCode::ResourceGone,
+    );
     continuation.cursor = read_cursor(&mut actor, &mut endpoint, &first);
     actor.remove_incarnation(participant, connection);
     let (_, _, mut narrower, mut successor_endpoint) =
@@ -209,7 +219,7 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
     narrower.revision = lease.revision.saturating_add(1);
     narrower.permissions = source_permissions(&["subscribe"]);
     authorize(&mut actor, participant, successor, &narrower);
-    // Even a retry of a cached result must pass the current Discover grant.
+    // A first-page retry must pass the current Discover grant.
     failure(
         exchange(&mut actor, &mut successor_endpoint, &first_request()).1,
         wire::FailureCode::PermissionDenied,
@@ -261,7 +271,7 @@ async fn lite_catalog_never_completes_without_fresh_scoped_coverage() {
     drive(&mut actor, &[]);
     failure(
         receive(&mut endpoint, &request).1,
-        wire::FailureCode::InternalFailure,
+        wire::FailureCode::ResourceGone,
     );
     assert!(actor.catalog.current_future_interests().next().is_none());
 

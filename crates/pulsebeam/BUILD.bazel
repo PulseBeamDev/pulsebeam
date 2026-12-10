@@ -180,15 +180,23 @@ test_suite(
     tests = [":declaration_cut_model", ":declaration_association_model"],
 )
 
+py_library(
+    name = "catalog_owner_contract_lib",
+    testonly = True,
+    srcs = ["qa/catalog/catalog_owner_contract.py"],
+    imports = ["qa/catalog"],
+)
+
 [
     py_test(
         name = "catalog_%s_proof" % suite,
-        srcs = ["qa/catalog/catalog_owner_contract.py"],
-        main = "qa/catalog/catalog_owner_contract.py",
+        srcs = ["qa/catalog/run_catalog_owner_contract.py"],
+        main = "qa/catalog/run_catalog_owner_contract.py",
         size = "small",
         args = [suite, "$(rootpath :unit_tests)"],
         data = [":unit_tests"],
         target_compatible_with = ["@platforms//os:linux"],
+        deps = [":catalog_owner_contract_lib"],
     )
     for suite in ["cut", "cursor"]
 ]
@@ -222,10 +230,7 @@ py_test(
 
 py_test(
     name = "catalog_watch_contract",
-    srcs = _WATCH_MODEL_SRCS + [
-        "qa/catalog/catalog_owner_contract.py",
-        "qa/catalog/catalog_watch_contract.py",
-    ],
+    srcs = _WATCH_MODEL_SRCS + ["qa/catalog/catalog_watch_contract.py"],
     main = "qa/catalog/catalog_watch_contract.py",
     imports = ["qa/catalog"],
     size = "small",
@@ -239,7 +244,7 @@ py_test(
     ],
     tags = ["no-remote-exec"],
     target_compatible_with = ["@platforms//os:linux"],
-    deps = [":tlc_model_contract", "//tools:proof_receipt"],
+    deps = [":catalog_owner_contract_lib", ":tlc_model_contract", "//tools:proof_receipt"],
 )
 
 py_test(

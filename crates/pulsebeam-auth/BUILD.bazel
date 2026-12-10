@@ -18,7 +18,17 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = "//crates/pulsebeam-core:lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True),
+    deps = select({
+        "@platforms//cpu:wasm32": ["@wasm_crates//:serde", "@wasm_crates//:thiserror"],
+        "//conditions:default": [
+            "@crates//:data-encoding",
+            "@crates//:data-encoding-macro",
+            "@crates//:ed25519-dalek",
+            "@crates//:serde",
+            "@crates//:thiserror",
+            "@crates//:uuid",
+        ],
+    }),
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
