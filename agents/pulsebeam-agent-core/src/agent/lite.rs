@@ -80,6 +80,21 @@ impl LiteTarget {
             }
     }
 
+    pub(crate) fn publication_label(&self) -> Option<(wire::TrackKind, &str)> {
+        let Declaration::Publication(intent) = &self.action else {
+            return None;
+        };
+        let kind = match &self.resource {
+            LiteResource::MediaPublication(slot) => match slot.kind() {
+                MediaKind::Audio => wire::TrackKind::Audio,
+                MediaKind::Video => wire::TrackKind::Video,
+            },
+            LiteResource::DataPublication(_) => wire::TrackKind::Data,
+            _ => return None,
+        };
+        Some((kind, &intent.name))
+    }
+
     pub(crate) fn accepts_publication(&self, publication: &str) -> bool {
         match &self.action {
             Declaration::Publication(_) => true,

@@ -4,7 +4,10 @@ use pulsebeam_proto::{
     native_lite::Direction,
     state::{ControlResult, LiteRtpInstance, control_result::Outcome},
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 /// Exact authorization to prepare one client RTP instance on this generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +183,19 @@ impl LiteControl {
                 resource,
             });
         }
+        // Local retirement does not release the edge's publication label.
+        // Keep unrelated targets moving while the exact cutoff is outstanding.
+        let retiring_labels: BTreeSet<_> = self
+            .resources
+            .values()
+            .filter(|resource| resource.retiring)
+            .filter_map(|resource| resource.managed.as_ref()?.target.publication_label())
+            .collect();
+        wanted.retain(|_, target| {
+            target
+                .publication_label()
+                .is_none_or(|label| !retiring_labels.contains(&label))
+        });
         for (key, target) in wanted {
             if self.resources.len() >= super::MAX_RESOURCES {
                 break;
