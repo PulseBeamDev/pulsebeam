@@ -330,7 +330,7 @@ fn replay_catalog_watch(
                 let (timer, deadline) = agent.data_expiry.expect("periodic catalog recheck");
                 assert_eq!(
                     deadline - agent.data_now,
-                    crate::lite_control::DISCOVERY_RECHECK
+                    crate::resource_control::DISCOVERY_RECHECK
                 );
                 agent
                     .handle(HostEvent::Timer(crate::TimerEvent::Fired { timer }))

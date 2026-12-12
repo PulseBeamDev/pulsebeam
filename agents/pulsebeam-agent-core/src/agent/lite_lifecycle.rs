@@ -1,7 +1,7 @@
 use core::num::NonZeroU64;
 
 use super::*;
-use crate::{LiteEffect, LiteEvent, lite_control::SuccessorProof};
+use crate::{LiteEffect, LiteEvent, resource_control::SuccessorProof};
 use pulsebeam_proto::{native_lite::Create, state::control_result::Outcome};
 
 pub(super) fn parse_bootstrap(

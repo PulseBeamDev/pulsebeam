@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 
 #[test]
 fn missed_observation_rechecks_the_exact_revision_without_reapplying() {
-    let mut client = LiteControl::default();
+    let mut client = ResourceControl::default();
     client
         .connect_shared(1, NonZeroU64::MIN, BUDGET, None, at(0))
         .unwrap();
@@ -137,7 +137,7 @@ fn pre_evaluation_refusal_does_not_supply_an_observation_version() {
 
 #[test]
 fn retirement_fences_delayed_ready_before_writer_confirmation() {
-    let mut client = LiteControl::default();
+    let mut client = ResourceControl::default();
     client
         .connect_shared(1, NonZeroU64::MIN, BUDGET, None, at(0))
         .unwrap();

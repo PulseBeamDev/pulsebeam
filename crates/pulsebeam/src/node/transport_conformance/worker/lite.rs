@@ -11,7 +11,7 @@ use pulsebeam_agent_core::{
     TimerEffect, TimerEvent, TopicMode, TopicPublisher, TopicSubscriber, TrackSelector, TrackSpec,
     VideoSubscription,
     byte_record::MAX_BYTES,
-    lite_control::{BindingChange, LiteControl, Update},
+    resource_control::{BindingChange, ResourceControl, Update},
 };
 use pulsebeam_agent_lite::{
     ClientAttempt, ConnectionEntropy,
@@ -45,7 +45,7 @@ struct Peer {
     family: Family,
     agent: Agent,
     desired: DesiredState,
-    control: LiteControl,
+    control: ResourceControl,
     carriers: BTreeMap<Generation, Carrier>,
     last_physical_delete: Option<HttpRequest>,
     clock_origin: Instant,
@@ -343,7 +343,7 @@ impl Peer {
         let mut peer = Box::new(Self {
             family,
             agent: Agent::new_lite(config(endpoint, name)?.session)?,
-            control: LiteControl::default(),
+            control: ResourceControl::default(),
             carriers: BTreeMap::new(),
             last_physical_delete: None,
             desired: DesiredState {
@@ -961,7 +961,7 @@ impl Peer {
             .carriers
             .get_mut(&active)
             .context("missing Lite carrier")?;
-        let mut detached = LiteControl::default();
+        let mut detached = ResourceControl::default();
         timeout(Duration::from_secs(4), async {
             loop {
                 let now = Instant::now();

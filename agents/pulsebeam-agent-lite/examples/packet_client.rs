@@ -15,7 +15,6 @@ use pulsebeam_agent_lite::{
         Sender,
     },
     h264, jitter,
-    lite_control::{CatalogDisclosure, LiteControl, SuccessorProof},
     media::{
         H264, PacketBudget,
         descriptor::{
@@ -23,10 +22,11 @@ use pulsebeam_agent_lite::{
             TemplateDependencyStructure,
         },
     },
+    resource_control::{CatalogDisclosure, ResourceControl, SuccessorProof},
 };
 
 /// A socket and its installed association. The Agent owns HTTPS and successor
-/// policy; keep its LiteControl across replacements, not the old socket.
+/// policy; keep its ResourceControl across replacements, not the old socket.
 pub struct Leg<S> {
     pub socket: S,
     pub bindings: Bindings,
@@ -66,7 +66,7 @@ impl<S> Leg<S> {
 
     pub fn authorize(
         &mut self,
-        control: &mut LiteControl,
+        control: &mut ResourceControl,
         revision: Option<NonZeroU64>,
         disclosure: Option<CatalogDisclosure>,
         elapsed: Duration,
@@ -87,7 +87,7 @@ impl<S> Leg<S> {
         })
     }
 
-    pub fn fence(&mut self, control: &mut LiteControl) -> Result<(), bindings::Error> {
+    pub fn fence(&mut self, control: &mut ResourceControl) -> Result<(), bindings::Error> {
         self.grant = None;
         control.disconnect(self.generation.get());
         self.bindings.disconnect()

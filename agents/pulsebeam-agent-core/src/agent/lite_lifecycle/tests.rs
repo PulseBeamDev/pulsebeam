@@ -9,7 +9,7 @@ use pulsebeam_proto::{
 };
 
 use super::*;
-use crate::lite_control::{LiteControl, Update};
+use crate::resource_control::{ResourceControl, Update};
 
 const ENDPOINT: &str = "https://edge.example:8443";
 const POST_URI: &str = "https://edge.example:8443/api/v1/native/lite";
@@ -81,7 +81,7 @@ fn answer(instance: u8, location: &str, effective_uri: Option<&str>) -> HttpResp
 }
 
 fn proof() -> SuccessorProof {
-    let mut control = LiteControl::default();
+    let mut control = ResourceControl::default();
     let now = std::time::Duration::ZERO;
     control
         .connect_shared(1, core::num::NonZeroU64::MIN, BUDGET, None, now)

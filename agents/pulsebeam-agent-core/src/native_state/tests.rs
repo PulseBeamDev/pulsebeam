@@ -889,6 +889,16 @@ fn web_publication_keeps_exact_binding_and_fences_delayed_ready() {
         )
         .is_empty()
     );
+    let Outcome::Live(incumbent) = live(wire::MediaActivity::Idle) else {
+        panic!()
+    };
+    let mut wrong_label = incumbent.clone();
+    wrong_label.track.as_mut().unwrap().track_id = "other".into();
+    let mut wrong_binding = incumbent;
+    wrong_binding.binding_id += 1;
+    for stale in [wrong_label, wrong_binding] {
+        assert!(reply(&mut client, &request, 17, 99, Outcome::Live(stale)).is_empty());
+    }
     assert!(client.eligible(&resource).is_none());
     assert_eq!(
         reply(

@@ -41,6 +41,12 @@ completion/failure results remain ordered operations.
 Core does not configure WebRTC buffering. Video quality and audio source
 selection are independent of runtime buffering preferences.
 
+Lite and both WebRTC hosts share `resource_control::ResourceControl`.
+A cold track intent carries the prepared RTP or SCTP instance. A settings
+edit names its live binding instead. Missing replies trigger a retry of the
+same encoded request. A result for another generation, revision, binding or
+source cannot advance the observation version or stop retries.
+
 Native signaling evaluates each resource independently. At most one sent
 ordinary proposal per resource may remain unevaluated; newer unsent desire is
 coalesced until that evaluation arrives. Other resources progress independently,

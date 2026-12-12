@@ -20,8 +20,8 @@ SERVER_CONTROLS = (
 )
 AGENT_REPLAY = "agent::subscription::tests::closing_live_catalog_preserves_independently_owned_subscription"
 AGENT_CONTROLS = (
-    "lite_control::tests::catalog_continuation_retries_one_page_and_commits_only_the_exact_cut",
-    "lite_control::tests::catalog_scope_change_revocation_and_server_denial_clear_visibility",
+    "resource_control::tests::catalog_continuation_retries_one_page_and_commits_only_the_exact_cut",
+    "resource_control::tests::catalog_scope_change_revocation_and_server_denial_clear_visibility",
 )
 WIRE = ("open.frame", "initial_page_2.frame", "query_page_2.frame")
 

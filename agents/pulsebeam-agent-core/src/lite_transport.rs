@@ -4,7 +4,7 @@ use core::num::NonZeroU64;
 pub const MAX_LITE_ANSWER_BYTES: usize = 1_048_576;
 use pulsebeam_proto::native_lite::{Bootstrap, DirectionalCapabilities, UdpAssociation};
 
-use crate::{ConnectionId, FailureClass, Generation, lite_control::SuccessorProof};
+use crate::{ConnectionId, FailureClass, Generation, resource_control::SuccessorProof};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiteEffect {

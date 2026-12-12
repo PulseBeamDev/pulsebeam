@@ -1,9 +1,6 @@
-use super::{Error, LiteControl};
+use super::{Error, ResourceControl};
 use crate::{LiteResource, LiteTarget, TopicMode};
-use pulsebeam_proto::{
-    native_lite::Direction,
-    state::{ControlResult, LiteRtpInstance, control_result::Outcome},
-};
+use pulsebeam_proto::{native_lite::Direction, state::LiteRtpInstance};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -60,39 +57,19 @@ pub enum BindingChange {
 #[derive(Debug)]
 pub(super) struct Managed {
     target: LiteTarget,
-    binding_id: Option<u64>,
     dirty: bool,
-    fenced: bool,
+    pub(super) fenced: bool,
     fence_pending: bool,
 }
 
-impl Managed {
-    pub(super) fn observe(&mut self, result: &ControlResult) -> bool {
-        match &result.outcome {
-            Some(Outcome::Live(binding)) => {
-                if self.fenced
-                    || !self.target.accepts_publication(&binding.publication_id)
-                    || self.binding_id.is_some_and(|id| id != binding.binding_id)
-                {
-                    return false;
-                }
-                self.binding_id = Some(binding.binding_id);
-            }
-            outcome
-                if matches!(outcome, Some(Outcome::Gone(_)))
-                    || self.binding_id.is_none()
-                        && matches!(outcome, Some(Outcome::Failure(_))) =>
-            {
-                self.fence_pending |= !self.fenced;
-                self.fenced = true;
-            }
-            _ => (),
-        }
-        true
+pub(super) fn fence(managed: &mut Option<Managed>) {
+    if let Some(managed) = managed {
+        managed.fence_pending |= !managed.fenced;
+        managed.fenced = true;
     }
 }
 
-impl LiteControl {
+impl ResourceControl {
     pub(crate) fn owned_target(
         &self,
         generation: u64,
@@ -144,7 +121,7 @@ impl LiteControl {
                 managed.target = target;
                 managed.dirty = true;
             }
-            if let Some(binding) = managed
+            if let Some(binding) = resource
                 .binding_id
                 .filter(|_| managed.dirty && !managed.fenced)
             {
@@ -214,7 +191,6 @@ impl LiteControl {
                 .ok_or(Error::UnknownResource)?
                 .managed = Some(Managed {
                 target,
-                binding_id: None,
                 dirty: false,
                 fenced: false,
                 fence_pending: false,

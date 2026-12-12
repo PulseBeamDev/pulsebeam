@@ -234,7 +234,7 @@ pub(crate) enum Change {
     InitialComplete,
     CatalogPage {
         room: String,
-        problem: Option<crate::lite_control::CatalogProblem>,
+        problem: Option<crate::resource_control::CatalogProblem>,
     },
 }
 
@@ -277,7 +277,7 @@ impl ParticipantKey {
 pub(crate) struct NativeState {
     profile: validation::BindingProfile,
     web: Option<web::WebResources>,
-    quic_catalog: Option<crate::lite_control::LiteControl>,
+    quic_catalog: Option<crate::resource_control::ResourceControl>,
     revision: u64,
     subscription_grant: u64,
     targets: BTreeMap<Resource, Target>,

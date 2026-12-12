@@ -1,5 +1,5 @@
 use super::*;
-use crate::lite_control::{DISCOVERY_RECHECK as RECHECK, FAST_RETRY};
+use crate::resource_control::{DISCOVERY_RECHECK as RECHECK, FAST_RETRY};
 use wire::control_selector_page_result::Outcome as PageOutcome;
 
 #[derive(Default)]

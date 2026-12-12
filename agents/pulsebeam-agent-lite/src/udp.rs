@@ -8,7 +8,7 @@ pub use host::{bind_candidates, bind_host};
 
 use std::{io, time::Instant};
 
-use pulsebeam_agent_core::lite_control::{LiteControl, Update};
+use pulsebeam_agent_core::resource_control::{ResourceControl, Update};
 use pulsebeam_udp::{Ecn, SendStop, UdpSocket};
 
 use crate::{
@@ -43,7 +43,7 @@ pub enum Turn<T> {
 pub fn drive<T>(
     socket: &mut UdpSocket,
     bindings: &mut Bindings,
-    control: &mut LiteControl,
+    control: &mut ResourceControl,
     now: Instant,
     clock_origin: Instant,
     mut observe: impl FnMut(&mut Bindings, Instant, Event, Option<Update>) -> Option<T>,

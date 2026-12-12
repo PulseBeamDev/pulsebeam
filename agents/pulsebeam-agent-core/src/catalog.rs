@@ -1,4 +1,4 @@
-use crate::lite_control::{CatalogProblem, CatalogSnapshot, LiteControl};
+use crate::resource_control::{CatalogProblem, CatalogSnapshot, ResourceControl};
 use crate::{
     TrackOwner,
     ffi::{
@@ -162,7 +162,7 @@ impl Catalogs {
 
     pub(crate) fn reconcile_shared(
         &self,
-        control: &mut LiteControl,
+        control: &mut ResourceControl,
         now: Duration,
     ) -> Result<(), crate::SignalingError> {
         control.retain_catalog(|room| self.watches.values().any(|watch| watch.state.room == room));

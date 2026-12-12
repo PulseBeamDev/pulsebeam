@@ -1,6 +1,6 @@
 //! Own the actual RTP instances of one physical Native Lite connection.
 //!
-//! LiteControl owns desired state and authenticates the control observations
+//! ResourceControl owns desired state and authenticates the control observations
 //! against that state. This adapter owns the local packet cutoff, not signaling,
 //! entropy, socket capacity, or scheduling.
 
@@ -12,7 +12,7 @@ use std::{
 
 use pulsebeam_agent_core::{
     Generation, LiteResource, jitter,
-    lite_control::{self, BindingChange, LiteControl, MAX_RESOURCES, Preparation, Update},
+    resource_control::{self, BindingChange, MAX_RESOURCES, Preparation, ResourceControl, Update},
 };
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
@@ -96,7 +96,7 @@ pub enum Error {
     #[error("RTP receive time went backwards")]
     ReceiveTime,
     #[error(transparent)]
-    Control(#[from] lite_control::Error),
+    Control(#[from] resource_control::Error),
     #[error("could not offer protected Lite control: {0:?}")]
     ControlWrite(WriteError),
 }
@@ -355,10 +355,10 @@ impl Bindings {
     /// Execute an Authorization effect only on the carrier that produced Ready.
     pub fn authorize(
         &self,
-        control: &mut LiteControl,
+        control: &mut ResourceControl,
         generation: Generation,
         grant: Option<NonZeroU64>,
-        disclosure: Option<lite_control::CatalogDisclosure>,
+        disclosure: Option<resource_control::CatalogDisclosure>,
         elapsed: Duration,
     ) -> Result<(), Error> {
         self.check_generation(generation.get())?;
@@ -380,7 +380,7 @@ impl Bindings {
     pub fn reconcile(
         &self,
         agent: &mut crate::Agent,
-        control: &mut LiteControl,
+        control: &mut ResourceControl,
         generation: Generation,
         elapsed: Duration,
     ) -> Result<Vec<BindingChange>, Error> {
@@ -414,7 +414,7 @@ impl Bindings {
             .map_err(Error::ControlWrite)
     }
 
-    pub(crate) fn control_deadline(&self, control: &LiteControl) -> Option<Duration> {
+    pub(crate) fn control_deadline(&self, control: &ResourceControl) -> Option<Duration> {
         if self.closed || !control.is_connected(self.session.generation.get()) {
             return None;
         }
@@ -425,7 +425,7 @@ impl Bindings {
     /// schedule owns the next offer; the carrier keeps no second send queue.
     pub fn offer_control(
         &mut self,
-        control: &mut LiteControl,
+        control: &mut ResourceControl,
         at: Instant,
         elapsed: Duration,
     ) -> Result<(), Error> {
@@ -450,7 +450,7 @@ impl Bindings {
     /// host can observe readiness or cutoff in the returned update.
     pub fn receive_control(
         &mut self,
-        control: &mut LiteControl,
+        control: &mut ResourceControl,
         event: &pump::Event,
         at: Instant,
         elapsed: Duration,
@@ -468,7 +468,7 @@ impl Bindings {
         Ok(update)
     }
 
-    /// Consume changes in the order returned by LiteControl, before offering
+    /// Consume changes in the order returned by ResourceControl, before offering
     /// any new control payload. Only completion of local preparation may lag.
     /// If RTC rejects removal, local use is already fenced; close the session
     /// rather than continuing with a carrier that could not be retired.
@@ -477,7 +477,7 @@ impl Bindings {
             BindingChange::Prepare(preparation) => {
                 self.check_generation(preparation.generation())?;
                 let resource = preparation.resource();
-                // LiteControl issues monotonically increasing resource IDs.
+                // ResourceControl issues monotonically increasing resource IDs.
                 // A high-water mark fences replays without retaining tombstones.
                 if resource <= self.last_resource {
                     return Err(Error::Preparation);
@@ -503,7 +503,7 @@ impl Bindings {
     /// Install a raw binding with no adapter, or compose an optional stage.
     /// The entropy source supplies fresh SSRCs and the initial send position.
     /// Report the returned facts to
-    /// LiteControl with `binding_prepared`. If it rejects the completion,
+    /// ResourceControl with `binding_prepared`. If it rejects the completion,
     /// retire this resource locally before driving the connection again.
     /// Allocate on the actual RTC registry, including identities of retired
     /// and control encodings. The host supplies entropy and its per-attempt CNAME.
@@ -643,7 +643,7 @@ impl Bindings {
         Ok(prepared)
     }
 
-    /// Apply a resource result returned by LiteControl::receive on this
+    /// Apply a resource result returned by ResourceControl::receive on this
     /// generation, in the same turn. Do not pass unvalidated wire results.
     /// Returns whether local admission or cutoff changed.
     pub fn observe_result(

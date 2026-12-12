@@ -15,6 +15,7 @@ use crate::{
     AgentCommand, AgentConfig, AudioSubscription, DesiredState, PublicationIntent, ResourceCommand,
     ResourceResult, RtpSource, TopicSubscriber, TrackSpec,
 };
+use pulsebeam_proto::state::control_intent::Action;
 
 const ROOM: &str = "room";
 const NOW: Duration = Duration::ZERO;
@@ -78,8 +79,8 @@ fn agent() -> Agent {
     agent
 }
 
-fn control(generation: u64) -> LiteControl {
-    let mut control = LiteControl::default();
+fn control(generation: u64) -> ResourceControl {
+    let mut control = ResourceControl::default();
     control
         .connect_shared(
             generation,

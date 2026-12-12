@@ -13,7 +13,7 @@ use pulsebeam_proto::{
 };
 
 use super::*;
-use crate::lite_control::{LiteControl, Update};
+use crate::resource_control::{ResourceControl, TrackIntent, Update, refusal_failure};
 
 mod lookup;
 mod selectors;
@@ -21,7 +21,7 @@ mod selectors;
 pub(super) struct WebResources {
     generation: u64,
     bootstrap: WebResourceBootstrap,
-    control: LiteControl,
+    control: ResourceControl,
     sequence: u16,
     lookups: lookup::Lookups,
     lookup_work_pending: bool,
@@ -44,134 +44,81 @@ fn intent(
             None,
         ));
     }
-    if let Some(Declaration::Publication(publication)) = &spec.declaration
-        && let Some(Kind::Data(data)) = &publication.kind
-    {
-        let Some(Transport::SctpDataV1(parameters)) = data
-            .binding
-            .as_ref()
-            .and_then(|binding| binding.transport.as_ref())
-        else {
-            return Err(invalid);
-        };
-        if data.capture_clock.is_some()
-            || parameters.channel_incarnation != u64::from(parameters.rtp_ssrc)
-        {
-            return Err(invalid);
-        }
-        let profile = bootstrap
-            .select_byte_record(Direction::ClientToEdge)
-            .map_err(|_| invalid.clone())?;
-        return Ok((
-            Action::Publication(wire::ControlPublication {
-                name: publication.track_id.clone(),
-                profile_id: profile.id,
-                settings: spec.settings,
-                binding_id,
-                data_delivery: Some(data.delivery),
-            }),
-            if binding_id.is_none() {
-                Some(Attachment::WebByte(wire::WebByteInstance {
-                    stream_id: parameters.stream_id.ok_or(invalid)?,
-                    primary: parameters.rtp_ssrc,
-                }))
-            } else {
-                None
-            },
-        ));
-    }
-    if let Some(Declaration::Subscription(subscription)) = &spec.declaration
-        && subscription.kind() == wire::TrackKind::Data
-    {
-        let Some(Transport::SctpDataV1(parameters)) = subscription
-            .binding
-            .as_ref()
-            .and_then(|binding| binding.transport.as_ref())
-        else {
-            return Err(invalid);
-        };
-        if parameters.channel_incarnation != u64::from(parameters.rtp_ssrc) {
-            return Err(invalid);
-        }
-        let delivery = match parameters.delivery() {
-            wire::DataV1Delivery::Latest => wire::DataDelivery::Latest,
-            wire::DataV1Delivery::Unreliable => wire::DataDelivery::Lossy,
-            wire::DataV1Delivery::Reliable => wire::DataDelivery::Ordered,
-            _ => return Err(invalid),
-        };
-        let profile = bootstrap
-            .select_byte_record(Direction::EdgeToClient)
-            .map_err(|_| invalid.clone())?;
-        return Ok((
-            Action::Subscription(wire::ControlSubscription {
-                room: subscription.source_room.clone(),
-                publication_id: subscription.publication_id.clone(),
-                profile_id: profile.id,
-                settings: spec.settings,
-                binding_id,
-                data_delivery: Some(delivery.into()),
-            }),
-            if binding_id.is_none() {
-                Some(Attachment::WebByte(wire::WebByteInstance {
-                    stream_id: parameters.stream_id.ok_or(invalid)?,
-                    primary: parameters.rtp_ssrc,
-                }))
-            } else {
-                None
-            },
-        ));
-    }
-    let (binding, direction) = match spec.declaration.as_ref() {
+    let (target, binding, data, delivery) = match spec.declaration.as_ref() {
         Some(Declaration::Publication(publication)) => {
-            let binding = match publication.kind.as_ref() {
-                Some(Kind::Audio(value)) => value.binding.as_ref(),
-                Some(Kind::Video(value)) => value.binding.as_ref(),
+            let (binding, delivery) = match publication.kind.as_ref() {
+                Some(Kind::Audio(value)) => (value.binding.as_ref(), None),
+                Some(Kind::Video(value)) => (value.binding.as_ref(), None),
+                Some(Kind::Data(value)) if value.capture_clock.is_none() => {
+                    (value.binding.as_ref(), Some(value.delivery))
+                }
                 _ => return Err(invalid),
             };
-            (binding, Direction::ClientToEdge)
+            (
+                TrackIntent::Publish(publication.track_id.clone()),
+                binding,
+                delivery.is_some(),
+                delivery,
+            )
         }
-        Some(Declaration::Subscription(subscription)) => {
-            (subscription.binding.as_ref(), Direction::EdgeToClient)
-        }
-        _ => return Err(invalid),
-    };
-    let Some(Transport::Rtp(parameters)) = binding.and_then(|binding| binding.transport.as_ref())
-    else {
-        return Err(invalid);
-    };
-    let profile = bootstrap
-        .select_media(direction, parameters)
-        .map_err(|_| invalid.clone())?;
-    let attachment = if binding_id.is_none() {
-        Some(Attachment::Web(
-            wire::WebRtpInstance::try_from(parameters).map_err(|_| invalid.clone())?,
-        ))
-    } else {
-        None
-    };
-    let action = match spec.declaration.as_ref() {
-        Some(Declaration::Publication(publication)) => {
-            Action::Publication(wire::ControlPublication {
-                name: publication.track_id.clone(),
-                profile_id: profile.id,
-                settings: spec.settings,
-                binding_id,
-                data_delivery: None,
-            })
-        }
-        Some(Declaration::Subscription(subscription)) => {
-            Action::Subscription(wire::ControlSubscription {
+        Some(Declaration::Subscription(subscription)) => (
+            TrackIntent::Subscribe {
                 room: subscription.source_room.clone(),
                 publication_id: subscription.publication_id.clone(),
-                profile_id: profile.id,
-                settings: spec.settings,
-                binding_id,
-                data_delivery: None,
-            })
-        }
+            },
+            subscription.binding.as_ref(),
+            subscription.kind() == wire::TrackKind::Data,
+            None,
+        ),
         _ => return Err(invalid),
     };
-    Ok((action, attachment))
+    let direction = target.direction();
+    let (profile, attachment, delivery) =
+        match binding.and_then(|binding| binding.transport.as_ref()) {
+            Some(Transport::Rtp(parameters)) if !data => {
+                let profile = bootstrap
+                    .select_media(direction, parameters)
+                    .map_err(|_| invalid.clone())?;
+                let attachment = if binding_id.is_none() {
+                    Some(Attachment::Web(
+                        wire::WebRtpInstance::try_from(parameters).map_err(|_| invalid.clone())?,
+                    ))
+                } else {
+                    None
+                };
+                (profile.id, attachment, None)
+            }
+            Some(Transport::SctpDataV1(parameters))
+                if data && parameters.channel_incarnation == u64::from(parameters.rtp_ssrc) =>
+            {
+                let profile = bootstrap
+                    .select_byte_record(direction)
+                    .map_err(|_| invalid.clone())?;
+                let attachment = if binding_id.is_none() {
+                    Some(Attachment::WebByte(wire::WebByteInstance {
+                        stream_id: parameters.stream_id.ok_or_else(|| invalid.clone())?,
+                        primary: parameters.rtp_ssrc,
+                    }))
+                } else {
+                    None
+                };
+                let mode = match parameters.delivery() {
+                    wire::DataV1Delivery::Latest => wire::DataDelivery::Latest,
+                    wire::DataV1Delivery::Unreliable => wire::DataDelivery::Lossy,
+                    wire::DataV1Delivery::Reliable => wire::DataDelivery::Ordered,
+                    _ => return Err(invalid),
+                } as i32;
+                if delivery.is_some_and(|declared| declared != mode) {
+                    return Err(invalid);
+                }
+                (profile.id, attachment, Some(mode))
+            }
+            _ => return Err(invalid),
+        };
+    Ok((
+        target.lower(profile, spec.settings, binding_id, delivery),
+        attachment,
+    ))
 }
 
 impl NativeState {
@@ -181,14 +128,14 @@ impl NativeState {
             .ok_or(SignalingError::Invalid("missing Web resources"))
     }
 
-    pub(crate) fn catalog_control(&self) -> Option<&LiteControl> {
+    pub(crate) fn catalog_control(&self) -> Option<&ResourceControl> {
         self.web
             .as_ref()
             .map(|web| &web.control)
             .or(self.quic_catalog.as_ref())
     }
 
-    pub(crate) fn catalog_control_mut(&mut self) -> Option<&mut LiteControl> {
+    pub(crate) fn catalog_control_mut(&mut self) -> Option<&mut ResourceControl> {
         self.web
             .as_mut()
             .map(|web| &mut web.control)
@@ -200,7 +147,7 @@ impl NativeState {
         generation: u64,
         now: Duration,
     ) -> Result<(), SignalingError> {
-        let mut control = LiteControl::default();
+        let mut control = ResourceControl::default();
         control
             .connect_shared(
                 generation,
@@ -250,7 +197,7 @@ impl NativeState {
         bootstrap: WebResourceBootstrap,
         now: Duration,
     ) -> Result<(), SignalingError> {
-        let mut control = LiteControl::web();
+        let mut control = ResourceControl::web();
         control
             .connect_shared(
                 generation,
@@ -510,14 +457,7 @@ impl NativeState {
                 Some(Update::ResourceRefused(refusal)) => (
                     refusal.resource,
                     refusal.revision,
-                    Some(Outcome::Failure(wire::Failure {
-                        code: if refusal.reason() == wire::resource_refusal::Reason::Capacity {
-                            wire::FailureCode::CapacityExceeded.into()
-                        } else {
-                            wire::FailureCode::InvalidConfiguration.into()
-                        },
-                        diagnostic: String::new(),
-                    })),
+                    Some(Outcome::Failure(refusal_failure(&refusal))),
                 ),
                 Some(Update::Session {
                     authorization,
@@ -530,7 +470,7 @@ impl NativeState {
                         closed,
                         diagnostic: String::new(),
                         successor_receipt: successor
-                            .map(crate::lite_control::SuccessorProof::into_receipt),
+                            .map(crate::resource_control::SuccessorProof::into_receipt),
                     };
                     let changed = self.observe_session(session)?;
                     let web = self.web_mut()?;
@@ -571,17 +511,10 @@ impl NativeState {
                     .into_iter()
                     .collect());
             }
-            Some(Outcome::Live(live)) if live.binding_id == reference && !owned.retiring => {
+            Some(Outcome::Live(live)) => {
                 let track = live
                     .track
                     .ok_or(SignalingError::Invalid("missing media metadata"))?;
-                if let Some(Declaration::Subscription(subscription)) =
-                    owned.sent.declaration.as_ref()
-                    && (subscription.publication_id != track.publication_id
-                        || subscription.source_room != track.room_id)
-                {
-                    return Err(SignalingError::Invalid("unexpected media source"));
-                }
                 let participant = wire::Participant {
                     participant_id: track.participant_id.clone(),
                     room_id: track.room_id.clone(),

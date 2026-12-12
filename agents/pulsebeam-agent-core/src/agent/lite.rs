@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pulsebeam_proto::{
     native_lite::{Direction, PayloadFormat, ProfileTable},
-    state::{self as wire, control_intent::Action, track::Kind, validation::formats_equivalent},
+    state::{self as wire, track::Kind, validation::formats_equivalent},
 };
 
 use super::{Agent, Session, Transport, lite_lifecycle::DataPublication};
 use crate::{
     Generation, MediaKind, MediaSlot, TopicMode, TrackOwner, TrackSelector, VideoCodecRequirement,
-    lite_control::{BindingChange, Error, LiteControl},
+    resource_control::{BindingChange, Error, ResourceControl, TrackIntent, refusal_failure},
 };
 
 /// Logical demand is not a physical resource ID. Retargeting a slot to a
@@ -31,13 +31,10 @@ pub(crate) struct LiteTarget {
     pub resource: LiteResource,
     pub receive_mode: Option<TopicMode>,
     owner: Option<TrackOwner>,
-    action: Declaration,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Declaration {
-    Publication(wire::ControlPublication),
-    Subscription(wire::ControlSubscription),
+    target: TrackIntent,
+    profile_id: u32,
+    settings: wire::ResourceSettings,
+    delivery: Option<i32>,
 }
 
 impl LiteTarget {
@@ -46,17 +43,11 @@ impl LiteTarget {
     }
 
     pub fn direction(&self) -> Direction {
-        match self.action {
-            Declaration::Publication(_) => Direction::ClientToEdge,
-            Declaration::Subscription(_) => Direction::EdgeToClient,
-        }
+        self.target.direction()
     }
 
     pub fn profile_id(&self) -> u32 {
-        match &self.action {
-            Declaration::Publication(intent) => intent.profile_id,
-            Declaration::Subscription(intent) => intent.profile_id,
-        }
+        self.profile_id
     }
 
     /// Only settings may change on a live binding. A released and re-created
@@ -65,23 +56,13 @@ impl LiteTarget {
         self.resource == next.resource
             && self.owner == next.owner
             && self.receive_mode == next.receive_mode
-            && match (&self.action, &next.action) {
-                (Declaration::Publication(a), Declaration::Publication(b)) => {
-                    a.name == b.name
-                        && a.profile_id == b.profile_id
-                        && a.data_delivery == b.data_delivery
-                }
-                (Declaration::Subscription(a), Declaration::Subscription(b)) => {
-                    a.room == b.room
-                        && a.publication_id == b.publication_id
-                        && a.profile_id == b.profile_id
-                }
-                _ => false,
-            }
+            && self.target == next.target
+            && self.profile_id == next.profile_id
+            && self.delivery == next.delivery
     }
 
     pub(crate) fn publication_label(&self) -> Option<(wire::TrackKind, &str)> {
-        let Declaration::Publication(intent) = &self.action else {
+        let TrackIntent::Publish(name) = &self.target else {
             return None;
         };
         let kind = match &self.resource {
@@ -92,14 +73,7 @@ impl LiteTarget {
             LiteResource::DataPublication(_) => wire::TrackKind::Data,
             _ => return None,
         };
-        Some((kind, &intent.name))
-    }
-
-    pub(crate) fn accepts_publication(&self, publication: &str) -> bool {
-        match &self.action {
-            Declaration::Publication(_) => true,
-            Declaration::Subscription(intent) => intent.publication_id == publication,
-        }
+        Some((kind, name))
     }
 
     /// A settings edit names the installed binding; a cold target carries no
@@ -110,16 +84,12 @@ impl LiteTarget {
         revision: u64,
         binding_id: Option<u64>,
     ) -> wire::ControlIntent {
-        let action = match self.action.clone() {
-            Declaration::Publication(mut intent) => {
-                intent.binding_id = binding_id;
-                Action::Publication(intent)
-            }
-            Declaration::Subscription(mut intent) => {
-                intent.binding_id = binding_id;
-                Action::Subscription(intent)
-            }
-        };
+        let action = self.target.clone().lower(
+            self.profile_id,
+            Some(self.settings),
+            binding_id,
+            self.delivery,
+        );
         wire::ControlIntent {
             resource,
             revision,
@@ -133,7 +103,7 @@ impl Agent {
     /// its exact local binding. This state is observational, not send authority.
     pub fn observe_lite_resource(
         &mut self,
-        control: &LiteControl,
+        control: &ResourceControl,
         generation: Generation,
         result: wire::ControlResult,
         ready: bool,
@@ -162,16 +132,10 @@ impl Agent {
 
     pub fn observe_lite_data_publication_refusal(
         &mut self,
-        control: &LiteControl,
+        control: &ResourceControl,
         generation: Generation,
         refusal: wire::ResourceRefusal,
     ) {
-        use wire::resource_refusal::Reason;
-        let code = match refusal.reason() {
-            Reason::Capacity => wire::FailureCode::CapacityExceeded,
-            Reason::Stale | Reason::Changed => wire::FailureCode::InvalidConfiguration,
-            Reason::Unspecified => return,
-        };
         self.record_lite_data_publication(
             control,
             generation,
@@ -179,17 +143,14 @@ impl Agent {
                 resource: refusal.resource,
                 revision: refusal.revision,
                 version: None,
-                outcome: wire::control_result::Outcome::Failure(wire::Failure {
-                    code: code.into(),
-                    ..wire::Failure::default()
-                }),
+                outcome: wire::control_result::Outcome::Failure(refusal_failure(&refusal)),
             },
         );
     }
 
     fn record_lite_data_publication(
         &mut self,
-        control: &LiteControl,
+        control: &ResourceControl,
         generation: Generation,
         observed: DataPublication,
     ) {
@@ -218,7 +179,11 @@ impl Agent {
         self.bump_snapshot();
     }
 
-    pub fn retire_lite_data_publications(&mut self, control: &LiteControl, generation: Generation) {
+    pub fn retire_lite_data_publications(
+        &mut self,
+        control: &ResourceControl,
+        generation: Generation,
+    ) {
         let Some(Session::Lite(lite)) = self
             .active
             .as_mut()
@@ -286,7 +251,7 @@ impl Agent {
     /// No result from this projection constitutes admission or cutoff.
     pub fn reconcile_lite(
         &self,
-        control: &mut LiteControl,
+        control: &mut ResourceControl,
         generation: u64,
         room: &str,
         participant: &str,
@@ -325,7 +290,7 @@ impl Agent {
         room: &str,
         participant: &str,
         profiles: &ProfileTable,
-        control: &LiteControl,
+        control: &ResourceControl,
     ) -> Vec<LiteTarget> {
         if !self.desired.connected || self.snapshot.desired_room.as_deref() != Some(room) {
             return Vec::new();
@@ -509,7 +474,7 @@ fn matches_selector(track: &wire::Track, selector: &TrackSelector) -> bool {
 }
 
 fn catalog_track<'a>(
-    control: &'a LiteControl,
+    control: &'a ResourceControl,
     room: &str,
     matches: impl Fn(&wire::Track) -> bool,
 ) -> Option<&'a wire::Track> {
@@ -541,16 +506,13 @@ fn publication(
         resource,
         receive_mode: None,
         owner,
-        action: Declaration::Publication(wire::ControlPublication {
-            name: name.into(),
-            profile_id,
-            settings: Some(wire::ResourceSettings {
-                enabled: Some(enabled),
-                receive: None,
-            }),
-            binding_id: None,
-            data_delivery: mode.map(|mode| mode.delivery().into()),
-        }),
+        target: TrackIntent::Publish(name.into()),
+        profile_id,
+        settings: wire::ResourceSettings {
+            enabled: Some(enabled),
+            receive: None,
+        },
+        delivery: mode.map(|mode| mode.delivery().into()),
     }
 }
 
@@ -566,17 +528,16 @@ fn subscription(
         resource,
         receive_mode,
         owner: None,
-        action: Declaration::Subscription(wire::ControlSubscription {
+        target: TrackIntent::Subscribe {
             room,
             publication_id,
-            profile_id,
-            settings: Some(wire::ResourceSettings {
-                enabled: Some(true),
-                receive,
-            }),
-            binding_id: None,
-            data_delivery: None,
-        }),
+        },
+        profile_id,
+        settings: wire::ResourceSettings {
+            enabled: Some(true),
+            receive,
+        },
+        delivery: None,
     }
 }
 

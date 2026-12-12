@@ -1,4 +1,4 @@
-//! Native Lite resource and catalog control, independent of RTP and I/O.
+//! Resource and catalog control shared by Lite and WebRTC, independent of RTP and I/O.
 //!
 //! The host binds a ready, authenticated control carrier, gives it a monotonically
 //! increasing generation, and supplies monotonic times on one clock. Offer each
@@ -17,10 +17,12 @@ use std::{collections::BTreeMap, fmt, num::NonZeroU64, time::Duration};
 use catalog::Query;
 pub use catalog::{CatalogProblem, CatalogSnapshot, CatalogView};
 pub use pulsebeam_core::disclosure::CatalogDisclosure;
+use pulsebeam_proto::native_lite::Direction;
 use pulsebeam_proto::state::{
-    ControlIntent, ControlOwnershipRequest, ControlResult, LiteRtpInstance, ResourceRefusal,
-    ResourceRequest, SuccessorReceipt, control_intent::Action, control_result::Outcome, datagram,
-    resource_request::Attachment, validation::is_application_name,
+    self as wire, ControlIntent, ControlOwnershipRequest, ControlResult, LiteRtpInstance,
+    ResourceRefusal, ResourceRequest, SuccessorReceipt, control_intent::Action,
+    control_result::Outcome, datagram, resource_request::Attachment,
+    validation::is_application_name,
 };
 
 /// Simultaneously active, reserved, or retiring resource lifetimes.
@@ -108,7 +110,7 @@ impl fmt::Debug for SuccessorProof {
 }
 
 #[derive(Debug, Default)]
-pub struct LiteControl {
+pub struct ResourceControl {
     generation: u64,
     resource_generation: Option<NonZeroU64>,
     budget: Option<usize>,
@@ -128,8 +130,86 @@ enum OwnershipQuery {
     Pending { request: u64, retry: Retry },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrackIntent {
+    Publish(String),
+    Subscribe {
+        room: String,
+        publication_id: String,
+    },
+}
+
+impl TrackIntent {
+    pub(crate) fn direction(&self) -> Direction {
+        match self {
+            Self::Publish(_) => Direction::ClientToEdge,
+            Self::Subscribe { .. } => Direction::EdgeToClient,
+        }
+    }
+
+    pub(crate) fn lower(
+        self,
+        profile_id: u32,
+        settings: Option<wire::ResourceSettings>,
+        binding_id: Option<u64>,
+        data_delivery: Option<i32>,
+    ) -> Action {
+        match self {
+            Self::Publish(name) => Action::Publication(wire::ControlPublication {
+                name,
+                profile_id,
+                settings,
+                binding_id,
+                data_delivery,
+            }),
+            Self::Subscribe {
+                room,
+                publication_id,
+            } => Action::Subscription(wire::ControlSubscription {
+                room,
+                publication_id,
+                profile_id,
+                settings,
+                binding_id,
+                data_delivery,
+            }),
+        }
+    }
+
+    fn matches(&self, live: &wire::ControlLive) -> bool {
+        match self {
+            Self::Publish(name) => live
+                .track
+                .as_ref()
+                .is_none_or(|track| track.track_id == *name),
+            Self::Subscribe {
+                room,
+                publication_id,
+            } => {
+                live.publication_id == *publication_id
+                    && live
+                        .track
+                        .as_ref()
+                        .is_none_or(|track| track.room_id == *room)
+            }
+        }
+    }
+}
+
+pub(crate) fn refusal_failure(refusal: &ResourceRefusal) -> wire::Failure {
+    wire::Failure {
+        code: if refusal.reason() == wire::resource_refusal::Reason::Capacity {
+            wire::FailureCode::CapacityExceeded.into()
+        } else {
+            wire::FailureCode::InvalidConfiguration.into()
+        },
+        diagnostic: String::new(),
+    }
+}
+
 #[derive(Debug, Default)]
 struct Resource {
+    binding_id: Option<u64>,
     revision: u64,
     retiring: bool,
     gone: bool,
@@ -139,12 +219,13 @@ struct Resource {
 
 #[derive(Debug)]
 struct ResourceImage {
+    track: Option<TrackIntent>,
     version: u64,
     observed: bool,
     retry: Retry,
 }
 
-impl LiteControl {
+impl ResourceControl {
     pub(crate) fn web() -> Self {
         Self {
             last_resource: datagram::WEB_RESOURCE_KEY_BIT,
@@ -201,6 +282,7 @@ impl LiteControl {
         self.ownership = None;
         self.resources.retain(|_, resource| {
             resource.sent = None;
+            resource.binding_id = None;
             !resource.retiring && !resource.gone && resource.managed.is_none()
         });
         for query in self.queries.values_mut() {
@@ -262,7 +344,7 @@ impl LiteControl {
         self.submit_shared(generation, intent, instance.map(Attachment::Lite), now)
     }
 
-    pub fn submit_shared(
+    pub(crate) fn submit_shared(
         &mut self,
         generation: u64,
         intent: ControlIntent,
@@ -284,17 +366,7 @@ impl LiteControl {
         if intent.revision < resource.revision {
             return Err(Error::Revision);
         }
-        let revision = intent.revision;
-        let bytes = datagram::encode_resource_request(
-            &ResourceRequest {
-                generation: epoch.get(),
-                intent: Some(intent),
-                attachment,
-            },
-            budget,
-        )
-        .map_err(Error::Codec)?;
-        resource.install(revision, bytes, now)
+        resource.install(epoch, intent, attachment, budget, now)
     }
 
     /// Terminal logical retirement, including while disconnected. Stop local
@@ -317,16 +389,7 @@ impl LiteControl {
             )),
         };
         let epoch = self.resource_generation.ok_or(Error::Generation)?;
-        let bytes = datagram::encode_resource_request(
-            &ResourceRequest {
-                generation: epoch.get(),
-                intent: Some(intent),
-                attachment: None,
-            },
-            budget,
-        )
-        .map_err(Error::Codec)?;
-        resource.install(revision, bytes, now)?;
+        resource.install(epoch, intent, None, budget, now)?;
         resource.retiring = true;
         Ok(())
     }
@@ -573,6 +636,9 @@ impl LiteControl {
                 {
                     return None;
                 }
+                if resource.binding_id.is_none() {
+                    managed::fence(&mut resource.managed);
+                }
                 image.retry.deadline = None;
                 image.observed = true;
                 Some(Update::ResourceRefused(refusal))
@@ -587,18 +653,32 @@ impl LiteControl {
                 if result.revision != resource.revision
                     || result.version <= image.version
                     || image.retry.attempts == 0
-                    || match result.outcome {
-                        Some(Outcome::Live(_) | Outcome::Gone(_)) => resource.retiring,
-                        Some(Outcome::Retired(_)) => !resource.retiring,
-                        _ => false,
-                    }
+                    || resource.gone && !resource.retiring
                 {
                     return None;
                 }
-                if let Some(managed) = &mut resource.managed
-                    && !managed.observe(&result)
-                {
-                    return None;
+                match result.outcome.as_ref()? {
+                    Outcome::Live(live) => {
+                        if resource.retiring
+                            || !image.track.as_ref()?.matches(live)
+                            || web && (live.binding_id != result.resource || live.track.is_none())
+                            || resource.binding_id.is_some_and(|id| id != live.binding_id)
+                            || resource.managed.as_ref().is_some_and(|m| m.fenced)
+                        {
+                            return None;
+                        }
+                        resource.binding_id = Some(live.binding_id);
+                    }
+                    Outcome::Selector(_) if resource.retiring || image.track.is_some() => {
+                        return None;
+                    }
+                    Outcome::Retired(_) if !resource.retiring => return None,
+                    Outcome::Gone(_) if resource.retiring => return None,
+                    Outcome::Gone(_) => managed::fence(&mut resource.managed),
+                    Outcome::Failure(_) if resource.binding_id.is_none() => {
+                        managed::fence(&mut resource.managed);
+                    }
+                    _ => {}
                 }
                 image.version = result.version;
                 image.observed = true;
@@ -673,7 +753,21 @@ enum Target<'a> {
 }
 
 impl Resource {
-    fn install(&mut self, revision: u64, bytes: Vec<u8>, now: Duration) -> Result<(), Error> {
+    fn install(
+        &mut self,
+        epoch: NonZeroU64,
+        intent: ControlIntent,
+        attachment: Option<Attachment>,
+        budget: usize,
+        now: Duration,
+    ) -> Result<(), Error> {
+        let revision = intent.revision;
+        let request = ResourceRequest {
+            generation: epoch.get(),
+            intent: Some(intent),
+            attachment,
+        };
+        let bytes = datagram::encode_resource_request(&request, budget).map_err(Error::Codec)?;
         if let Some(current) = &self.sent
             && revision == self.revision
         {
@@ -683,9 +777,19 @@ impl Resource {
                 Err(Error::Revision)
             };
         }
+        let track = match request.intent.and_then(|intent| intent.action) {
+            Some(Action::Publication(p)) => Some(TrackIntent::Publish(p.name)),
+            Some(Action::Subscription(s)) => Some(TrackIntent::Subscribe {
+                room: s.room,
+                publication_id: s.publication_id,
+            }),
+            Some(Action::Selector(_) | Action::Retire(_)) => None,
+            _ => return Err(Error::Codec(datagram::Error::Structure)),
+        };
         let version = self.sent.as_ref().map_or(0, |current| current.version);
         self.revision = revision;
         self.sent = Some(ResourceImage {
+            track,
             version,
             observed: false,
             retry: Retry::new(bytes, now),

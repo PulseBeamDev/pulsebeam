@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    TrackResources, lite_control::CatalogView, observer::WatchStateObserver,
+    TrackResources, observer::WatchStateObserver, resource_control::CatalogView,
     tests::native_connection,
 };
 use wire::control_catalog_result::Outcome;

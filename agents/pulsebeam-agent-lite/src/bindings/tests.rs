@@ -5,7 +5,7 @@ use std::time::Duration;
 use pulsebeam_agent_core::{
     Agent, AgentCommand, AgentConfig, DesiredState, TopicMode, TopicPublisher, TopicRegistrations,
     TopicSubscriber,
-    lite_control::{LiteControl, Update},
+    resource_control::{ResourceControl, Update},
     rtp_data::{ByteStream, Sender},
 };
 use pulsebeam_core::rtp_wire::RtpHeader;
@@ -23,7 +23,7 @@ const NOW: Duration = Duration::ZERO;
 const BUDGET: usize = datagram::MAX_CONTROL_BYTES;
 const PT: u8 = 107;
 
-fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
+fn setup(at: Instant) -> (Bindings, Agent, ResourceControl) {
     let capability = DirectionCapabilities {
         rtp: wire::RtpCapabilities {
             header_extensions: vec![MID_EXTENSION.into()],
@@ -104,7 +104,7 @@ fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
     )
     .unwrap();
     agent.command(AgentCommand::Join("room".into())).unwrap();
-    let mut control = LiteControl::default();
+    let mut control = ResourceControl::default();
     control
         .connect_shared(
             GEN,
@@ -136,7 +136,7 @@ fn superseded_binding_cannot_consume_successor_control_due_now() {
     assert_eq!(message.generation, GEN + 1);
 }
 
-fn reconcile(bindings: &Bindings, agent: &Agent, control: &mut LiteControl) -> BindingChange {
+fn reconcile(bindings: &Bindings, agent: &Agent, control: &mut ResourceControl) -> BindingChange {
     let [change]: [BindingChange; 1] = agent
         .reconcile_lite(
             control,
@@ -187,7 +187,7 @@ fn live(resource: u64, publication_id: &str) -> ControlResult {
 
 fn observe(
     bindings: &mut Bindings,
-    control: &mut LiteControl,
+    control: &mut ResourceControl,
     result: &ControlResult,
     now: Instant,
 ) -> bool {

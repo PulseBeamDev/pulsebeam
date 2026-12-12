@@ -23,8 +23,8 @@ fn at(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
 
-fn connected() -> LiteControl {
-    let mut control = LiteControl::default();
+fn connected() -> ResourceControl {
+    let mut control = ResourceControl::default();
     control
         .connect_shared(1, epoch(1), BUDGET, NonZeroU64::new(1), at(0))
         .unwrap();
@@ -141,7 +141,7 @@ fn instance(primary: u32) -> LiteRtpInstance {
     }
 }
 
-fn offer(control: &mut LiteControl, ms: u64) -> Transmission {
+fn offer(control: &mut ResourceControl, ms: u64) -> Transmission {
     control.poll(at(ms)).unwrap().unwrap()
 }
 
@@ -316,7 +316,13 @@ fn exact_revision_version_and_retirement_fence_reordered_results() {
             .is_none()
     );
     offer(&mut control, 2);
+    let Outcome::Live(mut wrong_binding) = live() else {
+        panic!()
+    };
+    wrong_binding.binding_id += 1;
     for bytes in [
+        result(id, 3, 100, Outcome::Live(wrong_binding)),
+        result(id, 3, 100, Outcome::Selector(Default::default())),
         result(id, 2, 100, live()),
         result(id, 3, 5, live()),
         result(id, 4, 100, live()),
@@ -722,7 +728,7 @@ fn successor_reveals_only_attested_rows_after_repeated_fences() {
         .unwrap()
         .discover_scope(),
     };
-    let mut control = LiteControl::default();
+    let mut control = ResourceControl::default();
     control
         .connect_shared(1, epoch(1), BUDGET, None, at(0))
         .unwrap();
@@ -835,7 +841,7 @@ fn even_empty_catalog_pages_spend_the_cut_budget() {
 
 #[test]
 fn capacity_and_payload_budget_are_enforced_without_enqueuing_invalid_work() {
-    let mut control = LiteControl::default();
+    let mut control = ResourceControl::default();
     control
         .connect_shared(1, epoch(1), 16, NonZeroU64::new(1), at(0))
         .unwrap();
