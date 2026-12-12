@@ -41,7 +41,8 @@ def configure(settings, cargo, rustc, toolchain):
     launcher(server, analyzer, environment)
     settings["rust-analyzer.server.path"] = str(server)
     settings["rust-analyzer.check.overrideCommand"] = [
-        str(directory / "flycheck.exe"), "--saved-file", "$saved_file",
+        str(Path(sys.executable).resolve()), str(Path(__file__).resolve().with_name("rust_flycheck.py")),
+        str(directory.parent), "$saved_file",
     ]
     settings["rust-analyzer.check.invocationStrategy"] = "once"
     settings["rust-analyzer.check.workspace"] = False

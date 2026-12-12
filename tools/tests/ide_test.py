@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -17,6 +18,41 @@ def load_tool(name):
 
 ide = load_tool("ide")
 rust_ide = load_tool("rust_ide")
+flycheck = load_tool("rust_flycheck")
+
+
+class SavedFileTests(unittest.TestCase):
+    def test_discovery_then_exact_source_then_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "BUILD").touch()
+            package = root / "sdk"
+            package.mkdir()
+            (package / "BUILD.bazel").touch()
+            source = package / "src/net.rs"
+            sidecar = root / ".rules_rust_analyzer/toolchain_info.json"
+            sidecar.parent.mkdir()
+            rules = "<query>" + "".join(
+                f'<rule name="//sdk:{name}"><list name="srcs">'
+                f'<label value="//sdk:src/{file}"/></list></rule>'
+                for name, file in [("other", "net.rs.old"), ("sim", "net.rs"), ("lib", "net.rs")]
+            ) + "</query>"
+            with patch.object(subprocess, "check_output", return_value=rules) as query:
+                sidecar.write_text(json.dumps({"file_labels": {str(source): "//sdk:sim"}}))
+                self.assertEqual(flycheck.owner(root, source), "//sdk:sim")
+                query.assert_not_called()
+                sidecar.write_text(json.dumps({"file_labels": {
+                    str(package / "src/lib.rs"): "//sdk:sim",
+                    str(package / "src/other.rs"): "//sdk:other",
+                }}))
+                self.assertEqual(flycheck.owner(root, source), "//sdk:sim")
+                expression = query.call_args.args[0][-1]
+                self.assertIn('"//sdk:*"', expression)
+                self.assertIn('kind("^rust_', expression)
+                sidecar.unlink()
+                self.assertEqual(flycheck.owner(root, source), "//sdk:lib")
+                with self.assertRaises(ValueError):
+                    flycheck.owner(root, package / "src/missing.rs")
 
 
 class RustLauncherTests(unittest.TestCase):

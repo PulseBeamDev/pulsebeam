@@ -68,7 +68,7 @@ py_test(
 
 py_binary(
     name = "rust_ide",
-    srcs = ["rust_ide.py"],
+    srcs = ["rust_ide.py", "rust_flycheck.py"],
     args = [
         "$(rootpath @rules_rust//tools/rust_analyzer:setup)",
         "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
@@ -86,7 +86,7 @@ py_binary(
 
 py_test(
     name = "ide_contract",
-    srcs = ["tests/ide_test.py", "ide.py", "rust_ide.py"],
+    srcs = ["tests/ide_test.py", "ide.py", "rust_ide.py", "rust_flycheck.py"],
     main = "tests/ide_test.py",
     env = {"PYTHONDONTWRITEBYTECODE": "1"},
 )

@@ -179,7 +179,9 @@ allocation-free. Review this behavior patch when updating the upstream revision.
 - `rust_ide.py` uses the `rules_rust` setup command to install discovery and
   flycheck. It adapts the settings for Neovim or JSON clients and installs a
   server launcher with the matching Cargo, Rustc and Rustfmt environment.
-  A flycheck patch excludes non-compiling filegroups from owner lookup.
+  For saved files missing from the discovery map, `rust_flycheck.py` selects
+  a Rust compilation target with that exact source in its package, preferring
+  discovered targets and breaking ties by label. Stock flycheck runs diagnostics.
 - `ide.py` materializes ignored generated SDK/framework assets and locked editor
   dependency trees. Rust crate/configuration information comes exclusively from
   upstream rules_rust discovery. No bespoke language server/project graph exists.
