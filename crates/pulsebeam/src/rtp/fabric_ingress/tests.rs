@@ -563,7 +563,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
             position: Position::LowSequence(sequence),
             protected_bytes: NonZeroU16::new(protected_bytes),
             media: bytes.map(|payload| OwnedCopy {
-                payload: payload.into(),
+                bytes: payload.into(),
                 marker: true,
                 timestamp: 30,
                 is_repair: false,

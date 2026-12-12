@@ -67,7 +67,6 @@ fn install_receiver(
                 ))),
             }),
         }],
-        ..Default::default()
     };
     assert!(endpoint.input(codec::encode_client(&request).unwrap()));
     actor.service_native_connections();

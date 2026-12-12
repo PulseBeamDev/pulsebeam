@@ -424,10 +424,9 @@ impl CatalogRuntime {
                 .watches
                 .get_mut(&(interest.scope.viewer, interest.watch_id))
             && watch.interest == Some(interest.scope)
+            && let Some(read) = &mut watch.remote
         {
-            if let Some(read) = &mut watch.remote {
-                read.revision_changed = true;
-            }
+            read.revision_changed = true;
         }
         self.notify(interest);
     }

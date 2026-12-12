@@ -323,7 +323,6 @@ pub(super) fn check(source: &Track) {
                     ))),
                 }),
             }],
-            ..Default::default()
         })
         .unwrap(),
         &mut sink,
@@ -356,7 +355,6 @@ pub(super) fn check(source: &Track) {
                     ))),
                 }),
             }],
-            ..Default::default()
         })
         .unwrap(),
         &mut sink,

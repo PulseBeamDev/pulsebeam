@@ -336,7 +336,6 @@ impl NativeSession {
             self.encode_batch(&wire::ServerStateBatch {
                 records: vec![record],
                 initial_complete: false,
-                ..Default::default()
             })
             .map_err(OutputError::Encode)?;
         }
@@ -2846,7 +2845,6 @@ fn live_fits(spec: &wire::ResourceSpec) -> bool {
     wire::ServerStateBatch {
         records: vec![record],
         initial_complete: true,
-        ..Default::default()
     }
     .encoded_len()
         <= codec::MAX_FRAME_SIZE
@@ -2870,7 +2868,6 @@ pub(super) fn execution_fits(live: &wire::LiveResource) -> bool {
                 value: Some(wire::confirmed_state::Value::Owned(Box::new(live))),
             }),
         }],
-        ..Default::default()
     }
     .encoded_len()
         <= codec::MAX_FRAME_SIZE

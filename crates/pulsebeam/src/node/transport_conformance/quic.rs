@@ -155,9 +155,12 @@ async fn witness(ip: IpAddr) -> Result<()> {
                     }
                 }
             }
-            ingress.poll_initials(&mut std::task::Context::from_waker(std::task::Waker::noop()), |handle| {
-                schedule.wake(handle);
-            });
+            ingress.poll_initials(
+                &mut std::task::Context::from_waker(std::task::Waker::noop()),
+                |handle| {
+                    schedule.wake(handle);
+                },
+            );
             for handle in ingress.resume_writes() {
                 schedule.wake(handle);
             }

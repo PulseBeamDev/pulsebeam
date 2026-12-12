@@ -2328,7 +2328,7 @@ impl Connection {
         let Some(payload) = self
             .native_handoff
             .as_mut()
-            .and_then(|handoff| handoff.output_datagram())
+            .and_then(EndpointHandoff::output_datagram)
         else {
             return;
         };

@@ -511,11 +511,12 @@ pub(crate) struct MediaIngress {
 }
 
 struct OwnedCopy {
-    payload: Box<[u8]>,
+    // Extension values in order, followed by the payload, in a single allocation.
+    bytes: Box<[u8]>,
     is_repair: bool,
     marker: bool,
     timestamp: u32,
-    extensions: ArrayVec<(ExtensionKind, Box<[u8]>), 8>,
+    extensions: ArrayVec<(ExtensionKind, usize), 8>,
     extension_width: Option<ExtensionWidth>,
 }
 
@@ -587,17 +588,31 @@ impl MediaIngress {
             ready_at,
             position,
             protected_bytes,
-            media: (!input.payload.is_empty()).then(|| OwnedCopy {
-                payload: input.payload.into(),
-                is_repair: input.is_repair,
-                marker: input.marker,
-                timestamp: input.timestamp,
-                extensions: input
+            media: (!input.payload.is_empty()).then(|| {
+                let size = input
+                    .extensions
+                    .iter()
+                    .fold(input.payload.len(), |size, e| {
+                        size.saturating_add(e.value.len())
+                    });
+                let mut bytes = Vec::with_capacity(size);
+                let extensions = input
                     .extensions
                     .into_iter()
-                    .map(|e| (e.kind, e.value.into()))
-                    .collect(),
-                extension_width: input.extension_width,
+                    .map(|e| {
+                        bytes.extend_from_slice(e.value);
+                        (e.kind, e.value.len())
+                    })
+                    .collect();
+                bytes.extend_from_slice(input.payload);
+                OwnedCopy {
+                    bytes: bytes.into_boxed_slice(),
+                    is_repair: input.is_repair,
+                    marker: input.marker,
+                    timestamp: input.timestamp,
+                    extensions,
+                    extension_width: input.extension_width,
+                }
             }),
         }
     }
@@ -606,16 +621,21 @@ impl MediaIngress {
         let Some(media) = &self.media else {
             return admit(Input::PrimaryPadding);
         };
+        let mut payload = media.bytes.as_ref();
         let extensions: ArrayVec<_, 8> = media
             .extensions
             .iter()
-            .map(|(kind, value)| Extension { kind: *kind, value })
+            .map(|&(kind, len)| {
+                let (value, rest) = payload.split_at(len);
+                payload = rest;
+                Extension { kind, value }
+            })
             .collect();
         admit(Input::Media(MediaCopy {
             is_repair: media.is_repair,
             marker: media.marker,
             timestamp: media.timestamp,
-            payload: &media.payload,
+            payload,
             extensions: &extensions,
             extension_width: media.extension_width,
         }))

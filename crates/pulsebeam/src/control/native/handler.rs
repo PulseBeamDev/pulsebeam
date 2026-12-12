@@ -197,7 +197,7 @@ impl StateProtocolHandler {
                 request: request.request,
                 successor: self.model.current_successor_receipt(unix_now).cloned(),
                 authorization: (lite.carrier == ResourceCarrier::Web)
-                    .then(|| self.model.session_state()?.authorization.clone())
+                    .then(|| self.model.session_state()?.authorization)
                     .flatten(),
                 closed: None,
             };
@@ -439,10 +439,10 @@ impl StateProtocolHandler {
         if let Some(progress) = self.handoff.progress() {
             self.model.commit_sent(progress)?;
         }
-        if let Some(opened) = self.handoff.opened() {
-            if self.uses_ordered_state() {
-                self.model.set_cid(opened.channel, opened.at);
-            }
+        if let Some(opened) = self.handoff.opened()
+            && self.uses_ordered_state()
+        {
+            self.model.set_cid(opened.channel, opened.at);
         }
         // A displaced endpoint may still report old execution and client input.
         // Drain those bounded lanes without applying any more resource mutations.
@@ -467,7 +467,7 @@ impl StateProtocolHandler {
             let result = wire::ControlOwnershipResult {
                 request: 0,
                 successor: None,
-                authorization: session.authorization.clone(),
+                authorization: session.authorization,
                 closed: session.closed,
             };
             wake = datagram::encode_ownership_result(&result, datagram::MAX_CONTROL_BYTES)
@@ -517,10 +517,10 @@ impl StateProtocolHandler {
         if let Some(progress) = self.handoff.progress() {
             self.model.commit_sent(progress)?;
         }
-        if let Some(opened) = self.handoff.opened() {
-            if self.uses_ordered_state() {
-                self.model.set_cid(opened.channel, opened.at);
-            }
+        if let Some(opened) = self.handoff.opened()
+            && self.uses_ordered_state()
+        {
+            self.model.set_cid(opened.channel, opened.at);
         }
         let mut wake = self.flush_commands(unix_now)?;
         for _ in 0..FACT_BUDGET {

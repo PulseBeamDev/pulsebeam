@@ -5789,7 +5789,6 @@ mod replacement_tests {
                         ))),
                     }),
                 }],
-                ..Default::default()
             };
             assert!(endpoint.input(codec::encode_client(&request).unwrap()));
             actor.service_native_connections();
@@ -6027,11 +6026,7 @@ mod replacement_tests {
                     }),
                 })
                 .collect();
-            let bytes = codec::encode_client(&wire::ClientStateBatch {
-                records,
-                ..Default::default()
-            })
-            .unwrap();
+            let bytes = codec::encode_client(&wire::ClientStateBatch { records }).unwrap();
             assert!(bytes.len() <= codec::MAX_FRAME_SIZE);
             assert!(handler.model.receive_input(&bytes, 1).unwrap().is_empty());
         }

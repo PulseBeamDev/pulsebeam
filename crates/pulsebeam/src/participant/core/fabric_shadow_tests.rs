@@ -1065,7 +1065,6 @@ fn prepare_fabric_test_subscription(
                 )),
             }),
         }],
-        ..Default::default()
     };
     assert!(
         control

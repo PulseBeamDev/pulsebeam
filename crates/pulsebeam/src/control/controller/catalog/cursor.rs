@@ -62,7 +62,11 @@ impl Codec {
             .ok_or(STALE)?
             .copy_from_slice(&self.serial.to_be_bytes());
         // Padding prevents the identity of an undisclosed scan position leaking through length.
-        let mut body = Vec::with_capacity(BODY_BYTES + self.key.algorithm().tag_len());
+        let mut body = Vec::with_capacity(
+            BODY_BYTES
+                .checked_add(self.key.algorithm().tag_len())
+                .ok_or(STALE)?,
+        );
         body.extend_from_slice(&expires_at.to_be_bytes());
         body.extend_from_slice(&position.view_revision.to_be_bytes());
         body.extend_from_slice(

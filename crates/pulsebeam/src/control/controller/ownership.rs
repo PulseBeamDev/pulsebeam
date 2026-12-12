@@ -738,7 +738,9 @@ impl Authority {
     pub(super) fn bootstrap_deadline(&self, initial: InitialCid, now: Instant) -> Option<Instant> {
         let ticket = self.quic_by_initial.get(&initial)?;
         let bootstrap = self.fresh_entry(ticket)?.1.bootstrap.as_ref()?;
-        bootstrap.pending_at(now).then_some(bootstrap.facts.deadline)
+        bootstrap
+            .pending_at(now)
+            .then_some(bootstrap.facts.deadline)
     }
 
     pub(super) fn authenticate_bootstrap(

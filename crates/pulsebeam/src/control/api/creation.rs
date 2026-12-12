@@ -349,7 +349,9 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
     let disclosure = suffix
         .windows(DISCLOSURE_LINE.len())
         .position(|bytes| bytes == DISCLOSURE_LINE);
-    let location_end = disclosure.map_or(headers_end, |offset| location_start + offset);
+    let location_end = location_start
+        .checked_add(disclosure.unwrap_or(suffix.len()))
+        .ok_or(Error::InvalidImage)?;
     let body_start = headers_end
         .checked_add(SEPARATOR.len())
         .ok_or(Error::InvalidImage)?;
@@ -363,10 +365,11 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
             .map_err(|_| Error::InvalidImage)?,
     );
     if disclosure.is_some() {
-        let mut header = HeaderValue::from_maybe_shared(
-            encoded.slice(location_end + DISCLOSURE_LINE.len()..headers_end),
-        )
-        .map_err(|_| Error::InvalidImage)?;
+        let start = location_end
+            .checked_add(DISCLOSURE_LINE.len())
+            .ok_or(Error::InvalidImage)?;
+        let mut header = HeaderValue::from_maybe_shared(encoded.slice(start..headers_end))
+            .map_err(|_| Error::InvalidImage)?;
         header.set_sensitive(true);
         headers.insert(CATALOG_DISCLOSURE_HEADER, header);
     }

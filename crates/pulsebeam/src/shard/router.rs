@@ -3458,9 +3458,7 @@ impl ShardRuntime {
         let count = bound
             .expectations()?
             .shard_repair_window(now, &destination.route, repair)?;
-        if bound.reliable_quic_publisher().is_none() {
-            return None;
-        }
+        bound.reliable_quic_publisher()?;
         Some((source, *participant, &destination.route, count))
     }
 

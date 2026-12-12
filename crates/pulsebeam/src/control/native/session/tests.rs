@@ -144,7 +144,7 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
             .unwrap()
             .outcome
     };
-    assert_eq!(read(&session, first.clone()), Some(Outcome::Pending(true)));
+    assert_eq!(read(&session, first), Some(Outcome::Pending(true)));
     let claimant = ConnectionId::new();
     let source = |index: u32| {
         let label = format!("camera-with-a-long-track-label-{index:04}");
@@ -165,7 +165,7 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
             })
         })
         .unwrap();
-    let Some(Outcome::Page(page)) = read(&session, first.clone()) else {
+    let Some(Outcome::Page(page)) = read(&session, first) else {
         panic!("expected first page")
     };
     assert_eq!(page.total, 24);
@@ -175,19 +175,19 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
     let continuation = wire::ControlSelectorPageRequest {
         request: 2,
         cut: page.cut,
-        offset: page.matches.len() as u32,
-        ..first.clone()
+        offset: u32::try_from(page.matches.len()).unwrap(),
+        ..first
     };
     let mut matches = page.matches;
-    let mut next = continuation.clone();
+    let mut next = continuation;
     while matches.len() < 24 {
-        let Some(Outcome::Page(page)) = read(&session, next.clone()) else {
+        let Some(Outcome::Page(page)) = read(&session, next) else {
             panic!("expected continuation")
         };
         assert_eq!(page.offset, next.offset);
         assert_eq!(page.cut, next.cut);
         matches.extend(page.matches);
-        next.offset = matches.len() as u32;
+        next.offset = u32::try_from(matches.len()).unwrap();
         next.request += 1;
     }
     assert!(matches.iter().map(|address| &address.track_id).is_sorted());
@@ -201,14 +201,11 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
             })
         })
         .unwrap();
-    assert_eq!(
-        read(&session, continuation.clone()),
-        Some(Outcome::Restart(true))
-    );
+    assert_eq!(read(&session, continuation), Some(Outcome::Restart(true)));
     session
         .authorization(900, 2, ResourcePermissions::Denied)
         .unwrap();
-    assert_eq!(read(&session, continuation.clone()), None);
+    assert_eq!(read(&session, continuation), None);
     assert_eq!(
         read(
             &session,
@@ -1140,11 +1137,7 @@ fn input(
     session: &mut NativeSession,
     records: Vec<wire::ClientStateRecord>,
 ) -> Result<Vec<u64>, InputError> {
-    let bytes = codec::encode_client(&wire::ClientStateBatch {
-        records,
-        ..Default::default()
-    })
-    .unwrap();
+    let bytes = codec::encode_client(&wire::ClientStateBatch { records }).unwrap();
     session.apply_input(&bytes).map(|input| input.cutoffs)
 }
 
@@ -1353,7 +1346,6 @@ fn overlapping_proposals_cannot_replace_queued_or_active_targets() {
                     desired: None,
                     execution: Some(report.clone()),
                 }],
-                ..Default::default()
             })
             .unwrap();
             assert!(session.receive_input(&bytes, 100).unwrap().is_empty());
@@ -1383,7 +1375,6 @@ fn overlapping_proposals_cannot_replace_queued_or_active_targets() {
     .unwrap();
     let bytes = codec::encode_client(&wire::ClientStateBatch {
         records: vec![absent(1, 3), present(2, 4, publication("second", false))],
-        ..Default::default()
     })
     .unwrap();
     assert!(matches!(
@@ -2486,7 +2477,6 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
                     ))),
                 }),
             }],
-            ..Default::default()
         })
         .unwrap();
         assert!(session.receive_input(&report, 100).unwrap().is_empty());
@@ -3423,7 +3413,6 @@ fn fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source
                 )),
             }),
         }],
-        ..Default::default()
     };
     assert!(
         model
@@ -3676,7 +3665,6 @@ fn logical_subscription_keeps_one_reservation_across_scoped_receiver_replacement
                     )),
                 }),
             }],
-            ..Default::default()
         };
         let commands = model
             .receive_input(&codec::encode_client(&batch).unwrap(), 100)

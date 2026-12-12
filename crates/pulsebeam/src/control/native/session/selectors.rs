@@ -193,12 +193,18 @@ impl NativeSession {
             let end = offset
                 .saturating_add(validation::MAX_SELECTOR_SLICE_MATCHES)
                 .min(total);
+            let Some(matches) = state.matches.get(offset..end) else {
+                return Outcome::Restart(true);
+            };
+            let Ok(total) = u32::try_from(total) else {
+                return Outcome::Refused(wire::FailureCode::CapacityExceeded.into());
+            };
             Outcome::Page(wire::ControlSelectorPage {
                 cut: row.version,
                 offset: request.offset,
-                total: u32::try_from(total).expect("bounded selector matches"),
+                total,
                 status: state.status,
-                matches: state.matches[offset..end].to_vec(),
+                matches: matches.to_vec(),
             })
         };
         let mut result = wire::ControlSelectorPageResult {
