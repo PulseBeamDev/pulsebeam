@@ -255,7 +255,6 @@ pub enum ReceiveError {
 
 pub(crate) struct Receiver {
     key: BindingKey,
-    mode: TopicMode,
     shared: message::Receiver,
 }
 
@@ -271,18 +270,17 @@ impl Receiver {
         let key = BindingKey::new(binding, lifetime)?;
         let shared = message::Receiver::new(
             key.stream(CANONICAL_PAYLOAD_BYTES)?,
-            config.reorder_delay,
-            config.reorder_distance,
-            config.buffered_packets,
-            config.buffered_bytes,
-        )
-        .ok_or(InstallError::ReceiveLimits)?
-        .with_assembly_lifetime(config.assembly_lifetime);
-        Ok(Self {
-            key,
-            mode: config.mode,
-            shared,
-        })
+            config.mode,
+            pulsebeam_agent_core::jitter::Limits::for_rtp(
+                config.reorder_delay,
+                config.reorder_distance,
+                config.buffered_packets,
+                config.buffered_bytes,
+            )
+            .ok_or(InstallError::ReceiveLimits)?,
+            config.assembly_lifetime,
+        );
+        Ok(Self { key, shared })
     }
 
     /// Admit only a normalized primary RTC event in the host-routed exact scope.
@@ -320,7 +318,6 @@ impl Receiver {
                 packet.position,
                 packet.header,
                 &packet.payload,
-                self.mode,
             )
             .map_err(ReceiveError::Refused)?;
         Ok(true)
@@ -334,7 +331,6 @@ impl Receiver {
     }
 
     /// Poll shared assembly, including at its deadline without new input.
-    /// The host maps gaps and completed records to the selected SDK policy.
     pub fn poll(&mut self, now: Instant) -> Result<ReceiveStep, ClockWentBackwards> {
         self.shared.poll(
             now.checked_duration_since(self.key.lifetime.clock_origin)

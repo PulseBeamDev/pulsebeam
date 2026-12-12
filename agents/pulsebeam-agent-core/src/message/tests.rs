@@ -9,7 +9,15 @@ const NOW: Duration = Duration::ZERO;
 const HOLD: Duration = Duration::from_millis(10);
 
 fn receiver(stream: ByteStream) -> Receiver {
-    Receiver::new(stream, HOLD, 64, 64, 64 * 1024).unwrap()
+    with_mode(stream, TopicMode::Lossy)
+}
+fn with_mode(stream: ByteStream, mode: TopicMode) -> Receiver {
+    Receiver::new(
+        stream,
+        mode,
+        Limits::for_rtp(HOLD, 64, 64, 64 * 1024).unwrap(),
+        HOLD * 2,
+    )
 }
 
 fn fragments(stream: ByteStream, first: u16, record: u64, data: &[u8]) -> Vec<Vec<u8>> {
@@ -20,7 +28,7 @@ fn fragments(stream: ByteStream, first: u16, record: u64, data: &[u8]) -> Vec<Ve
 }
 
 fn decoded(rx: &mut Receiver, now: Duration) -> Assembly {
-    let Step::Packet(assembly) = rx.poll(now).unwrap() else {
+    let Step::Progress(assembly) = rx.poll(now).unwrap() else {
         panic!("expected ordered byte-record fragment");
     };
     assembly
@@ -39,7 +47,6 @@ fn push_typed(
         u64::from(packet.sequence()),
         RtpHeader::from(&packet),
         packet.payload(),
-        TopicMode::Ordered,
     )
 }
 
@@ -89,7 +96,6 @@ fn typed_and_bare_adapters_cross_a_full_record_and_sequence_wrap() {
                 u64::from(u16::MAX) + index as u64,
                 RtpHeader::from(&packet),
                 packet.payload(),
-                TopicMode::Ordered,
             )
         };
         let next = |tx: &mut Sender, i: usize| {
@@ -141,7 +147,7 @@ fn typed_and_bare_adapters_cross_a_full_record_and_sequence_wrap() {
         for (i, encoded) in packets.iter().enumerate().skip(2) {
             push(&mut rx, early, i, encoded).unwrap();
             let assembly = decoded(&mut rx, early);
-            assert!(!assembly.discontinuity);
+            assert!(assembly.gap.is_none());
             assert_eq!(assembly.record.is_some(), i == count - 1);
             record = assembly.record;
         }
@@ -163,11 +169,11 @@ fn latest_can_wait_for_its_reordered_initial_prefix_across_wrap() {
     let stream = ByteStream::new(15, 103, 24).unwrap();
     let packets = fragments(stream, u16::MAX, 7, b"abcd");
     let early = HOLD / 2;
-    let mut rx = receiver(stream);
-    rx.push_latest(NOW, NOW, &packets[1]).unwrap();
+    let mut rx = with_mode(stream, TopicMode::Latest);
+    rx.push(NOW, NOW, &packets[1]).unwrap();
     assert_eq!(rx.deadline(), Some(HOLD));
     assert!(matches!(rx.poll(early).unwrap(), Step::Pending));
-    rx.push_latest(early, early, &packets[0]).unwrap();
+    rx.push(early, early, &packets[0]).unwrap();
     assert_eq!(rx.deadline(), Some(early));
     assert!(decoded(&mut rx, early).record.is_none());
     assert_eq!(decoded(&mut rx, early).record.unwrap().bytes, b"abcd");
@@ -202,7 +208,11 @@ fn rtp_reorder_settles_one_gap_without_more_input_and_cannot_reopen_it() {
         let mut repaired = receiver(stream);
         push(&mut repaired, NOW, NOW, &packets[0]).unwrap();
         assert!(decoded(&mut repaired, NOW).record.is_none());
-        assert_eq!(repaired.deadline(), None, "no observed hole yet");
+        assert_eq!(
+            repaired.deadline(),
+            Some(HOLD * 2),
+            "only the message expiry"
+        );
         push(&mut repaired, NOW, NOW, &packets[2]).unwrap();
         assert_eq!(repaired.deadline(), Some(HOLD));
         let before_expiry = HOLD - Duration::from_nanos(1);
@@ -220,8 +230,8 @@ fn rtp_reorder_settles_one_gap_without_more_input_and_cannot_reopen_it() {
         push(&mut rx, NOW, NOW, &packets[2]).unwrap();
         assert_eq!(rx.deadline(), Some(HOLD));
         assert!(matches!(rx.poll(NOW).unwrap(), Step::Pending));
-        assert!(matches!(rx.poll(HOLD).unwrap(), Step::Gap(range) if range == (101..102)));
-        assert!(decoded(&mut rx, HOLD).record.is_none());
+        assert_eq!(decoded(&mut rx, HOLD), Assembly::default());
+        assert_eq!(decoded(&mut rx, HOLD).gap, Some(1..=1));
         assert_eq!(rx.deadline(), None);
         assert_eq!(
             push(&mut rx, HOLD, HOLD, &packets[1]),
@@ -246,7 +256,7 @@ fn contiguous_projected_sequence_cannot_hide_a_missing_fragment() {
         assert_eq!(
             decoded(&mut rx, NOW),
             Assembly {
-                discontinuity: true,
+                gap: Some(1..=1),
                 record: None
             }
         );
@@ -257,6 +267,49 @@ fn contiguous_projected_sequence_cannot_hide_a_missing_fragment() {
         assert_eq!((record.sequence, record.timestamp), (2, 0));
         assert!(record.bytes.is_empty());
     }
+}
+
+#[test]
+fn only_message_evidence_settles_loss_and_only_for_this_lifetime() {
+    let stream = ByteStream::new(15, 103, 24).unwrap();
+    let mut reliable = with_mode(stream, TopicMode::Ordered);
+    let mut lossy = with_mode(stream, TopicMode::Lossy);
+    let mut latest = with_mode(stream, TopicMode::Latest);
+    let first = fragments(stream, 30, 7, b"ab");
+    let prefix = fragments(stream, 32, 8, b"cdef");
+    let successor = fragments(stream, 33, 10, b"gh");
+    for rx in [&mut reliable, &mut lossy, &mut latest] {
+        rx.push(NOW, NOW, &first[0]).unwrap();
+        let initial = decoded(rx, NOW);
+        assert_eq!(initial.gap, None);
+        assert_eq!(initial.record.unwrap().sequence, 7);
+        rx.push(NOW, NOW, &prefix[0]).unwrap();
+    }
+    for rx in [&mut reliable, &mut lossy] {
+        // Position 31 is absent, but no application bytes are missing yet.
+        assert_eq!(decoded(rx, HOLD), Assembly::default());
+        assert_eq!(decoded(rx, HOLD), Assembly::default());
+    }
+    for rx in [&mut reliable, &mut lossy, &mut latest] {
+        rx.push(HOLD, HOLD, &successor[0]).unwrap();
+    }
+    assert!(matches!(reliable.poll(HOLD), Ok(Step::Failed)));
+    assert_eq!(reliable.deadline(), None);
+    assert_eq!(
+        reliable.push(HOLD, HOLD, &successor[0]),
+        Err(Refused::Closed)
+    );
+    for (rx, missing) in [(&mut lossy, Some(8..=9)), (&mut latest, None)] {
+        let output = decoded(rx, HOLD);
+        assert_eq!(output.gap, missing);
+        assert_eq!(output.record.unwrap().bytes, b"gh");
+        assert_eq!(rx.deadline(), None);
+        assert!(matches!(rx.poll(HOLD * 10), Ok(Step::Pending)));
+    }
+    // Reusing all packet coordinates in a fresh installation starts cold.
+    let mut fresh = with_mode(stream, TopicMode::Ordered);
+    fresh.push(HOLD, HOLD, &successor[0]).unwrap();
+    assert_eq!(decoded(&mut fresh, HOLD).record.unwrap().sequence, 10);
 }
 
 #[test]
@@ -327,7 +380,7 @@ fn sctp_compound_feedback_never_establishes_a_byte_receive_origin() {
 fn typed_sender_and_receiver_expire_a_partial_record_without_a_tail_gap() {
     let stream = ByteStream::from_payload_budget(15, 103, 12).unwrap();
     let mut tx = Sender::new_extended(stream, 0x1_ffff);
-    let mut rx = receiver(stream).with_assembly_lifetime(HOLD);
+    let mut rx = Receiver::new(stream, TopicMode::Lossy, Limits::default(), HOLD);
     tx.enqueue(b"abcd".to_vec(), NOW, HOLD).unwrap();
     let prefix = tx.next_payload(NOW).unwrap();
     assert_eq!(prefix.sequence, 0x1_ffff);
@@ -344,14 +397,13 @@ fn typed_sender_and_receiver_expire_a_partial_record_without_a_tail_gap() {
             marker: prefix.marker,
         },
         prefix.payload,
-        TopicMode::Lossy,
     )
     .unwrap();
     assert!(decoded(&mut rx, NOW).record.is_none());
     assert_eq!(tx.deadline(), Some(HOLD));
     assert_eq!(rx.deadline(), Some(HOLD));
     assert!(tx.next_payload(HOLD).is_none());
-    assert!(matches!(rx.poll(HOLD).unwrap(), Step::RecordExpired(0)));
+    assert_eq!(decoded(&mut rx, HOLD).gap, Some(0..=0));
     assert!(matches!(rx.poll(HOLD).unwrap(), Step::Pending));
     assert_eq!(tx.deadline(), None);
     assert_eq!(rx.deadline(), None);

@@ -6,7 +6,7 @@ mod wire;
 use wire::{Assembler, Fragment, HEADER_BYTES};
 pub use wire::{Assembly, MAX_BYTES, Record};
 
-use std::{num::NonZeroUsize, ops::Range, time::Duration};
+use std::{num::NonZeroUsize, time::Duration};
 
 use pulsebeam_core::rtp_wire::{BareRtp, BareRtpError, RTP_HEADER_BYTES, RtpHeader};
 
@@ -189,6 +189,7 @@ impl Sender {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
+    Closed,
     Wire,
     Binding,
     Ordering(jitter::Rejected),
@@ -196,10 +197,10 @@ pub enum Refused {
 
 pub enum Step {
     Pending,
-    Packet(Assembly),
-    Gap(Range<u64>),
-    /// A proven but incomplete byte record has expired, not an inferred RTP tail gap.
-    RecordExpired(u64),
+    /// Poll again even if this step produced no application output.
+    Progress(Assembly),
+    /// Reliable continuity was lost. This installation cannot be reopened.
+    Failed,
 }
 
 struct OrderedFragment {
@@ -208,35 +209,31 @@ struct OrderedFragment {
 }
 
 /// One bounded reorder window and assembly per installed receive lifetime.
-/// Application policy decides how to surface incomplete-record and gap events.
+/// The mode cannot change while fragments are queued.
 pub struct Receiver {
     stream: ByteStream,
     order: Buffer<(), OrderedFragment>,
     assembly: Assembler,
-    assembly_lifetime: Option<Duration>,
+    mode: Option<TopicMode>,
+    assembly_lifetime: Duration,
     assembly_deadline: Option<Duration>,
 }
 
 impl Receiver {
     pub fn new(
         stream: ByteStream,
-        delay: Duration,
-        reorder: u16,
-        packets: usize,
-        bytes: usize,
-    ) -> Option<Self> {
-        Some(Self {
+        mode: TopicMode,
+        limits: Limits,
+        assembly_lifetime: Duration,
+    ) -> Self {
+        Self {
             stream,
-            order: Buffer::new((), Limits::for_rtp(delay, reorder, packets, bytes)?),
+            order: Buffer::new((), limits),
             assembly: Assembler::default(),
-            assembly_lifetime: None,
+            mode: Some(mode),
+            assembly_lifetime,
             assembly_deadline: None,
-        })
-    }
-
-    pub fn with_assembly_lifetime(mut self, lifetime: Duration) -> Self {
-        self.assembly_lifetime = Some(lifetime);
-        self
+        }
     }
 
     pub fn push(
@@ -244,25 +241,6 @@ impl Receiver {
         now: Duration,
         arrived_at: Duration,
         primary: &[u8],
-    ) -> Result<(), Refused> {
-        self.push_packet(now, arrived_at, primary, TopicMode::Ordered)
-    }
-
-    pub fn push_latest(
-        &mut self,
-        now: Duration,
-        arrived_at: Duration,
-        primary: &[u8],
-    ) -> Result<(), Refused> {
-        self.push_packet(now, arrived_at, primary, TopicMode::Latest)
-    }
-
-    fn push_packet(
-        &mut self,
-        now: Duration,
-        arrived_at: Duration,
-        primary: &[u8],
-        mode: TopicMode,
     ) -> Result<(), Refused> {
         let packet = self.stream.0.parse(primary).map_err(|error| match error {
             BareRtpError::Wire => Refused::Wire,
@@ -284,7 +262,6 @@ impl Receiver {
             position,
             RtpHeader::from(&packet),
             packet.payload(),
-            mode,
         )
     }
 
@@ -299,8 +276,8 @@ impl Receiver {
         sequence: u64,
         header: RtpHeader,
         payload: &[u8],
-        mode: TopicMode,
     ) -> Result<(), Refused> {
+        let mode = self.mode.ok_or(Refused::Closed)?;
         if !self
             .stream
             .0
@@ -355,45 +332,54 @@ impl Receiver {
             .min()
     }
 
-    pub fn partial_sequence(&self) -> Option<u64> {
-        self.assembly.partial_sequence()
-    }
-
     pub fn poll(&mut self, now: Duration) -> Result<Step, ClockWentBackwards> {
-        if self
+        let Some(mode) = self.mode else {
+            return Ok(Step::Pending);
+        };
+        let mut release = if self
             .assembly_deadline
             .is_some_and(|deadline| now >= deadline)
-            && let Some(record) = self.assembly.partial_sequence()
         {
             self.order.advance_clock(now)?;
-            self.assembly.discard_partial();
             self.assembly_deadline = None;
-            return Ok(Step::RecordExpired(record));
-        }
-        Ok(match self.order.poll(now)? {
-            None => Step::Pending,
-            Some(Output::Packet { input, .. }) => {
-                let previous = self.assembly.partial_sequence();
-                let assembly =
-                    self.assembly
-                        .push(input.timestamp, input.packet.marker, &input.packet.payload);
-                match self.assembly.partial_sequence() {
-                    None => self.assembly_deadline = None,
-                    Some(record) if previous != Some(record) => {
-                        self.assembly_deadline = self
-                            .assembly_lifetime
-                            .map(|lifetime| input.arrived_at.saturating_add(lifetime));
+            self.assembly.expire()
+        } else {
+            match self.order.poll(now)? {
+                None => return Ok(Step::Pending),
+                // A projected packet hole alone cannot name a missing message.
+                // The next released offset, message ID or expiry settles it.
+                Some(Output::Gap { .. }) => return Ok(Step::Progress(Assembly::default())),
+                Some(Output::Packet { input, .. }) => {
+                    let previous = self.assembly.partial_sequence();
+                    let assembly = self.assembly.push(
+                        input.timestamp,
+                        input.packet.marker,
+                        &input.packet.payload,
+                    );
+                    match self.assembly.partial_sequence() {
+                        None => self.assembly_deadline = None,
+                        Some(record) if previous != Some(record) => {
+                            self.assembly_deadline =
+                                Some(input.arrived_at.saturating_add(self.assembly_lifetime));
+                        }
+                        Some(_) => (),
                     }
-                    Some(_) => (),
+                    assembly
                 }
-                Step::Packet(assembly)
             }
-            Some(Output::Gap { sequence, .. }) => {
-                self.assembly.discard_partial();
+        };
+        match mode {
+            TopicMode::Ordered if release.gap.is_some() => {
+                self.mode = None;
+                self.order.replace_source(());
+                self.assembly = Assembler::default();
                 self.assembly_deadline = None;
-                Step::Gap(sequence)
+                return Ok(Step::Failed);
             }
-        })
+            TopicMode::Latest => release.gap = None,
+            TopicMode::Ordered | TopicMode::Lossy => (),
+        }
+        Ok(Step::Progress(release))
     }
 }
 

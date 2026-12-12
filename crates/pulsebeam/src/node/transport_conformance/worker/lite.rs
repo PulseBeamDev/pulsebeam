@@ -1189,20 +1189,26 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
                 return Err(error.into());
             }
             loop {
-                match rx.bindings_mut()?.poll_record_receive(sink, receiver_clock)? {
+                match rx
+                    .bindings_mut()?
+                    .poll_record_receive(sink, receiver_clock)?
+                {
                     ReceiveStep::Pending => break,
-                    ReceiveStep::Packet(assembly) => {
-                        ensure!(!assembly.discontinuity, "Lite record assembly was discontinuous");
+                    ReceiveStep::Progress(assembly) => {
+                        ensure!(
+                            assembly.gap.is_none(),
+                            "Lite record assembly was discontinuous"
+                        );
                         if let Some(record) = assembly.record {
-                            ensure!(record.bytes == bytes, "Lite assembled different ByteRecord bytes");
+                            ensure!(
+                                record.bytes == bytes,
+                                "Lite assembled different ByteRecord bytes"
+                            );
                             return Ok(());
                         }
                     }
-                    ReceiveStep::Gap(range) => {
-                        anyhow::bail!("Lite record had a sequence gap {range:?}; admitted {sent}, received {received}")
-                    }
-                    ReceiveStep::RecordExpired(record) => {
-                        anyhow::bail!("Lite record {record} expired; admitted {sent}, received {received}")
+                    ReceiveStep::Failed => {
+                        anyhow::bail!("Lite record lost; admitted {sent}, received {received}")
                     }
                 }
             }

@@ -147,8 +147,8 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         loop {
             match receiver.poll(now).unwrap() {
                 message::Step::Pending => break,
-                message::Step::Packet(assembly) => {
-                    assert!(!assembly.discontinuity);
+                message::Step::Progress(assembly) => {
+                    assert!(assembly.gap.is_none());
                     records.extend(assembly.record);
                 }
                 _ => panic!("unexpected receive gap or expiry"),

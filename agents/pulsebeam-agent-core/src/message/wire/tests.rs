@@ -69,7 +69,7 @@ fn missing_payload_range_and_timestamp_change_do_not_complete_records() {
         Assembly::default()
     );
     let hole = assembler.push(7, end, &end_payload);
-    assert!(hole.discontinuity && hole.record.is_none());
+    assert!(hole.gap.is_some() && hole.record.is_none());
     assert_eq!(
         assembler.push(7, middle, &middle_payload),
         Assembly::default()
@@ -84,7 +84,7 @@ fn missing_payload_range_and_timestamp_change_do_not_complete_records() {
         Assembly::default()
     );
     let timestamp_changed = assembler.push(8, middle, &middle_payload);
-    assert!(timestamp_changed.discontinuity && timestamp_changed.record.is_none());
+    assert!(timestamp_changed.gap.is_some() && timestamp_changed.record.is_none());
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn overlapping_start_cannot_complete_a_record() {
     let mut assembler = Assembler::default();
     assert_eq!(assembler.push(7, marker, &start), Assembly::default());
     let overlap = assembler.push(7, true, &start);
-    assert!(overlap.discontinuity && overlap.record.is_none());
+    assert!(overlap.gap.is_some() && overlap.record.is_none());
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn equal_sampling_times_do_not_merge_a_missing_tail_and_successor() {
         Assembly::default()
     );
     let result = assembler.push(44, next, &next_payload);
-    assert!(result.discontinuity);
+    assert!(result.gap.is_some());
     let prior = result.record.unwrap();
     assert_eq!(prior.bytes, b"xy");
     assert_eq!(assembler.push(44, end, &end_payload), Assembly::default());

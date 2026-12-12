@@ -81,8 +81,8 @@ pub struct Record {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Assembly {
-    /// A started record could not be completed, or a payload was malformed.
-    pub discontinuity: bool,
+    /// Missing message IDs, inclusive. Report before the accompanying record.
+    pub gap: Option<std::ops::RangeInclusive<u64>>,
     pub record: Option<Record>,
 }
 
@@ -90,7 +90,7 @@ pub struct Assembly {
 /// establish a record from a nonzero offset. Sampling time is not identity.
 #[derive(Default)]
 pub(super) struct Assembler {
-    last_started: Option<u64>,
+    last: Option<u64>,
     partial: Option<Record>,
 }
 
@@ -99,57 +99,68 @@ impl Assembler {
         self.partial.as_ref().map(|record| record.sequence)
     }
 
-    pub(super) fn discard_partial(&mut self) {
-        self.partial = None;
+    pub(super) fn expire(&mut self) -> Assembly {
+        Assembly {
+            gap: self
+                .partial
+                .take()
+                .map(|record| record.sequence..=record.sequence),
+            record: None,
+        }
     }
 
     pub(super) fn push(&mut self, timestamp: u32, marker: bool, payload: &[u8]) -> Assembly {
         let Some(fragment) = Fragment::read(marker, payload) else {
-            self.partial = None;
-            return Assembly {
-                discontinuity: true,
-                record: None,
-            };
+            return self.expire();
         };
-        let mut result = Assembly::default();
-        if self
-            .last_started
-            .is_some_and(|last| fragment.sequence < last)
-        {
-            return result;
-        }
+        let sequence = fragment.sequence;
+        let expected = match (self.last, self.partial.is_some()) {
+            (None, _) if !fragment.starts_record() => return Assembly::default(),
+            (None, _) => sequence,
+            (Some(last), _) if sequence < last => return Assembly::default(),
+            (Some(last), true) => last,
+            (Some(last), false) if last == sequence => return Assembly::default(),
+            (Some(last), false) => last.saturating_add(1),
+        };
+        self.last = Some(sequence);
         let previous = self.partial.take();
-        let mut record = if fragment.offset == 0 {
-            result.discontinuity = previous.is_some();
-            if self.last_started == Some(fragment.sequence) {
-                return result;
-            }
-            self.last_started = Some(fragment.sequence);
-            Record {
-                sequence: fragment.sequence,
-                timestamp,
-                bytes: Vec::new(),
-            }
-        } else {
-            let Some(previous) = previous else {
-                return result;
-            };
-            if previous.sequence != fragment.sequence
-                || previous.timestamp != timestamp
-                || previous.bytes.len() != usize::from(fragment.offset)
+        let mut record = match previous {
+            Some(record)
+                if record.sequence == sequence
+                    && !fragment.starts_record()
+                    && record.timestamp == timestamp
+                    && record.bytes.len() == usize::from(fragment.offset) =>
             {
-                result.discontinuity = true;
-                return result;
+                record
             }
-            previous
+            prior
+                if fragment.starts_record()
+                    && prior
+                        .as_ref()
+                        .is_none_or(|record| record.sequence != sequence) =>
+            {
+                Record {
+                    sequence,
+                    timestamp,
+                    bytes: Vec::new(),
+                }
+            }
+            _ => {
+                return Assembly {
+                    gap: Some(expected..=sequence),
+                    record: None,
+                };
+            }
         };
         record.bytes.extend_from_slice(fragment.bytes);
+        let mut result = Assembly {
+            gap: (expected < sequence).then(|| expected..=sequence.saturating_sub(1)),
+            record: None,
+        };
         if marker {
             result.record = Some(record);
-        } else if record.bytes.len() < MAX_BYTES {
-            self.partial = Some(record);
         } else {
-            result.discontinuity = true;
+            self.partial = Some(record);
         }
         result
     }

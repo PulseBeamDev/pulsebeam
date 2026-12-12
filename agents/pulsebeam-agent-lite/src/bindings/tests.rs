@@ -531,7 +531,7 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
     assert!(bindings.primary(&stale).is_none());
     assert!(matches!(
         bindings.poll_record_receive(resource, at).unwrap(),
-        byte_record::ReceiveStep::Packet(assembly) if assembly.record.is_none()
+        byte_record::ReceiveStep::Progress(assembly) if assembly.record.is_none()
     ));
     assert_eq!(
         bindings.record_deadline(resource),

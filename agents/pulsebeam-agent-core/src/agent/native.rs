@@ -95,7 +95,7 @@ pub(super) struct PayloadChannel {
     pub offer: Option<Offer>,
     pub(super) data_v1: state::DataV1Binding,
     pub(super) data_v1_receiver: Option<Box<crate::data_v1::ReceiveChannel>>,
-    pub(super) rtp_receiver: Option<Box<rtp::Receiver>>,
+    pub(super) rtp_receiver: Option<Box<crate::message::Receiver>>,
     pub(super) sender: Option<PayloadSender>,
 }
 
@@ -150,7 +150,7 @@ impl PayloadChannel {
                 .and_then(|prepared| {
                     rtp::Channel::prepare(channel_id, generation, parameters, prepared)
                 })
-                .and_then(rtp::Receiver::new)
+                .and_then(|channel| rtp::receiver(channel, &self.registration))
                 .map(Box::new);
             return;
         }
@@ -2804,23 +2804,29 @@ impl Agent {
             return;
         };
         if let Some(packet) = packet {
-            receiver.push(subscriber.mode, self.data_now, packet);
+            let _ = receiver.push(self.data_now, self.data_now, packet);
         }
-        receiver.drain(subscriber, &source.publication_id, self.data_now, |event| {
-            let owners = self.resources.receive_data_event(
-                subscriber,
-                &source.publication_id,
-                event,
-                |owner| {
-                    self.selectors
-                        .contains_data_match(owner, &active.state, subscriber)
-                },
-            );
-            if !owners.is_empty() {
-                self.notifications
-                    .push_back(Notification::DataReady { owners });
-            }
-        });
+        rtp::drain(
+            receiver,
+            subscriber,
+            &source.publication_id,
+            self.data_now,
+            |event| {
+                let owners = self.resources.receive_data_event(
+                    subscriber,
+                    &source.publication_id,
+                    event,
+                    |owner| {
+                        self.selectors
+                            .contains_data_match(owner, &active.state, subscriber)
+                    },
+                );
+                if !owners.is_empty() {
+                    self.notifications
+                        .push_back(Notification::DataReady { owners });
+                }
+            },
+        );
     }
 
     fn apply_reliable_data_control(
@@ -3459,7 +3465,9 @@ impl Agent {
                                                 channel, generation, parameters, prepared,
                                             )
                                         })
-                                        .and_then(rtp::Receiver::new)
+                                        .and_then(|channel| {
+                                            rtp::receiver(channel, &physical.registration)
+                                        })
                                         .map(Box::new);
                                 }
                                 continue;
