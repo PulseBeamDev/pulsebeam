@@ -50,9 +50,8 @@ struct Position {
 }
 
 struct Build {
-    scanned: Option<String>,
-    rows: Vec<wire::ControlCatalogRecord>,
-    row_offset: usize,
+    position: Position,
+    result: wire::ControlCatalogResult,
 }
 
 /// Request to keep current and future declarations for one authorized watch.
@@ -66,8 +65,6 @@ pub(super) struct CurrentFuture {
 struct Watch {
     participant: ParticipantId,
     scope: Option<Scope>,
-    after: Option<String>,
-    revision: u64,
     cut: Option<CatalogCut>,
     build: Option<Build>,
     interest: Option<responders::ReadScope>,
@@ -89,8 +86,6 @@ impl Watch {
         Self {
             participant,
             scope: None,
-            after: None,
-            revision: 0,
             cut: None,
             build: None,
             interest: None,
@@ -125,8 +120,10 @@ impl Watch {
     }
 
     fn page_start(&self) -> Result<Option<ParticipantId>, wire::FailureCode> {
-        self.after
-            .as_deref()
+        self.page
+            .resume
+            .as_ref()
+            .and_then(|resume| resume.position.after.as_deref())
             .map(ParticipantId::new)
             .transpose()
             .map_err(|_| wire::FailureCode::InvalidConfiguration)
@@ -292,7 +289,7 @@ pub(super) fn reject_query(
     request: &wire::ControlCatalogRequest,
     code: wire::FailureCode,
 ) {
-    page::send(controller, connection, request, page::failure(code));
+    page::reject(controller, connection, request, code);
 }
 
 impl CatalogRuntime {
@@ -535,7 +532,7 @@ impl CatalogRuntime {
                 }
                 Err(code) => {
                     self.regional.remove(&key);
-                    page::send(controller, key.0, &watch.page.request, page::failure(code));
+                    page::reject(controller, key.0, &watch.page.request, code);
                 }
             }
         }
@@ -581,13 +578,7 @@ impl CatalogRuntime {
             return Err(wire::FailureCode::ResourceGone);
         }
         if watch.scope.is_none() {
-            if watch.page.request.cursor.is_empty() {
-                self.view_serial = self
-                    .view_serial
-                    .checked_add(1)
-                    .ok_or(wire::FailureCode::CapacityExceeded)?;
-                watch.revision = self.view_serial;
-            } else {
+            if !watch.page.request.cursor.is_empty() {
                 let resume = self
                     .page_cursors
                     .as_ref()
@@ -599,9 +590,6 @@ impl CatalogRuntime {
                         &watch.page.request.cursor,
                         now,
                     )?;
-                watch.after.clone_from(&resume.position.after);
-                watch.revision = resume.position.view_revision;
-                watch.page.row_offset = resume.position.rows;
                 watch.page.resume = Some(resume);
             }
             watch.scope = Some(scope);
@@ -662,7 +650,8 @@ impl CatalogRuntime {
         {
             // Preserve the prefix only while revalidating every owner at the same cut.
             read.after = build
-                .scanned
+                .position
+                .after
                 .as_deref()
                 .map(ParticipantId::new)
                 .transpose()
@@ -693,23 +682,16 @@ impl CatalogRuntime {
                 return Err(wire::FailureCode::ResourceGone);
             }
             watch.cut = Some(cut);
-            watch.build = Some(Build {
-                scanned: watch.after.clone(),
-                rows: Vec::new(),
-                row_offset: watch.page.row_offset,
-            });
+            watch.build = Some(watch.page.start(&mut self.view_serial)?);
         }
         let build = watch
             .build
             .as_mut()
             .ok_or(wire::FailureCode::InternalFailure)?;
-        match watch
-            .page
-            .scan(build, &responders, candidates, watch.revision)?
-        {
+        match watch.page.scan(build, &responders, candidates)? {
             page::Scan::Wait => Ok(()),
             page::Scan::Refill => Self::refill(watch),
-            page::Scan::Page(next) => self.finish_page(controller, key, watch, next, now),
+            page::Scan::Page { more } => self.finish_page(controller, key, watch, more, now),
         }
     }
 
@@ -721,7 +703,7 @@ impl CatalogRuntime {
         read.after = watch
             .build
             .as_ref()
-            .and_then(|build| build.scanned.as_deref())
+            .and_then(|build| build.position.after.as_deref())
             .map(ParticipantId::new)
             .transpose()
             .map_err(|_| wire::FailureCode::InternalFailure)?;

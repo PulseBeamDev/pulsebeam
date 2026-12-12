@@ -178,6 +178,22 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
         offset: u32::try_from(page.matches.len()).unwrap(),
         ..first
     };
+    let exact = session
+        .selector_page(first, 100, BUDGET)
+        .unwrap()
+        .encoded_len();
+    assert_eq!(
+        session
+            .selector_page(first, 100, exact)
+            .unwrap()
+            .encoded_len(),
+        exact
+    );
+    assert!(
+        session
+            .selector_page(first, 100, exact - 1)
+            .is_none_or(|smaller| smaller.encoded_len() < exact)
+    );
     let mut matches = page.matches;
     let mut next = continuation;
     while matches.len() < 24 {
@@ -202,15 +218,54 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
         })
         .unwrap();
     assert_eq!(read(&session, continuation), Some(Outcome::Restart(true)));
+    // A wildcard can remain admissible while individual cached rows no longer are.
+    use pulsebeam_core::auth::grants::{Action, Grant, GrantSet};
+    let only = Grant::new(
+        vec![source(1).0.room.to_string()],
+        vec![Action::Subscribe],
+        None,
+        None,
+        Some(source(1).0.track.to_string()),
+    )
+    .unwrap();
     session
-        .authorization(900, 2, ResourcePermissions::Denied)
+        .authorization(
+            900,
+            2,
+            ResourcePermissions::Grants {
+                joined_room: None,
+                grants: GrantSet::new(vec![only]).unwrap(),
+            },
+        )
         .unwrap();
     assert_eq!(read(&session, continuation), None);
+    session
+        .refresh_selector(100, |_, _, _, _| {
+            Some(SelectorPage {
+                sources: vec![source(1), source(2)],
+                empty_confirmed: true,
+                next: None,
+            })
+        })
+        .unwrap();
     assert_eq!(
         read(
             &session,
             wire::ControlSelectorPageRequest {
                 grant_revision: 2,
+                ..first
+            }
+        ),
+        Some(Outcome::Refused(wire::FailureCode::PermissionDenied.into()))
+    );
+    session
+        .authorization(900, 3, ResourcePermissions::Denied)
+        .unwrap();
+    assert_eq!(
+        read(
+            &session,
+            wire::ControlSelectorPageRequest {
+                grant_revision: 3,
                 ..continuation
             }
         ),

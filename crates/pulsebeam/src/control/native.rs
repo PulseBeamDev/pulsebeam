@@ -15,6 +15,7 @@ pub(super) mod handler;
 pub(crate) mod handoff;
 mod permissions;
 mod session;
+pub(super) use session::page;
 
 pub(crate) use super::permissions::ResourcePermissions;
 

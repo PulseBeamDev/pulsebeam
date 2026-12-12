@@ -202,6 +202,7 @@ mod datagram;
 mod discovery;
 mod incident;
 mod logical;
+pub(in crate::control) mod page;
 mod revocation;
 mod selectors;
 mod source_wait;

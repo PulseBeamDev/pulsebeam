@@ -475,6 +475,21 @@ pub(super) fn validate_selector(selector: &SubscriptionSelectorSpec) -> Result {
     Ok(())
 }
 
+impl SubscriptionSelectorSpec {
+    pub fn matches_address(&self, address: &LogicalSourceAddress) -> bool {
+        self.room.as_ref().is_none_or(|room| room == &address.room)
+            && self
+                .participant_id
+                .as_ref()
+                .is_none_or(|id| id == &address.participant_id)
+            && self.kind.is_none_or(|kind| kind == address.kind)
+            && self
+                .track_id
+                .as_ref()
+                .is_none_or(|id| id == &address.track_id)
+    }
+}
+
 pub fn validate_selector_state(state: &SubscriptionSelectorState) -> Result {
     let spec = state.spec.as_ref().ok_or(ValidationError::Confirmed)?;
     validate_spec(spec)?;
@@ -517,18 +532,7 @@ pub fn validate_selector_state(state: &SubscriptionSelectorState) -> Result {
             source.kind,
             source.track_id.as_str(),
         );
-        if previous.is_some_and(|previous| previous >= key)
-            || selector.room.as_deref().is_some_and(|room| room != key.0)
-            || selector
-                .participant_id
-                .as_deref()
-                .is_some_and(|participant| participant != key.1)
-            || selector.kind.is_some_and(|kind| kind != key.2)
-            || selector
-                .track_id
-                .as_deref()
-                .is_some_and(|track| track != key.3)
-        {
+        if previous.is_some_and(|previous| previous >= key) || !selector.matches_address(source) {
             return Err(ValidationError::Identity);
         }
         previous = Some(key);

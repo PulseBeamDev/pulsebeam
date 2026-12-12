@@ -25,38 +25,6 @@ impl NativeSession {
         self.reserves_web_resource_keys = true;
     }
 
-    pub(in crate::control::native) fn lookup_web_source<'a>(
-        &self,
-        request: wire::ControlSourceLookupRequest,
-        unix_now: u64,
-        resolve: impl FnOnce(&wire::LogicalSourceAddress) -> Option<super::super::ResolvedSource<'a>>,
-    ) -> Option<wire::ControlSourceLookupResult> {
-        use wire::control_source_lookup_result::Outcome;
-        if !self.reserves_web_resource_keys || self.grant_revision != request.grant_revision {
-            return None;
-        }
-        let source = request.source.as_ref()?;
-        let outcome = if !self.authorization_current(unix_now)
-            || !self.permissions.can_lookup_source(source)
-        {
-            Outcome::Refused(wire::FailureCode::PermissionDenied.into())
-        } else if let Some(resolved) = resolve(source) {
-            match track_descriptor(resolved.track) {
-                Some(track) if validation::matches_source_address(&track, source) => {
-                    Outcome::Track(track)
-                }
-                _ => Outcome::Refused(wire::FailureCode::Incompatible.into()),
-            }
-        } else {
-            Outcome::Absent(true)
-        };
-        Some(wire::ControlSourceLookupResult {
-            request: request.request,
-            grant_revision: request.grant_revision,
-            outcome: Some(outcome),
-        })
-    }
-
     pub(super) fn control_revision(&self, resource: u64) -> Option<u64> {
         self.resource_wire.as_ref()?.revision(resource)
     }

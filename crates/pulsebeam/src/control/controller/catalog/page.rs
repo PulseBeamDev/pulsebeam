@@ -1,5 +1,5 @@
 use super::*;
-use pulsebeam_proto::prelude::Message;
+use crate::control::native::page::push_row;
 use wire::{
     control_catalog_page::{Complete, Progress},
     control_catalog_record::Value,
@@ -12,9 +12,7 @@ const QUERY_SLOTS: usize = 8;
 pub(super) struct Query {
     pub(super) request: wire::ControlCatalogRequest,
     pub(super) started: Instant,
-    pub(super) row_offset: usize,
     work_left: usize,
-    advanced: bool,
     pub(super) resume: Option<cursor::Resume>,
     finished: bool,
 }
@@ -22,7 +20,7 @@ pub(super) struct Query {
 pub(super) enum Scan {
     Wait,
     Refill,
-    Page(Option<Position>),
+    Page { more: bool },
 }
 
 impl Query {
@@ -30,27 +28,52 @@ impl Query {
         self.finished
     }
 
+    pub(super) fn start(&self, serial: &mut u64) -> Result<Build, wire::FailureCode> {
+        let position = if let Some(resume) = &self.resume {
+            resume.position.clone()
+        } else {
+            *serial = serial
+                .checked_add(1)
+                .ok_or(wire::FailureCode::CapacityExceeded)?;
+            Position {
+                after: None,
+                rows: 0,
+                view_revision: *serial,
+            }
+        };
+        // Reserve the largest cursor once, before measuring any rows.
+        let result = response(
+            &self.request,
+            Outcome::Page(wire::ControlCatalogPage {
+                room: self.request.room.clone(),
+                view_revision: position.view_revision,
+                records: Vec::new(),
+                progress: Some(Progress::NextCursor(vec![0; cursor::MAX_BYTES])),
+            }),
+        );
+        Ok(Build { position, result })
+    }
+
     pub(super) fn scan(
         &mut self,
         build: &mut Build,
         responders: &responders::Responders<'_>,
         candidates: &mut usize,
-        view_revision: u64,
     ) -> Result<Scan, wire::FailureCode> {
         let cost = responders.scan_cost();
         while self.work_left >= cost && *candidates >= cost {
             self.work_left = self.work_left.saturating_sub(cost);
             *candidates = candidates.saturating_sub(cost);
             let owner::Candidate { canonical, entry } =
-                match responders.next(build.scanned.as_deref())? {
-                    responders::ReadStep::Exhausted if build.row_offset == 0 => {
-                        return Ok(Scan::Page(None));
+                match responders.next(build.position.after.as_deref())? {
+                    responders::ReadStep::Exhausted if build.position.rows == 0 => {
+                        return Ok(Scan::Page { more: false });
                     }
                     responders::ReadStep::Exhausted => return Err(wire::FailureCode::ResourceGone),
                     responders::ReadStep::Refill => return Ok(Scan::Refill),
                     responders::ReadStep::Row(row) => row,
                 };
-            let offset = build.row_offset;
+            let offset = build.position.rows;
             if let Some(entry) = entry {
                 let Some(participant) = entry.participant else {
                     return Err(wire::FailureCode::InternalFailure);
@@ -61,82 +84,35 @@ impl Query {
                 let rows = std::iter::once(Value::Participant(participant))
                     .chain(entry.tracks.into_iter().map(Value::Track));
                 for (index, value) in rows.enumerate().skip(offset) {
-                    if !push_row(&self.request, view_revision, &mut build.rows, value)? {
-                        if build.rows.is_empty() {
-                            return Err(wire::FailureCode::CapacityExceeded);
-                        }
-                        // A continuation may resume within a participant, never within a row.
-                        build.row_offset = index;
-                        return Ok(Scan::Page(Some(build.position(view_revision))));
+                    if !push_row(
+                        &mut build.result,
+                        |reply| match &mut reply.outcome {
+                            Some(Outcome::Page(page)) => Some(&mut page.records),
+                            _ => None,
+                        },
+                        wire::ControlCatalogRecord { value: Some(value) },
+                        MAX_CATALOG_ROWS,
+                        MAX_CONTROL_BYTES,
+                    )? {
+                        build.position.rows = index;
+                        return Ok(Scan::Page { more: true });
                     }
                 }
             } else if offset != 0 {
                 return Err(wire::FailureCode::ResourceGone);
             }
-            build.row_offset = 0;
-            build.scanned = Some(canonical);
-            self.advanced = true;
+            build.position.rows = 0;
+            build.position.after = Some(canonical);
         }
         if self.work_left < cost {
-            return if self.advanced {
-                Ok(Scan::Page(Some(build.position(view_revision))))
+            return if self.work_left < CANDIDATE_WORK {
+                Ok(Scan::Page { more: true })
             } else {
                 Err(wire::FailureCode::InternalFailure)
             };
         }
         Ok(Scan::Wait)
     }
-}
-
-impl Build {
-    fn position(&self, view_revision: u64) -> Position {
-        Position {
-            after: self.scanned.clone(),
-            rows: self.row_offset,
-            view_revision,
-        }
-    }
-}
-
-fn push_row(
-    request: &wire::ControlCatalogRequest,
-    view_revision: u64,
-    records: &mut Vec<wire::ControlCatalogRecord>,
-    value: Value,
-) -> Result<bool, wire::FailureCode> {
-    if records.len() == MAX_CATALOG_ROWS {
-        return Ok(false);
-    }
-    let valid = match &value {
-        Value::Participant(row) => {
-            row.room_id == request.room && wire::validation::validate_participant(row).is_ok()
-        }
-        Value::Track(row) => {
-            row.room_id == request.room && wire::validation::validate_track(row).is_ok()
-        }
-    };
-    if !valid {
-        return Err(wire::FailureCode::InternalFailure);
-    }
-    records.push(wire::ControlCatalogRecord { value: Some(value) });
-    // Reserve room for a real opaque cursor before admitting the whole row.
-    let mut result = response(
-        request,
-        Outcome::Page(wire::ControlCatalogPage {
-            room: request.room.clone(),
-            view_revision,
-            records: std::mem::take(records),
-            progress: Some(Progress::NextCursor(vec![0; cursor::MAX_BYTES])),
-        }),
-    );
-    let fits = result.encoded_len() <= MAX_CONTROL_BYTES;
-    if let Some(Outcome::Page(page)) = result.outcome.as_mut() {
-        *records = std::mem::take(&mut page.records);
-    }
-    if !fits {
-        records.pop();
-    }
-    Ok(fits)
 }
 
 fn response(request: &wire::ControlCatalogRequest, outcome: Outcome) -> wire::ControlCatalogResult {
@@ -147,20 +123,21 @@ fn response(request: &wire::ControlCatalogRequest, outcome: Outcome) -> wire::Co
     }
 }
 
-pub(super) fn failure(code: wire::FailureCode) -> Outcome {
-    Outcome::Failure(wire::Failure {
-        code: code.into(),
-        diagnostic: String::new(),
-    })
-}
-
-pub(super) fn send(
+pub(super) fn reject(
     controller: &mut ControllerActor,
     connection: ConnectionId,
     request: &wire::ControlCatalogRequest,
-    outcome: Outcome,
+    code: wire::FailureCode,
 ) {
-    let result = response(request, outcome);
+    let outcome = Outcome::Failure(crate::control::native::failure(code));
+    send_result(controller, connection, response(request, outcome));
+}
+
+fn send_result(
+    controller: &mut ControllerActor,
+    connection: ConnectionId,
+    result: wire::ControlCatalogResult,
+) {
     if let Some(native) = controller.native_connections.get(&connection)
         && native.handler.output_catalog_page(&result)
         && native.handler.handoff.wake_endpoint()
@@ -178,7 +155,7 @@ impl CatalogRuntime {
     ) -> Result<(), wire::FailureCode> {
         let key = (connection, request.request);
         if let Some(watch) = self.watches.get(&key) {
-            if &watch.page.request != request {
+            if watch.participant != participant || &watch.page.request != request {
                 return Err(wire::FailureCode::InvalidConfiguration);
             }
         } else {
@@ -195,9 +172,7 @@ impl CatalogRuntime {
                 Query {
                     request: request.clone(),
                     started: Instant::now(),
-                    row_offset: 0,
                     work_left: CANDIDATE_WORK,
-                    advanced: false,
                     resume: None,
                     finished: false,
                 },
@@ -214,17 +189,24 @@ impl CatalogRuntime {
         controller: &mut ControllerActor,
         key: WatchKey,
         watch: &mut Watch,
-        next: Option<Position>,
+        more: bool,
         now: Instant,
     ) -> Result<(), wire::FailureCode> {
-        let progress = if let Some(position) = next {
+        let Build {
+            position,
+            mut result,
+        } = watch
+            .build
+            .take()
+            .ok_or(wire::FailureCode::InternalFailure)?;
+        let progress = if more {
             let scope = watch
                 .scope
-                .clone()
+                .as_ref()
                 .ok_or(wire::FailureCode::InternalFailure)?;
             let cut = watch
                 .cut
-                .clone()
+                .as_ref()
                 .ok_or(wire::FailureCode::InternalFailure)?;
             if self.page_cursors.is_none() {
                 self.page_cursors =
@@ -234,23 +216,17 @@ impl CatalogRuntime {
                 .page_cursors
                 .as_mut()
                 .ok_or(wire::FailureCode::InternalFailure)?;
-            Progress::NextCursor(cursors.issue(&scope, &cut, &position, now)?)
+            Progress::NextCursor(cursors.issue(scope, cut, &position, now)?)
         } else {
             Progress::Complete(Complete {})
         };
-        let build = watch
-            .build
-            .take()
-            .ok_or(wire::FailureCode::InternalFailure)?;
-        let outcome = Outcome::Page(wire::ControlCatalogPage {
-            room: watch.page.request.room.clone(),
-            view_revision: watch.revision,
-            records: build.rows,
-            progress: Some(progress),
-        });
+        let Some(Outcome::Page(page)) = &mut result.outcome else {
+            return Err(wire::FailureCode::InternalFailure);
+        };
+        page.progress = Some(progress);
         self.regional.remove(&key);
         watch.page.finished = true;
-        send(controller, key.0, &watch.page.request, outcome);
+        send_result(controller, key.0, result);
         Ok(())
     }
 }

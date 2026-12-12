@@ -386,6 +386,17 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
         "an identical retry must not consume a slot"
     );
 
+    let changed = wire::ControlCatalogRequest {
+        query: 99,
+        ..request(1)
+    };
+    lite::send(&endpoint, &changed);
+    actor.service_native_connections();
+    lite::failure(
+        lite::receive(&mut endpoint, &changed).1,
+        wire::FailureCode::InvalidConfiguration,
+    );
+
     let extra = request(9);
     lite::send(&endpoint, &extra);
     actor.service_native_connections();
