@@ -26,7 +26,7 @@ fn registered_hosts_exchange_stream_and_datagram() -> Result {
     assert_eq!(
         Config {
             tick: Duration::from_millis(250),
-            seed: 0
+            ..Config::default()
         }
         .kernel()?
         .retx_threshold,
@@ -93,4 +93,76 @@ fn exchange() -> Result<Vec<Duration>> {
     assert_eq!(cancelled.get(), Some(A));
     let trace = events.borrow().clone();
     Ok(trace)
+}
+
+#[test]
+fn directed_outage_release_and_rebind_fence_old_flights() -> Result {
+    const C: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+    let ms = Duration::from_millis;
+    let mut driver = Driver::new(
+        Config {
+            seed: 17,
+            packets_per_path: 1,
+            stop: ms(12),
+            ..Config::default()
+        },
+        [(A, None), (B, None), (C, None)],
+    )?;
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    for (ip, peer) in [(A, B), (B, A)] {
+        let seen = Rc::clone(&seen);
+        driver.serve(ip, move || {
+            let seen = Rc::clone(&seen);
+            async move {
+                let socket = UdpSocket::bind((ip, 80)).await?;
+                socket.send_to(&[1], (peer, 80)).await?;
+                let mut buf = [0; 1];
+                loop {
+                    let (_, src) = socket.recv_from(&mut buf).await?;
+                    seen.borrow_mut().push((ip, buf[0]));
+                    if buf == [2] {
+                        socket.send_to(&[3], (src.ip(), 80)).await?;
+                    }
+                }
+            }
+        })?;
+    }
+    driver.start(C, async move {
+        let socket = UdpSocket::bind((C, 80)).await?;
+        socket.send_to(&[2], (A, 80)).await?;
+        socket.send_to(&[9], (A, 80)).await?;
+        tokio::time::sleep(ms(10)).await;
+        Ok(())
+    })?;
+    set_path(A, B, Path::Held)?;
+    set_path(A, C, Path::Partitioned)?;
+    driver.step()?;
+    driver.step()?;
+    assert_eq!(&*seen.borrow(), &[(A, 1), (A, 2)]);
+    assert_eq!(driver.counters()?.dropped, 2);
+    set_path(A, B, Path::Open)?;
+    driver.step()?;
+    assert_eq!(seen.borrow().last(), Some(&(B, 1)));
+
+    set_path(A, C, Path::Open)?;
+    driver.latency(B, A, ms(4)..=ms(6))?;
+    driver.latency(A, B, ms(4)..=ms(6))?;
+    driver.bounce(A)?;
+    driver.bounce(B)?;
+    driver.step()?;
+    assert_eq!(
+        driver.udp_flights(A, (B, 80).into())?,
+        [((A, 80).into(), (B, 80).into())]
+    );
+    assert_eq!(driver.udp_flights(B, (A, 80).into())?.len(), 1);
+    driver.crash(B)?;
+    assert_eq!(driver.counters()?.dropped, 4);
+    driver.latency(B, A, ms(0)..=ms(0))?;
+    driver.bounce(B)?;
+    driver.run()?;
+    assert_eq!(&*seen.borrow(), &[(A, 1), (A, 2), (B, 1), (A, 1)]);
+    assert_eq!(driver.counters()?.delivered, 4);
+    driver.step()?;
+    assert!(driver.step().is_err());
+    Ok(())
 }

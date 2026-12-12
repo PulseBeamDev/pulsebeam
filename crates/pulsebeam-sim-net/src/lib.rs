@@ -4,7 +4,9 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
+    pin::Pin,
     rc::Rc,
     time::Duration,
 };
@@ -16,6 +18,10 @@ use tokio::{
 };
 pub use turmoil_net::shim::tokio::net;
 use turmoil_net::{EnterGuard, HostId, KernelConfig, Net, Packet};
+
+mod link;
+pub use link::{Counters, Path, set_pair, set_path};
+use link::{Links, with_links};
 
 thread_local! {
     static CURRENT_IP: Cell<Option<IpAddr>> = const { Cell::new(None) };
@@ -35,6 +41,9 @@ pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Config {
     pub tick: Duration,
     pub seed: u64,
+    pub latency: RangeInclusive<Duration>,
+    pub stop: Duration,
+    pub packets_per_path: usize,
 }
 
 impl Default for Config {
@@ -42,13 +51,16 @@ impl Default for Config {
         Self {
             tick: Duration::from_millis(1),
             seed: 0,
+            latency: Duration::ZERO..=Duration::ZERO,
+            stop: Duration::from_secs(10),
+            packets_per_path: 4096,
         }
     }
 }
 
 impl Config {
     fn kernel(&self) -> io::Result<KernelConfig> {
-        if self.tick.is_zero() {
+        if self.tick.is_zero() || self.latency.is_empty() || self.packets_per_path == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         // The kernel counts egress sweeps, not task polls. One second per retry.
@@ -76,8 +88,32 @@ impl Drop for Selected {
     }
 }
 
-struct Host {
+type Boot = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result>>>>;
+
+struct Slot {
     id: HostId,
+    seed: u64,
+    boot: Option<Boot>,
+    instance: Option<Host>,
+}
+
+impl Slot {
+    fn launch<F: Future<Output = Result> + 'static>(
+        &mut self,
+        task: impl FnOnce() -> F,
+    ) -> io::Result<()> {
+        let host = self.instance.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        if host.task.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let _entered = host.runtime.enter();
+        host.task = Some(host.local.spawn_local(task()));
+        Ok(())
+    }
+}
+
+struct Host {
+    started: Duration,
     local: LocalSet,
     runtime: Runtime,
     origin: Instant,
@@ -85,7 +121,7 @@ struct Host {
 }
 
 impl Host {
-    fn new(id: HostId, seed: u64) -> io::Result<Self> {
+    fn new(seed: u64, started: Duration) -> io::Result<Self> {
         let runtime = Builder::new_current_thread()
             .enable_time()
             .rng_seed(RngSeed::from_bytes(&seed.to_le_bytes()))
@@ -96,7 +132,7 @@ impl Host {
             (Instant::now(), LocalSet::new())
         };
         Ok(Self {
-            id,
+            started,
             local,
             runtime,
             origin,
@@ -105,6 +141,9 @@ impl Host {
     }
 
     fn drive(&self, now: Duration) -> io::Result<()> {
+        let now = now
+            .checked_sub(self.started)
+            .ok_or(io::ErrorKind::InvalidInput)?;
         self.runtime.block_on(self.local.run_until(async {
             let delta = now
                 .checked_sub(self.origin.elapsed())
@@ -125,14 +164,13 @@ impl Host {
 
 /// Hosts share a virtual epoch, but never a runnable queue.
 pub struct Driver {
-    guard: EnterGuard,
-    hosts: BTreeMap<IpAddr, Host>,
+    guard: Option<EnterGuard>,
+    hosts: BTreeMap<IpAddr, Slot>,
     names: Rc<BTreeMap<String, IpAddr>>,
     tick: Duration,
     now: Duration,
     egress: Vec<Packet>,
-    flights: BTreeMap<(Duration, u64), Packet>,
-    sequence: u64,
+    stop: Duration,
 }
 
 impl Driver {
@@ -165,17 +203,26 @@ impl Driver {
         let mut hosts = BTreeMap::new();
         for (index, ip) in addresses.into_iter().enumerate() {
             let seed = config.seed.wrapping_add(index as u64);
-            hosts.insert(ip, Host::new(net.add_host(ip), seed)?);
+            hosts.insert(
+                ip,
+                Slot {
+                    id: net.add_host(ip),
+                    seed,
+                    boot: None,
+                    instance: Some(Host::new(seed, Duration::ZERO)?),
+                },
+            );
         }
+        let guard = net.enter();
+        Links::install(&config, hosts.keys().copied());
         Ok(Self {
-            guard: net.enter(),
+            guard: Some(guard),
             hosts,
             names,
             tick: config.tick,
             now: Duration::ZERO,
             egress: Vec::new(),
-            flights: BTreeMap::new(),
-            sequence: 0,
+            stop: config.stop,
         })
     }
 
@@ -183,21 +230,101 @@ impl Driver {
         self.names.get(name).copied()
     }
 
+    fn selected(&mut self, ip: IpAddr) -> io::Result<(Selected, &mut Slot)> {
+        let slot = self
+            .hosts
+            .get_mut(&ip)
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let selected = Selected::enter(
+            self.guard.as_ref().ok_or(io::ErrorKind::NotConnected)?,
+            ip,
+            slot.id,
+        );
+        Ok((selected, slot))
+    }
+
     pub fn start(
         &mut self,
         ip: IpAddr,
         task: impl Future<Output = Result> + 'static,
     ) -> io::Result<()> {
-        let host = self
+        let (_selected, slot) = self.selected(ip)?;
+        if slot.boot.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        slot.launch(|| task)
+    }
+
+    pub fn serve<F: Future<Output = Result> + 'static>(
+        &mut self,
+        ip: IpAddr,
+        boot: impl Fn() -> F + 'static,
+    ) -> io::Result<()> {
+        let (_selected, slot) = self.selected(ip)?;
+        slot.launch(&boot)?;
+        slot.boot = Some(Box::new(move || Box::pin(boot())));
+        Ok(())
+    }
+
+    pub fn crash(&mut self, ip: IpAddr) -> io::Result<()> {
+        let slot = self
             .hosts
             .get_mut(&ip)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        if host.task.is_some() {
-            return Err(io::ErrorKind::AlreadyExists.into());
+        let guard = self.guard.take().ok_or(io::ErrorKind::NotConnected)?;
+        {
+            let _selected = Selected::enter(&guard, ip, slot.id);
+            drop(slot.instance.take());
         }
-        let _selected = Selected::enter(&self.guard, ip, host.id);
-        let _entered = host.runtime.enter();
-        host.task = Some(host.local.spawn_local(task));
+        let mut net = guard.exit();
+        net.reset_host(slot.id);
+        let fenced = with_links(|links| links.restart(ip, false));
+        self.guard = Some(net.enter());
+        fenced
+    }
+
+    pub fn bounce(&mut self, ip: IpAddr) -> io::Result<()> {
+        if self
+            .hosts
+            .get(&ip)
+            .is_some_and(|slot| slot.instance.is_some())
+        {
+            self.crash(ip)?;
+        }
+        let now = self.now;
+        let (_selected, slot) = self.selected(ip)?;
+        let mut host = Host::new(slot.seed, now)?;
+        if let Some(boot) = &slot.boot {
+            let _entered = host.runtime.enter();
+            host.task = Some(host.local.spawn_local(boot()));
+        }
+        slot.instance = Some(host);
+        with_links(|links| links.restart(ip, true))
+    }
+
+    pub fn latency(
+        &self,
+        from: IpAddr,
+        to: IpAddr,
+        range: RangeInclusive<Duration>,
+    ) -> io::Result<()> {
+        with_links(|links| links.latency((from, to), range))
+    }
+
+    pub fn counters(&self) -> io::Result<Counters> {
+        with_links(|links| Ok(links.counters()))
+    }
+
+    pub fn udp_flights(
+        &self,
+        src: IpAddr,
+        dst: SocketAddr,
+    ) -> io::Result<Vec<(SocketAddr, SocketAddr)>> {
+        with_links(|links| Ok(links.udp_flights(src, dst)))
+    }
+
+    pub fn run(&mut self) -> Result {
+        while !self.step()? {}
         Ok(())
     }
 
@@ -207,45 +334,48 @@ impl Driver {
             .now
             .checked_add(self.tick)
             .ok_or("virtual time exhausted")?;
-        ELAPSED.set(self.now);
-        while self
-            .flights
-            .first_key_value()
-            .is_some_and(|((due, _), _)| *due <= self.now)
-        {
-            if let Some((_, packet)) = self.flights.pop_first() {
-                self.guard.deliver(packet);
-            }
+        if self.now > self.stop {
+            return Err(
+                io::Error::new(io::ErrorKind::TimedOut, "simulation stop time reached").into(),
+            );
         }
+        ELAPSED.set(self.now);
+        let guard = self.guard.as_ref().ok_or("network unavailable")?;
+        with_links(|links| links.deliver(self.now, guard))?;
         let mut finished = true;
-        for (&ip, host) in &mut self.hosts {
-            let _selected = Selected::enter(&self.guard, ip, host.id);
+        for (&ip, slot) in &mut self.hosts {
+            let Some(host) = &mut slot.instance else {
+                continue;
+            };
+            let _selected = Selected::enter(guard, ip, slot.id);
             host.drive(self.now)?;
             if host.task.as_ref().is_some_and(JoinHandle::is_finished)
                 && let Some(task) = host.task.take()
             {
                 host.runtime.block_on(task)??;
             }
-            finished &= host.task.is_none();
+            finished &= slot.boot.is_some() || host.task.is_none();
         }
-        self.guard.egress_all(&mut self.egress);
-        for packet in self.egress.drain(..) {
-            self.sequence = self
-                .sequence
-                .checked_add(1)
-                .ok_or("flight sequence exhausted")?;
-            self.flights.insert((self.now, self.sequence), packet);
-        }
+        guard.egress_all(&mut self.egress);
+        with_links(|links| {
+            for packet in self.egress.drain(..) {
+                links.schedule(self.now, packet)?;
+            }
+            Ok(())
+        })?;
         Ok(finished)
     }
 }
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        while let Some((ip, host)) = self.hosts.pop_first() {
-            let _selected = Selected::enter(&self.guard, ip, host.id);
-            drop(host);
+        if let Some(guard) = &self.guard {
+            while let Some((ip, slot)) = self.hosts.pop_first() {
+                let _selected = Selected::enter(guard, ip, slot.id);
+                drop(slot);
+            }
         }
+        Links::remove();
         ELAPSED.set(Duration::ZERO);
     }
 }

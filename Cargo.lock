@@ -4303,6 +4303,7 @@ dependencies = [
 name = "pulsebeam-sim-net"
 version = "0.3.2"
 dependencies = [
+ "fastrand",
  "tokio",
  "turmoil-net",
 ]
