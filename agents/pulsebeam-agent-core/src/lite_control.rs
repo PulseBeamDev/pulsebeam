@@ -33,6 +33,7 @@ pub(crate) const FAST_RETRY: [Duration; 3] = [
     Duration::from_millis(300),
     Duration::from_millis(600),
 ];
+pub(crate) const DISCOVERY_RECHECK: Duration = Duration::from_secs(2);
 const RESOURCE_RECHECK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

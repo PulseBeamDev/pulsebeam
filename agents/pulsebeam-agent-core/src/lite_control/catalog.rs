@@ -247,7 +247,14 @@ impl Query {
                     records: Vec::new(),
                 });
                 view.records.extend(page.records);
-                self.reset(now.checked_add(RECHECK), false);
+                // A quiet watcher has no resource hints. Recheck single pages like
+                // literal lookups, but keep full traversals on the slower cadence.
+                let delay = if self.pages == 1 {
+                    super::DISCOVERY_RECHECK
+                } else {
+                    RECHECK
+                };
+                self.reset(now.checked_add(delay), false);
                 self.completed = Some(view);
                 self.stale = false;
             }

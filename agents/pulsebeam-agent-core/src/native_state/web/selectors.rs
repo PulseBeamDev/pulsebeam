@@ -1,8 +1,6 @@
 use super::*;
-use crate::lite_control::FAST_RETRY;
+use crate::lite_control::{DISCOVERY_RECHECK as RECHECK, FAST_RETRY};
 use wire::control_selector_page_result::Outcome as PageOutcome;
-
-const RECHECK: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Reads {

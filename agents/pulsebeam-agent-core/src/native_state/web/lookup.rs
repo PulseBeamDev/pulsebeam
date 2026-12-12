@@ -1,8 +1,7 @@
 use super::*;
 use wire::control_source_lookup_result::Outcome as LookupOutcome;
 
-const RECHECK: Duration = Duration::from_secs(2);
-use crate::lite_control::FAST_RETRY;
+use crate::lite_control::{DISCOVERY_RECHECK as RECHECK, FAST_RETRY};
 
 #[derive(Default)]
 pub(super) struct Lookups {

@@ -529,7 +529,8 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
         Progress::Complete(Complete {}),
     );
     control.receive(1, &complete, at(1)).unwrap();
-    let refresh = catalog_request(&offer(&mut control, 15_001));
+    assert!(control.poll(at(2_000)).unwrap().is_none());
+    let refresh = catalog_request(&offer(&mut control, 2_001));
     assert_ne!(refresh.query, initial.query);
     assert!(refresh.cursor.is_empty());
     let partial = page(
