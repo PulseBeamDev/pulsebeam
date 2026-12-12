@@ -291,9 +291,20 @@ impl Receiver {
             BareRtpError::Wire => Refused::Wire,
             BareRtpError::Scope => Refused::Binding,
         })?;
+        let position = match self.order.next_position() {
+            Some(next) => pulsebeam_core::rtp_serial::extend_u16(packet.sequence(), next)
+                .map_err(|error| Refused::Ordering(jitter::Rejected::Sequence(error)))?,
+            None => {
+                // A cold suffix can precede the prefix on the wire across a wrap.
+                let suffix = Fragment::read(packet.marker(), packet.payload())
+                    .is_some_and(|fragment| !fragment.starts_record());
+                u64::from(packet.sequence()) | if suffix { 1 << 16 } else { 0 }
+            }
+        };
         self.push_primary(
             now,
             arrived_at,
+            position,
             RtpHeader::from(&packet),
             packet.payload(),
             mode,
@@ -308,6 +319,7 @@ impl Receiver {
         &mut self,
         now: Duration,
         arrived_at: Duration,
+        sequence: u64,
         header: RtpHeader,
         payload: &[u8],
         mode: TopicMode,
@@ -319,11 +331,12 @@ impl Receiver {
         {
             return Err(Refused::Binding);
         }
-        if payload.len() > self.stream.payload_budget() {
+        if sequence & 0xffff != u64::from(header.sequence)
+            || payload.len() > self.stream.payload_budget()
+        {
             return Err(Refused::Wire);
         }
         let retained_bytes = NonZeroUsize::new(payload.len()).ok_or(Refused::Wire)?;
-        let sequence = u32::from(header.sequence);
         let prefix =
             Fragment::read(header.marker, payload).map(|fragment| fragment.starts_record());
         let input = Input {

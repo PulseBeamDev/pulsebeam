@@ -244,7 +244,7 @@ fn fragmented_video_reorders_then_lost_keyframe_waits_for_clean_random_access() 
     for packet in ordered_packets {
         let input = jitter::Input {
             source: 1,
-            sequence: packet.sequence,
+            sequence: u64::from(packet.sequence),
             timestamp: packet.timestamp,
             arrived_at: at,
             retained_bytes: NonZeroUsize::new(packet.payload.len()).unwrap(),

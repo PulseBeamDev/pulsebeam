@@ -556,7 +556,7 @@ fn replay(
     let mut held = None;
     let mut reordered = false;
     let mut observed_loss = 0;
-    let mut previous = None::<u32>;
+    let mut previous = None::<u64>;
     // Step through recorded time, including idle time for gap expiration.
     for millis in 0..=1000 {
         let elapsed = Duration::from_millis(millis);
@@ -569,9 +569,9 @@ fn replay(
                 panic!("incomplete RTP fixed header");
             };
             let raw = u16::from_be_bytes([*a, *b]);
-            // The QUIC jitter API consumes canonical 32-bit sequence numbers.
-            let sequence = previous.map_or(u32::from(raw), |anchor| {
-                anchor + u32::from(raw.wrapping_sub(anchor as u16))
+            let sequence = previous.map_or(u64::from(raw), |anchor| {
+                pulsebeam_core::rtp_serial::extend_u16(raw, anchor)
+                    .expect("unambiguous corpus position")
             });
             previous = Some(sequence);
             let input = || Input {

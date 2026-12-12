@@ -29,6 +29,7 @@ pub mod net;
 pub mod packet;
 pub mod rtp_nack;
 pub mod rtp_serial;
+pub mod rtp_window;
 pub mod rtp_wire;
 pub mod simulcast;
 pub mod vla;

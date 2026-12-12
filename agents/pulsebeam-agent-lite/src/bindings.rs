@@ -780,7 +780,7 @@ impl Bindings {
             });
         let input = jitter::Input {
             source,
-            sequence: u32::from(packet.header.sequence),
+            sequence: packet.position,
             timestamp: packet.header.timestamp,
             arrived_at: packet.arrival,
             retained_bytes: NonZeroUsize::new(bytes.max(1)).ok_or(Error::NotLive)?,

@@ -132,7 +132,7 @@ impl From<ReceivedPacket> for jitter::Input<Binding, ReceivedPacket, Instant> {
             .saturating_add(packet.publication_id.capacity());
         Self {
             source: packet.binding,
-            sequence: packet.extended_sequence(),
+            sequence: u64::from(packet.extended_sequence()),
             timestamp: packet.timestamp(),
             arrived_at: packet.arrived_at,
             retained_bytes: NonZeroUsize::new(bytes).unwrap_or(NonZeroUsize::MIN),

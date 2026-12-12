@@ -174,7 +174,17 @@ impl Track {
         report: Option<SenderReport>,
     ) {
         self.stats.received = self.stats.received.saturating_add(1);
-        match self.jitter.push(now, packet.into()) {
+        let mut input = jitter::Input::from(packet);
+        if let Some(anchor) = self.jitter.next_position() {
+            let Ok(sequence) =
+                pulsebeam_core::rtp_serial::extend_u32(input.packet.extended_sequence(), anchor)
+            else {
+                self.advance(now, report);
+                return;
+            };
+            input.sequence = sequence;
+        }
+        match self.jitter.push(now, input) {
             jitter::Push::Rejected {
                 reason: jitter::Rejected::Late,
                 ..

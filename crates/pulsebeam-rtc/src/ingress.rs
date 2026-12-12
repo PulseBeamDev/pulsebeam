@@ -806,6 +806,13 @@ impl IngressOwner {
         } else {
             packet.sequence()
         };
+        let Some(position) = state.map_or_else(
+            || Some(u64::from(sequence)),
+            |state| state.receiver.position(sequence),
+        ) else {
+            self.drop();
+            return;
+        };
         // An oversized slab need not escape with a small repaired packet.
         let compact = repair.is_some() && backing_capacity > self.max_bytes;
         let capacity = if compact {
@@ -843,12 +850,12 @@ impl IngressOwner {
             self.drop();
             return;
         };
-        let Some(mut rtp) = QueuedEvent::new(
+        let Some(rtp) = QueuedEvent::new(
             Event::Rtp {
                 mid: Arc::from(self.media[&media].mid.as_ref()),
                 rid: event_rid.map(Arc::from),
                 packet: ReceivedRtp {
-                    position: u64::from(sequence),
+                    position,
                     arrival,
                     header: RtpHeader {
                         sequence,
@@ -919,17 +926,9 @@ impl IngressOwner {
             self.drop();
             return;
         };
-        let Some(position) =
-            state
-                .receiver
-                .accept(sequence, packet.timestamp(), arrival, repair.is_some())
-        else {
-            self.drop();
-            return;
-        };
-        if let Event::Rtp { packet, .. } = &mut rtp.event {
-            packet.position = position;
-        }
+        state
+            .receiver
+            .record(position, packet.timestamp(), arrival, repair.is_some());
         let learned_rid = state
             .rid
             .is_none()

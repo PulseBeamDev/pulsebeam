@@ -317,6 +317,7 @@ impl Receiver {
             .push_primary(
                 now.duration_since(origin),
                 packet.arrival.duration_since(origin),
+                packet.position,
                 packet.header,
                 &packet.payload,
                 self.mode,

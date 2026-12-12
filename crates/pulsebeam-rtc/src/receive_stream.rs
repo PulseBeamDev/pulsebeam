@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use pulsebeam_core::{
     packet::GenericNack,
     rtp_nack::{NackSchedule, Timing},
-    rtp_serial::extend_u16,
+    rtp_window::Receipts,
 };
 
-const REORDER_WINDOW: usize = NackSchedule::WINDOW;
+const _: () = assert!(Receipts::SPAN == NackSchedule::WINDOW);
 const NACK_TIMING: Timing = Timing {
     reorder: Duration::from_millis(10),
     retry: Duration::from_millis(50),
@@ -63,8 +63,7 @@ struct ReceiverReport {
 /// Primary RTP receive state, shared by originals and normalized RTX.
 pub(crate) struct ReceiveStream {
     base: Option<u64>,
-    highest: u64,
-    seen: [u64; REORDER_WINDOW],
+    receipts: Receipts,
     received: u64,
     missing: Option<NackSchedule>,
     clock_rate: u32,
@@ -87,8 +86,7 @@ impl ReceiveStream {
     pub(crate) fn new(clock_rate: u32, nack: bool) -> Self {
         Self {
             base: None,
-            highest: 0,
-            seen: [u64::MAX; REORDER_WINDOW],
+            receipts: Receipts::default(),
             received: 0,
             missing: nack.then(|| NackSchedule::new(NACK_TIMING)),
             clock_rate,
@@ -100,6 +98,7 @@ impl ReceiveStream {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn accept(
         &mut self,
         sequence: u16,
@@ -107,25 +106,22 @@ impl ReceiveStream {
         arrival: Instant,
         repair: bool,
     ) -> Option<u64> {
-        let extended = if self.base.is_some() {
-            extend_u16(sequence, self.highest).ok()?
-        } else {
-            u64::from(sequence)
-        };
-        if self.highest.saturating_sub(extended) >= REORDER_WINDOW as u64 {
-            return None;
-        }
-        let index = usize::from(sequence) % REORDER_WINDOW;
-        if self.seen.get(index) == Some(&extended) {
-            return None;
-        }
-        if let Some(slot) = self.seen.get_mut(index) {
-            *slot = extended;
-        }
+        let position = self.position(sequence)?;
+        self.record(position, timestamp, arrival, repair);
+        Some(position)
+    }
+
+    pub(crate) fn position(&self, sequence: u16) -> Option<u64> {
+        self.receipts.position(sequence)
+    }
+
+    pub(crate) fn record(&mut self, extended: u64, timestamp: u32, arrival: Instant, repair: bool) {
+        let previous_high = self.receipts.highest();
+        self.receipts.record(extended);
         if let Some(missing) = &mut self.missing {
-            missing.observe(self.base.map(|_| self.highest), extended, arrival, None);
+            missing.observe(previous_high, extended, arrival, None);
         }
-        if !repair && (self.base.is_none() || extended > self.highest) {
+        if !repair && previous_high.is_none_or(|high| extended > high) {
             if let Some((previous, previous_timestamp)) = self.previous_arrival {
                 let elapsed = arrival
                     .saturating_duration_since(previous)
@@ -145,15 +141,15 @@ impl ReceiveStream {
             self.previous_arrival = Some((arrival, timestamp));
         }
         self.base = Some(self.base.map_or(extended, |base| base.min(extended)));
-        self.highest = self.highest.max(extended);
         self.received = self.received.saturating_add(1);
         self.next_report
             .get_or_insert_with(|| arrival.checked_add(REPORT_INTERVAL).unwrap_or(arrival));
-        Some(extended)
     }
 
     pub(crate) fn is_highest(&self, sequence: u16) -> bool {
-        self.base.is_some() && self.highest & 0xffff == u64::from(sequence)
+        self.receipts
+            .highest()
+            .is_some_and(|high| high & 0xffff == u64::from(sequence))
     }
 
     pub(crate) fn set_nack(&mut self, enabled: bool) {
@@ -206,7 +202,11 @@ impl ReceiveStream {
             return None;
         }
         let total = ReceptionCounts {
-            expected: self.highest.saturating_sub(self.base?).saturating_add(1),
+            expected: self
+                .receipts
+                .highest()?
+                .saturating_sub(self.base?)
+                .saturating_add(1),
             received: self.received,
         };
         let interval = total.since(self.prior_report);
@@ -224,7 +224,7 @@ impl ReceiveStream {
         Some(ReceiverReport {
             interval,
             cumulative_lost: total.cumulative_lost(),
-            highest_sequence: self.highest as u32,
+            highest_sequence: self.receipts.highest()? as u32,
             jitter: u32::try_from(self.jitter_q4 / 16).unwrap_or(u32::MAX),
             last_sender_report,
             delay_since_last_sender_report,

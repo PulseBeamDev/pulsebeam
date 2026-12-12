@@ -2,9 +2,9 @@ use super::*;
 
 const ORIGIN: Duration = Duration::ZERO;
 
-type TestBuffer = Buffer<u8, u32>;
+type TestBuffer = Buffer<u8, u64>;
 
-fn packet(source: u8, sequence: u32, timestamp: u32, at: Duration, bytes: usize) -> Input<u8, u32> {
+fn packet(source: u8, sequence: u64, timestamp: u32, at: Duration, bytes: usize) -> Input<u8, u64> {
     Input {
         source,
         sequence,
@@ -25,7 +25,7 @@ fn limits(reorder: u32, packets: usize, bytes: usize) -> Limits {
 
 fn queued(buffer: &mut TestBuffer, at: Duration, sequence: u32) {
     assert!(matches!(
-        buffer.push(at, packet(1, sequence, sequence, at, 4)),
+        buffer.push(at, packet(1, sequence.into(), sequence, at, 4)),
         Push::Queued
     ));
 }
@@ -116,12 +116,18 @@ fn wrap_keeps_source_order_without_forcing_timestamp_order() {
     let mut b = Buffer::new(1, limits(64, 4, 32));
     let base = u64::from(u32::MAX);
     assert!(matches!(
-        b.push(now, packet(1, u32::MAX, u32::MAX, now, 4)),
+        b.push(now, packet(1, base, u32::MAX, now, 4)),
         Push::Queued
     ));
     assert_eq!(take(&mut b, now), (base, Some(base)));
-    assert!(matches!(b.push(now, packet(1, 1, 0, now, 4)), Push::Queued));
-    assert!(matches!(b.push(now, packet(1, 0, 2, now, 4)), Push::Queued));
+    assert!(matches!(
+        b.push(now, packet(1, base + 2, 0, now, 4)),
+        Push::Queued
+    ));
+    assert!(matches!(
+        b.push(now, packet(1, base + 1, 2, now, 4)),
+        Push::Queued
+    ));
     assert_eq!(
         take(&mut b, now),
         (1 << 32, Some((1_u64 << 32).saturating_add(2)))
@@ -131,14 +137,20 @@ fn wrap_keeps_source_order_without_forcing_timestamp_order() {
         ((1_u64 << 32).saturating_add(1), Some(1 << 32))
     );
     assert!(matches!(
-        b.push(now, packet(1, 2, 0x8000_0002, now, 4)),
+        b.push(now, packet(1, base + 3, 0x8000_0002, now, 4)),
         Push::Queued
     ));
     assert_eq!(take(&mut b, now).1, None);
+    b.replace_source(2);
     assert!(matches!(
-        b.push(now, packet(1, 0x8000_0003, 1, now, 4)),
+        b.push(now, packet(2, u64::MAX, 1, now, 4)),
+        Push::Queued
+    ));
+    assert_eq!(take(&mut b, now).0, u64::MAX);
+    assert!(matches!(
+        b.push(now, packet(2, 0, 1, now, 4)),
         Push::Rejected {
-            reason: Rejected::Sequence(ExtensionError::Ambiguous),
+            reason: Rejected::Sequence(ExtensionError::Overflow),
             ..
         }
     ));

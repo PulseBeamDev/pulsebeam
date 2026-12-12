@@ -49,6 +49,7 @@ fn push_typed(
     rx.push_primary(
         now,
         arrived_at,
+        u64::from(packet.sequence()),
         RtpHeader::from(&packet),
         packet.payload(),
         TopicMode::Ordered,
@@ -92,10 +93,19 @@ fn typed_and_bare_adapters_cross_a_full_record_and_sequence_wrap() {
         } else {
             (Sender::new(bare, u16::MAX), receiver(typed_receive))
         };
-        let push = if from_typed {
-            Receiver::push
-        } else {
-            push_typed
+        let push = |rx: &mut Receiver, now, index: usize, wire: &[u8]| {
+            if from_typed {
+                return rx.push(now, now, wire);
+            }
+            let packet = RtpPacket::parse(wire).unwrap();
+            rx.push_primary(
+                now,
+                now,
+                u64::from(u16::MAX) + index as u64,
+                RtpHeader::from(&packet),
+                packet.payload(),
+                TopicMode::Ordered,
+            )
         };
         let next = |tx: &mut Sender, i: usize| {
             if !from_typed {
@@ -131,20 +141,20 @@ fn typed_and_bare_adapters_cross_a_full_record_and_sequence_wrap() {
 
         // Begin with the suffix just after rollover. A duplicate cannot
         // replace it, and the cold window must wait for the prefix.
-        push(&mut rx, sampled_at, sampled_at, &packets[1]).unwrap();
+        push(&mut rx, sampled_at, 1, &packets[1]).unwrap();
         assert_eq!(rx.deadline(), Some(expires));
         assert_eq!(
-            push(&mut rx, sampled_at, sampled_at, &packets[1]),
+            push(&mut rx, sampled_at, 1, &packets[1]),
             Err(Refused::Ordering(jitter::Rejected::Duplicate))
         );
         let early = sampled_at + HOLD / 2;
         assert!(matches!(rx.poll(early).unwrap(), Step::Pending));
-        push(&mut rx, early, early, &packets[0]).unwrap();
+        push(&mut rx, early, 0, &packets[0]).unwrap();
         assert!(decoded(&mut rx, early).record.is_none());
         assert!(decoded(&mut rx, early).record.is_none());
         let mut record = None;
         for (i, encoded) in packets.iter().enumerate().skip(2) {
-            push(&mut rx, early, early, encoded).unwrap();
+            push(&mut rx, early, i, encoded).unwrap();
             let assembly = decoded(&mut rx, early);
             assert!(!assembly.discontinuity);
             assert_eq!(assembly.record.is_some(), i == count - 1);
@@ -156,7 +166,7 @@ fn typed_and_bare_adapters_cross_a_full_record_and_sequence_wrap() {
         assert_eq!(rx.deadline(), None);
 
         tx.enqueue(b"next".to_vec(), sampled_at, expires).unwrap();
-        push(&mut rx, early, early, &next(&mut tx, count)).unwrap();
+        push(&mut rx, early, count, &next(&mut tx, count)).unwrap();
         let next = decoded(&mut rx, early).record.unwrap();
         assert_eq!((next.sequence, next.timestamp), (1, record.timestamp));
         assert_eq!(next.bytes, b"next");
@@ -340,6 +350,7 @@ fn typed_sender_and_receiver_expire_a_partial_record_without_a_tail_gap() {
     rx.push_primary(
         NOW,
         NOW,
+        prefix.sequence,
         RtpHeader {
             sequence: u16::MAX,
             timestamp: prefix.timestamp,

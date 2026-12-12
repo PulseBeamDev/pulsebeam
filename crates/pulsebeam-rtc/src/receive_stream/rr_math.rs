@@ -242,7 +242,7 @@ fn extended_sequence_projects_to_wire_width_and_checks_internal_bounds() {
     let mut stream = ReceiveStream::new(90_000, false);
     let near_wrap = u64::from(u32::MAX) - 1;
     stream.base = Some(near_wrap);
-    stream.highest = near_wrap;
+    stream.receipts.record(near_wrap);
     stream.received = 1;
     assert_eq!(
         stream.accept(u16::MAX, 0, start, false),
@@ -273,9 +273,9 @@ fn extended_sequence_projects_to_wire_width_and_checks_internal_bounds() {
 
     let mut stream = ReceiveStream::new(90_000, false);
     stream.base = Some(u64::MAX - 1);
-    stream.highest = u64::MAX - 1;
+    stream.receipts.record(u64::MAX - 1);
     assert_eq!(stream.accept(0, 0, start, false), None); // checked overflow
-    assert_eq!(stream.highest, u64::MAX - 1);
+    assert_eq!(stream.receipts.highest(), Some(u64::MAX - 1));
     assert_eq!(stream.received(), 0);
 }
 
