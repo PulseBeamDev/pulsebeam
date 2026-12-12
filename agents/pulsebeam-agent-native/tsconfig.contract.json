@@ -13,6 +13,8 @@
     "outDir": "contract-javascript"
   },
   "include": [
-    "tests/generated_contract.ts"
+    "tests/generated_contract.ts",
+    "node-runtime.ts",
+    "ubjs-node.d.ts"
   ]
 }

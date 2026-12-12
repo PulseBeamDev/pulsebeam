@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "rootDir": "node-bindings"
   },
-  "include": ["node-bindings/**/*.ts"]
+  "include": ["node-bindings/**/*.ts", "ubjs-node.d.ts"]
 }

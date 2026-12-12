@@ -247,18 +247,32 @@ run_binary(
 )
 
 js_run_binary(
-    name = "node_javascript",
+    name = "node_declarations",
     tool = ":tsc",
-    srcs = [":node_bindings", ":node_modules", "tsconfig.node.json", "package.json"],
-    args = ["-p", "tsconfig.node.json", "--outDir", "node-javascript"],
+    srcs = [":node_bindings", ":node_modules", "tsconfig.node.json", "package.json", "ubjs-node.d.ts"],
+    args = ["-p", "tsconfig.node.json", "--emitDeclarationOnly", "--outDir", "node-declarations"],
+    chdir = package_name(),
+    out_dirs = ["node-declarations"],
+)
+
+js_binary(
+    name = "node_bundler",
+    entry_point = "bundle-node.mjs",
+    data = ["//agents/react:node_modules/esbuild"],
+)
+
+js_run_binary(
+    name = "node_javascript",
+    tool = ":node_bundler",
+    srcs = [":node_bindings", "node-runtime.ts", "package.json"],
     chdir = package_name(),
     out_dirs = ["node-javascript"],
 )
 
 copy_to_directory(
     name = "node_assets",
-    srcs = [":node_javascript", ":native_library"],
-    replace_prefixes = {"node-javascript/": ""},
+    srcs = [":node_javascript", ":node_declarations", ":native_library"],
+    replace_prefixes = {"node-javascript/": "", "node-declarations/": ""},
 )
 
 test_suite(name = "node_bindings_contract", tests = [":generated_node_contract"])
@@ -329,7 +343,7 @@ test_suite(name = "python_consumer", tests = ["//crates/pulsebeam-cli:installed_
 js_run_binary(
     name = "contract_javascript",
     tool = ":tsc",
-    srcs = [":node_modules", ":node_assets", "package.json", "tsconfig.contract.json", "tests/generated_contract.ts"],
+    srcs = [":node_modules", ":node_assets", "package.json", "tsconfig.contract.json", "tests/generated_contract.ts", "node-runtime.ts", "ubjs-node.d.ts"],
     args = ["-p", "tsconfig.contract.json"],
     chdir = package_name(),
     out_dirs = ["contract-javascript"],
