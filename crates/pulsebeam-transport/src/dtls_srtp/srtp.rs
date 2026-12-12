@@ -301,6 +301,7 @@ impl ReceiveAdmission {
 #[derive(Debug)]
 pub(crate) struct SrtpLayer {
     tx: SrtpContext,
+    output: Vec<u8>,
     rx: SrtpContext,
     receive: ReceiveAdmission,
     protection: Protection,
@@ -324,6 +325,7 @@ impl SrtpLayer {
         let receive = ReceiveAdmission::new(limits, reserved_rx)?;
         Ok(Self {
             tx: SrtpContext::new(provider, profile, &material, active),
+            output: Vec::new(),
             rx: SrtpContext::new(provider, profile, &material, !active),
             receive,
             protection,
@@ -356,25 +358,46 @@ impl SrtpLayer {
         self.protection.layout(plaintext, size_of::<u32>())
     }
 
-    pub(crate) fn protect_rtp_into(
+    pub(super) fn reserve_output(&mut self, layout: ProtectionLayout) -> Result<(), SrtpError> {
+        self.output.clear();
+        self.output
+            .try_reserve_exact(layout.initialized_bytes)
+            .map_err(|_| SrtpError::OutputFull)?;
+        self.output.resize(layout.initialized_bytes, 0);
+        Ok(())
+    }
+
+    fn finish_output(
         &mut self,
-        packet: &[u8],
-        index: u64,
-        wire_limit: Option<usize>,
-        output: &mut [u8],
-    ) -> Result<usize, SrtpError> {
+        written: usize,
+        layout: ProtectionLayout,
+    ) -> Result<Vec<u8>, SrtpError> {
+        if written != layout.wire_bytes || written > self.output.len() {
+            return Err(SrtpError::Crypto);
+        }
+        self.output.truncate(written);
+        Ok(std::mem::take(&mut self.output))
+    }
+
+    pub(super) fn reclaim(&mut self, mut sealed: Vec<u8>) {
+        if self.output.capacity() < sealed.capacity() {
+            sealed.clear();
+            self.output = sealed;
+        }
+    }
+
+    pub(super) fn seal_rtp(&mut self, packet: &[u8], index: u64) -> Result<Vec<u8>, SrtpError> {
         let parsed = RtpHeaderFacts::parse(packet).map_err(|_| SrtpError::InvalidPacket)?;
         if index >= MAX_SRTP_INDEX || u16::try_from(index & 0xffff).ok() != Some(parsed.sequence) {
             return Err(SrtpError::InvalidPacket);
         }
-        let layout = self.rtp_layout(packet.len())?.check_limit(wire_limit)?;
+        let layout = self.rtp_layout(packet.len())?;
         let header = to_str0m_header_facts(&parsed);
         let written = self
             .tx
-            .protect_rtp_into(packet, &header, index, output)
+            .protect_rtp_into(packet, &header, index, &mut self.output)
             .ok_or(SrtpError::OutputFull)?;
-        debug_assert_eq!(written, layout.wire_bytes);
-        Ok(written)
+        self.finish_output(written, layout)
     }
 
     #[cfg(test)]
@@ -382,24 +405,18 @@ impl SrtpLayer {
         self.tx_rtcp_packets
     }
 
-    pub(crate) fn protect_rtcp_into(
-        &mut self,
-        packet: &[u8],
-        wire_limit: Option<usize>,
-        output: &mut [u8],
-    ) -> Result<usize, SrtpError> {
+    pub(super) fn seal_rtcp(&mut self, packet: &[u8]) -> Result<Vec<u8>, SrtpError> {
         if packet.len() < 8 {
             return Err(SrtpError::InvalidPacket);
         }
-        let layout = self.rtcp_layout(packet.len())?.check_limit(wire_limit)?;
-        // str0m's context-scoped SRTCP counter wraps internally. Do not let
-        // it reuse an index/IV under this key epoch.
-        srtcp_tx::write(&mut self.tx_rtcp_packets, || {
-            let written = self.tx.protect_rtcp_into(packet, output)?;
-            debug_assert_eq!(written, layout.wire_bytes);
-            Some(written)
+        let layout = self.rtcp_layout(packet.len())?;
+        // str0m wraps its counter internally. Count every completed seal,
+        // even if the provider returned an unexpected length.
+        let written = srtcp_tx::write(&mut self.tx_rtcp_packets, || {
+            self.tx.protect_rtcp_into(packet, &mut self.output)
         })
-        .ok_or(SrtpError::OutputFull)
+        .ok_or(SrtpError::OutputFull)?;
+        self.finish_output(written, layout)
     }
 
     #[cfg(test)]
@@ -410,10 +427,8 @@ impl SrtpLayer {
         wire_limit: Option<usize>,
     ) -> Result<Vec<u8>, SrtpError> {
         let layout = self.rtp_layout(packet.len())?.check_limit(wire_limit)?;
-        let mut output = vec![0; layout.initialized_bytes];
-        let written = self.protect_rtp_into(packet, index, wire_limit, &mut output)?;
-        output.truncate(written);
-        Ok(output)
+        self.reserve_output(layout)?;
+        self.seal_rtp(packet, index)
     }
 
     #[cfg(test)]
@@ -423,10 +438,8 @@ impl SrtpLayer {
         wire_limit: Option<usize>,
     ) -> Result<Vec<u8>, SrtpError> {
         let layout = self.rtcp_layout(packet.len())?.check_limit(wire_limit)?;
-        let mut output = vec![0; layout.initialized_bytes];
-        let written = self.protect_rtcp_into(packet, wire_limit, &mut output)?;
-        output.truncate(written);
-        Ok(output)
+        self.reserve_output(layout)?;
+        self.seal_rtcp(packet)
     }
 
     pub(crate) fn unprotect_rtp(
@@ -624,22 +637,13 @@ mod tests {
                 sender.protect_rtp(&rtp, 1, Some(layout.wire_bytes.checked_sub(1).unwrap())),
                 Err(SrtpError::OutputTooLarge)
             );
-            let mut short = vec![0xa5; layout.initialized_bytes.checked_sub(1).unwrap()];
-            assert_eq!(
-                sender.protect_rtp_into(&rtp, 1, Some(layout.wire_bytes), &mut short),
-                Err(SrtpError::OutputFull)
-            );
-            assert!(short.iter().all(|byte| *byte == 0xa5));
-            let mut protected = vec![0; layout.initialized_bytes];
-            let pointer = protected.as_ptr();
-            let capacity = protected.capacity();
-            let written = sender
-                .protect_rtp_into(&rtp, 1, Some(layout.wire_bytes), &mut protected)
-                .unwrap();
-            assert_eq!(written, layout.wire_bytes);
+            sender.output = vec![0xa5; layout.initialized_bytes.checked_sub(1).unwrap()];
+            assert_eq!(sender.seal_rtp(&rtp, 1), Err(SrtpError::OutputFull));
+            assert!(sender.output.iter().all(|byte| *byte == 0xa5));
+            sender.reserve_output(layout).unwrap();
+            let pointer = sender.output.as_ptr();
+            let protected = sender.seal_rtp(&rtp, 1).unwrap();
             assert_eq!(protected.as_ptr(), pointer);
-            assert_eq!(protected.capacity(), capacity);
-            protected.truncate(written);
             assert_eq!(protected.len(), layout.wire_bytes);
             assert!(protected.capacity() >= layout.initialized_bytes);
             if profile == SrtpProfile::AES128_CM_SHA1_80 {
@@ -678,7 +682,9 @@ mod tests {
                 Err(SrtpError::Replay)
             );
             rtp[2..4].copy_from_slice(&2u16.to_be_bytes());
+            sender.reclaim(protected);
             let second = sender.protect_rtp(&rtp, 2, None).unwrap();
+            assert_eq!(second.as_ptr(), pointer);
             let mut corrupt = second.clone();
             *corrupt.last_mut().unwrap() ^= 1;
             assert_eq!(
@@ -777,12 +783,9 @@ mod tests {
             Err(SrtpError::OutputTooLarge)
         );
         assert_eq!(sender.tx_rtcp_packets, counter);
-        let mut short = vec![0xa5; layout.initialized_bytes.checked_sub(1).unwrap()];
-        assert_eq!(
-            sender.protect_rtcp_into(&rtcp, Some(layout.wire_bytes), &mut short),
-            Err(SrtpError::OutputFull)
-        );
-        assert!(short.iter().all(|byte| *byte == 0xa5));
+        sender.output = vec![0xa5; layout.initialized_bytes.checked_sub(1).unwrap()];
+        assert_eq!(sender.seal_rtcp(&rtcp), Err(SrtpError::OutputFull));
+        assert!(sender.output.iter().all(|byte| *byte == 0xa5));
         assert_eq!(sender.tx_rtcp_packets, counter);
         let first = sender.protect_rtcp(&rtcp, Some(layout.wire_bytes)).unwrap();
         assert_eq!(sender.tx_rtcp_packets, counter.checked_add(1).unwrap());

@@ -373,8 +373,10 @@ fn only_definite_zero_handoff_retries_the_same_seal() {
     qualify(&mut path, now);
     let pending = tx.prepare_rtp(&path, now, expires, &plaintext).unwrap();
     let mut first_image = Vec::new();
+    let mut original = None;
     let Submission::Retry(retry) = tx.submit(&mut path, now, pending, |_, bytes| {
         first_image.extend_from_slice(bytes);
+        original = Some(bytes.as_ptr());
         SocketOutcome::WouldBlock
     }) else {
         panic!("definite zero must retain the sealed datagram")
@@ -384,6 +386,7 @@ fn only_definite_zero_handoff_retries_the_same_seal() {
         tx.submit(&mut path, now, retry, |address, bytes| {
             assert_eq!(address, destination);
             assert_eq!(bytes, first_image);
+            assert_eq!(Some(bytes.as_ptr()), original);
             assert_eq!(rx.open_rtp(bytes), Ok(plaintext.clone()));
             SocketOutcome::Accepted { bytes: bytes.len() }
         }),
@@ -401,9 +404,10 @@ fn only_definite_zero_handoff_retries_the_same_seal() {
     ] {
         let plaintext = rtp(seq, SSRC, 1200);
         let prepared = tx.prepare_rtp(&path, now, expires, &plaintext).unwrap();
-        assert!(
-            matches!(tx.submit(&mut path, now, prepared, |_, _| outcome), Submission::Dropped(reason) if reason == expected)
-        );
+        assert!(matches!(tx.submit(&mut path, now, prepared, |_, bytes| {
+                assert_eq!(Some(bytes.as_ptr()), original);
+                outcome
+            }), Submission::Dropped(reason) if reason == expected));
         assert_eq!(tx.seal_rtp(&plaintext), Err(SrtpError::Replay.into()));
     }
 }

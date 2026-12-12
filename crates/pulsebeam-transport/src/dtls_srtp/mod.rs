@@ -1008,27 +1008,21 @@ impl Transport {
             .ok_or(TransportError::Protocol)?;
         let mut bytes = self.transmissions.secure_packet(layout)?;
         let reservation = self.transmissions.reserve_slot(bytes.capacity())?;
+        srtp.reserve_output(layout)
+            .map_err(|_| TransportError::QueueFull)?;
         if let Some(identity) = rtp {
             let epoch = path.epoch.ok_or(TransportError::Protocol)?;
             let admit = admission.ok_or(TransportError::Admission)?;
             admit(identity, epoch, wire_len)?;
         }
-        let output = bytes.as_mut_slice();
-        let written = match kind {
-            DatagramKind::Rtp => srtp.protect_rtp_into(
-                packet,
-                index.ok_or(TransportError::InvalidInput)?,
-                wire_limit,
-                output,
-            ),
-            DatagramKind::Rtcp => srtp.protect_rtcp_into(packet, wire_limit, output),
+        let sealed = match kind {
+            DatagramKind::Rtp => srtp.seal_rtp(packet, index.ok_or(TransportError::InvalidInput)?),
+            DatagramKind::Rtcp => srtp.seal_rtcp(packet),
             _ => Err(SrtpError::InvalidPacket),
         }
         .map_err(|_| TransportError::Crypto)?;
-        if written != layout.wire_bytes {
-            return Err(TransportError::Crypto);
-        }
-        bytes.truncate(written);
+        bytes.extend_from_slice(&sealed);
+        srtp.reclaim(sealed);
         self.enqueue_transmit(path, bytes, kind, rtp, classification, reservation)
     }
 

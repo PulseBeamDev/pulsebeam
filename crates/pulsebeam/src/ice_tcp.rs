@@ -186,13 +186,13 @@ impl TcpFlow {
         !self.cancel.is_cancelled() && !self.outbound.is_closed()
     }
 
-    pub(crate) fn try_send(&self, packet: &[u8]) -> bool {
+    pub(crate) fn try_send(&self, packet: Vec<u8>) -> bool {
         self.enqueue(packet, None, None, None)
     }
 
     pub(crate) fn try_send_tracked(
         &self,
-        packet: &[u8],
+        packet: Vec<u8>,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         direct: Option<crate::fabric::Match>,
     ) -> Option<oneshot::Receiver<()>> {
@@ -203,7 +203,7 @@ impl TcpFlow {
 
     fn enqueue(
         &self,
-        packet: &[u8],
+        packet: Vec<u8>,
         done: Option<oneshot::Sender<()>>,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         direct: Option<crate::fabric::Match>,
@@ -213,7 +213,7 @@ impl TcpFlow {
             || self
                 .outbound
                 .try_send(TcpWrite {
-                    payload: packet.to_vec(),
+                    payload: packet,
                     done,
                     expiry,
                     direct,

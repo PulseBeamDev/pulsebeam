@@ -655,7 +655,9 @@ not an RSS bound. Packet-window,
 parser/input-status, ACK-edge interval and synthetic-work limits are unchanged.
 
 Secure RTP/RTCP preparation derives wire and initialized buffer lengths from the
-selected cipher. The packet buffer includes CTR scratch space but no framing.
+selected cipher. The protector retains one reusable vector, including any CTR
+scratch space. Before sealing, RTC reserves both this storage and the queued
+packet allocation. Only the protected body goes into the queue.
 The TCP writer supplies the length prefix. RTC counts those two bytes in wire
 admission and history. Transport rejects bodies above ICE-TCP's 65,535-byte
 limit or managed UDP's 1,232-byte limit before reserving a queue slot or
@@ -676,9 +678,9 @@ commit into caller-owned `Bytes` without copying and ends its queued-output char
 Failed commit drops the transferred allocation. Caller-retained output and its
 clones are outside this connection-owned queue allowance; no shared mutable
 counter or new per-packet refcount owner is introduced. Queue spare capacity stays
-charged until actually released. Packet capacity includes retained CTR workspace,
-not merely truncated wire length. The allowance excludes allocator overhead,
-temporary growth/staging overlaps, provider-internal crypto storage and pending
+charged until actually released. The allowance excludes the reusable vector
+(sized for at most one protected body plus five bytes of CTR workspace),
+allocator overhead, temporary growth, provider-internal storage and pending
 inbound DTLS; it is not an RSS bound. Required ICE/DTLS/SCTP control output
 that cannot be queued still fails the transport under its existing failure policy.
 

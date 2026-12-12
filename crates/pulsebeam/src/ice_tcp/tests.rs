@@ -90,7 +90,7 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         // An idle authenticated flow is not a stalled partial frame.
         pulsebeam_runtime::time::sleep(Duration::from_millis(120)).await;
         assert!(flow.is_open());
-        assert!(flow.try_send(b"reply"));
+        assert!(flow.try_send(b"reply".to_vec()));
         assert_eq!(&read.recv().await.unwrap().unwrap()[..], b"reply");
         drop(flow);
         assert!(
@@ -117,7 +117,7 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         assert_eq!(flow.route.address, route.address);
         assert_ne!(flow.route.id, route.id);
         reply.send(true).unwrap();
-        assert!(flow.try_send(b"fresh"));
+        assert!(flow.try_send(b"fresh".to_vec()));
         let mut wire = [0; 7];
         client.read_exact(&mut wire).await.unwrap();
         assert_eq!(&wire, b"\0\x05fresh");
@@ -232,12 +232,12 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                 ));
                 let mut expired = old
                     .try_send_tracked(
-                        b"expired",
+                        b"expired".to_vec(),
                         Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0)),
                         None,
                     )
                     .unwrap();
-                let mut old_receipt = old.try_send_tracked(b"abc", None, None).unwrap();
+                let mut old_receipt = old.try_send_tracked(b"abc".to_vec(), None, None).unwrap();
                 assert!(old_owner.as_mut().poll(&mut cx).is_pending());
                 assert!(matches!(
                     expired.try_recv(),
@@ -250,7 +250,9 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     ));
                 }
                 assert_eq!(*old_wire.borrow(), &old_frame[..cut]);
-                let mut queued_receipt = old.try_send_tracked(b"queued", None, None).unwrap();
+                let mut queued_receipt = old
+                    .try_send_tracked(b"queued".to_vec(), None, None)
+                    .unwrap();
 
                 // Reuse every routing component except the flow incarnation.
                 let (replacement, outgoing) = fixture(address, local, remote, 2);
@@ -273,7 +275,9 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                         .send(packet, check)
                         .await,
                 ));
-                let mut fresh_receipt = replacement.try_send_tracked(b"new", None, None).unwrap();
+                let mut fresh_receipt = replacement
+                    .try_send_tracked(b"new".to_vec(), None, None)
+                    .unwrap();
                 assert!(fresh_owner.as_mut().poll(&mut cx).is_pending());
                 assert!(fresh_receipt.try_recv().is_ok());
                 assert_eq!(*fresh_wire.borrow(), b"\0\x03new");
@@ -366,7 +370,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                 );
                 assert!(old_closed.get());
                 assert!(!old.is_open());
-                assert!(!old.try_send(b"queued"));
+                assert!(!old.try_send(b"queued".to_vec()));
                 assert!(replacement.is_open());
                 assert!(fresh_owner.as_mut().poll(&mut cx).is_pending());
                 assert_eq!(*fresh_wire.borrow(), b"\0\x03new");
@@ -424,10 +428,10 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
                 .is_ok()
         );
         let (flow, _outgoing) = fixture(address(1), local, remote, 1);
-        assert!(flow.try_send(b"one"));
-        assert!(!flow.try_send(b"two"));
+        assert!(flow.try_send(b"one".to_vec()));
+        assert!(!flow.try_send(b"two".to_vec()));
         assert!(!flow.is_open());
-        assert!(!flow.try_send(b"three"));
+        assert!(!flow.try_send(b"three".to_vec()));
     });
 }
 
@@ -625,7 +629,7 @@ fn stalled_partial_reader_and_writer_close_with_virtual_time() {
             drop(first_stun);
             reply.send(true).unwrap();
             if stalled_writer {
-                assert!(flow.try_send(&vec![1; usize::from(u16::MAX)]));
+                assert!(flow.try_send(vec![1; usize::from(u16::MAX)]));
             } else {
                 client.write_all(&[0]).await.unwrap();
             }

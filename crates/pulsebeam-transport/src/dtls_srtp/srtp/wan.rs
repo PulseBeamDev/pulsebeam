@@ -151,16 +151,10 @@ impl Protector {
             .check_limit(Some(MAX_DATAGRAM_BYTES))?;
         let header = rtp_header(plaintext, 0)?;
         let position = self.send.unused_position(header.ssrc, header.sequence)?;
-        let mut output = vec![0; layout.initialized_bytes];
+        self.crypto.reserve_output(layout)?;
         // The nonce is spent when attempting AEAD, regardless of later handoff.
         let spent = position.commit();
-        let written = self.crypto.protect_rtp_into(
-            plaintext,
-            u64::from(spent.get()),
-            Some(MAX_DATAGRAM_BYTES),
-            &mut output,
-        )?;
-        output.truncate(written);
+        let output = self.crypto.seal_rtp(plaintext, u64::from(spent.get()))?;
         Ok((
             output,
             SendRoute {
@@ -193,12 +187,8 @@ impl Protector {
             .crypto
             .rtcp_layout(plaintext.len())?
             .check_limit(Some(MAX_DATAGRAM_BYTES))?;
-        let mut output = vec![0; layout.initialized_bytes];
-        let written =
-            self.crypto
-                .protect_rtcp_into(plaintext, Some(MAX_DATAGRAM_BYTES), &mut output)?;
-        output.truncate(written);
-        Ok(output)
+        self.crypto.reserve_output(layout)?;
+        Ok(self.crypto.seal_rtcp(plaintext)?)
     }
 
     fn open_rtcp(&mut self, sealed: &[u8]) -> Result<(Vec<u8>, u32), Error> {

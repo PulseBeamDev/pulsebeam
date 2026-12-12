@@ -472,20 +472,20 @@ impl RtcDriver {
             TransmitTarget::Udp { remote, .. } => {
                 if !self.udp_packets.push_with_handoff(
                     remote,
-                    scoped.transmit.payload.to_vec(),
+                    scoped.transmit.payload.into(),
                     Some(handoff),
                 ) {
                     self.resolve_handoff(handoff.id, false);
                 }
             }
             TransmitTarget::IceTcp { remote, .. } => {
-                let payload = &scoped.transmit.payload;
+                let payload = scoped.transmit.payload;
                 if let Some(submission) =
-                    self.with_tcp_writer(remote, scoped.tcp_flow, payload, |writer| {
+                    self.with_tcp_writer(remote, scoped.tcp_flow, payload.len(), |writer| {
                         Some(crate::ice_tcp::SubmittedWrite {
                             flow: writer.route.id,
                             grant: direct.as_ref().map(|matched| matched.grant().clone()),
-                            completion: writer.try_send_tracked(payload, expiry, direct)?,
+                            completion: writer.try_send_tracked(payload.into(), expiry, direct)?,
                         })
                     })
                 {
@@ -511,17 +511,11 @@ impl RtcDriver {
             )
     }
 
-    fn send_tcp(&mut self, remote: SocketAddr, flow: Option<TcpFlowId>, payload: &[u8]) {
-        self.with_tcp_writer(remote, flow, payload, |writer| {
-            writer.try_send(payload).then_some(())
-        });
-    }
-
     fn with_tcp_writer<T>(
         &mut self,
         remote: SocketAddr,
         flow: Option<TcpFlowId>,
-        payload: &[u8],
+        bytes: usize,
         send: impl FnOnce(&TcpFlow) -> Option<T>,
     ) -> Option<T> {
         let Some(handle) = self
@@ -530,7 +524,7 @@ impl RtcDriver {
             .filter(|handle| Some(handle.route.id) == flow)
         else {
             metrics::counter!("participant_tcp_egress_dropped_bytes", "reason" => "missing_flow")
-                .increment(payload.len() as u64);
+                .increment(bytes as u64);
             return None;
         };
         let result = send(handle);
@@ -639,15 +633,18 @@ impl RtcDriver {
             Output::Transmit(tx) => {
                 match tx.target {
                     TransmitTarget::Udp { remote, .. } => {
-                        if !self.udp_packets.push_back(remote, tx.payload.to_vec()) {
+                        let len = tx.payload.len();
+                        if !self.udp_packets.push_back(remote, tx.payload.into()) {
                             metrics::counter!("participant_udp_egress_dropped_bytes", "reason" => "queue_full")
-                                .increment(tx.payload.len() as u64);
+                                .increment(len as u64);
                         }
                     }
                     TransmitTarget::IceTcp { local, remote, .. } => {
                         // Deferred replies belong to the original socket, even after EOF.
                         let flow = self.tcp_flow_for(local, remote);
-                        self.send_tcp(remote, flow, &tx.payload);
+                        self.with_tcp_writer(remote, flow, tx.payload.len(), |writer| {
+                            writer.try_send(tx.payload.into()).then_some(())
+                        });
                     }
                 }
                 TransportPollOutput::Transmit
@@ -1565,7 +1562,13 @@ mod tests {
                 transport.tcp_flows.get(&remote).unwrap().route,
                 replacement_route
             );
-            assert!(transport.tcp_flows.get(&remote).unwrap().try_send(b"new"));
+            assert!(
+                transport
+                    .tcp_flows
+                    .get(&remote)
+                    .unwrap()
+                    .try_send(b"new".to_vec())
+            );
             assert_eq!(replacement_output.try_recv().unwrap().payload, b"new");
             for _ in 0..pulsebeam_runtime::net::BATCH_SIZE {
                 assert!(transport.udp_packets.push_back(remote, vec![1]));

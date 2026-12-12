@@ -53,12 +53,11 @@ impl OutputQueue {
         &mut self,
         layout: ProtectionLayout,
     ) -> Result<Vec<u8>, TransportError> {
-        self.preflight(layout.initialized_bytes)?;
+        self.preflight(layout.wire_bytes)?;
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(layout.initialized_bytes)
+            .try_reserve_exact(layout.wire_bytes)
             .map_err(|_| TransportError::QueueFull)?;
-        bytes.resize(layout.initialized_bytes, 0);
         Ok(bytes)
     }
 

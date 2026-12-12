@@ -94,7 +94,7 @@ impl Protector {
     }
 
     pub fn submit(
-        &self,
+        &mut self,
         path: &mut Path,
         now: Instant,
         prepared: Prepared,
@@ -104,10 +104,10 @@ impl Protector {
     }
 
     pub(super) fn handoff(
-        &self,
+        &mut self,
         path: &mut Path,
         now: Instant,
-        prepared: Prepared,
+        mut prepared: Prepared,
         send: impl FnOnce(SocketAddr, &[u8]) -> SocketOutcome,
     ) -> Handoff<Prepared> {
         if !path.advance(now)
@@ -122,6 +122,9 @@ impl Protector {
         let binding = path.binding();
         let outcome = send(binding.peer, &prepared.payload);
         let wire_len = prepared.wire_len();
+        if outcome != SocketOutcome::WouldBlock {
+            self.crypto.reclaim(std::mem::take(&mut prepared.payload));
+        }
         let handoff = write::finish(prepared, wire_len, outcome);
         if matches!(handoff, Handoff::Dropped(Dropped::Mtu)) {
             path.fail_mtu(now, binding);

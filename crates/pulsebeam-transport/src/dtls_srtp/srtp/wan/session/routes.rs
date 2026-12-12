@@ -444,7 +444,7 @@ impl Session {
         if self.active_deadline(ticket, now).is_none() {
             return Submission::Dropped(Dropped::Stale);
         }
-        let (Some(protector), Some(path)) = (&self.protector, &mut self.path) else {
+        let (Some(protector), Some(path)) = (&mut self.protector, &mut self.path) else {
             return Submission::Dropped(Dropped::Stale);
         };
         match self.history.ready(now, prepared.wire_len(), reserve_bytes) {
