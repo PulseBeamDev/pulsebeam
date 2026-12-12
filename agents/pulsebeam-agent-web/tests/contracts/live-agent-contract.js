@@ -83,8 +83,14 @@
           packet.getUint8(1) !== (0x80 | 110) ||
           packet.getUint32(8) === 0 ||
           packet.getUint16(20) !== 0
-        ) return;
-        if (!observeByteRecord.every((byte, i) => byte === packet.getUint8(22 + i))) return;
+        )
+          return;
+        if (
+          !observeByteRecord.every(
+            (byte, i) => byte === packet.getUint8(22 + i),
+          )
+        )
+          return;
         receivedDataPacket = { channel, record: packet.getBigUint64(12) };
       });
     }
@@ -502,7 +508,10 @@
     observeByteRecord = Uint8Array.of(1);
     await steadyPublisher.send(observeByteRecord);
     const entry = await receiveValue(steadyIterator, 1);
-    await until(() => receivedDataPacket, "actual inbound SCTP byte-record RTP");
+    await until(
+      () => receivedDataPacket,
+      "actual inbound SCTP byte-record RTP",
+    );
     assert(
       !receivedDataPacket.channel.ordered &&
         receivedDataPacket.channel.maxRetransmits === 0 &&
@@ -582,20 +591,26 @@
       );
       await sendOrdered(steadyPublisher, steadyIterator, lifetime + 2);
     }
-    const maximumRecord = Uint8Array.from({ length: 65_536 }, (_, i) =>
-      (i ^ (i >> 8)) & 255,
+    const maximumRecord = Uint8Array.from(
+      { length: 65_536 },
+      (_, i) => (i ^ (i >> 8)) & 255,
     );
     await steadyPublisher.send(maximumRecord);
     let maximumDelivery;
     const readingMaximum = steadyIterator.next().then((entry) => {
       maximumDelivery = entry;
     });
-    await until(() => maximumDelivery, "maximum byte record delivered over SCTP");
+    await until(
+      () => maximumDelivery,
+      "maximum byte record delivered over SCTP",
+    );
     await readingMaximum;
     assert(
       DataEvent.Message.instanceOf(maximumDelivery) &&
         maximumDelivery.inner.data.length === maximumRecord.length &&
-        maximumRecord.every((byte, index) => byte === maximumDelivery.inner.data[index]),
+        maximumRecord.every(
+          (byte, index) => byte === maximumDelivery.inner.data[index],
+        ),
       "stock SCTP delivers one complete 65,536-byte SDK record",
     );
     if (__BYTES_ONLY__) return true;
@@ -1068,7 +1083,10 @@
         "media allocation and retirement preserve the bootstrap ICE/DTLS transport",
       );
     }
-    assert(controlConfigurations.length === 2, "receiver replacement adds no control channel");
+    assert(
+      controlConfigurations.length === 2,
+      "receiver replacement adds no control channel",
+    );
     // Keep the existing H264 witness and exercise one explicit AV1 publication
     // with the same shipping SDK and real browser decoder.
     const screens = receiver

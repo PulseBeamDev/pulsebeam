@@ -882,14 +882,17 @@ impl RtcConnection {
 
     pub fn request_keyframe(&mut self, ssrc: u32) -> Result<(), WriteError> {
         self.check_writable()?;
-        let packet = self.ingress.keyframe_request(ssrc)?;
-        let packet = self
-            .ingress
-            .compound_control(packet.to_vec())
-            .ok_or(WriteError::WouldBlock)?;
+        let packet = self.ingress.keyframe_control(ssrc)?;
         self.transport
             .send_rtcp(&packet)
-            .map_err(|_| WriteError::InvalidState)
+            .map_err(|_| WriteError::InvalidState)?;
+        self.ingress.control_queued(&packet);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_feedback_received_packets(&self) -> u64 {
+        self.commit.history.counters().received
     }
 
     #[cfg(test)]
@@ -1338,12 +1341,16 @@ impl RtcConnection {
         if matches!(self.lifecycle, Lifecycle::Open)
             && self.transport.can_send_user_data()
             && let Some(packet) = self.ingress.poll_control(at)
-            && let Err(error) = self.transport.send_rtcp(&packet)
-            && error != TransportError::QueueFull
         {
-            let reason = close_reason(error);
-            self.lifecycle = Lifecycle::Closed(reason);
-            return Output::Closed(reason);
+            match self.transport.send_rtcp(&packet) {
+                Ok(()) => self.ingress.control_queued(&packet),
+                Err(TransportError::QueueFull) => (),
+                Err(error) => {
+                    let reason = close_reason(error);
+                    self.lifecycle = Lifecycle::Closed(reason);
+                    return Output::Closed(reason);
+                }
+            }
         }
 
         if !matches!(
@@ -1550,13 +1557,11 @@ impl RtcConnection {
                 path_epoch,
                 bytes,
             } => {
-                let (receipts, retired) = self.ingress.accept_rtcp(
-                    arrival,
-                    bytes,
-                    path_epoch,
-                    self.feedback,
-                    self.transport.smoothed_rtt(),
-                );
+                let (receipts, retired) =
+                    self.ingress
+                        .accept_rtcp(arrival, bytes, path_epoch, self.feedback, |packet| {
+                            self.egress.filter_rtcp(packet);
+                        });
                 self.transport.retire_inbound_ssrcs(retired);
                 for receipt in receipts {
                     self.egress.observe_receipt(arrival, receipt);
@@ -2053,6 +2058,10 @@ mod tests {
         );
 
         fixture.drive_for(Duration::from_millis(20));
+        assert!(
+            fixture.connection.test_feedback_received_packets() > 0,
+            "libwebrtc returned CCFB for the negotiated FID"
+        );
         let mut next = wrong.packet;
         next.sequence = 2_000;
         fixture

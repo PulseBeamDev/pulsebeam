@@ -78,12 +78,14 @@ pub(crate) struct NegotiatedSessionFacts {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IngressMediaFacts {
     pub(crate) kind: crate::MediaKind,
-    pub(crate) rtcp: Option<crate::RtcpParameters>,
+    pub(crate) rtcp_cname: Option<String>,
+    pub(crate) rtcp_reduced_size: bool,
     pub(crate) mid: Box<str>,
     pub(crate) payloads: Box<[crate::RtpReceiveCodec]>,
     pub(crate) feedback_payloads: Box<[u8]>,
     pub(crate) repairs: Box<[(u8, u8)]>,
     pub(crate) nack_payloads: Box<[u8]>,
+    pub(crate) pli_payloads: Box<[u8]>,
     pub(crate) ssrc_repairs: Box<[(u32, u32)]>,
     pub(crate) ssrcs: Box<[u32]>,
     pub(crate) rids: Box<[Box<str>]>,
@@ -107,6 +109,9 @@ pub(crate) struct EgressSenderFacts {
     pub(crate) mid: Box<str>,
     pub(crate) payload_type: u8,
     pub(crate) retransmission_payload_type: Option<u8>,
+    pub(crate) nack: bool,
+    pub(crate) pli: bool,
+    pub(crate) fir: bool,
     pub(crate) clock_rate: u32,
     pub(crate) mid_extension_id: Option<u8>,
     pub(crate) twcc_extension_id: Option<u8>,
@@ -156,7 +161,8 @@ impl NegotiatedSessionFacts {
                 };
                 Some(IngressMediaFacts {
                     kind,
-                    rtcp: None,
+                    rtcp_cname: None,
+                    rtcp_reduced_size: section.rtcp_reduced_size,
                     mid: section.mid.clone().into_boxed_str(),
                     payloads: section
                         .codecs
@@ -204,6 +210,12 @@ impl NegotiatedSessionFacts {
                         .codecs
                         .iter()
                         .filter(|codec| codec.nack)
+                        .map(|codec| codec.payload_type)
+                        .collect(),
+                    pli_payloads: section
+                        .codecs
+                        .iter()
+                        .filter(|codec| codec.pli)
                         .map(|codec| codec.payload_type)
                         .collect(),
                     ssrc_repairs: section
@@ -268,6 +280,9 @@ impl NegotiatedSessionFacts {
                     mid: section.mid.clone().into_boxed_str(),
                     payload_type: codec.payload_type,
                     retransmission_payload_type: codec.retransmission_payload_type,
+                    nack: codec.nack,
+                    pli: codec.pli,
+                    fir: codec.fir,
                     clock_rate: codec.clock_rate,
                     mid_extension_id: extension_id(MID_URI),
                     twcc_extension_id: TWCC_URIS.iter().find_map(|uri| extension_id(uri)),
@@ -405,13 +420,18 @@ struct SectionBuild {
 }
 
 impl SectionBuild {
-    fn answer_ccfb(&self, feedback: [Option<PacketFeedbackKind>; 2]) -> bool {
+    fn uses_feedback(
+        &self,
+        feedback: [Option<PacketFeedbackKind>; 2],
+        mode: PacketFeedbackKind,
+    ) -> bool {
         let [outbound, inbound] = feedback;
-        self.rfc8888
-            && ((self.facts.direction.allows_send()
-                && outbound == Some(PacketFeedbackKind::Rfc8888))
-                || (self.facts.direction.allows_receive()
-                    && inbound == Some(PacketFeedbackKind::Rfc8888)))
+        self.facts.direction.allows_send() && outbound == Some(mode)
+            || self.facts.direction.allows_receive() && inbound == Some(mode)
+    }
+
+    fn answer_ccfb(&self, feedback: [Option<PacketFeedbackKind>; 2]) -> bool {
+        self.rfc8888 && self.uses_feedback(feedback, PacketFeedbackKind::Rfc8888)
     }
 
     fn answer_payload_feedback(
@@ -426,7 +446,7 @@ impl SectionBuild {
                 .extensions
                 .iter()
                 .any(|ext| TWCC_URIS.contains(&ext.uri.as_str())))
-            || feedback.contains(&Some(PacketFeedbackKind::TransportWide));
+            || self.uses_feedback(feedback, PacketFeedbackKind::TransportWide);
         [
             (codec.nack, "nack"),
             (codec.pli, "nack pli"),
@@ -1439,8 +1459,12 @@ fn parse_codecs(
                     && codec_feedback(raw, *parameter.pt, "transport-cc"),
                 rfc8888: allows_feedback("ack ccfb")
                     && codec_feedback(raw, *parameter.pt, "ack ccfb"),
-                pli: allows_feedback("nack pli") && codec_feedback(raw, *parameter.pt, "nack pli"),
-                fir: allows_feedback("ccm fir") && codec_feedback(raw, *parameter.pt, "ccm fir"),
+                pli: kind == SectionKind::Video
+                    && allows_feedback("nack pli")
+                    && codec_feedback(raw, *parameter.pt, "nack pli"),
+                fir: kind == SectionKind::Video
+                    && allows_feedback("ccm fir")
+                    && codec_feedback(raw, *parameter.pt, "ccm fir"),
             });
         }
     }
@@ -2182,33 +2206,6 @@ fn format_answer_section(
             .and_then(|value| value.split_whitespace().next())
             .and_then(|value| value.parse::<u8>().ok())
             .is_some_and(|payload| payloads.contains(&payload));
-        let keep_feedback = !section.explicit_capabilities
-            && line.strip_prefix("a=rtcp-fb:").is_some_and(|value| {
-                let Some((payload, name)) = value.split_once(char::is_whitespace) else {
-                    return false;
-                };
-                let applies = payload == "*"
-                    || payload
-                        .parse::<u8>()
-                        .is_ok_and(|payload| section.accepted_payloads.contains(&payload));
-                applies
-                    && match name.trim() {
-                        "transport-cc" => {
-                            (section.facts.direction.allows_send()
-                                && feedback[0] == Some(PacketFeedbackKind::TransportWide))
-                                || (section.facts.direction.allows_receive()
-                                    && feedback[1] == Some(PacketFeedbackKind::TransportWide))
-                        }
-                        "ack ccfb" => {
-                            (section.facts.direction.allows_send()
-                                && feedback[0] == Some(PacketFeedbackKind::Rfc8888))
-                                || (section.facts.direction.allows_receive()
-                                    && feedback[1] == Some(PacketFeedbackKind::Rfc8888))
-                        }
-                        "ccfb" => false,
-                        _ => true,
-                    }
-            });
         let keep_extension = line
             .strip_prefix("a=extmap:")
             .and_then(|value| value.split_whitespace().nth(1))
@@ -2227,7 +2224,6 @@ fn format_answer_section(
             || line.starts_with("a=simulcast:")
             || line.starts_with("a=sctp-port:")
             || keep_payload
-            || keep_feedback
             || keep_extension;
         if keep {
             let copied = if line == "a=rtcp-mux-only" {
@@ -2250,9 +2246,20 @@ fn format_answer_section(
             output.push_str("\r\n");
         }
     }
-    if section.explicit_capabilities && !disabled {
-        if section.answer_ccfb(feedback) {
-            output.push_str("a=rtcp-fb:* ack ccfb\r\n");
+    if !disabled {
+        let ccfb = section.answer_ccfb(feedback);
+        let wildcard = raw.iter().any(|line| line == "a=rtcp-fb:* ack ccfb");
+        if ccfb {
+            if wildcard {
+                output.push_str("a=rtcp-fb:* ack ccfb\r\n");
+            } else {
+                // libwebrtc requires agreement on every accepted PT, including RTX.
+                for &pt in &section.accepted_payloads {
+                    if codec_feedback(raw, pt, "ack ccfb") {
+                        output.push_str(&format!("a=rtcp-fb:{pt} ack ccfb\r\n"));
+                    }
+                }
+            }
         }
         for codec in &section.facts.codecs {
             for name in section.answer_payload_feedback(codec, feedback) {
@@ -2744,7 +2751,7 @@ mod tests {
                         .contains(&format!("a=ssrc:{ssrc} cname:{}\r\n", rtcp.cname))
                 );
             }
-            assert!(receiving.iter().all(|media| media.rtcp.is_none()));
+            assert!(receiving.iter().all(|media| media.rtcp_cname.is_none()));
         }
     }
 
@@ -3522,7 +3529,7 @@ mod tests {
         let source = fixture("firefox");
         let both = SdpOffer::new(source.as_str().replace(
             "a=rtcp-fb:120 transport-cc",
-            "a=rtcp-fb:120 transport-cc\r\na=rtcp-fb:120 ack ccfb",
+            "a=rtcp-fb:120 transport-cc\r\na=rtcp-fb:120 ack ccfb\r\na=rtcp-fb:* ccm tmmbr",
         ));
         let both_result = RtcConnection::accept(
             config(),
@@ -3540,6 +3547,7 @@ mod tests {
             Some(PacketFeedbackKind::TransportWide)
         );
         assert!(!accepted.answer.as_str().contains("ack ccfb"));
+        assert!(!accepted.answer.as_str().contains("tmmbr"));
         let rfc = SdpOffer::new(
             source
                 .as_str()

@@ -290,9 +290,10 @@ CNAME retains the value from applied SDP; if neither source supplies it, the
 binding stays incomplete. Conflicting CNAME or mode observations fail atomically. CNAME is
 limited to the SDES field's 255 bytes. A binding needs one common CNAME across its
 primary and repair sources; unsupported mixed CNAMEs reject rather than merge.
-Fresh local answers select compound RTCP. Applied bootstrap reduced-size mode is
-retained only when offered, and continuing answers preserve the applied CNAME
-and mode. Submit only complete prepared publication and receiver bindings.
+For new media without a matching template, local answers select reduced-size
+RTCP only when offered and supported. Matching templates and continuing
+answers preserve the applied mode. Continuing answers also preserve the CNAME.
+Submit only complete prepared publication and receiver bindings.
 Runtime bitrate/framerate, activation and scalability observations remain
 separate from negotiated identities. Mutable receive preferences do not retarget
 a physical receiver: a replacement source incarnation requires a fresh receiver

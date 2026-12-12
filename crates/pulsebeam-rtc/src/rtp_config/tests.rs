@@ -336,6 +336,10 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
                         let payload = control_reader.receive_payload(event).unwrap();
                         if revoked {
                             assert!(!from_client);
+                            assert!(
+                                to.test_feedback_received_packets() > 0,
+                                "the client received CCFB"
+                            );
                             assert_eq!(payload, &after_revoke);
                             return;
                         }
@@ -1210,7 +1214,9 @@ fn metadata_storage_and_guard_budgets_replace_binding_and_lifetime_quotas() {
         binding: light.clone(),
         outbound: false,
     };
-    assert_eq!(physical.ingress_facts().rtcp.as_ref(), Some(&light.rtcp));
+    let ingress = physical.ingress_facts();
+    assert_eq!(ingress.rtcp_cname.as_ref(), Some(&light.rtcp.cname));
+    assert_eq!(ingress.rtcp_reduced_size, light.rtcp.reduced_size);
     assert_eq!(
         physical
             .egress_facts(crate::id::SenderId::new(1).unwrap())
@@ -1605,9 +1611,9 @@ fn configured_ingress_admits_only_exact_primary_repair_mid_payload_and_rid() {
         future.binding.encodings[0].primary = 300;
         future.binding.encodings[0].repair = Some(301);
         let mut first_facts = physical.ingress_facts();
-        first_facts.rtcp = None;
+        first_facts.rtcp_cname = None;
         let mut future_facts = future.ingress_facts();
-        future_facts.rtcp = None;
+        future_facts.rtcp_cname = None;
         let mut deferred = crate::ingress::IngressOwner::new(
             Box::new([first_facts, future_facts]),
             65536,

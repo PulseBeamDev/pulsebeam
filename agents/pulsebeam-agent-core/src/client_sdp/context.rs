@@ -823,12 +823,10 @@ impl Context {
             let reduced_size = prior
                 .as_ref()
                 .filter(|p| !p.section.stopped)
-                .map(|p| p.section.rtcp.reduced_size)
-                .unwrap_or_else(|| {
-                    self.accepted.document.media.iter().any(|template| {
+                .or_else(|| {
+                    self.accepted.document.media.iter().find(|template| {
                         !template.section.stopped
                             && template.section.kind == media.section.kind
-                            && template.section.rtcp.reduced_size
                             && (template.section.direction == Direction::Inactive
                                 || template.section.direction == media.section.direction.inverse())
                             && template.section.codecs.iter().any(|applied| {
@@ -836,7 +834,17 @@ impl Context {
                                     && retain_codec_envelope(codec.clone(), applied).is_some()
                             })
                     })
-                });
+                })
+                .map_or_else(
+                    || {
+                        media.section.rtcp.reduced_size
+                            && self
+                                .capabilities
+                                .rtcp_modes
+                                .contains(&RtcpMode::ReducedSize)
+                    },
+                    |applied| applied.section.rtcp.reduced_size,
+                );
             self.check_rtcp_mode(reduced_size)?;
             if reduced_size && !media.section.rtcp.reduced_size {
                 return Err(Error::Envelope(mid.clone()));

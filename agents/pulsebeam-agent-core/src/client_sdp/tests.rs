@@ -787,14 +787,14 @@ fn bootstrap_media_is_adopted_once_with_caller_keys_and_retained_without_restati
     let encoding = &applied.bindings().publications[0].encodings[0];
     assert_eq!(encoding.primary, Some(u32::MAX));
     assert_eq!(encoding.repair, Some(0));
+    assert!(applied.answer().contains("a=rtcp-rsize\r\n"));
+    assert!(applied.bindings().publications[0].rtcp.reduced_size);
+    assert!(applied.bindings().receptions[0].rtcp.reduced_size);
     let answer = applied
         .answer()
-        .replace("a=rtcp-mux\r\n", "a=rtcp-mux\r\na=rtcp-rsize\r\n")
         .replace("cname:pulsebeam-00000065", "cname:bootstrap-sync")
         .replace("cname:pulsebeam-00000066", "cname:bootstrap-sync");
     let mut expected = applied.bindings().clone();
-    expected.publications[0].rtcp.reduced_size = true;
-    expected.receptions[0].rtcp.reduced_size = true;
     expected.receptions[0].rtcp.cname = Some("bootstrap-sync".into());
     assert!(
         Context::new(

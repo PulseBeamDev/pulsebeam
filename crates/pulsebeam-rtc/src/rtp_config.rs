@@ -353,7 +353,8 @@ impl PhysicalBinding {
         let profile = codec.parameters.profile();
         crate::negotiation::IngressMediaFacts {
             kind: binding.kind,
-            rtcp: Some(binding.rtcp.clone()),
+            rtcp_cname: Some(binding.rtcp.cname.clone()),
+            rtcp_reduced_size: binding.rtcp.reduced_size,
             mid: binding.mid.clone().into_boxed_str(),
             payloads: vec![crate::RtpReceiveCodec {
                 payload_type: codec.payload_type,
@@ -374,6 +375,13 @@ impl PhysicalBinding {
             } else {
                 Box::new([])
             },
+            pli_payloads: codec
+                .parameters
+                .feedback
+                .contains("nack pli")
+                .then_some(codec.payload_type)
+                .into_iter()
+                .collect(),
             ssrc_repairs: encoding
                 .repair
                 .map(|repair| (repair, encoding.primary))
@@ -405,6 +413,9 @@ impl PhysicalBinding {
             mid: self.binding.mid.clone().into_boxed_str(),
             payload_type: codec.payload_type,
             retransmission_payload_type: codec.repair_payload_type,
+            nack: codec.parameters.feedback.contains("nack"),
+            pli: codec.parameters.feedback.contains("nack pli"),
+            fir: codec.parameters.feedback.contains("ccm fir"),
             clock_rate: codec.parameters.clock_rate,
             mid_extension_id: self.extension_id(MID_EXTENSION),
             twcc_extension_id: crate::negotiation::TWCC_URIS

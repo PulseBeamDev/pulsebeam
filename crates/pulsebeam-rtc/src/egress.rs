@@ -129,6 +129,28 @@ struct Sender {
     committed_payload_bytes: u64,
 }
 
+impl Sender {
+    fn live(&self) -> bool {
+        self.active && !self.scope_retired
+    }
+
+    fn reduced_size(&self) -> bool {
+        self.facts
+            .rtcp
+            .as_ref()
+            .is_some_and(|rtcp| rtcp.reduced_size)
+    }
+
+    fn allows_refresh(&self, request: &crate::rtcp::KeyframeRequest) -> bool {
+        self.facts.kind == MediaKind::Video
+            && if request.fir.is_some() {
+                self.facts.fir
+            } else {
+                self.facts.pli
+            }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RefreshScope {
     Legacy,
@@ -1216,6 +1238,42 @@ impl MediaEgress {
         Ok(output.application_limited)
     }
 
+    pub(crate) fn filter_rtcp(&self, packet: &mut crate::rtcp::ParsedRtcp) {
+        use crate::rtcp::{FeedbackReport, PacketForm};
+
+        let reduced = packet.form == PacketForm::Reduced;
+        let sender = |ssrc| {
+            self.by_ssrc
+                .get(&ssrc)
+                .and_then(|key| self.senders.get(key))
+                .filter(|s| s.live() && (!reduced || s.reduced_size()))
+        };
+        packet
+            .repair
+            .retain(|request| sender(request.media_ssrc).is_some_and(|s| s.facts.nack));
+        packet.keyframes.retain(|request| {
+            sender(request.media_ssrc).is_some_and(|s| s.allows_refresh(request))
+        });
+        packet
+            .receipts
+            .retain(|receipt| sender(receipt.ssrc).is_some());
+        packet
+            .feedback
+            .retain_mut(|feedback| match &mut feedback.report {
+                FeedbackReport::Rfc8888 { reports, .. } => {
+                    let mut blocks = std::mem::take(reports).into_vec();
+                    blocks.retain(|report| sender(report.ssrc).is_some());
+                    *reports = blocks.into_boxed_slice();
+                    !reports.is_empty()
+                }
+                // TWCC addresses the transport sequence space, not one encoding.
+                FeedbackReport::Twcc { .. } => {
+                    let mut live = self.senders.values().filter(|s| s.live()).peekable();
+                    live.peek().is_some() && (!reduced || live.all(Sender::reduced_size))
+                }
+            });
+    }
+
     pub(crate) fn request_keyframe(&mut self, request: crate::rtcp::KeyframeRequest) {
         let Some(&key) = self.by_ssrc.get(&request.media_ssrc) else {
             return;
@@ -1223,7 +1281,7 @@ impl MediaEgress {
         let Some(sender) = self
             .senders
             .get_mut(&key)
-            .filter(|s| s.active && !s.scope_retired && s.facts.kind == MediaKind::Video)
+            .filter(|s| s.live() && s.allows_refresh(&request))
         else {
             return;
         };
@@ -1263,7 +1321,7 @@ impl MediaEgress {
         let Some(state) = self
             .senders
             .get(&sender)
-            .filter(|state| state.active && !state.scope_retired)
+            .filter(|state| state.live() && state.facts.nack)
         else {
             return;
         };
@@ -2889,6 +2947,9 @@ mod tests {
             mid: "audio".into(),
             payload_type: 111,
             retransmission_payload_type: None,
+            nack: false,
+            pli: false,
+            fir: false,
             clock_rate: 48_000,
             mid_extension_id: Some(1),
             twcc_extension_id: Some(2),
@@ -2911,6 +2972,7 @@ mod tests {
     fn repair_egress(start: Instant, retransmission_bytes: usize) -> MediaEgress {
         let mut first = audio_egress(start).senders.remove(&1).unwrap().facts;
         first.retransmission_payload_type = Some(112);
+        first.nack = true;
         let mut second = first.clone();
         second.id = crate::id::SenderId::new(2).unwrap();
         second.mid = "other".into();
@@ -3142,6 +3204,95 @@ mod tests {
                     .unwrap(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn reduced_feedback_is_scoped_to_the_target_and_does_not_replace_compound() {
+        use crate::rtcp::{PacketForm, parse};
+
+        let now = Instant::now();
+        let mut owner = repair_egress(now, 1024);
+        owner
+            .senders
+            .get_mut(&1)
+            .unwrap()
+            .facts
+            .rtcp
+            .as_mut()
+            .unwrap()
+            .reduced_size = true;
+        let ssrcs = [owner.senders[&1].ssrc, owner.senders[&2].ssrc];
+        let nack = |ssrc: u32| {
+            [
+                &[0x81, 205, 0, 3, 0, 0, 0, 9][..],
+                ssrc.to_be_bytes().as_slice(),
+                &[0, 1, 0, 0],
+            ]
+            .concat()
+        };
+        let feedback = [nack(ssrcs[0]), nack(ssrcs[1])].concat();
+        let mut reduced = parse(&feedback, now, PathEpoch::from_value(1), None).unwrap();
+        assert_eq!(reduced.form, PacketForm::Reduced);
+        owner.filter_rtcp(&mut reduced);
+        assert_eq!(
+            reduced
+                .repair
+                .iter()
+                .map(|r| r.media_ssrc)
+                .collect::<Vec<_>>(),
+            [ssrcs[0]],
+        );
+
+        let full = crate::rtcp::compound(feedback, 9, b"remote").unwrap();
+        let mut compound = parse(&full, now, PathEpoch::from_value(1), None).unwrap();
+        assert_eq!(compound.form, PacketForm::Compound);
+        owner.filter_rtcp(&mut compound);
+        assert_eq!(
+            compound
+                .repair
+                .iter()
+                .map(|r| r.media_ssrc)
+                .collect::<Vec<_>>(),
+            ssrcs
+        );
+
+        let mut ccfb = vec![0x8b, 205, 0, 8, 0, 0, 0, 9];
+        for ssrc in ssrcs {
+            ccfb.extend_from_slice(&ssrc.to_be_bytes());
+            ccfb.extend_from_slice(&[0, 1, 0, 1, 0x80, 1, 0, 0]);
+        }
+        ccfb.extend_from_slice(&1u32.to_be_bytes());
+        let mut mixed = parse(
+            &ccfb,
+            now,
+            PathEpoch::from_value(1),
+            crate::PacketFeedbackKind::Rfc8888,
+        )
+        .unwrap();
+        owner.filter_rtcp(&mut mixed);
+        let crate::rtcp::FeedbackReport::Rfc8888 { reports, .. } = &mixed.feedback[0].report else {
+            panic!("expected CCFB");
+        };
+        assert_eq!(
+            reports.iter().map(|r| r.ssrc).collect::<Vec<_>>(),
+            [ssrcs[0]]
+        );
+        owner.senders.get_mut(&1).unwrap().active = false;
+        owner.filter_rtcp(&mut mixed);
+        assert!(mixed.feedback.is_empty());
+        owner.senders.get_mut(&1).unwrap().active = true;
+
+        let missing_cname = parse(&full[..8], now, PathEpoch::from_value(1), None).unwrap();
+        assert_eq!(missing_cname.form, PacketForm::Reduced);
+        let mut wrong_cname = full;
+        wrong_cname[12..16].copy_from_slice(&11_u32.to_be_bytes());
+        let wrong_cname = parse(&wrong_cname, now, PathEpoch::from_value(1), None).unwrap();
+        assert_eq!(wrong_cname.form, PacketForm::Reduced);
+
+        owner.senders.get_mut(&1).unwrap().facts.nack = false;
+        let mut reduced = parse(&nack(ssrcs[0]), now, PathEpoch::from_value(1), None).unwrap();
+        owner.filter_rtcp(&mut reduced);
+        assert!(reduced.repair.is_empty());
     }
 
     #[test]
@@ -3524,6 +3675,8 @@ mod tests {
         let start = Instant::now();
         let mut facts = audio_egress(start).senders.remove(&1).unwrap().facts;
         facts.kind = MediaKind::Video;
+        facts.pli = true;
+        facts.fir = true;
         facts.mid = "video".into();
         facts.payload_type = 96;
         facts.clock_rate = 90_000;
@@ -3563,6 +3716,24 @@ mod tests {
             media_ssrc: ssrc,
             fir: Some((requester, sequence)),
         };
+        let pli = crate::rtcp::KeyframeRequest {
+            media_ssrc: ssrc,
+            fir: None,
+        };
+        egress.senders.get_mut(&1).unwrap().facts.fir = false;
+        egress.request_keyframe(request(0, 250));
+        assert!(egress.poll_event().is_none());
+        assert!(egress.senders[&1].fir_sequences.is_empty());
+        egress.request_keyframe(pli);
+        assert!(matches!(
+            egress.poll_event(),
+            Some(Event::KeyframeRequested { .. })
+        ));
+        egress.senders.get_mut(&1).unwrap().facts.fir = true;
+        egress.senders.get_mut(&1).unwrap().facts.pli = false;
+        egress.request_keyframe(pli);
+        assert!(egress.poll_event().is_none());
+        egress.senders.get_mut(&1).unwrap().facts.pli = true;
         for requester in 0..257 {
             egress.request_keyframe(request(requester, 250));
             assert!(
@@ -3570,10 +3741,6 @@ mod tests {
             );
         }
         let scope = crate::MediaScope::new(std::num::NonZeroU128::MIN);
-        let pli = crate::rtcp::KeyframeRequest {
-            media_ssrc: ssrc,
-            fir: None,
-        };
         egress.senders.get_mut(&1).unwrap().media_scope = Some(scope);
         for _ in 0..3 {
             egress.request_keyframe(pli);

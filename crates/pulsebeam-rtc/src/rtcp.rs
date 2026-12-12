@@ -114,7 +114,14 @@ pub(crate) enum ArrivalOffset {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PacketForm {
+    Compound,
+    Reduced,
+}
+
 pub(crate) struct ParsedRtcp {
+    pub(crate) form: PacketForm,
     pub(crate) lifecycle: Vec<LifecycleFact>,
     pub(crate) feedback: Vec<FeedbackBatch>,
     pub(crate) repair: Vec<RepairRequest>,
@@ -162,8 +169,13 @@ pub(crate) fn parse(
     let mut keyframes = Vec::new();
     let mut receipts = Vec::new();
     let mut status_count = 0usize;
-    for packet in RtcpCompound::parse(bytes)? {
+    let mut reporter = None;
+    let mut reporter_cname = false;
+    for (index, packet) in RtcpCompound::parse(bytes)?.enumerate() {
         let packet = packet?;
+        if index == 0 && matches!(packet.packet_type(), 200 | 201) {
+            reporter = Some(u32_at(bytes, 4)?);
+        }
         if let Some(report) = packet.sender_report()? {
             lifecycle.push(LifecycleFact::SenderReport {
                 ssrc: report.sender_ssrc(),
@@ -182,6 +194,7 @@ pub(crate) fn parse(
                             .filter(|value| !value.is_empty())
                             .map(Box::<str>::from)
                             .ok_or(PacketError::InvalidValue)?;
+                        reporter_cname |= reporter == Some(chunk.ssrc());
                         lifecycle.push(LifecycleFact::Cname {
                             ssrc: chunk.ssrc(),
                             cname,
@@ -282,6 +295,10 @@ pub(crate) fn parse(
                     }
                 }
             }
+            (205 | 206, _) => {
+                // Even unsupported feedback must carry a complete common header.
+                Feedback::parse(packet, 8)?;
+            }
             _ => {}
         }
         if receipts.len() > MAX_REPORT_RECEIPTS || keyframes.len() > 256 {
@@ -289,6 +306,11 @@ pub(crate) fn parse(
         }
     }
     Ok(ParsedRtcp {
+        form: if reporter_cname {
+            PacketForm::Compound
+        } else {
+            PacketForm::Reduced
+        },
         lifecycle,
         feedback,
         repair,

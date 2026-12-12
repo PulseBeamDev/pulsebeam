@@ -294,8 +294,10 @@ no whitespace or control characters. Missing facts are not filled from defaults.
 CNAME and RTCP mode belong to the physical lifetime; changing either for a live
 SSRC is a collision, including while paused. Sender Reports carry the configured
 source CNAME. Receiver reports and feedback carry the connection's own local
-reporter identity, never the remote source CNAME. All outgoing RTCP uses compound
-SR/RR and SDES framing, which is also valid when reduced-size RTCP is permitted.
+reporter identity, never the remote source CNAME. Regular reports use compound
+SR/RR and SDES framing. After the initial compound, early feedback may use
+reduced-size RTCP when negotiated. Feedback requests apply only to live senders
+that negotiated the requested operation.
 Bootstrap sender and reporter CNAMEs use the value selected for the local SDP
 answer; missing remote CNAME facts remain missing.
 SSRCs use the full `u32` domain, including zero;

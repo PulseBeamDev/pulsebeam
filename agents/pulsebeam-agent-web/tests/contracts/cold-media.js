@@ -41,11 +41,18 @@ export async function coldMedia({
     const text =
       typeof payload === "string" ? payload : decoder.decode(payload);
     if (this.label === "v1/sys/resource" && typeof payload !== "string") {
-      const bytes = new Uint8Array(payload.buffer || payload, payload.byteOffset || 0, payload.byteLength);
+      const bytes = new Uint8Array(
+        payload.buffer || payload,
+        payload.byteOffset || 0,
+        payload.byteLength,
+      );
       const captures = resourceRequests.get(this) || [];
       captures.push(bytes.slice());
       resourceRequests.set(this, captures);
-    } else if (this.id !== 0 || /v=0\r?\n|a=ice-ufrag:|a=fingerprint:/.test(text)) {
+    } else if (
+      this.id !== 0 ||
+      /v=0\r?\n|a=ice-ufrag:|a=fingerprint:/.test(text)
+    ) {
       unexpectedWire.push(this.id);
     }
     return originalSend.call(this, payload);
@@ -70,7 +77,11 @@ export async function coldMedia({
     const localApi = url.origin === new URL(endpoint).origin;
     if (localApi) requests.push(url.pathname);
     const response = await originalFetch.call(this, input, ...args);
-    if (localApi && url.pathname === "/api/v1/native/webrtc" && response.status === 201) {
+    if (
+      localApi &&
+      url.pathname === "/api/v1/native/webrtc" &&
+      response.status === 201
+    ) {
       const { answer, resources } = await response.clone().json();
       profileTables.set(iceUfrag(answer), resources?.profiles);
     }
@@ -86,8 +97,12 @@ export async function coldMedia({
       if (value) return value;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    const sent = [...resourceRequests.values()].map((packets) => packets.length);
-    throw new Error(`cold media: ${label} (resource packets: sent ${sent}, received ${[...resourceResults.values()]})`);
+    const sent = [...resourceRequests.values()].map(
+      (packets) => packets.length,
+    );
+    throw new Error(
+      `cold media: ${label} (resource packets: sent ${sent}, received ${[...resourceResults.values()]})`,
+    );
   };
   const sender = new Agent({ endpoint, token: senderToken });
   const receiver = new Agent({ endpoint, token: receiverToken });
@@ -128,15 +143,21 @@ export async function coldMedia({
       const tag = Number(varint());
       let value;
       switch (tag & 7) {
-        case 0: value = varint(); break;
+        case 0:
+          value = varint();
+          break;
         case 2: {
           const length = Number(varint());
           assert(length <= bytes.length - cursor, "bounded resource field");
-          value = bytes.subarray(cursor, cursor += length);
+          value = bytes.subarray(cursor, (cursor += length));
           break;
         }
-        case 5: value = view.getUint32(cursor, true); cursor += 4; break;
-        default: throw new Error("unexpected resource field encoding");
+        case 5:
+          value = view.getUint32(cursor, true);
+          cursor += 4;
+          break;
+        default:
+          throw new Error("unexpected resource field encoding");
       }
       if (!entries.has(tag >> 3)) entries.set(tag >> 3, []);
       entries.get(tag >> 3).push(value);
@@ -149,28 +170,49 @@ export async function coldMedia({
     const actionTag = direction === "client_to_edge" ? 3 : 4;
     const profiles = profileTables.get(iceUfrag(bootstrapAnswer.get(peer)));
     for (const packet of (resourceRequests.get(channel) || []).slice(start)) {
-      assert(packet.length > 12 && packet.length <= 1036 && packet[0] === 128 && packet[1] === 239,
-        "one bounded RTP packet per resource request");
+      assert(
+        packet.length > 12 &&
+          packet.length <= 1036 &&
+          packet[0] === 128 &&
+          packet[1] === 239,
+        "one bounded RTP packet per resource request",
+      );
       const envelope = fields(packet.subarray(12));
       const attachment = envelope.get(25)?.[0];
       if (!attachment) continue;
       const instance = fields(attachment);
       if (decoder.decode(instance.get(1)[0]) !== leg.leg.mid) continue;
-      assert([...envelope.keys()].join() === "22,23,25" && [...instance.keys()].join() === "1,2,3",
-        "attached intent carries no redundant negotiation coordinates");
+      assert(
+        [...envelope.keys()].join() === "22,23,25" &&
+          [...instance.keys()].join() === "1,2,3",
+        "attached intent carries no redundant negotiation coordinates",
+      );
       const intent = fields(envelope.get(23)[0]);
       const action = fields(intent.get(actionTag)[0]);
       const expectedFields = actionTag === 3 ? "1,2,3" : "1,2,3,4";
-      assert([...intent.keys()].join() === `1,2,${actionTag}` && [...action.keys()].join() === expectedFields,
-        "one complete desired value with only unknown instance facts");
-      const profile = profiles.find((entry) => entry.id === Number(action.get(actionTag === 3 ? 2 : 3)[0]));
-      assert(profile?.direction === direction && profile?.format.codec.mime_type === format,
-        "intent selects the applied directional profile");
-      assert(instance.get(3).some((value) => fields(value).get(1)[0] === leg.ssrc),
-        "intent carries the actual primary SSRC on the applied MID");
+      assert(
+        [...intent.keys()].join() === `1,2,${actionTag}` &&
+          [...action.keys()].join() === expectedFields,
+        "one complete desired value with only unknown instance facts",
+      );
+      const profile = profiles.find(
+        (entry) => entry.id === Number(action.get(actionTag === 3 ? 2 : 3)[0]),
+      );
+      assert(
+        profile?.direction === direction &&
+          profile?.format.codec.mime_type === format,
+        "intent selects the applied directional profile",
+      );
+      assert(
+        instance.get(3).some((value) => fields(value).get(1)[0] === leg.ssrc),
+        "intent carries the actual primary SSRC on the applied MID",
+      );
       attempts.add(`${intent.get(1)[0]}/${intent.get(2)[0]}`);
     }
-    assert(attempts.size === 1, `one resource intent for ${direction} ${format}, got ${attempts.size}`);
+    assert(
+      attempts.size === 1,
+      `one resource intent for ${direction} ${format}, got ${attempts.size}`,
+    );
   }
   async function findLive(peer, kind, codec, direction) {
     const outbound = direction === "sendonly";
@@ -211,8 +253,11 @@ export async function coldMedia({
     for (const peer of [tx, rx]) {
       const control = resourceChannels.get(peer);
       assert(
-        control?.readyState === "open" && control.negotiated &&
-          control.id === 1 && !control.ordered && control.maxRetransmits === 0,
+        control?.readyState === "open" &&
+          control.negotiated &&
+          control.id === 1 &&
+          !control.ordered &&
+          control.maxRetransmits === 0,
         "resource channel is open, negotiated, unordered and zero-retransmit",
       );
       for (const sdp of [bootstrap.get(peer), bootstrapAnswer.get(peer)]) {
@@ -222,15 +267,26 @@ export async function coldMedia({
             /^a=inactive\r?$/m.test(audio[0]) &&
             /^a=rtpmap:\d+ opus\/48000\/2\r?$/im.test(audio[0]) &&
             /^a=rtcp-fb:\d+ transport-cc\r?$/m.test(audio[0]) &&
-            /^a=extmap:\d+(?:\/\w+)? \S*transport-wide-cc(?:-extensions)?-01\r?$/m.test(audio[0]) &&
+            /^a=extmap:\d+(?:\/\w+)? \S*transport-wide-cc(?:-extensions)?-01\r?$/m.test(
+              audio[0],
+            ) &&
             !/^a=ssrc:/m.test(audio[0]),
           "bootstrap audio is an inactive Opus template, not a reserve",
         );
       }
       const answer = bootstrapAnswer.get(peer);
+      assert(
+        !/^a=rtcp-fb:(?:\d+|\*)\s+ccm\s+tmmbr\b/im.test(answer),
+        "answer does not advertise unsupported TMMBR",
+      );
       const profiles = profileTables.get(iceUfrag(answer));
-      assert(profiles?.length > 0, "bootstrap includes applied RTP profile table");
-      const layouts = sections(answer.toLowerCase()).map((s) => s.split(/\r?\n/));
+      assert(
+        profiles?.length > 0,
+        "bootstrap includes applied RTP profile table",
+      );
+      const layouts = sections(answer.toLowerCase()).map((s) =>
+        s.split(/\r?\n/),
+      );
       for (const [format, payload] of [
         ["audio/opus", "opus/48000/2"],
         ["video/h264", "h264/90000"],
@@ -240,17 +296,22 @@ export async function coldMedia({
           ["client_to_edge", "recvonly"],
           ["edge_to_client", "sendonly"],
         ]) {
-          const profile = profiles.find((entry) =>
-            entry.direction === direction && entry.format.codec?.mime_type === format,
+          const profile = profiles.find(
+            (entry) =>
+              entry.direction === direction &&
+              entry.format.codec?.mime_type === format,
           );
           assert(profile, `applied ${direction} profile for ${format}`);
-          const expected = format === "audio/opus" ? "inactive" : answerDirection;
+          const expected =
+            format === "audio/opus" ? "inactive" : answerDirection;
           const { payload_type: primary, rtx_payload_type: repair } = profile;
           assert(
-            layouts.some((lines) =>
-              lines.includes(`a=${expected}`) &&
-              lines.includes(`a=rtpmap:${primary} ${payload}`) &&
-              (repair === undefined || lines.includes(`a=fmtp:${repair} apt=${primary}`)),
+            layouts.some(
+              (lines) =>
+                lines.includes(`a=${expected}`) &&
+                lines.includes(`a=rtpmap:${primary} ${payload}`) &&
+                (repair === undefined ||
+                  lines.includes(`a=fmtp:${repair} apt=${primary}`)),
             ),
             `applied ${direction} ${format} PT ${primary}/${repair}`,
           );
@@ -266,7 +327,8 @@ export async function coldMedia({
     const remote = receiver.room(room).participant("web-sender");
     async function play(kind, codec, name) {
       const video = kind === "video";
-      const sentBefore = (peer) => resourceRequests.get(resourceChannels.get(peer))?.length || 0;
+      const sentBefore = (peer) =>
+        resourceRequests.get(resourceChannels.get(peer))?.length || 0;
       const [txStart, rxStart] = [sentBefore(tx), sentBefore(rx)];
       const element = document.createElement(kind);
       element.muted = true;
@@ -309,7 +371,13 @@ export async function coldMedia({
         return track && (!video || element.videoWidth > 0) ? track : undefined;
       }, `${name} playback`);
       capturedIntent(tx, txStart, "client_to_edge", `${kind}/${codec}`, send);
-      capturedIntent(rx, rxStart, "edge_to_client", `${kind}/${codec}`, receive);
+      capturedIntent(
+        rx,
+        rxStart,
+        "edge_to_client",
+        `${kind}/${codec}`,
+        receive,
+      );
       for (const [peer, leg] of [
         [tx, send],
         [rx, receive],

@@ -157,6 +157,16 @@ impl ReceiveStream {
         true
     }
 
+    pub(crate) fn is_highest(&self, sequence: u16) -> bool {
+        self.base.is_some() && self.highest & 0xffff == u64::from(sequence)
+    }
+
+    pub(crate) fn set_nack(&mut self, enabled: bool) {
+        if self.missing.is_some() != enabled {
+            self.missing = enabled.then(|| NackSchedule::new(NACK_TIMING));
+        }
+    }
+
     pub(crate) const fn received(&self) -> u64 {
         self.received
     }

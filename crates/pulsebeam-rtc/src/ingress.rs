@@ -48,6 +48,7 @@ pub(crate) struct IngressOwner {
     strict: bool,
     receiver_ssrc: u32,
     receiver_cname: [u8; 32],
+    receiver_compound_queued: bool,
     receive_feedback: ReceiveFeedback,
     control_cursor: Option<u32>,
     encodings: BTreeMap<u32, Encoding>,
@@ -101,6 +102,7 @@ struct Encoding {
     repair_ssrc: Option<u32>,
     rid: Option<Box<str>>,
     retired: bool,
+    payload_type: u8,
     receiver: ReceiveStream,
 }
 
@@ -144,6 +146,7 @@ impl IngressOwner {
             strict: false,
             receiver_ssrc,
             receiver_cname,
+            receiver_compound_queued: false,
             receive_feedback,
             control_cursor: None,
             encodings: BTreeMap::new(),
@@ -254,10 +257,23 @@ impl IngressOwner {
                 .and_then(|key| self.media.get(key))
                 .filter(|previous| previous.mid == facts.mid && previous.kind == facts.kind)
             {
-                if physical
-                    .binding
-                    .extmap_allow_mixed
-                    .is_some_and(|mixed| mixed != previous.allow_mixed_extensions)
+                if !facts
+                    .feedback_payloads
+                    .iter()
+                    .all(|pt| previous.feedback_payloads.contains(pt))
+                    || !facts
+                        .nack_payloads
+                        .iter()
+                        .all(|pt| previous.nack_payloads.contains(pt))
+                    || !facts
+                        .pli_payloads
+                        .iter()
+                        .all(|pt| previous.pli_payloads.contains(pt))
+                    || previous.rtcp_reduced_size != facts.rtcp_reduced_size
+                    || physical
+                        .binding
+                        .extmap_allow_mixed
+                        .is_some_and(|mixed| mixed != previous.allow_mixed_extensions)
                 {
                     return Err(Error::Collision);
                 }
@@ -317,10 +333,7 @@ impl IngressOwner {
                 if self.strict && !bootstrap.contains(&owner)
                     || old.mid != facts.mid
                     || old.kind != facts.kind
-                    || old
-                        .rtcp
-                        .as_ref()
-                        .is_some_and(|rtcp| Some(rtcp) != facts.rtcp.as_ref())
+                    || old.rtcp_cname.is_some() && old.rtcp_cname != facts.rtcp_cname
                     || !facts.payloads.iter().all(|p| old.payloads.contains(p))
                     || !facts.repairs.iter().all(|p| old.repairs.contains(p))
                     || !facts.extensions.iter().all(|p| old.extensions.contains(p))
@@ -422,6 +435,11 @@ impl IngressOwner {
             if let Some(encoding) = self.encodings.get_mut(&ssrc) {
                 let old = encoding.media;
                 encoding.media = media;
+                encoding.receiver.set_nack(
+                    self.media[&media]
+                        .nack_payloads
+                        .contains(&encoding.payload_type),
+                );
                 if let Some(owned) = self.encodings_by_media.get_mut(&old) {
                     owned.remove(&ssrc);
                 }
@@ -980,6 +998,7 @@ impl IngressOwner {
             repair_ssrc: None,
             rid: None,
             retired: false,
+            payload_type: primary_type,
             receiver: ReceiveStream::new(
                 clock_rate,
                 self.media[&media]
@@ -1009,6 +1028,15 @@ impl IngressOwner {
             .then(|| rid.map(Box::<str>::from))
             .flatten();
         state.ssrc = Some(packet.ssrc());
+        if repair.is_none()
+            && state.payload_type != primary_type
+            && state.receiver.is_highest(packet.sequence())
+        {
+            state.payload_type = primary_type;
+            state
+                .receiver
+                .set_nack(facts.nack_payloads.contains(&primary_type));
+        }
         if let Some(rid) = &learned_rid {
             state.rid = Some(rid.clone());
         }
@@ -1047,16 +1075,27 @@ impl IngressOwner {
         bytes: Vec<u8>,
         path_epoch: PathEpoch,
         mode: Option<PacketFeedbackKind>,
-        _smoothed_rtt: Option<std::time::Duration>,
+        filter: impl FnOnce(&mut rtcp::ParsedRtcp),
     ) -> (Vec<rtcp::ReportReceipt>, Vec<u32>) {
         if bytes.len() > self.max_bytes {
             self.drop();
             return (Vec::new(), Vec::new());
         }
-        let Ok(parsed) = rtcp::parse(&bytes, arrival, path_epoch, mode) else {
+        let Ok(mut parsed) = rtcp::parse(&bytes, arrival, path_epoch, mode) else {
             self.drop();
             return (Vec::new(), Vec::new());
         };
+        filter(&mut parsed);
+        parsed.lifecycle.retain(|fact| {
+            let ssrc = match *fact {
+                LifecycleFact::SenderReport { ssrc, .. }
+                | LifecycleFact::Cname { ssrc, .. }
+                | LifecycleFact::Bye { ssrc } => ssrc,
+            };
+            self.control_media(ssrc).is_some_and(|media| {
+                parsed.form == rtcp::PacketForm::Compound || media.rtcp_reduced_size
+            })
+        });
         let mut retired = Vec::new();
         for fact in &parsed.lifecycle {
             if let LifecycleFact::Bye { ssrc } = *fact
@@ -1306,12 +1345,41 @@ impl IngressOwner {
         Ok([Some(ssrc), repair])
     }
 
-    pub(crate) fn compound_control(&self, packet: Vec<u8>) -> Option<Vec<u8>> {
-        // Compound RTCP is valid even when reduced-size feedback is permitted.
+    fn compound_control(&self, packet: Vec<u8>) -> Option<Vec<u8>> {
         rtcp::compound(packet, self.receiver_ssrc, &self.receiver_cname)
     }
 
-    pub(crate) fn keyframe_request(&self, ssrc: u32) -> Result<[u8; 12], crate::WriteError> {
+    fn control_media(&self, ssrc: u32) -> Option<&IngressMediaFacts> {
+        self.media_by_ssrc
+            .get(&ssrc)
+            .filter(|key| self.active.contains(key))
+            .and_then(|key| self.media.get(key))
+    }
+
+    fn encoding_control(&self, ssrc: u32, packet: Vec<u8>) -> Option<Vec<u8>> {
+        if self.receiver_compound_queued
+            && matches!(packet.get(1), Some(205 | 206))
+            && self
+                .control_media(ssrc)
+                .is_some_and(|media| media.rtcp_reduced_size)
+        {
+            Some(packet)
+        } else {
+            self.compound_control(packet)
+        }
+    }
+
+    pub(crate) fn control_queued(&mut self, packet: &[u8]) {
+        self.receiver_compound_queued |= matches!(packet.get(1), Some(200 | 201));
+    }
+
+    pub(crate) fn keyframe_control(&self, ssrc: u32) -> Result<Vec<u8>, crate::WriteError> {
+        let packet = self.keyframe_request(ssrc)?;
+        self.encoding_control(ssrc, packet.to_vec())
+            .ok_or(crate::WriteError::WouldBlock)
+    }
+
+    fn keyframe_request(&self, ssrc: u32) -> Result<[u8; 12], crate::WriteError> {
         if self.terminal_ssrcs.contains(&ssrc) {
             return Err(crate::WriteError::UnknownEncoding);
         }
@@ -1322,18 +1390,17 @@ impl IngressOwner {
                     && self
                         .media
                         .get(&encoding.media)
-                        .is_some_and(|media| media.kind == crate::MediaKind::Video)
+                        .is_some_and(|media| media.pli_payloads.contains(&encoding.payload_type))
             }
-            None => self
-                .media_by_ssrc
-                .get(&ssrc)
-                .filter(|key| self.active.contains(key))
-                .and_then(|key| self.media.get(key))
-                .is_some_and(|media| {
-                    media.kind == crate::MediaKind::Video
-                        && media.ssrcs.contains(&ssrc)
-                        && !media.ssrc_repairs.iter().any(|(repair, _)| *repair == ssrc)
-                }),
+            None => self.control_media(ssrc).is_some_and(|media| {
+                !media.payloads.is_empty()
+                    && media
+                        .payloads
+                        .iter()
+                        .all(|codec| media.pli_payloads.contains(&codec.payload_type))
+                    && media.ssrcs.contains(&ssrc)
+                    && !media.ssrc_repairs.iter().any(|(repair, _)| *repair == ssrc)
+            }),
         };
         if !permitted {
             return Err(crate::WriteError::UnknownEncoding);
@@ -1404,7 +1471,7 @@ impl IngressOwner {
                     .receiver
                     .poll_control(now, self.receiver_ssrc, ssrc)
             {
-                return self.compound_control(packet);
+                return self.encoding_control(ssrc, packet);
             }
         }
         None
@@ -1577,7 +1644,8 @@ mod tests {
         IngressOwner::new(
             Box::new([IngressMediaFacts {
                 kind: crate::MediaKind::Video,
-                rtcp: None,
+                rtcp_cname: None,
+                rtcp_reduced_size: false,
                 mid: "v".into(),
                 payloads: Box::new([RtpReceiveCodec {
                     payload_type: 96,
@@ -1593,6 +1661,7 @@ mod tests {
                 feedback_payloads: Box::new([96]),
                 repairs: Box::new([(97, 96)]),
                 nack_payloads: Box::new([96]),
+                pli_payloads: Box::new([96]),
                 ssrc_repairs: Box::new([]),
                 ssrcs: Box::new([]),
                 rids: Box::new(["q".into(), "h".into()]),
@@ -1894,11 +1963,11 @@ mod tests {
             let epoch = PathEpoch::from_value(1);
             if reduced_size {
                 // Periodic SR+SDES still circulates; only the early feedback stands alone.
-                ingress.accept_rtcp(arrival, compound, epoch, None, None);
-                ingress.accept_rtcp(arrival, nack, epoch, None, None);
+                ingress.accept_rtcp(arrival, compound, epoch, None, |_| {});
+                ingress.accept_rtcp(arrival, nack, epoch, None, |_| {});
             } else {
                 compound.extend_from_slice(&nack);
-                ingress.accept_rtcp(arrival, compound, epoch, None, None);
+                ingress.accept_rtcp(arrival, compound, epoch, None, |_| {});
             }
             assert_eq!(
                 ingress.poll_repair(),
@@ -1908,6 +1977,16 @@ mod tests {
                 })
             );
             assert!(ingress.poll_repair().is_none());
+
+            let pli = ingress
+                .keyframe_control(u32::from_be_bytes(SOURCE))
+                .unwrap();
+            assert_eq!(pli[1], 201, "the first feedback must include compound RTCP");
+            ingress.control_queued(&pli);
+            let pli = ingress
+                .keyframe_control(u32::from_be_bytes(SOURCE))
+                .unwrap();
+            assert_eq!(pli[1], if reduced_size { 206 } else { 201 });
 
             let due = start + Duration::from_secs(1);
             let wire = ingress.poll_control(due).unwrap();
@@ -2021,6 +2100,7 @@ mod tests {
         for remote_bye in [false, true] {
             let now = Instant::now();
             let mut ingress = rid_ingress(now);
+            ingress.media.get_mut(&0).unwrap().rtcp_reduced_size = true;
             // Retained RTP backing (including normalized RTX) must not cap the queue.
             ingress.max_bytes = 16 * 1024;
             ingress.accept_rtp(now, rid_packet(11, 1, Some(b'q')), None);
@@ -2028,7 +2108,7 @@ mod tests {
             assert_eq!(ingress.repair_by_ssrc.get(&12), Some(&11));
             let mut report = vec![0x80, 200, 0, 6, 0, 0, 0, 11];
             report.resize(28, 0);
-            ingress.accept_rtcp(now, report.clone(), PathEpoch::from_value(1), None, None);
+            ingress.accept_rtcp(now, report.clone(), PathEpoch::from_value(1), None, |_| {});
             assert!(
                 ingress
                     .events
@@ -2065,7 +2145,7 @@ mod tests {
             for admitted in [false, true] {
                 ingress.max_runtime_bytes = exact - usize::from(!admitted);
                 let (receipts, retired) =
-                    ingress.accept_rtcp(now, batch.clone(), PathEpoch::from_value(1), None, None);
+                    ingress.accept_rtcp(now, batch.clone(), PathEpoch::from_value(1), None, |_| {});
                 assert!(retired.is_empty());
                 if admitted {
                     assert_eq!(
@@ -2116,7 +2196,7 @@ mod tests {
             if remote_bye {
                 let bye = vec![0x81, 203, 0, 1, 0, 0, 0, 11];
                 let (_, retired) =
-                    ingress.accept_rtcp(now, bye, PathEpoch::from_value(1), None, None);
+                    ingress.accept_rtcp(now, bye, PathEpoch::from_value(1), None, |_| {});
                 assert_eq!(retired, [11, 12]);
             } else {
                 assert_eq!(ingress.retire(11).unwrap(), [Some(11), Some(12)]);
@@ -2394,6 +2474,7 @@ mod tests {
         assert!(ingress.runtime_reservations.is_empty());
 
         let mut plain_facts = rid_ingress(now).media[&0].clone();
+        plain_facts.rtcp_reduced_size = true;
         plain_facts.nack_payloads = Box::new([]);
         let smaller = runtime::bytes(&plain_facts, false).unwrap();
         let plain_storage = runtime::media_bytes(&plain_facts).unwrap();
@@ -2487,7 +2568,7 @@ mod tests {
                     compound.clone(),
                     PathEpoch::from_value(1),
                     Some(mode),
-                    None,
+                    |_| {},
                 );
                 assert!(retired.is_empty());
                 let tick = if admitted { 2 } else { 1 };
@@ -2543,7 +2624,7 @@ mod tests {
                     feedback.clone(),
                     PathEpoch::from_value(1),
                     Some(mode),
-                    None,
+                    |_| {},
                 );
                 assert_eq!(plain.dropped(), dropped + 1);
                 assert_eq!(plain.test_runtime_bytes(), exact);
@@ -2554,7 +2635,7 @@ mod tests {
                     feedback.clone(),
                     PathEpoch::from_value(1),
                     Some(mode),
-                    None,
+                    |_| {},
                 );
                 owned += extra;
                 let mut batch = expected[0].clone();
@@ -2614,7 +2695,7 @@ mod tests {
                 backlog.clone(),
                 PathEpoch::from_value(1),
                 Some(PacketFeedbackKind::TransportWide),
-                None,
+                |_| {},
             );
             assert!(receipts.is_empty() && retired.is_empty());
             assert_eq!(plain.dropped(), dropped);
@@ -2648,7 +2729,7 @@ mod tests {
                 compound.clone(),
                 PathEpoch::from_value(1),
                 Some(PacketFeedbackKind::Rfc8888),
-                None,
+                |_| {},
             );
             assert!(retired.is_empty());
             if admitted {
@@ -2723,7 +2804,7 @@ mod tests {
             compressed,
             PathEpoch::from_value(1),
             Some(PacketFeedbackKind::TransportWide),
-            None,
+            |_| {},
         );
         assert!(receipts.is_empty());
         assert_eq!(retired, [22]);
@@ -2780,7 +2861,7 @@ mod tests {
             compound,
             PathEpoch::from_value(1),
             Some(PacketFeedbackKind::Rfc8888),
-            None,
+            |_| {},
         );
         assert!(plain.control_backing_bytes() > 0);
         plain.abort();
@@ -2793,7 +2874,8 @@ mod tests {
     fn offered_primary_can_bootstrap_a_keyframe_without_discovering_an_encoding() {
         let facts = IngressMediaFacts {
             kind: crate::MediaKind::Video,
-            rtcp: None,
+            rtcp_cname: None,
+            rtcp_reduced_size: false,
             mid: "video".into(),
             payloads: Box::new([RtpReceiveCodec {
                 payload_type: 96,
@@ -2809,6 +2891,7 @@ mod tests {
             feedback_payloads: Box::new([96]),
             repairs: Box::new([(97, 96)]),
             nack_payloads: Box::new([96]),
+            pli_payloads: Box::new([96]),
             ssrc_repairs: Box::new([(12, 11), (12, 11)]),
             ssrcs: Box::new([11, 12]),
             rids: Box::new([]),
@@ -2841,6 +2924,12 @@ mod tests {
         ));
         let mut ingress =
             IngressOwner::new(Box::new([facts]), 4096, required, 99, [b'r'; 32], feedback).unwrap();
+        let pli = std::mem::take(&mut ingress.media.get_mut(&0).unwrap().pli_payloads);
+        assert_eq!(
+            ingress.keyframe_request(11),
+            Err(crate::WriteError::UnknownEncoding)
+        );
+        ingress.media.get_mut(&0).unwrap().pli_payloads = pli;
         let request = ingress.keyframe_request(11).unwrap();
         assert_eq!(&request[..4], &[0x81, 206, 0, 2]);
         assert_eq!(&request[4..8], &99_u32.to_be_bytes());

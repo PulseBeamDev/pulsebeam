@@ -110,7 +110,28 @@ fn sender_report_correspondence_preserves_wire_facts() {
 
     let arrival = start + Duration::from_secs(2);
     let mut ingress = crate::ingress::IngressOwner::new(
-        Box::new([]),
+        Box::new([crate::negotiation::IngressMediaFacts {
+            kind: MediaKind::Audio,
+            rtcp_cname: Some("test-egress".into()),
+            rtcp_reduced_size: false,
+            mid: "audio".into(),
+            payloads: Box::new([crate::RtpReceiveCodec {
+                payload_type: 111,
+                name: "opus".into(),
+                clock_rate: 48_000,
+                channels: Some(2),
+                profile: Some(crate::CodecProfile::Opus),
+            }]),
+            ssrcs: Box::new([reporter]),
+            feedback_payloads: Box::new([]),
+            repairs: Box::new([]),
+            nack_payloads: Box::new([]),
+            pli_payloads: Box::new([]),
+            ssrc_repairs: Box::new([]),
+            rids: Box::new([]),
+            extensions: Box::new([]),
+            allow_mixed_extensions: false,
+        }]),
         4_096,
         crate::ConnectionLimits::DEFAULT_MAX_RECEIVE_RUNTIME_BYTES,
         99,
@@ -118,7 +139,16 @@ fn sender_report_correspondence_preserves_wire_facts() {
         crate::receive_feedback::ReceiveFeedback::new(None, start),
     )
     .unwrap();
-    ingress.accept_rtcp(arrival, packet, PathEpoch::from_value(1), None, None);
+    let receive = |ingress: &mut crate::ingress::IngressOwner, bytes| {
+        ingress.accept_rtcp(arrival, bytes, PathEpoch::from_value(1), None, |control| {
+            egress.filter_rtcp(control);
+        });
+    };
+    let mut truncated = packet.clone();
+    truncated.extend_from_slice(&[0x83, 205, 0, 0]);
+    receive(&mut ingress, truncated);
+    assert!(ingress.poll_event().is_none());
+    receive(&mut ingress, packet);
     assert!(
         matches!(ingress.poll_event(), Some(Event::SenderReport(report))
         if report.ssrc == reporter && report.arrival == arrival

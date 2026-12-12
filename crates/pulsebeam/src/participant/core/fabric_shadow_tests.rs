@@ -423,7 +423,7 @@ fn endpoint_pair_at(
                         clock_rate: 90_000,
                         channels: None,
                         fmtp,
-                        feedback: ["transport-cc".into()].into(),
+                        feedback: ["transport-cc".into(), "nack pli".into()].into(),
                     },
                     repair: false,
                 }],
@@ -489,10 +489,15 @@ fn endpoint_pair_at(
     } else {
         capabilities
     };
+    let mut offer_sdp = offer.to_sdp_string();
+    if kind == str0m::media::MediaKind::Video {
+        // The fixture emits early reduced-size feedback from its direct RTP API.
+        offer_sdp = offer_sdp.replace("a=rtcp-mux\r\n", "a=rtcp-mux\r\na=rtcp-rsize\r\n");
+    }
     let (mut accepted, answer, mut resources) =
         crate::control::Negotiator::new(vec![LocalCandidate::Udp(local)])
             .create_answer(
-                offer.to_sdp_string(),
+                offer_sdp,
                 crate::control::ufrag::test_credentials(),
                 clock,
                 capabilities,
@@ -3846,6 +3851,12 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             })
             .collect();
         let answer_cname = format!("a=ssrc:{rx_ssrc} cname:");
+        let feedback_prefix = format!("a=rtcp-fb:{rx_pt} ");
+        let answer_feedback: Vec<String> = answer
+            .lines()
+            .filter_map(|line| line.strip_prefix(&feedback_prefix))
+            .map(str::to_owned)
+            .collect();
         let binding = |mid: String, ssrc, receiving: bool| wire::TrackBinding {
             transport: Some(wire::track_binding::Transport::Rtp(wire::RtpParameters {
                 extmap_allow_mixed: (selected || !receiving).then_some(true),
@@ -3855,10 +3866,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     rtx_payload_type: receiving.then_some(u32::from(rx_rtx)),
                     format: Some(format.clone()),
                     feedback: if receiving {
-                        vec![
-                            wire::RtcpFeedback::TransportCc.as_str().into(),
-                            wire::RtcpFeedback::Nack.as_str().into(),
-                        ]
+                        answer_feedback.clone()
                     } else {
                         vec![wire::RtcpFeedback::TransportCc.as_str().into()]
                     },

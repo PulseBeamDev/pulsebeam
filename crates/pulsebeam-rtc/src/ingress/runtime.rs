@@ -28,11 +28,12 @@ pub(super) fn facts_bytes(facts: &IngressMediaFacts) -> Option<usize> {
     [
         size_of::<(u64, IngressMediaFacts)>(),
         facts.mid.len(),
-        facts.rtcp.as_ref().map_or(0, |rtcp| rtcp.cname.capacity()),
+        facts.rtcp_cname.as_ref().map_or(0, String::capacity),
         size_of_val(facts.payloads.as_ref()),
         size_of_val(facts.feedback_payloads.as_ref()),
         size_of_val(facts.repairs.as_ref()),
         size_of_val(facts.nack_payloads.as_ref()),
+        size_of_val(facts.pli_payloads.as_ref()),
         size_of_val(facts.ssrc_repairs.as_ref()),
         size_of_val(facts.ssrcs.as_ref()),
         size_of_val(facts.rids.as_ref()),
@@ -367,7 +368,8 @@ mod tests {
         const MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
         let facts = IngressMediaFacts {
             kind: crate::MediaKind::Video,
-            rtcp: None,
+            rtcp_cname: None,
+            rtcp_reduced_size: false,
             mid: "v".into(),
             payloads: Box::new([crate::RtpReceiveCodec {
                 payload_type: 96,
@@ -379,6 +381,7 @@ mod tests {
             feedback_payloads: Box::new([96]),
             repairs: Box::new([]),
             nack_payloads: Box::new([96]),
+            pli_payloads: Box::new([96]),
             ssrc_repairs: Box::new([]),
             ssrcs: Box::new([11]),
             rids: Box::new([]),
@@ -392,7 +395,7 @@ mod tests {
                 + 1
                 + size_of::<crate::RtpReceiveCodec>()
                 + "h264".len()
-                + 2
+                + 3 // Congestion feedback, NACK and PLI payload numbers.
                 + size_of::<u32>()
         );
         let discovery = crate::Event::EncodingDiscovered(crate::EncodingInfo {
@@ -422,15 +425,12 @@ mod tests {
         let mut cname = String::with_capacity(4096);
         cname.push('a');
         let capacity = cname.capacity();
-        named.rtcp = Some(crate::RtcpParameters {
-            cname,
-            reduced_size: false,
-        });
+        named.rtcp_cname = Some(cname);
         assert_eq!(facts_bytes(&named), Some(baseline + capacity));
         assert_eq!(media_bytes(&named), Some(baseline + groups + capacity));
-        named.rtcp.as_mut().unwrap().reduced_size = true;
+        named.rtcp_reduced_size = true;
         assert_eq!(facts_bytes(&named), Some(baseline + capacity));
-        named.rtcp = None;
+        named.rtcp_cname = None;
         assert_eq!(facts_bytes(&named), Some(baseline));
         assert_eq!(
             bytes(&facts, true),
