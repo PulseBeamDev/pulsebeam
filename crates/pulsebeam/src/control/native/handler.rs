@@ -156,56 +156,59 @@ impl StateProtocolHandler {
         unix_now: u64,
         lookup_source: impl FnOnce(&wire::LogicalSourceAddress) -> Option<ResolvedSource<'a>>,
     ) -> Result<bool, InputError> {
+        use datagram::Request;
         let budget = datagram::MAX_CONTROL_BYTES;
-        if let Ok(request) = datagram::decode_catalog_request(bytes, budget) {
+        let Ok(request) = Request::decode(bytes, budget) else {
+            return Ok(false);
+        };
+        if let Request::Catalog(request) = request {
             self.catalog_request = Some(request);
             return Ok(false);
         }
         let Some(lite) = &self.datagram_resources else {
             return Ok(false);
         };
-        if lite.carrier == ResourceCarrier::Web
-            && let Ok(request) = datagram::decode_source_lookup_request(bytes, budget)
-        {
-            let Some(mut result) = self
-                .model
-                .lookup_web_source(request, unix_now, lookup_source)
-            else {
-                return Ok(false);
-            };
-            let bytes = datagram::encode_source_lookup_result(&result, budget).or_else(|_| {
-                result.outcome = Some(wire::control_source_lookup_result::Outcome::Refused(
-                    wire::FailureCode::Incompatible.into(),
-                ));
-                datagram::encode_source_lookup_result(&result, budget)
-            });
-            return Ok(bytes.is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes)));
-        }
-        if lite.carrier == ResourceCarrier::Web
-            && let Ok(request) = datagram::decode_selector_page_request(bytes, budget)
-        {
-            return Ok(self
-                .model
-                .selector_page(request, unix_now, budget)
-                .is_some_and(|result| {
-                    datagram::encode_selector_page_result(&result, budget)
-                        .is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes))
-                }));
-        }
-        if let Ok(request) = datagram::decode_ownership_request(bytes, budget) {
-            let result = wire::ControlOwnershipResult {
-                request: request.request,
-                successor: self.model.current_successor_receipt(unix_now).cloned(),
-                authorization: (lite.carrier == ResourceCarrier::Web)
-                    .then(|| self.model.session_state()?.authorization)
-                    .flatten(),
-                closed: None,
-            };
-            return Ok(datagram::encode_ownership_result(&result, budget)
-                .is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes)));
-        }
-        let Ok(request) = datagram::decode_resource_request(bytes, budget) else {
-            return Ok(false);
+        let request = match request {
+            Request::SourceLookup(request) if lite.carrier == ResourceCarrier::Web => {
+                let Some(mut result) =
+                    self.model
+                        .lookup_web_source(request, unix_now, lookup_source)
+                else {
+                    return Ok(false);
+                };
+                let bytes = datagram::encode_source_lookup_result(&result, budget).or_else(|_| {
+                    result.outcome = Some(wire::control_source_lookup_result::Outcome::Refused(
+                        wire::FailureCode::Incompatible.into(),
+                    ));
+                    datagram::encode_source_lookup_result(&result, budget)
+                });
+                return Ok(
+                    bytes.is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes))
+                );
+            }
+            Request::Selector(request) if lite.carrier == ResourceCarrier::Web => {
+                return Ok(self
+                    .model
+                    .selector_page(request, unix_now, budget)
+                    .is_some_and(|result| {
+                        datagram::encode_selector_page_result(&result, budget)
+                            .is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes))
+                    }));
+            }
+            Request::Ownership(request) => {
+                let result = wire::ControlOwnershipResult {
+                    request: request.request,
+                    successor: self.model.current_successor_receipt(unix_now).cloned(),
+                    authorization: (lite.carrier == ResourceCarrier::Web)
+                        .then(|| self.model.session_state()?.authorization)
+                        .flatten(),
+                    closed: None,
+                };
+                return Ok(datagram::encode_ownership_result(&result, budget)
+                    .is_ok_and(|bytes| self.output_datagram_payload(result.request, bytes)));
+            }
+            Request::Resource(request) => request,
+            _ => return Ok(false),
         };
         if request.generation != lite.generation.get() {
             return Ok(false);

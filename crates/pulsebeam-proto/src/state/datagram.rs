@@ -50,7 +50,8 @@ fn encode_intent(intent: &ControlIntent, max_rtp_payload: usize) -> Result<Vec<u
 
 #[cfg(test)]
 fn decode_intent(payload: &[u8], max_rtp_payload: usize) -> Result<ControlIntent, Error> {
-    decode(payload, max_rtp_payload, valid_intent)
+    check_size(payload.len(), max_rtp_payload)?;
+    decode_body(payload, valid_intent)
 }
 
 #[cfg(test)]
@@ -60,37 +61,93 @@ fn encode_result(result: &ControlResult, max_rtp_payload: usize) -> Result<Vec<u
 
 #[cfg(test)]
 fn decode_result(payload: &[u8], max_rtp_payload: usize) -> Result<ControlResult, Error> {
-    decode(payload, max_rtp_payload, valid_result)
+    check_size(payload.len(), max_rtp_payload)?;
+    decode_body(payload, valid_result)
 }
 
-pub fn encode_resource_request(request: &ResourceRequest, budget: usize) -> Result<Vec<u8>, Error> {
-    encode(request, budget, valid_resource_request)
+// The first required field selects a single schema. The canonical check
+// rejects merges, including a second message with the same leading tag.
+fn first_tag(mut payload: &[u8]) -> Option<u32> {
+    prost::encoding::decode_key(&mut payload)
+        .ok()
+        .map(|(tag, _)| tag)
 }
 
-pub fn decode_resource_request(payload: &[u8], budget: usize) -> Result<ResourceRequest, Error> {
-    decode(payload, budget, valid_resource_request)
+const CATALOG_REQUEST: u32 = 10;
+const CATALOG_RESULT: u32 = 14;
+
+// Only QUIC shares a frame kind with ordered State. Choose its lane by
+// tag even for malformed catalog messages, never by trying both decoders.
+pub fn is_catalog_request(payload: &[u8]) -> bool {
+    first_tag(payload) == Some(CATALOG_REQUEST)
 }
 
-pub fn encode_resource_observation(
-    observation: &ResourceObservation,
-    budget: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(observation, budget, valid_resource_observation)
+pub fn is_catalog_result(payload: &[u8]) -> bool {
+    first_tag(payload) == Some(CATALOG_RESULT)
 }
 
-pub fn decode_resource_observation(
-    payload: &[u8],
-    budget: usize,
-) -> Result<ResourceObservation, Error> {
-    decode(payload, budget, valid_resource_observation)
+macro_rules! direction {
+    ($name:ident { $($tag:pat => $arm:ident($body:ty), $validate:ident, $encode:ident, $decode:ident;)+ }) => {
+        pub enum $name {
+            $($arm($body),)+
+        }
+
+        impl $name {
+            pub fn decode(payload: &[u8], budget: usize) -> Result<Self, Error> {
+                check_size(payload.len(), budget)?;
+                match first_tag(payload).ok_or(Error::Encoding)? {
+                    $($tag => decode_body(payload, $validate).map(Self::$arm),)+
+                    _ => Err(Error::Structure),
+                }
+            }
+        }
+
+        $(
+            pub fn $encode(value: &$body, budget: usize) -> Result<Vec<u8>, Error> {
+                encode(value, budget, $validate)
+            }
+
+            pub fn $decode(payload: &[u8], budget: usize) -> Result<$body, Error> {
+                match $name::decode(payload, budget)? {
+                    $name::$arm(value) => Ok(value),
+                    _ => Err(Error::Structure),
+                }
+            }
+        )+
+    };
 }
 
-pub fn encode_resource_refusal(refusal: &ResourceRefusal, budget: usize) -> Result<Vec<u8>, Error> {
-    encode(refusal, budget, valid_resource_refusal)
-}
+direction!(Request {
+    CATALOG_REQUEST => Catalog(ControlCatalogRequest), valid_catalog_request,
+        encode_catalog_request, decode_catalog_request;
+    18 => Ownership(ControlOwnershipRequest), valid_ownership_request,
+        encode_ownership_request, decode_ownership_request;
+    22 => Resource(ResourceRequest), valid_resource_request,
+        encode_resource_request, decode_resource_request;
+    34 => SourceLookup(ControlSourceLookupRequest), valid_source_lookup_request,
+        encode_source_lookup_request, decode_source_lookup_request;
+    42 => Selector(ControlSelectorPageRequest), valid_selector_page_request,
+        encode_selector_page_request, decode_selector_page_request;
+});
 
-pub fn decode_resource_refusal(payload: &[u8], budget: usize) -> Result<ResourceRefusal, Error> {
-    decode(payload, budget, valid_resource_refusal)
+direction!(Response {
+    CATALOG_RESULT => Catalog(ControlCatalogResult), valid_catalog_result,
+        encode_catalog_result, decode_catalog_result;
+    // Terminal observations omit the zero request and start with authorization.
+    19 | 32 => Ownership(ControlOwnershipResult), valid_ownership_result,
+        encode_ownership_result, decode_ownership_result;
+    26 => Observation(ResourceObservation), valid_resource_observation,
+        encode_resource_observation, decode_resource_observation;
+    28 => Refusal(ResourceRefusal), valid_resource_refusal,
+        encode_resource_refusal, decode_resource_refusal;
+    37 => SourceLookup(ControlSourceLookupResult), valid_source_lookup_result,
+        encode_source_lookup_result, decode_source_lookup_result;
+    48 => Selector(ControlSelectorPageResult), valid_selector_page_result,
+        encode_selector_page_result, decode_selector_page_result;
+});
+
+fn valid_ownership_request(request: &ControlOwnershipRequest) -> bool {
+    request.request != 0
 }
 
 fn valid_resource_refusal(refusal: &ResourceRefusal) -> bool {
@@ -209,48 +266,6 @@ fn valid_web_instance(instance: &WebRtpInstance) -> bool {
             })
 }
 
-pub fn encode_catalog_request(
-    request: &ControlCatalogRequest,
-    max_rtp_payload: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(request, max_rtp_payload, valid_catalog_request)
-}
-
-pub fn decode_catalog_request(
-    payload: &[u8],
-    max_rtp_payload: usize,
-) -> Result<ControlCatalogRequest, Error> {
-    decode(payload, max_rtp_payload, valid_catalog_request)
-}
-
-pub fn encode_catalog_result(
-    result: &ControlCatalogResult,
-    max_rtp_payload: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(result, max_rtp_payload, valid_catalog_result)
-}
-
-pub fn decode_catalog_result(
-    payload: &[u8],
-    max_rtp_payload: usize,
-) -> Result<ControlCatalogResult, Error> {
-    decode(payload, max_rtp_payload, valid_catalog_result)
-}
-
-pub fn encode_selector_page_request(
-    request: &ControlSelectorPageRequest,
-    budget: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(request, budget, valid_selector_page_request)
-}
-
-pub fn decode_selector_page_request(
-    payload: &[u8],
-    budget: usize,
-) -> Result<ControlSelectorPageRequest, Error> {
-    decode(payload, budget, valid_selector_page_request)
-}
-
 fn valid_selector_page_request(request: &ControlSelectorPageRequest) -> bool {
     request.request != 0
         && request.grant_revision != 0
@@ -258,20 +273,6 @@ fn valid_selector_page_request(request: &ControlSelectorPageRequest) -> bool {
         && request.revision != 0
         && (request.cut == 0) == (request.offset == 0)
         && (request.offset as usize) < validation::MAX_SELECTOR_MATCHES
-}
-
-pub fn encode_selector_page_result(
-    result: &ControlSelectorPageResult,
-    budget: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(result, budget, valid_selector_page_result)
-}
-
-pub fn decode_selector_page_result(
-    payload: &[u8],
-    budget: usize,
-) -> Result<ControlSelectorPageResult, Error> {
-    decode(payload, budget, valid_selector_page_result)
 }
 
 fn valid_selector_page_result(result: &ControlSelectorPageResult) -> bool {
@@ -304,20 +305,6 @@ fn valid_selector_page_result(result: &ControlSelectorPageResult) -> bool {
         }
 }
 
-pub fn encode_source_lookup_request(
-    request: &ControlSourceLookupRequest,
-    budget: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(request, budget, valid_source_lookup_request)
-}
-
-pub fn decode_source_lookup_request(
-    payload: &[u8],
-    budget: usize,
-) -> Result<ControlSourceLookupRequest, Error> {
-    decode(payload, budget, valid_source_lookup_request)
-}
-
 fn valid_source_lookup_request(request: &ControlSourceLookupRequest) -> bool {
     request.request != 0
         && request.grant_revision != 0
@@ -325,20 +312,6 @@ fn valid_source_lookup_request(request: &ControlSourceLookupRequest) -> bool {
             .source
             .as_ref()
             .is_some_and(|source| crate::catalog::validate_address(source).is_ok())
-}
-
-pub fn encode_source_lookup_result(
-    result: &ControlSourceLookupResult,
-    budget: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(result, budget, valid_source_lookup_result)
-}
-
-pub fn decode_source_lookup_result(
-    payload: &[u8],
-    budget: usize,
-) -> Result<ControlSourceLookupResult, Error> {
-    decode(payload, budget, valid_source_lookup_result)
 }
 
 fn valid_source_lookup_result(result: &ControlSourceLookupResult) -> bool {
@@ -354,38 +327,6 @@ fn valid_source_lookup_result(result: &ControlSourceLookupResult) -> bool {
             ),
             _ => false,
         }
-}
-
-pub fn encode_ownership_request(
-    request: &ControlOwnershipRequest,
-    max_rtp_payload: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(request, max_rtp_payload, |request| request.request != 0)
-}
-
-pub fn decode_ownership_request(
-    payload: &[u8],
-    max_rtp_payload: usize,
-) -> Result<ControlOwnershipRequest, Error> {
-    decode(
-        payload,
-        max_rtp_payload,
-        |request: &ControlOwnershipRequest| request.request != 0,
-    )
-}
-
-pub fn encode_ownership_result(
-    result: &ControlOwnershipResult,
-    max_rtp_payload: usize,
-) -> Result<Vec<u8>, Error> {
-    encode(result, max_rtp_payload, valid_ownership_result)
-}
-
-pub fn decode_ownership_result(
-    payload: &[u8],
-    max_rtp_payload: usize,
-) -> Result<ControlOwnershipResult, Error> {
-    decode(payload, max_rtp_payload, valid_ownership_result)
 }
 
 fn valid_ownership_result(result: &ControlOwnershipResult) -> bool {
@@ -429,12 +370,7 @@ fn encode<T: Message>(
     Ok(message.encode_to_vec())
 }
 
-fn decode<T: Message + Default>(
-    payload: &[u8],
-    max_rtp_payload: usize,
-    valid: fn(&T) -> bool,
-) -> Result<T, Error> {
-    check_size(payload.len(), max_rtp_payload)?;
+fn decode_body<T: Message + Default>(payload: &[u8], valid: fn(&T) -> bool) -> Result<T, Error> {
     let message = T::decode(payload).map_err(|_| Error::Encoding)?;
     if !valid(&message) {
         return Err(Error::Structure);
@@ -701,7 +637,7 @@ mod tests {
             )),
         };
         let encoded = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
-        assert!(encoded.ends_with(&[0xd2, 1, 7, 8, 7, 21, 42, 0, 0, 0]));
+        assert!(encoded.ends_with(&[0xb2, 3, 7, 8, 7, 21, 42, 0, 0, 0]));
         assert_eq!(
             decode_resource_request(&encoded, MAX_CONTROL_BYTES),
             Ok(request.clone())
@@ -711,7 +647,7 @@ mod tests {
         subscription.data_delivery = Some(super::super::DataDelivery::Ordered.into());
         request.intent.as_mut().unwrap().action = Some(Action::Subscription(subscription.clone()));
         let encoded = encode_resource_request(&request, MAX_CONTROL_BYTES).unwrap();
-        assert!(encoded.ends_with(&[0xd2, 1, 7, 8, 7, 21, 42, 0, 0, 0]));
+        assert!(encoded.ends_with(&[0xb2, 3, 7, 8, 7, 21, 42, 0, 0, 0]));
         assert_eq!(
             decode_resource_request(&encoded, MAX_CONTROL_BYTES),
             Ok(request.clone())
@@ -1253,7 +1189,9 @@ mod tests {
     #[test]
     fn catalog_wire_is_directional_and_distinct_from_resource_control() {
         const REQUEST: &[u8] = &[0x50, 1, 0x58, 2, 0x62, 1, b'r'];
-        const COMPLETE: &[u8] = &[0x50, 1, 0x58, 2, 0x72, 7, 0x0a, 1, b'r', 0x10, 3, 0x2a, 0];
+        const COMPLETE: &[u8] = &[
+            0x70, 1, 0x78, 2, 0x82, 1, 7, 0x0a, 1, b'r', 0x10, 3, 0x2a, 0,
+        ];
         let request = decode_catalog_request(REQUEST, REQUEST.len()).unwrap();
         assert_eq!(
             (request.query, request.request, request.room.as_str()),
@@ -1326,6 +1264,37 @@ mod tests {
             decode_catalog_result(&encoded, len - 1),
             Err(Error::FrameSize)
         );
+        let mut full = page.clone();
+        full.records
+            .resize(MAX_CATALOG_ROWS, page.records[0].clone());
+        for (index, row) in full.records.iter_mut().enumerate() {
+            let Some(Value::Track(track)) = row.value.as_mut() else {
+                panic!()
+            };
+            track.publication_id = alloc::format!("publication_{index:010}");
+        }
+        result.outcome = Some(Outcome::Page(full));
+        let excess = result.encoded_len() - MAX_CONTROL_BYTES;
+        let Some(Outcome::Page(full)) = result.outcome.as_mut() else {
+            panic!()
+        };
+        full.progress = Some(Progress::NextCursor(vec![
+            1;
+            MAX_CATALOG_CURSOR_BYTES - excess
+        ]));
+        let exact = encode_catalog_result(&result, usize::MAX).unwrap();
+        assert_eq!(exact.len(), MAX_CONTROL_BYTES);
+        assert_eq!(decode_catalog_result(&exact, usize::MAX).unwrap(), result);
+        result.request = 128;
+        assert_eq!(
+            encode_catalog_result(&result, usize::MAX),
+            Err(Error::FrameSize)
+        );
+        assert_eq!(
+            decode_catalog_result(&result.encode_to_vec(), usize::MAX),
+            Err(Error::FrameSize)
+        );
+
         let invalid_pages: &[fn(&mut ControlCatalogPage)] = &[
             |p| p.room = "outside".into(),
             |p| p.view_revision = 0,

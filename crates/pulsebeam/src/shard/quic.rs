@@ -503,12 +503,7 @@ impl Session {
                 Ok(Read::Pending) => {}
                 Ok(Read::Frame(frame)) if frame.kind == Kind::ClientState => {
                     use pulsebeam_proto::state::datagram;
-                    let accepted = if datagram::decode_catalog_request(
-                        &frame.body,
-                        datagram::MAX_CONTROL_BYTES,
-                    )
-                    .is_ok()
-                    {
+                    let accepted = if datagram::is_catalog_request(&frame.body) {
                         installed.handoff.input_datagram(&frame.body)
                     } else {
                         installed.handoff.input(frame.body)

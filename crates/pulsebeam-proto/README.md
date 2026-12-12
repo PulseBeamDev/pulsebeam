@@ -7,8 +7,15 @@ and stable signaling topic names.
 Edit the files in `proto/`, not generated output in `OUT_DIR`. Wire changes
 must account for every producer and consumer before switching endpoints.
 
-HTTP bootstrap selects `pulsebeam.media.v1` once. Each binary message on
-negotiated channel 0 is one raw protobuf `ClientStateBatch` or `ServerStateBatch`,
+HTTP bootstrap selects `pulsebeam.media.v1` once. For Lite and WebRTC resource
+control, pass one authenticated RTP payload and the binding's payload budget to
+`state::datagram::Request::decode` at the edge or `Response::decode` at the
+client. The first field selects one message type. The whole payload must be
+canonical Protobuf, at most 1,024 bytes and within budget. Unknown, duplicated
+or conflicting fields invalidate the packet before any state change.
+
+On the ordered QUIC lane, each State batch is one raw protobuf
+`ClientStateBatch` or `ServerStateBatch`,
 with no encoding prefix or compression. `state::codec` enforces 1..4,096 bytes
 and at most 16 resource records, with structural preflight before generated
 decoding. Use `encode_client`/`decode_client` for owned desired proposals and
@@ -51,8 +58,9 @@ state-batch codec.
 
 This pre-release structural cutover retains `pulsebeam.media.v1` and requires
 coordinated endpoint updates. Subsequent additive optional descriptions can evolve
-without another structural cutover. Unknown protobuf fields, including nested
-fields, are discarded during decoding and are not preserved by re-encoding.
+without another structural cutover. In ordered State batches, unknown protobuf fields,
+including nested fields, are discarded during decoding and are not preserved
+by re-encoding.
 Only safely ignorable descriptions may rely on this behavior. A requirement
 whose omission would be unsafe, such as mandatory encryption, needs explicit
 negotiated support before use; adding an optional field is not negotiation.

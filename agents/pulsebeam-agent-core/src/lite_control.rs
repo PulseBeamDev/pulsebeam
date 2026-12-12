@@ -515,119 +515,125 @@ impl LiteControl {
     /// `None` includes duplicates, old generations, and other message families.
     /// Invalid payloads do not mutate state.
     pub fn receive(&mut self, generation: u64, payload: &[u8], now: Duration) -> Option<Update> {
-        self.receive_on(generation, payload, now, false)
+        let budget = self.budget_for(generation)?;
+        let response = datagram::Response::decode(payload, budget).ok()?;
+        self.receive_response(response, now, budget, false)
     }
 
     pub(crate) fn receive_web(
         &mut self,
         generation: u64,
-        payload: &[u8],
+        response: datagram::Response,
         now: Duration,
     ) -> Option<Update> {
-        self.receive_on(generation, payload, now, true)
+        self.receive_response(response, now, self.budget_for(generation)?, true)
     }
 
-    fn receive_on(
+    fn receive_response(
         &mut self,
-        generation: u64,
-        payload: &[u8],
+        response: datagram::Response,
         now: Duration,
+        budget: usize,
         web: bool,
     ) -> Option<Update> {
-        let budget = self.budget_for(generation)?;
-        if let Ok(result) = datagram::decode_ownership_result(payload, budget) {
-            if result.authorization.is_some() != web {
-                return None;
-            }
-            if result.closed.is_none() {
-                let OwnershipQuery::Pending { request, .. } = self.ownership.as_ref()? else {
-                    return None;
-                };
-                if *request != result.request {
-                    return None;
-                }
-                self.reset_ownership(now.checked_add(SESSION_RECHECK));
-            } else {
-                self.reset_ownership(None);
-            }
-            return Some(match result.authorization {
-                None => Update::Ownership(result.successor.map(SuccessorProof)),
-                Some(authorization) => Update::Session {
-                    authorization,
-                    closed: result.closed,
-                    successor: result.successor.map(SuccessorProof),
-                },
-            });
-        }
+        use datagram::Response;
         let epoch = self.resource_generation?;
-        if let Ok(refusal) = datagram::decode_resource_refusal(payload, budget) {
-            let resource = self.resources.get_mut(&refusal.resource)?;
-            let image = resource.sent.as_mut()?;
-            if refusal.generation != epoch.get()
-                || refusal.revision != resource.revision
-                || image.retry.attempts == 0
-                || image.observed
-            {
-                return None;
-            }
-            image.retry.deadline = None;
-            image.observed = true;
-            return Some(Update::ResourceRefused(refusal));
-        }
-        let result = datagram::decode_resource_observation(payload, budget)
-            .ok()
-            .filter(|message| message.generation == epoch.get())
-            .and_then(|message| message.result);
-        if let Some(result) = result {
-            let resource = self.resources.get_mut(&result.resource)?;
-            let image = resource.sent.as_mut()?;
-            if result.revision != resource.revision
-                || result.version <= image.version
-                || image.retry.attempts == 0
-                || match result.outcome {
-                    Some(Outcome::Live(_) | Outcome::Gone(_)) => resource.retiring,
-                    Some(Outcome::Retired(_)) => !resource.retiring,
-                    _ => false,
+        match response {
+            Response::Ownership(result) => {
+                if result.authorization.is_some() != web {
+                    return None;
                 }
-            {
-                return None;
-            }
-            if let Some(managed) = &mut resource.managed
-                && !managed.observe(&result)
-            {
-                return None;
-            }
-            image.version = result.version;
-            image.observed = true;
-            resource.gone |= matches!(result.outcome, Some(Outcome::Gone(_)));
-            image.retry.attempts = FAST_RETRY.len().saturating_add(1);
-            image.retry.deadline =
-                if !matches!(result.outcome, Some(Outcome::Retired(_) | Outcome::Gone(_))) {
-                    now.checked_add(RESOURCE_RECHECK)
+                if result.closed.is_none() {
+                    let OwnershipQuery::Pending { request, .. } = self.ownership.as_ref()? else {
+                        return None;
+                    };
+                    if *request != result.request {
+                        return None;
+                    }
+                    self.reset_ownership(now.checked_add(SESSION_RECHECK));
                 } else {
-                    None
-                };
-            if let Some(Outcome::Live(live)) = &result.outcome
-                && let Some(track) = &live.track
-                && let Some(query) = self.queries.get_mut(&track.room_id)
-            {
-                query.hint(now);
+                    self.reset_ownership(None);
+                }
+                Some(match result.authorization {
+                    None => Update::Ownership(result.successor.map(SuccessorProof)),
+                    Some(authorization) => Update::Session {
+                        authorization,
+                        closed: result.closed,
+                        successor: result.successor.map(SuccessorProof),
+                    },
+                })
             }
-            if matches!(result.outcome, Some(Outcome::Retired(_))) {
-                self.resources.remove(&result.resource);
+            Response::Refusal(refusal) => {
+                let resource = self.resources.get_mut(&refusal.resource)?;
+                let image = resource.sent.as_mut()?;
+                if refusal.generation != epoch.get()
+                    || refusal.revision != resource.revision
+                    || image.retry.attempts == 0
+                    || image.observed
+                {
+                    return None;
+                }
+                image.retry.deadline = None;
+                image.observed = true;
+                Some(Update::ResourceRefused(refusal))
             }
-            return Some(Update::Resource(result));
+            Response::Observation(message) => {
+                if message.generation != epoch.get() {
+                    return None;
+                }
+                let result = message.result?;
+                let resource = self.resources.get_mut(&result.resource)?;
+                let image = resource.sent.as_mut()?;
+                if result.revision != resource.revision
+                    || result.version <= image.version
+                    || image.retry.attempts == 0
+                    || match result.outcome {
+                        Some(Outcome::Live(_) | Outcome::Gone(_)) => resource.retiring,
+                        Some(Outcome::Retired(_)) => !resource.retiring,
+                        _ => false,
+                    }
+                {
+                    return None;
+                }
+                if let Some(managed) = &mut resource.managed
+                    && !managed.observe(&result)
+                {
+                    return None;
+                }
+                image.version = result.version;
+                image.observed = true;
+                resource.gone |= matches!(result.outcome, Some(Outcome::Gone(_)));
+                image.retry.attempts = FAST_RETRY.len().saturating_add(1);
+                image.retry.deadline =
+                    if !matches!(result.outcome, Some(Outcome::Retired(_) | Outcome::Gone(_))) {
+                        now.checked_add(RESOURCE_RECHECK)
+                    } else {
+                        None
+                    };
+                if let Some(Outcome::Live(live)) = &result.outcome
+                    && let Some(track) = &live.track
+                    && let Some(query) = self.queries.get_mut(&track.room_id)
+                {
+                    query.hint(now);
+                }
+                if matches!(result.outcome, Some(Outcome::Retired(_))) {
+                    self.resources.remove(&result.resource);
+                }
+                Some(Update::Resource(result))
+            }
+            Response::Catalog(result) => {
+                let (room, query) = self
+                    .queries
+                    .iter_mut()
+                    .find(|(room, query)| query.expects(room, &result))?;
+                let problem = query.apply(room, result, now, budget, &mut self.catalog_serial);
+                Some(Update::Catalog {
+                    room: room.clone(),
+                    problem,
+                })
+            }
+            Response::SourceLookup(_) | Response::Selector(_) => None,
         }
-        let result = datagram::decode_catalog_result(payload, budget).ok()?;
-        let (room, query) = self
-            .queries
-            .iter_mut()
-            .find(|(room, query)| query.expects(room, &result))?;
-        let problem = query.apply(room, result, now, budget, &mut self.catalog_serial);
-        Some(Update::Catalog {
-            room: room.clone(),
-            problem,
-        })
     }
 
     fn budget_for(&self, generation: u64) -> Option<usize> {

@@ -58,7 +58,16 @@ fn ownership_retries_exact_request_and_fences_predecessor() {
     control.request_ownership(1, at(100)).unwrap();
     assert!(control.poll(at(100)).unwrap().is_none());
     assert_eq!(sent.payload, offer(&mut control, 150).payload);
-    assert!(control.receive(1, &reply(2, None), at(150)).is_none());
+    let conflict = result(1, 1, 1, live());
+    for invalid in [
+        sent.payload,
+        [first.as_slice(), &first].concat(),
+        [first.as_slice(), &conflict].concat(),
+        [first.as_slice(), &[0x80]].concat(),
+        reply(2, None),
+    ] {
+        assert!(control.receive(1, &invalid, at(150)).is_none());
+    }
     let Some(Update::Ownership(Some(accepted))) = control.receive(1, &first, at(151)) else {
         panic!("did not accept the exact proof");
     };

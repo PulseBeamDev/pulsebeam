@@ -479,28 +479,31 @@ impl NativeState {
         else {
             return Ok(Vec::new());
         };
-        if let Ok(result) = wire::datagram::decode_source_lookup_result(payload, MAX_CONTROL_BYTES)
-        {
-            let Some((reference, outcome)) = web.lookups.receive(result, now) else {
-                return Ok(Vec::new());
-            };
-            return Ok(self
-                .receive_web_lookup(reference, outcome)?
-                .into_iter()
-                .collect());
-        }
-        if let Ok(result) = wire::datagram::decode_selector_page_result(payload, MAX_CONTROL_BYTES)
-        {
-            let Some((reference, revision, outcome)) = web.selectors.accept(result, now) else {
-                return Ok(Vec::new());
-            };
-            return Ok(self
-                .receive_selector_page(reference, revision, outcome, now)?
-                .into_iter()
-                .collect());
-        }
+        use wire::datagram::Response;
+        let response = match Response::decode(payload, MAX_CONTROL_BYTES) {
+            Err(_) => return Ok(Vec::new()),
+            Ok(Response::SourceLookup(result)) => {
+                let Some((reference, outcome)) = web.lookups.receive(result, now) else {
+                    return Ok(Vec::new());
+                };
+                return Ok(self
+                    .receive_web_lookup(reference, outcome)?
+                    .into_iter()
+                    .collect());
+            }
+            Ok(Response::Selector(result)) => {
+                let Some((reference, revision, outcome)) = web.selectors.accept(result, now) else {
+                    return Ok(Vec::new());
+                };
+                return Ok(self
+                    .receive_selector_page(reference, revision, outcome, now)?
+                    .into_iter()
+                    .collect());
+            }
+            Ok(response) => response,
+        };
         let (reference, revision, outcome) =
-            match web.control.receive_web(web.generation, payload, now) {
+            match web.control.receive_web(web.generation, response, now) {
                 Some(Update::Resource(result)) => {
                     (result.resource, result.revision, result.outcome)
                 }

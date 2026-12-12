@@ -3059,10 +3059,7 @@ impl Agent {
     }
 
     pub(super) fn apply_native(&mut self, payload: &[u8]) -> Result<(), AgentError> {
-        if self.transport == Transport::Quic
-            && state::datagram::decode_catalog_result(payload, state::datagram::MAX_CONTROL_BYTES)
-                .is_ok()
-        {
+        if self.transport == Transport::Quic && state::datagram::is_catalog_result(payload) {
             let change = self
                 .active
                 .as_mut()

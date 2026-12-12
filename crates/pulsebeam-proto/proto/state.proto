@@ -861,7 +861,8 @@ enum CloseReason {
 // Each payload is one raw message of the negotiated direction, limited to the
 // available RTP payload budget and at most 1024 bytes. Fields are in ascending
 // order with minimal varints. Do not send unknown or duplicate fields or
-// explicitly encode implicit defaults.
+// explicitly encode implicit defaults. Top-level field numbers are disjoint
+// across all request and response types. Dispatch on the first field only.
 
 // One complete desired value in the client-to-authority direction. A resource
 // is a nonzero lifetime key scoped to the connection and is never reused. Its
@@ -947,7 +948,7 @@ message ResourceRequest {
   oneof attachment {
     LiteRtpInstance lite = 24;
     WebRtpInstance web = 25;
-    WebByteInstance web_byte = 26;
+    WebByteInstance web_byte = 54;
   }
 }
 
@@ -1066,14 +1067,14 @@ message ControlCatalogRequest {
 }
 
 message ControlCatalogResult {
-  uint64 query = 10;
-  uint64 request = 11;
+  uint64 query = 14;
+  uint64 request = 15;
   oneof outcome {
-    ControlCatalogPage page = 14;
+    ControlCatalogPage page = 16;
     // RESOURCE_GONE invalidates the cut or cursor. INTERNAL_FAILURE means
     // coverage could not be established within the bounded read. Neither is
     // evidence of absence. PERMISSION_DENIED reports the current grant scope.
-    Failure failure = 15;
+    Failure failure = 17;
   }
 }
 
