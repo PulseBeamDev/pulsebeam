@@ -2221,7 +2221,7 @@ pub(super) fn receiver_track<'a>(
         }
         logical.source.as_ref()?
     } else {
-        let live = session.state.eligible(&lease.resource)?;
+        let live = session.state.receiver_installation(&lease.resource)?;
         live.track.as_ref()?
     };
     (&track.publication_id == source).then_some(track)

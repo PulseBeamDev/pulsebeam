@@ -248,7 +248,12 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
             signaling_channel.ok_or_else(|| error("core did not request a signaling channel"))?;
         let mut transceivers = BTreeMap::new();
         let mut sources = BTreeMap::new();
-        for slot in slots.iter().cloned() {
+        let configured_video = config
+            .video_publications
+            .iter()
+            .filter(|_| slots.is_empty())
+            .map(|profile| MediaSlot::LocalVideo(profile.slot.clone()));
+        for slot in slots.iter().cloned().chain(configured_video) {
             let (kind, receiving) = match &slot {
                 MediaSlot::LocalAudio(_) => (rtc::MediaType::Audio, false),
                 MediaSlot::LocalVideo(_) => (rtc::MediaType::Video, false),

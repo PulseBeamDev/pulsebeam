@@ -1582,7 +1582,30 @@ impl NativeState {
         ))
     }
 
-    pub(crate) fn eligible(&self, resource: &Resource) -> Option<&wire::LiveResource> {
+    pub(crate) fn receiver_installation(&self, resource: &Resource) -> Option<&wire::LiveResource> {
+        if let Some(live) = self.eligible(resource) {
+            return Some(live);
+        }
+        // An in-flight preference change does not detach the installed receiver.
+        // Only the previous installation is observable, not the pending settings.
+        if !matches!(resource, Resource::Reception(_)) || !self.uses_web_resource(resource) {
+            return None;
+        }
+        let (target, owned) = self.enabled_target(resource)?;
+        let confirmed = owned.confirmed.as_ref()?;
+        let live = self.live(target.reference?)?;
+        let installed = live.spec.as_ref()?;
+        (!owned.retiring
+            && confirmed.evaluated_revision < owned.sent_revision
+            && live.execution == wire::ExecutionStatus::Installed as i32
+            && installed.settings.as_ref()?.enabled == Some(true)
+            && owned.sent.settings.as_ref()?.enabled == Some(true)
+            && validation::declarations_equivalent(installed, &owned.sent)
+            && validation::declarations_equivalent(installed, &target.spec))
+        .then_some(live)
+    }
+
+    fn enabled_target(&self, resource: &Resource) -> Option<(&Target, &Owned)> {
         if self.terminal || self.session.as_ref()?.authorization.is_none() {
             return None;
         }
@@ -1590,7 +1613,11 @@ impl NativeState {
         if target.spec.settings.as_ref()?.enabled != Some(true) {
             return None;
         }
-        let owned = self.owned.get(&target.reference?)?;
+        Some((target, self.owned.get(&target.reference?)?))
+    }
+
+    pub(crate) fn eligible(&self, resource: &Resource) -> Option<&wire::LiveResource> {
+        let (_, owned) = self.enabled_target(resource)?;
         let state = owned.confirmed.as_ref()?;
         let wire::confirmed_state::Value::Owned(live) = state.value.as_ref()? else {
             return None;
