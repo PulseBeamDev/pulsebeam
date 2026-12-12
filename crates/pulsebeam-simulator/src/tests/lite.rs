@@ -3,12 +3,12 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::{Context, Result, ensure};
 use lite_fixture::{Client, JoinCheck, Signaling};
 use pulsebeam_agent_core::{
-    AgentCommand, AgentConfig, DesiredState, HttpHeader, HttpRequest, HttpResponse, LiteResource,
-    MediaKind, MediaSlot, PublicationIntent, TrackSelector,
+    AgentCommand, AgentConfig, DataDelivery, DesiredState, HttpHeader, HttpRequest, HttpResponse,
+    LiteResource, MediaKind, MediaSlot, PublicationIntent, TopicPublisher, TrackSelector,
 };
 use pulsebeam_agent_lite::{
-    bindings::{Feedback, MediaScope, RtpPayload},
-    jitter,
+    bindings::{Feedback, MediaScope, RtpPayload, WriteError},
+    jitter, message,
     pump::Event,
     udp::Turn,
 };
@@ -104,26 +104,322 @@ async fn installed(
     .with_context(|| format!("Lite binding not installed: {target:?}"))?
 }
 
-pub(super) async fn opus_exchange(
+async fn voice(
     address: SocketAddr,
-    publisher: &str,
-    viewer: &str,
-) -> Result<()> {
+    token: &str,
+    contention: bool,
+) -> Result<(Box<Client>, DesiredState, MediaScope, String)> {
     let mut intent = DesiredState {
         revision: 2,
         connected: true,
         ..Default::default()
     };
-    intent.publications.push(PublicationIntent {
-        slot: "voice".into(),
-        track_id: "voice".into(),
-        kind: MediaKind::Audio,
-        active: true,
-    });
-    let mut tx = join(address, publisher, intent).await?;
+    intent.publications.push(audio("voice"));
+    if contention {
+        intent.topics.publishers.push(TopicPublisher {
+            topic: "bulk".into(),
+            mode: DataDelivery::Reliable,
+        });
+    }
+    let mut tx = join(address, token, intent.clone()).await?;
     let target = LiteResource::MediaPublication(MediaSlot::LocalAudio("voice".into()));
     let (source, publication, primary) = installed(&mut tx, &target).await?;
     ensure!(primary != 0 && !publication.is_empty());
+    Ok((tx, intent, source, publication))
+}
+
+fn audio(name: &str) -> PublicationIntent {
+    PublicationIntent {
+        slot: name.into(),
+        track_id: name.into(),
+        kind: MediaKind::Audio,
+        active: true,
+    }
+}
+
+async fn replace(client: &mut Client, intent: &mut DesiredState) -> Result<()> {
+    intent.revision = intent
+        .revision
+        .checked_add(1)
+        .context("intent revision exhausted")?;
+    client.command(AgentCommand::ReplaceDesired(intent.clone()))?;
+    client
+        .lifecycle(&Placement, JoinCheck::Ordinary, false)
+        .await
+}
+
+async fn send_message(client: &mut Client, scope: MediaScope, payload: Vec<u8>) -> Result<()> {
+    let mut sender = message::Sender::default();
+    let sampled = client.control_time(Instant::now());
+    sender
+        .enqueue(
+            payload,
+            sampled,
+            sampled.saturating_add(Duration::from_secs(2)),
+        )
+        .map_err(|error| anyhow::anyhow!("message admission: {error:?}"))?;
+    loop {
+        let now = Instant::now();
+        let elapsed = client.control_time(now);
+        match client
+            .bindings_mut()?
+            .sender(scope)
+            .submit_message(now.into(), elapsed, &mut sender)
+        {
+            Ok(message::SendStep::Admitted { marker: true }) => return Ok(()),
+            Ok(message::SendStep::Admitted { marker: false }) | Err(WriteError::WouldBlock) => (),
+            other => anyhow::bail!("message submission: {other:?}"),
+        }
+        if let Ok(result) = timeout(Duration::from_millis(8), drive(client)).await {
+            result?;
+        }
+    }
+}
+
+pub(super) async fn mixed_opus_exchange(
+    address: SocketAddr,
+    rtc_host: std::net::IpAddr,
+    token: &str,
+    rtc_token: &str,
+    contention: bool,
+) -> Result<()> {
+    use super::common::{client::create_http_client, native::NativeHost};
+    use pulsebeam_agent_core::{DataEvent, ffi::PublicationExecution};
+    use pulsebeam_agent_native::{
+        Agent as RuntimeAgent, AudioInput, Config, Host, InputFrame, MediaStreamUpdate,
+        OutputFrame, ReceiveMode, ffi::Agent,
+    };
+
+    let (mut client, mut intent, voice, publication) = voice(address, token, contention).await?;
+    let host = NativeHost::bind(rtc_host)?;
+    let mut config = Config::new(AgentConfig {
+        endpoint: format!("http://{address}"),
+        token: rtc_token.into(),
+        retry: Default::default(),
+        log_level: Default::default(),
+    });
+    config.media.audio_input = AudioInput::EncodedOpus { channels: 2 };
+    let (runtime, actor) =
+        RuntimeAgent::managed_with_services(config, Host::new(create_http_client()), move || {
+            host.runtime()
+        })?;
+    tokio::task::spawn_local(actor);
+    let rtc = Agent::from_runtime(runtime);
+    let subscriber = rtc
+        .room("stage".into())?
+        .participant("alice".into())?
+        .audio("voice".into())?
+        .subscribe()?;
+    let bulk_receiver = if contention {
+        Some(
+            rtc.room("stage".into())?
+                .participant("alice".into())?
+                .data("bulk".into())?
+                .subscribe()?,
+        )
+    } else {
+        None
+    };
+    let updates = subscriber.updates()?;
+    let source = rtc.create_audio_input().await?;
+    let reverse = rtc.audio("return".into())?.publish(None)?;
+    let _pipe = source.pipe_to(&reverse)?;
+    let demand = reverse.updates()?;
+    rtc.join("stage".into())?;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let state = updates
+                .next()
+                .await?
+                .context("WebRTC Opus subscription updates")?;
+            ensure!(
+                state.error.is_none() && state.execution_error.is_none(),
+                "WebRTC Opus subscription: {state:?}"
+            );
+            if state.execution == PublicationExecution::Installed {
+                ensure!(state.source_track_id.as_deref() == Some(publication.as_str()));
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("WebRTC Opus did not install: {:?}", subscriber.state()))??;
+    let encoded = pulsebeam_runtime::time::timeout(
+        Duration::from_secs(2),
+        subscriber.observe(ReceiveMode::Encoded),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("WebRTC Opus observer did not attach after installation"))??;
+    let opus = super::native_runtime::stock_opus_fixture()
+        .first()
+        .context("stock Opus packet")?;
+
+    let bulk = if let Some(receiver) = &bulk_receiver {
+        let (scope, id, _) =
+            installed(&mut client, &LiteResource::DataPublication("bulk".into())).await?;
+        let updates = receiver.updates()?;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let state = updates.next().await?.context("reliable subscription")?;
+                ensure!(
+                    state.terminal_error.is_none(),
+                    "bulk subscription: {state:?}"
+                );
+                if state.execution == PublicationExecution::Installed {
+                    ensure!(state.source_track_id.as_deref() == Some(id.as_str()));
+                    return anyhow::Ok(());
+                }
+            }
+        })
+        .await
+        .context("bulk subscription did not install")??;
+        Some(scope)
+    } else {
+        None
+    };
+    let send = async {
+        client.bindings_mut()?.sender(voice).submit(
+            Instant::now().into(),
+            RtpPayload {
+                timestamp: opus.timestamp,
+                marker: true,
+                payload: opus.payload.clone().into(),
+                extensions: vec![],
+            },
+        )?;
+        if let Some(scope) = bulk {
+            intent.publications.push(audio("control"));
+            replace(&mut client, &mut intent).await?;
+            send_message(&mut client, scope, vec![0xa5; message::MAX_BYTES]).await?;
+        }
+        drive(&mut client).await
+    };
+    let receive = async {
+        loop {
+            match encoded.next().await {
+                MediaStreamUpdate::Track { .. } => {}
+                MediaStreamUpdate::Frame { frame } => {
+                    ensure!(
+                        frame.track.generation == encoded.generation()
+                            && frame.track.receiver == encoded.receiver()
+                    );
+                    ensure!(
+                        matches!(frame.frame, OutputFrame::Opus { payload, .. } if payload == opus.payload)
+                    );
+                    ensure!(
+                        pulsebeam::sim_metrics::routing_counter("direct_match_split_owners") > 0,
+                        "mixed Opus must cross shard owners"
+                    );
+                    return Ok(());
+                }
+                update => anyhow::bail!("unexpected WebRTC Opus observation: {update:?}"),
+            }
+        }
+    };
+
+    let receive_all = async {
+        timeout(Duration::from_secs(2), receive)
+            .await
+            .context("WebRTC encoded receiver did not observe Lite Opus")??;
+        if let Some(receiver) = bulk_receiver {
+            let received = timeout(Duration::from_secs(2), receiver.next())
+                .await
+                .context("bulk DATA starved by control and media")??;
+            ensure!(
+                matches!(received, Some(DataEvent::Message {participant_id, data, ..})
+                if participant_id == "alice" && data == vec![0xa5; message::MAX_BYTES]),
+                "missing maximum topic message"
+            );
+        }
+        anyhow::Ok(())
+    };
+    pulsebeam_runtime::select! {
+        result = send => return result,
+        result = receive_all => result?,
+    }
+    if contention {
+        installed(
+            &mut client,
+            &LiteResource::MediaPublication(MediaSlot::LocalAudio("control".into())),
+        )
+        .await?;
+    }
+    let reverse_id = pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let state = demand
+                .next()
+                .await?
+                .context("WebRTC Opus publication updates")?;
+            ensure!(
+                state.admission.error.is_none() && state.admission.execution_error.is_none(),
+                "WebRTC Opus publication: {state:?}"
+            );
+            if state.admission.execution == PublicationExecution::Installed {
+                return state
+                    .admission
+                    .publication_id
+                    .context("installed WebRTC Opus publication ID");
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("WebRTC Opus publication did not install"))??;
+    timeout(Duration::from_secs(2), reverse.ready())
+        .await
+        .with_context(|| format!("WebRTC sender not ready: {:?}", reverse.state()))??;
+
+    intent.audio.selected.push(TrackSelector {
+        room: "stage".into(),
+        participant_id: "bob".into(),
+        track_id: "return".into(),
+    });
+    replace(&mut client, &mut intent).await?;
+    let (sink, id, _) = installed(
+        &mut client,
+        &LiteResource::AudioSubscription(reverse_id.clone()),
+    )
+    .await?;
+    ensure!(id == reverse_id);
+    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+        while !reverse.state().forwarding_requested {
+            demand
+                .next()
+                .await?
+                .context("WebRTC Opus publication demand")?;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("WebRTC Opus publisher did not observe forwarding demand"))??;
+    source
+        .submit(InputFrame::Opus {
+            frame: opus.clone(),
+        })
+        .await?;
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let event = next(&mut client).await?;
+            if let Some(primary) = client.bindings()?.primary(&event) {
+                ensure!(primary.scope == sink && primary.packet.payload == opus.payload);
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await
+    .context("Lite did not observe WebRTC Opus")??;
+    timeout(Duration::from_secs(2), rtc.close())
+        .await
+        .context("WebRTC close")??;
+    client.leave(&Placement).await
+}
+
+pub(super) async fn opus_exchange(
+    address: SocketAddr,
+    publisher: &str,
+    viewer: &str,
+) -> Result<()> {
+    let (mut tx, _, source, publication) = voice(address, publisher, false).await?;
     let mut intent = DesiredState {
         revision: 2,
         connected: true,

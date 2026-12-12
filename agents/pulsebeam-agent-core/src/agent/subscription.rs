@@ -31,6 +31,7 @@ impl Agent {
         );
         let (admission, admission_pending, execution, execution_error) = receiver_outcome(
             self,
+            owner,
             selector,
             wire::TrackKind::Video,
             source_track_id.as_deref(),
@@ -84,6 +85,7 @@ impl Agent {
         );
         let (admission, admission_pending, execution, execution_error) = receiver_outcome(
             self,
+            owner,
             selector,
             wire::TrackKind::Audio,
             source_track_id.as_deref(),
@@ -140,6 +142,7 @@ impl Agent {
         );
         let (admission, admission_pending, execution, execution_error) = receiver_outcome(
             self,
+            owner,
             &selector,
             wire::TrackKind::Data,
             source_track_id.as_deref(),
@@ -546,6 +549,7 @@ pub(super) fn collection_receiver_error(
 
 fn receiver_outcome(
     agent: &Agent,
+    owner: TrackOwner,
     selector: &crate::TrackSelector,
     kind: wire::TrackKind,
     publication_id: Option<&str>,
@@ -586,24 +590,27 @@ fn receiver_outcome(
             .and_then(crate::native_state::logical_state)
         {
             let error = logical_execution_error(active, resource);
-            let execution = match &state.execution {
-                _ if error.is_some() => PublicationExecution::Failed,
-                _ if super::native::logical_payload_ready(active, resource)
-                    || matches!((&state.execution, resource),
-                        (Some(wire::logical_subscription_state::Execution::Installed(_)), Resource::LogicalReception(slot))
-                            if super::native::receiver_track(active, slot).is_some()) =>
-                {
-                    PublicationExecution::Installed
-                }
-                _ if state
-                    .spec
-                    .as_ref()
-                    .and_then(|spec| spec.settings.as_ref())
-                    .is_some_and(|settings| settings.enabled == Some(false)) =>
-                {
-                    PublicationExecution::Disabled
-                }
-                _ => PublicationExecution::Unavailable,
+            // A Web lookup discloses the source. Its separate receiver lease proves execution.
+            let installed = match resource {
+                Resource::LogicalReception(_) => agent
+                    .exact_subscription_receiver(owner.0)
+                    .is_some_and(|target| Some(target.source.as_str()) == publication_id),
+                Resource::LogicalData(_) => super::native::logical_payload_ready(active, resource),
+                _ => false,
+            };
+            let execution = if error.is_some() {
+                PublicationExecution::Failed
+            } else if installed {
+                PublicationExecution::Installed
+            } else if state
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.settings.as_ref())
+                .is_some_and(|settings| settings.enabled == Some(false))
+            {
+                PublicationExecution::Disabled
+            } else {
+                PublicationExecution::Unavailable
             };
             return (
                 PublicationAdmissionStatus::Admitted,

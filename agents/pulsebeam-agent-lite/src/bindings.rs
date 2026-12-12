@@ -252,7 +252,8 @@ impl<'a> Sender<'a> {
         self.ready(at, packet).map(Ready::submit)
     }
 
-    /// Submit one optional message fragment using this leg's current budget.
+    /// Submit one topic fragment that also fits an RTP-over-SCTP subscriber.
+    /// UDP-only applications can use the full payload budget with `message::Sender::try_send`.
     /// On backpressure the message retains its cursor. Drive the pump before retrying.
     pub fn submit_message(
         self,
@@ -260,7 +261,13 @@ impl<'a> Sender<'a> {
         elapsed: Duration,
         sender: &mut message::Sender,
     ) -> Result<message::SendStep, WriteError> {
-        let budget = self.payload_budget(&[]).ok_or(WriteError::InvalidState)?;
+        const TOPIC_PAYLOAD: usize = pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES
+            as usize
+            - pulsebeam_core::rtp_wire::RTP_HEADER_BYTES;
+        let budget = self
+            .payload_budget(&[])
+            .ok_or(WriteError::InvalidState)?
+            .min(TOPIC_PAYLOAD);
         sender.try_send(elapsed, budget, |fragment| {
             self.submit(
                 at,

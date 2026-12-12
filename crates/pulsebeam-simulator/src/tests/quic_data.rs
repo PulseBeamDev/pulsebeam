@@ -460,7 +460,7 @@ fn quic_install_witness() -> Result<()> {
     clippy::expect_used,
     reason = "mixed simulated Opus exchange must complete"
 )]
-fn quic_media_opus_exchanges_with_webrtc_encoded_endpoints() {
+fn lite_opus_exchanges_with_webrtc_encoded_endpoints() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
         .hosts([host])
@@ -483,7 +483,7 @@ fn quic_media_opus_exchanges_with_webrtc_encoded_endpoints() {
     clippy::expect_used,
     reason = "mixed traffic must complete in deterministic replay"
 )]
-fn quic_mixed_keeps_control_media_and_reliable_data_progressing() {
+fn lite_mixed_keeps_control_media_and_reliable_data_progressing() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
         .hosts([host])
@@ -1860,7 +1860,6 @@ async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str
         error = async { loop { if let Err(error) = agent.turn().await { break error; } } } => anyhow::bail!("old-path drive: {error:?}"),
     }
     mtu.set(0);
-    let recovery_start = Instant::now();
     let replacement = loop {
         ensure!(
             agent.snapshot().terminal_failure.is_none(),
@@ -1885,371 +1884,13 @@ async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str
             .await
             .map_err(|error| anyhow::anyhow!("replacement QUIC path: {error:?}"))?;
     };
-    let recovery_us = recovery_start.elapsed().as_micros();
     let stale = held.take().context("held old-path packet")?;
     proxy.send_to(&stale, edge).await?;
     // Allow the shard to process the old packet while the replacement remains live.
     pulsebeam_runtime::time::sleep(Duration::from_millis(20)).await;
     ensure!(agent.opus_publication_id("voice") == Some(replacement.as_str()));
-    qualification_sample(
-        serde_json::json!({"case": "recovery", "recovery_us": recovery_us, "reconnects": continuations.get(), "old_packet_released": true}),
-    );
     proxy_task.abort();
     let _ = proxy_task.await;
-    Ok(())
-}
-
-async fn prepare_agent_opus_publisher(
-    address: SocketAddr,
-    edge: SocketAddr,
-    publisher_token: &str,
-) -> Result<(pulsebeam_agent_quic::executor::host::Agent, String)> {
-    use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
-    use pulsebeam_agent_quic::executor::host::OpusSendError;
-    let mut publisher = sim_quic_agent(address, edge, publisher_token)?;
-    publisher.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
-        publications: vec![PublicationIntent {
-            slot: "voice".into(),
-            track_id: "voice".into(),
-            kind: MediaKind::Audio,
-            active: true,
-        }],
-        ..Default::default()
-    }))?;
-    publisher.command(AgentCommand::Join("stage".into()))?;
-    ensure!(
-        publisher.send_opus("voice", 960, false, &[0xf8, 0xff, 0xfe])
-            == Err(OpusSendError::NotReady)
-    );
-    let publication_id = loop {
-        let snapshot = publisher.snapshot();
-        ensure!(
-            snapshot.terminal_failure.is_none(),
-            "Opus Agent failed: {:?}",
-            snapshot.terminal_failure
-        );
-        if let Some(publication) = publisher.opus_publication_id("voice") {
-            break publication.to_owned();
-        }
-        publisher
-            .turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("Opus Agent readiness: {error:?}"))?;
-    };
-    Ok((publisher, publication_id))
-}
-
-async fn mixed_opus_exchange(
-    address: SocketAddr,
-    edge: SocketAddr,
-    rtc_host: std::net::IpAddr,
-    quic_token: &str,
-    rtc_token: &str,
-    contention: bool,
-) -> Result<()> {
-    use super::common::{client::create_http_client, native::NativeHost};
-    use pulsebeam_agent_core::{
-        AgentCommand, AgentConfig, AudioSubscription, DataDelivery, DataEvent, DesiredState,
-        MediaKind, PublicationIntent, ResourceCommand, TrackSpec, ffi::PublicationExecution,
-    };
-    use pulsebeam_agent_native::{
-        Agent as RuntimeAgent, AudioInput, Config, Host, InputFrame, MediaStreamUpdate,
-        OutputFrame, ReceiveMode, ffi::Agent,
-    };
-    use pulsebeam_agent_quic::executor::host::OpusSendError;
-    let (mut quic, publication) = prepare_agent_opus_publisher(address, edge, quic_token).await?;
-    let bulk = TrackSpec::Data {
-        track_id: "bulk".into(),
-        delivery: DataDelivery::Reliable,
-    };
-    if contention {
-        quic.resource(ResourceCommand::DeclareDataPublication {
-            spec: bulk.clone(),
-            capture_clock: None,
-            record_dd: false,
-        })?;
-    }
-    let host = NativeHost::bind(rtc_host)?;
-    let mut config = Config::new(AgentConfig {
-        endpoint: format!("http://{address}"),
-        token: rtc_token.into(),
-        retry: Default::default(),
-        log_level: Default::default(),
-    });
-    config.media.audio_input = AudioInput::EncodedOpus { channels: 2 };
-    let (runtime, actor) =
-        RuntimeAgent::managed_with_services(config, Host::new(create_http_client()), move || {
-            host.runtime()
-        })?;
-    tokio::task::spawn_local(actor);
-    let rtc = Agent::from_runtime(runtime);
-    let subscriber = rtc
-        .room("stage".into())?
-        .participant("alice".into())?
-        .audio("voice".into())?
-        .subscribe()?;
-    let bulk_receiver = if contention {
-        Some(
-            rtc.room("stage".into())?
-                .participant("alice".into())?
-                .data("bulk".into())?
-                .subscribe()?,
-        )
-    } else {
-        None
-    };
-    let updates = subscriber.updates()?;
-    let source = rtc.create_audio_input().await?;
-    let reverse = rtc.audio("return".into())?.publish(None)?;
-    let _pipe = source.pipe_to(&reverse)?;
-    let demand = reverse.updates()?;
-    rtc.join("stage".into())?;
-    loop {
-        let state = updates
-            .next()
-            .await?
-            .context("WebRTC Opus subscription updates")?;
-        ensure!(
-            state.error.is_none() && state.execution_error.is_none(),
-            "WebRTC Opus subscription: {state:?}"
-        );
-        if state.execution == PublicationExecution::Installed {
-            ensure!(state.source_track_id.as_deref() == Some(publication.as_str()));
-            break;
-        }
-    }
-    let encoded = pulsebeam_runtime::time::timeout(
-        Duration::from_secs(2),
-        subscriber.observe(ReceiveMode::Encoded),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("WebRTC Opus observer did not attach after installation"))??;
-    let opus = super::native_runtime::stock_opus_fixture()
-        .first()
-        .context("stock Opus packet")?;
-    let mut bulk_payload = None;
-    if let Some(receiver) = &bulk_receiver {
-        let updates = receiver.updates()?;
-        let ready = async {
-            loop {
-                let update = updates
-                    .next()
-                    .await?
-                    .context("reliable DATA subscription")?;
-                ensure!(
-                    update.terminal_error.is_none(),
-                    "mixed DATA receiver: {update:?}"
-                );
-                if update.execution == PublicationExecution::Installed {
-                    return anyhow::Ok(());
-                }
-            }
-        };
-        pulsebeam_runtime::select! {
-            result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), ready) => result.context("mixed reliable DATA subscription did not install")??,
-            error = async { loop { if let Err(error) = quic.turn().await { break error; } } } => anyhow::bail!("mixed reliable DATA readiness: {error:?}"),
-        }
-        let payload = vec![0xa5; pulsebeam_proto::data_record::MAX_UNIT_BYTES];
-        quic.send_data(bulk, payload.clone())?;
-        quic.turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("start reliable DATA transfer: {error:?}"))?;
-        let revision = quic
-            .snapshot()
-            .desired_revision
-            .checked_add(1)
-            .context("mixed desired revision")?;
-        quic.command(AgentCommand::ReplaceDesired(DesiredState {
-            revision,
-            connected: true,
-            publications: ["voice", "control"]
-                .into_iter()
-                .map(|track| PublicationIntent {
-                    slot: track.into(),
-                    track_id: track.into(),
-                    kind: MediaKind::Audio,
-                    active: true,
-                })
-                .collect(),
-            ..Default::default()
-        }))?;
-        bulk_payload = Some(payload);
-    }
-    let enqueued_before = pulsebeam::sim_metrics::routing_counter("fabric_rtp_opus_shard_enqueued");
-    let media_start = Instant::now();
-    loop {
-        match quic.send_opus("voice", opus.timestamp, true, &opus.payload) {
-            Ok(()) => break,
-            Err(OpusSendError::Datagram(
-                DatagramAdmission::Full | DatagramAdmission::ControlTurn,
-            )) => {}
-            Err(error) => anyhow::bail!("mixed Opus send: {error:?}"),
-        }
-        quic.turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("mixed Opus Agent drive: {error:?}"))?;
-    }
-    let receive = async {
-        loop {
-            match encoded.next().await {
-                MediaStreamUpdate::Track { .. } => {}
-                MediaStreamUpdate::Frame { frame } => {
-                    ensure!(
-                        frame.track.generation == encoded.generation()
-                            && frame.track.receiver == encoded.receiver()
-                    );
-                    ensure!(
-                        matches!(frame.frame, OutputFrame::Opus { payload, .. } if payload == opus.payload)
-                    );
-                    ensure!(
-                        pulsebeam::sim_metrics::routing_counter("fabric_rtp_opus_shard_enqueued")
-                            > enqueued_before,
-                        "mixed Opus must cross shard owners"
-                    );
-                    return Ok(());
-                }
-                update => anyhow::bail!("unexpected WebRTC Opus observation: {update:?}"),
-            }
-        }
-    };
-    pulsebeam_runtime::select! {
-        result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), receive) =>
-            result.map_err(|_| {
-                let enqueued = pulsebeam::sim_metrics::routing_counter("fabric_rtp_opus_shard_enqueued")
-                    .saturating_sub(enqueued_before);
-                anyhow::anyhow!("WebRTC encoded receiver did not observe QUIC Opus ({enqueued} new cross-shard offers)")
-            })??,
-        error = async { loop { if let Err(error) = quic.turn().await { break error; } } } =>
-            anyhow::bail!("mixed Opus Agent drive: {error:?}"),
-    }
-
-    let media_us = Instant::now()
-        .saturating_duration_since(media_start)
-        .as_micros();
-    let (mut data_observed_us, mut control_observed_us) = (None, None);
-    if let Some((receiver, payload)) = bulk_receiver.zip(bulk_payload) {
-        let receive_bulk = receiver.next();
-        let received = pulsebeam_runtime::select! {
-            result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), receive_bulk) => result.context("bulk DATA starved by control and media")??,
-            error = async { loop { if let Err(error) = quic.turn().await { break error; } } } => anyhow::bail!("mixed DATA transfer: {error:?}"),
-        };
-        ensure!(
-            matches!(received, Some(DataEvent::Message { participant_id, data, .. }) if participant_id == "alice" && data == payload)
-        );
-        data_observed_us = Some(media_start.elapsed().as_micros());
-        pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-            while quic.opus_publication_id("control").is_none() {
-                quic.turn()
-                    .await
-                    .map_err(|error| anyhow::anyhow!("mixed control progress: {error:?}"))?;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("fresh control declaration starved by DATA and media")??;
-        control_observed_us = Some(media_start.elapsed().as_micros());
-    }
-    let staged = quic
-        .data_staging()
-        .context("live QUIC DATA staging profile")?;
-    ensure!(!contention || staged.peak_records > 0);
-    qualification_sample(
-        serde_json::json!({"case": if contention { "mixed" } else { "baseline" },
-            "media_us": media_us, "media_delivered": 1, "data_observed_us": data_observed_us, "control_observed_us": control_observed_us,
-            "staged_records_peak": staged.peak_records, "staged_bytes_peak": staged.peak_bytes, "staged_wait_max_us": staged.max_wait.as_micros(),
-        }),
-    );
-    let reverse_id = pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let state = demand
-                .next()
-                .await?
-                .context("WebRTC Opus publication updates")?;
-            ensure!(
-                state.admission.error.is_none() && state.admission.execution_error.is_none(),
-                "WebRTC Opus publication: {state:?}"
-            );
-            if state.admission.execution == PublicationExecution::Installed {
-                return state
-                    .admission
-                    .publication_id
-                    .context("installed WebRTC Opus publication ID");
-            }
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("WebRTC Opus publication did not install"))??;
-    reverse.ready().await?;
-    let revision = quic
-        .snapshot()
-        .desired_revision
-        .checked_add(1)
-        .context("QUIC desired revision exhausted")?;
-    quic.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision,
-        connected: true,
-        publications: vec![PublicationIntent {
-            slot: "voice".into(),
-            track_id: "voice".into(),
-            kind: MediaKind::Audio,
-            active: true,
-        }],
-        rtp_sources: vec![stage_rtp_source(&reverse_id, "audio/opus")],
-        audio: AudioSubscription {
-            pinned: vec![reverse_id.clone()],
-            ..Default::default()
-        },
-        ..Default::default()
-    }))?;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        while !quic.opus_receiver_ready(&reverse_id) {
-            ensure!(
-                quic.snapshot().terminal_failure.is_none(),
-                "QUIC Opus receiver: {:?}",
-                quic.snapshot().terminal_failure
-            );
-            quic.turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("QUIC Opus receiver readiness: {error:?}"))?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("QUIC receiver did not install for WebRTC Opus"))??;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        while !reverse.state().forwarding_requested {
-            demand
-                .next()
-                .await?
-                .context("WebRTC Opus publication demand")?;
-        }
-        anyhow::Ok(())
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("WebRTC Opus publisher did not observe forwarding demand"))??;
-    source
-        .submit(InputFrame::Opus {
-            frame: opus.clone(),
-        })
-        .await?;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(frame) = quic.next_opus() {
-                ensure!(
-                    frame.publication_id == reverse_id && frame.payload == opus.payload,
-                    "unexpected WebRTC Opus frame: {frame:?}"
-                );
-                return Ok(());
-            }
-            quic.turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("QUIC Opus receiver drive: {error:?}"))?;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("QUIC receiver did not observe WebRTC Opus"))??;
-    rtc.close().await?;
     Ok(())
 }
 
@@ -3186,12 +2827,6 @@ async fn descriptor_h264_exchange(
     .context("DD receiver cleanup deadline")?
 }
 
-fn qualification_sample(sample: serde_json::Value) {
-    if std::env::var_os("PULSEBEAM_QUIC_PROFILE").is_some() {
-        eprintln!("[simulation-generated] quic-profile {sample}");
-    }
-}
-
 struct SpatialVp9Bandwidth {
     server: std::net::IpAddr,
     companion: SpatialCompanion,
@@ -3328,7 +2963,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .workers(shards)
         .room_partition_size(1)
         .round_robin_rooms();
-    let builder = if matches!(scenario, Scenario::Opus) {
+    let builder = if matches!(scenario, Scenario::Opus | Scenario::MixedOpus { .. }) {
         builder
     } else {
         builder.with_native_quic()
@@ -3436,9 +3071,8 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 .await;
         }
         if let Scenario::MixedOpus { host, contention } = scenario {
-            return mixed_opus_exchange(
+            return super::lite::mixed_opus_exchange(
                 address,
-                edge,
                 host,
                 &credential,
                 &subscriber_token,

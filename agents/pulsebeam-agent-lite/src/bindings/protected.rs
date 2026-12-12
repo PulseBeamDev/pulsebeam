@@ -47,6 +47,9 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(stream.payload_budget(), CAP - (12 + 4 + 8 + 16 + 2));
+    let topic_payload = usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES) - 12;
+    assert!(topic_payload < stream.payload_budget());
     let mut receiver = message::Receiver::new(
         stream,
         DataDelivery::Reliable,
@@ -120,7 +123,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
                 return;
             };
             if next_position == u64::from(first_sequence) {
-                assert_eq!(packet.payload.len(), CAP - (12 + 4 + 8 + 16 + 2));
+                assert_eq!(packet.payload.len(), topic_payload);
             }
             assert_eq!(packet.position, next_position);
             assert_eq!(u64::from(packet.header.sequence), next_position & 0xffff);
@@ -153,10 +156,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         now += STEP;
     }
     assert!(blocked);
-    assert_eq!(
-        originals,
-        MAX_BYTES.div_ceil(CAP - (12 + 4 + 8 + 16 + 2 + 10)) + 1
-    );
+    assert_eq!(originals, MAX_BYTES.div_ceil(topic_payload - 10) + 1);
     assert_eq!(
         records,
         [

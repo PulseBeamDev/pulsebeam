@@ -2640,12 +2640,26 @@ impl ControllerActor {
             ShardEvent::DirectRtpMatchSettled(report) => {
                 let grant = report.authority.grant();
                 if self.lifecycle.is_current_fabric_grant(grant)
-                    && self
-                        .core
-                        .registry
-                        .get_connection(grant.connection())
-                        .is_some_and(|(_, owner)| owner.shard_id == shard)
+                    && let Some((_, owner)) = self.core.registry.get_connection(grant.connection())
+                    && owner.shard_id == shard
                 {
+                    #[cfg(feature = "sim")]
+                    if report.state == crate::fabric::InstallState::Installed
+                        && let Some(room) = owner.scope.joined_room()
+                        && let Some(source) = self.lifecycle.source_exact(room, grant.publication())
+                        && let Some((_, publisher)) = self
+                            .core
+                            .registry
+                            .get_connection(source.meta().connection_id)
+                    {
+                        crate::sim_metrics::record_routing_counter(
+                            if publisher.shard_id == shard {
+                                "direct_match_same_owner"
+                            } else {
+                                "direct_match_split_owners"
+                            },
+                        );
+                    }
                     tracing::debug!(connection = %grant.connection(), publication = %grant.publication(), match_id = %report.authority.id(), state = ?report.state, "direct RTP match settled");
                 }
             }
