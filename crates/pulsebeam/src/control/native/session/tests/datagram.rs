@@ -212,6 +212,10 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
 
     // The handler may have lost that result. The exact replay neither resolves
     // a slot nor enqueues an execution command and returns the same version.
+    let row = &model.rows[&Key::Owned(SECOND)];
+    assert!(
+        matches!(&row.value.value, Some(wire::confirmed_state::Value::Owned(live)) if live.spec.is_none())
+    );
     let version = model.version;
     let b_version = b_result.version;
     let retained = model.retained_bytes;
@@ -222,6 +226,15 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
     assert_eq!(model.version, version);
     assert!(model.take_preparation().unwrap().is_none());
     assert!(reoffer(&mut model, a).1.is_none());
+
+    model
+        .observe_execution_result(SECOND, wire::ExecutionStatus::WaitingForSource, None)
+        .unwrap();
+    assert!(reoffer(&mut model, b.clone()).1.is_none());
+    model
+        .observe_execution_result(SECOND, wire::ExecutionStatus::Installed, None)
+        .unwrap();
+    assert_eq!(reoffer(&mut model, b.clone()).1.unwrap().version, b_version);
 
     // The same retry also reconciles a lost unsolicited end observation,
     // but only after confirmed cutoff.

@@ -7,16 +7,11 @@ pub(super) struct Binding {
     pub(super) id: u64,
     pub(super) exact: wire::ResourceSpec,
     pub(super) data_v1_offer: Option<wire::DataV1ReceiverOffer>,
-    pub(super) wanted_revision: u64,
-    evaluated_revision: u64,
+    pub(super) evaluated: bool,
     pub(super) retiring: bool,
 }
 
 impl Binding {
-    pub(super) fn needs_preparation(&self) -> bool {
-        !self.retiring && self.evaluated_revision < self.wanted_revision
-    }
-
     fn bytes() -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(std::mem::size_of::<(u64, u64)>())
@@ -117,8 +112,7 @@ impl NativeSession {
                     id: revision,
                     exact,
                     data_v1_offer,
-                    wanted_revision: revision,
-                    evaluated_revision: 0,
+                    evaluated: false,
                     retiring: false,
                 }));
                 self.queue_preparation(reference);
@@ -280,7 +274,7 @@ impl NativeSession {
             .as_mut()
             .ok_or(OutputError::InvalidObservation)?;
         if current && authorized {
-            binding.evaluated_revision = work.revision;
+            binding.evaluated = true;
         }
         let retired = owned.retired;
         let transport = binding.transport().cloned();
@@ -403,7 +397,7 @@ impl NativeSession {
                 self.fail_logical_binding(reference, failure(wire::FailureCode::ResourceGone))?;
                 self.source_lookup_changed();
             }
-            ResourceObservation::Receiver { execution, .. } if binding.evaluated_revision != 0 => {
+            ResourceObservation::Receiver { execution, .. } if binding.evaluated => {
                 if execution.failed {
                     self.fail_logical_binding(
                         reference,

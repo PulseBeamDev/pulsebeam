@@ -361,7 +361,7 @@ impl NativeSession {
         let version = self.next_version()?;
         if let Some(row) = self.rows.get_mut(&key) {
             if let (Some(context), Key::Owned(owned)) = (self.connection_identity, &key) {
-                incident::subscription_changed(context, *owned, Some(&row.value), &value);
+                incident::subscription_changed(context, *owned, row, &value);
             }
             row.value = value;
             row.version = version;
@@ -378,9 +378,6 @@ impl NativeSession {
             return Ok(());
         }
         self.ordinal = self.ordinal.checked_add(1).ok_or(OutputError::Capacity)?;
-        if let (Some(context), Key::Owned(owned)) = (self.connection_identity, &key) {
-            incident::subscription_changed(context, *owned, None, &value);
-        }
         self.order.insert(self.ordinal, key.clone());
         self.rows.insert(
             key.clone(),
@@ -524,11 +521,16 @@ impl NativeSession {
         reference: u64,
         execution: &crate::participant::policy::ReceiverExecution,
     ) -> Result<(), OutputError> {
-        if self
+        let Some(owned) = self
             .rows
             .get(&Key::Owned(reference))
             .and_then(|row| row.owned.as_ref())
-            .is_none_or(|owned| owned.retired)
+            .filter(|owned| !owned.retired)
+        else {
+            return Ok(());
+        };
+        if !super::receiver_target(&owned.declaration)
+            .is_ok_and(|target| target.source == execution.source)
         {
             return Ok(());
         }
@@ -873,7 +875,7 @@ impl NativeSession {
             }
             let target = record.desired.ok_or(InputError::Revision)?;
             let spec = match target.value {
-                Some(wire::desired_state::Value::Present(spec)) => Some(spec),
+                Some(wire::desired_state::Value::Present(spec)) => Some(*spec),
                 Some(wire::desired_state::Value::Absent(true)) => None,
                 _ => return Err(InputError::Revision),
             };
@@ -891,7 +893,7 @@ impl NativeSession {
     fn apply_change(
         &mut self,
         change: ExecutionChange,
-        spec: Option<Box<wire::ResourceSpec>>,
+        spec: Option<wire::ResourceSpec>,
     ) -> Result<bool, InputError> {
         let reference = change.reference();
         let revision = change.revision();
@@ -912,7 +914,6 @@ impl NativeSession {
             owned.cutoff_reason = wire::AbsenceReason::Removed;
             return Ok(true);
         };
-        let spec = *spec;
         let existing = self.rows.get(&key).and_then(|row| row.owned.as_ref());
         if matches!(change, ExecutionChange::Ordered { .. }) {
             if self.rows.get(&key).is_some_and(|row| {
@@ -1149,13 +1150,12 @@ impl NativeSession {
                 .as_mut()
                 .and_then(|owned| owned.logical_binding.as_mut())
             && !binding.retiring
-            && (binding.needs_preparation()
+            && (!binding.evaluated
                 || current
                     .and_then(observed_spec)
                     .is_some_and(|previous| previous.settings != spec.settings))
         {
             // Keep the installed policy authoritative until its replacement is evaluated.
-            binding.wanted_revision = evaluated_revision;
             self.queue_preparation(reference);
             return Ok(());
         }
@@ -1255,7 +1255,7 @@ impl NativeSession {
             && (owned
                 .logical_binding
                 .as_ref()
-                .is_some_and(|binding| binding.needs_preparation())
+                .is_some_and(|binding| !binding.evaluated && !binding.retiring)
                 || row.value.evaluated_revision < owned.change.revision())
         {
             owned.queued = true;
@@ -1316,20 +1316,18 @@ impl NativeSession {
             }
             let (physical, revision, logical_owner) =
                 if let Some(binding) = &mut owned.logical_binding {
-                    if !binding.needs_preparation() {
+                    if binding.retiring {
                         continue;
                     }
-                    if binding.wanted_revision != binding.id {
-                        binding
-                            .exact
-                            .settings
-                            .clone_from(&owned.declaration.settings);
-                    }
-                    (
-                        binding.id,
-                        binding.wanted_revision,
-                        std::num::NonZeroU64::new(reference),
-                    )
+                    let revision = if row.value.evaluated_revision < owned.change.revision() {
+                        binding.exact.settings = owned.declaration.settings;
+                        owned.change.revision()
+                    } else if !binding.evaluated {
+                        binding.id
+                    } else {
+                        continue;
+                    };
+                    (binding.id, revision, std::num::NonZeroU64::new(reference))
                 } else {
                     if row.value.evaluated_revision >= owned.change.revision()
                         || self
@@ -1996,18 +1994,17 @@ impl NativeSession {
             return Ok(false);
         };
         owned.active = None;
-        let Some(row) = self.rows.get_mut(&key) else {
-            return Ok(false);
-        };
-        let Some(owned) = &mut row.owned else {
-            return Ok(false);
-        };
         let value = match result {
-            Ok(live) => wire::ConfirmedState {
-                evaluated_revision: work.revision,
-                rejection: None,
-                value: Some(wire::confirmed_state::Value::Owned(Box::new(live))),
-            },
+            Ok(mut live) => {
+                if matches!(owned.change, ExecutionChange::Datagram(_)) {
+                    live.spec = None;
+                }
+                wire::ConfirmedState {
+                    evaluated_revision: work.revision,
+                    rejection: None,
+                    value: Some(wire::confirmed_state::Value::Owned(Box::new(live))),
+                }
+            }
             Err(rejection) => {
                 let mut value = row.value.clone();
                 value.evaluated_revision = work.revision;
@@ -2152,10 +2149,17 @@ impl NativeSession {
         let spec = self
             .preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
-        if !matches!(
-            spec.declaration,
-            Some(wire::resource_spec::Declaration::Publication(_))
-        ) {
+        let Some((kind, label)) = publication_key(spec) else {
+            return Err(failure(wire::FailureCode::InvalidConfiguration));
+        };
+        if super::track_kind(kind) != Some(execution.track.kind())
+            || execution
+                .track
+                .meta()
+                .track_id
+                .is_none_or(|id| id.as_str() != label)
+            || enabled(spec) != execution.enabled
+        {
             return Err(failure(wire::FailureCode::InvalidConfiguration));
         }
         let live = wire::LiveResource {

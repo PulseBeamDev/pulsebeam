@@ -16,12 +16,15 @@ enum Phase {
     Waiting(&'static str),
 }
 
-fn subscription(value: &wire::ConfirmedState) -> Option<(TrackKind, Phase)> {
+fn subscription(
+    value: &wire::ConfirmedState,
+    binding: Option<&super::Owned>,
+) -> Option<(TrackKind, Phase)> {
     use wire::{confirmed_state::Value, logical_subscription_state::Execution};
     let (kind, phase) = match value.value.as_ref()? {
         Value::Owned(live) => {
             let wire::resource_spec::Declaration::Subscription(spec) =
-                live.spec.as_ref()?.declaration.as_ref()?
+                binding?.declaration.declaration.as_ref()?
             else {
                 return None;
             };
@@ -68,11 +71,11 @@ fn subscription(value: &wire::ConfirmedState) -> Option<(TrackKind, Phase)> {
 pub(super) fn subscription_changed(
     context: (ProjectId, ConnectionId),
     owned: u64,
-    previous: Option<&wire::ConfirmedState>,
+    row: &super::Row,
     next: &wire::ConfirmedState,
 ) {
-    let previous = previous.and_then(subscription);
-    let current = subscription(next);
+    let previous = subscription(&row.value, row.owned.as_ref());
+    let current = subscription(next, row.owned.as_ref());
     if current == previous {
         return;
     }

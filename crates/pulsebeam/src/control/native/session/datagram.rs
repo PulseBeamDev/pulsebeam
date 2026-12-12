@@ -91,7 +91,7 @@ impl NativeSession {
             .evaluate(request, |request| resolve(request, binding))
             .map_err(InputError::Resource)?;
         let change = match evaluation {
-            Evaluation::Apply(operation, spec) => Some((operation, Some(Box::new(spec)))),
+            Evaluation::Apply(operation, spec) => Some((operation, Some(spec))),
             Evaluation::Cutoff(operation) if has_binding => Some((operation, None)),
             Evaluation::Cutoff(operation) => {
                 reducer.settled(operation);
@@ -172,6 +172,7 @@ impl NativeSession {
         let Some(reducer) = self.resource_wire.as_mut() else {
             return Ok(None);
         };
+        let mut ready = false;
         if let Some(row) = self.rows.get(&Key::Owned(resource))
             && let Some(owned) = row.owned.as_ref().filter(|owned| !owned.retired)
             && let ExecutionChange::Datagram(operation) = owned.change
@@ -203,6 +204,7 @@ impl NativeSession {
                 _ => None,
             };
             if let Some(outcome) = outcome {
+                ready = matches!(outcome, Outcome::Live(_) | Outcome::Selector(_));
                 reducer
                     .observe(operation, outcome)
                     .map_err(resource_output_error)?;
@@ -215,7 +217,7 @@ impl NativeSession {
             .observation(resource)
             .and_then(|message| message.result)
             .filter(|result| {
-                authorized
+                ready
                     || !matches!(
                         result.outcome,
                         Some(Outcome::Live(_) | Outcome::Selector(_))
