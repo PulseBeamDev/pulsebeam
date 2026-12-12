@@ -30,7 +30,7 @@ caches stay outside the checkout. See [cache ownership and legacy output cleanup
 | Go server SDK | `server/go/go.mod`, standard library only | Go compilation toolchain and consumer-owned verification share the derived SDK |
 | Python server SDK dependencies | `server/python/pyproject.toml` (public requirements), `requirements.in`/hashed `requirements.lock` (repository tools and concrete test resolution) | rules_python pip hub |
 | Browser binaries and drivers | `tools/host/flake.lock` (Chromium and ChromeDriver), `tools/browser-matrix.json` (Firefox and GeckoDriver) | Browser extension and consumer-owned Web/React coverage |
-| Native WebRTC inputs | Package-owned pins, patches and GN configuration in `crates/pulsebeam-libwebrtc-sys` | Local Rust sys target, GN native build and controlled RTC simulation |
+| Native WebRTC inputs | Package-owned pins and GN configuration in `crates/pulsebeam-libwebrtc-sys` | Local Rust sys target, GN native build and controlled RTC simulation |
 | Runtime image | Immutable cc-debian13 manifest digest in `MODULE.bazel` | rules_oci image |
 | Release identity/version/layout | Server Cargo manifest and `release/distribution.toml` | Archives, installer, plans and publication |
 
@@ -77,13 +77,12 @@ the global application SDK. Both configurations retain software codecs and
 protobuf events. See the package guide for native and focused ASan commands.
 
 Whole-native-build caching is intentional. Ordinary Rust edits reuse the native
-result; bridge, adapter, patch, pin, toolchain or GN configuration edits may
+result; bridge, adapter, pin, toolchain or GN configuration edits may
 rebuild the whole native graph. Acquisition may use the network; Siso is offline
 by default. For opt-in shared caching or local REAPI execution across worktrees,
-see the [NativeLink service guide](nativelink/README.md). Update native pins and
-behavior patches in the package, then run both configurations and the affected
-consumer proofs. Runtime limits
-remain documented by the native owner's
+see the [NativeLink service guide](nativelink/README.md). Keep WebRTC and libvpx
+unmodified. After a pin change, run both configurations and the affected
+consumer proofs. See the native owner's
 [support and verification scope](../agents/pulsebeam-agent-native/QUALIFICATION.md).
 
 ### Update RTC's upstream str0m
