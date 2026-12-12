@@ -5,7 +5,6 @@ use std::time::Duration;
 use pulsebeam_agent_core::{
     Agent, AgentCommand, AgentConfig, DesiredState, TopicMode, TopicPublisher, TopicRegistrations,
     TopicSubscriber,
-    message::{ByteStream, Sender},
     resource_control::{ResourceControl, Update},
 };
 use pulsebeam_core::rtp_wire::RtpHeader;
@@ -40,7 +39,7 @@ fn setup(at: Instant) -> (Bindings, Agent, ResourceControl) {
     let profile = |id, direction| RtpProfile {
         id,
         direction,
-        format: PayloadFormat::ByteRecord { clock_rate: 90_000 },
+        format: pulsebeam_proto::native_lite::PayloadFormat::ByteRecord { clock_rate: 90_000 },
         payload_type: PT,
         rtx_payload_type: Some(PT + 1),
         header_extensions: vec![wire::RtpHeaderExtensionParameters {
@@ -208,7 +207,6 @@ fn observe(
 #[test]
 fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_slot() {
     let at = Instant::now();
-    let expires = at + Duration::from_secs(1);
     let (mut bindings, mut agent, mut control) = setup(at);
     let topic = TopicRegistrations {
         publishers: vec![TopicPublisher {
@@ -217,10 +215,6 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
         }],
         subscribers: Vec::new(),
     };
-    let config = Some(AdapterConfig::ByteSender(byte_record::SendConfig {
-        first_sequence: 123,
-        max_udp_bytes: 1_200,
-    }));
     replace_topics(&mut agent, 2, topic.clone());
     let change = reconcile(&bindings, &agent, &mut control);
     let BindingChange::Prepare(target) = &change else {
@@ -229,18 +223,18 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     let id = target.resource();
     bindings.apply(change.clone()).unwrap();
     assert!(matches!(
-        bindings.prepare(GEN - 1, id, instance(401), at, 0, config),
+        bindings.prepare(GEN - 1, id, instance(401), 0),
         Err(Error::Generation)
     ));
     assert!(!bindings.session().rtc.rtp_ssrc_reserved(401));
     assert!(control.poll(NOW).unwrap().is_none());
     assert!(matches!(
-        bindings.prepare_allocated(target, "alice", || Some(0), at, config),
+        bindings.prepare_allocated(target, "alice", || Some(0)),
         Err(Error::Ssrc)
     ));
-    let mut entropy = [0, 10, 11, 12, 13, 401, 401, 402].into_iter();
+    let mut entropy = [0, 10, 11, 12, 13, 401, 401, 402, 123 << 16].into_iter();
     let prepared = bindings
-        .prepare_allocated(target, "alice", || entropy.next(), at, config)
+        .prepare_allocated(target, "alice", || entropy.next())
         .unwrap();
     let mid = format!("{id:x}");
     let rtp = bindings
@@ -255,14 +249,16 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert!(!rtp.encodings[0].active);
     assert!(bindings.live_target(target.target()).is_none());
     assert!(bindings.live(id).is_none());
-    assert!(matches!(
-        bindings.enqueue_record(id, vec![1], at, expires),
-        Err(Error::NotLive)
-    ));
-    assert!(matches!(
-        bindings.poll_record_send(id, at),
-        Err(Error::NotLive)
-    ));
+    let scope =
+        MediaScope::new(NonZeroU128::new((u128::from(GEN) << 64) | u128::from(id)).unwrap());
+    let mut sender = message::Sender::default();
+    sender
+        .enqueue(vec![1], NOW, Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        bindings.sender(scope).submit_message(at, NOW, &mut sender),
+        Err(WriteError::InvalidState)
+    );
     assert!(control.poll(NOW).unwrap().is_none());
     let (preparation, actual) = prepared.into_parts();
     assert_eq!(actual.primary, 401);
@@ -294,10 +290,9 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert_eq!(live.rtp.codec.payload_type, PT);
     assert_eq!(live.rtp.codec.repair_payload_type, Some(PT + 1));
     assert_eq!(live.rtp.extensions[0].id, 3);
-    let scope = live.scope;
+    assert_eq!(scope, live.scope);
     assert!(bindings.authorizes(scope));
-    bindings.enqueue_record(id, vec![2], at, expires).unwrap();
-    assert_eq!(bindings.record_deadline(id), Some(expires));
+    assert!(bindings.sender(scope).payload_budget(&[]).is_some());
     assert!(matches!(
         bindings.apply(BindingChange::Retire {
             generation: GEN - 1,
@@ -312,11 +307,11 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
         .apply(reconcile(&bindings, &agent, &mut control))
         .unwrap();
     assert!(!bindings.authorizes(scope));
-    assert_eq!(bindings.record_deadline(id), None);
-    assert!(matches!(
-        bindings.poll_record_send(id, at),
-        Err(Error::NotLive)
-    ));
+    assert_eq!(
+        bindings.sender(scope).submit_message(at, NOW, &mut sender),
+        Err(WriteError::InvalidState)
+    );
+    assert_eq!(sender.deadline(), Some(Duration::from_secs(1)));
     assert!(
         !bindings
             .session()
@@ -331,7 +326,7 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert!(!bindings.observe_result(GEN, &result, at).unwrap());
     assert!(matches!(bindings.apply(change), Err(Error::Preparation)));
     assert!(matches!(
-        bindings.prepare(GEN, id, instance(501), at, 0, config),
+        bindings.prepare(GEN, id, instance(501), 0),
         Err(Error::Preparation)
     ));
 
@@ -367,7 +362,7 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert!(replacement > id);
     bindings.apply(next).unwrap();
     assert!(matches!(
-        bindings.prepare(GEN, replacement, actual, at, 0, config),
+        bindings.prepare(GEN, replacement, actual, 0),
         Err(Error::Collision)
     ));
     assert!(!bindings.observe_result(GEN, &result, at).unwrap());
@@ -378,14 +373,14 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
         .apply(reconcile(&bindings, &agent, &mut control))
         .unwrap();
     assert!(matches!(
-        bindings.prepare(GEN, replacement, instance(501), at, 0, config),
+        bindings.prepare(GEN, replacement, instance(501), 0),
         Err(Error::Preparation)
     ));
     assert!(!bindings.session().rtc.rtp_ssrc_reserved(501));
 }
 
 #[test]
-fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone() {
+fn resource_gone_fences_pending_input_and_partial_assembly() {
     let at = Instant::now();
     let (mut bindings, mut agent, mut control) = setup(at);
     replace_topics(
@@ -451,31 +446,15 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
     let resource = target.resource();
     bindings.apply(change).unwrap();
     let actual = instance(601);
-    let prepared = bindings
-        .prepare(
-            GEN,
-            resource,
-            actual.clone(),
-            at,
-            0,
-            Some(AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
-                mode: TopicMode::Ordered,
-                reorder_delay: Duration::from_millis(50),
-                reorder_distance: 16,
-                buffered_packets: 16,
-                buffered_bytes: 4_096,
-                assembly_lifetime: Duration::from_secs(1),
-            })),
-        )
-        .unwrap();
+    let prepared = bindings.prepare(GEN, resource, actual.clone(), 0).unwrap();
 
     // At this boundary Event is already a normalized primary from RTC. The
     // protected UDP and RTX paths are exercised by the ByteRecord RTC fixture.
-    let mut source = Sender::new(ByteStream::new(actual.primary, PT, 120).unwrap(), 0);
+    let mut source = message::Sender::default();
     source
         .enqueue(vec![1; 300], NOW, Duration::from_secs(2))
         .unwrap();
-    let packet = source.next_payload(NOW).unwrap();
+    let packet = source.try_send(NOW, 108, Err).unwrap_err();
     assert!(!packet.marker);
     let event = |generation, arrival| pump::Event {
         generation,
@@ -498,23 +477,65 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
         },
     };
     let early = event(GEN, at);
-    assert_eq!(bindings.push_record_event(at, &early).unwrap(), None);
-    assert_eq!(bindings.record_deadline(resource), None);
+    assert!(bindings.primary(&early).is_none());
     let (target, actual) = prepared.into_parts();
-    control.binding_prepared(&target, actual, NOW).unwrap();
+    control
+        .binding_prepared(&target, actual.clone(), NOW)
+        .unwrap();
     control.poll(NOW).unwrap().unwrap();
     let result = live(resource, "pub_bob");
     let at = at + Duration::from_millis(10);
     assert!(observe(&mut bindings, &mut control, &result, at));
-    assert_eq!(bindings.push_record_event(at, &early).unwrap(), None);
+    assert!(bindings.primary(&early).is_none());
     let stale = event(GEN - 1, at);
     let event = event(GEN, at);
-    assert_eq!(bindings.push_record_event(at, &stale).unwrap(), None);
-    assert_eq!(
-        bindings.push_record_event(at, &event).unwrap(),
-        Some(resource)
-    );
+    assert!(bindings.primary(&stale).is_none());
     let primary = bindings.primary(&event).unwrap();
+    assert_eq!(primary.resource, resource);
+    let scope = primary.scope;
+    for bad in 0..4 {
+        let mut packet = primary.packet.clone();
+        let mut mid = actual.mid.as_str();
+        let mut rid = None;
+        match bad {
+            0 => mid = "wrong",
+            1 => rid = Some("rid".into()),
+            2 => packet.header.ssrc = actual.repair.unwrap(),
+            _ => packet.header.payload_type = PT + 1,
+        }
+        assert!(
+            bindings
+                .primary(&pump::Event {
+                    generation: GEN,
+                    inner: Event::Rtp {
+                        mid: mid.into(),
+                        rid,
+                        packet
+                    }
+                })
+                .is_none()
+        );
+    }
+    let mut receiver = message::Receiver::new(
+        message::ByteStream::new(actual.primary, PT, 120).unwrap(),
+        bindings
+            .live(resource)
+            .unwrap()
+            .preparation
+            .receive_mode()
+            .unwrap(),
+        jitter::Limits::default(),
+        Duration::from_secs(1),
+    );
+    receiver
+        .push_primary(
+            NOW,
+            NOW,
+            primary.packet.position,
+            primary.packet.header,
+            &primary.packet.payload,
+        )
+        .unwrap();
     let report = pump::Event {
         generation: GEN,
         inner: Event::SenderReport(SenderReport {
@@ -529,14 +550,10 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
         matches!(bindings.feedback(&report), Some(Feedback::Sender(scope, _)) if scope == primary.scope)
     );
     assert!(bindings.primary(&stale).is_none());
-    assert!(matches!(
-        bindings.poll_record_receive(resource, at).unwrap(),
-        byte_record::ReceiveStep::Progress(assembly) if assembly.record.is_none()
-    ));
-    assert_eq!(
-        bindings.record_deadline(resource),
-        Some(at + Duration::from_secs(1))
+    assert!(
+        matches!(receiver.poll(NOW).unwrap(),message::Step::Progress(assembly) if assembly.record.is_none())
     );
+    assert_eq!(receiver.deadline(), Some(Duration::from_secs(1)));
 
     let denied = wire::Failure {
         code: wire::FailureCode::PermissionDenied.into(),
@@ -548,7 +565,7 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
         ..result
     };
     assert!(!observe(&mut bindings, &mut control, &refused, at));
-    assert!(bindings.record_deadline(resource).is_some());
+    assert!(bindings.authorizes(scope));
     let gone = ControlResult {
         version: 3,
         outcome: Some(Outcome::Gone(denied)),
@@ -559,12 +576,7 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
     assert!(bindings.live(resource).is_none());
     assert!(bindings.primary(&event).is_none());
     assert!(bindings.feedback(&report).is_none());
-    assert_eq!(bindings.push_record_event(at, &event).unwrap(), None);
-    assert_eq!(bindings.record_deadline(resource), None);
-    assert!(matches!(
-        bindings.poll_record_receive(resource, at),
-        Err(Error::NotLive)
-    ));
+    assert!(!bindings.authorizes(scope));
     bindings
         .apply(reconcile(&bindings, &agent, &mut control))
         .unwrap();

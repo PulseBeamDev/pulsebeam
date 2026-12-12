@@ -15,8 +15,8 @@ use pulsebeam_agent_core::{
 };
 use pulsebeam_agent_lite::{
     ClientAttempt, ConnectionEntropy,
-    bindings::{AdapterConfig, Bindings, MediaScope, RtpPayload, WriteError},
-    byte_record, jitter,
+    bindings::{Bindings, MediaScope, RtpPayload, WriteError},
+    jitter, message,
     pump::{CloseReason, Event, Output},
     udp,
 };
@@ -144,7 +144,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     }
     let result = tx.await_result(camera.resource, 2).await?;
     ensure!(matches!(result.outcome, Some(Outcome::Retired(_))));
-    verify_byte_record(&mut tx, &mut rx, byte_source.resource, byte_sink.resource)
+    verify_byte_record(&mut tx, &mut rx, byte_source.scope, &byte_sink)
         .await
         .context("qualify the installed Lite byte route")?;
 
@@ -857,26 +857,6 @@ impl Peer {
         let BindingChange::Prepare(preparation) = &change else {
             anyhow::bail!("expected cold preparation: {change:?}");
         };
-        use pulsebeam_agent_core::LiteResource;
-        let config = match preparation.target() {
-            LiteResource::DataPublication(_) => {
-                Some(AdapterConfig::ByteSender(byte_record::SendConfig {
-                    first_sequence: 1,
-                    max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
-                }))
-            }
-            LiteResource::DataSubscription(_) => {
-                Some(AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
-                    mode: TopicMode::Lossy,
-                    reorder_delay: Duration::from_millis(60),
-                    reorder_distance: 64,
-                    buffered_packets: 64,
-                    buffered_bytes: 80_000,
-                    assembly_lifetime: Duration::from_secs(2),
-                }))
-            }
-            _ => None,
-        };
         let preparation = preparation.clone();
         let resource = preparation.resource();
         let profile = preparation.profile_id();
@@ -884,13 +864,9 @@ impl Peer {
         self.bindings_mut()?.apply(change)?;
         let at = Instant::now();
         let mut rng = pulsebeam_runtime::rand::os_rng();
-        let prepared = self.bindings_mut()?.prepare_allocated(
-            &preparation,
-            &cname,
-            || Some(rng.next_u32()),
-            at.into(),
-            config,
-        )?;
+        let prepared = self
+            .bindings_mut()?
+            .prepare_allocated(&preparation, &cname, || Some(rng.next_u32()))?;
         ensure!(self.bindings()?.live(resource).is_none());
         let (target, instance) = prepared.into_parts();
         self.control
@@ -1145,8 +1121,13 @@ async fn execute(client: &reqwest::Client, request: &HttpRequest) -> Result<Http
     Ok(reply)
 }
 
-async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64) -> Result<()> {
-    use byte_record::{ReceiveStep, SendStep};
+async fn verify_byte_record(
+    tx: &mut Peer,
+    rx: &mut Peer,
+    source: MediaScope,
+    sink: &Installed,
+) -> Result<()> {
+    use message::{SendStep, Step as ReceiveStep};
 
     let at = Instant::now();
     let bytes: Vec<_> = (0_u32..)
@@ -1154,8 +1135,22 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
         .take(MAX_BYTES)
         .collect();
     let limit = Duration::from_secs(4);
-    tx.bindings_mut()?
-        .enqueue_record(source, bytes.clone(), at.into(), (at + limit).into())?;
+    let origin: std::time::Instant = at.into();
+    let mut sender = message::Sender::default();
+    sender
+        .enqueue(bytes.clone(), Duration::ZERO, limit)
+        .map_err(|e| anyhow!("message admission: {e:?}"))?;
+    let mut receiver = rx
+        .bindings()?
+        .live(sink.resource)
+        .filter(|live| live.scope == sink.scope)
+        .and_then(|live| {
+            live.message_receiver(
+                jitter::Limits::for_rtp(Duration::from_millis(60), 64, 64, 80_000)?,
+                Duration::from_secs(2),
+            )
+        })
+        .context("message subscription is not live")?;
     timeout(limit, async {
         let mut next_fragment = at;
         let mut sent = 0;
@@ -1165,33 +1160,46 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
             // Qualify delivery without filling the live best-effort Fabric lane
             // in one producer burst. The deterministic RTC test covers pressure.
             if now >= next_fragment {
-                match tx.bindings_mut()?.poll_record_send(source, now.into())? {
-                    SendStep::Admitted { .. } => {
+                match tx.bindings_mut()?.sender(source).submit_message(
+                    now.into(),
+                    now.saturating_duration_since(at),
+                    &mut sender,
+                ) {
+                    Ok(SendStep::Admitted { .. }) => {
                         sent += 1;
                         next_fragment = now + Duration::from_millis(8);
                     }
-                    SendStep::Idle | SendStep::Blocked => (),
-                    SendStep::Expired => anyhow::bail!("Lite sender expired the record"),
+                    Ok(SendStep::Idle) | Err(WriteError::WouldBlock) => (),
+                    other => anyhow::bail!("Lite message submission: {other:?}"),
                 }
             }
             tx.drive(now, |_, _, _, _| None::<()>)?;
-            let mut receiver_clock = now.into();
-            if let Some(error) = rx.drive(now, |bindings, at, event, _| {
-                receiver_clock = at;
-                match bindings.push_record_event(at, &event) {
-                    Ok(resource) => {
-                        received += usize::from(resource == Some(sink));
-                        None
-                    }
-                    Err(error) => Some(error),
+            let mut receiver_clock = now.saturating_duration_since(at);
+            if let Some(error) = rx.drive(now, |bindings, clock, event, _| {
+                receiver_clock = clock.saturating_duration_since(origin);
+                let primary = bindings.primary(&event)?;
+                if primary.scope != sink.scope {
+                    return None;
                 }
+                let packet = primary.packet;
+                received += 1;
+                receiver
+                    .push_primary(
+                        receiver_clock,
+                        packet.arrival.saturating_duration_since(origin),
+                        packet.position,
+                        packet.header,
+                        &packet.payload,
+                    )
+                    .err()
             })? {
-                return Err(error.into());
+                anyhow::bail!("Lite message input: {error:?}");
             }
+            ensure!(rx.bindings()?.authorizes(sink.scope));
             loop {
-                match rx
-                    .bindings_mut()?
-                    .poll_record_receive(sink, receiver_clock)?
+                match receiver
+                    .poll(receiver_clock)
+                    .map_err(|_| anyhow!("message clock regressed"))?
                 {
                     ReceiveStep::Pending => break,
                     ReceiveStep::Progress(assembly) => {

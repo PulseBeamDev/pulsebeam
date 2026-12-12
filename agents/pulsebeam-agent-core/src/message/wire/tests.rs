@@ -1,9 +1,8 @@
 use super::*;
 
 fn encode(fragment: Fragment<'_>, capacity: usize) -> (bool, Vec<u8>) {
-    let mut out = vec![0; capacity];
-    let len = fragment.write(&mut out).unwrap();
-    out.truncate(len);
+    let out = fragment.encode();
+    assert!(out.len() <= capacity);
     (fragment.marker(), out)
 }
 

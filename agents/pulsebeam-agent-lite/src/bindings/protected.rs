@@ -1,6 +1,9 @@
 use super::*;
 use crate::{NegotiatedProfiles, bindings};
-use pulsebeam_agent_core::message::{MAX_BYTES, Record};
+use pulsebeam_agent_core::{
+    TopicMode,
+    message::{ByteStream, MAX_BYTES, Record, SendStep},
+};
 use pulsebeam_proto::{native_lite::*, state as wire};
 use pulsebeam_rtc::{
     ConnectionEntropy, ConnectionLimits, MID_EXTENSION, NetworkInput, Output, Transmit,
@@ -22,11 +25,6 @@ const CONTROL: UdpRtpControl = UdpRtpControl {
 fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     let at = Instant::now();
     let scope = MediaScope::new(1.try_into().unwrap());
-    let stale_scope = MediaScope::new(2.try_into().unwrap());
-    let lifetime = Lifetime {
-        scope,
-        clock_origin: at,
-    };
     let (mut client, mut edge, profiles) = pair(at);
     let instance = LiteRtpInstance {
         mid: "bytes".into(),
@@ -38,31 +36,42 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     let binding = profiles
         .binding(Direction::ClientToEdge, 4, &instance)
         .unwrap();
-    let mut sender = Sender::new(
-        &binding,
-        lifetime,
-        SendConfig {
-            first_sequence,
-            max_udp_bytes: CAP,
-        },
+    let mut sender = message::Sender::default();
+    let mut next = u64::from(first_sequence);
+    bindings::install(&mut client, Direction::ClientToEdge, binding.clone()).unwrap();
+    let stream = ByteStream::from_payload_budget(
+        instance.primary,
+        binding.codec.payload_type,
+        binding
+            .udp_payload_budget(instance.primary, &[], CAP)
+            .unwrap(),
     )
     .unwrap();
-    bindings::install(&mut client, Direction::ClientToEdge, binding.clone()).unwrap();
-    let receive = ReceiveConfig {
-        mode: TopicMode::Ordered,
-        reorder_delay: Duration::from_millis(60),
-        reorder_distance: 64,
-        buffered_packets: 64,
-        buffered_bytes: 80_000,
-        assembly_lifetime: Duration::from_secs(2),
-    };
+    let mut receiver = message::Receiver::new(
+        stream,
+        TopicMode::Ordered,
+        jitter::Limits::for_rtp(Duration::from_millis(60), 64, 64, 80_000).unwrap(),
+        Duration::from_secs(2),
+    );
     assert!(
         profiles
             .binding(Direction::EdgeToClient, 4, &instance)
             .is_err()
     );
-    let mut receiver = Receiver::new(&binding, lifetime, receive).unwrap();
-    bindings::install(&mut edge, Direction::EdgeToClient, binding).unwrap();
+    bindings::install(&mut edge, Direction::EdgeToClient, binding.clone()).unwrap();
+    let mut submit = |client: &mut RtcConnection, now: Instant, sender: &mut message::Sender| {
+        Sender {
+            rtc: client,
+            installed: Some(SendLeg {
+                rtp: &binding,
+                primary: instance.primary,
+                scope,
+                next: &mut next,
+            }),
+            max_udp_bytes: CAP,
+        }
+        .submit_message(now, now.duration_since(at), sender)
+    };
     let mut now = at;
     let mut connected = 0;
     for _ in 0..100 {
@@ -77,37 +86,29 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     assert_eq!(connected, 2);
 
     let bytes: Vec<_> = (0..=u8::MAX).cycle().take(MAX_BYTES).collect();
-    let sampled_at = now;
-    let expires = now + Duration::from_secs(10);
-    let timestamp = u32::try_from(sampled_at.duration_since(at).as_millis() * 90).unwrap();
+    let sampled_at = now.duration_since(at);
+    let expires = sampled_at + Duration::from_secs(10);
+    let timestamp = u32::try_from(sampled_at.as_millis() * 90).unwrap();
     sender.enqueue(bytes.clone(), sampled_at, expires).unwrap();
     assert!(matches!(
         sender.enqueue(Vec::new(), sampled_at, expires),
-        Err(SendError::Refused(message::SendRefused::Busy))
+        Err(message::SendRefused::Busy)
     ));
     let mut blocked = false;
     let mut originals = 0;
     let mut next_position = u64::from(first_sequence);
-    let mut held = None;
     let mut records = Vec::new();
     let mut queued_second = false;
     for _ in 0..1_000 {
         for _ in 0..4 {
-            match sender.poll_send(&mut client, now).unwrap() {
-                SendStep::Admitted {
-                    end_of_record: false,
-                } => (),
-                SendStep::Admitted {
-                    end_of_record: true,
-                } if !queued_second => {
+            match submit(&mut client, now, &mut sender) {
+                Ok(SendStep::Admitted { marker: false }) => (),
+                Ok(SendStep::Admitted { marker: true }) if !queued_second => {
                     sender.enqueue(vec![7], sampled_at, expires).unwrap();
                     queued_second = true;
                 }
-                SendStep::Admitted {
-                    end_of_record: true,
-                }
-                | SendStep::Idle => break,
-                SendStep::Blocked => {
+                Ok(SendStep::Admitted { marker: true } | SendStep::Idle) => break,
+                Err(WriteError::WouldBlock) => {
                     blocked = true;
                     break;
                 }
@@ -125,27 +126,19 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
             assert_eq!(u64::from(packet.header.sequence), next_position & 0xffff);
             next_position += 1;
             assert_eq!(packet.header.timestamp, timestamp);
-            if held.is_none() {
-                assert!(!receiver.push_event(stale_scope, now, &event).unwrap());
-                let altered = |mid, rid, packet| Event::Rtp { mid, rid, packet };
-                let mut repair = packet.clone();
-                repair.header.ssrc = instance.repair.unwrap();
-                let mut wrong_pt = packet.clone();
-                wrong_pt.header.payload_type = 108;
-                for wrong in [
-                    altered("wrong-mid".into(), None, packet.clone()),
-                    altered(mid.clone(), Some("rid".into()), packet.clone()),
-                    altered(mid.clone(), None, repair),
-                    altered(mid.clone(), None, wrong_pt),
-                ] {
-                    assert!(!receiver.push_event(scope, now, &wrong).unwrap());
-                }
-            }
-            assert!(receiver.push_event(scope, now, &event).unwrap());
-            held = Some(event);
+            assert_eq!(mid.as_ref(), instance.mid);
+            receiver
+                .push_primary(
+                    now.duration_since(at),
+                    packet.arrival.duration_since(at),
+                    packet.position,
+                    packet.header,
+                    &packet.payload,
+                )
+                .unwrap();
         });
         loop {
-            match receiver.poll(now).unwrap() {
+            match receiver.poll(now.duration_since(at)).unwrap() {
                 message::Step::Pending => break,
                 message::Step::Progress(assembly) => {
                     assert!(assembly.gap.is_none());
@@ -180,20 +173,17 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         ]
     );
 
-    sender.enqueue(vec![8], now, now + STEP).unwrap();
+    sender.enqueue(vec![8], now - at, now - at + STEP).unwrap();
     now += STEP;
     assert_eq!(
-        sender.poll_send(&mut client, now).unwrap(),
+        submit(&mut client, now, &mut sender).unwrap(),
         SendStep::Expired
     );
     assert_eq!(sender.deadline(), None);
-
-    sender.enqueue(vec![9], now, expires).unwrap();
+    sender.enqueue(vec![9], now - at, expires).unwrap();
     assert_eq!(
-        sender.poll_send(&mut client, now).unwrap(),
-        SendStep::Admitted {
-            end_of_record: true
-        }
+        submit(&mut client, now, &mut sender).unwrap(),
+        SendStep::Admitted { marker: true }
     );
     let mut pending = None;
     for _ in 0..30 {

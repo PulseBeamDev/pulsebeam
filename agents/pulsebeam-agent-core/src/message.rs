@@ -42,14 +42,11 @@ impl ByteStream {
     }
 }
 
-/// Packetizes one admitted record at a time. The carrier owns pacing and
-/// supplies the first RTP sequence and each record's sampling time/deadline.
+/// One admitted message per publication. The carrier owns pacing, RTP
+/// sequence and identity. Recompute the payload budget before each attempt.
 pub struct Sender {
-    stream: ByteStream,
-    sequence: Option<u64>,
     next_record: Option<u64>,
     record: Option<Outgoing>,
-    scratch: Vec<u8>,
 }
 
 struct Outgoing {
@@ -67,30 +64,30 @@ pub enum SendRefused {
     Exhausted,
 }
 
-/// One primary packet ready for the carrier to write. Its sequence is not
-/// truncated to the 16-bit RTP wire field.
-pub struct SendPacket<'a> {
-    pub sequence: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendStep {
+    Idle,
+    Expired,
+    TooSmall,
+    Admitted { marker: bool },
+}
+
+pub struct SendPacket {
     pub timestamp: u32,
     pub marker: bool,
-    pub payload: &'a [u8],
+    pub payload: Vec<u8>,
+}
+
+impl Default for Sender {
+    fn default() -> Self {
+        Self {
+            next_record: Some(0),
+            record: None,
+        }
+    }
 }
 
 impl Sender {
-    pub fn new(stream: ByteStream, sequence: u16) -> Self {
-        Self::new_extended(stream, u64::from(sequence))
-    }
-
-    pub fn new_extended(stream: ByteStream, sequence: u64) -> Self {
-        Self {
-            stream,
-            sequence: Some(sequence),
-            next_record: Some(0),
-            record: None,
-            scratch: vec![0; stream.payload_budget()],
-        }
-    }
-
     pub fn enqueue(
         &mut self,
         bytes: Vec<u8>,
@@ -105,13 +102,6 @@ impl Sender {
             return Err(SendRefused::Busy);
         }
         let id = self.next_record.ok_or(SendRefused::Exhausted)?;
-        let sequence = self.sequence.ok_or(SendRefused::Exhausted)?;
-        let fragment_bytes = self.stream.payload_budget().saturating_sub(HEADER_BYTES);
-        let additional = bytes.len().div_ceil(fragment_bytes).saturating_sub(1);
-        let additional = u64::try_from(additional).map_err(|_| SendRefused::Exhausted)?;
-        sequence
-            .checked_add(additional)
-            .ok_or(SendRefused::Exhausted)?;
         self.next_record = id.checked_add(1);
         // 90 kHz RTP sampling time, modulo the wire timestamp space.
         let ticks = sampled_at.as_nanos().saturating_mul(9) / 100_000;
@@ -126,50 +116,73 @@ impl Sender {
         Ok(())
     }
 
-    /// Bare RTP projection for the browser carrier.
-    pub fn next_packet(&mut self, now: Duration) -> Option<Vec<u8>> {
-        let wire = self.stream.0;
-        let output = self.next_payload(now)?;
-        let sequence = u16::try_from(output.sequence & u64::from(u16::MAX)).ok()?;
-        let mut packet = Vec::with_capacity(wire.wire_budget());
-        wire.write(
-            sequence,
-            output.timestamp,
-            output.marker,
-            output.payload,
-            &mut packet,
-        )
-        .then_some(packet)
+    /// Attempt one fragment. Only local acceptance advances the cursor.
+    /// A refusal leaves the entire unsent suffix in place, not a second packet queue.
+    pub fn try_send<E>(
+        &mut self,
+        now: Duration,
+        budget: usize,
+        submit: impl FnOnce(SendPacket) -> Result<(), E>,
+    ) -> Result<SendStep, E> {
+        self.try_fragment(now, budget, |timestamp, fragment| {
+            submit(SendPacket {
+                timestamp,
+                marker: fragment.marker(),
+                payload: fragment.encode(),
+            })
+        })
     }
 
-    /// Consume one paced fragment without serializing an RTP header. The
-    /// payload is borrowed from sender scratch until the next mutable call.
-    pub fn next_payload(&mut self, now: Duration) -> Option<SendPacket<'_>> {
-        self.expire(now);
-        let sequence = self.sequence?;
-        let record = self.record.as_mut()?;
-        let fragment = Fragment::at(
-            record.id,
-            &record.bytes,
-            record.offset,
-            self.stream.payload_budget(),
-        )?;
-        let len = fragment.write(&mut self.scratch)?;
-        let payload = self.scratch.get(..len)?;
-        let timestamp = record.timestamp;
+    fn try_fragment<E>(
+        &mut self,
+        now: Duration,
+        budget: usize,
+        submit: impl FnOnce(u32, &Fragment<'_>) -> Result<(), E>,
+    ) -> Result<SendStep, E> {
+        let Some(record) = self.record.as_mut() else {
+            return Ok(SendStep::Idle);
+        };
+        if now >= record.expires {
+            self.discard();
+            return Ok(SendStep::Expired);
+        }
+        let Some(fragment) = Fragment::at(record.id, &record.bytes, record.offset, budget) else {
+            return Ok(SendStep::TooSmall);
+        };
         let marker = fragment.marker();
-        self.sequence = sequence.checked_add(1);
+        submit(record.timestamp, &fragment)?;
         if marker {
             self.record = None;
         } else {
             record.offset = fragment.end();
         }
-        Some(SendPacket {
-            sequence,
-            timestamp,
-            marker,
-            payload,
-        })
+        Ok(SendStep::Admitted { marker })
+    }
+
+    pub(crate) fn next_packet(
+        &mut self,
+        now: Duration,
+        stream: ByteStream,
+        sequence: &mut u16,
+    ) -> Option<Vec<u8>> {
+        let mut packet = Vec::new();
+        let sent = self
+            .try_fragment(now, stream.payload_budget(), |timestamp, fragment| {
+                packet.reserve(stream.0.wire_budget());
+                stream
+                    .0
+                    .write(*sequence, timestamp, fragment.marker(), &[], &mut packet)
+                    .then_some(())
+                    .ok_or(())?;
+                fragment.append_to(&mut packet);
+                Ok::<_, ()>(())
+            })
+            .ok()?;
+        if !matches!(sent, SendStep::Admitted { .. }) {
+            return None;
+        }
+        *sequence = sequence.wrapping_add(1);
+        Some(packet)
     }
 
     pub fn deadline(&self) -> Option<Duration> {

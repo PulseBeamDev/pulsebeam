@@ -80,6 +80,7 @@ pub(in crate::agent) fn has_metadata(options: &crate::ffi::DataSendOptions) -> b
 pub(in crate::agent) struct Sender {
     pub(super) channel: Channel,
     sender: message::Sender,
+    sequence: u16,
     pending: Option<OperationId>,
 }
 
@@ -87,7 +88,8 @@ impl Sender {
     pub(super) fn new(channel: Channel) -> Self {
         Self {
             channel,
-            sender: message::Sender::new(channel.stream, 0),
+            sender: message::Sender::default(),
+            sequence: 0,
             pending: None,
         }
     }
@@ -116,7 +118,9 @@ impl Sender {
         if self.pending.is_some() {
             return None;
         }
-        let bytes = self.sender.next_packet(now)?;
+        let bytes = self
+            .sender
+            .next_packet(now, self.channel.stream, &mut self.sequence)?;
         self.pending = Some(operation);
         Some(self.channel.send(operation, bytes))
     }

@@ -34,14 +34,16 @@ impl<'a> Fragment<'a> {
         self.marker
     }
 
-    pub(super) fn write(&self, out: &mut [u8]) -> Option<usize> {
-        let len = HEADER_BYTES.checked_add(self.bytes.len())?;
-        let (header, bytes) = out.get_mut(..len)?.split_at_mut_checked(HEADER_BYTES)?;
-        let (sequence, offset) = header.split_at_mut_checked(size_of::<u64>())?;
-        sequence.copy_from_slice(&self.sequence.to_be_bytes());
-        offset.copy_from_slice(&self.offset.to_be_bytes());
-        bytes.copy_from_slice(self.bytes);
-        Some(len)
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEADER_BYTES.saturating_add(self.bytes.len()));
+        self.append_to(&mut bytes);
+        bytes
+    }
+
+    pub(super) fn append_to(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.sequence.to_be_bytes());
+        bytes.extend_from_slice(&self.offset.to_be_bytes());
+        bytes.extend_from_slice(self.bytes);
     }
 
     pub(super) fn end(&self) -> usize {

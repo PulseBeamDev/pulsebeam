@@ -309,25 +309,11 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
         short.udp_payload_budget(instance.primary, &[], 1_232),
         Some(1_232 - 12 - 4 - 4 - 16 - 2)
     );
-    let lifetime = byte_record::Lifetime {
-        scope: pulsebeam_rtc::MediaScope::new(1.try_into().unwrap()),
-        clock_origin: at,
-    };
-    let config = byte_record::SendConfig {
-        first_sequence: 10,
-        max_udp_bytes: 1_232,
-    };
-    assert!(matches!(
-        byte_record::Sender::new(
-            &binding,
-            lifetime,
-            byte_record::SendConfig {
-                max_udp_bytes: 40,
-                ..config
-            },
-        ),
-        Err(byte_record::InstallError::Budget)
-    ));
+    assert!(
+        binding
+            .udp_payload_budget(instance.primary, &[], 40)
+            .is_none()
+    );
     bindings::install(&mut rtc, Direction::ClientToEdge, binding.clone()).unwrap();
     let duplicate = profiles
         .binding(
