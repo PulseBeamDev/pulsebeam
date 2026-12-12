@@ -13,6 +13,12 @@ use crate::{
 };
 
 mod retirement;
+
+pub(super) struct MediaReservation {
+    queue: Option<VecDeque<QueuedMedia>>,
+    workspace: Option<Vec<u8>>,
+    retirement: RetirementReservation,
+}
 pub(super) use retirement::{RetirementReservation, retirement_bytes};
 
 pub(super) const RETIREMENT_BYTES: usize = size_of::<RetiringSender>();
@@ -257,71 +263,64 @@ impl MediaEgress {
         }
     }
 
-    pub(super) fn reserve_media(
-        &mut self,
+    pub(super) fn prepare_media(
+        &self,
         key: u64,
         packet_count: usize,
         extension_bytes: usize,
         packet_bytes: usize,
-    ) -> bool {
-        let Some(sender) = self.senders.get(&key) else {
-            return false;
-        };
-        let Some(slots) = self
+    ) -> Option<MediaReservation> {
+        let sender = self.senders.get(&key)?;
+        let slots = self
             .retirement_slots
-            .checked_add(usize::from(!sender.retirement_reserved))
-        else {
-            return false;
-        };
-        let Some(mut total) = self
+            .checked_add(usize::from(!sender.retirement_reserved))?;
+        let mut total = self
             .runtime_bytes
             .checked_add(extension_bytes)
-            .filter(|bytes| *bytes <= self.max_runtime_bytes)
-        else {
-            return false;
-        };
+            .filter(|bytes| *bytes <= self.max_runtime_bytes)?;
         let mut queue = None;
-        let Some(required) = sender.queue.len().checked_add(packet_count) else {
-            return false;
-        };
+        let required = sender.queue.len().checked_add(packet_count)?;
         if required > sender.queue.capacity() {
             let capacity = sender.queue.capacity().saturating_mul(2).max(required);
             let old = queue_bytes(&sender.queue);
-            let Some(minimum) = capacity
+            let minimum = capacity
                 .checked_mul(size_of::<QueuedMedia>())
-                .and_then(|bytes| bytes.checked_sub(old))
-            else {
-                return false;
-            };
+                .and_then(|bytes| bytes.checked_sub(old))?;
             if total
                 .checked_add(minimum)
                 .is_none_or(|bytes| bytes > self.max_runtime_bytes)
             {
-                return false;
+                return None;
             }
             let mut expanded = VecDeque::new();
-            if expanded.try_reserve_exact(capacity).is_err() {
-                return false;
-            }
-            let Some(projected) = queue_bytes(&expanded)
+            expanded.try_reserve_exact(capacity).ok()?;
+            let projected = queue_bytes(&expanded)
                 .checked_sub(old)
                 .and_then(|growth| total.checked_add(growth))
-                .filter(|bytes| *bytes <= self.max_runtime_bytes)
-            else {
-                return false;
-            };
+                .filter(|bytes| *bytes <= self.max_runtime_bytes)?;
             queue = Some(expanded);
             total = projected;
         }
-        let Some((workspace, total)) = self.prepare_workspace(packet_bytes, total) else {
-            return false;
-        };
-        let Some(retirement) = self.prepare_retirement(slots, total) else {
-            return false;
-        };
-        let Some(sender) = self.senders.get_mut(&key) else {
-            return false;
-        };
+        let (workspace, total) = self.prepare_workspace(packet_bytes, total)?;
+        let retirement = self.prepare_retirement(slots, total)?;
+        Some(MediaReservation {
+            queue,
+            workspace,
+            retirement,
+        })
+    }
+
+    pub(super) fn commit_reservation(&mut self, key: u64, reservation: MediaReservation) {
+        let MediaReservation {
+            queue,
+            workspace,
+            retirement,
+        } = reservation;
+        #[allow(
+            clippy::expect_used,
+            reason = "the sender is reserved and committed in one call"
+        )]
+        let sender = self.senders.get_mut(&key).expect("reserved sender");
         if let Some(buffer) = workspace {
             self.original_workspace = buffer;
         }
@@ -331,7 +330,6 @@ impl MediaEgress {
         }
         sender.retirement_reserved = true;
         self.commit_retirement(retirement);
-        true
     }
 
     pub(super) fn reserve_repair_request(&mut self, key: u64) -> bool {

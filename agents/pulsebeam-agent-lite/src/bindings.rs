@@ -23,8 +23,8 @@ use pulsebeam_proto::{
     },
 };
 use pulsebeam_rtc::{
-    BoundedRtp, Event, MediaScope, RejectedRtp, RtcConnection, RtpBinding, RtpConfigurationError,
-    RtpConfigurationPatch, RtpPacket, RtpWrite, UdpRtpControlStream, WriteError,
+    BoundedRtp, Event, RtcConnection, RtpBinding, RtpConfigurationError, RtpConfigurationPatch,
+    RtpPacket, UdpRtpControlStream,
 };
 use thiserror::Error;
 
@@ -43,8 +43,6 @@ pub enum AdapterConfig {
     ByteSender(byte_record::SendConfig),
     /// The negotiated receive mode comes from the preparation, not the limits.
     ByteReceiver(byte_record::ReceiveConfig),
-    /// The host supplies encoded packets; RTC paces and protects them.
-    MediaSender,
     /// Order exact primary packets before the host's codec leaf sees them.
     MediaReceiver(MediaReceiveConfig),
 }
@@ -101,6 +99,8 @@ pub enum Error {
     Install(#[from] byte_record::InstallError),
     #[error(transparent)]
     Rtc(#[from] RtpConfigurationError),
+    #[error("RTP instance collides with an issued identity or live MID")]
+    Collision,
     #[error("not a live binding for this operation")]
     NotLive,
     #[error(transparent)]
@@ -137,8 +137,107 @@ struct Admission {
 enum Adapter {
     ByteSender(byte_record::Sender),
     ByteReceiver(byte_record::Receiver),
-    MediaSender,
+    RawSender { next: u64 },
+    RawReceiver,
     MediaReceiver(Box<jitter::Buffer<MediaScope, RtpPacket, Instant>>),
+}
+
+pub use pulsebeam_rtc::{MediaScope, RejectedRtp, RtpExtension, RtpPayload, WriteError};
+
+fn resource_id(scope: MediaScope) -> Option<u64> {
+    u64::try_from(scope.owner().get() & u128::from(u64::MAX)).ok()
+}
+
+pub struct Sender<'a> {
+    rtc: &'a mut RtcConnection,
+    installed: Option<&'a mut Installed>,
+    max_udp_bytes: usize,
+}
+
+impl<'a> Sender<'a> {
+    /// Apply a smaller known path limit to both primary and repair.
+    pub fn with_udp_limit(mut self, bytes: usize) -> Self {
+        self.max_udp_bytes = self.max_udp_bytes.min(bytes);
+        self
+    }
+
+    pub fn payload_budget(&self, extensions: &[RtpExtension]) -> Option<usize> {
+        let installed = self.installed.as_deref()?;
+        installed
+            .rtp
+            .udp_payload_budget(installed.instance.primary, extensions, self.max_udp_bytes)
+    }
+
+    /// Wake the shared pump on this deadline or on new input.
+    pub fn deadline(&self, at: Instant) -> Option<Instant> {
+        self.installed.as_ref()?;
+        self.rtc.rtp_send_deadline(at)
+    }
+
+    /// Reserve this exact packet. WouldBlock leaves packet and index unspent.
+    pub fn ready(
+        self,
+        at: Instant,
+        packet: RtpPayload,
+    ) -> Result<Ready<'a>, RejectedRtp<RtpPayload>> {
+        let Some(Installed {
+            instance,
+            scope,
+            adapter: Adapter::RawSender { next },
+            live: Some(_),
+            ..
+        }) = self.installed
+        else {
+            return Err(RejectedRtp {
+                reason: WriteError::InvalidState,
+                packet,
+            });
+        };
+        let prepared = self
+            .rtc
+            .prepare_rtp_bounded(
+                at,
+                &instance.mid,
+                Some(instance.primary),
+                packet.positioned(*next),
+                BoundedRtp {
+                    max_wire_bytes: self.max_udp_bytes,
+                    max_primary_wire_bytes: None,
+                    clock: None,
+                    scope: Some(*scope),
+                    replace_queued: false,
+                },
+            )
+            .map_err(|err| RejectedRtp {
+                reason: err.reason,
+                packet: err.packet.into(),
+            })?;
+        Ok(Ready { prepared, next })
+    }
+
+    pub fn submit(self, at: Instant, packet: RtpPayload) -> Result<(), RejectedRtp<RtpPayload>> {
+        self.ready(at, packet).map(Ready::submit)
+    }
+}
+
+/// Exclusive until submission or cancellation. No local authority or path
+/// change can interleave. The pump checks authority again at actual handoff.
+#[must_use]
+pub struct Ready<'a> {
+    prepared: pulsebeam_rtc::PreparedRtp<'a>,
+    next: &'a mut u64,
+}
+
+impl Ready<'_> {
+    pub fn cancel(self) -> RtpPayload {
+        self.prepared.cancel().into()
+    }
+
+    /// Local admission only. RTC rejects indices outside the 48-bit SRTP space.
+    pub fn submit(self) {
+        self.prepared.submit();
+        *self.next = self.next.saturating_add(1);
+    }
 }
 
 impl Bindings {
@@ -288,8 +387,9 @@ impl Bindings {
         }
     }
 
-    /// Install the caller's fresh instance, including its caller-selected
-    /// sequence and clock where applicable. Report the returned facts to
+    /// Install a raw binding with no adapter, or compose an optional stage.
+    /// The entropy source supplies fresh SSRCs and the initial send position.
+    /// Report the returned facts to
     /// LiteControl with `binding_prepared`. If it rejects the completion,
     /// retire this resource locally before driving the connection again.
     /// Allocate on the actual RTC registry, including identities of retired
@@ -298,9 +398,9 @@ impl Bindings {
         &mut self,
         preparation: &Preparation,
         cname: &str,
-        mut next_ssrc: impl FnMut() -> Option<u32>,
+        mut entropy: impl FnMut() -> Option<u32>,
         clock_origin: Instant,
-        config: AdapterConfig,
+        config: Option<AdapterConfig>,
     ) -> Result<Prepared, Error> {
         let generation = preparation.generation();
         let resource = preparation.resource();
@@ -317,7 +417,7 @@ impl Bindings {
             .ok_or(InvalidProfile)?;
         let mut fresh = |exclude| {
             for _ in 0..16 {
-                let ssrc = next_ssrc().ok_or(Error::Ssrc)?;
+                let ssrc = entropy().ok_or(Error::Ssrc)?;
                 if ssrc != 0 && ssrc != exclude && !self.session.rtc.rtp_ssrc_reserved(ssrc) {
                     return Ok(ssrc);
                 }
@@ -336,7 +436,20 @@ impl Bindings {
             repair,
             cname: cname.into(),
         };
-        self.prepare(generation, resource, instance, clock_origin, config)
+        let initial = if config.is_none() && preparation.direction() == Direction::ClientToEdge {
+            let [a, b, ..] = entropy().ok_or(Error::Ssrc)?.to_be_bytes();
+            u16::from_be_bytes([a, b]) & 0x7fff
+        } else {
+            0
+        };
+        self.prepare(
+            generation,
+            resource,
+            instance,
+            clock_origin,
+            initial,
+            config,
+        )
     }
 
     pub fn prepare(
@@ -345,7 +458,8 @@ impl Bindings {
         resource: u64,
         instance: LiteRtpInstance,
         clock_origin: Instant,
-        config: AdapterConfig,
+        initial: u16,
+        config: Option<AdapterConfig>,
     ) -> Result<Prepared, Error> {
         self.check_generation(generation)?;
         let Some(Slot::Pending(preparation)) = self.slots.get(&resource) else {
@@ -375,45 +489,34 @@ impl Bindings {
         let rtc = &mut self.session.rtc;
         let adapter = match (config, &profile.format, direction) {
             (
-                AdapterConfig::ByteSender(config),
+                Some(AdapterConfig::ByteSender(config)),
                 PayloadFormat::ByteRecord { .. },
                 Direction::ClientToEdge,
-            ) => Adapter::ByteSender(
-                profiles
-                    .install_byte_record_sender(rtc, profile_id, &instance, lifetime, config)?,
-            ),
+            ) => Adapter::ByteSender(byte_record::Sender::new(&rtp, lifetime, config)?),
             (
-                AdapterConfig::ByteReceiver(mut config),
+                Some(AdapterConfig::ByteReceiver(mut config)),
                 PayloadFormat::ByteRecord { .. },
                 Direction::EdgeToClient,
             ) => {
                 config.mode = preparation.receive_mode().ok_or(InvalidProfile)?;
-                Adapter::ByteReceiver(
-                    profiles.install_byte_record_receiver(
-                        rtc, profile_id, &instance, lifetime, config,
-                    )?,
-                )
+                Adapter::ByteReceiver(byte_record::Receiver::new(&rtp, lifetime, config)?)
             }
-            (AdapterConfig::MediaSender, PayloadFormat::Media { .. }, Direction::ClientToEdge) => {
-                install_media(rtc, direction, &instance, &rtp)?;
-                Adapter::MediaSender
-            }
+            (None, PayloadFormat::Media { .. }, Direction::ClientToEdge) => Adapter::RawSender {
+                next: initial.into(),
+            },
+            (None, PayloadFormat::Media { .. }, Direction::EdgeToClient) => Adapter::RawReceiver,
             (
-                AdapterConfig::MediaReceiver(config),
+                Some(AdapterConfig::MediaReceiver(config)),
                 PayloadFormat::Media { .. },
                 Direction::EdgeToClient,
-            ) => {
-                install_media(rtc, direction, &instance, &rtp)?;
-                Adapter::MediaReceiver(Box::new(jitter::Buffer::new(scope, config.0)))
-            }
+            ) => Adapter::MediaReceiver(Box::new(jitter::Buffer::new(scope, config.0))),
             _ => return Err(InvalidProfile.into()),
         };
-        if let Err(error) = rtc.set_rtp_encoding_active(instance.primary, false) {
-            // No transport work has happened since install. A failed pause is
-            // not a successful preparation, even if cleanup also fails.
-            retire_adapter(rtc, instance.primary, adapter)?;
-            return Err(error.into());
+        let mut paused = rtp.clone();
+        for encoding in &mut paused.encodings {
+            encoding.active = false;
         }
+        install(rtc, direction, paused)?;
         let prepared = Prepared {
             preparation: preparation.clone(),
             instance: instance.clone(),
@@ -585,7 +688,7 @@ impl Bindings {
         match &installed.adapter {
             Adapter::ByteSender(sender) => sender.deadline(),
             Adapter::ByteReceiver(receiver) => receiver.deadline(),
-            Adapter::MediaSender | Adapter::MediaReceiver(_) => None,
+            Adapter::RawSender { .. } | Adapter::RawReceiver | Adapter::MediaReceiver(_) => None,
         }
     }
 
@@ -657,41 +760,25 @@ impl Bindings {
         }
     }
 
-    /// Admit one packet against the managed UDP ceiling or a smaller host budget.
-    /// Rejection returns the original packet, including before RTC admission.
-    pub fn write_media(
-        &mut self,
-        resource: u64,
-        at: Instant,
-        packet: RtpWrite,
-        policy: BoundedRtp,
-    ) -> Result<(), RejectedRtp> {
-        let installed = match self.slots.get(&resource) {
-            Some(Slot::Installed(installed))
-                if installed.live.is_some()
-                    && matches!(installed.adapter, Adapter::MediaSender)
-                    && installed.preparation.direction() == Direction::ClientToEdge =>
-            {
-                installed
-            }
-            _ => {
-                return Err(RejectedRtp {
-                    reason: WriteError::InvalidState,
-                    packet,
-                });
-            }
-        };
-        self.session.rtc.write_rtp_bounded(
-            at,
-            &installed.instance.mid,
-            Some(installed.instance.primary),
-            packet,
-            BoundedRtp {
-                max_wire_bytes: policy.max_wire_bytes.min(MAX_UDP_PAYLOAD_BYTES.into()),
-                scope: Some(installed.scope),
-                ..policy
-            },
-        )
+    /// A stale view returns the caller's packet, even across resource or SSRC reuse.
+    pub fn sender(&mut self, scope: MediaScope) -> Sender<'_> {
+        let installed = resource_id(scope)
+            .and_then(|resource| self.slots.get_mut(&resource))
+            .and_then(|slot| match slot {
+                Slot::Installed(installed)
+                    if installed.scope == scope
+                        && installed.live.is_some()
+                        && matches!(installed.adapter, Adapter::RawSender { .. }) =>
+                {
+                    Some(installed.as_mut())
+                }
+                _ => None,
+            });
+        Sender {
+            rtc: &mut self.session.rtc,
+            installed,
+            max_udp_bytes: MAX_UDP_PAYLOAD_BYTES.into(),
+        }
     }
 
     /// Check immediately before handoff, including for a held RTC output.
@@ -722,11 +809,7 @@ impl Bindings {
         let mut failure = None;
         for (_, slot) in std::mem::take(&mut self.slots) {
             if let Slot::Installed(installed) = slot
-                && let Err(error) = retire_adapter(
-                    &mut self.session.rtc,
-                    installed.instance.primary,
-                    installed.adapter,
-                )
+                && let Err(error) = retire(&mut self.session.rtc, installed.instance.primary)
             {
                 failure.get_or_insert(error);
             }
@@ -744,11 +827,7 @@ impl Bindings {
     fn retire(&mut self, resource: u64) -> Result<(), Error> {
         if let Some(Slot::Installed(installed)) = self.slots.remove(&resource) {
             self.inbound.remove(&installed.instance.primary);
-            retire_adapter(
-                &mut self.session.rtc,
-                installed.instance.primary,
-                installed.adapter,
-            )?;
+            retire(&mut self.session.rtc, installed.instance.primary)?;
         }
         Ok(())
     }
@@ -780,21 +859,22 @@ impl Slot {
 }
 
 fn authorizes(slots: &BTreeMap<u64, Slot>, scope: MediaScope) -> bool {
-    let resource = u64::try_from(scope.owner().get() & u128::from(u64::MAX)).ok();
-    resource
+    resource_id(scope)
         .and_then(|id| slots.get(&id))
         .and_then(Slot::live)
         .is_some_and(|live| live.scope == scope)
 }
 
-fn install_media(
+pub(crate) fn install(
     rtc: &mut RtcConnection,
     direction: Direction,
-    instance: &LiteRtpInstance,
-    rtp: &RtpBinding,
+    rtp: RtpBinding,
 ) -> Result<(), Error> {
-    if std::iter::once(instance.primary)
-        .chain(instance.repair)
+    // An addressed RTC patch would otherwise replace the entire direction/MID group.
+    if rtp
+        .encodings
+        .iter()
+        .flat_map(|encoding| std::iter::once(encoding.primary).chain(encoding.repair))
         .any(|ssrc| rtc.rtp_ssrc_reserved(ssrc))
         || rtc.rtp_configuration().is_some_and(|config| {
             match direction {
@@ -802,32 +882,24 @@ fn install_media(
                 Direction::EdgeToClient => config.inbound,
             }
             .iter()
-            .any(|binding| binding.mid == instance.mid)
+            .any(|binding| binding.mid == rtp.mid)
         })
     {
-        return Err(byte_record::InstallError::Collision.into());
+        return Err(Error::Collision);
     }
     let mut patch = RtpConfigurationPatch::default();
     match direction {
-        Direction::ClientToEdge => patch.outbound.push(rtp.clone()),
-        Direction::EdgeToClient => patch.inbound.push(rtp.clone()),
+        Direction::ClientToEdge => patch.outbound.push(rtp),
+        Direction::EdgeToClient => patch.inbound.push(rtp),
     }
     Ok(rtc.update_rtp(patch)?)
 }
 
-fn retire_adapter(
-    rtc: &mut RtcConnection,
-    primary: u32,
-    adapter: Adapter,
-) -> Result<(), RtpConfigurationError> {
-    match adapter {
-        Adapter::ByteSender(mut sender) => sender.retire(rtc),
-        Adapter::ByteReceiver(mut receiver) => receiver.retire(rtc),
-        Adapter::MediaSender | Adapter::MediaReceiver(_) => rtc.update_rtp(RtpConfigurationPatch {
-            remove_encodings: [primary].into(),
-            ..Default::default()
-        }),
-    }
+pub(crate) fn retire(rtc: &mut RtcConnection, primary: u32) -> Result<(), RtpConfigurationError> {
+    rtc.update_rtp(RtpConfigurationPatch {
+        remove_encodings: [primary].into(),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

@@ -185,6 +185,36 @@ struct MediaCost {
     workspace: usize,
 }
 
+/// Exclusive, uncommitted local admission. Cancellation consumes no sequence,
+/// queue capacity or offered traffic, and cannot displace an incumbent.
+#[must_use]
+pub struct PreparedRtp<'a> {
+    egress: &'a mut MediaEgress,
+    at: Instant,
+    index: u64,
+    packet: RtpWrite,
+    policy: crate::BoundedRtp,
+    layout: MediaLayout,
+    transport: usize,
+    reservation: runtime::MediaReservation,
+}
+
+impl PreparedRtp<'_> {
+    pub fn cancel(self) -> RtpWrite {
+        self.packet
+    }
+
+    pub fn submit(self) {
+        self.egress.commit_media(
+            self.at,
+            self.index,
+            self.reservation,
+            self.policy.replace_queued,
+            std::iter::once((self.packet, self.policy, self.layout, self.transport)),
+        );
+    }
+}
+
 struct QueuedMedia {
     enqueued_at: Duration,
     media: RtpWrite,
@@ -537,7 +567,8 @@ impl MediaEgress {
         )
     }
 
-    pub(crate) fn admit_with_policy(
+    #[cfg(test)]
+    fn admit_with_policy(
         &mut self,
         at: Instant,
         mid: &str,
@@ -546,24 +577,39 @@ impl MediaEgress {
         policy: crate::BoundedRtp,
         media_layout: MediaLayout,
     ) -> Result<(), (WriteError, RtpWrite)> {
+        self.prepare_with_policy(at, mid, ssrc, media, policy, media_layout)
+            .map(PreparedRtp::submit)
+    }
+
+    pub(crate) fn prepare_with_policy(
+        &mut self,
+        at: Instant,
+        mid: &str,
+        ssrc: Option<u32>,
+        media: RtpWrite,
+        policy: crate::BoundedRtp,
+        layout: MediaLayout,
+    ) -> Result<PreparedRtp<'_>, (WriteError, RtpWrite)> {
         let mut cost = MediaCost::default();
         let result = (|| {
             let index = self.admission_sender(mid, ssrc, policy.replace_queued)?;
-            let transport = self.measure_media(index, &media, media_layout, &mut cost)?;
-            self.fund_media(index, &cost)?;
-            Ok((index, transport))
+            let transport = self.measure_media(index, &media, layout, &mut cost)?;
+            let reservation = self.fund_media(index, &cost)?;
+            Ok((index, transport, reservation))
         })();
-        let (index, transport) = match result {
-            Ok(admitted) => admitted,
-            Err(error) => return Err((error, media)),
-        };
-        self.commit_media(
-            at,
-            index,
-            policy.replace_queued,
-            std::iter::once((media, policy, media_layout, transport)),
-        );
-        Ok(())
+        match result {
+            Ok((index, transport, reservation)) => Ok(PreparedRtp {
+                egress: self,
+                at,
+                index,
+                packet: media,
+                policy,
+                layout,
+                transport,
+                reservation,
+            }),
+            Err(error) => Err((error, media)),
+        }
     }
 
     pub(crate) fn admit_batch(
@@ -583,8 +629,8 @@ impl MediaEgress {
         for (packet, _, layout, transport) in &mut writes {
             *transport = self.measure_media(index, packet, *layout, &mut cost)?;
         }
-        self.fund_media(index, &cost)?;
-        self.commit_media(at, index, replace, writes);
+        let reservation = self.fund_media(index, &cost)?;
+        self.commit_media(at, index, reservation, replace, writes);
         Ok(())
     }
 
@@ -637,29 +683,36 @@ impl MediaEgress {
         Ok(transport)
     }
 
-    fn fund_media(&mut self, index: u64, cost: &MediaCost) -> Result<(), WriteError> {
-        self.offered_bytes = self.offered_bytes.saturating_add(cost.payload as u64);
+    fn fund_media(
+        &mut self,
+        index: u64,
+        cost: &MediaCost,
+    ) -> Result<runtime::MediaReservation, WriteError> {
         // Keep the incumbent funded until all newcomer writes fit together.
         if cost.payload
-            > self
+            <= self
                 .max_payload_bytes
                 .saturating_sub(self.queued_payload_bytes)
-            || cost.transport
-                > MAX_PACED_TRANSPORT_BYTES.saturating_sub(self.queued_transport_bytes)
-            || !self.reserve_media(index, cost.packets, cost.extensions, cost.workspace)
+            && cost.transport
+                <= MAX_PACED_TRANSPORT_BYTES.saturating_sub(self.queued_transport_bytes)
+            && let Some(reservation) =
+                self.prepare_media(index, cost.packets, cost.extensions, cost.workspace)
         {
-            return Err(WriteError::WouldBlock);
+            return Ok(reservation);
         }
-        Ok(())
+        self.offered_bytes = self.offered_bytes.saturating_add(cost.payload as u64);
+        Err(WriteError::WouldBlock)
     }
 
     fn commit_media(
         &mut self,
         at: Instant,
         index: u64,
+        reservation: runtime::MediaReservation,
         replace: bool,
         writes: impl IntoIterator<Item = (RtpWrite, crate::BoundedRtp, MediaLayout, usize)>,
     ) {
+        self.commit_reservation(index, reservation);
         if replace {
             while self.pop_head(index).is_some() {}
         }
@@ -671,6 +724,7 @@ impl MediaEgress {
         let state = self.senders.get_mut(&index).expect("reserved sender");
         for (media, policy, layout, transport_estimate) in writes {
             let payload_bytes = media.payload.len();
+            self.offered_bytes = self.offered_bytes.saturating_add(payload_bytes as u64);
             self.queued_payload_bytes += payload_bytes;
             self.queued_transport_bytes += transport_estimate;
             self.queued_packets += 1;

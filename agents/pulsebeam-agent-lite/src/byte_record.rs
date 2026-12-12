@@ -10,24 +10,18 @@ use pulsebeam_core::{
     fabric::{MAX_UDP_PAYLOAD_BYTES, MAX_WAN_RTP_BYTES},
     rtp_wire::RTP_HEADER_BYTES,
 };
-use pulsebeam_proto::{
-    native_lite::{Direction, ExtensionForm, InvalidProfile, PayloadFormat},
-    state::LiteRtpInstance,
-};
+use pulsebeam_proto::native_lite::InvalidProfile;
 use pulsebeam_rtc::{
-    BoundedRtp, Event, MediaScope, RtcConnection, RtpBinding, RtpConfigurationError,
-    RtpConfigurationPatch, RtpWrite, WriteError,
+    BoundedRtp, Event, MediaScope, RtcConnection, RtpBinding, RtpWrite, WriteError,
 };
 use thiserror::Error;
-
-use crate::NegotiatedProfiles;
 
 const CANONICAL_PAYLOAD_BYTES: usize = MAX_WAN_RTP_BYTES - RTP_HEADER_BYTES;
 
 /// Host-selected authority and monotonic time origin for a single binding.
 /// Use a fresh scope for each lifetime, even across physical connections.
 #[derive(Clone, Copy, Debug)]
-pub struct Lifetime {
+pub(crate) struct Lifetime {
     pub scope: MediaScope,
     pub clock_origin: Instant,
 }
@@ -54,88 +48,39 @@ pub struct ReceiveConfig {
 pub enum InstallError {
     #[error("not an applicable negotiated ByteRecord profile or instance")]
     Profile(#[from] InvalidProfile),
-    #[error("RTP instance collides with an issued identity or live MID")]
-    Collision,
     #[error("protected UDP budget cannot fit a ByteRecord fragment")]
     Budget,
     #[error("invalid receive stage limits")]
     ReceiveLimits,
-    #[error(transparent)]
-    Rtc(#[from] RtpConfigurationError),
 }
 
-impl NegotiatedProfiles {
-    /// Install an outbound client ByteRecord binding after exact control admission.
-    /// Use this handle only with the RTC connection on which it was installed.
-    pub fn install_byte_record_sender(
-        &self,
-        rtc: &mut RtcConnection,
-        profile_id: u32,
-        instance: &LiteRtpInstance,
+impl Sender {
+    pub(crate) fn new(
+        binding: &RtpBinding,
         lifetime: Lifetime,
         config: SendConfig,
-    ) -> Result<Sender, InstallError> {
-        let direction = Direction::ClientToEdge;
-        let binding = byte_binding(self, direction, profile_id, instance)?;
+    ) -> Result<Self, InstallError> {
         let max_udp_bytes = config.max_udp_bytes.min(usize::from(MAX_UDP_PAYLOAD_BYTES));
-        let payload_budget = binding
-            .udp_payload_budget(instance.primary, &[], max_udp_bytes)
+        let key = BindingKey::new(binding, lifetime)?;
+        let budget = binding
+            .udp_payload_budget(key.primary, &[], max_udp_bytes)
             .ok_or(InstallError::Budget)?;
-        let key = BindingKey::new(&binding, lifetime)?;
-        let shared = rtp_data::Sender::new(key.stream(payload_budget)?, config.first_sequence);
-        key.install(rtc, direction, binding)?;
-        Ok(Sender {
+        let shared = rtp_data::Sender::new(key.stream(budget)?, config.first_sequence);
+        Ok(Self {
             key,
             max_udp_bytes,
-            stage: Some(SendStage {
+            stage: SendStage {
                 shared,
                 pending: None,
                 expires: None,
-            }),
+            },
         })
     }
-
-    /// Install an inbound client ByteRecord binding after exact control admission.
-    /// Only feed events routed from this same connection and resource lifetime.
-    pub fn install_byte_record_receiver(
-        &self,
-        rtc: &mut RtcConnection,
-        profile_id: u32,
-        instance: &LiteRtpInstance,
-        lifetime: Lifetime,
-        config: ReceiveConfig,
-    ) -> Result<Receiver, InstallError> {
-        let direction = Direction::EdgeToClient;
-        let binding = byte_binding(self, direction, profile_id, instance)?;
-        Receiver::install(rtc, direction, binding, lifetime, config)
-    }
-}
-
-fn byte_binding(
-    profiles: &NegotiatedProfiles,
-    direction: Direction,
-    profile_id: u32,
-    instance: &LiteRtpInstance,
-) -> Result<RtpBinding, InvalidProfile> {
-    let profile = profiles
-        .table()
-        .get(profile_id, direction)
-        .ok_or(InvalidProfile)?;
-    if !matches!(profile.format, PayloadFormat::ByteRecord { .. }) {
-        return Err(InvalidProfile);
-    }
-    let binding = profiles.binding(direction, profile_id, instance)?;
-    // A fixed one-byte MID has to fit its RFC 8285 element before installation.
-    if profile.extension_form == ExtensionForm::OneByte && !(1..=16).contains(&binding.mid.len()) {
-        return Err(InvalidProfile);
-    }
-    Ok(binding)
 }
 
 struct BindingKey {
     mid: String,
     primary: u32,
-    repair: Option<u32>,
     payload_type: u8,
     lifetime: Lifetime,
 }
@@ -148,7 +93,6 @@ impl BindingKey {
         Ok(Self {
             mid: binding.mid.clone(),
             primary: encoding.primary,
-            repair: encoding.repair,
             payload_type: binding.codec.payload_type,
             lifetime,
         })
@@ -157,43 +101,6 @@ impl BindingKey {
     fn stream(&self, budget: usize) -> Result<rtp_data::ByteStream, InstallError> {
         rtp_data::ByteStream::from_payload_budget(self.primary, self.payload_type, budget)
             .ok_or(InstallError::Budget)
-    }
-
-    fn install(
-        &self,
-        rtc: &mut RtcConnection,
-        direction: Direction,
-        binding: RtpBinding,
-    ) -> Result<(), InstallError> {
-        if std::iter::once(self.primary)
-            .chain(self.repair)
-            .any(|ssrc| rtc.rtp_ssrc_reserved(ssrc))
-            || rtc.rtp_configuration().is_some_and(|config| {
-                match direction {
-                    Direction::ClientToEdge => config.outbound,
-                    Direction::EdgeToClient => config.inbound,
-                }
-                .iter()
-                .any(|current| current.mid == self.mid)
-            })
-        {
-            // An addressed RTC patch otherwise replaces the entire direction/MID group.
-            return Err(InstallError::Collision);
-        }
-        let mut patch = RtpConfigurationPatch::default();
-        match direction {
-            Direction::ClientToEdge => patch.outbound.push(binding),
-            Direction::EdgeToClient => patch.inbound.push(binding),
-        }
-        rtc.update_rtp(patch)?;
-        Ok(())
-    }
-
-    fn retire(&self, rtc: &mut RtcConnection) -> Result<(), RtpConfigurationError> {
-        rtc.update_rtp(RtpConfigurationPatch {
-            remove_encodings: [self.primary].into(),
-            ..Default::default()
-        })
     }
 }
 
@@ -208,8 +115,6 @@ pub enum SendStep {
 
 #[derive(Debug, Error)]
 pub enum SendError {
-    #[error("binding is retired")]
-    Retired,
     #[error("invalid record sample, expiry or execution time")]
     Time,
     #[error("local packetizer refused the record: {0:?}")]
@@ -218,10 +123,10 @@ pub enum SendError {
     Write(#[from] WriteError),
 }
 
-pub struct Sender {
+pub(crate) struct Sender {
     key: BindingKey,
     max_udp_bytes: usize,
-    stage: Option<SendStage>,
+    stage: SendStage,
 }
 
 struct SendStage {
@@ -239,7 +144,7 @@ impl Sender {
         sampled_at: Instant,
         expires: Instant,
     ) -> Result<(), SendError> {
-        let stage = self.stage.as_mut().ok_or(SendError::Retired)?;
+        let stage = &mut self.stage;
         if stage.expires.is_some() {
             return Err(SendError::Refused(rtp_data::SendRefused::Busy));
         }
@@ -262,7 +167,7 @@ impl Sender {
     /// Deadline for the not-yet-admitted remainder. RTC does not take a
     /// per-record expiry on admitted fragments.
     pub fn deadline(&self) -> Option<Instant> {
-        self.stage.as_ref()?.expires
+        self.stage.expires
     }
 
     /// Attempt one write. After `Blocked`, drive RTC and retry the same packet
@@ -275,7 +180,7 @@ impl Sender {
         rtc: &mut RtcConnection,
         now: Instant,
     ) -> Result<SendStep, SendError> {
-        let stage = self.stage.as_mut().ok_or(SendError::Retired)?;
+        let stage = &mut self.stage;
         let elapsed = now
             .checked_duration_since(self.key.lifetime.clock_origin)
             .ok_or(SendError::Time)?;
@@ -330,13 +235,6 @@ impl Sender {
             }
         }
     }
-
-    /// Immediately fence local use and retire the exact RTC encoding, including
-    /// queued writes and repair. Retry on the same connection if RTC rejects it.
-    pub fn retire(&mut self, rtc: &mut RtcConnection) -> Result<(), RtpConfigurationError> {
-        self.stage = None;
-        self.key.retire(rtc)
-    }
 }
 
 impl SendStage {
@@ -355,24 +253,22 @@ pub enum ReceiveError {
     Refused(rtp_data::Refused),
 }
 
-pub struct Receiver {
+pub(crate) struct Receiver {
     key: BindingKey,
     mode: TopicMode,
-    shared: Option<rtp_data::Receiver>,
+    shared: rtp_data::Receiver,
 }
 
 impl Receiver {
-    fn install(
-        rtc: &mut RtcConnection,
-        direction: Direction,
-        binding: RtpBinding,
+    pub(crate) fn new(
+        binding: &RtpBinding,
         lifetime: Lifetime,
         config: ReceiveConfig,
     ) -> Result<Self, InstallError> {
         // This is a normalized primary, not a source projection. MID and RTX
         // already consumed their own wire budgets, and the server can omit MID
         // on a qualified leg. Only the canonical codec-byte ceiling applies here.
-        let key = BindingKey::new(&binding, lifetime)?;
+        let key = BindingKey::new(binding, lifetime)?;
         let shared = rtp_data::Receiver::new(
             key.stream(CANONICAL_PAYLOAD_BYTES)?,
             config.reorder_delay,
@@ -382,11 +278,10 @@ impl Receiver {
         )
         .ok_or(InstallError::ReceiveLimits)?
         .with_assembly_lifetime(config.assembly_lifetime);
-        key.install(rtc, direction, binding)?;
         Ok(Self {
             key,
             mode: config.mode,
-            shared: Some(shared),
+            shared,
         })
     }
 
@@ -399,9 +294,6 @@ impl Receiver {
         now: Instant,
         event: &Event,
     ) -> Result<bool, ReceiveError> {
-        let Some(shared) = self.shared.as_mut() else {
-            return Ok(false);
-        };
         let Event::Rtp {
             mid,
             rid: None,
@@ -421,7 +313,7 @@ impl Receiver {
         if packet.arrival < origin || packet.arrival > now {
             return Err(ReceiveError::Time);
         }
-        shared
+        self.shared
             .push_primary(
                 now.duration_since(origin),
                 packet.arrival.duration_since(origin),
@@ -437,25 +329,16 @@ impl Receiver {
         self.key
             .lifetime
             .clock_origin
-            .checked_add(self.shared.as_ref()?.deadline()?)
+            .checked_add(self.shared.deadline()?)
     }
 
     /// Poll shared assembly, including at its deadline without new input.
     /// The host maps gaps and completed records to the selected SDK policy.
     pub fn poll(&mut self, now: Instant) -> Result<ReceiveStep, ClockWentBackwards> {
-        let Some(shared) = self.shared.as_mut() else {
-            return Ok(ReceiveStep::Pending);
-        };
-        shared.poll(
+        self.shared.poll(
             now.checked_duration_since(self.key.lifetime.clock_origin)
                 .ok_or(ClockWentBackwards)?,
         )
-    }
-
-    /// Fence held events and discard assembly, then permanently retire the RTC encoding.
-    pub fn retire(&mut self, rtc: &mut RtcConnection) -> Result<(), RtpConfigurationError> {
-        self.shared = None;
-        self.key.retire(rtc)
     }
 }
 

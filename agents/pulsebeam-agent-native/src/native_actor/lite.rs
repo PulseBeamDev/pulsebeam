@@ -413,7 +413,7 @@ impl Executor {
                             carrier.connection.as_str(),
                             || Some(self.entropy.next_u32()),
                             now.into_std(),
-                            config,
+                            Some(config),
                         )
                         .map_err(rtc_error)?
                         .into_parts();

@@ -27,9 +27,9 @@ pub struct ReceiverReport {
 
 #[derive(Debug, Error)]
 #[error("{reason}")]
-pub struct RejectedRtp {
+pub struct RejectedRtp<P = RtpWrite> {
     pub reason: WriteError,
-    pub packet: RtpWrite,
+    pub packet: P,
 }
 
 #[derive(Debug, Error)]

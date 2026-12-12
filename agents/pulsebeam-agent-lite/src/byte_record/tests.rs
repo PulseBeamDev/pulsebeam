@@ -1,10 +1,12 @@
 use super::*;
+use crate::{NegotiatedProfiles, bindings};
 use pulsebeam_agent_core::byte_record::{MAX_BYTES, Record};
 use pulsebeam_proto::{native_lite::*, state as wire};
 use pulsebeam_rtc::{
     ConnectionEntropy, ConnectionLimits, MID_EXTENSION, NetworkInput, Output, Transmit,
     TransmitKind, TransmitTarget, UdpRtpBootstrap, UdpRtpControl, UdpRtpRole,
 };
+use wire::LiteRtpInstance;
 
 const STEP: Duration = Duration::from_millis(10);
 const CAP: usize = 1_200;
@@ -33,18 +35,19 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         cname: "publisher".into(),
     };
     let first_sequence = u16::MAX - 1;
-    let mut sender = profiles
-        .install_byte_record_sender(
-            &mut client,
-            4,
-            &instance,
-            lifetime,
-            SendConfig {
-                first_sequence,
-                max_udp_bytes: CAP,
-            },
-        )
+    let binding = profiles
+        .binding(Direction::ClientToEdge, 4, &instance)
         .unwrap();
+    let mut sender = Sender::new(
+        &binding,
+        lifetime,
+        SendConfig {
+            first_sequence,
+            max_udp_bytes: CAP,
+        },
+    )
+    .unwrap();
+    bindings::install(&mut client, Direction::ClientToEdge, binding.clone()).unwrap();
     let receive = ReceiveConfig {
         mode: TopicMode::Ordered,
         reorder_delay: Duration::from_millis(60),
@@ -53,22 +56,13 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         buffered_bytes: 80_000,
         assembly_lifetime: Duration::from_secs(2),
     };
-    assert!(matches!(
-        profiles.install_byte_record_receiver(&mut edge, 4, &instance, lifetime, receive),
-        Err(InstallError::Profile(_))
-    ));
-    let binding = profiles
-        .binding(Direction::ClientToEdge, 4, &instance)
-        .unwrap();
-    // The peer installs the client-to-edge profile as RTC inbound.
-    let mut receiver = Receiver::install(
-        &mut edge,
-        Direction::EdgeToClient,
-        binding,
-        lifetime,
-        receive,
-    )
-    .unwrap();
+    assert!(
+        profiles
+            .binding(Direction::EdgeToClient, 4, &instance)
+            .is_err()
+    );
+    let mut receiver = Receiver::new(&binding, lifetime, receive).unwrap();
+    bindings::install(&mut edge, Direction::EdgeToClient, binding).unwrap();
     let mut now = at;
     let mut connected = 0;
     for _ in 0..100 {
@@ -217,19 +211,10 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         now += STEP;
     }
     let pending = pending.expect("queued original offered for socket handoff");
-    sender.retire(&mut client).unwrap();
+    bindings::retire(&mut client, instance.primary).unwrap();
     assert!(!client.handoff_pending(pending));
     assert!(!client.resolve_handoff(pending, true));
-    assert!(matches!(
-        sender.poll_send(&mut client, now),
-        Err(SendError::Retired)
-    ));
-    receiver.retire(&mut edge).unwrap();
-    assert!(!receiver.push_event(scope, now, &held.unwrap()).unwrap());
-    assert!(matches!(
-        receiver.poll(now).unwrap(),
-        rtp_data::Step::Pending
-    ));
+    bindings::retire(&mut edge, instance.primary).unwrap();
     assert!(edge.rtp_receive_binding(instance.primary).is_none());
 }
 

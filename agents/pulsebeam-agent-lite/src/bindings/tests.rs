@@ -217,10 +217,10 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
         }],
         subscribers: Vec::new(),
     };
-    let config = AdapterConfig::ByteSender(byte_record::SendConfig {
+    let config = Some(AdapterConfig::ByteSender(byte_record::SendConfig {
         first_sequence: 123,
         max_udp_bytes: 1_200,
-    });
+    }));
     replace_topics(&mut agent, 2, topic.clone());
     let change = reconcile(&bindings, &agent, &mut control);
     let BindingChange::Prepare(target) = &change else {
@@ -229,7 +229,7 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     let id = target.resource();
     bindings.apply(change.clone()).unwrap();
     assert!(matches!(
-        bindings.prepare(GEN - 1, id, instance(401), at, config),
+        bindings.prepare(GEN - 1, id, instance(401), at, 0, config),
         Err(Error::Generation)
     ));
     assert!(!bindings.session().rtc.rtp_ssrc_reserved(401));
@@ -331,7 +331,7 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert!(!bindings.observe_result(GEN, &result, at).unwrap());
     assert!(matches!(bindings.apply(change), Err(Error::Preparation)));
     assert!(matches!(
-        bindings.prepare(GEN, id, instance(501), at, config),
+        bindings.prepare(GEN, id, instance(501), at, 0, config),
         Err(Error::Preparation)
     ));
 
@@ -367,8 +367,8 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert!(replacement > id);
     bindings.apply(next).unwrap();
     assert!(matches!(
-        bindings.prepare(GEN, replacement, actual, at, config),
-        Err(Error::Install(byte_record::InstallError::Collision))
+        bindings.prepare(GEN, replacement, actual, at, 0, config),
+        Err(Error::Collision)
     ));
     assert!(!bindings.observe_result(GEN, &result, at).unwrap());
     assert!(!bindings.authorizes(scope));
@@ -378,7 +378,7 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
         .apply(reconcile(&bindings, &agent, &mut control))
         .unwrap();
     assert!(matches!(
-        bindings.prepare(GEN, replacement, instance(501), at, config),
+        bindings.prepare(GEN, replacement, instance(501), at, 0, config),
         Err(Error::Preparation)
     ));
     assert!(!bindings.session().rtc.rtp_ssrc_reserved(501));
@@ -449,14 +449,15 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
             resource,
             actual.clone(),
             at,
-            AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
+            0,
+            Some(AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
                 mode: TopicMode::Ordered,
                 reorder_delay: Duration::from_millis(50),
                 reorder_distance: 16,
                 buffered_packets: 16,
                 buffered_bytes: 4_096,
                 assembly_lifetime: Duration::from_secs(1),
-            }),
+            })),
         )
         .unwrap();
 

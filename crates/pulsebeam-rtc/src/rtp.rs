@@ -16,6 +16,38 @@ pub struct RtpExtension {
     pub value: Bytes,
 }
 
+/// An application packet before a binding assigns its RTP identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RtpPayload {
+    pub timestamp: u32,
+    pub marker: bool,
+    pub payload: Bytes,
+    pub extensions: Vec<RtpExtension>,
+}
+
+impl RtpPayload {
+    pub fn positioned(self, sequence: u64) -> RtpWrite {
+        RtpWrite {
+            sequence,
+            timestamp: self.timestamp,
+            marker: self.marker,
+            payload: self.payload,
+            extensions: self.extensions,
+        }
+    }
+}
+
+impl From<RtpWrite> for RtpPayload {
+    fn from(write: RtpWrite) -> Self {
+        Self {
+            timestamp: write.timestamp,
+            marker: write.marker,
+            payload: write.payload,
+            extensions: write.extensions,
+        }
+    }
+}
+
 /// A direct primary RTP write. The caller owns sequence and timestamp translation.
 ///
 /// Gaps, wraps and late holes are valid. An accepted original index must never be

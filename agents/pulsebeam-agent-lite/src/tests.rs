@@ -318,10 +318,8 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
         max_udp_bytes: 1_232,
     };
     assert!(matches!(
-        profiles.install_byte_record_sender(
-            &mut rtc,
-            4,
-            &instance,
+        byte_record::Sender::new(
+            &binding,
             lifetime,
             byte_record::SendConfig {
                 max_udp_bytes: 40,
@@ -330,22 +328,21 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
         ),
         Err(byte_record::InstallError::Budget)
     ));
-    let mut sender = profiles
-        .install_byte_record_sender(&mut rtc, 4, &instance, lifetime, config)
-        .unwrap();
-    assert!(matches!(
-        profiles.install_byte_record_sender(
-            &mut rtc,
+    bindings::install(&mut rtc, Direction::ClientToEdge, binding.clone()).unwrap();
+    let duplicate = profiles
+        .binding(
+            Direction::ClientToEdge,
             4,
             &wire::LiteRtpInstance {
                 primary: 501,
                 repair: Some(502),
                 ..instance.clone()
             },
-            lifetime,
-            config,
-        ),
-        Err(byte_record::InstallError::Collision)
+        )
+        .unwrap();
+    assert!(matches!(
+        bindings::install(&mut rtc, Direction::ClientToEdge, duplicate),
+        Err(bindings::Error::Collision)
     ));
     assert_eq!(
         rtc.rtp_configuration()
@@ -355,9 +352,9 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
             .find(|current| current.mid == "bytes"),
         Some(&binding)
     );
-    sender.retire(&mut rtc).unwrap();
+    bindings::retire(&mut rtc, instance.primary).unwrap();
     assert!(matches!(
-        profiles.install_byte_record_sender(&mut rtc, 4, &instance, lifetime, config),
-        Err(byte_record::InstallError::Collision)
+        bindings::install(&mut rtc, Direction::ClientToEdge, binding),
+        Err(bindings::Error::Collision)
     ));
 }

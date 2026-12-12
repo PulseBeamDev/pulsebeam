@@ -16,6 +16,7 @@ mod scheduler;
 mod sctp;
 mod sent_history;
 mod session;
+pub use egress::PreparedRtp;
 pub use rtp_config::*;
 mod time;
 mod transport;
@@ -47,8 +48,8 @@ pub use pulsebeam_core::rtp_wire::{
 pub use pulsebeam_transport::dtls_srtp::init_ice_entropy;
 pub use rtp::{
     AuthenticatedRtp, BoundedRtp, MediaScope, RtpClockAnchor, RtpExtension, RtpExtensionForm,
-    RtpHeader, RtpPacket, RtpReceiveBinding, RtpReceiveCodec, RtpReceiveExtension, RtpWrite,
-    SenderReport, SenderReportTime,
+    RtpHeader, RtpPacket, RtpPayload, RtpReceiveBinding, RtpReceiveCodec, RtpReceiveExtension,
+    RtpWrite, SenderReport, SenderReportTime,
 };
 pub use sctp::{DataChannelInstallation, DataChannelInstallationState};
 pub use session::{

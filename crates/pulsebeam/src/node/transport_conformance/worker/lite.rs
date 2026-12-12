@@ -16,7 +16,10 @@ use pulsebeam_agent_core::{
 };
 use pulsebeam_agent_lite::{
     ClientAttempt,
-    bindings::{AdapterConfig, Bindings, MediaReceiveConfig, MediaReceiveStep},
+    bindings::{
+        AdapterConfig, Bindings, MediaReceiveConfig, MediaReceiveStep, MediaScope, RtpPayload,
+        WriteError,
+    },
     byte_record,
     pump::Output,
     udp,
@@ -28,7 +31,7 @@ use pulsebeam_proto::{
     },
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
-use pulsebeam_rtc::{BoundedRtp, CloseReason, ConnectionEntropy, Event, RtpWrite};
+use pulsebeam_rtc::{CloseReason, ConnectionEntropy, Event};
 use pulsebeam_runtime::{
     rand::RngCore,
     time::{Instant, sleep, timeout},
@@ -71,7 +74,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let mut tx = Peer::join(&http, endpoint, SOURCE, Family::V4, JoinCheck::ReplayPost).await?;
     let mut rx = Peer::join(&http, endpoint, SINK, Family::V6, JoinCheck::Ordinary).await?;
     let voice_source = tx
-        .install("voice", AdapterConfig::MediaSender, true, |desired| {
+        .install("voice", None, true, |desired| {
             desired.publications.push(PublicationIntent {
                 slot: "voice".into(),
                 kind: MediaKind::Audio,
@@ -83,10 +86,10 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let byte_source = tx
         .install(
             "bytes",
-            AdapterConfig::ByteSender(byte_record::SendConfig {
+            Some(AdapterConfig::ByteSender(byte_record::SendConfig {
                 first_sequence: 1,
                 max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
-            }),
+            })),
             false,
             |desired| {
                 desired.topics.publishers.push(TopicPublisher {
@@ -104,7 +107,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let voice_sink = rx
         .install(
             "listen",
-            AdapterConfig::MediaReceiver(voice_receive),
+            Some(AdapterConfig::MediaReceiver(voice_receive)),
             false,
             |desired| {
                 desired.audio.selected.push(TrackSelector {
@@ -118,14 +121,14 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     let byte_sink = rx
         .install(
             "records",
-            AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
+            Some(AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
                 mode: TopicMode::Lossy,
                 reorder_delay: Duration::from_millis(60),
                 reorder_distance: 64,
                 buffered_packets: 64,
                 buffered_bytes: 80_000,
                 assembly_lifetime: Duration::from_secs(2),
-            }),
+            })),
             false,
             |desired| {
                 desired.topics.subscribers.push(TopicSubscriber {
@@ -198,6 +201,8 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         tx.bindings_mut()?.apply(change)?;
     }
 
+    // Leave a full raw packet waiting for the writer at the withdrawal barrier.
+    let blocked = check_raw_admission(tx.bindings_mut()?, voice_source.scope)?;
     for installed in [voice_source, byte_source] {
         let resource = installed.resource;
         let mode = (installed.name == "bytes").then_some(wire::DataDelivery::Lossy.into());
@@ -220,6 +225,14 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         tx.bindings_mut()?
             .apply(changes.into_iter().next().context("missing retirement")?)?;
         ensure!(tx.bindings()?.live(resource).is_none());
+        if mode.is_none() {
+            check_refusal(
+                tx.bindings_mut()?,
+                installed.scope,
+                &blocked,
+                WriteError::InvalidState,
+            )?;
+        }
         let retired = tx.await_result(resource, 2).await?;
         ensure!(
             matches!(retired.outcome, Some(Outcome::Retired(_)))
@@ -304,6 +317,7 @@ async fn verify_owned_byte_publication(endpoint: &str, certificate: &[u8]) -> Re
 }
 
 struct Installed {
+    scope: MediaScope,
     name: String,
     resource: u64,
     profile: u32,
@@ -610,7 +624,11 @@ impl Peer {
             generation.get(),
             capabilities,
             candidates,
-            Default::default(),
+            pulsebeam_agent_lite::ConnectionLimits {
+                // Two full primary payloads cannot be queued at once.
+                max_queued_media_bytes: 2_000,
+                ..Default::default()
+            },
             ConnectionEntropy::new(seed),
         )?;
         Ok((socket, attempt, association))
@@ -741,7 +759,7 @@ impl Peer {
     async fn install(
         &mut self,
         name: &str,
-        config: AdapterConfig,
+        config: Option<AdapterConfig>,
         lose_result: bool,
         change: impl FnOnce(&mut DesiredState),
     ) -> Result<Installed> {
@@ -793,6 +811,7 @@ impl Peer {
             .with_context(|| format!("cold Lite instance did not admit: {result:?}"))?;
         ensure!(live.admission.binding_id == resource);
         Ok(Installed {
+            scope: live.scope,
             name: name.into(),
             resource,
             profile,
@@ -1116,6 +1135,54 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
     .context("cold Lite ByteRecord did not reach the exact receiver binding")?
 }
 
+fn check_refusal(
+    bindings: &mut Bindings,
+    scope: MediaScope,
+    packet: &RtpPayload,
+    reason: WriteError,
+) -> Result<()> {
+    let rejected = bindings
+        .sender(scope)
+        .submit(Instant::now().into(), packet.clone())
+        .err()
+        .context("unexpected raw admission")?;
+    ensure!(
+        rejected.reason == reason
+            && rejected.packet == *packet
+            && rejected.packet.payload.as_ptr() == packet.payload.as_ptr(),
+        "raw refusal lost packet ownership or returned {:?}",
+        rejected.reason
+    );
+    Ok(())
+}
+
+fn check_raw_admission(bindings: &mut Bindings, scope: MediaScope) -> Result<RtpPayload> {
+    let at = Instant::now().into();
+    let sender = bindings.sender(scope);
+    let limit = sender.payload_budget(&[]).context("Opus packet budget")?;
+    let packet = RtpPayload {
+        timestamp: 96_000,
+        marker: true,
+        extensions: Vec::new(),
+        payload: vec![0; limit].into(),
+    };
+    let packet = sender.ready(at, packet)?.cancel();
+    let oversized = RtpPayload {
+        payload: vec![0; limit + 1].into(),
+        ..packet.clone()
+    };
+    check_refusal(bindings, scope, &oversized, WriteError::RtpTooLarge)?;
+    // Same resource and SSRC, but an operation from a different physical lifetime.
+    let stale = MediaScope::new((scope.owner().get() ^ (1_u128 << 64)).try_into()?);
+    check_refusal(bindings, stale, &packet, WriteError::InvalidState)?;
+    bindings
+        .sender(scope)
+        .ready(Instant::now().into(), packet.clone())?
+        .submit();
+    check_refusal(bindings, scope, &packet, WriteError::WouldBlock)?;
+    Ok(packet)
+}
+
 async fn verify_opus(
     tx: &mut Peer,
     rx: &mut Peer,
@@ -1130,24 +1197,14 @@ async fn verify_opus(
         loop {
             let now = Instant::now();
             if now >= next {
-                tx.bindings_mut()?.write_media(
-                    source.resource,
-                    now.into(),
-                    RtpWrite {
-                        sequence: u64::from(sequence),
-                        timestamp: u32::from(sequence) * 960,
-                        marker: sequence == 1,
-                        payload: payload.clone(),
-                        extensions: Vec::new(),
-                    },
-                    BoundedRtp {
-                        max_wire_bytes: MAX_UDP_PAYLOAD_BYTES.into(),
-                        max_primary_wire_bytes: None,
-                        clock: None,
-                        scope: None,
-                        replace_queued: false,
-                    },
-                )?;
+                let packet = RtpPayload {
+                    timestamp: u32::from(sequence) * 960,
+                    marker: sequence == 1,
+                    payload: payload.clone(),
+                    extensions: Vec::new(),
+                };
+                let at = now.into();
+                tx.bindings_mut()?.sender(source.scope).submit(at, packet)?;
                 sequence = sequence.checked_add(1).context("Lite witness sequence")?;
                 next = now + Duration::from_millis(20);
             }

@@ -516,7 +516,29 @@ impl RtcConnection {
         packet: RtpWrite,
         policy: crate::BoundedRtp,
     ) -> Result<(), RejectedRtp> {
-        self.write_rtp_bounded_with_fid(at, mid, primary, packet, policy, None)
+        self.prepare_rtp_bounded(at, mid, primary, packet, policy)
+            .map(crate::PreparedRtp::submit)
+    }
+
+    /// Reserve one exact packet until submitted or cancelled. The exclusive
+    /// borrow prevents reconfiguration or path changes between these calls.
+    pub fn prepare_rtp_bounded(
+        &mut self,
+        at: Instant,
+        mid: &str,
+        primary: Option<u32>,
+        packet: RtpWrite,
+        policy: crate::BoundedRtp,
+    ) -> Result<crate::PreparedRtp<'_>, RejectedRtp> {
+        self.prepare_rtp_with_fid(at, mid, primary, packet, policy, None)
+    }
+
+    /// Shared pacing and maintenance wakeup, not a promise of available capacity.
+    pub fn rtp_send_deadline(&self, at: Instant) -> Option<Instant> {
+        self.transport
+            .can_send_user_data()
+            .then(|| self.egress.next_deadline(at))
+            .flatten()
     }
 
     /// Admit an opaque packet for a qualified, answer-installed FID pair on direct UDP.
@@ -700,13 +722,26 @@ impl RtcConnection {
         policy: crate::BoundedRtp,
         answer_budget: Option<AnswerFidBudget>,
     ) -> Result<(), RejectedRtp> {
+        self.prepare_rtp_with_fid(at, mid, primary, packet, policy, answer_budget)
+            .map(crate::PreparedRtp::submit)
+    }
+
+    fn prepare_rtp_with_fid(
+        &mut self,
+        at: Instant,
+        mid: &str,
+        primary: Option<u32>,
+        packet: RtpWrite,
+        policy: crate::BoundedRtp,
+        answer_budget: Option<AnswerFidBudget>,
+    ) -> Result<crate::PreparedRtp<'_>, RejectedRtp> {
         let at = self.time.observe(at);
         let layout = match self.bounded_rtp_layout(mid, primary, &packet, policy, answer_budget) {
             Ok(layout) => layout,
             Err(reason) => return Err(RejectedRtp { reason, packet }),
         };
         self.egress
-            .admit_with_policy(at, mid, primary, packet, policy, layout)
+            .prepare_with_policy(at, mid, primary, packet, policy, layout)
             .map_err(|(reason, packet)| RejectedRtp { reason, packet })
     }
 
@@ -1437,10 +1472,7 @@ impl RtcConnection {
                         matches!(self.lifecycle, Lifecycle::Open)
                             .then(|| self.egress.maintenance_deadline(at))
                             .flatten(),
-                        self.transport
-                            .can_send_user_data()
-                            .then(|| self.egress.next_deadline(at))
-                            .flatten(),
+                        self.rtp_send_deadline(at),
                         self.sctp.as_ref().and_then(Association::next_deadline),
                         match self.lifecycle {
                             Lifecycle::Closing { deadline } => Some(deadline),
