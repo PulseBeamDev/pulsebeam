@@ -38,7 +38,7 @@ pub(super) fn parse_bootstrap(
 pub(super) struct Installed {
     pub(super) scope: SessionScope,
     pub(super) catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
-    grant: Option<NonZeroU64>,
+    pub(super) grant: Option<NonZeroU64>,
     pub(super) data_publications: BTreeMap<TrackOwner, DataPublication>,
 }
 

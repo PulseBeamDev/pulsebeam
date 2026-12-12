@@ -11,7 +11,7 @@ use std::{
 };
 
 use pulsebeam_agent_core::{
-    LiteResource, jitter,
+    Generation, LiteResource, jitter,
     lite_control::{self, BindingChange, LiteControl, MAX_RESOURCES, Preparation, Update},
 };
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
@@ -352,22 +352,53 @@ impl Bindings {
         )
     }
 
-    /// Connect the desired state only after the real protected control envelope is usable.
-    pub fn attach_control(
+    /// Execute an Authorization effect only on the carrier that produced Ready.
+    pub fn authorize(
         &self,
         control: &mut LiteControl,
-        catalog_scope: Option<NonZeroU64>,
+        generation: Generation,
+        grant: Option<NonZeroU64>,
+        disclosure: Option<lite_control::CatalogDisclosure>,
         elapsed: Duration,
     ) -> Result<(), Error> {
-        self.check_control_ready()?;
-        control.connect_shared(
-            self.session.generation.get(),
-            self.session.resource_generation,
-            MAX_CONTROL_BYTES,
-            catalog_scope,
+        self.check_generation(generation.get())?;
+        if !control.is_connected(generation.get()) {
+            self.check_control_ready()?;
+            control.connect_shared(
+                generation.get(),
+                self.session.resource_generation,
+                MAX_CONTROL_BYTES,
+                None,
+                elapsed,
+            )?;
+        }
+        control.authorize_session(generation.get(), grant, disclosure, elapsed)?;
+        Ok(())
+    }
+
+    /// Execute a Reconcile effect. Apply changes in order before the next pump turn.
+    pub fn reconcile(
+        &self,
+        agent: &mut crate::Agent,
+        control: &mut LiteControl,
+        generation: Generation,
+        elapsed: Duration,
+    ) -> Result<Vec<BindingChange>, Error> {
+        self.check_generation(generation.get())?;
+        let snapshot = agent.snapshot();
+        let (Some(room), Some(participant)) = (&snapshot.room_id, &snapshot.participant_id) else {
+            return Ok(Vec::new());
+        };
+        let changes = agent.reconcile_lite(
+            control,
+            generation.get(),
+            room,
+            participant,
+            self.session.profiles.table(),
             elapsed,
         )?;
-        Ok(())
+        agent.retire_lite_data_publications(control, generation);
+        Ok(changes)
     }
 
     pub fn check_control_ready(&self) -> Result<(), Error> {

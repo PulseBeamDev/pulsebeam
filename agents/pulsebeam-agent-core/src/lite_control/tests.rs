@@ -729,7 +729,6 @@ fn successor_reveals_only_attested_rows_after_repeated_fences() {
         Progress::Complete(Complete {}),
     );
     control.receive(1, &old, at(1)).unwrap();
-    control.authorize_catalog(1, None, None, at(2)).unwrap();
     control.disconnect(1);
     assert!(control.catalog(ROOM).unwrap().completed.is_none());
     control

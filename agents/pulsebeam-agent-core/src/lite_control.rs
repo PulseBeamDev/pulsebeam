@@ -186,7 +186,11 @@ impl LiteControl {
 
     /// Ignore delayed closure of any predecessor binding.
     pub fn disconnect(&mut self, generation: u64) {
-        if generation == self.generation {
+        if self.is_connected(generation) {
+            self.catalog_scope = None;
+            for query in self.queries.values_mut() {
+                query.conceal();
+            }
             self.detach();
         }
     }

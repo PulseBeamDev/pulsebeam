@@ -2,12 +2,20 @@
 //! primary to any combination of these consumers, then drain on input or deadline.
 //! The host runs the protected pump and retains rejected packets for retry.
 
-use std::time::{Duration, Instant};
+use std::{
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
 
 use pulsebeam_agent_lite::{
+    ClientSession, ConnectionId, Generation, LiteEvent,
     assembly::{Assembler, Discontinuity},
-    bindings::{MediaScope, Primary, RejectedRtp, RtpExtension, RtpPacket, RtpPayload, Sender},
+    bindings::{
+        self, Bindings, MediaScope, Primary, RejectedRtp, RtpExtension, RtpPacket, RtpPayload,
+        Sender,
+    },
     h264, jitter,
+    lite_control::{CatalogDisclosure, LiteControl, SuccessorProof},
     media::{
         H264, PacketBudget,
         descriptor::{
@@ -16,6 +24,75 @@ use pulsebeam_agent_lite::{
         },
     },
 };
+
+/// A socket and its installed association. The Agent owns HTTPS and successor
+/// policy; keep its LiteControl across replacements, not the old socket.
+pub struct Leg<S> {
+    pub socket: S,
+    pub bindings: Bindings,
+    pub connection: ConnectionId,
+    generation: Generation,
+    grant: Option<NonZeroU64>,
+}
+
+impl<S> Leg<S> {
+    /// Call after the pump reports connected, not on the HTTPS 201.
+    pub fn ready(
+        socket: S,
+        session: Box<ClientSession>,
+        generation: Generation,
+        connection: ConnectionId,
+    ) -> Result<(Self, LiteEvent), bindings::Error> {
+        if session.generation().get() != generation.get() {
+            return Err(bindings::Error::Generation);
+        }
+        let bindings = Bindings::new(session);
+        bindings.check_control_ready()?;
+        let ready = LiteEvent::Ready {
+            generation,
+            connection: connection.clone(),
+        };
+        Ok((
+            Self {
+                socket,
+                bindings,
+                generation,
+                connection,
+                grant: None,
+            },
+            ready,
+        ))
+    }
+
+    pub fn authorize(
+        &mut self,
+        control: &mut LiteControl,
+        revision: Option<NonZeroU64>,
+        disclosure: Option<CatalogDisclosure>,
+        elapsed: Duration,
+    ) -> Result<(), bindings::Error> {
+        self.bindings
+            .authorize(control, self.generation, revision, disclosure, elapsed)?;
+        self.grant = revision;
+        Ok(())
+    }
+
+    /// Forward only matched Update::Ownership results from this leg.
+    pub fn ownership(&self, proof: Option<SuccessorProof>) -> Option<LiteEvent> {
+        Some(LiteEvent::Successor {
+            generation: self.generation,
+            connection: self.connection.clone(),
+            grant_revision: self.grant?,
+            proof,
+        })
+    }
+
+    pub fn fence(&mut self, control: &mut LiteControl) -> Result<(), bindings::Error> {
+        self.grant = None;
+        control.disconnect(self.generation.get());
+        self.bindings.disconnect()
+    }
+}
 
 /// The caller maps sampling time. Only the destination owns the new RTP identity.
 pub fn forward(

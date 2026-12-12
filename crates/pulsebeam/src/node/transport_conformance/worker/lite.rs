@@ -1,15 +1,15 @@
 use std::{
     collections::BTreeMap,
-    num::NonZeroU64,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use pulsebeam_agent_core::{
-    Agent, AgentCommand, ConnectionId, ConnectionState, DesiredState, Effect, Generation,
-    HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
-    LiteEffect, LiteEvent, MAX_LITE_ANSWER_BYTES, MediaKind, PublicationIntent, TimerEffect,
-    TimerEvent, TopicMode, TopicPublisher, TopicSubscriber, TrackSelector, VideoSubscription,
+    Agent, AgentCommand, ConnectionState, DesiredState, Effect, Generation, HostEvent, HttpEffect,
+    HttpEvent, HttpHeader, HttpMethod, HttpRequest, HttpResponse, LiteEffect, LiteEvent,
+    MAX_LITE_ANSWER_BYTES, MediaKind, PublicationIntent, ResourceCommand, ResourceResult,
+    TimerEffect, TimerEvent, TopicMode, TopicPublisher, TopicSubscriber, TrackSelector, TrackSpec,
+    VideoSubscription,
     byte_record::MAX_BYTES,
     lite_control::{BindingChange, LiteControl, Update},
 };
@@ -51,12 +51,7 @@ struct Peer {
     clock_origin: Instant,
 }
 
-struct Carrier {
-    socket: pulsebeam_udp::UdpSocket,
-    bindings: Bindings,
-    connection: ConnectionId,
-    grant: Option<NonZeroU64>,
-}
+type Carrier = packet_client::Leg<pulsebeam_udp::UdpSocket>;
 
 pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     const SOURCE: &str = "lite-source";
@@ -67,9 +62,9 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .timeout(Duration::from_secs(4))
         .build()?;
     let mut tx = Peer::join(&http, endpoint, SOURCE, Family::V4, JoinCheck::ReplayPost).await?;
-    let mut rx = Peer::join(&http, endpoint, SINK, Family::V6, JoinCheck::Ordinary).await?;
+    tx.await_ownership().await?;
     let voice_source = tx
-        .install("voice", None, true, |desired| {
+        .install("voice", true, |desired| {
             desired.publications.push(PublicationIntent {
                 slot: "voice".into(),
                 kind: MediaKind::Audio,
@@ -79,7 +74,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         })
         .await?;
     let camera = tx
-        .install("camera", None, false, |desired| {
+        .install("camera", false, |desired| {
             desired.publications.push(PublicationIntent {
                 slot: "camera".into(),
                 kind: MediaKind::Video,
@@ -89,26 +84,20 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         })
         .await?;
     let byte_source = tx
-        .install(
-            "bytes",
-            Some(AdapterConfig::ByteSender(byte_record::SendConfig {
-                first_sequence: 1,
-                max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
-            })),
-            false,
-            |desired| {
-                desired.topics.publishers.push(TopicPublisher {
-                    topic: "bytes".into(),
-                    mode: TopicMode::Lossy,
-                });
-            },
-        )
+        .install("bytes", false, |desired| {
+            desired.topics.publishers.push(TopicPublisher {
+                topic: "bytes".into(),
+                mode: TopicMode::Lossy,
+            });
+        })
         .await?;
+    let mut rx = Peer::join(&http, endpoint, SINK, Family::V6, JoinCheck::Ordinary).await?;
+    rx.await_ownership().await?;
     rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
 
     let voice_sink = rx
-        .install("listen", None, false, |desired| {
+        .install("listen", false, |desired| {
             desired.audio.selected.push(TrackSelector {
                 room: ROOM.into(),
                 participant_id: SOURCE.into(),
@@ -117,7 +106,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         })
         .await?;
     let screen = rx
-        .install("screen", None, false, |desired| {
+        .install("screen", false, |desired| {
             desired.video.push(VideoSubscription {
                 slot: 0,
                 publication_id: camera.publication.clone(),
@@ -131,26 +120,14 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         })
         .await?;
     let byte_sink = rx
-        .install(
-            "records",
-            Some(AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
+        .install("records", false, |desired| {
+            desired.topics.subscribers.push(TopicSubscriber {
+                room: ROOM.into(),
+                participant_id: SOURCE.into(),
+                topic: "bytes".into(),
                 mode: TopicMode::Lossy,
-                reorder_delay: Duration::from_millis(60),
-                reorder_distance: 64,
-                buffered_packets: 64,
-                buffered_bytes: 80_000,
-                assembly_lifetime: Duration::from_secs(2),
-            })),
-            false,
-            |desired| {
-                desired.topics.subscribers.push(TopicSubscriber {
-                    room: ROOM.into(),
-                    participant_id: SOURCE.into(),
-                    topic: "bytes".into(),
-                    mode: TopicMode::Lossy,
-                });
-            },
-        )
+            });
+        })
         .await?;
     ensure!(voice_sink.publication == voice_source.publication);
     ensure!(byte_sink.publication == byte_source.publication);
@@ -171,7 +148,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .await
         .context("qualify the installed Lite byte route")?;
 
-    rx.query_ownership().await?;
+    tx.verify_owned_byte_publication().await?;
     let predecessor = rx.agent.snapshot().connection_id.clone();
     let old_delete = rx
         .last_physical_delete
@@ -198,12 +175,60 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         matches!(replay_status, 204 | 410),
         "unexpected predecessor DELETE status: {replay_status}"
     );
-    rx.query_ownership().await?;
+    rx.await_ownership().await?;
     rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
 
+    // Hold the authenticated reply across PATCH, not the query's retry timer.
+    let generation = tx.generation()?;
+    tx.control
+        .request_ownership(generation, tx.control_time(Instant::now()))?;
+    let stale = tx
+        .withhold(|payload| {
+            datagram::decode_ownership_result(payload, datagram::MAX_CONTROL_BYTES).ok()?;
+            Some(payload.to_vec())
+        })
+        .await?;
     tx.restrict_publication(&http, &voice_source.name).await?;
-    let revoked = tx.await_result(byte_source.resource, 1).await?;
+    let now = Instant::now();
+    let elapsed = tx.control_time(now);
+    tx.carriers
+        .get_mut(&tx.active()?)
+        .context("renewed carrier")?
+        .bindings
+        .offer_control(&mut tx.control, now.into(), elapsed)?;
+    ensure!(tx.control.receive(generation, &stale, elapsed).is_none());
+    let mut renewed = None;
+    let mut gone = None;
+    let (proof, revoked) = tx
+        .await_update(|update| {
+            match update {
+                Update::Ownership(proof) => renewed = Some(proof),
+                Update::Resource(result)
+                    if result.resource == byte_source.resource && result.revision == 1 =>
+                {
+                    gone = Some(result);
+                }
+                _ => {}
+            }
+            if renewed.is_some() && gone.is_some() {
+                Some((renewed.take()?, gone.take()?))
+            } else {
+                None
+            }
+        })
+        .await?;
+    let active = tx.active()?;
+    let event = tx
+        .carrier(active)?
+        .ownership(proof)
+        .context("new grant is not active")?;
+    ensure!(
+        matches!(&event, LiteEvent::Successor {grant_revision, ..} if grant_revision.get() == 2)
+    );
+    tx.event(HostEvent::Lite(event))?;
+    tx.agent
+        .observe_lite_resource(&tx.control, active, revoked.clone(), false);
     ensure!(
         matches!(revoked.outcome, Some(Outcome::Gone(failure)) if failure.code() == wire::FailureCode::PermissionDenied)
             && revoked.version > byte_source.version,
@@ -211,7 +236,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     );
     ensure!(tx.bindings()?.live(voice_source.resource).is_some());
     ensure!(tx.bindings()?.live(byte_source.resource).is_none());
-    let changes = tx.change_desired(|_| ())?;
+    let changes = tx.binding_changes()?;
     ensure!(
         changes
             == [BindingChange::Retire {
@@ -294,47 +319,6 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         JoinCheck::RefuseFingerprint,
     )
     .await?;
-    #[cfg(target_os = "linux")]
-    verify_owned_byte_publication(endpoint, certificate).await?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-async fn verify_owned_byte_publication(endpoint: &str, certificate: &[u8]) -> Result<()> {
-    use pulsebeam_agent_core::ffi::{PublicationAdmissionStatus, PublicationExecution};
-    let root = reqwest::Certificate::from_der(certificate)?;
-    let config = config(endpoint, "lite-native-owner")?;
-    let native = pulsebeam_agent_native::Agent::spawn_lite_conformance(config, Some(root)).await?;
-    native.join(ROOM.into())?;
-    let track = native.data("owned-bytes".into(), TopicMode::Lossy)?;
-    for _ in 0..2 {
-        let publication = track.publish()?;
-        let updates = publication
-            .updates()
-            .map_err(|_| anyhow!("Lite publication observer limit"))?;
-        timeout(Duration::from_secs(4), async {
-            loop {
-                let state = updates
-                    .next()
-                    .map_err(|_| anyhow!("concurrent Lite publication observation"))?
-                    .await
-                    .context("Lite publication observer closed")?;
-                ensure!(
-                    state.error.is_none(),
-                    "Lite publication rejected: {:?}",
-                    state.error
-                );
-                if state.admission == PublicationAdmissionStatus::Admitted {
-                    ensure!(state.execution == PublicationExecution::Installed);
-                    return Ok::<_, anyhow::Error>(());
-                }
-            }
-        })
-        .await
-        .context("owned Lite publication never acquired an exact binding")??;
-        publication.close()?;
-    }
-    native.close().await?;
     Ok(())
 }
 
@@ -529,18 +513,9 @@ impl Peer {
                         continue;
                     }
                     ensure!(!session.has_sctp());
-                    let carrier = Carrier {
-                        socket,
-                        connection: connection.clone(),
-                        grant: None,
-                        bindings: Bindings::new(session),
-                    };
-                    carrier.bindings.check_control_ready()?;
+                    let (carrier, ready) = Carrier::ready(socket, session, generation, connection)?;
                     ensure!(self.carriers.insert(generation, carrier).is_none());
-                    self.event(HostEvent::Lite(LiteEvent::Ready {
-                        generation,
-                        connection,
-                    }))?;
+                    self.event(HostEvent::Lite(ready))?;
                 }
                 Effect::Lite(LiteEffect::Authorization {
                     generation,
@@ -552,41 +527,35 @@ impl Peer {
                         .carriers
                         .get_mut(&generation)
                         .context("authorization without carrier")?;
-                    if self.control.is_connected(generation.get()) {
-                        self.control.authorize_catalog(
-                            generation.get(),
-                            revision,
-                            disclosure,
-                            elapsed,
-                        )?;
-                    } else {
-                        carrier
-                            .bindings
-                            .attach_control(&mut self.control, revision, elapsed)?;
-                    }
-                    carrier.grant = revision;
+                    carrier.authorize(&mut self.control, revision, disclosure, elapsed)?;
                 }
                 Effect::Lite(LiteEffect::Fence { generation }) => {
-                    self.control.disconnect(generation.get());
                     self.carriers
                         .get_mut(&generation)
                         .context("fence without predecessor")?
-                        .bindings
-                        .disconnect()?;
+                        .fence(&mut self.control)?;
                 }
                 Effect::Lite(LiteEffect::Close { generation }) => {
-                    self.control.disconnect(generation.get());
                     if let Some(mut carrier) = self.carriers.remove(&generation) {
-                        carrier.bindings.disconnect()?;
+                        carrier.fence(&mut self.control)?;
                     }
                     self.event(HostEvent::Lite(LiteEvent::Closed { generation }))?;
+                }
+                Effect::Lite(LiteEffect::Reconcile { generation }) => {
+                    for change in self.reconcile(generation)? {
+                        match change {
+                            BindingChange::Prepare(_) => {
+                                self.prepare_change(change)?;
+                            }
+                            BindingChange::Retire { .. } => self.bindings_mut()?.apply(change)?,
+                        }
+                    }
                 }
                 Effect::Timer(TimerEffect::Schedule { timer, after }) if after.is_zero() => {
                     self.event(HostEvent::Timer(TimerEvent::Fired { timer }))?;
                 }
                 Effect::Http(HttpEffect::Cancel { .. })
-                | Effect::Timer(TimerEffect::Cancel { .. })
-                | Effect::Lite(LiteEffect::Reconcile { .. }) => (),
+                | Effect::Timer(TimerEffect::Cancel { .. }) => (),
                 other => anyhow::bail!("unexpected effect in live Lite lifecycle: {other:?}"),
             }
         }
@@ -734,7 +703,7 @@ impl Peer {
         .token;
         self.command(AgentCommand::RenewAuthorization(token))?;
         self.lifecycle(http, JoinCheck::Ordinary, false).await?;
-        ensure!(self.carrier(self.active()?)?.grant == NonZeroU64::new(2));
+        ensure!(self.agent.snapshot().accepted_credential_revision == Some(1));
         Ok(())
     }
 
@@ -754,66 +723,97 @@ impl Peer {
     ) -> Result<Vec<BindingChange>> {
         self.desired.revision += 1;
         change(&mut self.desired);
-        self.agent
-            .command(AgentCommand::ReplaceDesired(self.desired.clone()))?;
-        let now = self.control_time(Instant::now());
-        let active = self.active()?;
-        let participant = self
-            .agent
-            .snapshot()
-            .participant_id
-            .as_deref()
-            .context("missing Lite participant")?;
-        Ok(self.agent.reconcile_lite(
-            &mut self.control,
-            active.get(),
-            ROOM,
-            participant,
-            self.carriers
-                .get(&active)
-                .context("missing active Lite carrier")?
-                .bindings
-                .session()
-                .profiles
-                .table(),
-            now,
-        )?)
+        self.command(AgentCommand::ReplaceDesired(self.desired.clone()))?;
+        self.binding_changes()
+    }
+
+    fn reconcile(&mut self, generation: Generation) -> Result<Vec<BindingChange>> {
+        let elapsed = self.control_time(Instant::now());
+        let carrier = self
+            .carriers
+            .get(&generation)
+            .context("missing active Lite carrier")?;
+        Ok(carrier
+            .bindings
+            .reconcile(&mut self.agent, &mut self.control, generation, elapsed)?)
+    }
+
+    fn binding_changes(&mut self) -> Result<Vec<BindingChange>> {
+        let mut changes = Vec::new();
+        while let Some(effect) = self.agent.next_effect() {
+            match effect {
+                Effect::Timer(TimerEffect::Schedule { timer, after }) if after.is_zero() => {
+                    self.event(HostEvent::Timer(TimerEvent::Fired { timer }))?;
+                }
+                Effect::Lite(LiteEffect::Reconcile { generation }) => {
+                    changes.extend(self.reconcile(generation)?);
+                }
+                other => anyhow::bail!("unexpected Lite binding effect: {other:?}"),
+            }
+        }
+        Ok(changes)
+    }
+
+    async fn verify_owned_byte_publication(&mut self) -> Result<()> {
+        use pulsebeam_agent_core::ffi::{PublicationAdmissionStatus, PublicationExecution};
+        let name = "owned-bytes";
+        let mut previous = None;
+        for _ in 0..2 {
+            let ResourceResult::Owned { owner } =
+                self.agent
+                    .resource(ResourceCommand::DeclareDataPublication {
+                        spec: TrackSpec::Data {
+                            track_id: name.into(),
+                            delivery: TopicMode::Lossy,
+                        },
+                        capture_clock: None,
+                        record_dd: false,
+                    })?
+            else {
+                anyhow::bail!("missing Lite publication owner");
+            };
+            let changes = self.binding_changes()?;
+            let live = self.install_changes(name, false, changes).await?;
+            ensure!(previous.replace(live.resource) != Some(live.resource));
+            let state = self.agent.data_publication_state(owner)?;
+            ensure!(
+                state.error.is_none()
+                    && state.admission == PublicationAdmissionStatus::Admitted
+                    && state.execution == PublicationExecution::Installed
+            );
+            self.agent.resource(ResourceCommand::Release { owner })?;
+            for change in self.binding_changes()? {
+                self.bindings_mut()?.apply(change)?;
+            }
+            ensure!(self.bindings()?.live(live.resource).is_none());
+            let result = self.await_result(live.resource, 2).await?;
+            ensure!(matches!(result.outcome, Some(Outcome::Retired(_))));
+        }
+        Ok(())
     }
 
     async fn install(
         &mut self,
         name: &str,
-        config: Option<AdapterConfig>,
         lose_result: bool,
         change: impl FnOnce(&mut DesiredState),
     ) -> Result<Installed> {
-        let mut changes = self.change_desired(change)?;
+        let changes = self.change_desired(change)?;
+        self.install_changes(name, lose_result, changes).await
+    }
+
+    async fn install_changes(
+        &mut self,
+        name: &str,
+        lose_result: bool,
+        mut changes: Vec<BindingChange>,
+    ) -> Result<Installed> {
         ensure!(
             changes.len() == 1,
             "expected one cold preparation: {changes:?}"
         );
         let change = changes.pop().context("missing cold preparation")?;
-        let BindingChange::Prepare(preparation) = &change else {
-            anyhow::bail!("expected cold preparation: {change:?}");
-        };
-        let preparation = preparation.clone();
-        let resource = preparation.resource();
-        let profile = preparation.profile_id();
-        let cname = self.carrier(self.active()?)?.connection.as_str().to_owned();
-        self.bindings_mut()?.apply(change)?;
-        let at = Instant::now();
-        let mut rng = pulsebeam_runtime::rand::os_rng();
-        let prepared = self.bindings_mut()?.prepare_allocated(
-            &preparation,
-            &cname,
-            || Some(rng.next_u32()),
-            at.into(),
-            config,
-        )?;
-        ensure!(self.bindings()?.live(resource).is_none());
-        let (target, instance) = prepared.into_parts();
-        self.control
-            .binding_prepared(&target, instance.clone(), self.control_time(at))?;
+        let (resource, profile, instance) = self.prepare_change(change)?;
         let lost = if lose_result {
             let lost = self.discard_result(resource).await?;
             ensure!(matches!(lost.outcome, Some(Outcome::Live(_))));
@@ -845,13 +845,56 @@ impl Peer {
         })
     }
 
-    async fn query_ownership(&mut self) -> Result<()> {
-        let generation = self.active()?;
-        let carrier = self.carrier(generation)?;
-        let grant_revision = carrier.grant.context("missing Lite grant revision")?;
-        let connection = carrier.connection.clone();
+    fn prepare_change(
+        &mut self,
+        change: BindingChange,
+    ) -> Result<(u64, u32, wire::LiteRtpInstance)> {
+        let BindingChange::Prepare(preparation) = &change else {
+            anyhow::bail!("expected cold preparation: {change:?}");
+        };
+        use pulsebeam_agent_core::LiteResource;
+        let config = match preparation.target() {
+            LiteResource::DataPublication(_) => {
+                Some(AdapterConfig::ByteSender(byte_record::SendConfig {
+                    first_sequence: 1,
+                    max_udp_bytes: usize::from(MAX_UDP_PAYLOAD_BYTES),
+                }))
+            }
+            LiteResource::DataSubscription(_) => {
+                Some(AdapterConfig::ByteReceiver(byte_record::ReceiveConfig {
+                    mode: TopicMode::Lossy,
+                    reorder_delay: Duration::from_millis(60),
+                    reorder_distance: 64,
+                    buffered_packets: 64,
+                    buffered_bytes: 80_000,
+                    assembly_lifetime: Duration::from_secs(2),
+                }))
+            }
+            _ => None,
+        };
+        let preparation = preparation.clone();
+        let resource = preparation.resource();
+        let profile = preparation.profile_id();
+        let cname = self.carrier(self.active()?)?.connection.as_str().to_owned();
+        self.bindings_mut()?.apply(change)?;
+        let at = Instant::now();
+        let mut rng = pulsebeam_runtime::rand::os_rng();
+        let prepared = self.bindings_mut()?.prepare_allocated(
+            &preparation,
+            &cname,
+            || Some(rng.next_u32()),
+            at.into(),
+            config,
+        )?;
+        ensure!(self.bindings()?.live(resource).is_none());
+        let (target, instance) = prepared.into_parts();
         self.control
-            .request_ownership(generation.get(), self.control_time(Instant::now()))?;
+            .binding_prepared(&target, instance.clone(), self.control_time(at))?;
+        Ok((resource, profile, instance))
+    }
+
+    async fn await_ownership(&mut self) -> Result<()> {
+        let generation = self.active()?;
         let proof = self
             .await_update(|update| match update {
                 Update::Ownership(Some(proof)) => Some(proof),
@@ -859,25 +902,31 @@ impl Peer {
             })
             .await
             .context("Lite ownership query did not return a successor proof")?;
-        self.event(HostEvent::Lite(LiteEvent::Successor {
-            generation,
-            connection,
-            grant_revision,
-            proof: Some(proof),
-        }))
+        let event = self
+            .carrier(generation)?
+            .ownership(Some(proof))
+            .context("ownership after fence")?;
+        self.event(HostEvent::Lite(event))
     }
 
     async fn await_result(&mut self, resource: u64, revision: u64) -> Result<wire::ControlResult> {
-        self.await_update(|update| match update {
-            Update::Resource(result)
-                if result.resource == resource && result.revision == revision =>
-            {
-                Some(result)
-            }
-            _ => None,
-        })
-        .await
-        .with_context(|| format!("timed out awaiting Lite resource {resource} revision {revision}"))
+        let result = self
+            .await_update(|update| match update {
+                Update::Resource(result)
+                    if result.resource == resource && result.revision == revision =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .await
+            .with_context(|| {
+                format!("timed out awaiting Lite resource {resource} revision {revision}")
+            })?;
+        let ready = self.bindings()?.live(resource).is_some();
+        self.agent
+            .observe_lite_resource(&self.control, self.active()?, result.clone(), ready);
+        Ok(result)
     }
 
     async fn await_update<T>(&mut self, mut observe: impl FnMut(Update) -> Option<T>) -> Result<T> {
@@ -895,12 +944,23 @@ impl Peer {
     }
 
     async fn discard_result(&mut self, resource: u64) -> Result<wire::ControlResult> {
+        let epoch = self.bindings()?.session().resource_generation.get();
+        self.withhold(|bytes| {
+            let message =
+                datagram::decode_resource_observation(bytes, datagram::MAX_CONTROL_BYTES).ok()?;
+            message.result.filter(|result| {
+                message.generation == epoch && result.resource == resource && result.revision == 1
+            })
+        })
+        .await
+    }
+
+    async fn withhold<T>(&mut self, mut decode: impl FnMut(&[u8]) -> Option<T>) -> Result<T> {
         let active = self.active()?;
         let carrier = self
             .carriers
             .get_mut(&active)
             .context("missing Lite carrier")?;
-        let epoch = carrier.bindings.session().resource_generation.get();
         let mut detached = LiteControl::default();
         timeout(Duration::from_secs(4), async {
             loop {
@@ -918,16 +978,7 @@ impl Peer {
                     self.clock_origin.into(),
                     |bindings, _, event, _| {
                         let bytes = bindings.control_payload(&event)?;
-                        let message = datagram::decode_resource_observation(
-                            bytes,
-                            datagram::MAX_CONTROL_BYTES,
-                        )
-                        .ok()?;
-                        message.result.filter(|result| {
-                            message.generation == epoch
-                                && result.resource == resource
-                                && result.revision == 1
-                        })
+                        decode(bytes)
                     },
                 )?;
                 match turn {
@@ -971,8 +1022,6 @@ impl Peer {
 
     async fn catalog_contains(&mut self, voice: &str, records: &str) -> Result<()> {
         use wire::control_catalog_record::Value;
-        self.control
-            .open_catalog(ROOM, self.control_time(Instant::now()))?;
         timeout(Duration::from_secs(4), async {
             loop {
                 if let Some(problem) = self.drive(Instant::now(), |_, _, _, update| match update {

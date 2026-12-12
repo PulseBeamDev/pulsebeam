@@ -131,19 +131,23 @@ impl LiteTarget {
 impl Agent {
     /// Project a matched control result after the host has installed or fenced
     /// its exact local binding. This state is observational, not send authority.
-    pub fn observe_lite_data_publication(
+    pub fn observe_lite_resource(
         &mut self,
         control: &LiteControl,
         generation: Generation,
         result: wire::ControlResult,
         ready: bool,
     ) {
+        if !control.is_connected(generation.get()) || self.snapshot.generation != Some(generation) {
+            return;
+        }
         let Some(outcome) = result.outcome else {
             return;
         };
         if matches!(outcome, wire::control_result::Outcome::Live(_)) && !ready {
             return;
         }
+        self.request_reconciliation();
         self.record_lite_data_publication(
             control,
             generation,
@@ -234,7 +238,7 @@ impl Agent {
 
     /// Catalog queries are demand, not readiness. The carrier can prepare a
     /// known pinned source while any of these rooms is still being paged.
-    pub fn lite_catalog_rooms(&self) -> BTreeSet<&str> {
+    fn lite_catalog_rooms(&self) -> BTreeSet<&str> {
         if !self.desired.connected {
             return BTreeSet::new();
         }
@@ -289,15 +293,28 @@ impl Agent {
         profiles: &ProfileTable,
         now: std::time::Duration,
     ) -> Result<Vec<BindingChange>, Error> {
-        if self.transport == Transport::Lite
-            && !self.active.as_ref().is_some_and(|active| {
-                !active.signaling_terminal
-                    && active.generation.get() == generation
-                    && active.room_id.as_deref() == Some(room)
-                    && active.participant_id == participant
-            })
-        {
-            return Ok(Vec::new());
+        if self.transport == Transport::Lite {
+            let Some(Session::Lite(installed)) = self.active.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let active = &installed.scope;
+            if active.signaling_terminal
+                || active.generation.get() != generation
+                || active.room_id.as_deref() != Some(room)
+                || active.participant_id != participant
+                || installed.grant.is_none()
+                || installed.grant != control.catalog_scope()
+            {
+                return Ok(Vec::new());
+            }
+            if !control.is_connected(generation) {
+                return Err(Error::Generation);
+            }
+            let rooms = self.lite_catalog_rooms();
+            control.retain_catalog(|room| rooms.contains(room));
+            for room in rooms {
+                control.open_catalog(room, now)?;
+            }
         }
         let targets = self.lite_targets(room, participant, profiles, control);
         control.reconcile_targets(generation, targets, now)

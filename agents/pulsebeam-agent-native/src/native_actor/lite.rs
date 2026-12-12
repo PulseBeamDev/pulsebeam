@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     num::NonZeroU64,
     pin::Pin,
     time::{SystemTime, UNIX_EPOCH},
@@ -95,14 +94,8 @@ where
             Some(CarrierEvent::Reconcile(generation)) => self.reconcile_lite(generation),
             Some(CarrierEvent::Resource(generation, result, ready)) => {
                 self.core.external(|core| {
-                    core.observe_lite_data_publication(
-                        &executor.control,
-                        generation,
-                        result,
-                        ready,
-                    );
+                    core.observe_lite_resource(&executor.control, generation, result, ready);
                 });
-                self.reconcile_lite(generation);
             }
             Some(CarrierEvent::Refused(generation, refusal)) => {
                 self.core.external(|core| {
@@ -159,7 +152,6 @@ struct Carrier {
     ready: bool,
     deadline: Option<Instant>,
     grant: Option<NonZeroU64>,
-    rooms: BTreeSet<String>,
 }
 
 enum CarrierEvent {
@@ -297,9 +289,6 @@ impl Executor {
             .as_mut()
             .filter(|carrier| carrier.generation == generation)
         {
-            let _ = self
-                .control
-                .authorize_catalog(generation.get(), None, None, Duration::ZERO);
             self.control.disconnect(generation.get());
             if let Err(error) = carrier.bindings.disconnect() {
                 tracing::debug!(?generation, %error, "Lite carrier fenced after RTC teardown");
@@ -332,38 +321,11 @@ impl Executor {
         else {
             return Ok(());
         };
-        let snapshot = agent.snapshot();
-        let (Some(room), Some(participant)) = (
-            snapshot.room_id.as_deref(),
-            snapshot.participant_id.as_deref(),
-        ) else {
-            return Ok(());
-        };
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(origin);
-        let rooms: BTreeSet<_> = agent
-            .lite_catalog_rooms()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        for room in carrier.rooms.difference(&rooms) {
-            self.control.close_catalog(room);
-        }
-        for room in rooms.difference(&carrier.rooms) {
-            self.control
-                .open_catalog(room, elapsed)
-                .map_err(rtc_error)?;
-        }
-        carrier.rooms = rooms;
-        let changes = agent
-            .reconcile_lite(
-                &mut self.control,
-                generation.get(),
-                room,
-                participant,
-                carrier.bindings.session().profiles.table(),
-                elapsed,
-            )
+        let changes = carrier
+            .bindings
+            .reconcile(agent, &mut self.control, generation, elapsed)
             .map_err(rtc_error)?;
         for change in changes {
             match change {
@@ -413,7 +375,6 @@ impl Executor {
                 }
             }
         }
-        agent.retire_lite_data_publications(&self.control, generation);
         Ok(())
     }
 
@@ -497,7 +458,6 @@ impl Prepared {
             ready: false,
             deadline: Some(now),
             grant: None,
-            rooms: BTreeSet::new(),
         })
     }
 }
@@ -512,11 +472,8 @@ impl Carrier {
     ) -> Result<(), pulsebeam_agent_lite::bindings::Error> {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(origin);
-        let generation = self.generation.get();
-        if !control.is_connected(generation) {
-            self.bindings.attach_control(control, None, elapsed)?;
-        }
-        control.authorize_session(generation, grant, disclosure, elapsed)?;
+        self.bindings
+            .authorize(control, self.generation, grant, disclosure, elapsed)?;
         self.grant = grant;
         Ok(())
     }
