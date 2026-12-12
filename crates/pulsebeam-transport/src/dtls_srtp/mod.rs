@@ -343,6 +343,13 @@ impl NetworkEnvelope {
         }
     }
 
+    fn wire_len(&self, body: usize) -> Option<usize> {
+        match self {
+            Self::Udp { .. } => Some(body),
+            Self::IceTcp { .. } => body.checked_add(size_of::<u16>()),
+        }
+    }
+
     fn source(&self) -> SocketAddr {
         match self {
             Self::Udp { remote, .. } | Self::IceTcp { remote, .. } => *remote,
@@ -813,13 +820,12 @@ impl Transport {
             NetworkInput::IceTcp {
                 local,
                 remote,
-                frame,
+                payload,
             } => {
-                let Ok(payload) = validate_rfc4571(&frame) else {
-                    self.drop_input();
-                    return Ok(());
-                };
-                if !self.local_candidates_contains(local, is::Protocol::Tcp) {
+                if payload.is_empty()
+                    || payload.len() > usize::from(u16::MAX)
+                    || !self.local_candidates_contains(local, is::Protocol::Tcp)
+                {
                     self.drop_input();
                     return Ok(());
                 }
@@ -827,7 +833,7 @@ impl Transport {
                     now,
                     arrival,
                     SelectedPath::unselected(NetworkEnvelope::IceTcp { local, remote }),
-                    payload,
+                    &payload,
                     None,
                 )
             }
@@ -868,13 +874,8 @@ impl Transport {
         let layout = srtp
             .rtp_layout(plaintext)?
             .check_limit(path.envelope.secure_body_limit())?;
-        let prefix = match path.envelope {
-            NetworkEnvelope::Udp { .. } => 0,
-            NetworkEnvelope::IceTcp { .. } => 2,
-        };
-        layout
-            .wire_bytes
-            .checked_add(prefix)
+        path.envelope
+            .wire_len(layout.wire_bytes)
             .ok_or(SrtpError::OutputTooLarge)
     }
 
@@ -1001,29 +1002,18 @@ impl Transport {
             SrtpError::OutputTooLarge => TransportError::Protocol,
             _ => TransportError::Crypto,
         })?;
-        let prefix = match path.envelope {
-            NetworkEnvelope::Udp { .. } => None,
-            NetworkEnvelope::IceTcp { .. } => Some(
-                u16::try_from(layout.wire_bytes)
-                    .map_err(|_| TransportError::Protocol)?
-                    .to_be_bytes(),
-            ),
-        };
-        let prefix_len = prefix.map_or(0, |bytes| bytes.len());
-        let wire_len = prefix_len
-            .checked_add(layout.wire_bytes)
+        let wire_len = path
+            .envelope
+            .wire_len(layout.wire_bytes)
             .ok_or(TransportError::Protocol)?;
-        let mut bytes = self.transmissions.secure_packet(layout, prefix)?;
+        let mut bytes = self.transmissions.secure_packet(layout)?;
         let reservation = self.transmissions.reserve_slot(bytes.capacity())?;
         if let Some(identity) = rtp {
             let epoch = path.epoch.ok_or(TransportError::Protocol)?;
             let admit = admission.ok_or(TransportError::Admission)?;
             admit(identity, epoch, wire_len)?;
         }
-        let output = bytes
-            .as_mut_slice()
-            .get_mut(prefix_len..)
-            .ok_or(TransportError::Protocol)?;
+        let output = bytes.as_mut_slice();
         let written = match kind {
             DatagramKind::Rtp => srtp.protect_rtp_into(
                 packet,
@@ -1038,7 +1028,7 @@ impl Transport {
         if written != layout.wire_bytes {
             return Err(TransportError::Crypto);
         }
-        bytes.truncate(wire_len);
+        bytes.truncate(written);
         self.enqueue_transmit(path, bytes, kind, rtp, classification, reservation)
     }
 
@@ -1282,7 +1272,7 @@ impl Transport {
     fn prepare_transmit(
         &mut self,
         path: SelectedPath,
-        mut bytes: Vec<u8>,
+        bytes: Vec<u8>,
         kind: DatagramKind,
         rtp: Option<PreparedRtpIdentity>,
         classification: TransmitKind,
@@ -1294,12 +1284,7 @@ impl Transport {
         {
             return Err(TransportError::Protocol);
         }
-        if matches!(path.envelope, NetworkEnvelope::IceTcp { .. }) {
-            let length = u16::try_from(bytes.len()).map_err(|_| TransportError::Protocol)?;
-            let mut frame = length.to_be_bytes().to_vec();
-            frame.extend_from_slice(&bytes);
-            bytes = frame;
-        }
+
         let reservation = match self.transmissions.reserve_slot(bytes.capacity()) {
             Ok(reservation) => reservation,
             Err(error) => return self.fail(error),
@@ -1325,7 +1310,10 @@ impl Transport {
         let transmission = PreparedTransmit {
             target: path.target(),
             classification,
-            wire_len: bytes.len(),
+            wire_len: path
+                .envelope
+                .wire_len(bytes.len())
+                .ok_or(TransportError::Protocol)?,
             bytes,
             kind,
             path_epoch: path.epoch,
@@ -1547,52 +1535,12 @@ impl Transport {
     }
 }
 
-fn validate_rfc4571(frame: &[u8]) -> Result<&[u8], TransportError> {
-    let length: [u8; 2] = frame
-        .get(..2)
-        .ok_or(TransportError::InvalidInput)?
-        .try_into()
-        .map_err(|_| TransportError::InvalidInput)?;
-    let declared = usize::from(u16::from_be_bytes(length));
-    if declared == 0
-        || frame.len()
-            != declared
-                .checked_add(2)
-                .ok_or(TransportError::InvalidInput)?
-    {
-        return Err(TransportError::InvalidInput);
-    }
-    frame.get(2..).ok_or(TransportError::InvalidInput)
-}
-
 fn error_to_transport(error: dtls::DtlsError) -> TransportError {
     match error {
         dtls::DtlsError::FingerprintMismatch | dtls::DtlsError::Crypto => TransportError::Crypto,
         dtls::DtlsError::BufferTooSmall | dtls::DtlsError::OutputFull => TransportError::QueueFull,
         dtls::DtlsError::InvalidState => TransportError::Protocol,
     }
-}
-
-fn secure_output_buffer(
-    layout: srtp::ProtectionLayout,
-    prefix: Option<[u8; 2]>,
-) -> Result<Vec<u8>, TransportError> {
-    let prefix_len = prefix.map_or(0, |bytes| bytes.len());
-    let required = prefix_len
-        .checked_add(layout.initialized_bytes)
-        .ok_or(TransportError::QueueFull)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(required)
-        .map_err(|_| TransportError::QueueFull)?;
-    bytes.resize(required, 0);
-    if let Some(prefix) = prefix {
-        bytes
-            .get_mut(..prefix.len())
-            .ok_or(TransportError::Protocol)?
-            .copy_from_slice(&prefix);
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1859,7 +1807,17 @@ mod tests {
         );
         left.send_rtcp(&compound_control).unwrap();
         assert!(left.transmissions.capacity() < queue_capacity);
-        assert!(left.poll_prepared().unwrap().bytes.len() > compound_control.len());
+        let tcp = left.poll_prepared().unwrap();
+        assert_eq!(tcp.wire_len, tcp.bytes.len() + 2);
+        assert_eq!(
+            tcp.bytes.len(),
+            left.srtp
+                .as_ref()
+                .unwrap()
+                .rtcp_layout(compound_control.len())
+                .unwrap()
+                .wire_bytes
+        );
         left.selected.as_mut().unwrap().envelope = udp;
         left.transmissions.assert_storage();
         drop(caller_owned);

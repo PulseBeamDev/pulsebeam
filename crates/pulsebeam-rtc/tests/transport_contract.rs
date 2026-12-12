@@ -75,15 +75,10 @@ fn connection(local: SocketAddr, tcp: bool) -> (RtcConnection, Instant) {
 
 fn input(local: SocketAddr, remote: SocketAddr, tcp: bool, payload: Bytes) -> NetworkInput {
     if tcp {
-        let mut frame = u16::try_from(payload.len())
-            .expect("frame length")
-            .to_be_bytes()
-            .to_vec();
-        frame.extend_from_slice(&payload);
         NetworkInput::IceTcp {
             local,
             remote,
-            frame: Bytes::from(frame),
+            payload,
         }
     } else {
         NetworkInput::Udp {
@@ -263,13 +258,7 @@ fn authenticated_ice_replies_use_exact_udp_and_tcp_tuples() {
                         }
                     };
                     assert_eq!(packet.target, expected);
-                    let message = if tcp {
-                        let length = u16::from_be_bytes(packet.payload[..2].try_into().unwrap());
-                        assert_eq!(usize::from(length), packet.payload.len() - 2);
-                        &packet.payload[2..]
-                    } else {
-                        packet.payload.as_ref()
-                    };
+                    let message = &packet.payload;
                     assert_eq!(
                         &message[..2],
                         &[0x01, 0x01],
@@ -331,11 +320,11 @@ fn route_hints_and_invalid_credentials_never_get_success_replies() {
 }
 
 #[test]
-fn tcp_input_requires_exactly_one_complete_rfc4571_frame() {
+fn tcp_input_requires_a_nonempty_body_representable_by_rfc4571() {
     let local = "192.0.2.1:5000".parse().expect("local");
     let remote = "192.0.2.2:5001".parse().expect("remote");
     let (mut connection, at) = connection(local, true);
-    for bytes in [vec![], vec![0], vec![0, 2, 0], vec![0, 1, 0, 0]] {
+    for bytes in [vec![], vec![0; 65_536]] {
         let dropped = connection.stats().connection.dropped_network_inputs;
         connection
             .receive(
@@ -344,7 +333,7 @@ fn tcp_input_requires_exactly_one_complete_rfc4571_frame() {
                 NetworkInput::IceTcp {
                     local,
                     remote,
-                    frame: Bytes::from(bytes),
+                    payload: Bytes::from(bytes),
                 },
             )
             .expect("malformed input is isolated");

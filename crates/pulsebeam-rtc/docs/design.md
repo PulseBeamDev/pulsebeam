@@ -127,9 +127,9 @@ quality, replay and playback policy remain outside RTC.
 Feed one `NetworkInput` to `receive(now, arrival, input)`. `now` is execution
 time; `arrival` is the actual receive timestamp and must not be later than
 `now`. Preserve it when socket processing is delayed. UDP input owns one
-datagram. ICE-TCP input owns exactly one complete RFC 4571 frame, including its
-length prefix. Malformed network traffic is isolated and counted rather than
-made into media events.
+datagram. ICE-TCP input and output carry one RFC 4571 body without its length
+prefix. The socket adapter handles framing. RTC counts malformed packet bodies
+as drops rather than emitting media events.
 
 Call `poll(now)` for protocol progress, including due timers. Its owned result
 is one of:
@@ -307,8 +307,8 @@ not an RTC registry or retry service.
 
 The native interoperability fixture proves an active client against a passive
 RTC candidate using libwebrtc's native `AsyncTCPSocket` framing. The controlled
-socket accepts whole writes in this fixture; it passes complete RFC 4571 frames
-unchanged in both directions, rather than adding or stripping another prefix.
+socket accepts whole writes in this fixture. The fixture adapter checks and
+removes the native length prefix and supplies it on writes to the native socket.
 Runtime socket proof separately covers partial byte-stream writes and stale-socket
 filtering; this whole-write fixture is not that byte-stream proof.
 

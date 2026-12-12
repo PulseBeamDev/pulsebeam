@@ -1489,8 +1489,9 @@ impl<M> PeerFixture<M> {
                     return false;
                 };
                 let bytes = match input {
-                    NetworkInput::Udp { payload, .. } => payload.as_ref(),
-                    NetworkInput::IceTcp { frame, .. } => frame.get(2..).expect("complete frame"),
+                    NetworkInput::Udp { payload, .. } | NetworkInput::IceTcp { payload, .. } => {
+                        payload.as_ref()
+                    }
                 };
                 *due <= self.at()
                     && bytes.first().is_some_and(|byte| byte >> 6 == 2)
@@ -1974,7 +1975,7 @@ impl<M> PeerFixture<M> {
                         input: NetworkInput::IceTcp {
                             local: SocketAddr::new(stream.local.ip(), stream.local.port()),
                             remote: SocketAddr::new(stream.remote.ip(), stream.remote.port()),
-                            frame: Bytes::from(packet.payload),
+                            payload: Bytes::from(packet.payload).slice(2..),
                         },
                     });
                     self.network_adapter
@@ -2245,15 +2246,7 @@ impl<M> PeerFixture<M> {
                                             == remote
                                 })
                                 .expect("output identifies an admitted TCP stream");
-                            let length = u16::from_be_bytes(
-                                transmit.payload[..2].try_into().expect("RFC 4571 prefix"),
-                            );
-                            let packet = &transmit.payload[2..];
-                            assert_eq!(
-                                usize::from(length),
-                                packet.len(),
-                                "complete RFC 4571 output"
-                            );
+                            let packet = transmit.payload.as_ref();
                             if self.observe_egress
                                 && let Some(header) = fixture_rtp_header(packet, self.extension_ids)
                             {
@@ -2262,8 +2255,12 @@ impl<M> PeerFixture<M> {
                                 }
                                 self.headers.push_back(header);
                             }
+                            let length = u16::try_from(packet.len()).expect("RFC 4571 body limit");
+                            let mut frame = Vec::with_capacity(packet.len() + 2);
+                            frame.extend_from_slice(&length.to_be_bytes());
+                            frame.extend_from_slice(packet);
                             self.network_adapter
-                                .inject_tcp_data(stream.local, stream.remote, &transmit.payload)
+                                .inject_tcp_data(stream.local, stream.remote, &frame)
                                 .expect("native TCP client receives framed RTC output");
                             return None;
                         }

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::{PreparedTransmit, TransportError, secure_output_buffer, srtp::ProtectionLayout};
+use super::{PreparedTransmit, TransportError, srtp::ProtectionLayout};
 
 pub(super) struct SlotReservation {
     expanded: Option<VecDeque<PreparedTransmit>>,
@@ -52,14 +52,14 @@ impl OutputQueue {
     pub(super) fn secure_packet(
         &mut self,
         layout: ProtectionLayout,
-        prefix: Option<[u8; 2]>,
     ) -> Result<Vec<u8>, TransportError> {
-        let minimum = layout
-            .initialized_bytes
-            .checked_add(prefix.map_or(0, |bytes| bytes.len()))
-            .ok_or(TransportError::QueueFull)?;
-        self.preflight(minimum)?;
-        secure_output_buffer(layout, prefix)
+        self.preflight(layout.initialized_bytes)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(layout.initialized_bytes)
+            .map_err(|_| TransportError::QueueFull)?;
+        bytes.resize(layout.initialized_bytes, 0);
+        Ok(bytes)
     }
 
     pub(super) fn reserve_slot(

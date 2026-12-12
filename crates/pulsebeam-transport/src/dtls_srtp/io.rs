@@ -20,11 +20,11 @@ pub enum NetworkInput {
         ecn: Option<EcnCodepoint>,
         payload: bytes::Bytes,
     },
-    /// One complete RFC4571 frame. The caller filters retired socket incarnations.
+    /// One RFC 4571 body, without its length. The caller filters retired sockets.
     IceTcp {
         local: SocketAddr,
         remote: SocketAddr,
-        frame: bytes::Bytes,
+        payload: bytes::Bytes,
     },
 }
 
@@ -74,5 +74,6 @@ pub enum TransmitKind {
 pub struct Transmit {
     pub kind: TransmitKind,
     pub target: TransmitTarget,
+    /// One datagram body. TCP writers supply the RFC 4571 length.
     pub payload: bytes::Bytes,
 }

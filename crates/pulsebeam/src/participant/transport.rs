@@ -90,12 +90,6 @@ fn sdp_fabric_profile(
     }
 }
 
-fn tcp_frame_payload(frame: &[u8]) -> Option<&[u8]> {
-    let length = u16::from_be_bytes(frame.get(..2)?.try_into().ok()?);
-    let payload = frame.get(2..)?;
-    (usize::from(length) == payload.len()).then_some(payload)
-}
-
 fn egress_extensions(
     values: RtpExtensions,
     writer: &mut pulsebeam_core::dd::DependencyDescriptorWriter,
@@ -485,15 +479,13 @@ impl RtcDriver {
                 }
             }
             TransmitTarget::IceTcp { remote, .. } => {
-                if let Some(submission) = tcp_frame_payload(&scoped.transmit.payload)
-                    .filter(|payload| !payload.is_empty())
-                    .and_then(|payload| {
-                        self.with_tcp_writer(remote, scoped.tcp_flow, payload, |writer| {
-                            Some(crate::ice_tcp::SubmittedWrite {
-                                flow: writer.route.id,
-                                grant: direct.as_ref().map(|matched| matched.grant().clone()),
-                                completion: writer.try_send_tracked(payload, expiry, direct)?,
-                            })
+                let payload = &scoped.transmit.payload;
+                if let Some(submission) =
+                    self.with_tcp_writer(remote, scoped.tcp_flow, payload, |writer| {
+                        Some(crate::ice_tcp::SubmittedWrite {
+                            flow: writer.route.id,
+                            grant: direct.as_ref().map(|matched| matched.grant().clone()),
+                            completion: writer.try_send_tracked(payload, expiry, direct)?,
                         })
                     })
                 {
@@ -653,16 +645,9 @@ impl RtcDriver {
                         }
                     }
                     TransmitTarget::IceTcp { local, remote, .. } => {
-                        // The I/O task owns RFC 4571 framing and all partial writes.
-                        match tcp_frame_payload(&tx.payload) {
-                            Some([]) => {}
-                            Some(payload) => {
-                                // Deferred replies belong to the original socket, even after EOF.
-                                let flow = self.tcp_flow_for(local, remote);
-                                self.send_tcp(remote, flow, payload);
-                            }
-                            None => self.rtc.abort(),
-                        }
+                        // Deferred replies belong to the original socket, even after EOF.
+                        let flow = self.tcp_flow_for(local, remote);
+                        self.send_tcp(remote, flow, &tx.payload);
                     }
                 }
                 TransportPollOutput::Transmit
@@ -1438,12 +1423,7 @@ impl RtcDriver {
                         id,
                         address,
                     } = packet.route;
-                    let Ok(length) = u16::try_from(packet.packet.len()) else {
-                        return IngressResult::Received;
-                    };
-                    let mut frame = Vec::with_capacity(packet.packet.len().saturating_add(2));
-                    frame.extend_from_slice(&length.to_be_bytes());
-                    frame.extend_from_slice(&packet.packet);
+
                     (
                         NetworkProtocol::IceTcp,
                         local,
@@ -1454,7 +1434,7 @@ impl RtcDriver {
                         NetworkInput::IceTcp {
                             local,
                             remote,
-                            frame: rtc_bytes(&frame),
+                            payload: packet.packet.into(),
                         },
                     )
                 }

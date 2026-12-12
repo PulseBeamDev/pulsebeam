@@ -69,8 +69,9 @@ fn accept_peer(
 Send the returned SDP answer through the application's signaling channel.
 Then use the connection directly:
 
-* `receive(now, arrival, input)` accepts a UDP datagram or one complete RFC 4571
-  ICE-TCP frame. Preserve actual arrival separately from delayed processing.
+* `receive(now, arrival, input)` accepts one packet body on UDP or ICE-TCP.
+  The TCP adapter reads and writes the RFC 4571 length prefix outside RTC.
+  Preserve actual arrival separately from delayed processing.
 * `poll(now)` services protocol work and due timers, returning an event,
   committed transmit, next wakeup, or terminal close. Honor an immediate wakeup
   as runnable work. A caller can yield after a bounded output batch.
@@ -654,13 +655,11 @@ not an RSS bound. Packet-window,
 parser/input-status, ACK-edge interval and synthetic-work limits are unchanged.
 
 Secure RTP/RTCP preparation derives wire and initialized buffer lengths from the
-selected native cipher. The final packet buffer, including ICE-TCP prefix and CTR
-scratch space, is allocated fallibly before protection. Protection writes into that
-caller-owned allocation without growing it or allocating another framing buffer.
-Provider-internal storage is outside this packet-storage contract. It rejects
-bodies above ICE-TCP's 65,535-byte framing limit
-before reserving a queue slot or protecting a packet; an SRTCP rejection does not
-consume its index. UDP has no framing limit at this seam, not a path-MTU guarantee.
+selected cipher. The packet buffer includes CTR scratch space but no framing.
+The TCP writer supplies the length prefix. RTC counts those two bytes in wire
+admission and history. Transport rejects bodies above ICE-TCP's 65,535-byte
+limit or managed UDP's 1,232-byte limit before reserving a queue slot or
+protecting a packet. Rejection at this stage does not consume an SRTCP index.
 `ConnectionLimits::max_transport_output_bytes` defaults to 8 MiB and funds
 queued packet Vec capacity for all datagram kinds and actual output-queue backing.
 The SCTP plaintext stage and preselection inbound DTLS queue independently apply
@@ -682,7 +681,6 @@ not merely truncated wire length. The allowance excludes allocator overhead,
 temporary growth/staging overlaps, provider-internal crypto storage and pending
 inbound DTLS; it is not an RSS bound. Required ICE/DTLS/SCTP control output
 that cannot be queued still fails the transport under its existing failure policy.
-The serializer keeps its defensive framing check.
 
 `write_rtp` addresses an unambiguous active outbound MID. Use
 `write_rtp_encoding` with its configured primary SSRC when that MID has multiple

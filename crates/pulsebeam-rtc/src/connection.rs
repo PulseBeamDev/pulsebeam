@@ -2737,8 +2737,9 @@ mod tests {
         assert_eq!(report.extended_highest_sequence, 65_538);
         let (observed, input) = fixture.observe_source(b"late-after-retirement");
         let protected = match &input {
-            NetworkInput::Udp { payload, .. } => payload.clone(),
-            NetworkInput::IceTcp { frame, .. } => frame.slice(2..),
+            NetworkInput::Udp { payload, .. } | NetworkInput::IceTcp { payload, .. } => {
+                payload.clone()
+            }
         };
         assert_eq!(
             crate::ingress::SSRC_GUARD_BYTES,

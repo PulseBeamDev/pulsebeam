@@ -630,24 +630,15 @@ mod tests {
                 Err(SrtpError::OutputFull)
             );
             assert!(short.iter().all(|byte| *byte == 0xa5));
-            let prefix = u16::try_from(layout.wire_bytes).unwrap().to_be_bytes();
-            let mut protected = super::super::secure_output_buffer(layout, Some(prefix)).unwrap();
+            let mut protected = vec![0; layout.initialized_bytes];
             let pointer = protected.as_ptr();
             let capacity = protected.capacity();
             let written = sender
-                .protect_rtp_into(
-                    &rtp,
-                    1,
-                    Some(layout.wire_bytes),
-                    &mut protected[prefix.len()..],
-                )
+                .protect_rtp_into(&rtp, 1, Some(layout.wire_bytes), &mut protected)
                 .unwrap();
             assert_eq!(written, layout.wire_bytes);
-            assert_eq!(&protected[..prefix.len()], &prefix);
             assert_eq!(protected.as_ptr(), pointer);
             assert_eq!(protected.capacity(), capacity);
-            let end = prefix.len().checked_add(written).unwrap();
-            protected.copy_within(prefix.len()..end, 0);
             protected.truncate(written);
             assert_eq!(protected.len(), layout.wire_bytes);
             assert!(protected.capacity() >= layout.initialized_bytes);
