@@ -33,7 +33,7 @@
     description?.sdp
       .split(/\r?\n/)
       .filter((line) =>
-        /^(m=|a=(mid:|group:|bundle-only|ice-ufrag:|ice-pwd:|fingerprint:|setup:|sctp-port:))/.test(
+        /^(m=|a=(mid:|group:|inactive|bundle-only|ice-ufrag:|ice-pwd:|fingerprint:|setup:|sctp-port:))/.test(
           line,
         ),
       )
@@ -1062,11 +1062,16 @@
     for (const observedPeer of peers) {
       const offers = localOffers.get(observedPeer);
       const initial = offers?.[0];
+      const audio = initial
+        ?.join("\n")
+        .split(/^m=/m)
+        .filter((section) => section.startsWith("audio "));
       assert(
         initial?.some((line) => line.startsWith("m=application ")) &&
           initial.filter((line) => line.startsWith("m=video ")).length <= 5 &&
-          !initial.some((line) => line.startsWith("m=audio ")),
-        "bootstrap uses the SCTP anchor and bounded video reservations",
+          audio.length === 1 &&
+          /^a=inactive$/m.test(audio[0]),
+        "bootstrap uses SCTP, bounded video reservations and one inactive audio template",
       );
       const transport = (offer) =>
         JSON.stringify(

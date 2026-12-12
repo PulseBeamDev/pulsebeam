@@ -391,7 +391,6 @@ struct Attempt {
     resources: Option<OfferResources>,
     request: Option<CreateRequest>,
     candidate: Option<Candidate>,
-    answer_applied: bool,
     transport_connected: bool,
     signaling_open: bool,
     early_signaling: VecDeque<Vec<u8>>,
@@ -1986,7 +1985,6 @@ impl Agent {
             resources: None,
             request: None,
             candidate: None,
-            answer_applied: false,
             transport_connected: false,
             signaling_open: false,
             early_signaling: VecDeque::new(),
@@ -2033,7 +2031,7 @@ impl Agent {
                 offer,
                 resources,
             } => self.offer_created(generation, offer, resources),
-            RtcEvent::BootstrapMediaPrepared {
+            RtcEvent::AnswerApplied {
                 generation,
                 preparation,
             } => {
@@ -2058,6 +2056,8 @@ impl Agent {
                             &candidate.rtp,
                         )
                     }));
+                    self.update_attempt_state();
+                    self.try_activate()?;
                 }
                 Ok(())
             }
@@ -2088,25 +2088,15 @@ impl Agent {
                 self.media_observed(generation, bindings);
                 Ok(())
             }
-            RtcEvent::AnswerApplied { generation } => {
-                if let Some(attempt) = self.attempt.as_mut()
-                    && attempt.generation == generation
-                {
-                    attempt.answer_applied = true;
-                    self.update_attempt_state();
-                    self.try_activate()?;
-                }
-                Ok(())
-            }
             RtcEvent::BootstrapRejected {
                 generation,
                 message,
             } => {
-                if self
-                    .attempt
-                    .as_ref()
-                    .is_some_and(|attempt| attempt.generation == generation)
-                {
+                if self.attempt.as_ref().is_some_and(|attempt| {
+                    attempt.generation == generation
+                        && attempt.stage == AttemptStage::ApplyingAnswer
+                        && attempt.media_preparation.is_none()
+                }) {
                     self.fail_attempt(Failure::protocol(message));
                 }
                 Ok(())
@@ -2406,6 +2396,13 @@ impl Agent {
 
     fn handle_http(&mut self, event: HttpEvent) -> Result<(), AgentError> {
         match event {
+            HttpEvent::Cancelled { operation } => {
+                self.orphaned_creates.retain_mut(|claim| {
+                    claim.operations.retain(|alias| *alias != operation);
+                    !claim.operations.is_empty()
+                });
+                Ok(())
+            }
             HttpEvent::Response {
                 operation,
                 response,
@@ -3298,7 +3295,7 @@ impl Agent {
         let ready = self.attempt.as_ref().is_some_and(|attempt| {
             attempt.candidate.is_some()
                 && attempt.resources.is_some()
-                && attempt.answer_applied
+                && attempt.media_preparation.is_some()
                 && attempt.transport_connected
                 && attempt.signaling_open
                 && attempt.resources.as_ref().is_some_and(|resources| {
@@ -3448,7 +3445,7 @@ impl Agent {
             AttemptStage::ApplyingAnswer if self.transport == Transport::Lite => {
                 ConnectionState::WaitingForTransport
             }
-            AttemptStage::ApplyingAnswer if !attempt.answer_applied => {
+            AttemptStage::ApplyingAnswer if attempt.media_preparation.is_none() => {
                 ConnectionState::ApplyingAnswer
             }
             AttemptStage::ApplyingAnswer if !attempt.transport_connected => {
@@ -4778,25 +4775,27 @@ mod preparation_tests {
     fn bootstrap_rtp_callbacks_cannot_retarget_an_active_or_future_generation() {
         let (mut agent, generation, _) =
             crate::tests::native_connection::connected(Default::default());
+        let applied = agent.active.legacy_fixture().media_preparation.clone();
+        assert!(matches!(applied, Some(Ok(_))));
         agent
-            .handle(HostEvent::Rtc(RtcEvent::BootstrapMediaPrepared {
+            .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
                 generation,
-                preparation: Ok(Default::default()),
+                preparation: Err(crate::client_sdp::Error::Observation),
             }))
             .unwrap();
-        assert!(agent.active.legacy_fixture().media_preparation.is_none());
+        assert_eq!(agent.active.legacy_fixture().media_preparation, applied);
         agent.command(AgentCommand::Reconnect).unwrap();
         let candidate = agent.attempt.as_ref().unwrap().generation;
         for generation in [generation, candidate] {
             agent
-                .handle(HostEvent::Rtc(RtcEvent::BootstrapMediaPrepared {
+                .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
                     generation,
                     preparation: Err(crate::client_sdp::Error::Observation),
                 }))
                 .unwrap();
         }
         assert!(agent.attempt.as_ref().unwrap().media_preparation.is_none());
-        assert!(agent.active.legacy_fixture().media_preparation.is_none());
+        assert_eq!(agent.active.legacy_fixture().media_preparation, applied);
     }
 
     #[test]

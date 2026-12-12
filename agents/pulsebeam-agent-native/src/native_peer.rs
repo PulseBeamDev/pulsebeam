@@ -534,12 +534,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         Ok(())
     }
 
-    fn initialize_sdp(
-        &mut self,
-    ) -> Result<
-        Result<agent_core::client_sdp::Bindings, agent_core::client_sdp::Error>,
-        rtc::PeerError,
-    > {
+    fn initialize_sdp(&mut self) -> Result<RtcEvent, rtc::PeerError> {
         if self.sdp.is_some() {
             return Err(error("bootstrap context is already installed"));
         }
@@ -554,34 +549,19 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         let answer = descriptions
             .remote()
             .ok_or_else(|| error("applied remote bootstrap is absent"))?;
-        let mut context = capabilities
-            .applied_context(&offer.sdp, &answer.sdp, self.generation)
+        let (executor, event) = capabilities
+            .applied_answer(
+                &offer.sdp,
+                &answer.sdp,
+                self.generation,
+                self.bindings
+                    .values()
+                    .map(|binding| (&binding.slot, Some(binding.mid.clone()))),
+                |slot| self.bootstrap_reservations.contains(slot),
+            )
             .map_err(|_| error("unsupported applied bootstrap SDP"))?;
-        let slots = self
-            .bindings
-            .values()
-            .map(|binding| (binding.slot.clone(), binding.mid.clone()))
-            .collect::<Vec<_>>();
-        let preparation =
-            agent_core::adopt_bootstrap_media(&mut context, &slots).and_then(|bindings| {
-                let mids = self
-                    .bootstrap_reservations
-                    .iter()
-                    .filter_map(|slot| {
-                        let mid = &self.bindings.get(slot)?.mid;
-                        bindings
-                            .receptions
-                            .iter()
-                            .chain(&bindings.publications)
-                            .any(|binding| &binding.mid == mid)
-                            .then(|| mid.clone())
-                    })
-                    .collect::<Vec<_>>();
-                context.reserve_bootstrap_media(&mids)?;
-                Ok(bindings)
-            });
-        self.sdp = Some(agent_core::client_sdp::Executor::new(context));
-        Ok(preparation)
+        self.sdp = Some(executor);
+        Ok(event)
     }
 
     pub(crate) fn create_data_channel(
@@ -781,8 +761,8 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                             self.stage = Stage::Gathering;
                         }
                         Stage::SettingRemote(operation) if operation == done.operation_id => {
-                            let preparation = match self.initialize_sdp() {
-                                Ok(preparation) => preparation,
+                            let applied = match self.initialize_sdp() {
+                                Ok(event) => event,
                                 Err(error) => {
                                     self.stage = Stage::Rejected;
                                     progress.events.push(HostEvent::Rtc(
@@ -794,18 +774,8 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                                     continue;
                                 }
                             };
-                            progress.events.push(HostEvent::Rtc(
-                                RtcEvent::BootstrapMediaPrepared {
-                                    generation: self.generation,
-                                    preparation,
-                                },
-                            ));
                             self.stage = Stage::Ready;
-                            progress
-                                .events
-                                .push(HostEvent::Rtc(RtcEvent::AnswerApplied {
-                                    generation: self.generation,
-                                }));
+                            progress.events.push(HostEvent::Rtc(applied));
                             self.connection_event(&mut progress.events);
                         }
                         _ => return Err(error("unattributed native signaling completion")),

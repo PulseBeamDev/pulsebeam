@@ -67,7 +67,8 @@ pub enum RtcEvent {
         offer: String,
         resources: OfferResources,
     },
-    BootstrapMediaPrepared {
+    /// The answer is installed. Preparation failure affects media, not control.
+    AnswerApplied {
         generation: Generation,
         preparation: Result<crate::client_sdp::Bindings, crate::client_sdp::Error>,
     },
@@ -82,9 +83,7 @@ pub enum RtcEvent {
         generation: Generation,
         bindings: crate::client_sdp::Bindings,
     },
-    AnswerApplied {
-        generation: Generation,
-    },
+
     BootstrapRejected {
         generation: Generation,
         message: String,
@@ -110,6 +109,8 @@ pub enum RtcEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpEvent {
+    /// Cancellation won the race. No response can follow for this operation.
+    Cancelled { operation: OperationId },
     Response {
         operation: OperationId,
         response: HttpResponse,

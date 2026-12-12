@@ -61,9 +61,8 @@ const FRAME_BUDGET: usize = STREAM_FRAMES - 1;
 const COMBINED_FRAME_BUDGET: usize = STREAM_FRAMES - 2;
 const PLAYOUT: Duration = Duration::from_millis(10);
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
-// Bound the host I/O future, including connect, headers and body. A timeout is
-// an ordinary HTTP failure for core's existing cancellation/retry policy.
-const SIGNALING_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const SIGNALING_HTTP_TIMEOUT: Duration =
+    Duration::from_millis(agent_core::HttpRequest::TIMEOUT_MS as u64);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -1275,12 +1274,9 @@ where
         if let HostEvent::Rtc(event) = &event {
             let (generation, kind) = match event {
                 RtcEvent::OfferCreated { generation, .. } => (generation, "offer_created"),
-                RtcEvent::AnswerApplied { generation } => (generation, "answer_applied"),
+                RtcEvent::AnswerApplied { generation, .. } => (generation, "answer_applied"),
                 RtcEvent::MediaPrepared { generation, .. } => (generation, "media_prepared"),
                 RtcEvent::MediaObserved { generation, .. } => (generation, "media_observed"),
-                RtcEvent::BootstrapMediaPrepared { generation, .. } => {
-                    (generation, "bootstrap_media_prepared")
-                }
                 RtcEvent::BootstrapRejected { generation, .. } => {
                     (generation, "bootstrap_rejected")
                 }

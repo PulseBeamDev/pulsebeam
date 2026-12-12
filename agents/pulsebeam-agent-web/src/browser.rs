@@ -15,8 +15,8 @@ use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    AbortController, Event, Headers, MediaStreamTrack, MessageEvent, Request, RequestInit,
-    RequestRedirect, Response, RtcBundlePolicy, RtcConfiguration, RtcDataChannel,
+    AbortController, AbortSignal, Event, Headers, MediaStreamTrack, MessageEvent, Request,
+    RequestInit, RequestRedirect, Response, RtcBundlePolicy, RtcConfiguration, RtcDataChannel,
     RtcDataChannelInit, RtcDataChannelState, RtcDataChannelType, RtcPeerConnection,
     RtcPeerConnectionState, RtcRtpSender, RtcRtpTransceiver, RtcRtpTransceiverDirection,
     RtcRtpTransceiverInit, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
@@ -203,7 +203,6 @@ struct Peer {
     connection: RtcPeerConnection,
     sdp: Option<agent_core::client_sdp::Executor>,
     transceivers: Vec<(MediaSlot, RtcRtpTransceiver)>,
-    bootstrap_reservations: Vec<MediaSlot>,
     receiver_mids: BTreeMap<u32, String>,
     remote_tracks: BTreeMap<String, RemoteTrackState>,
     channels: BTreeMap<u64, DataChannel>,
@@ -1629,7 +1628,13 @@ impl RuntimeInner {
         specs: &[DataChannelSpec],
     ) -> Result<Peer, FailureClass> {
         let global = js_sys::global();
+        let signal = Reflect::get(&global, &JsValue::from_str("AbortSignal"))
+            .map_err(|_| FailureClass::Unsupported)?;
         if web_sys::window().is_none()
+            || ["any", "timeout"].iter().any(|name| {
+                !Reflect::get(&signal, &JsValue::from_str(name))
+                    .is_ok_and(|value| value.is_function())
+            })
             || [
                 "RTCPeerConnection",
                 "Request",
@@ -1802,13 +1807,11 @@ impl RuntimeInner {
             connection.close();
             return Err(FailureClass::Transient);
         };
-        let bootstrap_reservations = transceivers.iter().map(|(slot, _)| slot.clone()).collect();
         Ok(Peer {
             generation,
             connection,
             sdp: None,
             transceivers,
-            bootstrap_reservations,
             receiver_mids: BTreeMap::new(),
             remote_tracks: BTreeMap::new(),
             channels,
@@ -2072,11 +2075,7 @@ impl RuntimeInner {
             .filter(|_| channels.next().is_none())
             .ok_or_else(|| "offer must have exactly one control channel".to_owned())?;
         let resources = OfferResources {
-            reserved_mids: slots
-                .iter()
-                .filter(|binding| peer.bootstrap_reservations.contains(&binding.slot))
-                .map(|binding| binding.mid.clone())
-                .collect(),
+            reserved_mids: slots.iter().map(|binding| binding.mid.clone()).collect(),
             slots,
             signaling_channel,
             data_channels: Vec::new(),
@@ -2090,8 +2089,7 @@ impl RuntimeInner {
         &self,
         generation: Generation,
         capabilities: &agent_core::BootstrapCapabilities,
-    ) -> Result<Result<agent_core::client_sdp::Bindings, agent_core::client_sdp::Error>, String>
-    {
+    ) -> Result<RtcEvent, String> {
         let mut peers = self.peers.borrow_mut();
         let peer = peers
             .get_mut(&generation.get())
@@ -2107,38 +2105,19 @@ impl RuntimeInner {
             .connection
             .remote_description()
             .ok_or_else(|| "applied remote bootstrap is absent".to_owned())?;
-        let mut context = capabilities
-            .applied_context(&offer.sdp(), &answer.sdp(), generation)
+        let (executor, event) = capabilities
+            .applied_answer(
+                &offer.sdp(),
+                &answer.sdp(),
+                generation,
+                peer.transceivers
+                    .iter()
+                    .map(|(slot, transceiver)| (slot, transceiver.mid())),
+                |_| true,
+            )
             .map_err(|_| "unsupported applied bootstrap SDP".to_owned())?;
-        let preparation = (|| {
-            let slots = peer
-                .transceivers
-                .iter()
-                .map(|(slot, transceiver)| {
-                    transceiver
-                        .mid()
-                        .map(|mid| (slot.clone(), mid))
-                        .ok_or(agent_core::client_sdp::Error::Identifier)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let bindings = agent_core::adopt_bootstrap_media(&mut context, &slots)?;
-            let mids = slots
-                .iter()
-                .filter(|(slot, mid)| {
-                    peer.bootstrap_reservations.contains(slot)
-                        && bindings
-                            .receptions
-                            .iter()
-                            .chain(&bindings.publications)
-                            .any(|binding| &binding.mid == mid)
-                })
-                .map(|(_, mid)| mid.clone())
-                .collect::<Vec<_>>();
-            context.reserve_bootstrap_media(&mids)?;
-            Ok(bindings)
-        })();
-        peer.sdp = Some(agent_core::client_sdp::Executor::new(context));
-        Ok(preparation)
+        peer.sdp = Some(executor);
+        Ok(event)
     }
 
     fn apply_answer(
@@ -2167,14 +2146,7 @@ impl RuntimeInner {
                 }
                 match result {
                     Ok(_) => match inner.initialize_sdp(generation, &capabilities) {
-                        Ok(preparation) => {
-                            inner.send_event(HostEvent::Rtc(RtcEvent::BootstrapMediaPrepared {
-                                generation,
-                                preparation,
-                            }));
-                            inner
-                                .send_event(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }));
-                        }
+                        Ok(event) => inner.send_event(HostEvent::Rtc(event)),
                         Err(error) => {
                             inner.report_error(format!(
                                 "generation={} bootstrap rejected: {error}",
@@ -2261,20 +2233,20 @@ impl RuntimeInner {
                     let Some(inner) = weak.upgrade() else {
                         return;
                     };
-                    if inner
+                    let cancelled = inner
                         .requests
                         .borrow_mut()
                         .remove(&operation.get())
-                        .is_none()
-                    {
-                        return;
-                    }
+                        .is_none();
                     match result {
                         Ok(response) => {
                             inner.send_event(HostEvent::Http(HttpEvent::Response {
                                 operation,
                                 response,
                             }));
+                        }
+                        Err(_) if cancelled => {
+                            inner.send_event(HostEvent::Http(HttpEvent::Cancelled { operation }));
                         }
                         Err(error) => inner.http_failed(operation, error),
                     }
@@ -2793,7 +2765,9 @@ fn browser_request(
     };
     init.set_method(method);
     init.set_redirect(RequestRedirect::Error);
-    init.set_signal(Some(&controller.signal()));
+    let timeout = AbortSignal::timeout_with_u32(agent_core::HttpRequest::TIMEOUT_MS);
+    let signals = Array::of2(&controller.signal(), &timeout);
+    init.set_signal(Some(&AbortSignal::any(&signals)));
     if !request.body.is_empty() {
         let body = Uint8Array::from(request.body.as_slice());
         init.set_body(&body);
@@ -2817,7 +2791,7 @@ async fn fetch(request: Request) -> Result<HttpResponse, String> {
         .dyn_into()
         .map_err(|value| format!("fetch returned a non-Response value: {}", js_message(value)))?;
     let mut headers = Vec::new();
-    for name in ["location", "content-type", "etag", "retry-after"] {
+    for name in HttpResponse::SIGNALING_HEADERS {
         if let Some(value) = response.headers().get(name).map_err(js_message)? {
             headers.push(HttpHeader {
                 name: name.to_owned(),

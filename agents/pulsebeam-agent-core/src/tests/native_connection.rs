@@ -410,7 +410,10 @@ pub(super) fn complete_initial_state(
         }))
         .unwrap();
     agent
-        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }))
+        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
+            generation,
+            preparation: Ok(Default::default()),
+        }))
         .unwrap();
     observe(agent, generation, channel, vec![grant(1)]);
     agent

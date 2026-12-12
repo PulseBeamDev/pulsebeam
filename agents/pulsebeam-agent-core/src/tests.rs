@@ -1037,7 +1037,10 @@ fn activate_connection(
         .unwrap();
     assert_eq!(agent.snapshot().connection, applying);
     agent
-        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }))
+        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
+            generation,
+            preparation: Ok(Default::default()),
+        }))
         .unwrap();
 }
 
@@ -1784,13 +1787,12 @@ fn malformed_offer_resources_are_rejected_without_consuming_the_attempt() {
         Effect::Rtc(RtcEffect::ApplyAnswer { .. })
     ));
     agent
-        .handle(HostEvent::Rtc(RtcEvent::BootstrapMediaPrepared {
+        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
             generation,
             preparation: Ok(client_sdp::Bindings::default()),
         }))
         .unwrap();
     for event in [
-        HostEvent::Rtc(RtcEvent::AnswerApplied { generation }),
         HostEvent::Rtc(RtcEvent::Connected { generation }),
         HostEvent::DataChannel(DataChannelEvent::Opened {
             generation,
@@ -1871,14 +1873,13 @@ fn unavailable_bootstrap_rtp_does_not_retry_or_reject_the_transport() {
         Effect::Rtc(RtcEffect::ApplyAnswer { .. })
     ));
     agent
-        .handle(HostEvent::Rtc(RtcEvent::BootstrapMediaPrepared {
+        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
             generation,
             preparation: Err(client_sdp::Error::Observation),
         }))
         .unwrap();
     assert!(agent.next_effect_after_turn().is_none());
     for event in [
-        HostEvent::Rtc(RtcEvent::AnswerApplied { generation }),
         HostEvent::Rtc(RtcEvent::Connected { generation }),
         HostEvent::DataChannel(DataChannelEvent::Opened {
             generation,
@@ -1931,7 +1932,10 @@ fn rejected_bootstrap_is_terminal_and_late_completion_cannot_activate() {
     );
     let terminal = agent.snapshot().clone();
     for event in [
-        HostEvent::Rtc(RtcEvent::AnswerApplied { generation }),
+        HostEvent::Rtc(RtcEvent::AnswerApplied {
+            generation,
+            preparation: Ok(Default::default()),
+        }),
         HostEvent::Rtc(RtcEvent::Connected { generation }),
         HostEvent::DataChannel(DataChannelEvent::Opened {
             generation,
@@ -1959,7 +1963,10 @@ fn connection_waits_for_every_host_boundary_and_closes_both_resources() {
     assert_eq!(agent.snapshot().connection, ConnectionState::ApplyingAnswer);
     assert!(agent.snapshot().participant_id.is_none());
     agent
-        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }))
+        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
+            generation,
+            preparation: Ok(Default::default()),
+        }))
         .unwrap();
     assert_eq!(
         agent.snapshot().connection,
@@ -2551,6 +2558,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
     agent
         .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
             generation: replacement_generation,
+            preparation: Ok(Default::default()),
         }))
         .unwrap();
     agent
@@ -3387,7 +3395,10 @@ fn native_state_received_before_activation_is_replayed_at_the_host_boundary() {
     assert!(agent.snapshot().publications.is_empty());
     assert!(agent.next_effect_after_turn().is_none());
     agent
-        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }))
+        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
+            generation,
+            preparation: Ok(Default::default()),
+        }))
         .unwrap();
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
     assert_eq!(agent.snapshot().authorization_expires_at, Some(10_001));
@@ -4413,6 +4424,7 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
         },
         RtcEvent::AnswerApplied {
             generation: replacement,
+            preparation: Ok(Default::default()),
         },
         RtcEvent::Closed {
             generation: replacement,
@@ -5102,7 +5114,10 @@ fn native_owned_source_readiness_does_not_wait_for_discovery_completion() {
                 generation,
                 channel,
             }),
-            HostEvent::Rtc(RtcEvent::AnswerApplied { generation }),
+            HostEvent::Rtc(RtcEvent::AnswerApplied {
+                generation,
+                preparation: Ok(Default::default()),
+            }),
         ] {
             agent.handle(event).unwrap();
         }
@@ -5313,7 +5328,10 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
                 generation,
                 channel: control,
             }),
-            HostEvent::Rtc(RtcEvent::AnswerApplied { generation }),
+            HostEvent::Rtc(RtcEvent::AnswerApplied {
+                generation,
+                preparation: Ok(Default::default()),
+            }),
             HostEvent::DataChannel(DataChannelEvent::Message {
                 generation,
                 channel: control,
@@ -5370,6 +5388,7 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
                 }),
                 HostEvent::Rtc(RtcEvent::AnswerApplied {
                     generation: old_generation,
+                    preparation: Ok(Default::default()),
                 }),
                 HostEvent::Http(HttpEvent::Response {
                     operation: old_operation,

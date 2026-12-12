@@ -8,6 +8,11 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
 }
 
+impl HttpRequest {
+    /// Bound the entire exchange, including the body. Expiry reports HttpEvent::Failed.
+    pub const TIMEOUT_MS: u32 = 10_000;
+}
+
 impl core::fmt::Debug for HttpRequest {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -84,6 +89,12 @@ pub(crate) fn signaling_url(value: &str) -> Option<url::Url> {
 }
 
 impl HttpResponse {
+    pub const SIGNALING_HEADERS: [&'static str; 3] = [
+        "location",
+        "etag",
+        pulsebeam_core::disclosure::CATALOG_DISCLOSURE_HEADER,
+    ];
+
     /// None attests a direct response. A reported URL must identify the
     /// exact request, not just another resource at the same origin.
     pub(crate) fn direct(&self, endpoint: &str) -> bool {

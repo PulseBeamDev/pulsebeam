@@ -1569,7 +1569,10 @@ mod tests {
                 generation,
                 channel,
             }));
-            actor.event(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }));
+            actor.event(HostEvent::Rtc(RtcEvent::AnswerApplied {
+                generation,
+                preparation: Ok(Default::default()),
+            }));
             let budget = datagram::MAX_CONTROL_BYTES;
             let client_rtp = SctpResourceRtp::new(ResourceSender::Client, budget).unwrap();
             let edge_rtp = SctpResourceRtp::new(ResourceSender::Edge, budget).unwrap();

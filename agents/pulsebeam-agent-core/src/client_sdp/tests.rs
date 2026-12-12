@@ -1090,9 +1090,10 @@ fn bootstrap_slots_correlate_actual_bindings_without_changing_the_applied_answer
         .prepare(&actual, &[request("v", true, false)])
         .unwrap();
     let mut ctx = Context::new(&actual, applied.answer(), caps(), 900, Limits::default()).unwrap();
-    let bindings = crate::adopt_bootstrap_media(
+    let bindings = crate::rtc_preparation::adopt_bootstrap_media(
         &mut ctx,
-        &[(crate::MediaSlot::LocalVideo("v0".into()), "v".into())],
+        [(&crate::MediaSlot::LocalVideo("v0".into()), Some("v".into()))],
+        |_| false,
     )
     .unwrap();
     assert_eq!(

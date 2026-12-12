@@ -569,10 +569,9 @@ fn transient_cause_survives_retry_and_budget_exhaustion_is_actionable() {
 fn unresolved_admissions_are_bounded_without_forgetting_late_cleanup() {
     let mut agent = Agent::new(config()).unwrap();
     let mut oldest = None;
-    for index in 0..crate::agent::MAX_ORPHANED_CREATES {
+    for index in 0..=crate::agent::MAX_ORPHANED_CREATES {
         let room = format!("room-{index}");
         let (generation, operation) = begin_join(&mut agent, &room);
-        oldest.get_or_insert(operation);
         agent
             .command(AgentCommand::Join(format!("room-{}", index + 1)))
             .unwrap();
@@ -584,6 +583,13 @@ fn unresolved_admissions_are_bounded_without_forgetting_late_cleanup() {
             next_effect(&mut agent),
             Effect::Http(HttpEffect::Cancel { operation })
         );
+        if index == 0 {
+            agent
+                .handle(HostEvent::Http(HttpEvent::Cancelled { operation }))
+                .unwrap();
+        } else {
+            oldest.get_or_insert(operation);
+        }
         agent
             .handle(HostEvent::Rtc(RtcEvent::Closed { generation }))
             .unwrap();
@@ -607,7 +613,7 @@ fn unresolved_admissions_are_bounded_without_forgetting_late_cleanup() {
     assert!(agent.next_effect().is_none());
     begin_join(
         &mut agent,
-        &format!("room-{}", crate::agent::MAX_ORPHANED_CREATES),
+        &format!("room-{}", crate::agent::MAX_ORPHANED_CREATES + 1),
     );
 }
 

@@ -89,20 +89,31 @@ pub struct BootstrapCapabilities {
 }
 
 impl BootstrapCapabilities {
-    pub fn applied_context(
+    pub fn applied_answer<'a>(
         &self,
         offer: &str,
         answer: &str,
         generation: Generation,
-    ) -> Result<crate::client_sdp::Context, crate::client_sdp::Error> {
+        slots: impl IntoIterator<Item = (&'a MediaSlot, Option<String>)>,
+        reserved: impl Fn(&MediaSlot) -> bool,
+    ) -> Result<(crate::client_sdp::Executor, crate::RtcEvent), crate::client_sdp::Error> {
         let [a, b, c, d, _, _, _, _] = generation.get().to_le_bytes();
-        crate::client_sdp::Context::new(
+        let mut context = crate::client_sdp::Context::new(
             offer,
             answer,
             crate::client_sdp::Capabilities::from_wire(&self.rtp)?,
             u32::from_le_bytes([a, b, c, d]),
             crate::client_sdp::Limits::default(),
-        )
+        )?;
+        let preparation =
+            crate::rtc_preparation::adopt_bootstrap_media(&mut context, slots, reserved);
+        Ok((
+            crate::client_sdp::Executor::new(context),
+            crate::RtcEvent::AnswerApplied {
+                generation,
+                preparation,
+            },
+        ))
     }
 }
 

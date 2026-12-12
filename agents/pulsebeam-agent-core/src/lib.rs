@@ -49,7 +49,6 @@ pub use id::*;
 pub use identity::*;
 pub use logging::DeferredLog;
 pub use model::*;
-pub use rtc_preparation::adopt_bootstrap_media;
 pub use signaling::SignalingError;
 pub use topic::*;
 pub use track::*;

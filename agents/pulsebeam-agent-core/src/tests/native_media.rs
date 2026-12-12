@@ -509,13 +509,12 @@ pub(super) fn begin(
     };
     assert_eq!(accepted.rtp, capabilities);
     agent
-        .handle(HostEvent::Rtc(RtcEvent::BootstrapMediaPrepared {
+        .handle(HostEvent::Rtc(RtcEvent::AnswerApplied {
             generation,
             preparation: Ok(bindings),
         }))
         .unwrap();
     for event in [
-        HostEvent::Rtc(RtcEvent::AnswerApplied { generation }),
         HostEvent::Rtc(RtcEvent::Connected { generation }),
         HostEvent::DataChannel(DataChannelEvent::Opened {
             generation,

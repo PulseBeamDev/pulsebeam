@@ -73,13 +73,16 @@ pub(crate) fn prepare_bootstrap_bindings(
     Ok(prepared)
 }
 
-pub fn adopt_bootstrap_media(
+pub(crate) fn adopt_bootstrap_media<'a>(
     context: &mut Context,
-    slots: &[(MediaSlot, String)],
+    slots: impl IntoIterator<Item = (&'a MediaSlot, Option<String>)>,
+    reserved: impl Fn(&MediaSlot) -> bool,
 ) -> Result<Bindings, Error> {
+    let mut reservations = Vec::new();
     let mut requests = Vec::new();
     for (slot, mid) in slots {
-        let Some(payload_type) = context.bootstrap_payload_type(mid)? else {
+        let mid = mid.ok_or(Error::Identifier)?;
+        let Some(payload_type) = context.bootstrap_payload_type(&mid)? else {
             continue;
         };
         let publication = matches!(slot, MediaSlot::LocalVideo(_) | MediaSlot::LocalAudio(_));
@@ -87,12 +90,17 @@ pub fn adopt_bootstrap_media(
             key: bootstrap_media_key(slot),
             group: None,
         };
+        if reserved(slot) {
+            reservations.push(mid.clone());
+        }
         requests.push(Preparation {
-            mid: mid.clone(),
+            mid,
             payload_type,
             publication: publication.then(|| owner.clone()),
             reception: (!publication).then_some(owner),
         });
     }
-    context.adopt_bootstrap_media(&requests).cloned()
+    context.adopt_bootstrap_media(&requests)?;
+    context.reserve_bootstrap_media(&reservations)?;
+    Ok(context.applied_bindings().clone())
 }
