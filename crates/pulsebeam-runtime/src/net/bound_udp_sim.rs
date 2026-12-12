@@ -1,9 +1,13 @@
 use super::{ReceiveTime, UdpMode};
-use crate::sync::Arc;
 use pulsebeam_steer::{FlowKey, FlowLookup, Verdict, steer_flow};
-use pulsebeam_udp::{BindOptions, BoundUdpSocket, Mode, simulation::Readiness};
+use pulsebeam_udp::{
+    BindOptions, BoundUdpSocket, Mode,
+    simulation::{Interfaces, Io},
+};
 
 const SIM_FLOW_CAPACITY: usize = 4096;
+#[cfg(feature = "sim-net")]
+use pulsebeam_sim_net::current_ip;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
@@ -16,7 +20,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
 };
-use turmoil::net::UdpSocket;
+#[cfg(not(feature = "sim-net"))]
+fn current_ip() -> Option<IpAddr> {
+    Some(turmoil::current_ip())
+}
 
 type ReuseportKey = (IpAddr, SocketAddr);
 
@@ -74,10 +81,7 @@ fn take_wrong_owner_injection(
 #[derive(Default)]
 struct Inbox {
     queue: VecDeque<(Vec<u8>, SocketAddr, SocketAddr, ReceiveTime)>,
-    /// Woken when `queue` goes from empty to non-empty. `notify_one` stores a
-    /// permit when nobody is waiting, so a member that is between `readable`
-    /// calls does not miss the wakeup.
-    ready: Rc<tokio::sync::Notify>,
+    reader: Option<std::task::Waker>,
 }
 
 type FlowTuple = FlowKey;
@@ -231,10 +235,7 @@ impl SimSteering {
 
         debug_assert!(idx < members, "resolved member {idx} of {members}");
         let Some(Some(inbox)) = inboxes.get_mut(idx) else {
-            debug_assert!(
-                false,
-                "resolved member {idx} of {members} has no bound socket"
-            );
+            // A member can leave while the rest of the group is live.
             return;
         };
         // Bounded simulated receive device. Overflow is post-submission
@@ -243,11 +244,11 @@ impl SimSteering {
             return;
         }
         inbox.queue.push_back((payload, src, dst, received_at));
-        let ready = inbox.ready.clone();
-        // Release the borrow before waking: the woken member reads the same
-        // RefCell as soon as it runs.
+        let reader = inbox.reader.take();
         drop(inboxes);
-        ready.notify_one();
+        if let Some(reader) = reader {
+            reader.wake();
+        }
         if let Some(applied) = applied {
             let _ = applied.send(());
         }
@@ -263,15 +264,13 @@ impl SimSteering {
 pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, shard: u16) -> bool {
     REUSEPORT_GROUPS.with(|groups| {
         for ((host, _bind), group) in groups.borrow().iter() {
-            if *host != turmoil::current_ip() {
+            if Some(*host) != current_ip() {
                 continue;
             }
             let Some(group) = group.upgrade() else {
                 continue;
             };
-            let Ok(local) = group.socket.local_addr() else {
-                continue;
-            };
+            let local = group.socket.local_addr();
             let serves_ip = if local.ip().is_unspecified() {
                 destination.ip() == *host || destination.ip().is_loopback()
             } else {
@@ -379,65 +378,59 @@ fn socket_addr_parts(addr: SocketAddr) -> ([u8; 16], bool) {
     }
 }
 
-/// A set of sockets bound to one address, emulating `SO_REUSEPORT` steered by
-/// [`SimSteering`].
-///
-/// # Why this is not just "share the socket"
-///
-/// It was, and that was wrong. Several readers polling one socket delivers a
-/// datagram to whichever happens to be ready, which is not what `SO_REUSEPORT`
-/// does and not something a WebRTC server can work with: a session's ICE and
-/// DTLS state lives on exactly one shard, so a client whose datagrams scatter
-/// across the group never completes a handshake.
-///
-/// # Shape
-///
-/// A single pump task owns reading. It is the only thing that ever touches the
-/// socket's receive half, which matters because turmoil's `readable()` takes a
-/// lock on it: several members awaiting readability directly would serialise on
-/// that lock, and a member blocked there cannot notice its own inbox filling.
-/// Members only ever wait on their inbox.
+/// One reader per logical bind. Members only wait on their own bounded inbox.
 struct ReuseportGroup {
-    socket: Arc<UdpSocket>,
+    key: ReuseportKey,
+    socket: Rc<Interfaces>,
     steering: SimSteering,
+    pump: tokio::task::AbortHandle,
 }
 
-/// A handle one bound socket holds on its slot in a group.
+impl Drop for ReuseportGroup {
+    fn drop(&mut self) {
+        self.pump.abort();
+        REUSEPORT_GROUPS.with_borrow_mut(|groups| {
+            groups.remove(&self.key);
+        });
+    }
+}
+
 pub(crate) struct ReuseportMember {
     group: Rc<ReuseportGroup>,
-    index: usize,
-    readiness: RefCell<Option<Readiness<'static>>>,
+    index: u16,
+}
+
+impl Drop for ReuseportMember {
+    fn drop(&mut self) {
+        let steering = &self.group.steering;
+        if let Some(slot) = steering
+            .inboxes
+            .borrow_mut()
+            .get_mut(usize::from(self.index))
+        {
+            *slot = None;
+        }
+        let mut table = steering.flow_table.borrow_mut();
+        let FlowTable {
+            members,
+            arrival_order,
+        } = &mut *table;
+        members.retain(|_, member| *member != self.index);
+        arrival_order.retain(|key| members.contains_key(key));
+    }
 }
 
 impl ReuseportMember {
-    /// Keep the notification registered while the owning service is parked.
     pub(crate) fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut readiness = self.readiness.borrow_mut();
-        loop {
-            let ready = {
-                let inboxes = self.group.steering.inboxes.borrow();
-                let Some(Some(inbox)) = inboxes.get(self.index) else {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "this socket's reuseport slot is gone",
-                    )));
-                };
-                if !inbox.queue.is_empty() {
-                    *readiness = None;
-                    return Poll::Ready(Ok(()));
-                }
-                inbox.ready.clone()
-            };
-            let wait = readiness.get_or_insert_with(|| {
-                Box::pin(async move {
-                    ready.notified().await;
-                    Ok(())
-                })
-            });
-            if wait.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-            *readiness = None;
+        let mut inboxes = self.group.steering.inboxes.borrow_mut();
+        let Some(Some(inbox)) = inboxes.get_mut(usize::from(self.index)) else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        if inbox.queue.is_empty() {
+            inbox.reader = Some(cx.waker().clone());
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -448,103 +441,79 @@ impl ReuseportMember {
             .steering
             .inboxes
             .borrow_mut()
-            .get_mut(self.index)
+            .get_mut(usize::from(self.index))
             .and_then(Option::as_mut)
             .and_then(|inbox| inbox.queue.pop_front())
             .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "reuseport inbox is empty"))
     }
 }
 
-/// How often the pump re-checks whether its group still has members.
-///
-/// It is otherwise parked in `readable()`, which never resolves once a
-/// simulation stops sending. Without this the last group of a plan would keep
-/// its socket bound and the next plan on this thread would fail to bind.
-const PUMP_LIVENESS_POLL: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Read from the shared socket and file each datagram under its member.
-///
-/// Holds only a `Weak` on the group between datagrams, so the group drops when
-/// its last member does rather than being kept alive by its own pump.
-fn spawn_pump(group: &Rc<ReuseportGroup>) {
-    let weak = Rc::downgrade(group);
-    let socket = group.socket.clone();
-    tokio::task::spawn_local(async move {
-        let mut buf = vec![0u8; super::CHUNK_SIZE];
-        loop {
-            if weak.strong_count() == 0 {
-                return;
-            }
-            tokio::select! {
-                res = socket.readable() => {
-                    if res.is_err() {
-                        return;
-                    }
-                }
-                () = tokio::time::sleep(PUMP_LIVENESS_POLL) => continue,
-            }
-
+// Never own the socket across a suspension. Cancelling the last member
+// must release the port synchronously, even before the pump is polled.
+async fn pump(weak: Weak<ReuseportGroup>) {
+    let mut buf = vec![0u8; super::CHUNK_SIZE];
+    loop {
+        let ready = std::future::poll_fn(|cx| {
+            let Some(group) = weak.upgrade() else {
+                return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+            };
+            group.socket.poll_readable(cx)
+        })
+        .await;
+        if ready.is_err() {
+            return;
+        }
+        {
             let Some(group) = weak.upgrade() else {
                 return;
             };
-            // A bounded device-read batch has one captured arrival sample,
-            // matching native recvmmsg and allowing GRO within this batch.
+            // One sample per device batch, as for native recvmmsg.
             let received_at = ReceiveTime::now();
             for _ in 0..pulsebeam_udp::BATCH_SIZE {
-                match socket.try_recv_from_with_destination(&mut buf) {
-                    Ok((n, src, dst)) => match buf.get(..n) {
-                        Some(datagram) => {
-                            group
-                                .steering
-                                .deliver(src, dst, datagram.to_vec(), received_at);
+                match group.socket.try_recv(&mut buf) {
+                    Ok(meta) => {
+                        if let Some(datagram) = buf.get(..meta.len) {
+                            group.steering.deliver(
+                                meta.source,
+                                meta.destination,
+                                datagram.to_vec(),
+                                received_at,
+                            );
                         }
-                        None => return,
-                    },
+                    }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => return,
                 }
             }
-            tokio::task::yield_now().await;
         }
-    });
+        tokio::task::yield_now().await;
+    }
 }
 
-/// Bind a socket, emulating `SO_REUSEPORT`.
-///
-/// Turmoil allows one bind per address, but a shard-per-core SFU binds the same
-/// port once per worker and lets the kernel spread arrivals. Without that, a
-/// simulation asking for several workers silently gets one — and a single-shard
-/// node never executes a cross-shard path, so every plan that believes it is
-/// testing one is testing something else.
-///
-/// `shard_index` is the shard this socket serves; delivery for that shard's
-/// flows lands here regardless of bind order. Callers must bind every shard of
-/// a group before traffic starts — the group treats its current member count
-/// as the classifier's `shard_count`, so a socket that joins after a peer has
-/// already resolved a route for it would be a race the real kernel map doesn't
-/// have either.
-///
-/// Delivery uses shared client affinity in [`SimSteering`]. See [`ReuseportGroup`].
+/// Bind every member before admitting traffic. The tuple hash uses the
+/// group's member count, not the order in which sockets join.
 pub async fn bind_udp_socket(
     addr: SocketAddr,
     mode: UdpMode,
     _external_addr: Option<SocketAddr>,
     shard_index: u16,
 ) -> io::Result<BoundUdpSocket> {
-    let key = (turmoil::current_ip(), addr);
+    let key = (current_ip().ok_or(io::ErrorKind::NotConnected)?, addr);
     let existing =
         REUSEPORT_GROUPS.with(|groups| groups.borrow().get(&key).and_then(Weak::upgrade));
 
     let group = match existing {
         Some(group) => group,
         None => {
-            let group = Rc::new(ReuseportGroup {
-                socket: Arc::new(UdpSocket::bind(addr).await?),
+            let socket = Rc::new(Interfaces::bind(addr).await?);
+            let key = (key.0, socket.local_addr());
+            let group = Rc::new_cyclic(|weak| ReuseportGroup {
+                key,
+                socket,
                 steering: SimSteering::new(),
+                pump: tokio::task::spawn_local(pump(weak.clone())).abort_handle(),
             });
-            let key = (key.0, group.socket.local_addr()?);
             REUSEPORT_GROUPS.with(|groups| groups.borrow_mut().insert(key, Rc::downgrade(&group)));
-            spawn_pump(&group);
             group
         }
     };
@@ -554,10 +523,9 @@ pub async fn bind_udp_socket(
     let socket = group.socket.clone();
     let member = ReuseportMember {
         group,
-        index: usize::from(shard_index),
-        readiness: RefCell::new(None),
+        index: shard_index,
     };
-    let mut options = BindOptions::new(socket.local_addr()?);
+    let mut options = BindOptions::new(socket.local_addr());
     options.mode = match mode {
         UdpMode::Batch => Mode::Batch,
         UdpMode::Scalar => Mode::Scalar,
@@ -566,7 +534,7 @@ pub async fn bind_udp_socket(
     options.max_datagram_bytes = pulsebeam_udp::MAX_DATAGRAM_BYTES;
     options.nonfragmenting_max_datagram_bytes =
         std::num::NonZeroU16::new(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES);
-    let io = super::udp_sim::HostIo::new(socket, member, mode)?;
+    let io = super::udp_sim::HostIo::new(socket, member, mode);
     pulsebeam_udp::simulation::from_io(options, Box::new(io))
 }
 

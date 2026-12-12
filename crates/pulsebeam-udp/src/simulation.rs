@@ -11,6 +11,8 @@ mod interfaces;
 pub use interfaces::Interfaces;
 #[cfg(not(feature = "sim-net"))]
 mod legacy;
+#[cfg(not(feature = "sim-net"))]
+pub use legacy::Interfaces;
 
 pub type Readiness<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + 'a>>;
 
@@ -78,9 +80,6 @@ pub(crate) async fn bind(options: &BindOptions) -> io::Result<Bound> {
             "install a host simulated batch/reuseport I/O adapter",
         ));
     }
-    #[cfg(not(feature = "sim-net"))]
-    return legacy::open(options.local_addr).await;
-    #[cfg(feature = "sim-net")]
     Ok(Bound {
         io: Box::new(Interfaces::bind(options.local_addr).await?),
     })

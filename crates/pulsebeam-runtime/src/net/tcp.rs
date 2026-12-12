@@ -7,18 +7,22 @@ use std::{
     net::{SocketAddr, SocketAddrV6},
 };
 
+#[cfg(feature = "sim-net")]
+use pulsebeam_sim_net::net as simulated;
+#[cfg(feature = "sim")]
+pub use simulated::TcpStream;
 #[cfg(not(feature = "sim"))]
 pub use tokio::net::{TcpListener, TcpStream};
-#[cfg(feature = "sim")]
-pub use turmoil::net::TcpStream;
+#[cfg(all(feature = "sim", not(feature = "sim-net")))]
+use turmoil::net as simulated;
 
 #[cfg(feature = "sim")]
-pub struct TcpListener(turmoil::net::TcpListener);
+pub struct TcpListener(simulated::TcpListener);
 
 #[cfg(feature = "sim")]
 impl TcpListener {
     pub async fn bind(addr: SocketAddr) -> io::Result<Self> {
-        turmoil::net::TcpListener::bind(addr).await.map(Self)
+        simulated::TcpListener::bind(addr).await.map(Self)
     }
 
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {

@@ -4270,6 +4270,7 @@ dependencies = [
  "parking_lot",
  "pulsebeam-core",
  "pulsebeam-queue",
+ "pulsebeam-sim-net",
  "pulsebeam-steer",
  "pulsebeam-tcp",
  "pulsebeam-udp",

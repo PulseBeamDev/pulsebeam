@@ -9,6 +9,11 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.r
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
+_UDP_DEPS = crate_deps(["tokio"]) + select({
+        "@platforms//os:linux": crate_deps(["nix"]),
+        "//conditions:default": [],
+    })
+
 rust_library(
     name = "pulsebeam-udp",
     crate_root = "src/lib.rs",
@@ -18,7 +23,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True),
+    deps = _UDP_DEPS + crate_deps(["socket2"]),
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 rust_library(
@@ -47,7 +52,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True),
+    deps = _UDP_DEPS + crate_deps(["socket2"]),
     proc_macro_deps = all_crate_deps(proc_macro = True),
     target_compatible_with = ["@platforms//os:linux"],
 )
@@ -63,18 +68,24 @@ rust_test(
     args = ["--skip=" + witness for witness in _TRANSPORT_WITNESSES],
     lint_config = ":lints",
 )
-rust_test(
-    name = "simulation_tests",
+rust_library(
+    name = "pulsebeam-udp-net",
+    crate_name = "pulsebeam_udp",
+    testonly = True,
+    rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
     compile_data = ["README.md"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     crate_features = ["sim", "sim-net"],
-    deps = crate_deps(["tokio"]) + ["//crates/pulsebeam-sim-net"] + select({
-        "@platforms//os:linux": crate_deps(["nix"]),
-        "//conditions:default": [],
-    }),
+    deps = _UDP_DEPS + ["//crates/pulsebeam-sim-net"],
+    lint_config = ":lints",
+)
+rust_test(
+    name = "simulation_tests",
+    crate = ":pulsebeam-udp-net",
+    crate_features = ["sim", "sim-net"],
     lint_config = ":lints",
 )
 rust_test(
@@ -89,7 +100,7 @@ rust_binary(
     srcs = ["benches/io.rs"],
     edition = crate_edition(),
     lint_config = ":lints",
-    deps = [":pulsebeam-udp"] + all_crate_deps(normal = True),
+    deps = [":pulsebeam-udp"] + _UDP_DEPS + crate_deps(["socket2"]),
 )
 rustfmt_test(name = "format", targets = [":pulsebeam-udp", ":benchmark"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-udp", ":pulsebeam-udp-portable", ":pulsebeam-udp-sim", ":unit_tests", ":simulation_tests", ":transport_conformance", ":benchmark"])

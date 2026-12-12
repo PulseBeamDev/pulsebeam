@@ -1,17 +1,15 @@
 //! Host network simulation, outside the reusable UDP I/O crate.
 use super::{ReceiveTime, UdpMode, bound_udp::ReuseportMember, shaper};
-use crate::sync::Arc;
 use pulsebeam_udp::{
     Capabilities, SendDatagram,
-    simulation::{Io, Metadata, Readiness},
+    simulation::{Interfaces, Io, Metadata, Readiness},
 };
 use std::task::{Context, Poll};
-use std::{cell::RefCell, io, net::SocketAddr, rc::Rc};
-use turmoil::net::UdpSocket;
+use std::{io, net::SocketAddr, rc::Rc};
 
 type Arrival = (Vec<u8>, SocketAddr, SocketAddr, ReceiveTime);
 struct Network {
-    socket: Arc<UdpSocket>,
+    socket: Rc<Interfaces>,
     shaper: shaper::Shaper,
     wake: Rc<tokio::sync::Notify>,
 }
@@ -27,28 +25,21 @@ pub(super) struct HostIo {
     mode: UdpMode,
     pending: Option<Arrival>,
     network: Rc<Network>,
-    local_addr: SocketAddr,
 }
 
 impl HostIo {
-    pub(super) fn new(
-        socket: Arc<UdpSocket>,
-        member: ReuseportMember,
-        mode: UdpMode,
-    ) -> io::Result<Self> {
-        let local_addr = socket.local_addr()?;
-        Ok(Self {
+    pub(super) fn new(socket: Rc<Interfaces>, member: ReuseportMember, mode: UdpMode) -> Self {
+        Self {
             member,
             mode,
             pending: None,
             network: Network::new(socket, None),
-            local_addr,
-        })
+        }
     }
 }
 
 impl Network {
-    fn new(socket: Arc<UdpSocket>, directed: Option<SocketAddr>) -> Rc<Self> {
+    fn new(socket: Rc<Interfaces>, directed: Option<SocketAddr>) -> Rc<Self> {
         let network = Rc::new(Self {
             socket,
             shaper: shaper::Shaper::default(),
@@ -89,89 +80,56 @@ impl Network {
 pub async fn bind_directed_udp_socket(
     options: pulsebeam_udp::BindOptions,
 ) -> io::Result<pulsebeam_udp::BoundUdpSocket> {
-    let mut interface = options.local_addr;
-    if interface.ip().is_unspecified()
+    if options.local_addr.ip().is_unspecified()
         || options.reuse_port
         || options.mode == pulsebeam_udp::Mode::Batch
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    if interface.ip() == turmoil::current_ip() && !interface.ip().is_loopback() {
-        interface.set_ip(if interface.is_ipv4() {
-            std::net::Ipv4Addr::UNSPECIFIED.into()
-        } else {
-            std::net::Ipv6Addr::UNSPECIFIED.into()
-        });
-    }
-    let socket = UdpSocket::bind(interface).await?;
-    let local_addr = SocketAddr::new(options.local_addr.ip(), socket.local_addr()?.port());
+    let socket = Interfaces::bind(options.local_addr).await?;
+    let local_addr = socket.local_addr();
     let direct = DirectedIo {
-        network: Network::new(Arc::new(socket), Some(local_addr)),
-        local_addr,
-        readiness: RefCell::new(None),
+        network: Network::new(Rc::new(socket), Some(local_addr)),
     };
     pulsebeam_udp::simulation::from_io(options, Box::new(direct))
 }
 
 struct DirectedIo {
     network: Rc<Network>,
-    local_addr: SocketAddr,
-    readiness: RefCell<Option<Readiness<'static>>>,
 }
 
 impl Io for DirectedIo {
     fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.network.socket.local_addr()
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            max_batch_messages: 1,
-            gro: false,
-            max_gso_segments: 1,
-        }
+        self.network.socket.capabilities()
     }
 
     fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut readiness = self.readiness.borrow_mut();
-        let wait = readiness.get_or_insert_with(|| {
-            let socket = self.network.socket.clone();
-            Box::pin(async move { socket.readable().await })
-        });
-        let result = wait.as_mut().poll(cx);
-        if result.is_ready() {
-            *readiness = None;
-        }
-        result
+        self.network.socket.poll_readable(cx)
     }
 
     fn writable(&self) -> Readiness<'_> {
-        Box::pin(self.network.socket.writable())
+        self.network.socket.writable()
     }
 
     fn receive(&mut self, payload: &mut [u8]) -> io::Result<Metadata> {
-        let (len, source) = self.network.socket.try_recv_from(payload)?;
-        Ok(Metadata {
-            source,
-            destination: self.local_addr,
-            len,
-            stride: len.max(1),
-            received_at: ReceiveTime::now(),
-            ecn: None,
-        })
+        self.network.socket.try_recv(payload)
     }
 
     fn submit(&mut self, entry: &SendDatagram<'_>) -> io::Result<()> {
         let mut shaper = self.network.shaper.clone();
         match shaper.offer_directed(
             tokio::time::Instant::now(),
-            self.local_addr,
+            self.local_addr(),
             entry.destination,
             entry.payload,
         ) {
             shaper::Shaped::PassThrough => send_directed(
                 &self.network.socket,
-                self.local_addr,
+                self.local_addr(),
                 entry.destination,
                 entry.payload,
             ),
@@ -184,7 +142,7 @@ impl Io for DirectedIo {
 }
 
 fn send_directed(
-    socket: &UdpSocket,
+    socket: &Interfaces,
     source: SocketAddr,
     destination: SocketAddr,
     payload: &[u8],
@@ -195,7 +153,7 @@ fn send_directed(
 }
 
 fn offer(
-    socket: &UdpSocket,
+    socket: &Interfaces,
     shaper: &mut shaper::Shaper,
     source: SocketAddr,
     destination: SocketAddr,
@@ -210,7 +168,7 @@ fn offer(
 }
 
 fn deliver(
-    socket: &UdpSocket,
+    socket: &Interfaces,
     shaper: &mut shaper::Shaper,
     destination: SocketAddr,
     payload: &[u8],
@@ -226,22 +184,9 @@ fn deliver(
     let _ = socket.try_send_to(payload, destination);
 }
 
-impl HostIo {
-    fn source_for(&self, destination: std::net::IpAddr) -> SocketAddr {
-        let ip = if destination.is_loopback() {
-            destination
-        } else if self.local_addr.ip().is_unspecified() {
-            turmoil::current_ip()
-        } else {
-            self.local_addr.ip()
-        };
-        SocketAddr::new(ip, self.local_addr.port())
-    }
-}
-
 impl Io for HostIo {
     fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.network.socket.local_addr()
     }
     fn capabilities(&self) -> Capabilities {
         let batch = self.mode == UdpMode::Batch;
@@ -324,21 +269,14 @@ impl Io for HostIo {
         entry: &SendDatagram<'_>,
         source: std::net::IpAddr,
     ) -> io::Result<()> {
-        // Turmoil chooses loopback for loopback destinations and otherwise
-        // uses the host interface for wildcard binds. It cannot override that.
-        if self.source_for(entry.destination.ip()).ip() != source {
+        if self.network.socket.source_for(entry.destination.ip())?.ip() != source {
             return Err(io::ErrorKind::Unsupported.into());
         }
         self.submit(entry)
     }
 
     fn submit(&mut self, entry: &SendDatagram<'_>) -> io::Result<()> {
-        if entry.destination.is_ipv4() != self.local_addr.is_ipv4() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "simulated socket destination family mismatch",
-            ));
-        }
+        let source = self.network.socket.source_for(entry.destination.ip())?;
         let stride = entry.gso_segment_size.map_or_else(
             || entry.payload.len().max(1),
             |size| usize::from(size.get()),
@@ -347,10 +285,7 @@ impl Io for HostIo {
         if segments > 1 {
             shaper::record_gso_batch(entry.destination.ip(), segments);
         }
-        // Admission is synchronous, as in Turmoil. An extra task queue would
-        // introduce local loss and scheduling delay ahead of the modeled link.
         let mut shaper = self.network.shaper.clone();
-        let source = self.source_for(entry.destination.ip());
         if entry.payload.is_empty() {
             offer(
                 &self.network.socket,
@@ -376,17 +311,30 @@ impl Io for HostIo {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sim-net"))]
 mod tests {
     use super::*;
+    use pulsebeam_sim_net::{Config, Driver};
     use pulsebeam_udp::{SendDatagram, SendStop};
+    use std::{
+        cell::RefCell,
+        net::{IpAddr, Ipv4Addr},
+    };
+
+    const V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    fn run(
+        ip: IpAddr,
+        task: impl Future<Output = pulsebeam_sim_net::Result> + 'static,
+    ) -> pulsebeam_sim_net::Result {
+        let mut sim = Driver::new(Config::default(), [(ip, None)])?;
+        sim.start(ip, task)?;
+        sim.run()
+    }
 
     #[test]
     fn wildcard_destination_metadata_is_independent_of_advertisement() {
-        for version in [turmoil::IpVersion::V4, turmoil::IpVersion::V6] {
-            let mut sim = turmoil::Builder::new().ip_version(version).build();
-            sim.client("receiver", async {
-                let host_ip = turmoil::lookup("receiver");
+        for host_ip in [V4, "2001:db8::1".parse().unwrap()] {
+            run(host_ip, async move {
                 let (wildcard, loopback): (SocketAddr, std::net::IpAddr) = if host_ip.is_ipv4() {
                     ("0.0.0.0:0".parse().unwrap(), "127.0.0.1".parse().unwrap())
                 } else {
@@ -398,27 +346,41 @@ mod tests {
                         .await?
                         .activate()?;
                 assert!(receiver.local_addr().ip().is_unspecified());
-                let sender = UdpSocket::bind(wildcard).await?;
-                for (ip, size) in [(host_ip, 7), (loopback, 2048)] {
+                let bind = receiver.local_addr();
+                let member = || super::super::bind_udp_socket(bind, UdpMode::Batch, None, 1);
+                let mut sibling = member().await?.activate()?;
+                let sender = Interfaces::bind(wildcard).await?;
+                for (index, ip, size) in [(0, host_ip, 7), (1, loopback, 2048)] {
                     let destination = SocketAddr::new(ip, receiver.local_addr().port());
                     let payload = vec![7; size];
-                    sender.send_to(&payload, destination).await?;
-                    receiver.readable().await?;
-                    let batch = receiver.try_recv_batch()?;
+                    let source = sender.source_for(ip)?;
+                    assert!(super::super::install_steering_flow(
+                        source,
+                        destination,
+                        index
+                    ));
+                    sender.try_send_to(&payload, destination)?;
+                    let selected = if index == 0 {
+                        &mut receiver
+                    } else {
+                        &mut sibling
+                    };
+                    selected.readable().await?;
+                    let batch = selected.try_recv_batch()?;
                     let datagram = batch.iter().next().unwrap();
                     assert_eq!(datagram.payload, payload.as_slice());
                     assert_eq!(datagram.source.ip(), ip);
                     assert_eq!(datagram.destination, destination);
                     assert_ne!(datagram.destination, advertised);
-                    assert!(super::super::install_steering_flow(
-                        datagram.source,
-                        datagram.destination,
-                        0
-                    ));
                 }
+                drop(sibling);
+                drop(member().await?);
+                drop(receiver);
+                // No task poll between cancellation and rebinding both interfaces.
+                drop(Interfaces::bind(bind).await?);
                 Ok(())
-            });
-            sim.run().unwrap();
+            })
+            .unwrap();
         }
     }
 
@@ -427,8 +389,7 @@ mod tests {
         let destination: SocketAddr = "198.18.0.42:9000".parse().unwrap();
         shaper::set_loss(destination.ip(), shaper::Loss::Independent(1.0));
         let dropped = shaper::stats(destination.ip()).dropped_loss;
-        let mut sim = turmoil::Builder::new().build();
-        sim.client("sender", async move {
+        run(V4, async move {
             let mut socket = super::super::bind_udp_socket(
                 "0.0.0.0:0".parse().unwrap(),
                 UdpMode::Batch,
@@ -452,16 +413,15 @@ mod tests {
             );
             assert_eq!(socket.counters().submitted_bytes, 0);
             Ok(())
-        });
-        sim.run().unwrap();
+        })
+        .unwrap();
         shaper::set_loss(destination.ip(), shaper::Loss::Independent(0.0));
     }
 
     #[test]
     fn directed_bottleneck_charges_only_the_configured_tuple() {
         use std::time::Duration;
-        let mut sim = turmoil::Builder::new().build();
-        sim.client("peer", async {
+        run(V4, async {
             let bind = || {
                 bind_directed_udp_socket(pulsebeam_udp::BindOptions::new(
                     "127.0.0.1:0".parse().unwrap(),
@@ -533,33 +493,51 @@ mod tests {
             assert_eq!(sends, expected);
             shaper::remove_directed_link(source, destination);
             Ok(())
-        });
-        sim.run().unwrap();
+        })
+        .unwrap();
     }
 
     #[test]
     fn unsupported_family_is_rejected_before_device_admission() {
-        for version in [turmoil::IpVersion::V4, turmoil::IpVersion::V6] {
-            let mut sim = turmoil::Builder::new().ip_version(version).build();
-            sim.client("sender", async {
-                let host_ip = turmoil::lookup("sender");
-                let local: SocketAddr = if host_ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().unwrap();
+        for host_ip in [V4, "2001:db8::1".parse().unwrap()] {
+            run(host_ip, async move {
+                let local: SocketAddr = if host_ip.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                }
+                .parse()
+                .unwrap();
                 let mut socket = super::super::bind_udp_socket(local, UdpMode::Batch, None, 0)
-                    .await?.activate()?;
-                let wrong_family = if local.is_ipv4() { "[::1]:1234" } else { "127.0.0.1:1234" };
-                let invalid = SendDatagram { destination: wrong_family.parse().unwrap(), payload: b"invalid", gso_segment_size: None };
+                    .await?
+                    .activate()?;
+                let wrong_family = if local.is_ipv4() {
+                    "[::1]:1234"
+                } else {
+                    "127.0.0.1:1234"
+                };
+                let invalid = SendDatagram {
+                    destination: wrong_family.parse().unwrap(),
+                    payload: b"invalid",
+                    gso_segment_size: None,
+                };
                 let report = socket.try_send_batch(&[invalid]);
                 assert_eq!(report.accepted, 0);
-                assert!(matches!(report.stop, Some(SendStop::Error(ref error)) if error.kind() == io::ErrorKind::InvalidInput));
+                assert!(
+                    matches!(report.stop, Some(SendStop::Error(ref error)) if error.kind() == io::ErrorKind::InvalidInput)
+                );
                 assert_eq!(socket.counters().submitted_datagrams, 0);
-                let valid = SendDatagram { destination: SocketAddr::new(host_ip, socket.local_addr().port()), payload: b"valid", gso_segment_size: None };
+                let valid = SendDatagram {
+                    destination: SocketAddr::new(host_ip, socket.local_addr().port()),
+                    payload: b"valid",
+                    gso_segment_size: None,
+                };
                 let report = socket.try_send_batch(&[valid, invalid]);
                 assert_eq!(report.accepted, 1);
                 assert!(matches!(report.stop, Some(SendStop::Error(_))));
                 assert_eq!(socket.counters().submitted_datagrams, 1);
                 Ok(())
-            });
-            sim.run().unwrap();
+            }).unwrap();
         }
     }
 }
