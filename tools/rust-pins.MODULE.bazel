@@ -58,7 +58,6 @@ crate.spec(
     repositories = ["build_tools"],
 )
 crate.annotation(crate = "uniffi-bindgen-react-native", gen_binaries = ["uniffi-bindgen-react-native"], repositories = ["build_tools"])
-crate.annotation(crate = "ubrn_bindgen", patches = ["//tools:patches/ubrn-revisioned-snapshots.patch"], patch_args = ["-p1"], repositories = ["build_tools"])
 crate.from_specs(
     name = "build_tools",
     cargo_lockfile = "//tools:rust/build_tools/Cargo.lock",
