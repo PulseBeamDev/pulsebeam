@@ -149,9 +149,10 @@ py_test(
     main = "workflow-contract.py",
     args = [
         "--ci-workflow", "$(rootpath //:.github/workflows/ci.yml)",
+        "--go-sdk", "$(rootpath //:MODULE.bazel)", "$(rootpath //server/go:go.mod)",
         "$(rootpaths //:workflow_inputs)",
     ],
-    data = ["//:.github/workflows/ci.yml", "//:workflow_inputs"],
+    data = ["//:.github/workflows/ci.yml", "//:MODULE.bazel", "//server/go:go.mod", "//:workflow_inputs"],
 )
 
 py_binary(

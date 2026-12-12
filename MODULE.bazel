@@ -25,17 +25,21 @@ bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "rules_shell", version = "0.6.1")
 bazel_dep(name = "rules_nodejs", version = "6.7.5")
 bazel_dep(name = "rules_go", version = "0.59.0")
-single_version_override(
-    module_name = "rules_go",
-    patches = ["//tools:patches/rules-go-repository-cache.patch"],
-    patch_strip = 1,
-)
 bazel_dep(name = "gazelle", version = "0.47.0")
 bazel_dep(name = "rules_oci", version = "2.2.7")
 bazel_dep(name = "rules_pkg", version = "1.1.0")
 
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
-go_sdk.from_file(name = "pulsebeam_go_sdk", go_mod = "//server/go:go.mod")
+go_sdk.from_file(
+    name = "pulsebeam_go_sdk",
+    go_mod = "//server/go:go.mod",
+    sdks = {
+        "darwin_amd64": ["go1.24.0.darwin-amd64.tar.gz", "7af054e5088b68c24b3d6e135e5ca8d91bbd5a05cb7f7f0187367b3e6e9e05ee"],
+        "darwin_arm64": ["go1.24.0.darwin-arm64.tar.gz", "fd9cfb5dd6c75a347cfc641a253f0db1cebaca16b0dd37965351c6184ba595e4"],
+        "linux_amd64": ["go1.24.0.linux-amd64.tar.gz", "dea9ca38a0b852a74e81c26134671af7c0fbe65d81b0dc1c5bfe22cf7d4c8858"],
+        "linux_arm64": ["go1.24.0.linux-arm64.tar.gz", "c3fa6d16ffa261091a5617145553c71d21435ce547e44cc6dfb7470865527cc7"],
+    },
+)
 use_repo(go_sdk, go_default_sdk = "pulsebeam_go_sdk")
 
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")

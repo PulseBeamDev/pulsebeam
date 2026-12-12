@@ -67,8 +67,10 @@ Bazel-built artifact and an optional Docker client/daemon; it does not build ima
 reuse their extracted/generated directories across worktrees. Pinned Rust archive
 checksums are derived from the official release manifest by `//tools:update-rust-pins`,
 so tool repositories can reuse both downloaded archives and fetched contents.
-The `rules_go` patch retains resolved SDK URLs/hashes in the lockfile and marks
-pinned, checksummed, explicit-platform SDK repositories reproducible.
+
+For Go, `rules_go` reads the SDK version from `server/go/go.mod`. When changing
+it, update the archive names and SHA-256 checksums in `MODULE.bazel` and run
+`./bazel test //tools:workflow_contract //server/go:fast`.
 
 Enabling contents caching does not seed repositories already present in an
 existing output tree. A successful run that fetches them populates the shared

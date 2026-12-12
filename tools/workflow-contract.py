@@ -1,6 +1,7 @@
 """Guard the supported workflow, CI gate, and formal proof membership."""
 
 import argparse
+import ast
 from pathlib import Path
 import re
 import sys
@@ -117,15 +118,40 @@ def check_ci(path):
     return [f"{path}: CI accepted {control}" for control, changed in controls.items() if not ci_gate(changed)]
 
 
+def check_go_sdk(module, go_mod):
+    # rules_go prefers the toolchain directive over the language version.
+    versions = dict(re.findall(r"(?m)^(go|toolchain)[ \t]+(?:go)?([0-9.]+)[ \t]*(?://.*)?$", go_mod.read_text()))
+    version = versions.get("toolchain", versions.get("go"))
+    calls = [node for node in ast.walk(ast.parse(module.read_text()))
+             if isinstance(node, ast.Call) and ast.unparse(node.func) == "go_sdk.from_file"]
+    if not version or len(calls) != 1:
+        return ["expected one go_sdk.from_file with a version in server/go/go.mod"]
+    options = {item.arg: ast.literal_eval(item.value) for item in calls[0].keywords}
+    if options.get("go_mod") != "//server/go:go.mod":
+        return ["Go SDK must follow server/go/go.mod"]
+    archives = options.get("sdks", {})
+    if set(archives) != {"linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64"}:
+        return ["expected pinned Go SDK archives for Linux and Darwin on amd64 and arm64"]
+    failures = []
+    for platform, (name, checksum) in archives.items():
+        expected = f"go{version}.{platform.replace('_', '-')}.tar.gz"
+        if name != expected or not re.fullmatch("[a-f0-9]{64}", checksum):
+            failures.append(f"expected {expected} and its SHA-256 in {module}")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--formal-members", type=Path)
     parser.add_argument("--ci-workflow", type=Path)
+    parser.add_argument("--go-sdk", nargs=2, type=Path)
     parser.add_argument("workflow_inputs", nargs="*")
     args = parser.parse_args()
     failures = []
     if args.formal_members:
         failures.extend(check_formal_members(args.formal_members))
+    if args.go_sdk:
+        failures.extend(check_go_sdk(*args.go_sdk))
     if args.ci_workflow:
         failures.extend(check_ci(args.ci_workflow))
     for name in " ".join(args.workflow_inputs).split():
