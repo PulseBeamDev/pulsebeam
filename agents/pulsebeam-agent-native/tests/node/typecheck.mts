@@ -1,5 +1,7 @@
-import { AgentStatus, ErrorCode, LogLevel, VideoCodec, type AgentConfig } from "@pulsebeam/agent/core";
-import { Agent, InputFrame, NativeError, type AgentLike, type NativeAgentConfig } from "@pulsebeam/agent/native";
+import {
+  Agent, AgentStatus, ErrorCode, InputFrame, LogLevel, NativeError, VideoCodec,
+  type AgentConfig, type AgentLike, type NativeAgentConfig,
+} from "@pulsebeam/agent";
 
 declare const config: AgentConfig;
 declare const nativeConfig: NativeAgentConfig;

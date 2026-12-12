@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { Agent, InputFrame, NativeError, PublicationUpdates, ReceiveMode } from "@pulsebeam/agent/native";
-import { AgentStatus, ErrorCode, LogLevel, PublicationAdmissionStatus, PublicationDemand, PublicationExecution } from "@pulsebeam/agent/core";
+import {
+  Agent, AgentStatus, ErrorCode, InputFrame, LogLevel, NativeError,
+  PublicationAdmissionStatus, PublicationDemand, PublicationExecution, PublicationUpdates, ReceiveMode,
+} from "@pulsebeam/agent";
 
 const room = process.argv[4];
 assert.ok(room, "an explicit room is required");

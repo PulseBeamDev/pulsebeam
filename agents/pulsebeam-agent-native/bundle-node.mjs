@@ -1,13 +1,12 @@
-import { readFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { rollup } from "rollup";
+import { dts } from "rollup-plugin-dts";
 import esbuild from "../react/node_modules/esbuild/lib/main.js";
 
-const { exports } = JSON.parse(readFileSync("package.json", "utf8"));
 const generated = resolve("node-bindings");
 await esbuild.build({
-  entryPoints: Object.values(exports).map(entry => resolve(generated, basename(entry.import, ".js") + ".ts")),
+  entryPoints: [resolve(generated, "index.ts")],
   bundle: true,
-  splitting: true,
   format: "esm",
   platform: "node",
   target: "node22",
@@ -26,3 +25,14 @@ await esbuild.build({
     },
   }],
 });
+
+const types = await rollup({
+  input: "node-declarations/index.d.ts",
+  external: ["@ubjs/core"],
+  plugins: [dts()],
+});
+try {
+  await types.write({ file: "node-javascript/index.d.ts", format: "es" });
+} finally {
+  await types.close();
+}

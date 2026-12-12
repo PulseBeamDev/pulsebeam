@@ -14,7 +14,7 @@ With Node 22, install the npm archive in your application. npm resolves its pinn
 
 ```sh
 npm install --ignore-scripts /path/to/node_package.tgz
-node --input-type=module -e 'import { Agent } from "@pulsebeam/agent/native"; console.log(typeof Agent)'
+node --input-type=module -e 'import { Agent } from "@pulsebeam/agent"; console.log(typeof Agent)'
 ```
 
 With Python 3.12, install the wheel in your virtual environment:
@@ -24,7 +24,7 @@ python -m pip install /path/to/pulsebeam_agent-0.3.2-py3-none-manylinux_2_39_x86
 python -c 'from pulsebeam_agent import pulsebeam_agent_native as native; print(native.Agent)'
 ```
 
-The commands print the generated Agent class, confirming that the package and native library load. They do not establish a session. Use an application-issued session endpoint and participant token to connect; applications must keep signing secrets on their backend. The Node namespaces are `@pulsebeam/agent/core` and `@pulsebeam/agent/native`; Python uses `pulsebeam_agent.pulsebeam_agent_core` and `pulsebeam_agent.pulsebeam_agent_native`.
+The commands print the generated Agent class, confirming that the package and native library load. They do not establish a session. Use an application-issued session endpoint and participant token to connect; applications must keep signing secrets on their backend. Import the Agent and shared types from `@pulsebeam/agent` in Node. Python uses `pulsebeam_agent.pulsebeam_agent_core` and `pulsebeam_agent.pulsebeam_agent_native`.
 
 Compare status and error codes with generated enum members such as
 `AgentStatus.Joined` and `ErrorCode.NotReady`. For Native video configuration,
@@ -77,23 +77,24 @@ decoder, including when the local input is already encoded.
 ## Discover one bounded live page
 
 Use `agent.room(name).watch()` to own a live catalog page independently of media
-subscriptions. Generated Node and Python expose `Watch`, `WatchState`,
-`WatchUpdates`, `WatchConfig` and `WatchStatus` from the Native/Core namespaces.
+subscriptions. Node and Python expose `Watch`, `CatalogWatchState`,
+`WatchUpdates`, `WatchConfig` and `WatchStatus`.
 The default limit is 100 participants, maximum 500; an Agent can own eight
 pending/live watches. Supply a `WatchConfig` to select the immutable limit and
 cursor. State starts Loading, not as a successful empty page.
 
 A Live state's page contains participant IDs, application external IDs and
 publication metadata, including participants with no publications. In generated
-Python, read `state.participants`, `state.has_more`, `state.next_cursor` and
-`state.cursor_expires_at_unix_seconds`; Node uses the corresponding camelCase properties.
+Python, read `state.participants`, `state.has_more` and `state.next_cursor`;
+Node uses the corresponding camelCase properties.
 Retained page values stay stable across updates. The SDK retains one current page
 per watch, not a history or every continuation.
 
-Use the next cursor only with the same room and limit by closing/replacing the
-watch. Continuations expire after 60 seconds and confer no authority. Invalid,
-expired or wrong-scope continuations fail explicitly; restart without a cursor
-for the first page. Check Failed/error instead of displaying an empty roster.
+Pass the next cursor to a new watch for the same room. You can change the
+page limit. A cursor identifies a position in a completed view and grants no
+access. If the view changes or the session reconnects, a continuation can
+return ResetRequired. Restart without a cursor. Handle Failed separately
+instead of displaying an empty roster.
 
 Discover authorizes metadata independently of Subscribe. Select a page entry's
 external ID and label for pinned participant/track lookup; creating a reference

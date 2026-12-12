@@ -258,21 +258,21 @@ js_run_binary(
 js_binary(
     name = "node_bundler",
     entry_point = "bundle-node.mjs",
-    data = ["//agents/react:node_modules/esbuild"],
+    data = ["//agents/react:node_modules/esbuild", ":node_modules/rollup", ":node_modules/rollup-plugin-dts"],
 )
 
 js_run_binary(
     name = "node_javascript",
     tool = ":node_bundler",
-    srcs = [":node_bindings", "node-runtime.ts", "package.json"],
+    srcs = [":node_bindings", ":node_declarations", "node-runtime.ts"],
     chdir = package_name(),
     out_dirs = ["node-javascript"],
 )
 
 copy_to_directory(
     name = "node_assets",
-    srcs = [":node_javascript", ":node_declarations", ":native_library"],
-    replace_prefixes = {"node-javascript/": "", "node-declarations/": ""},
+    srcs = [":node_javascript", ":native_library"],
+    replace_prefixes = {"node-javascript/": ""},
 )
 
 test_suite(name = "node_bindings_contract", tests = [":generated_node_contract"])
