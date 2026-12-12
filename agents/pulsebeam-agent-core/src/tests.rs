@@ -556,7 +556,7 @@ fn desired_video_intent_logs_do_not_follow_signaling_resends_or_reconnects() {
     initial
         .topics
         .publishers
-        .push(publisher("state", TopicMode::Latest));
+        .push(publisher("state", DataDelivery::Latest));
     let _ = take_video_intent_logs();
     let cid = channel(12);
     let (generation, operation) = begin_connect(&mut agent, initial, cid);
@@ -726,14 +726,14 @@ fn negotiated_coordinates_follow_sdp_sections_including_data() {
     );
 }
 
-fn publisher(topic: &str, mode: TopicMode) -> TopicPublisher {
+fn publisher(topic: &str, mode: DataDelivery) -> TopicPublisher {
     TopicPublisher {
         topic: topic.to_string(),
         mode,
     }
 }
 
-fn subscriber(topic: &str, mode: TopicMode) -> TopicSubscriber {
+fn subscriber(topic: &str, mode: DataDelivery) -> TopicSubscriber {
     TopicSubscriber {
         room: "room".into(),
         participant_id: "remote-app-user".into(),
@@ -1116,15 +1116,15 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
 
     for valid in [true, false] {
         let (mut agent, generation, channel, accepted) =
-            native_connection::connected_publisher(TopicMode::Latest);
+            native_connection::connected_publisher(DataDelivery::Latest);
         let before = agent.snapshot().clone();
         let desired = DesiredState {
             revision: 2,
             connected: true,
             topics: TopicRegistrations {
                 publishers: vec![
-                    publisher("state", TopicMode::Latest),
-                    publisher("unsupported", TopicMode::Latest),
+                    publisher("state", DataDelivery::Latest),
+                    publisher("unsupported", DataDelivery::Latest),
                 ],
                 subscribers: Vec::new(),
             },
@@ -1200,7 +1200,7 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
             .send_data(
                 TrackSpec::Data {
                     track_id: "state".into(),
-                    delivery: TopicMode::Latest,
+                    delivery: DataDelivery::Latest,
                 },
                 b"still accepted".to_vec(),
             )
@@ -2774,7 +2774,7 @@ fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
             revision: 2,
             connected: true,
             topics: TopicRegistrations {
-                publishers: vec![publisher("chat", TopicMode::Ordered)],
+                publishers: vec![publisher("chat", DataDelivery::Reliable)],
                 ..Default::default()
             },
             ..Default::default()
@@ -2902,7 +2902,7 @@ fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
             revision: 2,
             connected: true,
             topics: TopicRegistrations {
-                publishers: vec![publisher("chat", TopicMode::Ordered)],
+                publishers: vec![publisher("chat", DataDelivery::Reliable)],
                 ..Default::default()
             },
             ..Default::default()
@@ -4582,7 +4582,7 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
 fn pending_control_fences_completion_before_a_replacement_lifetime() {
     use pulsebeam_proto::state::{self, codec};
     let registrations = TopicRegistrations {
-        publishers: vec![publisher("state", TopicMode::Latest)],
+        publishers: vec![publisher("state", DataDelivery::Latest)],
         subscribers: vec![],
     };
     let (mut agent, generation, control) = native_connection::connected(registrations.clone());
@@ -4680,7 +4680,7 @@ fn session_cutoffs_drop_pending_effect_credit_without_restoring_signaling() {
         None,
     ] {
         let (mut agent, generation, control) = native_connection::connected(TopicRegistrations {
-            publishers: vec![publisher("state", TopicMode::Latest)],
+            publishers: vec![publisher("state", DataDelivery::Latest)],
             subscribers: vec![],
         });
         let (_, operation, _) =
@@ -4737,7 +4737,7 @@ fn session_cutoffs_drop_pending_effect_credit_without_restoring_signaling() {
 #[test]
 fn failed_control_send_retries_its_frame_before_coalesced_successors() {
     use pulsebeam_proto::state::{self, codec};
-    let initial = publisher("state", TopicMode::Latest);
+    let initial = publisher("state", DataDelivery::Latest);
     let (mut agent, generation, control) = native_connection::connected(TopicRegistrations {
         publishers: vec![initial.clone()],
         subscribers: vec![],
@@ -4764,7 +4764,10 @@ fn failed_control_send_retries_its_frame_before_coalesced_successors() {
             revision: 2,
             connected: true,
             topics: TopicRegistrations {
-                publishers: vec![initial.clone(), publisher("superseded", TopicMode::Latest)],
+                publishers: vec![
+                    initial.clone(),
+                    publisher("superseded", DataDelivery::Latest),
+                ],
                 subscribers: vec![],
             },
             ..Default::default()
@@ -4777,7 +4780,7 @@ fn failed_control_send_retries_its_frame_before_coalesced_successors() {
             revision: 3,
             connected: true,
             topics: TopicRegistrations {
-                publishers: vec![initial, publisher("final", TopicMode::Latest)],
+                publishers: vec![initial, publisher("final", DataDelivery::Latest)],
                 subscribers: vec![],
             },
             ..Default::default()
@@ -4873,21 +4876,21 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
     for (index, (track_id, mode, local, remote_external, remote_source)) in [
         (
             "state",
-            TopicMode::Latest,
+            DataDelivery::Latest,
             "local-a",
             "remote-app-user",
             "opaque/server/remote-a",
         ),
         (
             "telemetry",
-            TopicMode::Lossy,
+            DataDelivery::Unreliable,
             "local-b",
             "remote-app-user",
             "opaque/server/remote-b",
         ),
         (
             "Chat_orders",
-            TopicMode::Ordered,
+            DataDelivery::Reliable,
             "local-c",
             "remote-app-user",
             "opaque/server/remote-c",
@@ -4967,10 +4970,10 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
         revision: 8,
         connected: true,
         topics: TopicRegistrations {
-            publishers: vec![publisher("Chat_orders", TopicMode::Ordered)],
+            publishers: vec![publisher("Chat_orders", DataDelivery::Reliable)],
             subscribers: vec![pinned_subscriber(
                 "Chat_orders",
-                TopicMode::Ordered,
+                DataDelivery::Reliable,
                 "remote-app-user",
             )],
         },
@@ -5063,7 +5066,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
     invalid
         .topics
         .publishers
-        .push(publisher("", TopicMode::Latest));
+        .push(publisher("", DataDelivery::Latest));
     assert!(matches!(
         agent.command(AgentCommand::ReplaceDesired(invalid)),
         Err(AgentError::InvalidConfiguration(
@@ -5075,7 +5078,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
     duplicate
         .topics
         .subscribers
-        .push(subscriber("Chat_orders", TopicMode::Ordered));
+        .push(subscriber("Chat_orders", DataDelivery::Reliable));
     assert!(matches!(
         agent.command(AgentCommand::ReplaceDesired(duplicate)),
         Err(AgentError::InvalidConfiguration(
@@ -5087,7 +5090,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
     conflicting_delivery
         .topics
         .publishers
-        .push(publisher("Chat_orders", TopicMode::Lossy));
+        .push(publisher("Chat_orders", DataDelivery::Unreliable));
     assert!(matches!(
         agent.command(AgentCommand::ReplaceDesired(conflicting_delivery)),
         Err(AgentError::InvalidConfiguration(
@@ -5103,7 +5106,7 @@ fn native_owned_source_readiness_does_not_wait_for_discovery_completion() {
     use pulsebeam_proto::state::codec;
 
     for discovery_complete in [false, true] {
-        let subscriber = subscriber("events", TopicMode::Latest);
+        let subscriber = subscriber("events", DataDelivery::Latest);
         let (mut agent, generation, channel) = native_connection::joining(TopicRegistrations {
             subscribers: vec![subscriber.clone()],
             ..Default::default()
@@ -5835,7 +5838,7 @@ fn owned_data_declaration_rejects_duplicate_modes_before_allocating_an_owner() {
     );
     let first = TrackSpec::Data {
         track_id: "same-label".into(),
-        delivery: TopicMode::Ordered,
+        delivery: DataDelivery::Reliable,
     };
     let ResourceResult::Owned { owner } = agent
         .resource(ResourceCommand::DeclareDataPublication {
@@ -5853,7 +5856,7 @@ fn owned_data_declaration_rejects_duplicate_modes_before_allocating_an_owner() {
             capture_clock: None,
             spec: TrackSpec::Data {
                 track_id: "same-label".into(),
-                delivery: TopicMode::Latest,
+                delivery: DataDelivery::Latest,
             },
             record_dd: false,
         }),
@@ -5867,7 +5870,7 @@ fn owned_data_declaration_rejects_duplicate_modes_before_allocating_an_owner() {
             record_dd: false,
             spec: TrackSpec::Data {
                 track_id: "another-label".into(),
-                delivery: TopicMode::Latest,
+                delivery: DataDelivery::Latest,
             },
         })
         .unwrap()
@@ -5903,7 +5906,7 @@ fn owned_publication_budget_is_shared_and_rejections_do_not_allocate_owners() {
     for index in 0..32 {
         let spec = TrackSpec::Data {
             track_id: format!("data-{index}"),
-            delivery: TopicMode::Ordered,
+            delivery: DataDelivery::Reliable,
         };
         let ResourceResult::Owned { owner } = agent
             .resource(ResourceCommand::DeclareDataPublication {
@@ -5927,7 +5930,7 @@ fn owned_publication_budget_is_shared_and_rejections_do_not_allocate_owners() {
     );
     let rejected = TrackSpec::Data {
         track_id: "over-capacity".into(),
-        delivery: TopicMode::Latest,
+        delivery: DataDelivery::Latest,
     };
     assert_eq!(
         agent.resource(ResourceCommand::DeclareDataPublication {
@@ -5971,7 +5974,7 @@ fn owned_publication_budget_is_shared_and_rejections_do_not_allocate_owners() {
             record_dd: false,
             spec: TrackSpec::Data {
                 track_id: "after-stale-release".into(),
-                delivery: TopicMode::Lossy,
+                delivery: DataDelivery::Unreliable,
             },
         })
         .unwrap()
@@ -5986,7 +5989,7 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
     use pulsebeam_proto::state::{self, codec};
     let registrations = TopicRegistrations {
         publishers: vec![],
-        subscribers: vec![subscriber("events", TopicMode::Lossy)],
+        subscribers: vec![subscriber("events", DataDelivery::Unreliable)],
     };
     let (mut agent, generation, control) = native_connection::connected(registrations);
     let receiving = native_connection::prepare_subscription(
@@ -5994,11 +5997,11 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
         generation,
         control,
         native_connection::REMOTE_SOURCE,
-        &subscriber("events", TopicMode::Lossy),
+        &subscriber("events", DataDelivery::Unreliable),
     );
     let spec = TrackSpec::Data {
         track_id: "events".into(),
-        delivery: TopicMode::Lossy,
+        delivery: DataDelivery::Unreliable,
     };
     let mut owners = Vec::new();
     for _ in 0..3 {
@@ -6142,7 +6145,7 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
         room: "room".into(),
         participant_id: external_id.into(),
         topic: "state".into(),
-        mode: TopicMode::Lossy,
+        mode: DataDelivery::Unreliable,
     };
     let left_subscriber = pinned("left");
     let right_subscriber = pinned("right");
@@ -6303,7 +6306,7 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
                         kind: Some(state::track::Kind::Data(state::DataTrack {
                             byte_record: false,
                             capture_clock: None,
-                            delivery: TopicMode::Lossy.delivery() as i32,
+                            delivery: DataDelivery::Unreliable.delivery() as i32,
                             record_dd: false,
                         })),
                     }),
@@ -6420,10 +6423,10 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
 #[test]
 fn explicit_disconnect_fences_admitted_data_records() {
     let (mut agent, generation, _, publication) =
-        native_connection::connected_publisher(TopicMode::Latest);
+        native_connection::connected_publisher(DataDelivery::Latest);
     let declaration = TrackSpec::Data {
         track_id: "state".into(),
-        delivery: TopicMode::Latest,
+        delivery: DataDelivery::Latest,
     };
     agent.send_data(declaration, vec![42; 1037]).unwrap();
     let (operation, channel, _) = next_data_record(&mut agent);

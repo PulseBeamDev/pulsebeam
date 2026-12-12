@@ -9,9 +9,9 @@ const NOW: Duration = Duration::ZERO;
 const HOLD: Duration = Duration::from_millis(10);
 
 fn receiver(stream: ByteStream) -> Receiver {
-    with_mode(stream, TopicMode::Lossy)
+    with_mode(stream, DataDelivery::Unreliable)
 }
-fn with_mode(stream: ByteStream, mode: TopicMode) -> Receiver {
+fn with_mode(stream: ByteStream, mode: DataDelivery) -> Receiver {
     Receiver::new(
         stream,
         mode,
@@ -170,7 +170,7 @@ fn latest_can_wait_for_its_reordered_initial_prefix_across_wrap() {
     let stream = ByteStream::new(15, 103, 24).unwrap();
     let packets = fragments(stream, u16::MAX, 7, b"abcd");
     let early = HOLD / 2;
-    let mut rx = with_mode(stream, TopicMode::Latest);
+    let mut rx = with_mode(stream, DataDelivery::Latest);
     rx.push(NOW, NOW, &packets[1]).unwrap();
     assert_eq!(rx.deadline(), Some(HOLD));
     assert!(matches!(rx.poll(early).unwrap(), Step::Pending));
@@ -273,9 +273,9 @@ fn contiguous_projected_sequence_cannot_hide_a_missing_fragment() {
 #[test]
 fn only_message_evidence_settles_loss_and_only_for_this_lifetime() {
     let stream = ByteStream::new(15, 103, 24).unwrap();
-    let mut reliable = with_mode(stream, TopicMode::Ordered);
-    let mut lossy = with_mode(stream, TopicMode::Lossy);
-    let mut latest = with_mode(stream, TopicMode::Latest);
+    let mut reliable = with_mode(stream, DataDelivery::Reliable);
+    let mut lossy = with_mode(stream, DataDelivery::Unreliable);
+    let mut latest = with_mode(stream, DataDelivery::Latest);
     let first = fragments(stream, 30, 7, b"ab");
     let prefix = fragments(stream, 32, 8, b"cdef");
     let successor = fragments(stream, 33, 10, b"gh");
@@ -308,7 +308,7 @@ fn only_message_evidence_settles_loss_and_only_for_this_lifetime() {
         assert!(matches!(rx.poll(HOLD * 10), Ok(Step::Pending)));
     }
     // Reusing all packet coordinates in a fresh installation starts cold.
-    let mut fresh = with_mode(stream, TopicMode::Ordered);
+    let mut fresh = with_mode(stream, DataDelivery::Reliable);
     fresh.push(HOLD, HOLD, &successor[0]).unwrap();
     assert_eq!(decoded(&mut fresh, HOLD).record.unwrap().sequence, 10);
 }
@@ -381,7 +381,7 @@ fn sctp_compound_feedback_never_establishes_a_byte_receive_origin() {
 fn typed_sender_and_receiver_expire_a_partial_record_without_a_tail_gap() {
     let stream = ByteStream::from_payload_budget(15, 103, 12).unwrap();
     let mut tx = Sender::default();
-    let mut rx = Receiver::new(stream, TopicMode::Lossy, Limits::default(), HOLD);
+    let mut rx = Receiver::new(stream, DataDelivery::Unreliable, Limits::default(), HOLD);
     tx.enqueue(b"abcd".to_vec(), NOW, HOLD).unwrap();
     tx.try_send(NOW, stream.payload_budget(), |prefix| {
         assert!(!prefix.marker);

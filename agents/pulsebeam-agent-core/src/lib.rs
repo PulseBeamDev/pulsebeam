@@ -38,7 +38,7 @@ pub mod media;
 pub mod message;
 pub mod observer;
 
-pub use ffi::UniFfiTag;
+pub use ffi::{DataDelivery, UniFfiTag};
 
 pub use agent::*;
 pub use effect::*;

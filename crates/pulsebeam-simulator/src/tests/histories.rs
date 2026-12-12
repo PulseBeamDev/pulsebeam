@@ -53,11 +53,11 @@ impl Delivery {
         }
     }
 
-    pub fn mode(self) -> pulsebeam_agent_native::agent_core::TopicMode {
-        use pulsebeam_agent_native::agent_core::TopicMode;
+    pub fn mode(self) -> pulsebeam_agent_native::agent_core::DataDelivery {
+        use pulsebeam_agent_native::agent_core::DataDelivery;
         match self {
-            Self::Latest => TopicMode::Latest,
-            Self::Lossy => TopicMode::Lossy,
+            Self::Latest => DataDelivery::Latest,
+            Self::Lossy => DataDelivery::Unreliable,
         }
     }
 

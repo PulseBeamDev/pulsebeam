@@ -1,6 +1,6 @@
 use super::*;
 use agent_core::{
-    Agent, AgentConfig, ResourceCommand, ResourceResult, TopicMode, TrackSelector, TrackSpec,
+    Agent, AgentConfig, DataDelivery, ResourceCommand, ResourceResult, TrackSelector, TrackSpec,
 };
 
 fn config() -> AgentConfig {
@@ -50,7 +50,7 @@ fn named_resources_project_their_own_prejoin_configuration() {
     );
     let data = TrackSpec::Data {
         track_id: "chat".into(),
-        delivery: TopicMode::Ordered,
+        delivery: DataDelivery::Reliable,
     };
     let publication = owner(
         &mut agent,
@@ -115,7 +115,7 @@ fn named_resources_project_their_own_prejoin_configuration() {
         panic!("expected data publication projection")
     };
     assert_eq!(state.track_id, "chat");
-    assert_eq!(state.delivery, agent_core::ffi::TopicMode::Ordered);
+    assert_eq!(state.delivery, agent_core::ffi::DataDelivery::Reliable);
     assert!(!state.closed);
     let Some(ResourceState::DataSubscription(state)) =
         ResourceKind::DataSubscription.state(&agent, subscription)
@@ -131,7 +131,10 @@ fn named_resources_project_their_own_prejoin_configuration() {
         ),
         ("room", "alice", "chat")
     );
-    assert_eq!(state.delivery, Some(agent_core::ffi::TopicMode::Ordered));
+    assert_eq!(
+        state.delivery,
+        Some(agent_core::ffi::DataDelivery::Reliable)
+    );
     assert!(!state.closed);
     assert!(ResourceKind::Video.state(&agent, audio).is_none());
     assert!(ResourceKind::Audio.state(&agent, video).is_none());
@@ -256,7 +259,7 @@ fn owned_data_mailbox_pressure_projects_the_same_error_as_admission() {
             record_dd: false,
             spec: TrackSpec::Data {
                 track_id: "chat".into(),
-                delivery: TopicMode::Ordered,
+                delivery: DataDelivery::Reliable,
             },
         })
         .unwrap()
@@ -293,7 +296,7 @@ fn queued_owned_data_send_cannot_outlive_its_owner_or_join() {
                 record_dd: false,
                 spec: TrackSpec::Data {
                     track_id: "chat".into(),
-                    delivery: TopicMode::Ordered,
+                    delivery: DataDelivery::Reliable,
                 },
             })
             .unwrap()

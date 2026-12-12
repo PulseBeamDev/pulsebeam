@@ -1187,8 +1187,8 @@ mod tests {
         TurnErrorSource,
     };
     use agent_core::{
-        AgentCommand, ChannelId, ConnectionState, DesiredState, Effect, Failure, FailureClass,
-        HostEvent, OfferResources, RtcEffect, RtcEvent, TopicMode, TopicPublisher, TopicSend,
+        AgentCommand, ChannelId, ConnectionState, DataDelivery, DesiredState, Effect, Failure,
+        FailureClass, HostEvent, OfferResources, RtcEffect, RtcEvent, TopicPublisher, TopicSend,
     };
 
     #[derive(Default)]
@@ -1291,10 +1291,10 @@ mod tests {
 
     #[test]
     fn intent_commits_without_actor_progress_and_wakes_through_a_full_mailbox() {
-        use agent_core::{TopicMode, TrackSpec, ffi::ErrorCode};
+        use agent_core::{DataDelivery, TrackSpec, ffi::ErrorCode};
         let data = TrackSpec::Data {
             track_id: "events".into(),
-            delivery: TopicMode::Ordered,
+            delivery: DataDelivery::Reliable,
         };
         let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
         let (sender, receiver) = super::channel::mpsc::channel(1);
@@ -1413,7 +1413,7 @@ mod tests {
             .send_data(
                 TrackSpec::Data {
                     track_id: "mailbox".into(),
-                    delivery: agent_core::TopicMode::Latest,
+                    delivery: agent_core::DataDelivery::Latest,
                 },
                 vec![1],
             )
@@ -2034,7 +2034,7 @@ mod tests {
                     TopicSend {
                         publisher: TopicPublisher {
                             topic: "chat".into(),
-                            mode: TopicMode::Latest,
+                            mode: DataDelivery::Latest,
                         },
                         payload: vec![1, 2, 3],
                     },
@@ -2106,7 +2106,7 @@ mod tests {
         actor.process(Message::DataSend {
             target: DataSendTarget::Track(agent_core::TrackSpec::Data {
                 track_id: "pending".into(),
-                delivery: agent_core::TopicMode::Lossy,
+                delivery: agent_core::DataDelivery::Unreliable,
             }),
             payload: vec![0, 255],
             options: None,

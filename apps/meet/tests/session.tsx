@@ -2,12 +2,7 @@ import assert from "node:assert/strict";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { MeetApp } from "../components/MeetApp";
-import {
-  AgentStatus,
-  WatchStatus,
-  CatalogDelivery,
-  DataDelivery,
-} from "@pulsebeam/react";
+import { AgentStatus, WatchStatus, DataDelivery } from "@pulsebeam/react";
 import { AgentError, ErrorCode, type CatalogParticipant } from "@pulsebeam/web";
 import {
   captures,
@@ -252,7 +247,7 @@ const firstParticipants = [
       {
         id: "self-chat",
         trackId: "chat",
-        kind: { tag: "Data", inner: { delivery: CatalogDelivery.Ordered } },
+        kind: { tag: "Data", inner: { delivery: DataDelivery.Reliable } },
       },
       { id: "self-audio", trackId: "microphone", kind: { tag: "Audio" } },
       { id: "self-video", trackId: "camera", kind: { tag: "Video" } },
@@ -264,12 +259,12 @@ const firstParticipants = [
       {
         id: "remote-chat",
         trackId: "chat",
-        kind: { tag: "Data", inner: { delivery: CatalogDelivery.Ordered } },
+        kind: { tag: "Data", inner: { delivery: DataDelivery.Reliable } },
       },
       {
         id: "remote-reactions",
         trackId: "reactions",
-        kind: { tag: "Data", inner: { delivery: CatalogDelivery.Lossy } },
+        kind: { tag: "Data", inner: { delivery: DataDelivery.Unreliable } },
       },
       { id: "remote-audio", trackId: "microphone", kind: { tag: "Audio" } },
       { id: "remote-camera", trackId: "camera", kind: { tag: "Video" } },
@@ -529,7 +524,7 @@ const updatedTranscript = document.querySelector(
 assert.match(updatedTranscript.textContent!, /hello from component/);
 assert.doesNotMatch(updatedTranscript.textContent!, /Sending…/);
 const sentChat = sdk.sent.find((message) => message.name === "chat")!;
-assert.equal(sentChat.mode, CatalogDelivery.Ordered);
+assert.equal(sentChat.mode, DataDelivery.Reliable);
 assert.equal(
   JSON.parse(new TextDecoder().decode(sentChat.payload)),
   "hello from component",
@@ -582,7 +577,7 @@ assert.ok(
   "reaction interaction sends through the production data handle",
 );
 const sentReaction = sdk.sent.find((message) => message.name === "reactions")!;
-assert.equal(sentReaction.mode, CatalogDelivery.Lossy);
+assert.equal(sentReaction.mode, DataDelivery.Unreliable);
 assert.equal(JSON.parse(new TextDecoder().decode(sentReaction.payload)), "👍");
 const visibleReaction =
   document.querySelector<HTMLElement>('[aria-label="👍"]')!;

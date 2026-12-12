@@ -1,5 +1,5 @@
 use super::common::{LinkProfile, LocalNodeSim, Participant, Reorder, Room, Step};
-use pulsebeam_agent_native::agent_core::TopicMode;
+use pulsebeam_agent_native::agent_core::DataDelivery;
 use std::time::Duration;
 
 /// Validates end-to-end data-channel pub/sub forwarding through the SFU.
@@ -14,13 +14,13 @@ fn data_channel_pubsub_forwarding_test() {
         )
         .run(vec![
             Step::DeclarePublishTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Publisher declares topic",
                 participant: "pub",
                 topic: "sim_topic",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Subscriber selects the latest mode",
                 participant: "sub",
                 topic: "sim_topic",
@@ -30,7 +30,7 @@ fn data_channel_pubsub_forwarding_test() {
                 duration: Duration::from_millis(500),
             },
             Step::PublishData {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Publisher sends payload",
                 participant: "pub",
                 topic: "sim_topic",
@@ -81,19 +81,19 @@ fn data_channel_does_not_loop_back_to_publisher_test() {
         )
         .run(vec![
             Step::DeclarePublishTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Publisher declares the topic",
                 participant: "publisher",
                 topic: "no_loopback",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Publisher opens a receive subscription to the same topic",
                 participant: "publisher",
                 topic: "no_loopback",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "A second participant subscribes to the topic",
                 participant: "subscriber",
                 topic: "no_loopback",
@@ -103,7 +103,7 @@ fn data_channel_does_not_loop_back_to_publisher_test() {
                 duration: Duration::from_secs(2),
             },
             Step::PublishData {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Publisher sends one payload",
                 participant: "publisher",
                 topic: "no_loopback",
@@ -145,14 +145,14 @@ fn latest_and_lossy_preserve_same_label_fanin_without_cross_delivery() {
     }
     let modes = [
         (
-            TopicMode::Latest,
+            DataDelivery::Latest,
             LATEST_TOPIC,
             "latest-sub",
             b"latest-a".as_slice(),
             b"latest-b".as_slice(),
         ),
         (
-            TopicMode::Lossy,
+            DataDelivery::Unreliable,
             LOSSY_TOPIC,
             "lossy-sub",
             b"lossy-a".as_slice(),
@@ -201,7 +201,7 @@ fn latest_and_lossy_preserve_same_label_fanin_without_cross_delivery() {
             description: "lossy preserves each distinct admitted value",
             participant,
             topic: LOSSY_TOPIC,
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             data,
         });
     }
@@ -226,7 +226,7 @@ fn latest_and_lossy_preserve_same_label_fanin_without_cross_delivery() {
                     expected,
                 });
             }
-            if mode == TopicMode::Lossy {
+            if mode == DataDelivery::Unreliable {
                 for expected in [b"lossy-a-next".as_slice(), b"lossy-b-next".as_slice()] {
                     plan.push(Step::CheckDataReceived {
                         description: "each publisher's second lossy value remains distinct",
@@ -240,7 +240,11 @@ fn latest_and_lossy_preserve_same_label_fanin_without_cross_delivery() {
                 description: "each mode retains every independent publisher stream",
                 participant,
                 topic,
-                expected: if mode == TopicMode::Lossy { 4 } else { 2 },
+                expected: if mode == DataDelivery::Unreliable {
+                    4
+                } else {
+                    2
+                },
             });
         }
         for (_, other_topic, _, _, _) in modes {
@@ -268,14 +272,14 @@ fn latest_is_monotonic_per_publisher_when_old_packets_arrive_after_new_state() {
             description: "independent latest publisher",
             participant,
             topic: "pose",
-            mode: TopicMode::Latest,
+            mode: DataDelivery::Latest,
         });
     }
     plan.push(Step::DeclareSubscribeTopic {
         description: "aggregate latest subscription",
         participant: "sub",
         topic: "pose",
-        mode: TopicMode::Latest,
+        mode: DataDelivery::Latest,
     });
     plan.push(Step::Run {
         description: "bind latest channels",
@@ -297,13 +301,13 @@ fn latest_is_monotonic_per_publisher_when_old_packets_arrive_after_new_state() {
             description: "transmit old state before changing the path",
             participant,
             topic: "pose",
-            mode: TopicMode::Latest,
+            mode: DataDelivery::Latest,
             data,
         });
         plan.push(Step::WaitForTopicPublisher {
             participant,
             topic: "pose",
-            mode: TopicMode::Latest,
+            mode: DataDelivery::Latest,
             sent_units: 1,
         });
     }
@@ -324,7 +328,7 @@ fn latest_is_monotonic_per_publisher_when_old_packets_arrive_after_new_state() {
             description: "both tracks retain independent fresh state",
             participant,
             topic: "pose",
-            mode: TopicMode::Latest,
+            mode: DataDelivery::Latest,
             data,
         });
     }
@@ -358,7 +362,7 @@ fn latest_is_monotonic_per_publisher_when_old_packets_arrive_after_new_state() {
         description: "freshness and ownership are per authoritative data track",
         participant: "sub",
         topic: "pose",
-        mode: TopicMode::Latest,
+        mode: DataDelivery::Latest,
         publishers: &["pub-a", "pub-b"],
     });
     plan.push(Step::CheckDataCount {
@@ -389,13 +393,13 @@ fn latest_data_topic_survives_same_identity_connection_recovery() {
         )
         .run(vec![
             Step::DeclarePublishTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Declare the reconnecting publisher topic",
                 participant: "pub",
                 topic: "state",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Subscribe before the connection drop",
                 participant: "sub",
                 topic: "state",
@@ -405,7 +409,7 @@ fn latest_data_topic_survives_same_identity_connection_recovery() {
                 duration: Duration::from_secs(2),
             },
             Step::PublishData {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Send the first state update",
                 participant: "pub",
                 topic: "state",
@@ -440,7 +444,7 @@ fn latest_data_topic_survives_same_identity_connection_recovery() {
                 duration: Duration::from_secs(12),
             },
             Step::PublishData {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Send the second state update on the remapped channel",
                 participant: "pub",
                 topic: "state",
@@ -469,13 +473,13 @@ fn lossy_data_topic_survives_same_identity_connection_recovery() {
         )
         .run(vec![
             Step::DeclarePublishTopic {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Declare the lossy reconnecting publisher",
                 participant: "pub",
                 topic: "state",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Declare the lossy subscriber",
                 participant: "sub",
                 topic: "state",
@@ -485,7 +489,7 @@ fn lossy_data_topic_survives_same_identity_connection_recovery() {
                 duration: Duration::from_secs(2),
             },
             Step::PublishData {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Send the first lossy update",
                 participant: "pub",
                 topic: "state",
@@ -520,7 +524,7 @@ fn lossy_data_topic_survives_same_identity_connection_recovery() {
                 duration: Duration::from_secs(12),
             },
             Step::PublishData {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Send the second lossy update on the remapped channels",
                 participant: "pub",
                 topic: "state",
@@ -559,19 +563,19 @@ fn lossy_topic_reconfiguration(publisher_first: bool) {
     ];
     let mut declarations = vec![
         Step::DeclarePublishTopic {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "Declare the publisher after initial connection",
             participant: "pub",
             topic: "state",
         },
         Step::DeclareSubscribeTopic {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "First receiver declares the lossy topic",
             participant: "sub_a",
             topic: "state",
         },
         Step::DeclareSubscribeTopic {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "Second receiver declares the lossy topic",
             participant: "sub_b",
             topic: "state",
@@ -599,7 +603,7 @@ fn lossy_topic_reconfiguration(publisher_first: bool) {
     });
     for data in PREFIX {
         plan.push(Step::PublishData {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "Send the original publisher's lossy prefix",
             participant: "pub",
             topic: "state",
@@ -631,7 +635,7 @@ fn lossy_topic_reconfiguration(publisher_first: bool) {
             duration: Duration::from_secs(2),
         },
         Step::DeclarePublishTopic {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "Declare the lossy publisher on the new connection",
             participant: "pub",
             topic: "state",
@@ -643,7 +647,7 @@ fn lossy_topic_reconfiguration(publisher_first: bool) {
     ]);
     for data in &COMPLETE[2..] {
         plan.push(Step::PublishData {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "Send fresh lossy data after publisher rejoin",
             participant: "pub",
             topic: "state",
@@ -704,19 +708,19 @@ fn late_lossy_subscriber_receives_fresh_units_without_replay() {
         )
         .run(vec![
             Step::DeclarePublishTopic {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Publish the lossy track",
                 participant: "pub",
                 topic: TRACK,
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Subscribe the initial receiver",
                 participant: "current",
                 topic: TRACK,
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Prepare the late receiver",
                 participant: "late",
                 topic: TRACK,
@@ -726,7 +730,7 @@ fn late_lossy_subscriber_receives_fresh_units_without_replay() {
                 duration: Duration::from_secs(1),
             },
             Step::PublishData {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Send before the late receiver joins",
                 participant: "pub",
                 topic: TRACK,
@@ -746,7 +750,7 @@ fn late_lossy_subscriber_receives_fresh_units_without_replay() {
                 duration: Duration::from_secs(1),
             },
             Step::PublishData {
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
                 description: "Send with both branches installed",
                 participant: "pub",
                 topic: TRACK,
@@ -776,19 +780,19 @@ fn cross_shard_data_channel_forwarding_test() {
         )
         .run(vec![
             Step::DeclarePublishTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Publisher declares topic",
                 participant: "pub",
                 topic: "xshard_topic",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Subscriber on another shard subscribes",
                 participant: "sub",
                 topic: "xshard_topic",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "And a second, so at least one lands off-shard",
                 participant: "sub2",
                 topic: "xshard_topic",
@@ -798,7 +802,7 @@ fn cross_shard_data_channel_forwarding_test() {
                 duration: Duration::from_secs(2),
             },
             Step::PublishData {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Publisher sends payload",
                 participant: "pub",
                 topic: "xshard_topic",

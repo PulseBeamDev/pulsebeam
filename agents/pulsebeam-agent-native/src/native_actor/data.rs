@@ -1,5 +1,5 @@
 use super::*;
-use agent_core::{DataUpdate, ResourceCommand, ResourceResult, TopicMode, TrackSpec};
+use agent_core::{DataDelivery, DataUpdate, ResourceCommand, ResourceResult, TrackSpec};
 
 type ReadResponse = oneshot::Sender<Result<DataUpdate, Error>>;
 
@@ -13,7 +13,7 @@ struct DataAddress {
 }
 
 impl DataAddress {
-    fn with_delivery(&self, delivery: TopicMode) -> Self {
+    fn with_delivery(&self, delivery: DataDelivery) -> Self {
         Self {
             spec: TrackSpec::Data {
                 track_id: self.spec.track_id().into(),
@@ -32,7 +32,7 @@ pub struct LocalDataTrack {
 impl LocalDataTrack {
     pub(crate) fn publish_with_options(
         &self,
-        delivery: TopicMode,
+        delivery: DataDelivery,
         capture_clock: Option<agent_core::ffi::CaptureClock>,
         record_dd: bool,
     ) -> Result<DataPublication, Error> {
@@ -365,7 +365,7 @@ fn data_address(
     closed: &Arc<Signal>,
     finished: &Arc<Signal>,
     track_id: String,
-    delivery: TopicMode,
+    delivery: DataDelivery,
 ) -> Result<DataAddress, Error> {
     let spec = TrackSpec::Data { track_id, delivery };
     spec.validate()
@@ -380,7 +380,7 @@ fn data_address(
 }
 
 impl Agent {
-    pub fn data(&self, track_id: String, delivery: TopicMode) -> Result<LocalDataTrack, Error> {
+    pub fn data(&self, track_id: String, delivery: DataDelivery) -> Result<LocalDataTrack, Error> {
         Ok(LocalDataTrack {
             address: data_address(
                 &self.commands,

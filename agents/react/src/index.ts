@@ -8,7 +8,6 @@ export {
   AgentError,
   AgentStatus,
   WatchStatus,
-  CatalogDelivery,
   DataDelivery,
   DataEvent,
   ErrorCode,

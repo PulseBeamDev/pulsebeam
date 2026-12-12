@@ -189,7 +189,7 @@ pub(super) fn drain(
                     participant_id: subscriber.participant_id.clone(),
                     track_id: subscriber.topic.clone(),
                     publication_id: publication.into(),
-                    delivery: subscriber.mode.into(),
+                    delivery: subscriber.mode,
                     error: ErrorInfo::new(ErrorCode::ContinuityLost, "Reliable message was lost"),
                 });
                 break;
@@ -209,7 +209,7 @@ pub(super) fn drain(
                 participant_id: subscriber.participant_id.clone(),
                 track_id: subscriber.topic.clone(),
                 publication_id: publication.into(),
-                delivery: subscriber.mode.into(),
+                delivery: subscriber.mode,
                 sequence: record.sequence,
                 data: record.bytes,
                 captured_at: None,

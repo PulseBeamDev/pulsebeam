@@ -285,7 +285,7 @@ impl ApplicationStateOracle {
             ensure!(
                 state.execution == PublicationExecution::Installed
                     && state.track_id == publisher.topic
-                    && state.delivery == publisher.mode.into(),
+                    && state.delivery == publisher.mode,
                 "data publisher {publisher:?} is not installed as declared: {state:?}"
             );
         }
@@ -301,7 +301,7 @@ impl ApplicationStateOracle {
             ensure!(
                 state
                     .delivery
-                    .is_none_or(|delivery| delivery == subscriber.mode.into())
+                    .is_none_or(|delivery| delivery == subscriber.mode)
                     && (state.execution != PublicationExecution::Installed
                         || state.delivery.is_some()),
                 "wrong DATA delivery for {subscriber:?}: {state:?}"

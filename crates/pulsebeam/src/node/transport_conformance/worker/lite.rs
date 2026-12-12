@@ -5,11 +5,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use pulsebeam_agent_core::{
-    Agent, AgentCommand, ConnectionState, DesiredState, Effect, Generation, HostEvent, HttpEffect,
-    HttpEvent, HttpHeader, HttpMethod, HttpRequest, HttpResponse, LiteEffect, LiteEvent,
-    MAX_LITE_ANSWER_BYTES, MediaKind, PublicationIntent, ResourceCommand, ResourceResult,
-    TimerEffect, TimerEvent, TopicMode, TopicPublisher, TopicSubscriber, TrackSelector, TrackSpec,
-    VideoSubscription,
+    Agent, AgentCommand, ConnectionState, DataDelivery, DesiredState, Effect, Generation,
+    HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
+    LiteEffect, LiteEvent, MAX_LITE_ANSWER_BYTES, MediaKind, PublicationIntent, ResourceCommand,
+    ResourceResult, TimerEffect, TimerEvent, TopicPublisher, TopicSubscriber, TrackSelector,
+    TrackSpec, VideoSubscription,
     message::MAX_BYTES,
     resource_control::{BindingChange, ResourceControl, Update},
 };
@@ -87,7 +87,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .install("bytes", false, |desired| {
             desired.topics.publishers.push(TopicPublisher {
                 topic: "bytes".into(),
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
             });
         })
         .await?;
@@ -125,7 +125,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
                 room: ROOM.into(),
                 participant_id: SOURCE.into(),
                 topic: "bytes".into(),
-                mode: TopicMode::Lossy,
+                mode: DataDelivery::Unreliable,
             });
         })
         .await?;
@@ -764,7 +764,7 @@ impl Peer {
                     .resource(ResourceCommand::DeclareDataPublication {
                         spec: TrackSpec::Data {
                             track_id: name.into(),
-                            delivery: TopicMode::Lossy,
+                            delivery: DataDelivery::Unreliable,
                         },
                         capture_clock: None,
                         record_dd: false,

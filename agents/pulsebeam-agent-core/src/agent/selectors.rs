@@ -7,8 +7,8 @@ use alloc::{
 use pulsebeam_proto::state::{self as wire, validation};
 
 use crate::{
-    DesiredState, MediaSlot, SignalingError, TopicMode, TopicSubscriber, TrackOwner, TrackSelector,
-    VideoSubscription,
+    DataDelivery, DesiredState, MediaSlot, SignalingError, TopicSubscriber, TrackOwner,
+    TrackSelector, VideoSubscription,
     ffi::{ErrorCode, ErrorInfo},
     native_state::{NativeState, Resource},
 };
@@ -449,7 +449,11 @@ fn project_receivers(
             SelectorTrackKind::Data => {
                 // Offer delivery is immutable for a source lifetime. Exact data
                 // reconciliation selects only the registration matching that offer.
-                for mode in [TopicMode::Latest, TopicMode::Lossy, TopicMode::Ordered] {
+                for mode in [
+                    DataDelivery::Latest,
+                    DataDelivery::Unreliable,
+                    DataDelivery::Reliable,
+                ] {
                     data.insert(TopicSubscriber {
                         room: address.room.clone(),
                         participant_id: address.participant_id.clone(),

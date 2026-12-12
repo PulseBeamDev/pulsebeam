@@ -3,8 +3,8 @@ use super::*;
 use std::time::Duration;
 
 use pulsebeam_agent_core::{
-    Agent, AgentCommand, AgentConfig, DesiredState, TopicMode, TopicPublisher, TopicRegistrations,
-    TopicSubscriber,
+    Agent, AgentCommand, AgentConfig, DataDelivery, DesiredState, TopicPublisher,
+    TopicRegistrations, TopicSubscriber,
     resource_control::{ResourceControl, Update},
 };
 use pulsebeam_core::rtp_wire::RtpHeader;
@@ -211,7 +211,7 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     let topic = TopicRegistrations {
         publishers: vec![TopicPublisher {
             topic: "bytes".into(),
-            mode: TopicMode::Ordered,
+            mode: DataDelivery::Reliable,
         }],
         subscribers: Vec::new(),
     };
@@ -392,7 +392,7 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
                 room: "room".into(),
                 participant_id: "bob".into(),
                 topic: "bytes".into(),
-                mode: TopicMode::Ordered,
+                mode: DataDelivery::Reliable,
             }],
         },
     );

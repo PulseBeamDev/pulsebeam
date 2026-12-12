@@ -158,9 +158,7 @@ impl Agent {
             evaluated_revision,
             accepted_revision,
             rejected_revision,
-            delivery: requested_delivery
-                .or_else(|| data_delivery(self, &selector))
-                .map(Into::into),
+            delivery: requested_delivery.or_else(|| data_delivery(self, &selector)),
             selector: Some(selector.into()),
             local_enabled: true,
             closed: false,
@@ -297,7 +295,7 @@ impl Agent {
             accepted_revision,
             rejected_revision,
             track_id: track_id.into(),
-            delivery: delivery.into(),
+            delivery,
             local_enabled: true,
             closed: false,
             admission,
@@ -449,7 +447,7 @@ fn source_format(agent: &Agent, publication_id: Option<&str>) -> Option<Effectiv
     EffectiveMediaFormat::from_track(track)
 }
 
-fn data_delivery(agent: &Agent, selector: &crate::TrackSelector) -> Option<crate::TopicMode> {
+fn data_delivery(agent: &Agent, selector: &crate::TrackSelector) -> Option<crate::DataDelivery> {
     let active = active_agent(agent)?;
     let value = active
         .state
@@ -462,7 +460,7 @@ fn data_delivery(agent: &Agent, selector: &crate::TrackSelector) -> Option<crate
     let wire::track::Kind::Data(data) = logical.source.as_ref()?.kind.as_ref()? else {
         return None;
     };
-    crate::TopicMode::from_delivery(data.delivery)
+    crate::DataDelivery::from_delivery(data.delivery)
 }
 
 fn source_state(

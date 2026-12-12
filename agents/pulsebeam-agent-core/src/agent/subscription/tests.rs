@@ -7,13 +7,13 @@ use crate::tests::{
     RunReconciliation,
     native_connection::{self, connected, observe, observe_catalog_frame},
 };
-use crate::{ResourceCommand, ResourceResult, TopicMode, TrackSelector, TrackSpec};
+use crate::{DataDelivery, ResourceCommand, ResourceResult, TrackSelector, TrackSpec};
 use pulsebeam_proto::state::{self, codec};
 
 fn data_spec() -> TrackSpec {
     TrackSpec::Data {
         track_id: "events".into(),
-        delivery: TopicMode::Lossy,
+        delivery: DataDelivery::Unreliable,
     }
 }
 
@@ -45,7 +45,7 @@ fn publication() -> (
             .collect::<Vec<_>>(),
         vec![crate::TopicPublisher {
             topic: "events".into(),
-            mode: TopicMode::Lossy
+            mode: DataDelivery::Unreliable
         }]
     );
     let prepared = native_connection::prepare_data(&mut agent, generation, channel);

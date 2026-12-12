@@ -1315,7 +1315,7 @@ async fn data_record_dd_exchange(
     subscriber_token: &str,
 ) -> Result<()> {
     use pulsebeam_agent_core::{
-        AgentCommand, DataEvent, ResourceCommand, ResourceResult, TopicMode, TrackSelector,
+        AgentCommand, DataDelivery, DataEvent, ResourceCommand, ResourceResult, TrackSelector,
         TrackSpec, data_v1::DataFragmentDescriptor, ffi::DataSendOptions,
     };
     use pulsebeam_proto::data_record::{FRAGMENT_BYTES, MAX_DESCRIPTOR_BYTES};
@@ -1324,7 +1324,7 @@ async fn data_record_dd_exchange(
     let mut subscriber = sim_quic_agent(address, edge, subscriber_token)?;
     let spec = TrackSpec::Data {
         track_id: "records".into(),
-        delivery: TopicMode::Ordered,
+        delivery: DataDelivery::Reliable,
     };
     publisher.resource(ResourceCommand::DeclareDataPublication {
         spec: spec.clone(),
@@ -1418,14 +1418,14 @@ async fn mixed_exchange(
 ) -> Result<()> {
     use super::common::{client::create_http_client, native::NativeHost};
     use pulsebeam_agent_core::{
-        AgentCommand, AgentConfig, DataEvent, Notification, ResourceCommand, ResourceResult,
-        TopicMode, TrackSelector, TrackSpec, ffi as wire,
+        AgentCommand, AgentConfig, DataDelivery, DataEvent, Notification, ResourceCommand,
+        ResourceResult, TrackSelector, TrackSpec, ffi as wire,
     };
     use pulsebeam_agent_native::{Agent as RuntimeAgent, Config, Host, ffi::Agent};
     let (mode, native_mode) = match delivery {
-        DataV1Delivery::Unreliable => (TopicMode::Lossy, wire::DataDelivery::Unreliable),
-        DataV1Delivery::Latest => (TopicMode::Latest, wire::DataDelivery::Latest),
-        DataV1Delivery::Reliable => (TopicMode::Ordered, wire::DataDelivery::Reliable),
+        DataV1Delivery::Unreliable => (DataDelivery::Unreliable, wire::DataDelivery::Unreliable),
+        DataV1Delivery::Latest => (DataDelivery::Latest, wire::DataDelivery::Latest),
+        DataV1Delivery::Reliable => (DataDelivery::Reliable, wire::DataDelivery::Reliable),
         DataV1Delivery::Unspecified => anyhow::bail!("mixed DATA mode is required"),
     };
     let host = NativeHost::bind(sctp_host)?;
@@ -2471,8 +2471,8 @@ async fn mixed_opus_exchange(
 ) -> Result<()> {
     use super::common::{client::create_http_client, native::NativeHost};
     use pulsebeam_agent_core::{
-        AgentCommand, AgentConfig, AudioSubscription, DataEvent, DesiredState, MediaKind,
-        PublicationIntent, ResourceCommand, TopicMode, TrackSpec, ffi::PublicationExecution,
+        AgentCommand, AgentConfig, AudioSubscription, DataDelivery, DataEvent, DesiredState,
+        MediaKind, PublicationIntent, ResourceCommand, TrackSpec, ffi::PublicationExecution,
     };
     use pulsebeam_agent_native::{
         Agent as RuntimeAgent, AudioInput, Config, Host, InputFrame, MediaStreamUpdate,
@@ -2482,7 +2482,7 @@ async fn mixed_opus_exchange(
     let (mut quic, publication) = prepare_agent_opus_publisher(address, edge, quic_token).await?;
     let bulk = TrackSpec::Data {
         track_id: "bulk".into(),
-        delivery: TopicMode::Ordered,
+        delivery: DataDelivery::Reliable,
     };
     if contention {
         quic.resource(ResourceCommand::DeclareDataPublication {

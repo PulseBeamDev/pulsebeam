@@ -1,7 +1,7 @@
 use super::*;
 use pulsebeam_proto::state;
 
-fn spec(mode: TopicMode) -> TrackSpec {
+fn spec(mode: DataDelivery) -> TrackSpec {
     TrackSpec::Data {
         track_id: "state".into(),
         delivery: mode,
@@ -26,7 +26,7 @@ fn finished(agent: &mut Agent) -> Vec<(OperationId, Option<DataSendFailure>)> {
         .collect()
 }
 
-fn claim(agent: &mut Agent, mode: TopicMode) -> u64 {
+fn claim(agent: &mut Agent, mode: DataDelivery) -> u64 {
     let ResourceResult::Owned { owner } = agent
         .resource(ResourceCommand::DeclareDataPublication {
             capture_clock: None,
@@ -43,7 +43,7 @@ fn claim(agent: &mut Agent, mode: TopicMode) -> u64 {
 #[test]
 fn only_current_owned_send_timeout_is_projected() {
     let mut agent = Agent::new(config()).unwrap();
-    let owner = claim(&mut agent, TopicMode::Lossy);
+    let owner = claim(&mut agent, DataDelivery::Unreliable);
     agent.command(AgentCommand::Join("room".into())).unwrap();
     assert!(matches!(
         next_effect(&mut agent),
@@ -100,7 +100,7 @@ fn only_current_owned_send_timeout_is_projected() {
             .is_none()
     );
     agent.resource(ResourceCommand::Release { owner }).unwrap();
-    let successor = claim(&mut agent, TopicMode::Lossy);
+    let successor = claim(&mut agent, DataDelivery::Unreliable);
     agent.owned_data_mailbox_full(receipt);
     assert!(
         agent
@@ -113,8 +113,9 @@ fn only_current_owned_send_timeout_is_projected() {
 
 #[test]
 fn older_success_cannot_clear_a_newer_owned_queue_failure() {
-    let (mut agent, generation, _, _) = native_connection::connected_publisher(TopicMode::Latest);
-    let owner = claim(&mut agent, TopicMode::Latest);
+    let (mut agent, generation, _, _) =
+        native_connection::connected_publisher(DataDelivery::Latest);
+    let owner = claim(&mut agent, DataDelivery::Latest);
     let old = agent.begin_owned_data_send(owner, 1, None).unwrap();
     let newer = agent.begin_owned_data_send(owner, 1, None).unwrap();
     let full = agent.owned_data_mailbox_full(newer);
@@ -164,9 +165,9 @@ fn older_success_cannot_clear_a_newer_owned_queue_failure() {
 #[test]
 fn browser_send_settles_locally_without_promising_host_acceptance() {
     let (mut agent, generation, _, publication) =
-        native_connection::connected_publisher(TopicMode::Latest);
+        native_connection::connected_publisher(DataDelivery::Latest);
     let send = agent
-        .send_data(spec(TopicMode::Latest), vec![5; 1037])
+        .send_data(spec(DataDelivery::Latest), vec![5; 1037])
         .unwrap();
     assert_eq!(finished(&mut agent), vec![(send, None)]);
     let (operation, channel, payload) = next_data_record(&mut agent);
@@ -188,8 +189,8 @@ fn browser_send_settles_locally_without_promising_host_acceptance() {
 #[test]
 fn expired_browser_send_does_not_resume_after_a_late_host_settlement() {
     let (mut agent, generation, _, publication) =
-        native_connection::connected_publisher(TopicMode::Lossy);
-    let spec = spec(TopicMode::Lossy);
+        native_connection::connected_publisher(DataDelivery::Unreliable);
+    let spec = spec(DataDelivery::Unreliable);
     let now = Duration::from_secs(7);
     agent
         .send_data_at(spec.clone(), vec![5; 1037], now)
@@ -223,7 +224,7 @@ fn expired_browser_send_does_not_resume_after_a_late_host_settlement() {
 #[test]
 fn data_v1_send_does_not_bypass_an_owned_declaration_or_binding() {
     let (mut agent, _, _) = native_connection::connected(TopicRegistrations::default());
-    let declaration = spec(TopicMode::Lossy);
+    let declaration = spec(DataDelivery::Unreliable);
     let ResourceResult::Owned { owner } = agent
         .resource(ResourceCommand::DeclareDataPublication {
             capture_clock: None,
@@ -234,7 +235,11 @@ fn data_v1_send_does_not_bypass_an_owned_declaration_or_binding() {
     else {
         panic!("data publication")
     };
-    assert!(agent.send_data(spec(TopicMode::Ordered), vec![1]).is_err());
+    assert!(
+        agent
+            .send_data(spec(DataDelivery::Reliable), vec![1])
+            .is_err()
+    );
     assert!(matches!(
         agent.send_data(declaration, vec![1]),
         Err(AgentError::InvalidTopic(TopicError::PublisherUnavailable(
@@ -247,10 +252,14 @@ fn data_v1_send_does_not_bypass_an_owned_declaration_or_binding() {
 #[test]
 fn owned_send_requires_authoritative_installation_not_discovery() {
     let (mut agent, generation, signal) = native_connection::connected(TopicRegistrations {
-        publishers: vec![publisher("state", TopicMode::Lossy)],
+        publishers: vec![publisher("state", DataDelivery::Unreliable)],
         subscribers: vec![],
     });
-    assert!(agent.send_data(spec(TopicMode::Lossy), vec![255]).is_err());
+    assert!(
+        agent
+            .send_data(spec(DataDelivery::Unreliable), vec![255])
+            .is_err()
+    );
     let publication = native_connection::prepare_data(&mut agent, generation, signal);
     native_connection::observe(
         &mut agent,
@@ -277,7 +286,11 @@ fn owned_send_requires_authoritative_installation_not_discovery() {
         agent.next_effect_after_turn().is_none(),
         "discovery does not admit a publication"
     );
-    assert!(agent.send_data(spec(TopicMode::Lossy), vec![255]).is_err());
+    assert!(
+        agent
+            .send_data(spec(DataDelivery::Unreliable), vec![255])
+            .is_err()
+    );
     assert!(finished(&mut agent).is_empty());
     native_connection::confirm_publication(
         &mut agent,
@@ -286,7 +299,9 @@ fn owned_send_requires_authoritative_installation_not_discovery() {
         &publication,
         native_connection::SOURCE,
     );
-    let ticket = agent.send_data(spec(TopicMode::Lossy), vec![255]).unwrap();
+    let ticket = agent
+        .send_data(spec(DataDelivery::Unreliable), vec![255])
+        .unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
     assert_eq!(decode_data_payload(&bytes).3, [255]);
@@ -298,7 +313,7 @@ fn owned_send_requires_authoritative_installation_not_discovery() {
 fn owned_send_binding_wait_is_bounded_and_timeout_releases_only_its_admission() {
     let mut agent = Agent::new(config()).unwrap();
     assert!(matches!(
-        agent.send_data(spec(TopicMode::Lossy), vec![]),
+        agent.send_data(spec(DataDelivery::Unreliable), vec![]),
         Err(AgentError::InvalidResource(
             TrackResourceError::NotConnected
         ))
@@ -312,20 +327,20 @@ fn owned_send_binding_wait_is_bounded_and_timeout_releases_only_its_admission() 
     let mut first = None;
     for _ in 0..TOPIC_SEND_QUEUE_CAPACITY {
         let ticket = agent
-            .send_data(spec(TopicMode::Lossy), vec![0, 255])
+            .send_data(spec(DataDelivery::Unreliable), vec![0, 255])
             .unwrap();
         let timer = deadline(&mut agent);
         first.get_or_insert((ticket, timer));
     }
     assert!(matches!(
-        agent.send_data(spec(TopicMode::Lossy), vec![]),
+        agent.send_data(spec(DataDelivery::Unreliable), vec![]),
         Err(AgentError::InvalidTopic(TopicError::SendQueueFull(_)))
     ));
     assert!(matches!(
         agent.send_data(
             TrackSpec::Data {
                 track_id: "oversized".into(),
-                delivery: TopicMode::Lossy
+                delivery: DataDelivery::Unreliable
             },
             vec![0; MAX_TOPIC_PAYLOAD_BYTES + 1]
         ),
@@ -348,7 +363,9 @@ fn owned_send_binding_wait_is_bounded_and_timeout_releases_only_its_admission() 
         next_effect(&mut agent),
         Effect::Timer(TimerEffect::Cancel { timer })
     );
-    agent.send_data(spec(TopicMode::Lossy), vec![]).unwrap();
+    agent
+        .send_data(spec(DataDelivery::Unreliable), vec![])
+        .unwrap();
     deadline(&mut agent);
     agent
         .command(AgentCommand::ReplaceDesired(DesiredState {
@@ -374,11 +391,11 @@ fn owned_send_binding_wait_is_bounded_and_timeout_releases_only_its_admission() 
 #[test]
 fn send_queued_during_join_enters_only_the_verified_data_v1_binding() {
     let (mut agent, generation, signal) = native_connection::joining(TopicRegistrations {
-        publishers: vec![publisher("state", TopicMode::Lossy)],
+        publishers: vec![publisher("state", DataDelivery::Unreliable)],
         subscribers: vec![],
     });
     let send = agent
-        .send_data(spec(TopicMode::Lossy), vec![0, 255])
+        .send_data(spec(DataDelivery::Unreliable), vec![0, 255])
         .unwrap();
     let timer = deadline(&mut agent);
     assert!(finished(&mut agent).is_empty());
@@ -405,9 +422,9 @@ fn send_queued_during_join_enters_only_the_verified_data_v1_binding() {
 #[test]
 fn owned_source_end_fences_pending_data_records() {
     let (mut agent, generation, signal, publication) =
-        native_connection::connected_publisher(TopicMode::Lossy);
+        native_connection::connected_publisher(DataDelivery::Unreliable);
     let send = agent
-        .send_data(spec(TopicMode::Lossy), vec![1; 1037])
+        .send_data(spec(DataDelivery::Unreliable), vec![1; 1037])
         .unwrap();
     let (old_operation, channel, _) = next_data_record(&mut agent);
     assert_eq!(channel, publication.channel);
@@ -460,7 +477,9 @@ fn terminal_connection_failure_rejects_a_send_waiting_for_its_first_binding() {
     ] {
         let mut agent = Agent::new(config()).unwrap();
         let (_, operation) = begin_connect(&mut agent, desired(1), channel(12));
-        let send = agent.send_data(spec(TopicMode::Lossy), vec![1]).unwrap();
+        let send = agent
+            .send_data(spec(DataDelivery::Unreliable), vec![1])
+            .unwrap();
         deadline(&mut agent);
         agent
             .handle(HostEvent::Http(HttpEvent::Response {
@@ -483,7 +502,7 @@ fn terminal_connection_failure_rejects_a_send_waiting_for_its_first_binding() {
         let failure = results[0].1.as_ref().expect("terminal send failure");
         assert_eq!(crate::ffi::ErrorInfo::from(failure), observed);
         let rejected = agent
-            .send_data(spec(TopicMode::Lossy), vec![2])
+            .send_data(spec(DataDelivery::Unreliable), vec![2])
             .unwrap_err();
         assert_eq!(crate::ffi::ErrorInfo::from(&rejected), observed);
         if code == crate::ffi::ErrorCode::Replaced {

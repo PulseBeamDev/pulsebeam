@@ -3,10 +3,10 @@ use crate::tests::{
     RunReconciliation,
     native_connection::{connected, drain_batches, observe},
 };
-use crate::{ResourceCommand, ResourceResult, TopicMode, TrackSpec};
+use crate::{DataDelivery, ResourceCommand, ResourceResult, TrackSpec};
 use state::codec;
 
-fn receive(agent: &mut Agent, room: &str, participant: &str, delivery: TopicMode) -> u64 {
+fn receive(agent: &mut Agent, room: &str, participant: &str, delivery: DataDelivery) -> u64 {
     let ResourceResult::Owned { owner } = agent
         .resource(ResourceCommand::ReceiveData {
             spec: TrackSpec::Data {
@@ -123,10 +123,10 @@ fn rejected_exact_source_fails_only_its_cohort_with_a_durable_typed_cause() {
         (state::FailureCode::InternalFailure, ErrorCode::Internal),
     ] {
         let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
-        let first = receive(&mut agent, "room", "alice", TopicMode::Ordered);
-        let second = receive(&mut agent, "room", "alice", TopicMode::Latest);
-        let bob = receive(&mut agent, "room", "bob", TopicMode::Ordered);
-        let other_room = receive(&mut agent, "other", "alice", TopicMode::Ordered);
+        let first = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
+        let second = receive(&mut agent, "room", "alice", DataDelivery::Latest);
+        let bob = receive(&mut agent, "room", "bob", DataDelivery::Reliable);
+        let other_room = receive(&mut agent, "other", "alice", DataDelivery::Reliable);
         let (reference, revision, _) = take_lookup(&mut agent, generation, channel);
         reply(
             &mut agent,
@@ -255,7 +255,7 @@ fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
                 room: "room".into(),
                 participant_id: participant.into(),
                 topic: "events".into(),
-                mode: TopicMode::Ordered,
+                mode: DataDelivery::Reliable,
             },
             "publication",
             crate::data_v1::AssembledUnit {
@@ -371,13 +371,13 @@ fn inherited_exact_source_loses_reliable_continuity_on_confirmed_replacement() {
     );
     assert_eq!(
         agent.data_subscription_state(owner).unwrap().delivery,
-        Some(crate::ffi::TopicMode::Ordered)
+        Some(crate::ffi::DataDelivery::Reliable)
     );
     let registration = crate::TopicSubscriber {
         room: source.room.clone(),
         participant_id: source.participant_id.clone(),
         topic: source.track_id.clone(),
-        mode: TopicMode::Ordered,
+        mode: DataDelivery::Reliable,
     };
     assert_eq!(
         agent.resources.receive_data_v1(
@@ -414,9 +414,9 @@ fn inherited_exact_source_loses_reliable_continuity_on_confirmed_replacement() {
 #[test]
 fn delivery_mismatch_fails_only_incompatible_receivers_and_revocation_keeps_the_first_cause() {
     let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
-    let ordered = receive(&mut agent, "room", "alice", TopicMode::Ordered);
-    let latest = receive(&mut agent, "room", "alice", TopicMode::Latest);
-    let lossy = receive(&mut agent, "room", "alice", TopicMode::Lossy);
+    let ordered = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
+    let latest = receive(&mut agent, "room", "alice", DataDelivery::Latest);
+    let lossy = receive(&mut agent, "room", "alice", DataDelivery::Unreliable);
     let (reference, revision, spec) = take_lookup(&mut agent, generation, channel);
     reply(
         &mut agent,
@@ -501,7 +501,7 @@ fn delivery_mismatch_fails_only_incompatible_receivers_and_revocation_keeps_the_
 #[test]
 fn accepted_missing_source_remains_waiting_without_a_failed_read() {
     let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
-    let owner = receive(&mut agent, "room", "alice", TopicMode::Ordered);
+    let owner = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
     let pending = agent.data_subscription_state(owner).unwrap();
     assert_eq!(
         pending.source_status,
@@ -547,7 +547,7 @@ fn accepted_missing_source_remains_waiting_without_a_failed_read() {
 #[test]
 fn resolved_source_description_does_not_claim_data_receiver_execution() {
     let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
-    let owner = receive(&mut agent, "room", "alice", TopicMode::Ordered);
+    let owner = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
     let (reference, revision, spec) = take_lookup(&mut agent, generation, channel);
     reply(
         &mut agent,
@@ -603,7 +603,7 @@ fn resolved_source_description_does_not_claim_data_receiver_execution() {
 #[test]
 fn retired_lookup_rejection_cannot_fail_a_fresh_receive_lifetime() {
     let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
-    let old = receive(&mut agent, "room", "alice", TopicMode::Ordered);
+    let old = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
     let (reference, revision, _) = take_lookup(&mut agent, generation, channel);
     agent
         .resource(ResourceCommand::Release { owner: old })
@@ -644,7 +644,7 @@ fn retired_lookup_rejection_cannot_fail_a_fresh_receive_lifetime() {
         retiring,
         "old lookup retirement must be staged before the fresh lifetime"
     );
-    let fresh = receive(&mut agent, "room", "alice", TopicMode::Ordered);
+    let fresh = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
     reply(
         &mut agent,
         generation,

@@ -1,7 +1,7 @@
 use super::*;
 use pulsebeam::entity::ParticipantId;
 use pulsebeam_agent_native::agent_core::{
-    Participant, Snapshot, TopicMode, TopicPublisher, TopicSubscriber,
+    DataDelivery, Participant, Snapshot, TopicPublisher, TopicSubscriber,
     ffi::{
         DataPublicationState, DataSubscriptionState, PublicationAdmissionStatus,
         PublicationExecution, SubscriptionSourceStatus, TrackSelector,
@@ -386,7 +386,7 @@ fn subscriber_bindings_follow_declared_room_topic_and_mode() {
     let (mut model, mut client) = fixture();
     let publisher = TopicPublisher {
         topic: "updates".into(),
-        mode: TopicMode::Lossy,
+        mode: DataDelivery::Unreliable,
     };
     model.participants[0]
         .topics
@@ -417,7 +417,7 @@ fn subscriber_bindings_follow_declared_room_topic_and_mode() {
             participant_id: registration.participant_id.clone(),
             track_id: registration.topic.clone(),
         }),
-        delivery: Some(registration.mode.into()),
+        delivery: Some(registration.mode),
         local_enabled: true,
         closed: false,
         source_status: SubscriptionSourceStatus::Available,
@@ -462,9 +462,9 @@ fn subscriber_bindings_follow_declared_room_topic_and_mode() {
     check(&model, &client).unwrap();
     client.data_subscribers.insert(registration.clone(), bound);
     let peer = &mut model.participants[0];
-    peer.topics.publishers[0].mode = TopicMode::Latest;
+    peer.topics.publishers[0].mode = DataDelivery::Latest;
     assert!(check(&model, &client).is_err());
-    model.participants[0].topics.publishers[0].mode = TopicMode::Lossy;
+    model.participants[0].topics.publishers[0].mode = DataDelivery::Unreliable;
     let prior_id = std::mem::replace(
         &mut model.participants[0].external_id,
         "other-publisher".into(),
@@ -489,7 +489,10 @@ fn subscriber_bindings_follow_declared_room_topic_and_mode() {
 #[test]
 fn publishers_must_install_each_declared_data_track() {
     let (mut model, mut client) = fixture();
-    for (topic, mode) in [("state", TopicMode::Latest), ("events", TopicMode::Lossy)] {
+    for (topic, mode) in [
+        ("state", DataDelivery::Latest),
+        ("events", DataDelivery::Unreliable),
+    ] {
         let registration = TopicPublisher {
             topic: topic.into(),
             mode,
@@ -507,7 +510,7 @@ fn publishers_must_install_each_declared_data_track() {
                 accepted_revision: Some(1),
                 rejected_revision: None,
                 track_id: topic.into(),
-                delivery: mode.into(),
+                delivery: mode,
                 local_enabled: true,
                 closed: false,
                 admission: PublicationAdmissionStatus::Admitted,

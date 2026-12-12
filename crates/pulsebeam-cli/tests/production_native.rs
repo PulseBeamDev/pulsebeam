@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use pulsebeam_agent_native::agent_core::ffi::PublicationExecution;
 use pulsebeam_agent_native::agent_core::{
-    AgentConfig, ConnectionState, DataEvent, DataUpdate, Generation, TopicMode, VideoObservation,
+    AgentConfig, ConnectionState, DataDelivery, DataEvent, DataUpdate, Generation, VideoObservation,
 };
 use pulsebeam_agent_native::{
     Agent, Config, Host, I420Frame, InputFrame, MediaStreamUpdate, OutputFrame, ProducerInput,
@@ -127,7 +127,7 @@ async fn foreign_witness(
     timeout: Duration,
 ) -> Result<String> {
     let exchange = publisher
-        .data("foreign-exchange".into(), TopicMode::Ordered)?
+        .data("foreign-exchange".into(), DataDelivery::Reliable)?
         .publish()?;
     let messages = publisher
         .room(ROOM.into())?

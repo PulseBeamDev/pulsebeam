@@ -1,6 +1,6 @@
 use super::{
-    EffectiveMediaFormat, ErrorInfo, PublicationAdmissionStatus, PublicationExecution, TopicMode,
-    TrackSelector, VideoObservation,
+    DataDelivery, EffectiveMediaFormat, ErrorInfo, PublicationAdmissionStatus,
+    PublicationExecution, TrackSelector, VideoObservation,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -60,7 +60,7 @@ pub struct DataSubscriptionState {
     pub accepted_revision: Option<u64>,
     pub rejected_revision: Option<u64>,
     pub selector: Option<TrackSelector>,
-    pub delivery: Option<TopicMode>,
+    pub delivery: Option<DataDelivery>,
     pub local_enabled: bool,
     pub closed: bool,
     pub source_status: SubscriptionSourceStatus,
@@ -81,7 +81,7 @@ pub struct DataPublicationState {
     pub accepted_revision: Option<u64>,
     pub rejected_revision: Option<u64>,
     pub track_id: String,
-    pub delivery: TopicMode,
+    pub delivery: DataDelivery,
     pub local_enabled: bool,
     pub closed: bool,
     pub admission: PublicationAdmissionStatus,

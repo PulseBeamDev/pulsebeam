@@ -5,7 +5,7 @@
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 
-use super::{EffectiveMediaFormat, ErrorInfo, TopicMode};
+use super::{DataDelivery, EffectiveMediaFormat, ErrorInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct WatchConfig {
@@ -43,7 +43,7 @@ impl WatchStatus {
 pub enum CatalogPublicationKind {
     Audio,
     Video,
-    Data { delivery: TopicMode },
+    Data { delivery: DataDelivery },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

@@ -14,20 +14,15 @@ pub const MAX_TOPIC_CHANNELS: usize = 64;
 pub const MAX_TOPIC_PAYLOAD_BYTES: usize = crate::message::MAX_BYTES;
 pub const TOPIC_SEND_QUEUE_CAPACITY: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TopicMode {
-    Latest,
-    Lossy,
-    Ordered,
-}
+use crate::DataDelivery;
 
-impl TopicMode {
+impl DataDelivery {
     pub(crate) fn from_delivery(value: i32) -> Option<Self> {
         use pulsebeam_proto::state::DataDelivery;
         Some(match DataDelivery::try_from(value).ok()? {
             DataDelivery::Latest => Self::Latest,
-            DataDelivery::Lossy => Self::Lossy,
-            DataDelivery::Ordered => Self::Ordered,
+            DataDelivery::Lossy => Self::Unreliable,
+            DataDelivery::Ordered => Self::Reliable,
             DataDelivery::Unspecified => return None,
         })
     }
@@ -36,8 +31,8 @@ impl TopicMode {
         use pulsebeam_proto::state::DataDelivery;
         match self {
             Self::Latest => DataDelivery::Latest,
-            Self::Lossy => DataDelivery::Lossy,
-            Self::Ordered => DataDelivery::Ordered,
+            Self::Unreliable => DataDelivery::Lossy,
+            Self::Reliable => DataDelivery::Ordered,
         }
     }
 }
@@ -45,7 +40,7 @@ impl TopicMode {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TopicPublisher {
     pub topic: String,
-    pub mode: TopicMode,
+    pub mode: DataDelivery,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,7 +48,7 @@ pub struct TopicSubscriber {
     pub room: String,
     pub participant_id: String,
     pub topic: String,
-    pub mode: TopicMode,
+    pub mode: DataDelivery,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -73,7 +68,7 @@ pub struct TopicMessage {
     pub captured_at: Option<crate::ffi::CaptureTimestamp>,
     pub room: String,
     pub topic: String,
-    pub mode: TopicMode,
+    pub mode: DataDelivery,
     pub publication_id: String,
     pub sequence: u64,
     pub participant_id: String,
@@ -178,12 +173,12 @@ pub enum TopicError {
 
 #[derive(Default)]
 pub(crate) struct SourceDemand {
-    explicit: BTreeSet<TopicMode>,
+    explicit: BTreeSet<DataDelivery>,
     inherit: bool,
 }
 
 impl SourceDemand {
-    pub(crate) fn accepts(&self, mode: TopicMode) -> bool {
+    pub(crate) fn accepts(&self, mode: DataDelivery) -> bool {
         self.inherit || self.explicit.contains(&mode)
     }
 }

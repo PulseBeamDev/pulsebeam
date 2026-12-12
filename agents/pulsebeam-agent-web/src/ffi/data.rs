@@ -7,7 +7,7 @@ use agent_core::{TrackSpec, ffi};
 fn track_spec(label: String, delivery: ffi::DataDelivery) -> TrackSpec {
     TrackSpec::Data {
         track_id: label,
-        delivery: delivery.into(),
+        delivery,
     }
 }
 

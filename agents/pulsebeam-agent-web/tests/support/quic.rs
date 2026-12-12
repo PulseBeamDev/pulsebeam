@@ -9,9 +9,9 @@ use tokio::{
 };
 
 use agent_core::{
-    AgentCommand, AgentConfig, AudioSubscription, DataEvent, DesiredState, MediaKind,
-    PublicationIntent, ResourceCommand, ResourceResult, RtpSource, TopicMode, TrackSelector,
-    TrackSpec, VideoSubscription,
+    AgentCommand, AgentConfig, AudioSubscription, DataDelivery, DataEvent, DesiredState, MediaKind,
+    PublicationIntent, ResourceCommand, ResourceResult, RtpSource, TrackSelector, TrackSpec,
+    VideoSubscription,
 };
 use pulsebeam_agent_quic::{executor::host::Agent, transport::DatagramAdmission};
 use pulsebeam_core::identity::{ParticipantId, RoomId};
@@ -179,7 +179,7 @@ async fn drive(agent: &mut Agent, browser_done: &Cell<bool>) -> TestResult<()> {
     use pulsebeam_agent_quic::executor::host::{H264SendError, OpusSendError};
     let spec = TrackSpec::Data {
         track_id: "native-bytes".into(),
-        delivery: TopicMode::Ordered,
+        delivery: DataDelivery::Reliable,
     };
     let publications = [
         PublicationIntent {
@@ -208,7 +208,7 @@ async fn drive(agent: &mut Agent, browser_done: &Cell<bool>) -> TestResult<()> {
     let ResourceResult::Owned { owner } = agent.resource(ResourceCommand::ReceiveData {
         spec: TrackSpec::Data {
             track_id: "browser-bytes".into(),
-            delivery: TopicMode::Ordered,
+            delivery: DataDelivery::Reliable,
         },
         source: TrackSelector {
             room: ROOM.into(),

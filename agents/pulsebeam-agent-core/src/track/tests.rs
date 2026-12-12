@@ -18,7 +18,7 @@ fn video(track_id: &str) -> TrackSpec {
     }
 }
 
-fn data(delivery: TopicMode) -> TrackSpec {
+fn data(delivery: DataDelivery) -> TrackSpec {
     TrackSpec::Data {
         track_id: "events".into(),
         delivery,
@@ -26,7 +26,7 @@ fn data(delivery: TopicMode) -> TrackSpec {
 }
 
 fn message(
-    delivery: TopicMode,
+    delivery: DataDelivery,
     participant: &str,
     track: &str,
     sequence: u64,
@@ -92,13 +92,13 @@ fn descriptors_preserve_wire_identity_and_delivery() {
             track_id: "camera".into()
         }
     );
-    assert_ne!(data(TopicMode::Latest), data(TopicMode::Ordered));
+    assert_ne!(data(DataDelivery::Latest), data(DataDelivery::Reliable));
     for track_id in ["", &"x".repeat(37), "é", "with/slash", "control\n"] {
         assert!(video(track_id).validate().is_err(), "{track_id:?}");
         assert!(
             TrackSpec::Data {
                 track_id: track_id.into(),
-                delivery: TopicMode::Ordered
+                delivery: DataDelivery::Reliable
             }
             .validate()
             .is_err(),
@@ -111,7 +111,7 @@ fn descriptors_preserve_wire_identity_and_delivery() {
         assert!(
             TrackSpec::Data {
                 track_id: track_id.into(),
-                delivery: TopicMode::Ordered
+                delivery: DataDelivery::Reliable
             }
             .validate()
             .is_ok(),
@@ -124,7 +124,7 @@ fn descriptors_preserve_wire_identity_and_delivery() {
 fn owned_data_declarations_are_label_unique_mode_sensitive_and_reclaimable() {
     let mut resources = TrackResources::default();
     let owner = resources.new_owner().unwrap();
-    let spec = data(TopicMode::Ordered);
+    let spec = data(DataDelivery::Reliable);
     assert!(resources.is_empty());
     resources
         .declare_data_publication(owner, &spec, None, false)
@@ -145,26 +145,26 @@ fn owned_data_declarations_are_label_unique_mode_sensitive_and_reclaimable() {
     resources.retain_producer(&spec).unwrap();
     assert!(resources.producers.is_empty());
     assert_eq!(
-        resources.retain_producer(&data(TopicMode::Latest)),
+        resources.retain_producer(&data(DataDelivery::Latest)),
         Err(TrackResourceError::AlreadyOwned)
     );
     resources
         .declare_data_publication(owner, &spec, None, false)
         .unwrap();
     assert_eq!(
-        resources.declare_data_publication(owner, &data(TopicMode::Latest), None, false),
+        resources.declare_data_publication(owner, &data(DataDelivery::Latest), None, false),
         Err(TrackResourceError::AlreadyOwned)
     );
     assert_eq!(
         resources.registrations().publishers,
         vec![TopicPublisher {
             topic: "events".into(),
-            mode: TopicMode::Ordered
+            mode: DataDelivery::Reliable
         }]
     );
     let other = resources.new_owner().unwrap();
     assert_eq!(
-        resources.declare_data_publication(other, &data(TopicMode::Latest), None, false),
+        resources.declare_data_publication(other, &data(DataDelivery::Latest), None, false),
         Err(TrackResourceError::AlreadyOwned)
     );
     resources.release(owner);
@@ -172,7 +172,12 @@ fn owned_data_declarations_are_label_unique_mode_sensitive_and_reclaimable() {
     resources.release(media_owner);
     assert!(resources.is_empty());
     resources
-        .declare_data_publication(other, &data(TopicMode::Latest), Some(capture_clock), false)
+        .declare_data_publication(
+            other,
+            &data(DataDelivery::Latest),
+            Some(capture_clock),
+            false,
+        )
         .unwrap();
     assert_eq!(
         resources
@@ -184,7 +189,7 @@ fn owned_data_declarations_are_label_unique_mode_sensitive_and_reclaimable() {
         resources.registrations().publishers,
         vec![TopicPublisher {
             topic: "events".into(),
-            mode: TopicMode::Latest
+            mode: DataDelivery::Latest
         }]
     );
     assert!(!resources.is_empty());
@@ -1131,7 +1136,7 @@ fn unreliable_receive_owners_filter_participants_rebind_and_keep_independent_byt
     let mut resources = TrackResources::default();
     let all = TrackOwner(1);
     let alice = TrackOwner(2);
-    let spec = data(TopicMode::Lossy);
+    let spec = data(DataDelivery::Unreliable);
     resources
         .receive(
             all,
@@ -1156,11 +1161,17 @@ fn unreliable_receive_owners_filter_participants_rebind_and_keep_independent_byt
         .unwrap();
     resources.retain_producer(&spec).unwrap();
     assert_eq!(resources.registrations().subscribers.len(), 1);
-    resources.notify(&message(TopicMode::Lossy, "bob", "old", 1, &[255, 0]));
+    resources.notify(&message(
+        DataDelivery::Unreliable,
+        "bob",
+        "old",
+        1,
+        &[255, 0],
+    ));
     assert_eq!(resources.read(alice).unwrap(), None);
     resources.read(all).unwrap();
     for track in ["old", "republished"] {
-        let original = message(TopicMode::Lossy, "alice", track, 1, &[255, 0]);
+        let original = message(DataDelivery::Unreliable, "alice", track, 1, &[255, 0]);
         resources.notify(&original);
         if track == "republished" {
             for owner in [all, alice] {
@@ -1205,7 +1216,7 @@ fn exact_receive_references_share_until_the_last_owner_and_rooms_stay_distinct()
     let first = TrackOwner(1);
     let second = TrackOwner(2);
     let other_room = TrackOwner(3);
-    let spec = data(TopicMode::Ordered);
+    let spec = data(DataDelivery::Reliable);
     let source = TrackSelector {
         room: "room-a".into(),
         participant_id: "alice".into(),
@@ -1228,7 +1239,7 @@ fn exact_receive_references_share_until_the_last_owner_and_rooms_stay_distinct()
     assert_eq!(resources.registrations().subscribers[1].room, "room-b");
     resources.release_receiver(first);
     assert_eq!(resources.registrations().subscribers.len(), 2);
-    let mut received = message(TopicMode::Ordered, "alice", "a-track", 0, b"a");
+    let mut received = message(DataDelivery::Reliable, "alice", "a-track", 0, b"a");
     let TopicNotification::Message(received) = &mut received else {
         panic!("message")
     };
@@ -1261,7 +1272,7 @@ fn data_set_unit(sequence: u64) -> crate::data_v1::AssembledUnit {
     }
 }
 
-fn data_set_source(participant: &str, mode: TopicMode) -> TopicSubscriber {
+fn data_set_source(participant: &str, mode: DataDelivery) -> TopicSubscriber {
     TopicSubscriber {
         room: "room".into(),
         participant_id: participant.into(),
@@ -1279,9 +1290,9 @@ fn data_set_keeps_queued_attribution_and_fences_only_the_retired_publication() {
     let unrelated = resources.new_owner().unwrap();
     resources.open_data_set(owner).unwrap();
     resources.open_data_set(unrelated).unwrap();
-    let old = data_set_source("alice", TopicMode::Ordered);
-    let replacement = data_set_source("alice", TopicMode::Latest);
-    let sibling = data_set_source("bob", TopicMode::Ordered);
+    let old = data_set_source("alice", DataDelivery::Reliable);
+    let replacement = data_set_source("alice", DataDelivery::Latest);
+    let sibling = data_set_source("bob", DataDelivery::Reliable);
     for (source, publication, sequence) in [
         (&old, "A", 7),
         (&old, "A", 8),
@@ -1364,7 +1375,7 @@ fn data_set_failure_retention_is_bounded_even_after_drain() {
     let mut resources = TrackResources::default();
     let owner = resources.new_owner().unwrap();
     resources.open_data_set(owner).unwrap();
-    let source = data_set_source("alice", TopicMode::Ordered);
+    let source = data_set_source("alice", DataDelivery::Reliable);
     for index in 0..=DATA_RECEIVE_CAPACITY {
         let publication = format!("publication-{index}");
         assert_eq!(
@@ -1393,7 +1404,7 @@ fn data_set_failure_retention_is_bounded_even_after_drain() {
 
 #[test]
 fn latest_coalesces_per_track_and_lossy_drops_oldest() {
-    for mode in [TopicMode::Latest, TopicMode::Lossy] {
+    for mode in [DataDelivery::Latest, DataDelivery::Unreliable] {
         let mut resources = TrackResources::default();
         let owner = TrackOwner(1);
         resources
@@ -1414,7 +1425,7 @@ fn latest_coalesces_per_track_and_lossy_drops_oldest() {
         while let Some(DataEvent::Message { sequence, .. }) = resources.read(owner).unwrap() {
             sequences.push(sequence);
         }
-        if mode == TopicMode::Latest {
+        if mode == DataDelivery::Latest {
             assert_eq!(sequences, vec![299]);
         } else {
             assert_eq!(sequences, (44..300).collect::<Vec<_>>());
@@ -1439,7 +1450,7 @@ fn reliable_overflow_terminates_only_the_slow_subscription() {
             resources
                 .receive(
                     owner,
-                    &data(TopicMode::Ordered),
+                    &data(DataDelivery::Reliable),
                     TrackSelector {
                         room: "room".into(),
                         participant_id: "alice".into(),
@@ -1450,7 +1461,7 @@ fn reliable_overflow_terminates_only_the_slow_subscription() {
         }
         for sequence in 0..=boundary as u64 {
             resources.notify(&message(
-                TopicMode::Ordered,
+                DataDelivery::Reliable,
                 "alice",
                 "track",
                 sequence,
@@ -1474,7 +1485,7 @@ fn reliable_subscription_does_not_restart_at_a_replacement_publication() {
     resources
         .receive(
             owner,
-            &data(TopicMode::Ordered),
+            &data(DataDelivery::Reliable),
             TrackSelector {
                 room: "room".into(),
                 participant_id: "alice".into(),
@@ -1482,12 +1493,24 @@ fn reliable_subscription_does_not_restart_at_a_replacement_publication() {
             },
         )
         .unwrap();
-    resources.notify(&message(TopicMode::Ordered, "alice", "original", 42, &[]));
+    resources.notify(&message(
+        DataDelivery::Reliable,
+        "alice",
+        "original",
+        42,
+        &[],
+    ));
     assert!(matches!(
         resources.read(owner),
         Ok(Some(DataEvent::Message { sequence: 42, .. }))
     ));
-    resources.notify(&message(TopicMode::Ordered, "alice", "replacement", 0, &[]));
+    resources.notify(&message(
+        DataDelivery::Reliable,
+        "alice",
+        "replacement",
+        0,
+        &[],
+    ));
     for _ in 0..2 {
         assert!(
             matches!(resources.read(owner), Err(TrackResourceError::ReceiveFailed(error)) if error.code == crate::ffi::ErrorCode::ContinuityLost)
@@ -1498,7 +1521,7 @@ fn reliable_subscription_does_not_restart_at_a_replacement_publication() {
 
 #[test]
 fn channel_failure_ends_only_matching_owners() {
-    for mode in [TopicMode::Latest, TopicMode::Ordered] {
+    for mode in [DataDelivery::Latest, DataDelivery::Reliable] {
         let mut resources = TrackResources::default();
         let all = TrackOwner(1);
         let bob = TrackOwner(2);
@@ -1528,7 +1551,7 @@ fn channel_failure_ends_only_matching_owners() {
         resources
             .receive(
                 lossy,
-                &data(TopicMode::Lossy),
+                &data(DataDelivery::Unreliable),
                 TrackSelector {
                     room: "room".into(),
                     participant_id: "alice".into(),
@@ -1574,7 +1597,7 @@ fn data_admission_is_transactional_without_a_legacy_channel_count_limit() {
         resources
             .retain_producer(&TrackSpec::Data {
                 track_id: format!("topic-{index}"),
-                delivery: TopicMode::Lossy,
+                delivery: DataDelivery::Unreliable,
             })
             .unwrap();
     }
@@ -1584,7 +1607,7 @@ fn data_admission_is_transactional_without_a_legacy_channel_count_limit() {
                 TrackOwner(1),
                 &TrackSpec::Data {
                     track_id: "x".repeat(257),
-                    delivery: TopicMode::Lossy
+                    delivery: DataDelivery::Unreliable
                 },
                 TrackSelector {
                     room: "room".into(),
@@ -1604,7 +1627,7 @@ fn data_admission_is_transactional_without_a_legacy_channel_count_limit() {
         resources
             .retain_producer(&TrackSpec::Data {
                 track_id: "topic-0".into(),
-                delivery: TopicMode::Ordered
+                delivery: DataDelivery::Reliable
             })
             .is_err()
     );
@@ -1612,7 +1635,7 @@ fn data_admission_is_transactional_without_a_legacy_channel_count_limit() {
     resources
         .receive(
             TrackOwner(1),
-            &data(TopicMode::Lossy),
+            &data(DataDelivery::Unreliable),
             TrackSelector {
                 room: "room".into(),
                 participant_id: "alice".into(),
@@ -1625,7 +1648,7 @@ fn data_admission_is_transactional_without_a_legacy_channel_count_limit() {
 
 #[test]
 fn discontinuity_precedes_replacement_messages_even_under_queue_pressure() {
-    for mode in [TopicMode::Latest, TopicMode::Lossy] {
+    for mode in [DataDelivery::Latest, DataDelivery::Unreliable] {
         let mut resources = TrackResources::default();
         let owner = TrackOwner(1);
         resources

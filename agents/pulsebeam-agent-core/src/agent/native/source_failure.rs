@@ -89,7 +89,7 @@ impl Agent {
                         .as_ref()
                         .and_then(|track| match &track.kind {
                             Some(state::track::Kind::Data(data)) => {
-                                crate::TopicMode::from_delivery(data.delivery)
+                                crate::DataDelivery::from_delivery(data.delivery)
                             }
                             _ => None,
                         })
@@ -102,9 +102,9 @@ impl Agent {
             );
             let mut update = crate::ReceiveUpdate::default();
             for mode in [
-                crate::TopicMode::Latest,
-                crate::TopicMode::Lossy,
-                crate::TopicMode::Ordered,
+                crate::DataDelivery::Latest,
+                crate::DataDelivery::Unreliable,
+                crate::DataDelivery::Reliable,
             ] {
                 if delivery.is_none_or(|delivery| mode == delivery) {
                     continue;

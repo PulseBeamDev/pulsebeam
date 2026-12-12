@@ -75,7 +75,6 @@ export {
   CatalogPublicationInfo,
   CatalogPublicationKind,
   CollectionStatus,
-  TopicMode as CatalogDelivery,
   DataDelivery,
   DataEvent,
   DataPublicationState,

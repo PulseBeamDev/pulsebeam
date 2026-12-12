@@ -2802,7 +2802,7 @@ mod tests {
             .receive_data(
                 agent_core::TrackSpec::Data {
                     track_id: "control".into(),
-                    delivery: agent_core::TopicMode::Ordered,
+                    delivery: agent_core::DataDelivery::Reliable,
                 },
                 agent_core::TrackSelector {
                     room: "room".into(),
@@ -2890,7 +2890,7 @@ mod tests {
             .receive_data(
                 agent_core::TrackSpec::Data {
                     track_id: "control".into(),
-                    delivery: agent_core::TopicMode::Ordered,
+                    delivery: agent_core::DataDelivery::Reliable,
                 },
                 agent_core::TrackSelector {
                     room: "room".into(),
@@ -2964,7 +2964,7 @@ mod tests {
         .unwrap();
         let initial = actor.core.snapshot().clone();
         let local = agent
-            .data("control".into(), agent_core::TopicMode::Ordered)
+            .data("control".into(), agent_core::DataDelivery::Reliable)
             .unwrap();
         let room = agent.room("room".into()).unwrap();
         assert_eq!(room.name(), "room");
@@ -2983,7 +2983,7 @@ mod tests {
         assert!(actor.core.next_effect().is_none());
         assert!(
             agent
-                .data(String::new(), agent_core::TopicMode::Ordered)
+                .data(String::new(), agent_core::DataDelivery::Reliable)
                 .is_err()
         );
         assert!(agent.room(String::new()).is_err());
@@ -2991,7 +2991,7 @@ mod tests {
 
         let spec = agent_core::TrackSpec::Data {
             track_id: "control".into(),
-            delivery: agent_core::TopicMode::Ordered,
+            delivery: agent_core::DataDelivery::Reliable,
         };
         let (response, result) = oneshot::channel();
         actor.command(Command::SendData {

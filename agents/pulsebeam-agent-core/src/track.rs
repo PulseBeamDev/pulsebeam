@@ -6,7 +6,7 @@ use alloc::{
 };
 
 use crate::{
-    MediaKind, PublicationIntent, TopicChannel, TopicMode, TopicNotification, TopicPublisher,
+    DataDelivery, MediaKind, PublicationIntent, TopicChannel, TopicNotification, TopicPublisher,
     TopicRegistrations, TopicSubscriber, TrackSelector, ValidationError, VideoSubscription,
     ffi::{PublicationConfig, VideoCodec, VideoPublishOptions},
     model::validate_identifier,
@@ -28,7 +28,7 @@ pub enum TrackSpec {
     },
     Data {
         track_id: String,
-        delivery: TopicMode,
+        delivery: DataDelivery,
     },
 }
 
@@ -50,7 +50,7 @@ impl TrackSpec {
             Kind::Video(_) => Self::Video { track_id },
             Kind::Data(format) => Self::Data {
                 track_id,
-                delivery: TopicMode::from_delivery(format.delivery)?,
+                delivery: DataDelivery::from_delivery(format.delivery)?,
             },
         })
     }
@@ -414,18 +414,18 @@ struct DataReadQueue {
 impl DataReadQueue {
     const BYTE_LIMIT: usize = 1024 * 1024;
 
-    fn push(&mut self, mode: TopicMode, event: DataEvent) -> bool {
+    fn push(&mut self, mode: DataDelivery, event: DataEvent) -> bool {
         let bytes = event.retained_bytes();
         if bytes > Self::BYTE_LIMIT {
             return false;
         }
-        if mode == TopicMode::Latest {
+        if mode == DataDelivery::Latest {
             self.clear();
         }
         while self.events.len() == DATA_RECEIVE_CAPACITY
             || self.bytes.saturating_add(bytes) > Self::BYTE_LIMIT
         {
-            if mode != TopicMode::Lossy {
+            if mode != DataDelivery::Unreliable {
                 return false;
             }
             let _ = self.pop();
@@ -457,7 +457,13 @@ enum DataReceiveIntent {
 }
 
 impl DataReceiveIntent {
-    fn matches(&self, room: &str, participant: &str, track: &str, mode: Option<TopicMode>) -> bool {
+    fn matches(
+        &self,
+        room: &str,
+        participant: &str,
+        track: &str,
+        mode: Option<DataDelivery>,
+    ) -> bool {
         match self {
             Self::Explicit(subscriber) => {
                 subscriber.room == room
@@ -476,14 +482,14 @@ impl DataReceiveIntent {
 
 struct DataReceiver {
     intent: DataReceiveIntent,
-    source: Option<(String, TopicMode)>,
+    source: Option<(String, DataDelivery)>,
     discontinuity: Option<DataEvent>,
     queue: DataReadQueue,
     failure: Option<TrackResourceError>,
 }
 
 impl DataReceiver {
-    fn push(&mut self, participant: &str, publication: &str, mode: TopicMode, event: DataEvent) {
+    fn push(&mut self, participant: &str, publication: &str, mode: DataDelivery, event: DataEvent) {
         if self.failure.is_some() {
             return;
         }
@@ -493,7 +499,7 @@ impl DataReceiver {
         }
         if self.source.as_ref().map(|(id, _)| id.as_str()) != Some(publication) {
             if let Some((previous, previous_mode)) = self.source.take() {
-                if previous_mode == TopicMode::Ordered {
+                if previous_mode == DataDelivery::Reliable {
                     self.lose_continuity("Reliable source was replaced");
                     return;
                 }
@@ -514,7 +520,7 @@ impl DataReceiver {
             self.source = Some((publication.into(), mode));
         }
         if !self.queue.push(mode, event) {
-            if mode == TopicMode::Ordered {
+            if mode == DataDelivery::Reliable {
                 self.lose_continuity("Reliable receive buffer was exhausted");
             } else {
                 self.fail(TrackResourceError::ReceiveOverflow);
@@ -738,7 +744,7 @@ pub struct TrackResources {
 
 struct OwnedDataPublication {
     owner: TrackOwner,
-    delivery: TopicMode,
+    delivery: DataDelivery,
     capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
     record_dd: bool,
     latest_send: u64,
@@ -783,7 +789,7 @@ impl TrackResources {
             .map(|entry| entry.owner)
     }
 
-    pub(crate) fn data_publication(&self, owner: TrackOwner) -> Option<(&str, TopicMode)> {
+    pub(crate) fn data_publication(&self, owner: TrackOwner) -> Option<(&str, DataDelivery)> {
         self.data_publications
             .iter()
             .find_map(|(track_id, current)| {
@@ -882,7 +888,7 @@ impl TrackResources {
         owner: TrackOwner,
     ) -> Option<(
         TrackSelector,
-        Option<TopicMode>,
+        Option<DataDelivery>,
         Option<&TrackResourceError>,
     )> {
         let receiver = self.receivers.get(&owner)?;
@@ -1952,7 +1958,7 @@ impl TrackResources {
     pub(crate) fn fail_receivers_for_source(
         &mut self,
         source: &TrackSelector,
-        mode: Option<TopicMode>,
+        mode: Option<DataDelivery>,
         error: &crate::ffi::ErrorInfo,
     ) -> ReceiveUpdate {
         let mut update = ReceiveUpdate::default();
@@ -1984,7 +1990,7 @@ impl TrackResources {
             if reader.failure.is_some()
                 || !matches!(&reader.intent, DataReceiveIntent::Inherit(selected) if selected == source)
                 || !reader.source.as_ref().is_some_and(|(publication, mode)| {
-                    *mode == TopicMode::Ordered && Some(publication.as_str()) != replacement
+                    *mode == DataDelivery::Reliable && Some(publication.as_str()) != replacement
                 })
             {
                 return None;
@@ -2059,7 +2065,7 @@ impl TrackResources {
             participant_id: subscriber.participant_id.clone(),
             track_id: subscriber.topic.clone(),
             publication_id: publication_id.to_owned(),
-            delivery: subscriber.mode.into(),
+            delivery: subscriber.mode,
             sequence: unit.unit_seq,
             data: unit.bytes,
             captured_at: unit.captured_at,
@@ -2147,7 +2153,7 @@ impl TrackResources {
                             participant_id: message.participant_id.clone(),
                             track_id: message.topic.clone(),
                             publication_id: message.publication_id.clone(),
-                            delivery: message.mode.into(),
+                            delivery: message.mode,
                             sequence: message.sequence,
                             data: message.payload.clone(),
                             captured_at: None,
@@ -2160,8 +2166,8 @@ impl TrackResources {
                         &subscriber.room,
                         &subscriber.participant_id,
                         &subscriber.topic,
-                        Some(TopicMode::Ordered),
-                    ) && subscriber.mode == TopicMode::Ordered =>
+                        Some(DataDelivery::Reliable),
+                    ) && subscriber.mode == DataDelivery::Reliable =>
                 {
                     receiver.lose_continuity("Reliable transport recovery was exhausted");
                 }

@@ -148,7 +148,7 @@ fn lookup_record(
     revision: u64,
     spec: state::ResourceSpec,
     publication_id: &str,
-    mode: Option<TopicMode>,
+    mode: Option<DataDelivery>,
     data_v1: Option<state::DataV1ReceiverOffer>,
 ) -> state::ServerStateRecord {
     let Some(state::resource_spec::Declaration::LogicalSubscription(lookup)) = &spec.declaration
@@ -182,7 +182,7 @@ fn lookup_record(
             capture_clock: data_v1
                 .as_ref()
                 .and_then(|offer| offer.capture_clock.clone()),
-            delivery: mode.unwrap_or(TopicMode::Ordered).delivery() as i32,
+            delivery: mode.unwrap_or(DataDelivery::Reliable).delivery() as i32,
             record_dd: false,
         }),
         _ => panic!("unsupported lookup kind"),
@@ -434,11 +434,11 @@ pub(crate) fn connected(topics: crate::TopicRegistrations) -> (Agent, Generation
     let reliable = topics
         .publishers
         .iter()
-        .any(|publisher| publisher.mode == TopicMode::Ordered)
+        .any(|publisher| publisher.mode == DataDelivery::Reliable)
         || topics
             .subscribers
             .iter()
-            .any(|subscriber| subscriber.mode == TopicMode::Ordered);
+            .any(|subscriber| subscriber.mode == DataDelivery::Reliable);
     let (mut agent, generation, control) = connected_with_data_offer(topics, None);
     if reliable {
         agent.enable_reliable_data_fixture();
@@ -607,7 +607,7 @@ fn ordered_browser_receiver_ignores_legacy_frames_and_settles_an_observed_gap() 
         },
         data_record::{Header, Record},
     };
-    let subscriber = subscriber("cursor", TopicMode::Ordered);
+    let subscriber = subscriber("cursor", DataDelivery::Reliable);
     let offer = state::DataV1ReceiverOffer {
         source: 11,
         branch: 7,
@@ -741,7 +741,7 @@ fn ordered_browser_receiver_ignores_legacy_frames_and_settles_an_observed_gap() 
 
 #[test]
 fn lossy_browser_record_expires_with_no_more_input_and_late_tail_cannot_complete_it() {
-    let subscriber = subscriber("cursor", TopicMode::Lossy);
+    let subscriber = subscriber("cursor", DataDelivery::Unreliable);
     let (mut agent, generation, control) = connected(TopicRegistrations {
         subscribers: vec![subscriber.clone()],
         ..Default::default()
@@ -817,7 +817,7 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
             room: selector.room.clone(),
             participant_id: selector.participant_id.clone(),
             topic: selector.track_id.clone(),
-            mode: TopicMode::Latest,
+            mode: DataDelivery::Latest,
         }],
         ..Default::default()
     };
@@ -831,7 +831,7 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
         .resource(ResourceCommand::ReceiveData {
             spec: TrackSpec::Data {
                 track_id: selector.track_id.clone(),
-                delivery: TopicMode::Latest,
+                delivery: DataDelivery::Latest,
             },
             source: selector.clone(),
         })
@@ -952,7 +952,7 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
 fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     let publisher = TopicPublisher {
         topic: "cursor".into(),
-        mode: TopicMode::Ordered,
+        mode: DataDelivery::Reliable,
     };
     let spec = TrackSpec::Data {
         track_id: publisher.topic.clone(),
@@ -989,7 +989,7 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
             .as_deref(),
         Some(SOURCE)
     );
-    let subscriber = subscriber("cursor", TopicMode::Ordered);
+    let subscriber = subscriber("cursor", DataDelivery::Reliable);
     let (mut sink, sink_generation, sink_control) = connected_with_data_offer(
         TopicRegistrations {
             subscribers: vec![subscriber.clone()],
@@ -1113,10 +1113,10 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
 #[test]
 fn browser_send_rejects_legacy_metadata_at_the_sdk_boundary() {
     use crate::ffi::{CaptureClock, CaptureTimestamp, DataSendOptions, ErrorCode};
-    let (mut agent, _, _, _) = connected_publisher(TopicMode::Latest);
+    let (mut agent, _, _, _) = connected_publisher(DataDelivery::Latest);
     let spec = TrackSpec::Data {
         track_id: "state".into(),
-        delivery: TopicMode::Latest,
+        delivery: DataDelivery::Latest,
     };
     let clock = CaptureClock {
         id: "capture".into(),
@@ -1199,7 +1199,7 @@ fn fabric_installed(
         reference,
         spec,
         REMOTE_SOURCE,
-        Some(TopicMode::Latest),
+        Some(DataDelivery::Latest),
         Some(offer),
     );
     let Some(state::confirmed_state::Value::LogicalSubscription(logical)) = record
@@ -1473,7 +1473,9 @@ pub(crate) fn prepare_subscription_staged(
     prepared
 }
 
-pub(crate) fn connected_publisher(mode: TopicMode) -> (Agent, Generation, ChannelId, PreparedData) {
+pub(crate) fn connected_publisher(
+    mode: DataDelivery,
+) -> (Agent, Generation, ChannelId, PreparedData) {
     let (mut agent, generation, control) = connected(TopicRegistrations {
         publishers: vec![publisher("state", mode)],
         subscribers: Vec::new(),

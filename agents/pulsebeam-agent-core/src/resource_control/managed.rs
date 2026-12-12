@@ -1,5 +1,5 @@
 use super::{Error, ResourceControl};
-use crate::{LiteResource, LiteTarget, TopicMode};
+use crate::{DataDelivery, LiteResource, LiteTarget};
 use pulsebeam_proto::{native_lite::Direction, state::LiteRtpInstance};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +14,7 @@ pub struct Preparation {
     target: LiteResource,
     direction: Direction,
     profile_id: u32,
-    receive_mode: Option<TopicMode>,
+    receive_mode: Option<DataDelivery>,
 }
 
 impl Preparation {
@@ -38,7 +38,7 @@ impl Preparation {
         self.profile_id
     }
 
-    pub fn receive_mode(&self) -> Option<TopicMode> {
+    pub fn receive_mode(&self) -> Option<DataDelivery> {
         self.receive_mode
     }
 }

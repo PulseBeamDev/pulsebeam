@@ -739,7 +739,7 @@ fn payload_reservation_skips_both_bootstrap_control_identities() {
             &resource,
             crate::TopicChannel::Publisher(crate::TopicPublisher {
                 topic: "events".into(),
-                mode: crate::TopicMode::Lossy,
+                mode: crate::DataDelivery::Unreliable,
             }),
             None,
             (state::DataV1Delivery::Unreliable, false),
@@ -786,7 +786,7 @@ fn quic_reserves_nonreused_payload_ids_without_rtc_effects() {
                 &resource,
                 crate::TopicChannel::Publisher(crate::TopicPublisher {
                     topic: "events".into(),
-                    mode: crate::TopicMode::Ordered,
+                    mode: crate::DataDelivery::Reliable,
                 }),
                 None,
                 (state::DataV1Delivery::Reliable, false),
@@ -1023,7 +1023,7 @@ fn quic_reserves_nonreused_payload_ids_without_rtc_effects() {
 fn active_control_declares_only_prepared_payloads_and_retries_the_exact_serialized_frame() {
     let publisher = crate::TopicPublisher {
         topic: "Literal_name".into(),
-        mode: crate::TopicMode::Ordered,
+        mode: crate::DataDelivery::Reliable,
     };
     let (mut agent, generation, control) = connected(crate::TopicRegistrations {
         publishers: vec![publisher.clone()],
@@ -1893,7 +1893,7 @@ fn received_resource_state_projects_prejoin_and_owner_local_intent() {
             record_dd: false,
             spec: crate::TrackSpec::Data {
                 track_id: "events".into(),
-                delivery: crate::TopicMode::Ordered,
+                delivery: crate::DataDelivery::Reliable,
             },
         })
         .unwrap()

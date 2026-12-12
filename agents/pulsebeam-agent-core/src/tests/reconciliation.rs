@@ -23,7 +23,7 @@ fn signaling_recovery_is_a_metadata_change_and_only_the_current_send_clears_it()
         .resource(crate::ResourceCommand::ReceiveData {
             spec: crate::TrackSpec::Data {
                 track_id: "events".into(),
-                delivery: TopicMode::Lossy,
+                delivery: DataDelivery::Unreliable,
             },
             source: crate::TrackSelector {
                 room: "room".into(),
@@ -111,7 +111,7 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
     changed
         .topics
         .publishers
-        .push(publisher("temporary-topic", TopicMode::Ordered));
+        .push(publisher("temporary-topic", DataDelivery::Reliable));
     agent
         .command(AgentCommand::ReplaceDesired(changed.clone()))
         .unwrap();
@@ -302,10 +302,10 @@ fn released_preparation_cannot_install_or_serialize_its_late_success() {
 #[test]
 fn registration_churn_does_not_reduce_admitted_units() {
     let (mut agent, generation, _, publication) =
-        native_connection::connected_publisher(TopicMode::Lossy);
+        native_connection::connected_publisher(DataDelivery::Unreliable);
     let spec = TrackSpec::Data {
         track_id: "state".into(),
-        delivery: TopicMode::Lossy,
+        delivery: DataDelivery::Unreliable,
     };
     agent.send_data(spec, vec![7; 1037]).unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
@@ -315,7 +315,7 @@ fn registration_churn_does_not_reduce_admitted_units() {
     assert_eq!(bytes, [7; 1036]);
     for (revision, publishers) in [
         (2, Vec::new()),
-        (3, vec![publisher("state", TopicMode::Lossy)]),
+        (3, vec![publisher("state", DataDelivery::Unreliable)]),
     ] {
         agent
             .command(AgentCommand::ReplaceDesired(DesiredState {

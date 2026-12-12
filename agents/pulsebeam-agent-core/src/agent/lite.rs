@@ -10,7 +10,8 @@ use pulsebeam_proto::{
 
 use super::{Agent, Session, Transport, lite_lifecycle::DataPublication};
 use crate::{
-    Generation, MediaKind, MediaSlot, TopicMode, TrackOwner, TrackSelector, VideoCodecRequirement,
+    DataDelivery, Generation, MediaKind, MediaSlot, TrackOwner, TrackSelector,
+    VideoCodecRequirement,
     resource_control::{BindingChange, Error, ResourceControl, TrackIntent, refusal_failure},
 };
 
@@ -29,7 +30,7 @@ pub enum LiteResource {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LiteTarget {
     pub resource: LiteResource,
-    pub receive_mode: Option<TopicMode>,
+    pub receive_mode: Option<DataDelivery>,
     owner: Option<TrackOwner>,
     target: TrackIntent,
     profile_id: u32,
@@ -442,7 +443,7 @@ impl Agent {
                             return None;
                         };
                         (data.byte_record && !data.record_dd).then_some(())?;
-                        let mode = TopicMode::from_delivery(data.delivery)?;
+                        let mode = DataDelivery::from_delivery(data.delivery)?;
                         demand.accepts(mode).then_some((track, mode))
                     })
                     && !(track.room_id == room && track.participant_id == participant)
@@ -496,7 +497,7 @@ fn publication(
     name: &str,
     profile_id: u32,
     enabled: bool,
-    mode: Option<TopicMode>,
+    mode: Option<DataDelivery>,
     owner: Option<TrackOwner>,
 ) -> LiteTarget {
     LiteTarget {
@@ -519,7 +520,7 @@ fn subscription(
     room: String,
     profile_id: u32,
     receive: Option<wire::resource_settings::Receive>,
-    receive_mode: Option<TopicMode>,
+    receive_mode: Option<DataDelivery>,
 ) -> LiteTarget {
     LiteTarget {
         resource,

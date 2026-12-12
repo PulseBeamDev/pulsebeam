@@ -119,7 +119,7 @@ pub struct TrackSelector {
 }
 
 /// Delivery policy for the negotiated Fabric DATA binding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
 pub enum DataDelivery {
     #[default]
     Reliable,
@@ -174,37 +174,10 @@ pub struct DataSendOptions {
     pub fragment_descriptors: Option<Vec<crate::data_v1::DataFragmentDescriptor>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum TopicMode {
-    Latest,
-    Lossy,
-    Ordered,
-}
-
-impl From<crate::TopicMode> for DataDelivery {
-    fn from(value: crate::TopicMode) -> Self {
-        match value {
-            crate::TopicMode::Ordered => Self::Reliable,
-            crate::TopicMode::Lossy => Self::Unreliable,
-            crate::TopicMode::Latest => Self::Latest,
-        }
-    }
-}
-
-impl From<DataDelivery> for crate::TopicMode {
-    fn from(value: DataDelivery) -> Self {
-        match value {
-            DataDelivery::Reliable => Self::Ordered,
-            DataDelivery::Unreliable => Self::Lossy,
-            DataDelivery::Latest => Self::Latest,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct TopicPublisher {
     pub name: String,
-    pub mode: TopicMode,
+    pub mode: DataDelivery,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -212,7 +185,7 @@ pub struct TopicSubscriber {
     pub room: String,
     pub participant_id: String,
     pub name: String,
-    pub mode: TopicMode,
+    pub mode: DataDelivery,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
@@ -628,7 +601,7 @@ pub enum TopicDropReason {
 pub struct TopicMessage {
     pub room: String,
     pub name: String,
-    pub mode: TopicMode,
+    pub mode: DataDelivery,
     pub publication_id: String,
     pub sequence: u64,
     pub participant_id: String,
@@ -652,7 +625,7 @@ pub enum TopicNotification {
     },
     ChannelFailed {
         name: String,
-        mode: TopicMode,
+        mode: DataDelivery,
         publishing: bool,
         message: String,
     },
@@ -1108,31 +1081,11 @@ impl From<model::TrackSelector> for TrackSelector {
     }
 }
 
-impl From<TopicMode> for model::TopicMode {
-    fn from(value: TopicMode) -> Self {
-        match value {
-            TopicMode::Latest => Self::Latest,
-            TopicMode::Lossy => Self::Lossy,
-            TopicMode::Ordered => Self::Ordered,
-        }
-    }
-}
-
-impl From<model::TopicMode> for TopicMode {
-    fn from(value: model::TopicMode) -> Self {
-        match value {
-            model::TopicMode::Latest => Self::Latest,
-            model::TopicMode::Lossy => Self::Lossy,
-            model::TopicMode::Ordered => Self::Ordered,
-        }
-    }
-}
-
 impl From<TopicPublisher> for model::TopicPublisher {
     fn from(value: TopicPublisher) -> Self {
         Self {
             topic: value.name,
-            mode: value.mode.into(),
+            mode: value.mode,
         }
     }
 }
@@ -1141,7 +1094,7 @@ impl From<model::TopicPublisher> for TopicPublisher {
     fn from(value: model::TopicPublisher) -> Self {
         Self {
             name: value.topic,
-            mode: value.mode.into(),
+            mode: value.mode,
         }
     }
 }
@@ -1152,7 +1105,7 @@ impl From<TopicSubscriber> for model::TopicSubscriber {
             room: value.room,
             participant_id: value.participant_id,
             topic: value.name,
-            mode: value.mode.into(),
+            mode: value.mode,
         }
     }
 }
@@ -1163,7 +1116,7 @@ impl From<model::TopicSubscriber> for TopicSubscriber {
             room: value.room,
             participant_id: value.participant_id,
             name: value.topic,
-            mode: value.mode.into(),
+            mode: value.mode,
         }
     }
 }
@@ -1310,7 +1263,7 @@ impl From<model::TopicMessage> for TopicMessage {
         Self {
             room: value.room,
             name: value.topic,
-            mode: value.mode.into(),
+            mode: value.mode,
             publication_id: value.publication_id,
             sequence: value.sequence,
             participant_id: value.participant_id,
@@ -1342,10 +1295,8 @@ impl From<model::TopicNotification> for TopicNotification {
             },
             model::TopicNotification::ChannelFailed { channel, message } => {
                 let (name, mode, publishing) = match channel {
-                    model::TopicChannel::Publisher(value) => (value.topic, value.mode.into(), true),
-                    model::TopicChannel::Subscriber(value) => {
-                        (value.topic, value.mode.into(), false)
-                    }
+                    model::TopicChannel::Publisher(value) => (value.topic, value.mode, true),
+                    model::TopicChannel::Subscriber(value) => (value.topic, value.mode, false),
                 };
                 Self::ChannelFailed {
                     name,
@@ -1528,11 +1479,11 @@ mod tests {
             topic_publishers: vec![
                 TopicPublisher {
                     name: "z".to_string(),
-                    mode: TopicMode::Latest,
+                    mode: DataDelivery::Latest,
                 },
                 TopicPublisher {
                     name: "a".to_string(),
-                    mode: TopicMode::Ordered,
+                    mode: DataDelivery::Reliable,
                 },
             ],
             ..DesiredState::default()
@@ -1641,7 +1592,7 @@ mod tests {
                 captured_at: None,
                 room: "room".into(),
                 topic: "chat".to_string(),
-                mode: model::TopicMode::Ordered,
+                mode: model::DataDelivery::Reliable,
                 participant_id: "participant".to_string(),
                 publication_id: "data-track".to_string(),
                 sequence: 9,
@@ -1654,7 +1605,7 @@ mod tests {
                     message: TopicMessage {
                         room: "room".into(),
                         name: "chat".to_string(),
-                        mode: TopicMode::Ordered,
+                        mode: DataDelivery::Reliable,
                         participant_id: "participant".to_string(),
                         publication_id: "data-track".to_string(),
                         sequence: 9,
@@ -1669,13 +1620,13 @@ mod tests {
     fn every_portable_record_survives_uniffi_serialization() {
         let publisher = TopicPublisher {
             name: "chat".to_string(),
-            mode: TopicMode::Ordered,
+            mode: DataDelivery::Reliable,
         };
         let subscriber = TopicSubscriber {
             room: "room".into(),
             participant_id: "remote".into(),
             name: "chat".to_string(),
-            mode: TopicMode::Ordered,
+            mode: DataDelivery::Reliable,
         };
         let failure = Failure {
             class: FailureClass::Protocol,
@@ -1854,7 +1805,11 @@ mod tests {
         ] {
             assert_ffi_round_trip(value);
         }
-        for value in [TopicMode::Latest, TopicMode::Lossy, TopicMode::Ordered] {
+        for value in [
+            DataDelivery::Latest,
+            DataDelivery::Unreliable,
+            DataDelivery::Reliable,
+        ] {
             assert_ffi_round_trip(value);
         }
         for value in [MediaKind::Video, MediaKind::Audio] {
@@ -2055,7 +2010,11 @@ mod tests {
         ] {
             assert_ffi_round_trip(value);
         }
-        for mode in [TopicMode::Latest, TopicMode::Lossy, TopicMode::Ordered] {
+        for mode in [
+            DataDelivery::Latest,
+            DataDelivery::Unreliable,
+            DataDelivery::Reliable,
+        ] {
             assert_ffi_round_trip(TopicMessage {
                 room: "room".into(),
                 name: "chat".to_string(),
@@ -2068,13 +2027,13 @@ mod tests {
         }
         let publisher = TopicPublisher {
             name: "chat".to_string(),
-            mode: TopicMode::Ordered,
+            mode: DataDelivery::Reliable,
         };
         let subscriber = TopicSubscriber {
             room: "room".into(),
             participant_id: "remote".into(),
             name: "chat".to_string(),
-            mode: TopicMode::Ordered,
+            mode: DataDelivery::Reliable,
         };
         for value in [
             TopicNotification::SendAdmitted {
@@ -2091,7 +2050,7 @@ mod tests {
                 message: TopicMessage {
                     room: "room".into(),
                     name: "chat".to_string(),
-                    mode: TopicMode::Latest,
+                    mode: DataDelivery::Latest,
                     publication_id: "data-track".to_string(),
                     participant_id: "participant".to_string(),
                     sequence: 0,
@@ -2100,7 +2059,7 @@ mod tests {
             },
             TopicNotification::ChannelFailed {
                 name: "chat".to_string(),
-                mode: TopicMode::Ordered,
+                mode: DataDelivery::Reliable,
                 publishing: false,
                 message: "closed".to_string(),
             },

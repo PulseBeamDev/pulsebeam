@@ -1007,12 +1007,12 @@ fn source_room_for_track(
     }
 }
 
-fn data_v1_delivery(mode: crate::TopicMode, reliable: bool) -> Option<state::DataV1Delivery> {
+fn data_v1_delivery(mode: crate::DataDelivery, reliable: bool) -> Option<state::DataV1Delivery> {
     match mode {
-        crate::TopicMode::Lossy => Some(state::DataV1Delivery::Unreliable),
-        crate::TopicMode::Latest => Some(state::DataV1Delivery::Latest),
-        crate::TopicMode::Ordered if reliable => Some(state::DataV1Delivery::Reliable),
-        crate::TopicMode::Ordered => None,
+        crate::DataDelivery::Unreliable => Some(state::DataV1Delivery::Unreliable),
+        crate::DataDelivery::Latest => Some(state::DataV1Delivery::Latest),
+        crate::DataDelivery::Reliable if reliable => Some(state::DataV1Delivery::Reliable),
+        crate::DataDelivery::Reliable => None,
     }
 }
 
@@ -1629,7 +1629,7 @@ pub(super) fn reconcile(
         {
             continue;
         }
-        let Some(delivery) = crate::TopicMode::from_delivery(format.delivery) else {
+        let Some(delivery) = crate::DataDelivery::from_delivery(format.delivery) else {
             continue;
         };
         if !demand.accepts(delivery) {

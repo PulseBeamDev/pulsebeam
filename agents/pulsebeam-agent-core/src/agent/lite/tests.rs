@@ -94,7 +94,7 @@ fn owned_byte_publication_uses_current_directional_profile_and_fresh_owner() {
     let declare = || ResourceCommand::DeclareDataPublication {
         spec: TrackSpec::Data {
             track_id: "dict".into(),
-            delivery: TopicMode::Ordered,
+            delivery: DataDelivery::Reliable,
         },
         capture_clock: None,
         record_dd: false,
@@ -365,7 +365,7 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
                     room: ROOM.into(),
                     participant_id: "writer".into(),
                     topic: "dict".into(),
-                    mode: TopicMode::Lossy,
+                    mode: DataDelivery::Unreliable,
                 }],
             },
             ..Default::default()
@@ -423,7 +423,7 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
     assert_eq!(subscribe.profile_id, 2);
     assert_eq!(subscribe.publication_id, "pub_dict");
     assert_eq!(subscribe.binding_id, Some(8));
-    assert_eq!(subscribed.receive_mode, Some(TopicMode::Lossy));
+    assert_eq!(subscribed.receive_mode, Some(DataDelivery::Unreliable));
     control.authorize_session(1, None, None, NOW).unwrap();
     assert_eq!(
         agent.lite_targets(ROOM, "me", &profiles, &control),

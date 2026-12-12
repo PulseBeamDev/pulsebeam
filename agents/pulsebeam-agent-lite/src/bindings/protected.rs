@@ -1,7 +1,7 @@
 use super::*;
 use crate::{NegotiatedProfiles, bindings};
 use pulsebeam_agent_core::{
-    TopicMode,
+    DataDelivery,
     message::{ByteStream, MAX_BYTES, Record, SendStep},
 };
 use pulsebeam_proto::{native_lite::*, state as wire};
@@ -49,7 +49,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     .unwrap();
     let mut receiver = message::Receiver::new(
         stream,
-        TopicMode::Ordered,
+        DataDelivery::Reliable,
         jitter::Limits::for_rtp(Duration::from_millis(60), 64, 64, 80_000).unwrap(),
         Duration::from_secs(2),
     );

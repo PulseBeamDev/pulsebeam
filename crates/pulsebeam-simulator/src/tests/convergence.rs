@@ -1,5 +1,5 @@
 use super::common::{LocalNodeSim, Participant, Room, Step};
-use pulsebeam_agent_native::agent_core::TopicMode;
+use pulsebeam_agent_native::agent_core::DataDelivery;
 use pulsebeam_testdata::QualityVideoSource;
 use std::time::Duration;
 
@@ -11,13 +11,13 @@ fn crashed_publications_retire_from_every_public_catalog() {
     }];
     for participant in ["viewer1", "viewer2"] {
         plan.push(Step::DeclareSubscribeTopic {
-            mode: TopicMode::Latest,
+            mode: DataDelivery::Latest,
             description: "receive latest data",
             participant,
             topic: "latest",
         });
         plan.push(Step::DeclareSubscribeTopic {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "receive lossy data",
             participant,
             topic: "lossy",
@@ -25,13 +25,13 @@ fn crashed_publications_retire_from_every_public_catalog() {
     }
     plan.extend([
         Step::DeclarePublishTopic {
-            mode: TopicMode::Latest,
+            mode: DataDelivery::Latest,
             description: "publish latest data",
             participant: "publisher",
             topic: "latest",
         },
         Step::DeclarePublishTopic {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "publish lossy data",
             participant: "publisher",
             topic: "lossy",
@@ -41,14 +41,14 @@ fn crashed_publications_retire_from_every_public_catalog() {
             duration: Duration::from_secs(3),
         },
         Step::PublishData {
-            mode: TopicMode::Latest,
+            mode: DataDelivery::Latest,
             description: "send latest payload",
             participant: "publisher",
             topic: "latest",
             data: b"latest-origin",
         },
         Step::PublishData {
-            mode: TopicMode::Lossy,
+            mode: DataDelivery::Unreliable,
             description: "send reliable payload",
             participant: "publisher",
             topic: "lossy",

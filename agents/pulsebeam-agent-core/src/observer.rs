@@ -857,8 +857,8 @@ mod tests {
     #[test]
     fn data_subscription_observers_keep_independent_cursors_and_terminal_failure_on_close() {
         use crate::ffi::{
-            DataSubscriptionState, ErrorCode, ErrorInfo, PublicationAdmissionStatus,
-            PublicationExecution, SubscriptionSourceStatus, TopicMode, TrackSelector,
+            DataDelivery, DataSubscriptionState, ErrorCode, ErrorInfo, PublicationAdmissionStatus,
+            PublicationExecution, SubscriptionSourceStatus, TrackSelector,
         };
 
         let initial = DataSubscriptionState {
@@ -872,7 +872,7 @@ mod tests {
                 participant_id: "publisher-endpoint".into(),
                 track_id: "events".into(),
             }),
-            delivery: Some(TopicMode::Ordered),
+            delivery: Some(DataDelivery::Reliable),
             local_enabled: true,
             closed: false,
             source_status: crate::ffi::SubscriptionSourceStatus::Unavailable,

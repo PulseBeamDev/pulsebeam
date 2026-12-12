@@ -2,7 +2,7 @@ use super::common::{
     LinkProfile, LocalNodeSim, Participant, Playback, PlaybackExpectation, Room, Step, UdpDelay,
     VideoQuality,
 };
-use pulsebeam_agent_native::agent_core::TopicMode;
+use pulsebeam_agent_native::agent_core::DataDelivery;
 use std::time::Duration;
 
 #[test]
@@ -453,13 +453,13 @@ fn ipv6_tcp_simulation_test() {
                 quality: VideoQuality::min_frames(50),
             },
             Step::DeclarePublishTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Alice declares a TCP data topic",
                 participant: "alice",
                 topic: "ipv6_tcp_topic",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Bob subscribes to the IPv6 TCP data topic",
                 participant: "bob",
                 topic: "ipv6_tcp_topic",
@@ -469,7 +469,7 @@ fn ipv6_tcp_simulation_test() {
                 duration: Duration::from_secs(1),
             },
             Step::PublishData {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Alice sends one valid framed data payload",
                 participant: "alice",
                 topic: "ipv6_tcp_topic",
@@ -556,13 +556,13 @@ fn tcp_multi_shard_simulation_test() {
                 quality: VideoQuality::min_frames(50),
             },
             Step::DeclarePublishTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Alice declares a multi-shard TCP data topic",
                 participant: "alice",
                 topic: "tcp_topic",
             },
             Step::DeclareSubscribeTopic {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Bob subscribes to the multi-shard TCP data topic",
                 participant: "bob",
                 topic: "tcp_topic",
@@ -572,7 +572,7 @@ fn tcp_multi_shard_simulation_test() {
                 duration: Duration::from_secs(1),
             },
             Step::PublishData {
-                mode: TopicMode::Latest,
+                mode: DataDelivery::Latest,
                 description: "Alice sends one multi-shard TCP data payload",
                 participant: "alice",
                 topic: "tcp_topic",
@@ -889,7 +889,7 @@ fn delayed_udp_arrives_after_graceful_retirement_and_fresh_join() {
     const TOPIC: &str = "udp-lifecycle";
     const RETIRED: &[u8] = b"retiring publisher";
     const FRESH: &[u8] = b"fresh publisher";
-    const MODE: TopicMode = TopicMode::Lossy;
+    const MODE: DataDelivery = DataDelivery::Unreliable;
 
     LocalNodeSim::new()
         .with_udp_only()

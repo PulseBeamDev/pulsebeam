@@ -347,12 +347,7 @@ fn publication(track: &wire::Track) -> Option<CatalogPublicationInfo> {
         wire::track::Kind::Audio(_) => CatalogPublicationKind::Audio,
         wire::track::Kind::Video(_) => CatalogPublicationKind::Video,
         wire::track::Kind::Data(data) => CatalogPublicationKind::Data {
-            delivery: match wire::DataDelivery::try_from(data.delivery).ok()? {
-                wire::DataDelivery::Latest => crate::ffi::TopicMode::Latest,
-                wire::DataDelivery::Lossy => crate::ffi::TopicMode::Lossy,
-                wire::DataDelivery::Ordered => crate::ffi::TopicMode::Ordered,
-                _ => return None,
-            },
+            delivery: crate::DataDelivery::from_delivery(data.delivery)?,
         },
     };
     Some(CatalogPublicationInfo {

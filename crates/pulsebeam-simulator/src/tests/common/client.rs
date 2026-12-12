@@ -7,8 +7,8 @@ use super::provenance::{self, FixturePublisher, FixturePublishers};
 pub use crate::tests::http_client::create_http_client;
 use anyhow::Context;
 use pulsebeam_agent_native::agent_core::{
-    AgentConfig, AudioSubscription, ConnectionState, DataEvent, DataUpdate, DesiredState,
-    MediaKind, Publication as CatalogPublication, TopicMessage, TopicMode, TopicNotification,
+    AgentConfig, AudioSubscription, ConnectionState, DataDelivery, DataEvent, DataUpdate,
+    DesiredState, MediaKind, Publication as CatalogPublication, TopicMessage, TopicNotification,
     TopicPublisher, TopicSubscriber, TrackSelector, VideoObservation, VideoSubscription,
 };
 use pulsebeam_agent_native::{
@@ -3899,7 +3899,7 @@ impl ClientContext {
                                     participant.id.clone(),
                                     TopicPublisher {
                                         topic: entry.track_id,
-                                        mode: delivery.into(),
+                                        mode: delivery,
                                     },
                                 ),
                                 entry.id,
@@ -4366,7 +4366,11 @@ impl ClientContext {
         Ok(true)
     }
 
-    pub fn register_publisher(&mut self, topic: String, mode: TopicMode) -> anyhow::Result<bool> {
+    pub fn register_publisher(
+        &mut self,
+        topic: String,
+        mode: DataDelivery,
+    ) -> anyhow::Result<bool> {
         use pulsebeam_agent_native::agent_core::ffi::PublicationExecution;
         use std::collections::btree_map::Entry;
 
@@ -4475,7 +4479,7 @@ impl ClientContext {
     pub async fn send_topic(
         &mut self,
         topic: &str,
-        mode: TopicMode,
+        mode: DataDelivery,
         payload: Vec<u8>,
     ) -> anyhow::Result<bool> {
         use pulsebeam_agent_native::agent_core::ffi::PublicationExecution;

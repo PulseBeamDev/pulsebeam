@@ -3,7 +3,7 @@ use super::*;
 use crate::route::NodeTransportAddress;
 use anyhow::{anyhow, bail, ensure};
 use pulsebeam_agent_native::agent_core::{
-    AgentConfig, ConnectionState, DataEvent, DataUpdate, Generation, TopicMode,
+    AgentConfig, ConnectionState, DataDelivery, DataEvent, DataUpdate, Generation,
     ffi::PublicationExecution,
 };
 use pulsebeam_agent_native::{
@@ -76,10 +76,10 @@ impl DataWitness {
         }
     }
 
-    fn topic_mode(self) -> TopicMode {
+    fn topic_mode(self) -> DataDelivery {
         match self {
-            Self::LiveUdp { .. } | Self::LiveTcp => TopicMode::Latest,
-            Self::ReliableUdp { .. } => TopicMode::Ordered,
+            Self::LiveUdp { .. } | Self::LiveTcp => DataDelivery::Latest,
+            Self::ReliableUdp { .. } => DataDelivery::Reliable,
         }
     }
 }
@@ -336,7 +336,7 @@ struct DataLeg {
 }
 
 impl DataLeg {
-    fn open(agent: &Agent, remote: &str, topic: &str, mode: TopicMode) -> Result<Self> {
+    fn open(agent: &Agent, remote: &str, topic: &str, mode: DataDelivery) -> Result<Self> {
         Ok(Self {
             sender: agent.data(topic.into(), mode)?.publish()?,
             receiver: agent
@@ -648,8 +648,8 @@ async fn witness(
         }
         let lossy = if matches!(candidate, DataWitness::LiveUdp { .. }) {
             const LOSSY_TOPIC: &str = "dual-stack-lossy";
-            let leg_a = DataLeg::open(a, sender_b, LOSSY_TOPIC, TopicMode::Lossy)?;
-            let leg_b = DataLeg::open(b, sender_a, LOSSY_TOPIC, TopicMode::Lossy)?;
+            let leg_a = DataLeg::open(a, sender_b, LOSSY_TOPIC, DataDelivery::Unreliable)?;
+            let leg_b = DataLeg::open(b, sender_a, LOSSY_TOPIC, DataDelivery::Unreliable)?;
             tracing::info!("waiting for both Lossy DATA routes before migration");
             pulsebeam_runtime::try_join!(
                 async { leg_a.ready().await.context("IPv4 Lossy DATA route") },
@@ -1096,7 +1096,7 @@ fn qualification_rejects_missing_payload_sequential_peers_and_unretired_graphs()
     let message = DataEvent::Message {
         track_id: TOPIC.into(),
         publication_id: "publication".into(),
-        delivery: TopicMode::Latest.into(),
+        delivery: DataDelivery::Latest,
         sequence: 0,
         participant_id: "v4".into(),
         data: A_TO_B.to_vec(),

@@ -120,12 +120,22 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
 
 #[test]
 fn provisioned_native_cluster_relays_payload_and_reconstructs_incident() -> anyhow::Result<()> {
-    prove_provisioned_cluster(2, &[(0, 1)], core_ffi::TopicMode::Latest, RepairProof::None)
+    prove_provisioned_cluster(
+        2,
+        &[(0, 1)],
+        core_ffi::DataDelivery::Latest,
+        RepairProof::None,
+    )
 }
 
 #[test]
 fn provisioned_wan_delivers_lossy_sdk_fragments() -> anyhow::Result<()> {
-    prove_provisioned_cluster(2, &[(0, 1)], core_ffi::TopicMode::Lossy, RepairProof::None)
+    prove_provisioned_cluster(
+        2,
+        &[(0, 1)],
+        core_ffi::DataDelivery::Unreliable,
+        RepairProof::None,
+    )
 }
 
 #[test]
@@ -133,7 +143,7 @@ fn provisioned_wan_delivers_reliable_sdk_fragments() -> anyhow::Result<()> {
     prove_provisioned_cluster(
         2,
         &[(0, 1)],
-        core_ffi::TopicMode::Ordered,
+        core_ffi::DataDelivery::Reliable,
         RepairProof::None,
     )
 }
@@ -143,7 +153,7 @@ fn provisioned_wan_responder_repairs_reliable_sdk_fragments() -> anyhow::Result<
     prove_provisioned_cluster(
         2,
         &[(1, 0)],
-        core_ffi::TopicMode::Ordered,
+        core_ffi::DataDelivery::Reliable,
         RepairProof::Data,
     )
 }
@@ -155,7 +165,7 @@ fn provisioned_wan_ordered_repairs_relay_handoff_loss() -> anyhow::Result<()> {
     prove_provisioned_cluster(
         3,
         &[(0, 1), (1, 2)],
-        core_ffi::TopicMode::Ordered,
+        core_ffi::DataDelivery::Reliable,
         RepairProof::DataHandoff,
     )
 }
@@ -165,7 +175,7 @@ fn fabric_wan_diamond_converges() -> anyhow::Result<()> {
     prove_provisioned_cluster(
         4,
         &[(0, 1), (0, 2), (1, 3), (2, 3)],
-        core_ffi::TopicMode::Latest,
+        core_ffi::DataDelivery::Latest,
         RepairProof::None,
     )
 }
@@ -175,7 +185,7 @@ fn provisioned_wan_opus_repairs_exact_position_on_fresh_window() -> anyhow::Resu
     prove_provisioned_cluster(
         3,
         &[(0, 1), (1, 2)],
-        core_ffi::TopicMode::Latest,
+        core_ffi::DataDelivery::Latest,
         RepairProof::Opus,
     )
 }
@@ -1427,7 +1437,7 @@ fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
             node_ip,
             node_ip,
             PayloadScenario {
-                mode: core_ffi::TopicMode::Ordered,
+                mode: core_ffi::DataDelivery::Reliable,
                 relays: None,
                 repair_edges: &[],
                 data_repair: None,
@@ -1660,7 +1670,7 @@ enum DataRepair {
 fn prove_provisioned_cluster(
     nodes: u8,
     edges: &[(usize, usize)],
-    mode: core_ffi::TopicMode,
+    mode: core_ffi::DataDelivery,
     repair: RepairProof,
 ) -> anyhow::Result<()> {
     let exercise_media_repair = repair == RepairProof::Opus;
@@ -1769,7 +1779,7 @@ fn prove_provisioned_cluster(
         .unwrap()
         .take()
         .ok_or_else(|| anyhow::anyhow!("missing production witness"))?;
-    if verify_subscriptions && mode == core_ffi::TopicMode::Latest {
+    if verify_subscriptions && mode == core_ffi::DataDelivery::Latest {
         check_incident(&mut logs, &keys, left_id, right_id)?;
         println!("[provisioned-incident] {keys}");
     }
@@ -1777,7 +1787,7 @@ fn prove_provisioned_cluster(
 }
 
 struct PayloadScenario<'a> {
-    mode: core_ffi::TopicMode,
+    mode: core_ffi::DataDelivery,
     relays: Option<[IpAddr; 2]>,
     repair_edges: &'a [(SocketAddr, SocketAddr)],
     data_repair: Option<DataRepair>,
@@ -1839,11 +1849,6 @@ async fn prove_payload(
     } else {
         &["subscribe"]
     };
-    let delivery = match mode {
-        core_ffi::TopicMode::Ordered => core_ffi::DataDelivery::Reliable,
-        core_ffi::TopicMode::Lossy => core_ffi::DataDelivery::Unreliable,
-        core_ffi::TopicMode::Latest => core_ffi::DataDelivery::Latest,
-    };
     let (viewer, viewer_transport) = agent_for(
         viewer_ip,
         token(VIEWER, viewer_permissions, 3600_u64)?.token,
@@ -1891,7 +1896,7 @@ async fn prove_payload(
     let publication = origin
         .data(TRACK.into())?
         .publish(Some(core_ffi::DataPublishOptions {
-            delivery: Some(delivery),
+            delivery: Some(mode),
             ..Default::default()
         }))?;
     origin.join(ROOM.into())?;
@@ -1944,7 +1949,7 @@ async fn prove_payload(
     } else {
         PAYLOAD
     };
-    if mode == core_ffi::TopicMode::Ordered {
+    if mode == core_ffi::DataDelivery::Reliable {
         let updates = publication.updates()?;
         tokio::time::timeout(Duration::from_secs(3), async {
             while let Some(state) = updates.next().await? {
@@ -1959,7 +1964,7 @@ async fn prove_payload(
             anyhow::anyhow!("Ordered publisher not installed: {:?}", publication.state())
         })??;
     }
-    if mode == core_ffi::TopicMode::Ordered && local {
+    if mode == core_ffi::DataDelivery::Reliable && local {
         prove_local_ordered_payload(
             &origin,
             &publication,
@@ -2020,7 +2025,7 @@ async fn prove_payload(
         origin.close().await?;
         return Ok(Value::Null);
     }
-    if mode == core_ffi::TopicMode::Ordered {
+    if mode == core_ffi::DataDelivery::Reliable {
         let live_sender = match data_repair {
             Some(DataRepair::Handoff { relay }) => relay,
             _ => publisher_ip,

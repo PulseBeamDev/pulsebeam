@@ -10,7 +10,7 @@ import {
   PublicationUpdates,
   LogLevel,
   RetryPolicy,
-  TopicMode,
+  DataDelivery,
   VideoCodec,
   VideoObservation,
   VideoPublishOptions,
@@ -346,7 +346,7 @@ const dataUpdates = dataPublication.updates();
 const siblingDataUpdates = dataPublication.updates();
 if (dataPublication instanceof Promise || dataPublication.state() !== dataState ||
     dataState.trackId !== "control" ||
-    dataState.delivery !== TopicMode.Ordered ||
+    dataState.delivery !== DataDelivery.Reliable ||
     (await dataUpdates.next())?.observationRevision !== dataState.observationRevision ||
     (await siblingDataUpdates.next())?.observationRevision !== dataState.observationRevision) {
   throw new Error("data publication did not expose independent current-first cursors");

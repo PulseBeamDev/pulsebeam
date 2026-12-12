@@ -230,7 +230,7 @@ impl Agent {
         Ok(Arc::new(LocalDataTrack {
             runtime: self
                 .runtime()?
-                .data(track_id, agent_core::TopicMode::Ordered)?,
+                .data(track_id, agent_core::DataDelivery::Reliable)?,
         }))
     }
     pub fn room(&self, name: String) -> Result<Arc<RoomRef>, NativeError> {
@@ -350,7 +350,7 @@ impl LocalDataTrack {
         let options = options.unwrap_or_default();
         Ok(Arc::new(DataPublication {
             runtime: self.runtime.publish_with_options(
-                options.delivery.unwrap_or_default().into(),
+                options.delivery.unwrap_or_default(),
                 options.capture_clock,
                 options.record_dd.unwrap_or(false),
             )?,

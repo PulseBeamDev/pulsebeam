@@ -11,7 +11,7 @@ use std::{num::NonZeroUsize, time::Duration};
 use pulsebeam_core::rtp_wire::{BareRtp, BareRtpError, RTP_HEADER_BYTES, RtpHeader};
 
 use crate::{
-    TopicMode,
+    DataDelivery,
     jitter::{self, Buffer, ClockWentBackwards, Input, Limits, Output, Push},
 };
 
@@ -227,7 +227,7 @@ pub struct Receiver {
     stream: ByteStream,
     order: Buffer<(), OrderedFragment>,
     assembly: Assembler,
-    mode: Option<TopicMode>,
+    mode: Option<DataDelivery>,
     assembly_lifetime: Duration,
     assembly_deadline: Option<Duration>,
 }
@@ -235,7 +235,7 @@ pub struct Receiver {
 impl Receiver {
     pub fn new(
         stream: ByteStream,
-        mode: TopicMode,
+        mode: DataDelivery,
         limits: Limits,
         assembly_lifetime: Duration,
     ) -> Self {
@@ -325,7 +325,7 @@ impl Receiver {
         match push {
             Push::Queued | Push::Evicted(_) => {
                 if prefix == Some(true) {
-                    if mode == TopicMode::Latest {
+                    if mode == DataDelivery::Latest {
                         self.order.supersede_before(sequence);
                     } else {
                         self.order.confirm_prefix(sequence);
@@ -382,15 +382,15 @@ impl Receiver {
             }
         };
         match mode {
-            TopicMode::Ordered if release.gap.is_some() => {
+            DataDelivery::Reliable if release.gap.is_some() => {
                 self.mode = None;
                 self.order.replace_source(());
                 self.assembly = Assembler::default();
                 self.assembly_deadline = None;
                 return Ok(Step::Failed);
             }
-            TopicMode::Latest => release.gap = None,
-            TopicMode::Ordered | TopicMode::Lossy => (),
+            DataDelivery::Latest => release.gap = None,
+            DataDelivery::Reliable | DataDelivery::Unreliable => (),
         }
         Ok(Step::Progress(release))
     }

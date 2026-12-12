@@ -16,7 +16,7 @@ struct Lane {
 
 #[derive(Default)]
 pub(super) struct DataSetQueue {
-    observed: BTreeMap<TrackSelector, (String, TopicMode)>,
+    observed: BTreeMap<TrackSelector, (String, DataDelivery)>,
     lanes: BTreeMap<Publication, Lane>,
     ready: VecDeque<Publication>,
     failed: BTreeSet<Publication>,
@@ -33,7 +33,7 @@ impl DataSetQueue {
         &mut self,
         source: &TrackSelector,
         publication: &str,
-        mode: TopicMode,
+        mode: DataDelivery,
         event: DataEvent,
     ) -> Result<bool, ErrorInfo> {
         let key = Publication {
@@ -57,7 +57,7 @@ impl DataSetQueue {
         let bytes = event.retained_bytes();
         let lane = self.lanes.entry(key.clone()).or_default();
         let was_ready = !lane.messages.is_empty();
-        if mode == TopicMode::Latest {
+        if mode == DataDelivery::Latest {
             self.messages = self.messages.saturating_sub(lane.messages.len());
             self.bytes = self.bytes.saturating_sub(lane.bytes);
             lane.messages.clear();
@@ -70,7 +70,7 @@ impl DataSetQueue {
                 || queued_bytes.saturating_add(bytes) > DataReadQueue::BYTE_LIMIT
         };
         while full(lane, self.messages, self.bytes) {
-            if mode == TopicMode::Lossy
+            if mode == DataDelivery::Unreliable
                 && let Some((removed, _)) = lane.messages.pop_front()
             {
                 lane.bytes = lane.bytes.saturating_sub(removed);
@@ -84,7 +84,7 @@ impl DataSetQueue {
                     self.ready.retain(|ready| ready != &key);
                 }
             }
-            return if mode == TopicMode::Ordered {
+            return if mode == DataDelivery::Reliable {
                 self.fail(
                     key,
                     Self::continuity_loss("Reliable data set buffer was exhausted"),
@@ -115,7 +115,7 @@ impl DataSetQueue {
         {
             return Ok(false);
         }
-        let Some((id, TopicMode::Ordered)) = self.observed.remove(source) else {
+        let Some((id, DataDelivery::Reliable)) = self.observed.remove(source) else {
             return Ok(false);
         };
         self.fail(

@@ -17,7 +17,7 @@ use crate::tests::common::{
 use anyhow::Context;
 use pulsebeam::node::{IceTcpConfig, IceTcpLimits};
 use pulsebeam_agent_native::agent_core::{
-    TopicMode, TopicNotification, TopicPublisher, TopicRegistrations, TopicSubscriber,
+    DataDelivery, TopicNotification, TopicPublisher, TopicRegistrations, TopicSubscriber,
 };
 pub use pulsebeam_runtime::net::shaper::{Capacity, Loss, Reorder};
 use pulsebeam_testdata::{QualityVideoLayer, QualityVideoSource};
@@ -515,7 +515,7 @@ pub enum Step {
     WaitForTopicPublisher {
         participant: &'static str,
         topic: &'static str,
-        mode: TopicMode,
+        mode: DataDelivery,
         sent_units: u64,
     },
     WaitForDataSequence {
@@ -719,19 +719,19 @@ pub enum Step {
         description: &'static str,
         participant: &'static str,
         topic: &'static str,
-        mode: TopicMode,
+        mode: DataDelivery,
     },
     DeclareSubscribeTopic {
         description: &'static str,
         participant: &'static str,
         topic: &'static str,
-        mode: TopicMode,
+        mode: DataDelivery,
     },
     PublishData {
         description: &'static str,
         participant: &'static str,
         topic: &'static str,
-        mode: TopicMode,
+        mode: DataDelivery,
         data: &'static [u8],
     },
 
@@ -1121,7 +1121,7 @@ pub enum Step {
         description: &'static str,
         participant: &'static str,
         topic: &'static str,
-        mode: TopicMode,
+        mode: DataDelivery,
         publishers: &'static [&'static str],
     },
 }
@@ -1150,9 +1150,9 @@ enum PendingDriverOp {
     ReplaceVideoSource(Arc<AtomicBool>),
     ReleaseReplacedVideoSource(Arc<AtomicBool>),
     ApplicationAgent(Arc<Mutex<Option<pulsebeam_agent_native::Agent>>>),
-    DeclarePublishTopic(String, TopicMode),
+    DeclarePublishTopic(String, DataDelivery),
     DeclareSubscribeTopic(Vec<TopicSubscriber>),
-    PublishData(String, TopicMode, Vec<u8>),
+    PublishData(String, DataDelivery, Vec<u8>),
     /// (pinned participant ids, auto)
     SetAudioIntent(Vec<String>, bool),
     SetAudioRequest(Vec<String>, bool, Arc<AtomicBool>),
@@ -1248,7 +1248,7 @@ fn driver_restart_restores_initial_intent() {
     ));
     queue.push(PendingDriverOp::DeclarePublishTopic(
         "old-topic".into(),
-        TopicMode::Latest,
+        DataDelivery::Latest,
     ));
     queue.restart();
     assert!(queue.pending.is_empty() && queue.intent.audio.is_empty());
@@ -4972,7 +4972,7 @@ async fn execute_plan(
                                 "{description}: message identity is not the publisher's authoritative track: {message:?}"
                             );
                             seen.insert(message.participant_id.clone());
-                            if *mode == TopicMode::Latest
+                            if *mode == DataDelivery::Latest
                                 && let Some(previous) = latest_sequence
                                     .insert(message.publication_id.clone(), message.sequence)
                             {

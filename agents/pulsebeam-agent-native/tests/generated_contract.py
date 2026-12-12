@@ -96,10 +96,10 @@ async def witness():
         local = agent.data("control")
         assert core.DataPublishOptions().delivery is None
         latest = local.publish(core.DataPublishOptions(delivery=core.DataDelivery.LATEST))
-        assert latest.state().delivery == core.TopicMode.LATEST
+        assert latest.state().delivery == core.DataDelivery.LATEST
         await latest.close()
         default_publication = local.publish(core.DataPublishOptions())
-        assert default_publication.state().delivery == core.TopicMode.ORDERED
+        assert default_publication.state().delivery == core.DataDelivery.RELIABLE
         await default_publication.close()
         room = agent.room("room")
         assert isinstance(room, native.RoomRef) and room.name() == "room"
@@ -310,7 +310,7 @@ async def witness():
         assert not inspect.isawaitable(data_publication)
         data_state = data_publication.state()
         assert isinstance(data_state, core.DataPublicationState)
-        assert data_state.track_id == "control" and data_state.delivery == core.TopicMode.ORDERED
+        assert data_state.track_id == "control" and data_state.delivery == core.DataDelivery.RELIABLE
         data_updates = data_publication.updates()
         sibling_data_updates = data_publication.updates()
         assert isinstance(data_updates, native.DataPublicationUpdates)
