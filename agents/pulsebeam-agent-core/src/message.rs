@@ -1,6 +1,10 @@
-//! The endpoint byte-record profile over ordinary RTP. The transport resolves
-//! the authenticated, installed lifetime and normalizes negotiated RTX before
-//! feeding a primary packet to this stage.
+//! Optional messages over normalized primary packets. Each installation owns
+//! its own message sequence, reorder window and bounded assembly. Other packet
+//! consumers do not require or interpret this framing.
+
+mod wire;
+use wire::{Assembler, Fragment, HEADER_BYTES};
+pub use wire::{Assembly, MAX_BYTES, Record};
 
 use std::{num::NonZeroUsize, ops::Range, time::Duration};
 
@@ -8,7 +12,6 @@ use pulsebeam_core::rtp_wire::{BareRtp, BareRtpError, RTP_HEADER_BYTES, RtpHeade
 
 use crate::{
     TopicMode,
-    byte_record::{self, Assembler, Assembly, Fragment, Fragments},
     jitter::{self, Buffer, ClockWentBackwards, Input, Limits, Output, Push},
 };
 
@@ -23,7 +26,7 @@ impl ByteStream {
     }
 
     pub fn from_rtp(wire: BareRtp) -> Option<Self> {
-        (wire.payload_budget() > byte_record::HEADER_BYTES).then_some(Self(wire))
+        (wire.payload_budget() > HEADER_BYTES).then_some(Self(wire))
     }
 
     /// Construct from an installed primary's effective payload budget, after
@@ -36,31 +39,6 @@ impl ByteStream {
 
     pub fn payload_budget(self) -> usize {
         self.0.payload_budget()
-    }
-
-    pub fn fragments(self, record: u64, bytes: &[u8]) -> Option<Fragments<'_>> {
-        Fragments::new(record, bytes, self.payload_budget())
-    }
-
-    /// The pacing owner supplies the primary sequence and a single sampling
-    /// timestamp shared by every fragment of this record.
-    pub fn encode(
-        self,
-        sequence: u16,
-        timestamp: u32,
-        fragment: &Fragment<'_>,
-        payload: &mut [u8],
-        packet: &mut Vec<u8>,
-    ) -> bool {
-        let capacity = self.0.payload_budget().min(payload.len());
-        let Some(payload) = payload
-            .get_mut(..capacity)
-            .and_then(|buffer| fragment.write(buffer).and_then(|len| buffer.get(..len)))
-        else {
-            return false;
-        };
-        self.0
-            .write(sequence, timestamp, fragment.marker(), payload, packet)
     }
 }
 
@@ -120,7 +98,7 @@ impl Sender {
         expires: Duration,
     ) -> Result<(), SendRefused> {
         self.expire(sampled_at);
-        if bytes.len() > byte_record::MAX_BYTES {
+        if bytes.len() > MAX_BYTES {
             return Err(SendRefused::TooLarge);
         }
         if self.record.is_some() {
@@ -128,10 +106,7 @@ impl Sender {
         }
         let id = self.next_record.ok_or(SendRefused::Exhausted)?;
         let sequence = self.sequence.ok_or(SendRefused::Exhausted)?;
-        let fragment_bytes = self
-            .stream
-            .payload_budget()
-            .saturating_sub(byte_record::HEADER_BYTES);
+        let fragment_bytes = self.stream.payload_budget().saturating_sub(HEADER_BYTES);
         let additional = bytes.len().div_ceil(fragment_bytes).saturating_sub(1);
         let additional = u64::try_from(additional).map_err(|_| SendRefused::Exhausted)?;
         sequence
@@ -173,10 +148,12 @@ impl Sender {
         self.expire(now);
         let sequence = self.sequence?;
         let record = self.record.as_mut()?;
-        let fragment = self
-            .stream
-            .fragments(record.id, &record.bytes)?
-            .at(record.offset)?;
+        let fragment = Fragment::at(
+            record.id,
+            &record.bytes,
+            record.offset,
+            self.stream.payload_budget(),
+        )?;
         let len = fragment.write(&mut self.scratch)?;
         let payload = self.scratch.get(..len)?;
         let timestamp = record.timestamp;

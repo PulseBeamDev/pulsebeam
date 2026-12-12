@@ -1,63 +1,9 @@
 //! Byte-record RTP payloads. RTP ordering and loss settlement precede assembly.
 
 pub const MAX_BYTES: usize = 65_536;
-pub(crate) const HEADER_BYTES: usize = 10;
+pub(super) const HEADER_BYTES: usize = 10;
 
-pub struct Fragments<'a> {
-    sequence: u64,
-    bytes: &'a [u8],
-    offset: usize,
-    fragment_bytes: usize,
-    done: bool,
-}
-
-impl<'a> Fragments<'a> {
-    /// The caller deducts RTP headers, extensions, repair and carrier overhead
-    /// from its datagram budget before choosing `max_payload`.
-    pub fn new(sequence: u64, bytes: &'a [u8], max_payload: usize) -> Option<Self> {
-        let fragment_bytes = max_payload.checked_sub(HEADER_BYTES)?;
-        (bytes.len() <= MAX_BYTES && (fragment_bytes != 0 || bytes.is_empty())).then_some(Self {
-            sequence,
-            bytes,
-            offset: 0,
-            fragment_bytes,
-            done: false,
-        })
-    }
-
-    pub(crate) fn at(mut self, offset: usize) -> Option<Fragment<'a>> {
-        if offset != 0 && offset >= self.bytes.len() {
-            return None;
-        }
-        self.offset = offset;
-        self.next()
-    }
-}
-
-impl<'a> Iterator for Fragments<'a> {
-    type Item = Fragment<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let end = self
-            .offset
-            .saturating_add(self.fragment_bytes)
-            .min(self.bytes.len());
-        let fragment = Fragment {
-            sequence: self.sequence,
-            offset: self.offset.try_into().ok()?,
-            bytes: self.bytes.get(self.offset..end)?,
-            marker: end == self.bytes.len(),
-        };
-        self.done = fragment.marker;
-        self.offset = end;
-        Some(fragment)
-    }
-}
-
-pub struct Fragment<'a> {
+pub(super) struct Fragment<'a> {
     sequence: u64,
     offset: u16,
     bytes: &'a [u8],
@@ -65,11 +11,30 @@ pub struct Fragment<'a> {
 }
 
 impl<'a> Fragment<'a> {
-    pub const fn marker(&self) -> bool {
+    pub(super) fn at(sequence: u64, data: &'a [u8], offset: usize, budget: usize) -> Option<Self> {
+        let available = budget.checked_sub(HEADER_BYTES)?;
+        if data.len() > MAX_BYTES || (offset != 0 && offset >= data.len()) {
+            return None;
+        }
+        let remaining = data.get(offset..)?;
+        let bytes = remaining.get(..available.min(remaining.len()))?;
+        let marker = bytes.len() == remaining.len();
+        if !marker && bytes.is_empty() {
+            return None;
+        }
+        Some(Self {
+            sequence,
+            offset: offset.try_into().ok()?,
+            bytes,
+            marker,
+        })
+    }
+
+    pub(super) const fn marker(&self) -> bool {
         self.marker
     }
 
-    pub fn write(&self, out: &mut [u8]) -> Option<usize> {
+    pub(super) fn write(&self, out: &mut [u8]) -> Option<usize> {
         let len = HEADER_BYTES.checked_add(self.bytes.len())?;
         let (header, bytes) = out.get_mut(..len)?.split_at_mut_checked(HEADER_BYTES)?;
         let (sequence, offset) = header.split_at_mut_checked(size_of::<u64>())?;
@@ -79,16 +44,19 @@ impl<'a> Fragment<'a> {
         Some(len)
     }
 
-    pub(crate) fn end(&self) -> usize {
+    pub(super) fn end(&self) -> usize {
         usize::from(self.offset).saturating_add(self.bytes.len())
     }
 
-    pub(crate) fn read(marker: bool, payload: &'a [u8]) -> Option<Self> {
+    pub(super) fn read(marker: bool, payload: &'a [u8]) -> Option<Self> {
         let (sequence, rest) = payload.split_first_chunk::<8>()?;
         let (offset, bytes) = rest.split_first_chunk::<2>()?;
         let offset = u16::from_be_bytes(*offset);
         let end = usize::from(offset).checked_add(bytes.len())?;
-        if end > MAX_BYTES || (bytes.is_empty() && !(marker && offset == 0)) {
+        if end > MAX_BYTES
+            || (!marker && end == MAX_BYTES)
+            || (bytes.is_empty() && !(marker && offset == 0))
+        {
             return None;
         }
         Some(Self {
@@ -99,7 +67,7 @@ impl<'a> Fragment<'a> {
         })
     }
 
-    pub(crate) fn starts_record(&self) -> bool {
+    pub(super) fn starts_record(&self) -> bool {
         self.offset == 0
     }
 }
@@ -121,21 +89,21 @@ pub struct Assembly {
 /// One bounded assembly per exact source lifetime. A cold receiver does not
 /// establish a record from a nonzero offset. Sampling time is not identity.
 #[derive(Default)]
-pub struct Assembler {
+pub(super) struct Assembler {
     last_started: Option<u64>,
     partial: Option<Record>,
 }
 
 impl Assembler {
-    pub(crate) fn partial_sequence(&self) -> Option<u64> {
+    pub(super) fn partial_sequence(&self) -> Option<u64> {
         self.partial.as_ref().map(|record| record.sequence)
     }
 
-    pub(crate) fn discard_partial(&mut self) {
+    pub(super) fn discard_partial(&mut self) {
         self.partial = None;
     }
 
-    pub fn push(&mut self, timestamp: u32, marker: bool, payload: &[u8]) -> Assembly {
+    pub(super) fn push(&mut self, timestamp: u32, marker: bool, payload: &[u8]) -> Assembly {
         let Some(fragment) = Fragment::read(marker, payload) else {
             self.partial = None;
             return Assembly {

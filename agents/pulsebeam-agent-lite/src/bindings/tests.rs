@@ -5,8 +5,8 @@ use std::time::Duration;
 use pulsebeam_agent_core::{
     Agent, AgentCommand, AgentConfig, DesiredState, TopicMode, TopicPublisher, TopicRegistrations,
     TopicSubscriber,
+    message::{ByteStream, Sender},
     resource_control::{ResourceControl, Update},
-    rtp_data::{ByteStream, Sender},
 };
 use pulsebeam_core::rtp_wire::RtpHeader;
 use pulsebeam_proto::{

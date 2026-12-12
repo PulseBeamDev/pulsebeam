@@ -4,8 +4,8 @@
 
 use std::time::{Duration, Instant};
 
-pub use pulsebeam_agent_core::{TopicMode, rtp_data::Step as ReceiveStep};
-use pulsebeam_agent_core::{jitter::ClockWentBackwards, rtp_data};
+pub use pulsebeam_agent_core::{TopicMode, message::Step as ReceiveStep};
+use pulsebeam_agent_core::{jitter::ClockWentBackwards, message};
 use pulsebeam_core::{
     fabric::{MAX_UDP_PAYLOAD_BYTES, MAX_WAN_RTP_BYTES},
     rtp_wire::RTP_HEADER_BYTES,
@@ -65,7 +65,7 @@ impl Sender {
         let budget = binding
             .udp_payload_budget(key.primary, &[], max_udp_bytes)
             .ok_or(InstallError::Budget)?;
-        let shared = rtp_data::Sender::new(key.stream(budget)?, config.first_sequence);
+        let shared = message::Sender::new(key.stream(budget)?, config.first_sequence);
         Ok(Self {
             key,
             max_udp_bytes,
@@ -98,8 +98,8 @@ impl BindingKey {
         })
     }
 
-    fn stream(&self, budget: usize) -> Result<rtp_data::ByteStream, InstallError> {
-        rtp_data::ByteStream::from_payload_budget(self.primary, self.payload_type, budget)
+    fn stream(&self, budget: usize) -> Result<message::ByteStream, InstallError> {
+        message::ByteStream::from_payload_budget(self.primary, self.payload_type, budget)
             .ok_or(InstallError::Budget)
     }
 }
@@ -118,7 +118,7 @@ pub enum SendError {
     #[error("invalid record sample, expiry or execution time")]
     Time,
     #[error("local packetizer refused the record: {0:?}")]
-    Refused(rtp_data::SendRefused),
+    Refused(message::SendRefused),
     #[error(transparent)]
     Write(#[from] WriteError),
 }
@@ -130,7 +130,7 @@ pub(crate) struct Sender {
 }
 
 struct SendStage {
-    shared: rtp_data::Sender,
+    shared: message::Sender,
     pending: Option<RtpWrite>,
     expires: Option<Instant>,
 }
@@ -146,7 +146,7 @@ impl Sender {
     ) -> Result<(), SendError> {
         let stage = &mut self.stage;
         if stage.expires.is_some() {
-            return Err(SendError::Refused(rtp_data::SendRefused::Busy));
+            return Err(SendError::Refused(message::SendRefused::Busy));
         }
         let origin = self.key.lifetime.clock_origin;
         if sampled_at < origin || expires <= sampled_at {
@@ -204,7 +204,7 @@ impl Sender {
                     extensions: Vec::new(),
                 })
             })
-            .ok_or(SendError::Refused(rtp_data::SendRefused::Exhausted))?;
+            .ok_or(SendError::Refused(message::SendRefused::Exhausted))?;
         let end_of_record = packet.marker;
         match rtc.write_rtp_bounded(
             now,
@@ -250,13 +250,13 @@ pub enum ReceiveError {
     #[error("invalid receive execution or arrival time")]
     Time,
     #[error("shared receive stage refused the primary: {0:?}")]
-    Refused(rtp_data::Refused),
+    Refused(message::Refused),
 }
 
 pub(crate) struct Receiver {
     key: BindingKey,
     mode: TopicMode,
-    shared: rtp_data::Receiver,
+    shared: message::Receiver,
 }
 
 impl Receiver {
@@ -269,7 +269,7 @@ impl Receiver {
         // already consumed their own wire budgets, and the server can omit MID
         // on a qualified leg. Only the canonical codec-byte ceiling applies here.
         let key = BindingKey::new(binding, lifetime)?;
-        let shared = rtp_data::Receiver::new(
+        let shared = message::Receiver::new(
             key.stream(CANONICAL_PAYLOAD_BYTES)?,
             config.reorder_delay,
             config.reorder_distance,

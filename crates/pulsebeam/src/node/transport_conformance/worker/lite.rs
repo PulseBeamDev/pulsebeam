@@ -10,7 +10,7 @@ use pulsebeam_agent_core::{
     MAX_LITE_ANSWER_BYTES, MediaKind, PublicationIntent, ResourceCommand, ResourceResult,
     TimerEffect, TimerEvent, TopicMode, TopicPublisher, TopicSubscriber, TrackSelector, TrackSpec,
     VideoSubscription,
-    byte_record::MAX_BYTES,
+    message::MAX_BYTES,
     resource_control::{BindingChange, ResourceControl, Update},
 };
 use pulsebeam_agent_lite::{

@@ -1208,7 +1208,7 @@ impl Agent {
         };
         let sender = match self.data_sender(publisher).ok_or_else(unavailable)? {
             native::PayloadSender::Rtp(sender) => {
-                use crate::rtp_data::SendRefused;
+                use crate::message::SendRefused;
                 let actual = payload.len();
                 return sender.enqueue(payload, now).map_err(|error| {
                     match error {

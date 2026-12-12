@@ -28,7 +28,6 @@ mod topic;
 mod track;
 
 pub mod assembly;
-pub mod byte_record;
 pub mod client_sdp;
 pub mod ffi;
 pub mod jitter;
@@ -36,8 +35,8 @@ mod lite_transport;
 pub mod resource_control;
 pub use lite_transport::*;
 pub mod media;
+pub mod message;
 pub mod observer;
-pub mod rtp_data;
 
 pub use ffi::UniFfiTag;
 

@@ -707,7 +707,7 @@ async fn witness(
             )?;
         }
         let size = if matches!(candidate, DataWitness::ReliableUdp { .. }) {
-            pulsebeam_agent_native::agent_core::byte_record::MAX_BYTES
+            pulsebeam_agent_native::agent_core::message::MAX_BYTES
         } else {
             pulsebeam_proto::data_record::FRAGMENT_BYTES
         };

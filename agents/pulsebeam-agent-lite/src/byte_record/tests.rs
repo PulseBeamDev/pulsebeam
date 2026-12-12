@@ -1,6 +1,6 @@
 use super::*;
 use crate::{NegotiatedProfiles, bindings};
-use pulsebeam_agent_core::byte_record::{MAX_BYTES, Record};
+use pulsebeam_agent_core::message::{MAX_BYTES, Record};
 use pulsebeam_proto::{native_lite::*, state as wire};
 use pulsebeam_rtc::{
     ConnectionEntropy, ConnectionLimits, MID_EXTENSION, NetworkInput, Output, Transmit,
@@ -83,7 +83,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     sender.enqueue(bytes.clone(), sampled_at, expires).unwrap();
     assert!(matches!(
         sender.enqueue(Vec::new(), sampled_at, expires),
-        Err(SendError::Refused(rtp_data::SendRefused::Busy))
+        Err(SendError::Refused(message::SendRefused::Busy))
     ));
     let mut blocked = false;
     let mut originals = 0;
@@ -146,8 +146,8 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         });
         loop {
             match receiver.poll(now).unwrap() {
-                rtp_data::Step::Pending => break,
-                rtp_data::Step::Packet(assembly) => {
+                message::Step::Pending => break,
+                message::Step::Packet(assembly) => {
                     assert!(!assembly.discontinuity);
                     records.extend(assembly.record);
                 }

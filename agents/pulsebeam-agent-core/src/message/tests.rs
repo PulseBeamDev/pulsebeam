@@ -13,23 +13,10 @@ fn receiver(stream: ByteStream) -> Receiver {
 }
 
 fn fragments(stream: ByteStream, first: u16, record: u64, data: &[u8]) -> Vec<Vec<u8>> {
-    let mut payload = vec![0; stream.0.payload_budget()];
-    stream
-        .fragments(record, data)
-        .unwrap()
-        .enumerate()
-        .map(|(index, fragment)| {
-            let mut out = Vec::with_capacity(stream.0.wire_budget());
-            assert!(stream.encode(
-                first.wrapping_add(u16::try_from(index).unwrap()),
-                44,
-                &fragment,
-                &mut payload,
-                &mut out,
-            ));
-            out
-        })
-        .collect()
+    let mut sender = Sender::new(stream, first);
+    sender.next_record = Some(record);
+    sender.enqueue(data.to_vec(), NOW, HOLD).unwrap();
+    std::iter::from_fn(|| sender.next_packet(NOW)).collect()
 }
 
 fn decoded(rx: &mut Receiver, now: Duration) -> Assembly {
@@ -78,9 +65,7 @@ fn typed_and_bare_adapters_cross_a_full_record_and_sequence_wrap() {
     let typed_send =
         ByteStream::from_payload_budget(15, SCTP_RTP_PAYLOAD_TYPE, payload_budget).unwrap();
     let bytes: Vec<_> = (0..=u16::MAX).map(|n| n.to_be_bytes()[1]).collect();
-    let count = bytes
-        .len()
-        .div_ceil(payload_budget - byte_record::HEADER_BYTES);
+    let count = bytes.len().div_ceil(payload_budget - HEADER_BYTES);
     let extended_first = 0x7_ffff;
     let sampled_at = Duration::from_secs(1);
     let expires = sampled_at + HOLD;
@@ -269,7 +254,7 @@ fn contiguous_projected_sequence_cannot_hide_a_missing_fragment() {
         let next = fragments(stream, 102, 2, b"");
         push(&mut rx, NOW, NOW, &next[0]).unwrap();
         let record = decoded(&mut rx, NOW).record.unwrap();
-        assert_eq!((record.sequence, record.timestamp), (2, 44));
+        assert_eq!((record.sequence, record.timestamp), (2, 0));
         assert!(record.bytes.is_empty());
     }
 }

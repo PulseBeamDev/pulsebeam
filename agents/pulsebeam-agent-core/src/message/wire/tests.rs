@@ -10,24 +10,24 @@ fn encode(fragment: Fragment<'_>, capacity: usize) -> (bool, Vec<u8>) {
 #[test]
 fn exact_wire_header_and_empty_record() {
     let sequence = 0x0102_0304_0506_0708;
-    let mut fragments = Fragments::new(sequence, b"abc", 12).unwrap();
     assert_eq!(
-        encode(fragments.next().unwrap(), 12),
+        encode(Fragment::at(sequence, b"abc", 0, 12).unwrap(), 12),
         (
             false,
             b"\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00ab".to_vec()
         )
     );
     assert_eq!(
-        encode(fragments.next().unwrap(), 12),
+        encode(Fragment::at(sequence, b"abc", 2, 12).unwrap(), 12),
         (true, b"\x01\x02\x03\x04\x05\x06\x07\x08\x00\x02c".to_vec())
     );
-    assert!(fragments.next().is_none());
-    assert!(Fragments::new(sequence, b"x", HEADER_BYTES).is_none());
-    assert!(Fragments::new(sequence, b"", HEADER_BYTES - 1).is_none());
-    let mut empty = Fragments::new(sequence, b"", HEADER_BYTES).unwrap();
-    let (marker, payload) = encode(empty.next().unwrap(), HEADER_BYTES);
-    assert!(empty.next().is_none());
+    assert!(Fragment::at(sequence, b"x", 0, HEADER_BYTES).is_none());
+    assert!(Fragment::at(sequence, b"", 0, HEADER_BYTES - 1).is_none());
+    let (marker, mut payload) = encode(
+        Fragment::at(sequence, b"", 0, HEADER_BYTES).unwrap(),
+        HEADER_BYTES,
+    );
+    assert!(Fragment::read(false, &payload).is_none());
     assert_eq!(
         Assembler::default().push(9, marker, &payload).record,
         Some(Record {
@@ -36,29 +36,32 @@ fn exact_wire_header_and_empty_record() {
             bytes: Vec::new(),
         })
     );
+    payload[9] = 1;
+    assert!(Fragment::read(true, &payload).is_none());
 }
 
 #[test]
 fn fragments_allow_the_last_offset_at_u16_max_but_not_a_larger_record() {
     let bytes = vec![0; MAX_BYTES + 1];
-    const PAYLOAD_LIMIT: usize = HEADER_BYTES + 21_845;
-    let last = Fragments::new(1, &bytes[..MAX_BYTES], PAYLOAD_LIMIT)
-        .unwrap()
-        .last()
-        .unwrap();
+    let last = Fragment::at(1, &bytes[..MAX_BYTES], 65535, 12).unwrap();
     assert_eq!(last.offset, u16::MAX);
-    assert!(last.marker());
-    assert!(Fragments::new(1, &bytes, PAYLOAD_LIMIT).is_none());
+    let (marker, mut payload) = encode(last, 12);
+    assert!(marker);
+    assert!(Fragment::read(true, &payload).is_some());
+    assert!(Fragment::read(false, &payload).is_none());
+    payload.push(1);
+    assert!(Fragment::read(true, &payload).is_none());
+    assert!(Fragment::at(1, &bytes, 0, 12).is_none());
+    assert!(Fragment::at(1, &bytes[..MAX_BYTES], MAX_BYTES, 12).is_none());
 }
 
 #[test]
 fn missing_payload_range_and_timestamp_change_do_not_complete_records() {
-    let mut fragments = Fragments::new(10, b"abcdef", 12)
-        .unwrap()
-        .map(|f| encode(f, 12));
-    let (start, start_payload) = fragments.next().unwrap();
-    let (middle, middle_payload) = fragments.next().unwrap();
-    let (end, end_payload) = fragments.next().unwrap();
+    let [
+        (start, start_payload),
+        (middle, middle_payload),
+        (end, end_payload),
+    ] = [0, 2, 4].map(|offset| encode(Fragment::at(10, b"abcdef", offset, 12).unwrap(), 12));
     let mut assembler = Assembler::default();
     assert_eq!(assembler.push(7, end, &end_payload), Assembly::default());
     assert_eq!(
@@ -86,7 +89,7 @@ fn missing_payload_range_and_timestamp_change_do_not_complete_records() {
 
 #[test]
 fn overlapping_start_cannot_complete_a_record() {
-    let (marker, start) = encode(Fragments::new(1, b"abc", 12).unwrap().next().unwrap(), 12);
+    let (marker, start) = encode(Fragment::at(1, b"abc", 0, 12).unwrap(), 12);
     let mut assembler = Assembler::default();
     assert_eq!(assembler.push(7, marker, &start), Assembly::default());
     let overlap = assembler.push(7, true, &start);
@@ -96,11 +99,9 @@ fn overlapping_start_cannot_complete_a_record() {
 #[test]
 fn equal_sampling_times_do_not_merge_a_missing_tail_and_successor() {
     let mut assembler = Assembler::default();
-    let mut first = Fragments::new(1, b"abcd", 12).unwrap();
-    let (start, start_payload) = encode(first.next().unwrap(), 12);
-    let (end, end_payload) = encode(first.next().unwrap(), 12);
-    let mut second = Fragments::new(2, b"xy", 12).unwrap();
-    let (next, next_payload) = encode(second.next().unwrap(), 12);
+    let [(start, start_payload), (end, end_payload)] =
+        [0, 2].map(|offset| encode(Fragment::at(1, b"abcd", offset, 12).unwrap(), 12));
+    let (next, next_payload) = encode(Fragment::at(2, b"xy", 0, 12).unwrap(), 12);
     assert_eq!(
         assembler.push(44, start, &start_payload),
         Assembly::default()
@@ -111,7 +112,7 @@ fn equal_sampling_times_do_not_merge_a_missing_tail_and_successor() {
     assert_eq!(prior.bytes, b"xy");
     assert_eq!(assembler.push(44, end, &end_payload), Assembly::default());
     assert_eq!(assembler.push(44, next, &next_payload), Assembly::default());
-    let (new, new_payload) = encode(Fragments::new(3, b"z", 12).unwrap().next().unwrap(), 12);
+    let (new, new_payload) = encode(Fragment::at(3, b"z", 0, 12).unwrap(), 12);
     let following = assembler.push(44, new, &new_payload).record.unwrap();
     assert_eq!(prior.timestamp, following.timestamp);
     assert_eq!((prior.sequence, following.sequence), (2, 3));

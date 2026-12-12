@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     PreparedDataChannel,
-    rtp_data::{self, SendRefused, Step},
+    message::{self, SendRefused, Step},
 };
 
 #[derive(Clone, Copy)]
@@ -9,7 +9,7 @@ pub(in crate::agent) struct Channel {
     id: ChannelId,
     generation: Generation,
     binding: state::SctpDataV1Parameters,
-    stream: rtp_data::ByteStream,
+    stream: message::ByteStream,
 }
 
 impl Channel {
@@ -29,7 +29,7 @@ impl Channel {
             return None;
         }
         let stream =
-            rtp_data::ByteStream::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes)?;
+            message::ByteStream::new(scope.ssrc.get(), scope.payload_type, scope.plaintext_bytes)?;
         Some(Self {
             id,
             generation,
@@ -79,7 +79,7 @@ pub(in crate::agent) fn has_metadata(options: &crate::ffi::DataSendOptions) -> b
 
 pub(in crate::agent) struct Sender {
     pub(super) channel: Channel,
-    sender: rtp_data::Sender,
+    sender: message::Sender,
     pending: Option<OperationId>,
 }
 
@@ -87,7 +87,7 @@ impl Sender {
     pub(super) fn new(channel: Channel) -> Self {
         Self {
             channel,
-            sender: rtp_data::Sender::new(channel.stream, 0),
+            sender: message::Sender::new(channel.stream, 0),
             pending: None,
         }
     }
@@ -152,7 +152,7 @@ impl Sender {
 }
 
 pub(in crate::agent) struct Receiver {
-    receiver: Option<rtp_data::Receiver>,
+    receiver: Option<message::Receiver>,
     // Established by the first complete record or a proven offset-zero prefix.
     next_record: Option<u64>,
 }
@@ -161,7 +161,7 @@ impl Receiver {
     pub(super) fn new(channel: Channel) -> Option<Self> {
         Some(Self {
             receiver: Some(
-                rtp_data::Receiver::new(
+                message::Receiver::new(
                     channel.stream,
                     Duration::from_millis(60),
                     64,
