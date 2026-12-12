@@ -67,17 +67,27 @@ impl std::error::Error for PacketError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtpPacket<'a> {
     bytes: &'a [u8],
-    payload: Range<usize>,
-    extensions: Option<Range<usize>>,
-    extension_profile: Option<u16>,
-    sequence: u16,
-    timestamp: u32,
-    ssrc: u32,
-    payload_type: u8,
-    marker: bool,
+    header: RtpHeader<'a>,
+    payload_end: usize,
 }
 
-impl<'a> RtpPacket<'a> {
+/// Structural RTP header. SRTP must locate the payload before it can
+/// authenticate extension contents or read the encrypted padding count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtpHeader<'a> {
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+    pub payload_type: u8,
+    pub marker: bool,
+    pub has_padding: bool,
+    pub csrc: &'a [u8],
+    pub extension_profile: Option<u16>,
+    pub header_len: usize,
+    extensions: Option<Range<usize>>,
+}
+
+impl<'a> RtpHeader<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, PacketError> {
         if bytes.len() < 12 {
             return Err(PacketError::TooShort);
@@ -106,6 +116,9 @@ impl<'a> RtpPacket<'a> {
         if csrc_count > MAX_RTP_CSRC || header_len > bytes.len() {
             return Err(PacketError::InvalidLength);
         }
+        let csrc = bytes
+            .get(12..header_len)
+            .ok_or(PacketError::InvalidLength)?;
         let (extensions, extension_profile, header_len) = if has_extension {
             let extension_header_end = header_len
                 .checked_add(4)
@@ -131,15 +144,38 @@ impl<'a> RtpPacket<'a> {
             if end > bytes.len() {
                 return Err(PacketError::InvalidExtension);
             }
-            validate_extension_elements(
-                bytes.get(start..end).ok_or(PacketError::InvalidExtension)?,
-                profile,
-            )?;
             (Some(start..end), Some(profile), end)
         } else {
             (None, None, header_len)
         };
-        let padding = if has_padding {
+        Ok(Self {
+            sequence: read_u16(bytes, 2)?,
+            timestamp: read_u32(bytes, 4)?,
+            ssrc: read_u32(bytes, 8)?,
+            payload_type,
+            marker: second & 0x80 != 0,
+            has_padding,
+            csrc,
+            extension_profile,
+            header_len,
+            extensions,
+        })
+    }
+}
+
+impl<'a> RtpPacket<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, PacketError> {
+        let header = RtpHeader::parse(bytes)?;
+        if let (Some(range), Some(profile)) = (&header.extensions, header.extension_profile) {
+            validate_extension_elements(
+                bytes
+                    .get(range.clone())
+                    .ok_or(PacketError::InvalidExtension)?,
+                profile,
+            )?;
+        }
+        let header_len = header.header_len;
+        let padding = if header.has_padding {
             let value = *bytes.last().ok_or(PacketError::InvalidPadding)?;
             if value == 0 || usize::from(value) > bytes.len().saturating_sub(header_len) {
                 return Err(PacketError::InvalidPadding);
@@ -155,49 +191,39 @@ impl<'a> RtpPacket<'a> {
         if payload_end < header_len {
             return Err(PacketError::InvalidLength);
         }
-        let result = Self {
+        debug_assert!(payload_end <= bytes.len());
+        Ok(Self {
             bytes,
-            payload: header_len..payload_end,
-            extensions,
-            extension_profile,
-            sequence: read_u16(bytes, 2)?,
-            timestamp: read_u32(bytes, 4)?,
-            ssrc: read_u32(bytes, 8)?,
-            payload_type,
-            marker: second & 0x80 != 0,
-        };
-        debug_assert!(result.payload.end <= bytes.len());
-        Ok(result)
+            header,
+            payload_end,
+        })
     }
 
     pub fn payload(&self) -> &'a [u8] {
-        self.bytes.get(self.payload.clone()).unwrap_or_default()
+        self.bytes.get(self.payload_range()).unwrap_or_default()
     }
     pub fn payload_range(&self) -> Range<usize> {
-        self.payload.clone()
+        self.header.header_len..self.payload_end
     }
     pub const fn sequence(&self) -> u16 {
-        self.sequence
+        self.header.sequence
     }
     pub const fn timestamp(&self) -> u32 {
-        self.timestamp
+        self.header.timestamp
     }
     pub const fn ssrc(&self) -> u32 {
-        self.ssrc
+        self.header.ssrc
     }
     pub const fn payload_type(&self) -> u8 {
-        self.payload_type
+        self.header.payload_type
     }
     pub const fn marker(&self) -> bool {
-        self.marker
+        self.header.marker
     }
 
     /// First contributing source in the RTP header, if present.
     pub fn first_csrc(&self) -> Option<u32> {
-        if self.bytes.first().is_none_or(|byte| byte & 0x0f == 0) {
-            return None;
-        }
-        read_u32(self.bytes, 12).ok()
+        read_u32(self.header.csrc, 0).ok()
     }
 
     /// Read the RFC 4588 original sequence prefix after validating the repair binding.
@@ -247,7 +273,7 @@ impl<'a> RtpPacket<'a> {
         payload: &[u8],
         wire_budget: usize,
     ) -> Option<Vec<u8>> {
-        let header = self.bytes.get(..self.payload.start)?;
+        let header = self.bytes.get(..self.header.header_len)?;
         let [first, second, _, _, a, b, c, d, _, _, _, _, extra @ ..] = header else {
             return None;
         };
@@ -271,16 +297,16 @@ impl<'a> RtpPacket<'a> {
 
     /// Includes the two-byte extension profile's appbits, when present.
     pub const fn extension_profile(&self) -> Option<u16> {
-        self.extension_profile
+        self.header.extension_profile
     }
 
     /// RTP padding was already validated and is excluded from `payload()`.
     pub fn padding_len(&self) -> usize {
-        self.bytes.len().saturating_sub(self.payload.end)
+        self.bytes.len().saturating_sub(self.payload_end)
     }
 
     pub fn extensions(&self) -> Result<ExtensionIter<'a>, PacketError> {
-        let Some(range) = &self.extensions else {
+        let Some(range) = &self.header.extensions else {
             return Ok(ExtensionIter {
                 bytes: &[],
                 format: None,
@@ -294,6 +320,7 @@ impl<'a> RtpPacket<'a> {
                 .get(range.clone())
                 .ok_or(PacketError::InvalidExtension)?,
             format: self
+                .header
                 .extension_profile
                 .and_then(ExtensionFormat::from_profile),
             base: range.start,

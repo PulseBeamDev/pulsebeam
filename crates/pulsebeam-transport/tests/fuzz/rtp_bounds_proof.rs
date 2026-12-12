@@ -27,6 +27,9 @@ fn base(bytes: &[u8]) -> Result<usize, PacketError> {
     if bytes[0] / 64 != 2 {
         return Err(PacketError::InvalidVersion);
     }
+    if (64..96).contains(&(bytes[1] % 128)) {
+        return Err(PacketError::InvalidValue);
+    }
     let end = FIXED + 4 * usize::from(bytes[0] % 16);
     if end > bytes.len() {
         return Err(PacketError::InvalidLength);

@@ -6,13 +6,12 @@ use str0m::rtp::RtpHeader;
 use str0m::rtp_::SrtpContext;
 
 use self::replay_window::ReplayWindow;
-use pulsebeam_core::packet::RtpPacket;
+use pulsebeam_core::packet::{RtpHeader as RtpHeaderFacts, RtpPacket};
 
 mod replay_window;
 mod srtcp_tx;
 pub mod wan;
 
-const MAX_RTP_EXTENSION_BYTES: usize = 16 * 1024;
 const SRTCP_INDEX_MASK: u64 = 0x7fff_ffff;
 const MAX_SRTP_INDEX: u64 = 1 << 48;
 
@@ -32,12 +31,31 @@ pub(super) struct ProtectionLayout {
     pub(super) initialized_bytes: usize,
 }
 
-impl From<str0m::rtp_::srtp::SrtpProtectionLayout> for ProtectionLayout {
-    fn from(layout: str0m::rtp_::srtp::SrtpProtectionLayout) -> Self {
-        Self {
-            wire_bytes: layout.wire_bytes,
-            initialized_bytes: layout.initialized_bytes,
-        }
+#[derive(Debug, Clone, Copy)]
+enum Protection {
+    AesCm,
+    Gcm,
+}
+
+impl Protection {
+    fn layout(self, plaintext: usize, index_bytes: usize) -> Result<ProtectionLayout, SrtpError> {
+        let tag = match self {
+            Self::AesCm => 10,
+            Self::Gcm => 16,
+        };
+        let wire_bytes = plaintext
+            .checked_add(index_bytes)
+            .and_then(|bytes| bytes.checked_add(tag))
+            .ok_or(SrtpError::OutputTooLarge)?;
+        // AES-CTR needs a partial block of scratch beyond the plaintext.
+        let initialized_bytes = match self {
+            Self::AesCm => plaintext.checked_add(15).ok_or(SrtpError::OutputTooLarge)?,
+            Self::Gcm => wire_bytes,
+        };
+        Ok(ProtectionLayout {
+            wire_bytes,
+            initialized_bytes,
+        })
     }
 }
 
@@ -88,100 +106,6 @@ pub(crate) fn outbound_twcc_sequence(
         .find(|extension| extension.id() == id && extension.value().len() == 2)
         .and_then(|extension| extension.value().try_into().ok())
         .map(u16::from_be_bytes))
-}
-
-struct RtpHeaderFacts {
-    sequence: u16,
-    timestamp: u32,
-    ssrc: u32,
-    payload_type: u8,
-    marker: bool,
-    has_padding: bool,
-    has_extension: bool,
-    csrc_count: usize,
-    csrc: [u32; 15],
-    header_len: usize,
-}
-
-impl RtpHeaderFacts {
-    fn parse(packet: &[u8]) -> Result<Self, SrtpError> {
-        if packet.len() < 12 {
-            return Err(SrtpError::InvalidPacket);
-        }
-        let first = *packet.first().ok_or(SrtpError::InvalidPacket)?;
-        let second = *packet.get(1).ok_or(SrtpError::InvalidPacket)?;
-        if first >> 6 != 2 || !pulsebeam_core::packet::mux_payload_type(second & 0x7f) {
-            return Err(SrtpError::InvalidPacket);
-        }
-        let csrc_count = usize::from(first & 0x0f);
-        let csrc_bytes = csrc_count.checked_mul(4).ok_or(SrtpError::InvalidPacket)?;
-        let mut header_len = 12usize
-            .checked_add(csrc_bytes)
-            .ok_or(SrtpError::InvalidPacket)?;
-        if packet.get(..header_len).is_none() {
-            return Err(SrtpError::InvalidPacket);
-        }
-        let mut csrc = [0_u32; 15];
-        for (index, slot) in csrc.iter_mut().enumerate().take(csrc_count) {
-            let offset = 12usize
-                .checked_add(index.checked_mul(4).ok_or(SrtpError::InvalidPacket)?)
-                .ok_or(SrtpError::InvalidPacket)?;
-            let end = offset.checked_add(4).ok_or(SrtpError::InvalidPacket)?;
-            *slot = u32::from_be_bytes(
-                packet
-                    .get(offset..end)
-                    .ok_or(SrtpError::InvalidPacket)?
-                    .try_into()
-                    .map_err(|_| SrtpError::InvalidPacket)?,
-            );
-        }
-        let has_extension = first & 0x10 != 0;
-        if has_extension {
-            let extension_end = header_len.checked_add(4).ok_or(SrtpError::InvalidPacket)?;
-            let extension_header = packet
-                .get(header_len..extension_end)
-                .ok_or(SrtpError::InvalidPacket)?;
-            let words = usize::from(u16::from_be_bytes([
-                *extension_header.get(2).ok_or(SrtpError::InvalidPacket)?,
-                *extension_header.get(3).ok_or(SrtpError::InvalidPacket)?,
-            ]));
-            let extension_bytes = words.checked_mul(4).ok_or(SrtpError::InvalidPacket)?;
-            if extension_bytes > MAX_RTP_EXTENSION_BYTES {
-                return Err(SrtpError::InvalidPacket);
-            }
-            header_len = extension_end
-                .checked_add(extension_bytes)
-                .ok_or(SrtpError::InvalidPacket)?;
-            if packet.get(..header_len).is_none() {
-                return Err(SrtpError::InvalidPacket);
-            }
-        }
-        Ok(Self {
-            sequence: u16::from_be_bytes([
-                *packet.get(2).ok_or(SrtpError::InvalidPacket)?,
-                *packet.get(3).ok_or(SrtpError::InvalidPacket)?,
-            ]),
-            timestamp: u32::from_be_bytes([
-                *packet.get(4).ok_or(SrtpError::InvalidPacket)?,
-                *packet.get(5).ok_or(SrtpError::InvalidPacket)?,
-                *packet.get(6).ok_or(SrtpError::InvalidPacket)?,
-                *packet.get(7).ok_or(SrtpError::InvalidPacket)?,
-            ]),
-            ssrc: u32::from_be_bytes([
-                *packet.get(8).ok_or(SrtpError::InvalidPacket)?,
-                *packet.get(9).ok_or(SrtpError::InvalidPacket)?,
-                *packet.get(10).ok_or(SrtpError::InvalidPacket)?,
-                *packet.get(11).ok_or(SrtpError::InvalidPacket)?,
-            ]),
-            payload_type: second & 0x7f,
-            marker: second & 0x80 != 0,
-            has_padding: first & 0x20 != 0,
-            has_extension,
-            csrc_count,
-            csrc,
-            header_len,
-        })
-    }
 }
 
 #[derive(Debug)]
@@ -379,7 +303,7 @@ pub(crate) struct SrtpLayer {
     tx: SrtpContext,
     rx: SrtpContext,
     receive: ReceiveAdmission,
-    profile: SrtpProfile,
+    protection: Protection,
     tx_rtcp_packets: u32,
 }
 
@@ -392,20 +316,17 @@ impl SrtpLayer {
         limits: ReplayLimits,
         reserved_rx: usize,
     ) -> Result<Self, SrtpError> {
-        if !matches!(
-            profile,
-            SrtpProfile::AES128_CM_SHA1_80
-                | SrtpProfile::AEAD_AES_128_GCM
-                | SrtpProfile::AEAD_AES_256_GCM
-        ) {
-            return Err(SrtpError::UnsupportedProfile);
-        }
+        let protection = match profile {
+            SrtpProfile::AES128_CM_SHA1_80 => Protection::AesCm,
+            SrtpProfile::AEAD_AES_128_GCM | SrtpProfile::AEAD_AES_256_GCM => Protection::Gcm,
+            _ => return Err(SrtpError::UnsupportedProfile),
+        };
         let receive = ReceiveAdmission::new(limits, reserved_rx)?;
         Ok(Self {
             tx: SrtpContext::new(provider, profile, &material, active),
             rx: SrtpContext::new(provider, profile, &material, !active),
             receive,
-            profile,
+            protection,
             tx_rtcp_packets: 0,
         })
     }
@@ -428,17 +349,11 @@ impl SrtpLayer {
     }
 
     pub(super) fn rtp_layout(&self, plaintext: usize) -> Result<ProtectionLayout, SrtpError> {
-        self.tx
-            .rtp_protection_layout(plaintext)
-            .map(ProtectionLayout::from)
-            .ok_or(SrtpError::OutputTooLarge)
+        self.protection.layout(plaintext, 0)
     }
 
     pub(super) fn rtcp_layout(&self, plaintext: usize) -> Result<ProtectionLayout, SrtpError> {
-        self.tx
-            .rtcp_protection_layout(plaintext)
-            .map(ProtectionLayout::from)
-            .ok_or(SrtpError::OutputTooLarge)
+        self.protection.layout(plaintext, size_of::<u32>())
     }
 
     pub(crate) fn protect_rtp_into(
@@ -448,7 +363,7 @@ impl SrtpLayer {
         wire_limit: Option<usize>,
         output: &mut [u8],
     ) -> Result<usize, SrtpError> {
-        let parsed = RtpHeaderFacts::parse(packet)?;
+        let parsed = RtpHeaderFacts::parse(packet).map_err(|_| SrtpError::InvalidPacket)?;
         if index >= MAX_SRTP_INDEX || u16::try_from(index & 0xffff).ok() != Some(parsed.sequence) {
             return Err(SrtpError::InvalidPacket);
         }
@@ -519,7 +434,7 @@ impl SrtpLayer {
         packet: &[u8],
         reserved: bool,
     ) -> Result<(Vec<u8>, RtpMetadata), SrtpError> {
-        let parsed = RtpHeaderFacts::parse(packet)?;
+        let parsed = RtpHeaderFacts::parse(packet).map_err(|_| SrtpError::InvalidPacket)?;
         self.receive
             .admit_rtp(parsed.ssrc, parsed.sequence, reserved, |index| {
                 decrypt_rtp(&mut self.rx, packet, &parsed, index)
@@ -530,12 +445,9 @@ impl SrtpLayer {
         if packet.len() < 12 {
             return Err(SrtpError::InvalidPacket);
         }
-        let index_start = match self.profile {
-            SrtpProfile::AES128_CM_SHA1_80 => packet.len().checked_sub(14),
-            SrtpProfile::AEAD_AES_128_GCM | SrtpProfile::AEAD_AES_256_GCM => {
-                packet.len().checked_sub(4)
-            }
-            _ => return Err(SrtpError::UnsupportedProfile),
+        let index_start = match self.protection {
+            Protection::AesCm => packet.len().checked_sub(self.rtcp_layout(0)?.wire_bytes),
+            Protection::Gcm => packet.len().checked_sub(size_of::<u32>()),
         }
         .ok_or(SrtpError::InvalidPacket)?;
         let raw_index = u32::from_be_bytes(
@@ -564,7 +476,7 @@ impl SrtpLayer {
 fn decrypt_rtp(
     context: &mut SrtpContext,
     packet: &[u8],
-    parsed: &RtpHeaderFacts,
+    parsed: &RtpHeaderFacts<'_>,
     index: u64,
 ) -> Result<(Vec<u8>, RtpMetadata), SrtpError> {
     let header = to_str0m_header_facts(parsed);
@@ -594,18 +506,23 @@ fn decrypt_rtp(
     Ok((output, metadata))
 }
 
-fn to_str0m_header_facts(packet: &RtpHeaderFacts) -> RtpHeader {
+fn to_str0m_header_facts(packet: &RtpHeaderFacts<'_>) -> RtpHeader {
+    let mut csrc = [0; 15];
+    let (sources, _) = packet.csrc.as_chunks::<4>();
+    for (slot, bytes) in csrc.iter_mut().zip(sources) {
+        *slot = u32::from_be_bytes(*bytes);
+    }
     RtpHeader {
         version: 2,
         has_padding: packet.has_padding,
-        has_extension: packet.has_extension,
-        csrc_count: packet.csrc_count,
+        has_extension: packet.extension_profile.is_some(),
+        csrc_count: sources.len(),
         marker: packet.marker,
         payload_type: packet.payload_type.into(),
         sequence_number: packet.sequence,
         timestamp: packet.timestamp,
         ssrc: packet.ssrc.into(),
-        csrc: packet.csrc,
+        csrc,
         ext_vals: Default::default(),
         header_len: packet.header_len,
     }
@@ -642,6 +559,10 @@ mod tests {
             0,
         )
         .expect("receiver profile");
+        let (rtp_extra, rtcp_extra) = match profile {
+            SrtpProfile::AES128_CM_SHA1_80 => (10, 14),
+            _ => (16, 20),
+        };
         let limit = usize::from(u16::MAX);
         let rtp_plaintext = limit
             .checked_sub(sender.rtp_layout(0).unwrap().wire_bytes)
@@ -690,9 +611,15 @@ mod tests {
             Err(SrtpError::OutputTooLarge)
         );
         for ssrc in [0u32, 7] {
-            let mut rtp = [0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3];
+            let mut rtp = vec![0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3];
             rtp[8..12].copy_from_slice(&ssrc.to_be_bytes());
+            if ssrc != 0 {
+                // One CSRC, one extension word, payload and two padding bytes.
+                rtp[0] = 0xb1;
+                rtp.extend_from_slice(&[4, 0xbe, 0xde, 0, 1, 0x10, 5, 0, 0, 6, 0, 2]);
+            }
             let layout = sender.rtp_layout(rtp.len()).unwrap();
+            assert_eq!(layout.wire_bytes, rtp.len().checked_add(rtp_extra).unwrap());
             assert_eq!(
                 sender.protect_rtp(&rtp, 1, Some(layout.wire_bytes.checked_sub(1).unwrap())),
                 Err(SrtpError::OutputTooLarge)
@@ -849,6 +776,10 @@ mod tests {
         assert_eq!(receiver.unprotect_rtp(&second, true).unwrap().0, extra);
         let rtcp = rtcp_header(0);
         let layout = sender.rtcp_layout(rtcp.len()).unwrap();
+        assert_eq!(
+            layout.wire_bytes,
+            rtcp.len().checked_add(rtcp_extra).unwrap()
+        );
         let counter = sender.tx_rtcp_packets;
         assert_eq!(
             sender.protect_rtcp(&rtcp, Some(layout.wire_bytes.checked_sub(1).unwrap())),
