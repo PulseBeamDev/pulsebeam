@@ -230,7 +230,6 @@ crate.annotation(
     patches = ["//tools:patches/quiche-explicit-time.patch"],
     patch_args = ["-p1"],
 )
-crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS, repositories = ["str0m_native", "str0m_rtc"])
 crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS | LLVM_AR_INJECTIONS, repositories = ["crates"])
 # The Darwin C++ toolchain archives with libtool. rules_rust drops it for
 # Cargo build scripts, which would otherwise find an undeclared ar on PATH.

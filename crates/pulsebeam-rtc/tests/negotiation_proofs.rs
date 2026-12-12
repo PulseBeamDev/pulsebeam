@@ -460,7 +460,7 @@ fn bounded_invalid_offers_cannot_produce_an_accepted_connection() {
             "inconsistent RTX apt",
             "a=fmtp:121 apt=102",
             "a=fmtp:121 apt=102;apt=111",
-            AcceptError::CapabilityConflict,
+            AcceptError::InvalidOffer,
         ),
         (
             "no outbound packet feedback",

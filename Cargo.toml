@@ -61,13 +61,9 @@ opusic-sys = { version = "=0.7.3", default-features = false, features = [
 rand = "0.10.1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
-# str0m = { git = "https://github.com/PulseBeamDev/str0m.git", branch = "feat/overusing-readiness" }
-str0m = { git = "https://github.com/PulseBeamDev/str0m.git", branch = "feat/bwe-6" }
-# str0m = { git = "https://github.com/algesten/str0m.git", rev = "92fac41" }
-# str0m = { git = "https://github.com/algesten/str0m.git", branch = "poll-output-readiness" }
-# str0m = { version = "0.21.0" }
-# str0m = { git = "https://github.com/algesten/str0m.git", rev = "98d3b40" }
-# str0m = { path = "../../str0m" }
+str0m = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false, features = ["aws-lc-rs"] }
+is = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false, features = ["sha1"] }
+str0m-proto = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false }
 thiserror = "2.0"
 tokio = { version = "1", features = ["full", "test-util", "tracing"] }
 tokio-util = "0.7.18"
@@ -81,12 +77,6 @@ pulsebeam-proto = { package = "pulsebeam-proto", version = "0.3.2", path = "crat
 [patch.crates-io]
 # The published derive crate pins an indexmap older than the workspace supports.
 bolero-generator-derive = { git = "https://github.com/camshaft/bolero.git", rev = "968b6b3510acbc22123e035278b1665e671a4c21" }
-# dimpl = { git = "https://github.com/PulseBeamDev/dimpl.git", branch = "patch/0.2.1" }
-# str0m = { path = "../str0m" }
-# [patch."https://github.com/algesten/str0m.git"]
-# str0m = { path = "../str0m" }
-# [patch."https://github.com/PulseBeamDev/str0m.git"]
-# str0m = { path = "../str0m" }
 
 [profile.dev]
 incremental = false

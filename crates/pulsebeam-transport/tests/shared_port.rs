@@ -135,6 +135,7 @@ fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
         engine.start(Time(0), origin).unwrap();
     }
 
+    assert!(pulsebeam_rtc::init_ice_entropy());
     let mut rtc_peer = str0m::Rtc::builder().build(origin);
     rtc_peer.add_local_candidate(str0m::Candidate::host(rtc_addr, "udp").unwrap());
     let mut changes = rtc_peer.sdp_api();

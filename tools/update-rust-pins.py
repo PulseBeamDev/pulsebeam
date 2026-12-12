@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import tomllib
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 
@@ -40,34 +40,6 @@ def rust_archive_hashes(version):
     return dict(sorted(hashes.items()))
 
 
-def locked_package(lock, name, spec):
-    selectors = {key: [spec[key]] for key in ("branch", "rev", "tag") if key in spec}
-    matches = []
-    for package in lock:
-        source = urlsplit(package.get("source", "").removeprefix("git+"))
-        if (package["name"] == name and source._replace(query="", fragment="").geturl() == spec["git"]
-                and parse_qs(source.query) == selectors):
-            matches.append(package)
-    if len(matches) != 1:
-        raise ValueError(f"expected one locked {name} package for {spec}, found {len(matches)}")
-    return matches[0]
-
-
-def native_tracing_override(lock, native_lock):
-    """Preserve the application's subscriber across the isolated str0m source."""
-    versions = {}
-    for name in ("tracing", "tracing-core"):
-        application = [(p["version"], p.get("source")) for p in lock if p["name"] == name]
-        native = [(p["version"], p.get("source")) for p in native_lock if p["name"] == name]
-        if len(application) != 1 or native != application:
-            raise ValueError(f"shared native {name} requires one matching application/native lock identity")
-        versions[name] = application[0][0]
-    # Overriding tracing also shares its tracing-core dependency. A second
-    # tracing-core instance would otherwise own an unconfigured dispatcher.
-    return (f'crate.annotation(crate = "tracing", version = "={versions["tracing"]}", '
-            'override_target_lib = "@crates//:tracing", repositories = ["str0m_native"])\n')
-
-
 # Exact declaration heads, grouped by file and enclosing impl. The digest
 # commits to every other byte, including macro bodies and lexical context.
 STR0M_DECLARATIONS = {
@@ -81,11 +53,11 @@ STR0M_DECLARATIONS = {
     "src/rtp/rtcp/mod.rs": {None: ("mod twcc;",), "Rtcp": ("write_packet",)},
 }
 STR0M_PUBLIC_SHA256 = {
-    "src/lib.rs": "965ccc6c614e812ac4015bb384eb26aecf6e5c17017b04517e3473cf916d2fc6",
-    "src/sdp/mod.rs": "6ffde56521674b7a63deafa8f6193c3b842acede9d834d726180fdf15daa53e7",
-    "src/sdp/data.rs": "a7881c9b5fdf319d5f9815f4d10c20cf0dddb817d5444f9a8f549741837e1309",
-    "src/rtp/mod.rs": "7b720f8c98e15279e2b3ffdeaebf9afd4eeda8fb5ef73644e43943da8c91fd5b",
-    "src/rtp/rtcp/mod.rs": "4793dd0a394359fe699667570ab994c38339d14b99773b5df10c5a45b586edbf",
+    "src/lib.rs": "b24661088b9d5feaca91b489ad534dcddad62b2460ff3ca1117a8e529ea79b6e",
+    "src/sdp/mod.rs": "2ce731cdb878519314197b255128c65d9c2d43f9f89dce9fccaa629537836bb6",
+    "src/sdp/data.rs": "43e7307034076a69e90c2290b60826cd4530d5bf89789dd721d8b34f6c47ceea",
+    "src/rtp/mod.rs": "c2a05a6c97f981e38468313ea8525b97faa933fa941379ebc287836974571877",
+    "src/rtp/rtcp/mod.rs": "aaca4143e126322291b02714183efcae957a7355eb6752b0f421eb2166dc0668",
 }
 
 
@@ -136,12 +108,19 @@ def str0m_visibility_patch(source):
 
 
 def rtc_visibility(root, lock, deps, metadata):
-    packages = {name: locked_package(lock, name, deps[name]) for name in ("str0m", "is")}
-    if packages["str0m"]["source"] != packages["is"]["source"]:
-        raise ValueError("RTC str0m and is must resolve from the same Git source and revision")
+    revision = deps["str0m"]["rev"]
+    source = f"git+https://github.com/algesten/str0m.git?rev={revision}#{revision}"
+    packages = {}
+    for name in ("str0m", "is", "str0m-proto"):
+        entries = [p for p in lock if p["name"] == name]
+        if len(entries) != 1:
+            raise ValueError(f"expected one locked {name}, found {len(entries)}")
+        spec = deps[name]
+        if (entries[0].get("source") != source or spec.get("rev") != revision
+                or spec.get("git") != "https://github.com/algesten/str0m.git"):
+            raise ValueError(f"{name} must resolve from the same Git source and revision as str0m")
+        packages[name] = entries[0]
     selected = packages["str0m"]
-    if urlsplit(selected["source"]).fragment != deps["str0m"]["rev"]:
-        raise ValueError("RTC str0m lock commit does not match the requested revision")
     matches = [p for p in metadata["packages"]
                if (p["name"], p["version"], p.get("source")) == (selected["name"], selected["version"], selected["source"])]
     if len(matches) != 1:
@@ -156,13 +135,11 @@ def rtc_visibility(root, lock, deps, metadata):
 
 
 def rtc_patch_annotation(version, has_visibility_patch):
-    patches = []
-    if has_visibility_patch:
-        patches.append("//tools:patches/str0m-rtc-visibility.patch")
-    patches.append("//tools:patches/str0m-rtc-protect-into.patch")
+    if not has_visibility_patch:
+        return ""
     return (f'crate.annotation(crate = "str0m", version = "={version}", '
-            f'patches = {json.dumps(patches)}, patch_args = ["-p1"], '
-            'repositories = ["str0m_rtc"])\n')
+            'patches = ["//tools:patches/str0m-rtc-visibility.patch"], patch_args = ["-p1"], '
+            'repositories = ["crates"])\n')
 
 
 def main():
@@ -176,7 +153,6 @@ def main():
     wasm = next(p["version"] for p in lock if p["name"] == "wasm-bindgen")
     ubrn = tomllib.loads((root / "tools/generators.toml").read_text())["ubrn"]
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
-    rtc = tomllib.loads((root / "crates/pulsebeam-rtc/Cargo.toml").read_text())
     native = tomllib.loads((root / "agents/pulsebeam-agent-native/Cargo.toml").read_text())
     uniffi = native["dependencies"]["uniffi"]["version"]
     members = workspace["workspace"]["members"]
@@ -240,41 +216,32 @@ def main():
         "# Generated by //tools:update-rust-pins. Do not edit.\n"
         + "CARGO_METADATA_INPUTS = " + json.dumps(metadata_inputs, indent=4) + "\n"
     )
-    # crate-universe keys packages by (name, version), discarding Cargo source IDs.
-    # Isolate each str0m source with stock rules, preserving root lock revisions.
-    sources = {
-        "str0m_native": {"str0m": workspace["workspace"]["dependencies"]["str0m"]},
-        "str0m_rtc": {name: rtc["dependencies"][name] for name in ("str0m", "is")},
-    }
-    # A separate Cargo workspace avoids native-only feature unification while
-    # retaining every resolved package identity from the authoritative root lock.
-    sources["wasm_crates"] = {
+    cargo = [str(Path(args.cargo).resolve()), "metadata", "--format-version=1"]
+    env = os.environ | {"RUSTC": str(Path(args.rustc).resolve()), "RUSTC_WRAPPER": "", "RUSTC_WORKSPACE_WRAPPER": ""}
+    resolved = subprocess.check_output(cargo + ["--locked", "--manifest-path", str(root / "Cargo.toml")], env=env)
+    rtc_package, has_visibility_patch = rtc_visibility(root, lock, workspace["workspace"]["dependencies"], json.loads(resolved))
+
+    # Isolate Wasm features without introducing a second set of package versions.
+    deps = {
         package: {"version": spec["version"], "default-features": spec["default_features"],
                   "features": sorted(spec["features"])}
         for package, spec in wasm_specs.items()
     }
-    for name, deps in sources.items():
-        folder = root / "tools/rust" / name
-        folder.mkdir(parents=True, exist_ok=True)
-        manifest = '# Generated by //tools:update-rust-pins. Do not edit.\n[workspace]\n[package]\n'
-        manifest += f'name = "{name}"\nversion = "0.0.0"\nedition = "2024"\n[lib]\npath = "../empty.rs"\n[dependencies]\n'
-        for dep, spec in deps.items():
-            fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in spec.items())
-            manifest += f"{dep} = {{ {fields} }}\n"
-        (folder / "Cargo.toml").write_text(manifest)
-        (folder / "Cargo.lock").write_bytes((root / "Cargo.lock").read_bytes())
-        env = os.environ | {"RUSTC": str(Path(args.rustc).resolve()), "RUSTC_WRAPPER": "", "RUSTC_WORKSPACE_WRAPPER": ""}
-        resolved = subprocess.run([str(Path(args.cargo).resolve()), "metadata", "--format-version=1", "--manifest-path", str(folder / "Cargo.toml")],
-                                  env=env, check=True, stdout=subprocess.PIPE, text=True)
-        derived = tomllib.loads((folder / "Cargo.lock").read_text())["package"]
-        identities = {(p["name"], p["version"], p.get("source")) for p in lock}
-        unexpected = [p for p in derived if p["name"] != name and (p["name"], p["version"], p.get("source")) not in identities]
-        if unexpected:
-            raise ValueError(f"{name} resolved dependencies outside the authoritative root lock: {unexpected}")
-        if name == "str0m_native":
-            tracing_override = native_tracing_override(lock, derived)
-        if name == "str0m_rtc":
-            rtc_package, has_visibility_patch = rtc_visibility(root, lock, deps, json.loads(resolved.stdout))
+    folder = root / "tools/rust/wasm_crates"
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = '# Generated by //tools:update-rust-pins. Do not edit.\n[workspace]\n[package]\n'
+    manifest += 'name = "wasm_crates"\nversion = "0.0.0"\nedition = "2024"\n[lib]\npath = "../empty.rs"\n[dependencies]\n'
+    for dep, spec in deps.items():
+        fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in spec.items())
+        manifest += f"{dep} = {{ {fields} }}\n"
+    (folder / "Cargo.toml").write_text(manifest)
+    (folder / "Cargo.lock").write_bytes((root / "Cargo.lock").read_bytes())
+    subprocess.run(cargo + ["--manifest-path", str(folder / "Cargo.toml")], env=env, check=True, stdout=subprocess.DEVNULL)
+    derived = tomllib.loads((folder / "Cargo.lock").read_text())["package"]
+    identities = {(p["name"], p["version"], p.get("source")) for p in lock}
+    unexpected = [p for p in derived if p["name"] != "wasm_crates" and (p["name"], p["version"], p.get("source")) not in identities]
+    if unexpected:
+        raise ValueError(f"wasm_crates resolved dependencies outside the authoritative root lock: {unexpected}")
     hashes = json.dumps(rust_archive_hashes(rust), indent=4)
     fragment = f'''# Generated by //tools:update-rust-pins. Do not edit.
 RUST_ARCHIVE_SHA256S = {hashes}
@@ -317,30 +284,17 @@ crate.from_specs(
     host_tools = "@pulsebeam_rust_host_tools//:BUILD.bazel",
 )
 use_repo(crate, "build_tools")
-'''
-    for name in sources:
-        triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
-        if name == "wasm_crates":
-            triples.append("wasm32-unknown-unknown")
-        else:
-            triples.extend(["x86_64-apple-darwin", "aarch64-apple-darwin"])
-        fragment += f'''
+
 crate.from_cargo(
-    name = "{name}",
-    manifests = ["//tools:rust/{name}/Cargo.toml"],
-    cargo_lockfile = "//tools:rust/{name}/Cargo.lock",
+    name = "wasm_crates",
+    manifests = ["//tools:rust/wasm_crates/Cargo.toml"],
+    cargo_lockfile = "//tools:rust/wasm_crates/Cargo.lock",
     skip_cargo_lockfile_overwrite = True,
-    supported_platform_triples = {json.dumps(triples)},
+    supported_platform_triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"],
     host_tools = "@pulsebeam_rust_host_tools//:BUILD.bazel",
 )
-use_repo(crate, "{name}")
+use_repo(crate, "wasm_crates")
 '''
-    for name in ("str0m_native", "str0m_rtc"):
-        spec = sources[name]["str0m"]
-        package = locked_package(lock, "str0m", spec)
-        fragment += f'crate.annotation(crate = "str0m", version = "={package["version"]}", override_target_lib = "@{name}//:str0m", repositories = ["crates"])\n'
-    fragment += 'crate.annotation(crate = "is", override_target_lib = "@str0m_rtc//:is", repositories = ["crates"])\n'
-    fragment += tracing_override
     fragment += rtc_patch_annotation(rtc_package["version"], has_visibility_patch)
     (root / "tools/rust-pins.MODULE.bazel").write_text(fragment)
 

@@ -9,6 +9,7 @@ use pulsebeam_rtc::{AuthenticatedRtp, LocalCandidate};
 use str0m::{
     media::MediaTime,
     net::{Protocol, Receive},
+    rtp::dependency_descriptor::DependencyDescriptor as PeerDescriptor,
 };
 
 use super::*;
@@ -371,7 +372,7 @@ fn endpoint_pair_at(
     use pulsebeam_core::fabric::Profile;
     let mut config = str0m::RtcConfig::new()
         .clear_codecs()
-        .enable_opus(kind == str0m::media::MediaKind::Audio)
+        .enable_opus(kind == str0m::media::MediaKind::Audio, false)
         .enable_h264(kind == str0m::media::MediaKind::Video && video_profile.is_none())
         .enable_vp8(video_profile == Some(Profile::Vp8))
         .enable_vp9(video_profile == Some(Profile::Vp9))
@@ -2928,8 +2929,8 @@ fn prove_filtered_dd_switch(
     };
     use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::dd::{
-        self, DependencyDescriptorReader, DependencyDescriptorWriter, RawDependencyDescriptor,
-        RenderResolution, evidence::DecodeTarget,
+        self, DependencyDescriptorReader, DependencyDescriptorWriter, RenderResolution,
+        evidence::DecodeTarget,
     };
     use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
     use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
@@ -3084,9 +3085,9 @@ fn prove_filtered_dd_switch(
             .header
             .ext_vals
             .user_values
-            .get::<RawDependencyDescriptor>()
+            .get::<PeerDescriptor>()
             .unwrap();
-        let qualified = reader.read(&raw.0).unwrap();
+        let qualified = reader.read(raw.as_bytes()).unwrap();
         assert_eq!(qualified.frame_number, u16::MAX);
         assert_eq!(reader.active_decode_targets(), 1);
         assert_eq!(qualified.active_decode_targets, (index == 0).then_some(1));
@@ -3147,10 +3148,10 @@ fn prove_filtered_dd_switch(
         .header
         .ext_vals
         .user_values
-        .get::<RawDependencyDescriptor>()
+        .get::<PeerDescriptor>()
         .unwrap();
     let mut reset_reader = DependencyDescriptorReader::new();
-    let dd = reset_reader.read(&raw.0).unwrap();
+    let dd = reset_reader.read(raw.as_bytes()).unwrap();
     assert_eq!(dd.frame_number, 2);
     assert_eq!(dd.active_decode_targets, Some(1));
     assert!(dd.attached_structure.is_some());
@@ -3193,9 +3194,9 @@ fn prove_filtered_dd_switch(
         .header
         .ext_vals
         .user_values
-        .get::<RawDependencyDescriptor>()
+        .get::<PeerDescriptor>()
         .unwrap();
-    let changed_dd = reset_reader.read(&raw.0).unwrap();
+    let changed_dd = reset_reader.read(raw.as_bytes()).unwrap();
     assert_eq!(changed_dd.frame_number, 3);
     assert_ne!(changed_dd.template_id, dd.template_id);
     assert_eq!(changed_dd.resolution, Some(resolution));
@@ -3271,9 +3272,9 @@ fn prove_filtered_dd_switch(
         .header
         .ext_vals
         .user_values
-        .get::<RawDependencyDescriptor>()
+        .get::<PeerDescriptor>()
         .unwrap();
-    let dd = reset_reader.read(&raw.0).unwrap();
+    let dd = reset_reader.read(raw.as_bytes()).unwrap();
     assert_eq!(dd.frame_number, 6);
     assert_eq!(dd.active_decode_targets, Some(1));
     assert!(dd.attached_structure.is_some());
@@ -3509,9 +3510,7 @@ fn write_direct_fragment(
     let mut ext = str0m::rtp::ExtensionValues::default();
     if let Some(raw) = raw {
         ext.user_values
-            .set(pulsebeam_core::dd::RawDependencyDescriptor(
-                raw.iter().copied().collect(),
-            ));
+            .set(PeerDescriptor::from_bytes(raw).unwrap());
     }
     let mut payload = vec![0xff, 0x00, sequence.to_le_bytes()[0]];
     payload.resize(payload_bytes, 0x45);
@@ -3752,8 +3751,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         dd::{
             DecodeTargetIndication::{NotPresent, Switch},
             DependencyDescriptor, DependencyDescriptorReader, DependencyDescriptorWriter,
-            FrameDependencyTemplate, RawDependencyDescriptor, RenderResolution,
-            TemplateDependencyStructure,
+            FrameDependencyTemplate, RenderResolution, TemplateDependencyStructure,
         },
         fabric::Profile,
     };
@@ -4154,9 +4152,9 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     .header
                     .ext_vals
                     .user_values
-                    .get::<RawDependencyDescriptor>()
+                    .get::<PeerDescriptor>()
                     .unwrap();
-                let dd = descriptors.read(&raw.0).unwrap();
+                let dd = descriptors.read(raw.as_bytes()).unwrap();
                 assert_eq!(dd.start_of_frame, fragment == 0);
                 assert_eq!(dd.end_of_frame, fragment == 1);
                 let mask = descriptors.active_decode_targets();

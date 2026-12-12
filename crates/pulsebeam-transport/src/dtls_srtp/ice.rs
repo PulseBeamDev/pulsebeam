@@ -26,6 +26,22 @@ struct IceTuple {
     remote: SocketAddr,
 }
 
+/// Call before constructing a str0m peer in a process that also runs standalone ICE.
+/// Another initializer cannot be authenticated, even if it claims to use the same source.
+#[must_use]
+pub fn init_ice_entropy() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        str0m_proto::set_fill(|bytes| {
+            #[expect(
+                clippy::expect_used,
+                reason = "str0m requires a complete fill or panic; no weak fallback"
+            )]
+            getrandom::fill(bytes).expect("operating system entropy unavailable");
+        })
+    })
+}
+
 pub(crate) struct IceLayer {
     agent: IceAgent,
     locals: Box<[Candidate]>,
@@ -42,7 +58,10 @@ impl IceLayer {
         controlling: bool,
         max_candidate_pairs: usize,
         control_tie_breaker: u64,
-    ) -> Self {
+    ) -> Result<Self, super::TransportError> {
+        if !init_ice_entropy() {
+            return Err(super::TransportError::Configuration);
+        }
         debug_assert!(
             !local_candidates.is_empty(),
             "transport validates candidates"
@@ -59,12 +78,12 @@ impl IceLayer {
         for candidate in remote_candidates {
             agent.add_remote_candidate(candidate.clone());
         }
-        Self {
+        Ok(Self {
             agent,
             locals: local_candidates.to_vec().into_boxed_slice(),
             validated: None,
             nominated: None,
-        }
+        })
     }
 
     pub(crate) fn handle_packet(
@@ -228,7 +247,8 @@ mod tests {
             false,
             128,
             1,
-        );
+        )
+        .unwrap();
         let now = Instant::now();
         for step in 0..20 {
             ice.handle_timeout(now + Duration::from_millis(step * 50))
@@ -310,7 +330,8 @@ mod tests {
             true,
             128,
             2,
-        );
+        )
+        .unwrap();
         let now = Instant::now();
         let mut transmit = None;
         for step in 0..20 {

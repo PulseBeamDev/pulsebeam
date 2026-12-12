@@ -1,13 +1,13 @@
 pub(super) const MAX_SRTCP_PACKETS: u32 = 1 << 31;
 
-/// The transport counts completed writes in this protection context. At the
-/// terminal count it refuses before invoking the writer.
-pub(super) fn write<T>(packets: &mut u32, writer: impl FnOnce() -> Option<T>) -> Option<T> {
+/// Hand off a funded buffer once per index. At the terminal count
+/// refuse before taking storage or invoking the cipher.
+pub(super) fn reserve<T>(packets: &mut u32, take: impl FnOnce() -> Option<T>) -> Option<T> {
     if *packets >= MAX_SRTCP_PACKETS {
         return None;
     }
     let next = packets.checked_add(1)?;
-    let written = writer()?;
+    let buffer = take()?;
     *packets = next;
-    Some(written)
+    Some(buffer)
 }

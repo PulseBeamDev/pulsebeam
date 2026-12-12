@@ -175,6 +175,12 @@ py_test(
     data = [":unit_tests"],
 )
 
+_DTLS_SRTP_DEPS = crate_deps(["bytes", "getrandom", "is", "str0m", "str0m-proto"]) + [
+    _CORE_PACKET,
+    "//crates/pulsebeam-cc:pulsebeam-cc",
+    "//crates/pulsebeam-feedback:pulsebeam-feedback",
+]
+
 rust_library(
     name = "dtls_srtp",
     crate_name = "pulsebeam_transport",
@@ -185,12 +191,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = crate_deps(["bytes", "is", "str0m"]) + [
-        _CORE_PACKET,
-        "//crates/pulsebeam-cc:pulsebeam-cc",
-        "//crates/pulsebeam-dtls:pulsebeam-dtls",
-        "//crates/pulsebeam-feedback:pulsebeam-feedback",
-    ],
+    deps = _DTLS_SRTP_DEPS + ["//crates/pulsebeam-dtls:pulsebeam-dtls"],
 )
 
 rust_library(
@@ -204,12 +205,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = crate_deps(["bytes", "is", "str0m"]) + [
-        _CORE_PACKET,
-        "//crates/pulsebeam-cc:pulsebeam-cc",
-        "//crates/pulsebeam-dtls:test_utils",
-        "//crates/pulsebeam-feedback:pulsebeam-feedback",
-    ],
+    deps = _DTLS_SRTP_DEPS + ["//crates/pulsebeam-dtls:test_utils"],
 )
 
 rust_test(

@@ -1461,8 +1461,8 @@ fn parse_codecs(
     if codecs.is_empty() {
         return Err(NegotiationError::conflict());
     }
-    // rtp_params folds RTX into primary payloads; inspect offered maps to retain
-    // duplicate apt validation instead of accepting only its last resend mapping.
+    // str0m rejects conflicting apt values for one RTX PT, but folds multiple
+    // RTX PTs for one primary into a single resend mapping.
     for mapping in raw.iter().filter_map(|line| line.strip_prefix("a=rtpmap:")) {
         let mut fields = mapping.split_whitespace();
         let Some(payload) = fields.next().and_then(|value| value.parse::<u8>().ok()) else {

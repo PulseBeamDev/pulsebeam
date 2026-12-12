@@ -1,7 +1,7 @@
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -762,7 +762,7 @@
+@@ -770,7 +770,7 @@
  mod packet;
  
  #[path = "rtp/mod.rs"]
@@ -10,7 +10,7 @@ diff --git a/src/lib.rs b/src/lib.rs
  use rtp_::{Bitrate, DataSize};
  
  /// Low level RTP access.
-@@ -821,7 +821,7 @@
+@@ -835,7 +835,7 @@
  mod sctp;
  use sctp::{RtcSctp, SctpEvent, SctpInitData};
  
@@ -22,7 +22,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 diff --git a/src/rtp/mod.rs b/src/rtp/mod.rs
 --- a/src/rtp/mod.rs
 +++ b/src/rtp/mod.rs
-@@ -18,10 +18,10 @@
+@@ -22,10 +22,10 @@
  pub(crate) use header::{extend_u7, extend_u8, extend_u15, extend_u16, extend_u32};
  
  mod srtp;
@@ -47,7 +47,7 @@ diff --git a/src/rtp/rtcp/mod.rs b/src/rtp/rtcp/mod.rs
  pub use twcc::{Twcc, TwccPacketId, TwccRecvRegister, TwccSendRecord, TwccSendRegister};
  
  mod rtcpfb;
-@@ -138,7 +138,7 @@
+@@ -144,7 +144,7 @@
          }
      }
  
@@ -65,10 +65,10 @@ diff --git a/src/sdp/data.rs b/src/sdp/data.rs
  impl Sdp {
 -    pub(crate) fn parse(input: &str) -> Result<Sdp, SdpError> {
 +    pub fn parse(input: &str) -> Result<Sdp, SdpError> {
-         sdp_parser()
-             .easy_parse(input)
-             .map(|(sdp, _)| sdp)
-@@ -46,20 +46,20 @@
+         // `easy_parse` builds (allocates, merges, dedups) an error for every alternative tried,
+         // which is most of the cost of parsing a valid SDP. Plain `&str` errors cost nothing; the
+         // detailed message is only needed when the input is invalid, so parse again for it then.
+@@ -52,14 +52,14 @@
          })
      }
  
@@ -82,32 +82,34 @@ diff --git a/src/sdp/data.rs b/src/sdp/data.rs
  
 -    pub(crate) fn fingerprint(&self) -> Option<Fingerprint> {
 +    pub fn fingerprint(&self) -> Option<Fingerprint> {
-         self.session
-             .fingerprint()
-             .or_else(|| self.media_lines.iter().find_map(|m| m.fingerprint()))
+         self.transport_media()
+             .find_map(MediaLine::fingerprint)
+             .or_else(|| self.session.fingerprint())
+@@ -74,7 +74,7 @@
+             .filter(move |m| mid.is_none_or(|mid| m.mid() == *mid))
      }
  
 -    pub(crate) fn ice_creds(&self) -> Option<IceCreds> {
 +    pub fn ice_creds(&self) -> Option<IceCreds> {
-         self.session
-             .ice_creds()
-             .or_else(|| self.media_lines.iter().find_map(|m| m.ice_creds()))
-@@ -89,7 +89,7 @@
-             .and_then(|m| m.sctp_init())
+         self.transport_media()
+             .find_map(|m| m.ice_creds().or_else(|| self.inherit_ice_creds(m)))
+             .or_else(|| self.session.ice_creds())
+@@ -114,7 +114,7 @@
+         candidates.into_iter()
      }
  
 -    pub(crate) fn setup(&self) -> Option<Setup> {
 +    pub fn setup(&self) -> Option<Setup> {
-         self.session
-             .setup()
-             .or_else(|| self.media_lines.iter().find_map(|m| m.setup()))
+         self.transport_media()
+             .find_map(MediaLine::setup)
+             .or_else(|| self.session.setup())
 diff --git a/src/sdp/mod.rs b/src/sdp/mod.rs
 --- a/src/sdp/mod.rs
 +++ b/src/sdp/mod.rs
-@@ -6,8 +6,8 @@
- mod data;
+@@ -7,8 +7,8 @@
  #[cfg(test)]
  pub(crate) use data::RtpMap;
+ pub(crate) use data::is_no_stream;
 -pub(crate) use data::{FormatParam, Sdp, Session, SessionAttribute, Setup};
 -pub(crate) use data::{MediaAttribute, MediaLine, MediaType, Msid, Proto};
 +pub use data::{FormatParam, Sdp, Session, SessionAttribute, Setup};

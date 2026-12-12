@@ -65,53 +65,15 @@ class RustArchivePinsTests(unittest.TestCase):
             self.fetch(manifest)
 
 
-class NativeTracingPinsTests(unittest.TestCase):
-    def setUp(self):
-        self.lock = [
-            {"name": "tracing", "version": "1.2.3", "source": "registry+example"},
-            {"name": "tracing-core", "version": "4.5.6", "source": "registry+example"},
-        ]
-
-    def test_matching_identities_share_application_tracing_and_its_core(self):
-        self.assertEqual(
-            pins.native_tracing_override(self.lock, self.lock + [{"name": "unrelated", "version": "1"}]),
-            'crate.annotation(crate = "tracing", version = "=1.2.3", '
-            'override_target_lib = "@crates//:tracing", repositories = ["str0m_native"])\n',
-        )
-
-    def test_missing_or_ambiguous_identity_is_not_silently_overridden(self):
-        for index in range(2):
-            name = self.lock[index]["name"]
-            for changed in (self.lock[:index] + self.lock[index + 1:], self.lock + [self.lock[index]]):
-                for application, native in ((changed, self.lock), (self.lock, changed)):
-                    with self.subTest(name=name, application=application, native=native):
-                        with self.assertRaisesRegex(ValueError, f"shared native {name}"):
-                            pins.native_tracing_override(application, native)
-
-    def test_version_or_source_drift_is_not_silently_overridden(self):
-        for index in range(2):
-            for key in ("version", "source"):
-                changed = [p.copy() for p in self.lock]
-                changed[index][key] = "different"
-                with self.subTest(name=changed[index]["name"], key=key):
-                    with self.assertRaisesRegex(ValueError, f'shared native {changed[index]["name"]}'):
-                        pins.native_tracing_override(self.lock, changed)
-
-
 class RtcPatchAnnotationTests(unittest.TestCase):
-    def test_behavior_patch_is_preserved_with_or_without_visibility_changes(self):
-        for has_visibility, expected in [
-            (True, ["str0m-rtc-visibility.patch", "str0m-rtc-protect-into.patch"]),
-            (False, ["str0m-rtc-protect-into.patch"]),
-        ]:
-            with self.subTest(has_visibility=has_visibility):
-                annotation = pins.rtc_patch_annotation("9.8.7", has_visibility)
-                self.assertEqual(
-                    annotation,
-                    'crate.annotation(crate = "str0m", version = "=9.8.7", patches = ['
-                    + ", ".join(f'"//tools:patches/{name}"' for name in expected)
-                    + '], patch_args = ["-p1"], repositories = ["str0m_rtc"])\n',
-                )
+    def test_no_annotation_without_visibility_changes(self):
+        self.assertEqual(pins.rtc_patch_annotation("9.8.7", False), "")
+        self.assertEqual(
+            pins.rtc_patch_annotation("9.8.7", True),
+            'crate.annotation(crate = "str0m", version = "=9.8.7", '
+            'patches = ["//tools:patches/str0m-rtc-visibility.patch"], patch_args = ["-p1"], '
+            'repositories = ["crates"])\n',
+        )
 
 
 class RtcVisibilityTests(unittest.TestCase):
@@ -161,10 +123,10 @@ impl Sdp {
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        self.spec = {"git": "https://example.test/str0m.git", "rev": "abc123"}
-        self.source_id = "git+https://example.test/str0m.git?rev=abc123#abc123"
+        self.spec = {"git": "https://github.com/algesten/str0m.git", "rev": "abc123"}
+        self.source_id = "git+https://github.com/algesten/str0m.git?rev=abc123#abc123"
         self.lock = [{"name": name, "version": version, "source": self.source_id}
-                     for name, version in [("str0m", "9.8.7"), ("is", "1.2.3")]]
+                     for name, version in [("str0m", "9.8.7"), ("is", "1.2.3"), ("str0m-proto", "1.2.0")]]
         self.metadata = {"packages": [self.lock[0] | {"manifest_path": str(self.source / "Cargo.toml")} ]}
 
     def apply_patch(self, patch):
@@ -239,7 +201,7 @@ impl Sdp {
                 path.write_bytes(original)
 
     def test_resolved_identity_selects_source_and_removes_empty_patch(self):
-        deps = {name: self.spec for name in ("str0m", "is")}
+        deps = {p["name"]: self.spec for p in self.lock}
         decoy = self.lock[0] | {"source": "git+https://example.test/other#abc123", "manifest_path": "/not/the/rtc/source"}
         self.metadata["packages"].insert(0, decoy)
         selected, changed = pins.rtc_visibility(self.root, self.lock, deps, self.metadata)
@@ -254,25 +216,19 @@ impl Sdp {
         self.assertFalse(changed)
         self.assertFalse(output.exists())
 
-    def test_revision_and_branch_identities_and_resolution_failures(self):
-        self.assertEqual(pins.locked_package(self.lock, "str0m", self.spec), self.lock[0])
-        branch = {"git": self.spec["git"], "branch": "feat/native"}
-        package = self.lock[0] | {"source": f'git+{branch["git"]}?branch=feat%2Fnative#abc123'}
-        self.assertEqual(pins.locked_package(self.lock + [package], "str0m", branch), package)
-        for lock in ([], self.lock + [self.lock[0]]):
-            with self.assertRaisesRegex(ValueError, "expected one locked str0m"):
-                pins.locked_package(lock, "str0m", self.spec)
-        deps = {name: self.spec for name in ("str0m", "is")}
+    def test_one_matching_upstream_identity_per_package(self):
+        deps = {p["name"]: self.spec for p in self.lock}
         for packages in ([], self.metadata["packages"] * 2):
             with self.assertRaisesRegex(ValueError, "expected one resolved RTC str0m manifest"):
                 pins.rtc_visibility(self.root, self.lock, deps, {"packages": packages})
-        forged = [p | {"source": p["source"].replace("#abc123", "#different")} for p in self.lock]
-        with self.assertRaisesRegex(ValueError, "lock commit"):
-            pins.rtc_visibility(self.root, forged, deps, self.metadata)
-        other = {"git": self.spec["git"], "rev": "different"}
-        with self.assertRaisesRegex(ValueError, "must resolve from the same Git source"):
-            pins.rtc_visibility(self.root, [self.lock[0], self.lock[1] | {"source": self.source_id.replace("abc123", "different")}],
-                                deps | {"is": other}, self.metadata)
+        for package in self.lock:
+            rest = [p for p in self.lock if p != package]
+            for lock in (rest, self.lock + [package]):
+                with self.assertRaisesRegex(ValueError, "expected one locked"):
+                    pins.rtc_visibility(self.root, lock, deps, self.metadata)
+            for source in (self.source_id.replace("#abc123", "#different"), self.source_id.replace("algesten", "fork")):
+                with self.assertRaisesRegex(ValueError, "must resolve from the same Git source"):
+                    pins.rtc_visibility(self.root, rest + [package | {"source": source}], deps, self.metadata)
 
 
 DEPENDENCY_TABLES = {"dependencies", "dev-dependencies", "build-dependencies"}

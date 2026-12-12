@@ -20,8 +20,8 @@ SOURCES = {
 }
 ASSERTIONS = {
     "srtcp_write": (
-        "SRTCP refuses at or above terminal without calling the writer",
-        "SRTCP increments once on successful write only",
+        "SRTCP refuses at or above terminal without taking the buffer",
+        "SRTCP increments once on successful reservation only",
     ),
     "wan_window": (
         "WAN requires the aligned original-index half and preserves the full index",
@@ -36,7 +36,7 @@ ASSERTIONS = {
 COVERS = {
     "srtcp_write": (
         "SRTCP last permitted success requested", "SRTCP terminal success requested",
-        "SRTCP above-terminal success requested", "SRTCP permitted writer refusal requested",
+        "SRTCP above-terminal success requested", "SRTCP unfunded reservation requested",
     ),
     "wan_window": (
         "WAN last original index requested", "WAN lower unused half requested",
@@ -54,8 +54,8 @@ CONTROLS = (
     ("allow-terminal", "srtcp_write", 0, "counter", "*packets >= MAX_SRTCP_PACKETS",
      "*packets > MAX_SRTCP_PACKETS"),
     ("count-refusal", "srtcp_write", 1, "counter",
-     "    let written = writer()?;\n    *packets = next;",
-     "    *packets = next;\n    let written = writer()?;"),
+     "    let buffer = take()?;\n    *packets = next;",
+     "    *packets = next;\n    let buffer = take()?;"),
     ("ignore-window-half", "wan_window", 0, "index", "position & !POSITION_MASK == start",
      "position & !0xffff == start & !0xffff"),
     ("do-not-spend", "wan_distinct", 0, "index", "*self.word |= self.mask;", ""),

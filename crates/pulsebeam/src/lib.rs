@@ -60,6 +60,10 @@ mod stock_rtc;
 #[cfg(test)]
 #[ctor::ctor(unsafe)]
 fn init() {
+    assert!(
+        pulsebeam_rtc::init_ice_entropy(),
+        "install entropy before test peers"
+    );
     let subscriber = tracing_subscriber::fmt().with_test_writer();
     #[cfg(feature = "transport-conformance")]
     let subscriber =

@@ -3,6 +3,7 @@
 
 mod dtls;
 mod ice;
+pub use ice::init_ice_entropy;
 mod output;
 mod pending_dtls;
 mod srtp;
@@ -429,7 +430,7 @@ impl Transport {
             config.ice_controlling,
             config.max_candidate_pairs,
             config.ice_tie_breaker,
-        );
+        )?;
         let mut transport = Self {
             selected: None,
             next_path_epoch: PathEpoch(0),

@@ -85,26 +85,21 @@ unmodified. After a pin change, run both configurations and the affected
 consumer proofs. See the native owner's
 [support and verification scope](../agents/pulsebeam-agent-native/QUALIFICATION.md).
 
-### Update RTC's upstream str0m
+### Update upstream str0m
 
-1. Change `str0m` and `is` in `crates/pulsebeam-rtc/Cargo.toml` to the same
-   upstream Git revision and refresh the root `Cargo.lock` through Cargo dependency
-   maintenance. Preserve RTC's feature selection.
-2. Run the pin-refresh and module-lock commands above. Pin refresh selects the
-   locked RTC package from Cargo metadata and derives the visibility patch from
-   its resolved source without modifying Cargo's checkout. Review the generated
-   patch, RTC universe manifest/lock, annotations and module lock.
-3. Run the affected [verification gates](../docs/build.md#testing-contract) and
-   refresh [editor assets](../docs/ide.md#setup-and-refresh).
+1. Pin `str0m`, `is` and `str0m-proto` to the same upstream Git revision in
+   the root `Cargo.toml`. Keep defaults off, AWS-LC on for str0m and SHA-1
+   on for ICE. Refresh the root `Cargo.lock` through Cargo.
+2. Run the pin-refresh and module-lock commands above. The generator locates
+   the locked checkout through Cargo metadata without changing its contents.
+   Review the generated visibility diff, the `crates` annotation and both locks.
+3. Check the configured RTC, transport and peer targets for a single copy
+   of each package and no str0m `fastrand` feature. Run the affected
+   [verification gates](../docs/build.md#testing-contract) and refresh
+   [editor assets](../docs/ide.md#setup-and-refresh).
 
-Bazel applies the declared patches only to RTC's str0m universe. Normal builds,
-checks and rules_rust IDE discovery consume that patched source without
-regenerating it. No fork-publishing script, sibling checkout, GitHub write access,
-manual visibility-patch rebase or separate visibility-generation command is required.
-The workspace `feat/bwe-6` str0m fork and its `str0m_native` universe remain
-for other consumers; the universe name does not imply native-agent execution.
-The native agent's normal and simulation-feature libraries use libwebrtc, not
-that fork.
+The engine and test peers use the same Bazel dependencies and tracing
+dispatcher. Native SDK media uses libwebrtc.
 
 Only `negotiation` (SDP), `receive_feedback` (TWCC) and the transport SRTP
 adapter need private declarations. `STR0M_DECLARATIONS` in
@@ -121,14 +116,9 @@ fix a compilation failure. Run `./bazel test //tools:rust_pins_contract` and
 the RTC and transport tests. Standalone Cargo compilation does not apply
 Bazel's visibility changes.
 
-The separately maintained `patches/str0m-rtc-protect-into.patch` adds checked
-packet-storage layouts and caller-output SRTP/SRTCP protection. Existing allocating
-methods delegate to the same implementation. Insufficient output leaves bytes and
-the SRTCP index unchanged; after validation, the index is reserved before encryption
-so a provider panic cannot expose ciphertext and permit nonce reuse. RTC uses the
-caller-owned path to reserve packet capacity before protection. The TCP writer
-owns the length prefix separately. Review this behavior patch when updating
-the upstream revision.
+When all selected declarations are public, generation removes the patch
+and its annotation. Any new upstream modification requires explicit human
+approval before implementation.
 
 ## Adopted upstream integrations
 

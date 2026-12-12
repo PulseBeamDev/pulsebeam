@@ -28,7 +28,7 @@ pub enum SrtpError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ProtectionLayout {
     pub(super) wire_bytes: usize,
-    pub(super) initialized_bytes: usize,
+    pub(super) capacity_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,18 +48,29 @@ impl Protection {
             .and_then(|bytes| bytes.checked_add(tag))
             .ok_or(SrtpError::OutputTooLarge)?;
         // AES-CTR needs a partial block of scratch beyond the plaintext.
-        let initialized_bytes = match self {
+        let capacity_bytes = match self {
             Self::AesCm => plaintext.checked_add(15).ok_or(SrtpError::OutputTooLarge)?,
             Self::Gcm => wire_bytes,
         };
         Ok(ProtectionLayout {
             wire_bytes,
-            initialized_bytes,
+            capacity_bytes,
         })
     }
 }
 
 impl ProtectionLayout {
+    fn take(self, buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+        (buffer.capacity() >= self.capacity_bytes).then(|| std::mem::take(buffer))
+    }
+
+    fn checked(self, sealed: Vec<u8>) -> Result<Vec<u8>, SrtpError> {
+        if sealed.len() != self.wire_bytes {
+            return Err(SrtpError::Crypto);
+        }
+        Ok(sealed)
+    }
+
     pub(super) fn check_limit(self, limit: Option<usize>) -> Result<Self, SrtpError> {
         if limit.is_some_and(|limit| self.wire_bytes > limit) {
             return Err(SrtpError::OutputTooLarge);
@@ -337,22 +348,8 @@ impl SrtpLayer {
     pub(super) fn reserve_output(&mut self, layout: ProtectionLayout) -> Result<(), SrtpError> {
         self.output.clear();
         self.output
-            .try_reserve_exact(layout.initialized_bytes)
-            .map_err(|_| SrtpError::OutputFull)?;
-        self.output.resize(layout.initialized_bytes, 0);
-        Ok(())
-    }
-
-    fn finish_output(
-        &mut self,
-        written: usize,
-        layout: ProtectionLayout,
-    ) -> Result<Vec<u8>, SrtpError> {
-        if written != layout.wire_bytes || written > self.output.len() {
-            return Err(SrtpError::Crypto);
-        }
-        self.output.truncate(written);
-        Ok(std::mem::take(&mut self.output))
+            .try_reserve_exact(layout.capacity_bytes)
+            .map_err(|_| SrtpError::OutputFull)
     }
 
     pub(super) fn reclaim(&mut self, mut sealed: Vec<u8>) {
@@ -369,11 +366,8 @@ impl SrtpLayer {
         }
         let layout = self.rtp_layout(packet.len())?;
         let header = to_str0m_header_facts(&parsed);
-        let written = self
-            .tx
-            .protect_rtp_into(packet, &header, index, &mut self.output)
-            .ok_or(SrtpError::OutputFull)?;
-        self.finish_output(written, layout)
+        let output = layout.take(&mut self.output).ok_or(SrtpError::OutputFull)?;
+        layout.checked(self.tx.protect_rtp(packet, &header, index, output))
     }
 
     #[cfg(test)]
@@ -386,13 +380,11 @@ impl SrtpLayer {
             return Err(SrtpError::InvalidPacket);
         }
         let layout = self.rtcp_layout(packet.len())?;
-        // str0m wraps its counter internally. Count every completed seal,
-        // even if the provider returned an unexpected length.
-        let written = srtcp_tx::write(&mut self.tx_rtcp_packets, || {
-            self.tx.protect_rtcp_into(packet, &mut self.output)
-        })
-        .ok_or(SrtpError::OutputFull)?;
-        self.finish_output(written, layout)
+        // Commit the index when releasing storage to the cipher, before
+        // str0m can advance its wrapping counter.
+        let output = srtcp_tx::reserve(&mut self.tx_rtcp_packets, || layout.take(&mut self.output))
+            .ok_or(SrtpError::OutputFull)?;
+        layout.checked(self.tx.protect_rtcp(packet, output))
     }
 
     #[cfg(test)]
@@ -612,7 +604,7 @@ mod tests {
                 sender.protect_rtp(&rtp, 1, Some(layout.wire_bytes.checked_sub(1).unwrap())),
                 Err(SrtpError::OutputTooLarge)
             );
-            sender.output = vec![0xa5; layout.initialized_bytes.checked_sub(1).unwrap()];
+            sender.output = vec![0xa5; layout.capacity_bytes.checked_sub(1).unwrap()];
             assert_eq!(sender.seal_rtp(&rtp, 1), Err(SrtpError::OutputFull));
             assert!(sender.output.iter().all(|byte| *byte == 0xa5));
             sender.reserve_output(layout).unwrap();
@@ -620,10 +612,10 @@ mod tests {
             let protected = sender.seal_rtp(&rtp, 1).unwrap();
             assert_eq!(protected.as_ptr(), pointer);
             assert_eq!(protected.len(), layout.wire_bytes);
-            assert!(protected.capacity() >= layout.initialized_bytes);
+            assert!(protected.capacity() >= layout.capacity_bytes);
             if profile == SrtpProfile::AES128_CM_SHA1_80 {
                 assert_eq!(
-                    layout.initialized_bytes.checked_sub(layout.wire_bytes),
+                    layout.capacity_bytes.checked_sub(layout.wire_bytes),
                     Some(5)
                 );
             }
@@ -768,17 +760,17 @@ mod tests {
             Err(SrtpError::OutputTooLarge)
         );
         assert_eq!(sender.tx_rtcp_packets, counter);
-        sender.output = vec![0xa5; layout.initialized_bytes.checked_sub(1).unwrap()];
+        sender.output = vec![0xa5; layout.capacity_bytes.checked_sub(1).unwrap()];
         assert_eq!(sender.seal_rtcp(&rtcp), Err(SrtpError::OutputFull));
         assert!(sender.output.iter().all(|byte| *byte == 0xa5));
         assert_eq!(sender.tx_rtcp_packets, counter);
         let first = sender.protect_rtcp(&rtcp, Some(layout.wire_bytes)).unwrap();
         assert_eq!(sender.tx_rtcp_packets, counter.checked_add(1).unwrap());
         assert_eq!(first.len(), layout.wire_bytes);
-        assert!(first.capacity() >= layout.initialized_bytes);
+        assert!(first.capacity() >= layout.capacity_bytes);
         if profile == SrtpProfile::AES128_CM_SHA1_80 {
             assert_eq!(
-                layout.initialized_bytes.checked_sub(layout.wire_bytes),
+                layout.capacity_bytes.checked_sub(layout.wire_bytes),
                 Some(1)
             );
         }

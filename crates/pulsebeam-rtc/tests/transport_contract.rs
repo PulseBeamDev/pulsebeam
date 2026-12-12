@@ -16,6 +16,7 @@ const UFRAG: &str = "0123456789ABCDEF";
 const PASSWORD: &str = "0123456789ABCDEFGHIJKLMN";
 
 fn request(username: &str, password: Option<&[u8]>) -> Bytes {
+    assert!(pulsebeam_rtc::init_ice_entropy());
     request_with_nomination(username, password, false)
 }
 

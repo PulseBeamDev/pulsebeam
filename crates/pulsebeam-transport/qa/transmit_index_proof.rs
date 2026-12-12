@@ -14,7 +14,7 @@ fn srtcp_write() {
     let value: Option<usize> = kani::any();
     let mut count = before;
     let mut called = false;
-    let result = srtcp_tx::write(&mut count, || {
+    let result = srtcp_tx::reserve(&mut count, || {
         called = true;
         value
     });
@@ -35,11 +35,11 @@ fn srtcp_write() {
     );
     kani::cover!(
         permitted && value.is_none(),
-        "SRTCP permitted writer refusal requested"
+        "SRTCP unfunded reservation requested"
     );
     assert!(
         called == permitted && result == if permitted { value } else { None },
-        "SRTCP refuses at or above terminal without calling the writer"
+        "SRTCP refuses at or above terminal without taking the buffer"
     );
     let committed = result.is_some();
     let expected_count = if committed {
@@ -49,7 +49,7 @@ fn srtcp_write() {
     };
     assert!(
         count == expected_count && (!committed || count > before),
-        "SRTCP increments once on successful write only"
+        "SRTCP increments once on successful reservation only"
     );
 }
 
