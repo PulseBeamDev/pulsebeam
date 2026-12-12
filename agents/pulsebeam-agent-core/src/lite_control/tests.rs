@@ -462,7 +462,10 @@ fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
     assert!(!view.stale);
     assert!(view.collecting.is_none());
     assert_eq!(view.completed.unwrap().records, [presence("writer"), track]);
-    assert_eq!(control.next_deadline(), Some(at(15_152)));
+    assert_eq!(control.next_deadline(), Some(at(2_152)));
+    let refresh = catalog_request(&offer(&mut control, 2_152));
+    assert_ne!(refresh.query, first.query);
+    assert!(refresh.cursor.is_empty());
 }
 
 #[test]
