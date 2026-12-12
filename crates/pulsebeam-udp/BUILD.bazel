@@ -1,4 +1,4 @@
-load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_binary", "rust_clippy_test", "rustfmt_test")
 
@@ -65,8 +65,16 @@ rust_test(
 )
 rust_test(
     name = "simulation_tests",
-    crate = ":pulsebeam-udp-sim",
-    crate_features = ["sim"],
+    crate_root = "src/lib.rs",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["README.md"],
+    edition = crate_edition(),
+    rustc_env_files = [":cargo_env"],
+    crate_features = ["sim", "sim-net"],
+    deps = crate_deps(["tokio"]) + ["//crates/pulsebeam-sim-net"] + select({
+        "@platforms//os:linux": crate_deps(["nix"]),
+        "//conditions:default": [],
+    }),
     lint_config = ":lints",
 )
 rust_test(

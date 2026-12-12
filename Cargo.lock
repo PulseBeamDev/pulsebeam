@@ -4412,6 +4412,7 @@ name = "pulsebeam-udp"
 version = "0.3.2"
 dependencies = [
  "nix 0.31.3",
+ "pulsebeam-sim-net",
  "socket2",
  "tokio",
  "turmoil",

@@ -3,7 +3,14 @@
 //! An adapter accepts a whole entry atomically. Loss/delay/duplication after
 //! that boundary is network behavior, not a failed local submission.
 use super::*;
-use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc};
+use std::{future::Future, pin::Pin};
+
+#[cfg(feature = "sim-net")]
+mod interfaces;
+#[cfg(feature = "sim-net")]
+pub use interfaces::Interfaces;
+#[cfg(not(feature = "sim-net"))]
+mod legacy;
 
 pub type Readiness<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + 'a>>;
 
@@ -28,13 +35,8 @@ pub trait Io {
     fn writable(&self) -> Readiness<'_>;
     fn receive(&mut self, payload: &mut [u8]) -> io::Result<Metadata>;
     fn submit(&mut self, entry: &SendDatagram<'_>) -> io::Result<()>;
-    fn submit_from(&mut self, entry: &SendDatagram<'_>, source: IpAddr) -> io::Result<()> {
-        // Turmoil chooses the host IP on a wildcard socket.
-        if self.local_addr().ip().is_unspecified() && source == turmoil::current_ip() {
-            self.submit(entry)
-        } else {
-            Err(io::ErrorKind::Unsupported.into())
-        }
+    fn submit_from(&mut self, _: &SendDatagram<'_>, _: IpAddr) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -76,35 +78,11 @@ pub(crate) async fn bind(options: &BindOptions) -> io::Result<Bound> {
             "install a host simulated batch/reuseport I/O adapter",
         ));
     }
-    let requested = options.local_addr;
-    // Turmoil names the one external interface by its wildcard address.
-    let external = requested.ip() == turmoil::current_ip() && !requested.ip().is_loopback();
-    let interface = if external {
-        let ip = match requested.ip() {
-            std::net::IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
-            std::net::IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
-        };
-        SocketAddr::new(ip, requested.port())
-    } else {
-        requested
-    };
-    let socket = turmoil::net::UdpSocket::bind(interface).await?;
-    let mut local_addr = socket.local_addr()?;
-    if external {
-        local_addr.set_ip(requested.ip());
-    }
-    if local_addr.ip().is_unspecified() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "wildcard simulation requires destination-aware host I/O",
-        ));
-    }
+    #[cfg(not(feature = "sim-net"))]
+    return legacy::open(options.local_addr).await;
+    #[cfg(feature = "sim-net")]
     Ok(Bound {
-        io: Box::new(Turmoil {
-            socket: Rc::new(socket),
-            local_addr,
-            readiness: RefCell::new(None),
-        }),
+        io: Box::new(Interfaces::bind(options.local_addr).await?),
     })
 }
 
@@ -148,7 +126,8 @@ impl Socket {
             match self.io.receive(bytes) {
                 Ok(meta) => {
                     received = true;
-                    if meta.len > bytes.len() {
+                    // Scalar slots have one spare byte: the shim reports bytes copied.
+                    if meta.len > bytes.len() || (!self.caps.gro && meta.len > max_datagram) {
                         counters.truncated_drops = counters.truncated_drops.saturating_add(1);
                     } else if meta.destination.ip().is_unspecified()
                         || meta.stride == 0
@@ -201,54 +180,5 @@ impl Socket {
             self.io.submit(entry)?;
             Ok(1)
         })
-    }
-}
-
-struct Turmoil {
-    socket: Rc<turmoil::net::UdpSocket>,
-    local_addr: SocketAddr,
-    readiness: RefCell<Option<Readiness<'static>>>,
-}
-impl Io for Turmoil {
-    fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            max_batch_messages: 1,
-            gro: false,
-            max_gso_segments: 1,
-        }
-    }
-    fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut readiness = self.readiness.borrow_mut();
-        let wait = readiness.get_or_insert_with(|| {
-            let socket = self.socket.clone();
-            Box::pin(async move { socket.readable().await })
-        });
-        let result = wait.as_mut().poll(cx);
-        if result.is_ready() {
-            *readiness = None;
-        }
-        result
-    }
-    fn writable(&self) -> Readiness<'_> {
-        Box::pin(self.socket.writable())
-    }
-    fn receive(&mut self, payload: &mut [u8]) -> io::Result<Metadata> {
-        let (len, source) = self.socket.try_recv_from(payload)?;
-        Ok(Metadata {
-            source,
-            destination: self.local_addr,
-            len,
-            stride: len.max(1),
-            received_at: ReceiveTime::now(),
-            ecn: None,
-        })
-    }
-    fn submit(&mut self, entry: &SendDatagram<'_>) -> io::Result<()> {
-        self.socket
-            .try_send_to(entry.payload, entry.destination)
-            .map(|_| ())
     }
 }

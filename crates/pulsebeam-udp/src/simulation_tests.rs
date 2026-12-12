@@ -2,6 +2,78 @@ use super::*;
 use simulation::{Io, Metadata, Readiness};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
+#[cfg(feature = "sim-net")]
+#[test]
+fn wildcard_reserves_both_destinations_and_drains_fairly() -> pulsebeam_sim_net::Result {
+    use pulsebeam_sim_net::{Config, Driver};
+    for (host, peer, any, local) in [
+        ("192.0.2.1", "192.0.2.2", "0.0.0.0", "127.0.0.1"),
+        ("2001:db8::1", "2001:db8::2", "::", "::1"),
+    ] {
+        let (host, peer, any, local) = (host.parse()?, peer.parse()?, any.parse()?, local.parse()?);
+        let mut driver = Driver::new(Config::default(), [(host, None), (peer, None)])?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        driver.start(host, async move {
+            let at = |ip, port| BindOptions::new(SocketAddr::new(ip, port));
+            let held = bind(at(local, 9000)).await?;
+            assert!(matches!(bind(at(any, 9000)).await, Err(err) if err.kind() == io::ErrorKind::AddrInUse));
+            drop(bind(at(host, 9000)).await?);
+            drop(held);
+
+            let mut options = at(any, 0);
+            options.max_datagram_bytes = 4;
+            let mut socket = bind(options).await?.activate()?;
+            let port = socket.local_addr().port();
+            assert_ne!(port, 0);
+            assert_eq!(socket.local_addr().ip(), any);
+            tx.send(port).map_err(|_| "peer closed")?;
+            let loopback = SocketAddr::new(local, port);
+            for _ in 0..2 {
+                assert_eq!(socket.try_send_one(loopback, b"loop", Some(local), false).accepted, 1);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+            let remote = SocketAddr::new(peer, 9001);
+            for (destination, source, payload) in [
+                (host, remote, b"full"), (local, loopback, b"loop"),
+                (host, remote, b"more"), (local, loopback, b"loop"),
+            ] {
+                socket.readable().await?;
+                let batch = socket.try_recv_batch()?;
+                let packet = batch.iter().next().ok_or("missing datagram")?;
+                assert_eq!(packet.destination, SocketAddr::new(destination, port));
+                assert_eq!(packet.source, source);
+                assert_eq!(packet.payload, payload);
+            }
+            socket.readable().await?;
+            assert_eq!(socket.try_recv_batch()?.iter().count(), 0);
+            assert_eq!(socket.counters().truncated_drops, 1);
+            assert_eq!(socket.counters().received_datagrams, 4);
+            assert_eq!(socket.try_send_one(remote, b"back", Some(host), false).accepted, 1);
+            Ok(())
+        })?;
+        driver.start(peer, async move {
+            let mut socket = bind(BindOptions::new(SocketAddr::new(peer, 9001)))
+                .await?
+                .activate()?;
+            let external = SocketAddr::new(host, rx.await?);
+            for payload in [&b"full"[..], b"more", b"too large"] {
+                assert_eq!(
+                    socket.try_send_one(external, payload, None, false).accepted,
+                    1
+                );
+            }
+            socket.readable().await?;
+            let batch = socket.try_recv_batch()?;
+            let reply = batch.iter().next().ok_or("missing reply")?;
+            assert_eq!(reply.source, external);
+            assert_eq!(reply.payload, b"back");
+            Ok(())
+        })?;
+        driver.run()?;
+    }
+    Ok(())
+}
+
 struct Device {
     received: VecDeque<(Vec<u8>, Metadata)>,
     accepted: Rc<RefCell<Vec<Vec<u8>>>>,

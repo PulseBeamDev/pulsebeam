@@ -67,11 +67,16 @@ must have its I/O driver enabled. The same FD, socket options, queued datagrams,
 capabilities, and counters survive the move. Only bound and detached Linux sockets
 expose their FD.
 
-With `sim`, the same concrete API uses virtual time. A simple specifically bound
-Turmoil socket works directly; a host needing reuseport, steering, GSO/GRO, or
-network effects supplies `simulation::Io`. This bounded device adapter must accept
-an entire entry atomically, before network loss/delay/reordering. The SFU's adapter
-and classifier live in `pulsebeam-runtime`, not in this crate.
+With `sim-net`, use the same API inside a `pulsebeam_sim_net` host. Wildcard
+sockets bind the host interface and loopback on one port. Reads alternate
+between ready interfaces and report the destination of the receiving bind.
+A scalar receive slot holds one extra byte so an oversized datagram cannot
+look like an exact fit.
+
+Hosts that need reuseport, steering, GSO/GRO or network effects supply
+`simulation::Io`. This adapter accepts an entire entry atomically before
+network loss, delay or reordering. The SFU's adapter and classifier live in
+`pulsebeam-runtime`.
 
 ## Contributor proof
 
