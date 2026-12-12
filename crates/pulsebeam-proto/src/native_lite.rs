@@ -52,12 +52,18 @@ pub enum AssociationRole {
 
 /// Transport facts for one ICE/DTLS attempt, not a complete HTTPS request or
 /// response. The HTTP owner must cap the enclosing body before deserializing.
-/// The ICE password is secret; this type deliberately does not implement Debug.
-#[derive(Serialize)]
+/// Keep ICE credentials out of diagnostics, including enclosing host effects.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct UdpAssociation(Fields);
 
-#[derive(Deserialize, Serialize)]
+impl core::fmt::Debug for UdpAssociation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("UdpAssociation([REDACTED])")
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Fields {
     role: AssociationRole,

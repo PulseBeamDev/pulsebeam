@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    net::Ipv4Addr,
     num::NonZeroU64,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -33,7 +32,7 @@ use pulsebeam_runtime::{
     time::{Instant, sleep, timeout},
 };
 
-use super::{DATA, ROOM, config};
+use super::{DATA, Family, ROOM, config};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum JoinCheck {
@@ -43,6 +42,7 @@ enum JoinCheck {
 }
 
 struct Peer {
+    family: Family,
     agent: Agent,
     desired: DesiredState,
     control: LiteControl,
@@ -66,8 +66,8 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
         .build()?;
-    let mut tx = Peer::join(&http, endpoint, SOURCE, JoinCheck::ReplayPost).await?;
-    let mut rx = Peer::join(&http, endpoint, SINK, JoinCheck::Ordinary).await?;
+    let mut tx = Peer::join(&http, endpoint, SOURCE, Family::V4, JoinCheck::ReplayPost).await?;
+    let mut rx = Peer::join(&http, endpoint, SINK, Family::V6, JoinCheck::Ordinary).await?;
     let voice_source = tx
         .install("voice", AdapterConfig::MediaSender, true, |desired| {
             desired.publications.push(PublicationIntent {
@@ -253,6 +253,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         &http,
         endpoint,
         "lite-wrong-fingerprint",
+        Family::V4,
         JoinCheck::RefuseFingerprint,
     )
     .await?;
@@ -314,9 +315,11 @@ impl Peer {
         http: &reqwest::Client,
         endpoint: &str,
         name: &str,
+        family: Family,
         check: JoinCheck,
     ) -> Result<Box<Self>> {
         let mut peer = Box::new(Self {
+            family,
             agent: Agent::new_lite(config(endpoint, name)?.session)?,
             control: LiteControl::default(),
             carriers: BTreeMap::new(),
@@ -350,12 +353,14 @@ impl Peer {
         while let Some(effect) = self.agent.next_effect() {
             match effect {
                 Effect::Lite(LiteEffect::Prepare { generation }) => {
-                    let (socket, attempt, capabilities, association) = Self::prepare().await?;
-                    prepared = Some((generation, socket, attempt, capabilities.clone()));
+                    let (socket, attempt, association) =
+                        Self::prepare(generation, self.family).await?;
+                    let capabilities = Box::new(attempt.capabilities().clone());
+                    prepared = Some((socket, attempt));
                     self.event(HostEvent::Lite(LiteEvent::Prepared {
                         generation,
-                        capabilities: Box::new(capabilities),
-                        association: association.into(),
+                        capabilities,
+                        association,
                         unix_now: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
                     }))?;
                 }
@@ -418,16 +423,14 @@ impl Peer {
                 }
                 Effect::Lite(LiteEffect::ApplyBootstrap {
                     generation,
+                    connection,
                     bootstrap,
                 }) => {
-                    let (prepared_generation, socket, attempt, capabilities) = prepared
+                    let (socket, attempt) = prepared
                         .take()
                         .context("bootstrap without prepared Lite carrier")?;
-                    ensure!(prepared_generation == generation);
                     let now = Instant::now();
-                    let connection = bootstrap.connection_id.clone();
-                    let mut answer: pulsebeam_proto::native_lite::Bootstrap =
-                        (*bootstrap).try_into()?;
+                    let mut answer = *bootstrap;
                     if check == JoinCheck::RefuseFingerprint {
                         use pulsebeam_proto::native_lite::{AssociationRole, UdpAssociation};
                         let (ufrag, password, mut fingerprint, candidates) =
@@ -442,15 +445,13 @@ impl Peer {
                             candidates,
                         )?;
                     }
-                    let session = Box::new(attempt.establish(answer, &capabilities, now.into())?);
+                    let session =
+                        Box::new(attempt.establish(generation.get(), answer, now.into())?);
                     let mut carrier = Carrier {
                         socket,
                         connection: connection.clone(),
                         grant: None,
-                        bindings: Bindings::new(
-                            NonZeroU64::new(generation.get()).context("zero generation")?,
-                            session,
-                        ),
+                        bindings: Bindings::new(session),
                     };
                     let rejected = timeout(Duration::from_secs(4), async {
                         loop {
@@ -550,32 +551,26 @@ impl Peer {
         Ok(())
     }
 
-    async fn prepare() -> Result<(
+    async fn prepare(
+        generation: Generation,
+        family: Family,
+    ) -> Result<(
         pulsebeam_udp::UdpSocket,
         ClientAttempt,
-        DirectionalCapabilities,
         pulsebeam_proto::native_lite::UdpAssociation,
     )> {
         #[cfg(target_os = "linux")]
-        let (socket, candidates) = udp::bind_candidates(vec![
-            Ipv4Addr::LOCALHOST.into(),
-            std::net::Ipv6Addr::LOCALHOST.into(),
-        ])
-        .await?;
+        let (socket, candidates) = udp::bind_candidates(vec![family.address(0).ip()]).await?;
         #[cfg(not(target_os = "linux"))]
         let (socket, candidates) = {
-            let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-                (Ipv4Addr::LOCALHOST, 0).into(),
-            ))
-            .await?
-            .activate()?;
+            let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(family.address(0)))
+                .await?
+                .activate()?;
             let candidates = vec![socket.local_addr()];
             (socket, candidates)
         };
         let mut seed = [0; 32];
         pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
-        let (attempt, association) =
-            ClientAttempt::prepare(candidates, Default::default(), ConnectionEntropy::new(seed))?;
         let mut rtp = crate::control::rtp::capabilities();
         rtp.codecs.retain(|codec| {
             codec
@@ -601,7 +596,14 @@ impl Peer {
             client_to_edge: directional.clone(),
             edge_to_client: directional,
         };
-        Ok((socket, attempt, capabilities, association))
+        let (attempt, association) = ClientAttempt::prepare(
+            generation.get(),
+            capabilities,
+            candidates,
+            Default::default(),
+            ConnectionEntropy::new(seed),
+        )?;
+        Ok((socket, attempt, association))
     }
 
     fn command(&mut self, command: AgentCommand) -> Result<()> {

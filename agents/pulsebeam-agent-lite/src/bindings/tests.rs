@@ -52,6 +52,11 @@ fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
         feedback: capability.byte_record.as_ref().unwrap().feedback.clone(),
     };
     let (attempt, _) = crate::ClientAttempt::prepare(
+        GEN,
+        DirectionalCapabilities {
+            client_to_edge: capability.clone(),
+            edge_to_client: capability.clone(),
+        },
         vec!["192.0.2.1:50000".parse().unwrap()],
         Default::default(),
         ConnectionEntropy::new([1; 32]),
@@ -59,6 +64,7 @@ fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
     .unwrap();
     let session = attempt
         .establish(
+            GEN,
             Bootstrap {
                 room_id: "room".into(),
                 participant_id: "alice".into(),
@@ -84,10 +90,6 @@ fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
                 ])
                 .unwrap(),
             },
-            &DirectionalCapabilities {
-                client_to_edge: capability.clone(),
-                edge_to_client: capability,
-            },
             at,
         )
         .unwrap();
@@ -112,11 +114,7 @@ fn setup(at: Instant) -> (Bindings, Agent, LiteControl) {
             NOW,
         )
         .unwrap();
-    (
-        Bindings::new(NonZeroU64::new(GEN).unwrap(), Box::new(session)),
-        agent,
-        control,
-    )
+    (Bindings::new(Box::new(session)), agent, control)
 }
 
 #[test]

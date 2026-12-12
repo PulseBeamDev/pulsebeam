@@ -45,7 +45,7 @@ impl Create {
 /// Body of the successful create response. `Location` stays an HTTP header.
 /// The edge supplies these identities from the joined connection, not the
 /// requested values. The caller validates against its attempt before use.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bootstrap {
     pub room_id: String,

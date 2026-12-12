@@ -6,8 +6,7 @@ use std::{
 };
 
 use agent_core::{
-    ConnectionId, FailureClass, Generation, LiteAssociation, LiteBootstrap, LiteEffect, LiteEvent,
-    TopicMode,
+    ConnectionId, FailureClass, Generation, LiteEffect, LiteEvent, TopicMode,
     lite_control::{BindingChange, CatalogDisclosure, LiteControl, SuccessorProof, Update},
 };
 use pulsebeam_agent_lite::{
@@ -18,8 +17,8 @@ use pulsebeam_agent_lite::{
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
     native_lite::{
-        ByteRecordCapability, CCFB, Direction, DirectionCapabilities, DirectionalCapabilities,
-        ExtensionForm,
+        Bootstrap, ByteRecordCapability, CCFB, Direction, DirectionCapabilities,
+        DirectionalCapabilities, ExtensionForm, UdpAssociation,
     },
     state::{
         ControlResult, ResourceRefusal, RtcpMode, RtpCapabilities,
@@ -137,10 +136,9 @@ where
 struct Prepared {
     socket: UdpSocket,
     attempt: ClientAttempt,
-    capabilities: DirectionalCapabilities,
 }
 
-type Preparation = Pin<Box<dyn Future<Output = Result<(Prepared, LiteAssociation), Error>> + Send>>;
+type Preparation = Pin<Box<dyn Future<Output = Result<(Prepared, UdpAssociation), Error>> + Send>>;
 
 pub(super) struct Executor {
     entropy: Rng,
@@ -192,7 +190,7 @@ impl Executor {
             self.preparing = None;
             return Some(match result {
                 Ok((prepared, association)) => {
-                    let capabilities = Box::new(prepared.capabilities.clone());
+                    let capabilities = Box::new(prepared.attempt.capabilities().clone());
                     self.prepared = Some((generation, prepared));
                     LiteEvent::Prepared {
                         generation,
@@ -243,11 +241,14 @@ impl Executor {
                 }
                 let mut seed = [0; 32];
                 self.entropy.fill_bytes(&mut seed);
-                self.preparing =
-                    Some((generation, Box::pin(prepare(ConnectionEntropy::new(seed)))));
+                self.preparing = Some((
+                    generation,
+                    Box::pin(prepare(generation, ConnectionEntropy::new(seed))),
+                ));
             }
             LiteEffect::ApplyBootstrap {
                 generation,
+                connection,
                 bootstrap,
             } => {
                 if self
@@ -256,7 +257,7 @@ impl Executor {
                     .is_some_and(|(key, _)| *key == generation)
                     && let Some((_, prepared)) = self.prepared.take()
                 {
-                    match prepared.apply(generation, *bootstrap) {
+                    match prepared.apply(generation, connection, *bootstrap) {
                         Ok(carrier) => self.carrier = Some(carrier),
                         Err(error) => {
                             return Some(self.lost(generation, FailureClass::Protocol, &error));
@@ -453,10 +454,11 @@ impl Executor {
     }
 }
 
-async fn prepare(entropy: ConnectionEntropy) -> Result<(Prepared, LiteAssociation), Error> {
+async fn prepare(
+    generation: Generation,
+    entropy: ConnectionEntropy,
+) -> Result<(Prepared, UdpAssociation), Error> {
     let (socket, candidates) = udp::bind_host().await.map_err(rtc_error)?;
-    let (attempt, association) =
-        ClientAttempt::prepare(candidates, Default::default(), entropy).map_err(rtc_error)?;
     let direction = DirectionCapabilities {
         rtp: RtpCapabilities {
             header_extensions: vec![pulsebeam_rtc::MID_EXTENSION.into()],
@@ -470,17 +472,18 @@ async fn prepare(entropy: ConnectionEntropy) -> Result<(Prepared, LiteAssociatio
             rtx_supported: true,
         }),
     };
-    Ok((
-        Prepared {
-            socket,
-            attempt,
-            capabilities: DirectionalCapabilities {
-                client_to_edge: direction.clone(),
-                edge_to_client: direction,
-            },
+    let (attempt, association) = ClientAttempt::prepare(
+        generation.get(),
+        DirectionalCapabilities {
+            client_to_edge: direction.clone(),
+            edge_to_client: direction,
         },
-        association.into(),
-    ))
+        candidates,
+        Default::default(),
+        entropy,
+    )
+    .map_err(rtc_error)?;
+    Ok((Prepared { socket, attempt }, association))
 }
 
 fn rtc_error(error: impl std::fmt::Display) -> Error {
@@ -488,24 +491,22 @@ fn rtc_error(error: impl std::fmt::Display) -> Error {
 }
 
 impl Prepared {
-    fn apply(self, generation: Generation, bootstrap: LiteBootstrap) -> Result<Carrier, Error> {
-        let key =
-            NonZeroU64::new(generation.get()).ok_or_else(|| rtc_error("zero Lite generation"))?;
-        let connection = bootstrap.connection_id.clone();
+    fn apply(
+        self,
+        generation: Generation,
+        connection: ConnectionId,
+        bootstrap: Bootstrap,
+    ) -> Result<Carrier, Error> {
         let now = Instant::now();
         let session = self
             .attempt
-            .establish(
-                bootstrap.try_into().map_err(rtc_error)?,
-                &self.capabilities,
-                now.into_std(),
-            )
+            .establish(generation.get(), bootstrap, now.into_std())
             .map_err(rtc_error)?;
         Ok(Carrier {
             generation,
             connection,
             socket: self.socket,
-            bindings: Bindings::new(key, Box::new(session)),
+            bindings: Bindings::new(Box::new(session)),
             ready: false,
             deadline: Some(now),
             grant: None,

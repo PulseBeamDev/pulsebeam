@@ -1,19 +1,22 @@
-//! Native Lite's client-side UDP association and ByteRecord RTP adapter.
+//! Caller-driven Lite establishment and protected RTP.
 //!
-//! The caller owns authenticated HTTPS, sockets, entropy, and scheduling. Pass
-//! the UDP facts to the signaling owner. Use [`bindings::Bindings`] to own
-//! the exact media instances of an established session.
+//! Prepare a [`ClientAttempt`] per generation. Send its UDP facts and offered
+//! capabilities via [`lite_http::CreateAttempt`] or the shared lifecycle.
+//! The caller owns authenticated HTTPS, sockets, entropy, and scheduling.
 
 use std::{net::SocketAddr, num::NonZeroU64, time::Instant};
 
-use pulsebeam_proto::native_lite::{
+pub use pulsebeam_agent_core::{HttpRequest, HttpResponse, lite_http};
+pub use pulsebeam_proto::native_lite;
+pub use pulsebeam_rtc::{ConnectionEntropy, ConnectionLimits};
+
+use native_lite::{
     AssociationRole, Bootstrap, ControlBinding, DirectionalCapabilities, InvalidAssociationFacts,
     InvalidBootstrap, InvalidProfile, UdpAssociation,
 };
 use pulsebeam_rtc::{
-    AcceptError, ConnectionEntropy, ConnectionLimits, LocalIceCredentials, PacketFeedbackKind,
-    RtcConnection, RtpCapabilities, UdpRtpBootstrap, UdpRtpControl, UdpRtpControlStream,
-    UdpRtpParameters, UdpRtpRole,
+    AcceptError, LocalIceCredentials, PacketFeedbackKind, RtcConnection, RtpCapabilities,
+    UdpRtpBootstrap, UdpRtpControl, UdpRtpControlStream, UdpRtpParameters, UdpRtpRole,
 };
 
 pub mod bindings;
@@ -24,15 +27,24 @@ pub use profiles::NegotiatedProfiles;
 
 /// A connection with the same profile table used to admit packets and create slots.
 pub struct ClientSession {
+    generation: NonZeroU64,
     pub rtc: RtcConnection,
     pub control: UdpRtpControlStream,
     pub profiles: NegotiatedProfiles,
     pub resource_generation: NonZeroU64,
 }
 
-/// One client attempt, with fresh ICE credentials and DTLS identity. For a
-/// successor, prepare a new attempt rather than reusing these facts.
+impl ClientSession {
+    /// Host correlation identity, independent of the negotiated control SSRC pair.
+    pub fn generation(&self) -> NonZeroU64 {
+        self.generation
+    }
+}
+
+/// A fresh ICE and DTLS identity bound to one generation and capability offer.
 pub struct ClientAttempt {
+    generation: NonZeroU64,
+    offered: DirectionalCapabilities,
     bootstrap: UdpRtpBootstrap,
 }
 
@@ -41,10 +53,14 @@ impl ClientAttempt {
     /// Supply fresh cryptographic entropy for each attempt. Send the returned
     /// association facts in the authenticated HTTPS request.
     pub fn prepare(
+        generation: u64,
+        offered: DirectionalCapabilities,
         candidates: Vec<SocketAddr>,
         limits: ConnectionLimits,
         entropy: ConnectionEntropy,
     ) -> Result<(Self, UdpAssociation), BootstrapError> {
+        let generation = NonZeroU64::new(generation).ok_or(BootstrapError::Generation)?;
+        offered.validate()?;
         let bootstrap = UdpRtpBootstrap::prepare(candidates, None, limits, entropy)?;
         let local = bootstrap.parameters();
         let offer = UdpAssociation::new(
@@ -54,23 +70,38 @@ impl ClientAttempt {
             local.fingerprint,
             local.candidates.clone(),
         )?;
-        Ok((Self { bootstrap }, offer))
+        Ok((
+            Self {
+                generation,
+                offered,
+                bootstrap,
+            },
+            offer,
+        ))
+    }
+
+    pub fn capabilities(&self) -> &DirectionalCapabilities {
+        &self.offered
     }
 
     /// Consume the verified HTTPS answer and install the exact selected envelope.
     /// The caller must bind the answer's identity to the authenticated request.
     pub fn establish(
         self,
+        generation: u64,
         answer: Bootstrap,
-        offered: &DirectionalCapabilities,
         at: Instant,
     ) -> Result<ClientSession, BootstrapError> {
+        if generation != self.generation.get() {
+            return Err(BootstrapError::Generation);
+        }
+        let generation = self.generation;
         answer.validate()?;
         let resource_generation = answer
             .control
             .resource_generation()
             .ok_or(InvalidBootstrap::Control)?;
-        let profiles = NegotiatedProfiles::check(answer.profiles, offered)?;
+        let profiles = NegotiatedProfiles::check(answer.profiles, &self.offered)?;
         let (rtc, control) = self.connect(
             answer.association,
             answer.control,
@@ -78,6 +109,7 @@ impl ClientAttempt {
             at,
         )?;
         Ok(ClientSession {
+            generation,
             rtc,
             control,
             profiles,
@@ -124,6 +156,8 @@ impl ClientAttempt {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BootstrapError {
+    #[error("wrong Lite attempt generation")]
+    Generation,
     #[error(transparent)]
     Rtc(#[from] AcceptError),
     #[error(transparent)]

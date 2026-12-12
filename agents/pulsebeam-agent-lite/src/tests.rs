@@ -1,8 +1,10 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn prepare() -> (ClientAttempt, UdpAssociation) {
+fn prepare_with(offered: DirectionalCapabilities) -> (ClientAttempt, UdpAssociation) {
     ClientAttempt::prepare(
+        1,
+        offered,
         vec![
             "192.0.2.1:50000".parse().unwrap(),
             "[2001:db8::1]:50001".parse().unwrap(),
@@ -11,6 +13,18 @@ fn prepare() -> (ClientAttempt, UdpAssociation) {
         ConnectionEntropy::new([1; 32]),
     )
     .unwrap()
+}
+
+fn prepare() -> (ClientAttempt, UdpAssociation) {
+    let direction = native_lite::DirectionCapabilities {
+        rtp: Default::default(),
+        extension_forms: vec![],
+        byte_record: None,
+    };
+    prepare_with(DirectionalCapabilities {
+        client_to_edge: direction.clone(),
+        edge_to_client: direction,
+    })
 }
 
 fn attempt() -> ClientAttempt {
@@ -30,7 +44,9 @@ fn edge_facts() -> Value {
 
 #[test]
 fn transport_facts_decode_with_fixed_shape_and_bounds() {
-    let offer = serde_json::to_value(prepare().1).unwrap();
+    let (_, association) = prepare();
+    assert_eq!(format!("{association:?}"), "UdpAssociation([REDACTED])");
+    let offer = serde_json::to_value(association).unwrap();
     assert_eq!(offer["role"], "client");
     assert_eq!(
         offer["candidates"],
@@ -200,12 +216,12 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
     };
     let at = Instant::now();
     assert!(matches!(
-        attempt().establish(
+        prepare_with(offered.clone()).0.establish(
+            1,
             answer(RtpProfile {
                 direction: Direction::EdgeToClient,
                 ..profile.clone()
             }),
-            &offered,
             at
         ),
         Err(BootstrapError::Profiles(_))
@@ -217,7 +233,9 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
         .unwrap()
         .rtx_supported = false;
     assert!(matches!(
-        attempt().establish(answer(profile.clone()), &offered, at),
+        prepare_with(offered.clone())
+            .0
+            .establish(1, answer(profile.clone()), at),
         Err(BootstrapError::Profiles(_))
     ));
     offered
@@ -226,9 +244,18 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
         .as_mut()
         .unwrap()
         .rtx_supported = true;
+    assert!(matches!(
+        prepare_with(offered.clone())
+            .0
+            .establish(2, answer(profile.clone()), at),
+        Err(BootstrapError::Generation)
+    ));
     let ClientSession {
         mut rtc, profiles, ..
-    } = attempt().establish(answer(profile), &offered, at).unwrap();
+    } = prepare_with(offered)
+        .0
+        .establish(1, answer(profile), at)
+        .unwrap();
     let instance = wire::LiteRtpInstance {
         mid: "bytes".into(),
         primary: 401,

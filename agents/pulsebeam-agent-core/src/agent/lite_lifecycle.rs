@@ -70,10 +70,6 @@ impl Agent {
                 let Some(room) = attempt.room.clone() else {
                     return Ok(());
                 };
-                let Ok(association) = association.try_into() else {
-                    self.fail_attempt(Failure::protocol("invalid Lite client association"));
-                    return Ok(());
-                };
                 let create = Create {
                     room,
                     association,
@@ -249,10 +245,8 @@ impl Agent {
         self.effects
             .push_back(Effect::Lite(LiteEffect::ApplyBootstrap {
                 generation,
-                bootstrap: Box::new(crate::LiteBootstrap::from_created(
-                    created.bootstrap,
-                    connection_id,
-                )),
+                connection: connection_id,
+                bootstrap: Box::new(created.bootstrap),
             }));
         self.update_attempt_state();
         Ok(())

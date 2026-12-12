@@ -31,7 +31,7 @@ fn prepared(agent: &mut Agent, generation: Generation, ufrag: &str) {
         agent,
         LiteEvent::Prepared {
             generation,
-            association: offer.association.into(),
+            association: offer.association,
             capabilities: Box::new(offer.capabilities),
             unix_now: 10,
         },
@@ -172,6 +172,7 @@ fn exact_create_is_not_ready_and_close_waits_for_both_owners() {
     let [
         Effect::Lite(LiteEffect::ApplyBootstrap {
             generation: target,
+            connection,
             bootstrap,
         }),
     ] = emitted.as_slice()
@@ -179,10 +180,10 @@ fn exact_create_is_not_ready_and_close_waits_for_both_owners() {
         panic!("one typed bootstrap, got {emitted:?}");
     };
     assert_eq!(*target, generation);
-    assert_eq!(bootstrap.connection_id, id(1));
+    assert_eq!(*connection, id(1));
+    assert_eq!(bootstrap.connection_id, connection.as_str());
     assert_eq!(bootstrap.participant_id, SUBJECT);
-    let answer: pulsebeam_proto::native_lite::Bootstrap = (*bootstrap.clone()).try_into().unwrap();
-    assert_eq!(serde_json::to_vec(&answer).unwrap(), expected_body);
+    assert_eq!(serde_json::to_vec(bootstrap).unwrap(), expected_body);
     assert_eq!(
         agent.snapshot.connection,
         ConnectionState::WaitingForTransport

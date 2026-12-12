@@ -33,7 +33,6 @@ use crate::{ClientSession, byte_record, udp};
 
 pub struct Bindings {
     session: Box<ClientSession>,
-    generation: NonZeroU64,
     closed: bool,
     last_resource: u64,
     slots: BTreeMap<u64, Slot>,
@@ -144,10 +143,9 @@ enum Adapter {
 }
 
 impl Bindings {
-    pub fn new(generation: NonZeroU64, session: Box<ClientSession>) -> Self {
+    pub fn new(session: Box<ClientSession>) -> Self {
         Self {
             session,
-            generation,
             closed: false,
             last_resource: 0,
             slots: BTreeMap::new(),
@@ -175,7 +173,7 @@ impl Bindings {
     ) -> Result<(), Error> {
         self.check_control_ready()?;
         control.connect_shared(
-            self.generation.get(),
+            self.session.generation.get(),
             self.session.resource_generation,
             MAX_CONTROL_BYTES,
             catalog_scope,
@@ -186,7 +184,7 @@ impl Bindings {
 
     pub fn check_control_ready(&self) -> Result<(), Error> {
         const MAX_PAYLOAD: &[u8] = &[0; MAX_CONTROL_BYTES];
-        self.check_generation(self.generation.get())?;
+        self.check_generation(self.session.generation.get())?;
         self.session
             .control
             .check_payload(
@@ -198,7 +196,7 @@ impl Bindings {
     }
 
     pub(crate) fn control_deadline(&self, control: &LiteControl) -> Option<Duration> {
-        if self.closed || !control.is_connected(self.generation.get()) {
+        if self.closed || !control.is_connected(self.session.generation.get()) {
             return None;
         }
         control.next_deadline()
@@ -212,7 +210,7 @@ impl Bindings {
         at: Instant,
         elapsed: Duration,
     ) -> Result<(), Error> {
-        if self.closed || !control.is_connected(self.generation.get()) {
+        if self.closed || !control.is_connected(self.session.generation.get()) {
             return Ok(());
         }
         for _ in 0..4 {
@@ -244,7 +242,7 @@ impl Bindings {
         at: Instant,
         elapsed: Duration,
     ) -> Result<Option<Update>, Error> {
-        let generation = self.generation.get();
+        let generation = self.session.generation.get();
         if self.closed {
             return Ok(None);
         }
@@ -734,7 +732,7 @@ impl Bindings {
     }
 
     fn check_generation(&self, generation: u64) -> Result<(), Error> {
-        if self.closed || generation != self.generation.get() {
+        if self.closed || generation != self.session.generation.get() {
             return Err(Error::Generation);
         }
         Ok(())
