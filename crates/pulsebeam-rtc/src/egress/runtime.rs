@@ -19,7 +19,7 @@ pub(super) const RETIREMENT_BYTES: usize = size_of::<RetiringSender>();
 pub(super) const FIR_BYTES: usize = size_of::<(u32, u8)>();
 pub(super) const REPAIR_OWNER_BYTES: usize = size_of::<(u64, RepairRequest)>();
 pub(super) const REPAIR_INDEX_BYTES: usize = size_of::<(RepairRequest, RetainedKey)>();
-pub(super) const ISSUED_SSRC_BYTES: usize = size_of::<u32>();
+pub(super) const ISSUED_SSRC_BYTES: usize = size_of::<(u32, u64)>();
 pub(super) const MID_GROUP_BYTES: usize = size_of::<(Box<str>, BTreeSet<u64>)>();
 pub(super) const RETAINED_PACKET_BYTES: usize = size_of::<(u16, RetainedPacket)>();
 pub(super) const RETAINED_EXPIRY_BYTES: usize = size_of::<(std::time::Instant, RetainedKey)>();
@@ -48,7 +48,6 @@ pub(super) fn mid_bytes(mid: &str) -> Option<usize> {
 
 // Fund possible entries before acceptance, rather than failing lazy readiness.
 fn sender_index_bytes(sender: &Sender) -> Option<usize> {
-    let by_ssrc = size_of::<(u32, u64)>();
     let mid_member = size_of::<u64>();
     let rtcp_sender = size_of::<u64>();
     let report_ready = size_of::<u64>();
@@ -65,7 +64,6 @@ fn sender_index_bytes(sender: &Sender) -> Option<usize> {
     let eligible = size_of::<(u64, usize)>();
     let deficit = SenderScheduler::sender_payload_bytes();
     [
-        by_ssrc,
         mid_member,
         rtcp_sender,
         report_ready,
@@ -100,7 +98,7 @@ fn sender_bytes(sender: &Sender) -> Option<usize> {
 pub(super) fn bootstrap(
     senders: &mut BTreeMap<u64, Sender>,
     by_mid: &BTreeMap<Box<str>, BTreeSet<u64>>,
-    issued_ssrcs: &BTreeSet<u32>,
+    issued_ssrcs: &BTreeMap<u32, u64>,
     retiring: &mut VecDeque<RetiringSender>,
     limit: usize,
 ) -> Result<usize, AcceptError> {

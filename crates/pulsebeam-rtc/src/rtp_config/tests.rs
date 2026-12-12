@@ -1086,24 +1086,34 @@ fn identity_storage_is_bounded_and_failed_updates_do_not_consume_it() {
     assert!(draft.removed_inbound.is_empty());
     assert_eq!(registry.payload_types(&draft, false).as_ref(), &[96, 97]);
     drop(draft);
-    // Untouched owners keep the shared payload and extension assignments.
-    let mut different_apt = paused.clone();
+    // APT and primary formats are scoped to one direction. Unchanged siblings
+    // in that direction retain their assignments even when a sender pauses.
+    let mut remapped = binding("new", 30);
+    remapped.codec.payload_type = 97;
+    remapped.codec.repair_payload_type = Some(96);
+    let mut duplex = accepted.clone();
+    duplex.outbound = vec![remapped];
+    assert!(registry.stage(duplex).is_ok());
+    let mut different_apt = registry.records[&inbound_key].clone();
     different_apt.binding.codec.payload_type = 98;
     different_apt.binding.encodings[0].primary = 30;
     different_apt.binding.encodings[0].repair = Some(31);
     assert!(matches!(
         registry.stage_changes(
-            BTreeMap::from([(key, Some(different_apt))]),
+            BTreeMap::from([(inbound_key, Some(different_apt))]),
             registry.next_record
         ),
         Err(RtpConfigurationError::Invalid)
     ));
-    let mut changed = paused.clone();
+    let mut changed = registry.records[&inbound_key].clone();
     changed.binding.codec.parameters = vp9.clone();
     changed.binding.encodings[0].primary = 30;
     changed.binding.encodings[0].repair = Some(31);
     assert!(matches!(
-        registry.stage_changes(BTreeMap::from([(key, Some(changed))]), registry.next_record),
+        registry.stage_changes(
+            BTreeMap::from([(inbound_key, Some(changed))]),
+            registry.next_record
+        ),
         Err(RtpConfigurationError::Invalid)
     ));
     let mut changed = paused;
@@ -1875,6 +1885,10 @@ fn configured_ingress_admits_only_exact_primary_repair_mid_payload_and_rid() {
             wire(primary, 96, 1, "x", Some("h"), b"wrong-mid"),
             wire(primary, 98, 1, "v", Some("h"), b"wrong-pt"),
             wire(primary, 96, 1, "v", Some("l"), b"wrong-rid"),
+            wire(repair, 96, 1, "v", None, b"wrong-primary"),
+            wire(primary, 97, 50, "v", None, b"\0\x01wrong-repair"),
+            wire(201, 97, 50, "v", None, b"\0\x01other-mid"),
+            wire(repair, 97, 50, "v", None, b"\0\x01"),
         ] {
             ingress.accept_rtp(now, invalid, None);
             assert!(ingress.poll_event().is_none());
@@ -2241,7 +2255,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     assert_eq!(egress.declared_answer_fid("other", Some(200)), None);
     let reserved = egress.test_runtime_bytes();
     let replacement_budget = reserved
-        .checked_add(std::mem::size_of::<(u32, u32)>())
+        .checked_add(std::mem::size_of::<[(u32, u64); 2]>())
         .unwrap();
     let mut constrained = crate::egress::MediaEgress::new(
         Box::new([]),

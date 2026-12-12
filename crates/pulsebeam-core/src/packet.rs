@@ -22,6 +22,12 @@ pub const fn mux_payload_type(pt: u8) -> bool {
     matches!(pt, 0..=63 | 96..=127)
 }
 
+/// Split RFC 4588 media after resolving the repair binding. Padding has no original.
+pub fn split_rtx(payload: &[u8]) -> Option<(u16, &[u8])> {
+    let (sequence, media) = payload.split_first_chunk()?;
+    (!media.is_empty()).then_some((u16::from_be_bytes(*sequence), media))
+}
+
 fn read_u8(bytes: &[u8], offset: usize) -> Result<u8, PacketError> {
     bytes.get(offset).copied().ok_or(PacketError::TooShort)
 }
@@ -196,10 +202,7 @@ impl<'a> RtpPacket<'a> {
 
     /// Read the RFC 4588 original sequence prefix after validating the repair binding.
     pub fn rtx_original_sequence(&self) -> Option<u16> {
-        self.payload()
-            .first_chunk()
-            .copied()
-            .map(u16::from_be_bytes)
+        split_rtx(self.payload()).map(|(sequence, _)| sequence)
     }
 
     /// Encode RTX when the bound primary and repair streams share extension
@@ -224,11 +227,11 @@ impl<'a> RtpPacket<'a> {
     /// Normalize to the primary RTP header after authenticating and resolving
     /// the exact repair SSRC/PT. Padding on the RTX image is not primary data.
     pub fn restore_rtx(&self, primary_ssrc: u32, primary_pt: u8) -> Option<Vec<u8>> {
-        let (sequence, payload) = self.payload().split_first_chunk()?;
+        let (sequence, payload) = split_rtx(self.payload())?;
         self.rewrite_rtp(
             primary_ssrc,
             primary_pt,
-            u16::from_be_bytes(*sequence),
+            sequence,
             &[],
             payload,
             self.bytes.len(),

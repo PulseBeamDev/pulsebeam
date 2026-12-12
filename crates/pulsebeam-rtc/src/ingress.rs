@@ -91,11 +91,6 @@ struct QueuedEvent {
     owned_bytes: usize,
 }
 
-struct RepairIdentity {
-    ssrc: u32,
-    media: u64,
-}
-
 struct Encoding {
     media: u64,
     ssrc: Option<u32>,
@@ -708,18 +703,6 @@ impl IngressOwner {
         protection: Option<crate::rtp::RtpProtection>,
         observer: Option<&mut RtpObserver<'_>>,
     ) {
-        self.accept_packet(arrival, bytes, None, ecn, protection, observer);
-    }
-
-    fn accept_packet(
-        &mut self,
-        arrival: Instant,
-        bytes: Vec<u8>,
-        repair: Option<RepairIdentity>,
-        ecn: Option<EcnCodepoint>,
-        protection: Option<crate::rtp::RtpProtection>,
-        observer: Option<&mut RtpObserver<'_>>,
-    ) {
         let backing_capacity = bytes.capacity();
         let bytes = Bytes::from(bytes);
         let Ok(packet) = RtpPacket::parse(&bytes) else {
@@ -730,22 +713,46 @@ impl IngressOwner {
             self.drop();
             return;
         };
-        if repair.as_ref().is_some_and(|repair| repair.media != media) {
-            self.drop();
-            return;
-        }
         let facts = &self.media[&media];
         let primary_codec = &facts.payloads[codec_index];
+        let primary_type = primary_codec.payload_type;
+        let repair = (packet.payload_type() != primary_type).then(|| packet.ssrc());
+        let Some(primary_ssrc) = self.primary_identity(media, packet.ssrc(), rid, repair.is_some())
+        else {
+            self.drop();
+            return;
+        };
         // Typed facts bind one primary SSRC to its RID. SDP RID lists do not.
         let rid = rid.or_else(
             || match (self.strict, facts.ssrcs.as_ref(), facts.rids.as_ref()) {
-                (true, [ssrc], [rid]) if *ssrc == packet.ssrc() => Some(rid.as_ref()),
+                (true, [ssrc], [rid]) if *ssrc == primary_ssrc => Some(rid.as_ref()),
                 _ => None,
             },
         );
-        let primary_type = primary_codec.payload_type;
         let clock_rate = primary_codec.clock_rate;
-        if repair.is_none() && facts.feedback_payloads.contains(&primary_type) {
+        let encoding = self.find_encoding(media, primary_ssrc, rid);
+        let discovery = encoding.is_none();
+        let index = encoding.unwrap_or(primary_ssrc);
+        let state = self.encodings.get(&index);
+        // MID/RID may stop repeating after SSRC acknowledgment. Preserve the
+        // authenticated association, but never hide an explicit RID conflict.
+        if state.is_some_and(|state| {
+            state.retired
+                || state.ssrc.is_some_and(|known| known != primary_ssrc)
+                || state
+                    .rid
+                    .as_deref()
+                    .zip(rid)
+                    .is_some_and(|(known, signaled)| known != signaled)
+                || state
+                    .repair_ssrc
+                    .zip(repair)
+                    .is_some_and(|(known, repair)| known != repair)
+        }) {
+            self.drop();
+            return;
+        }
+        if facts.feedback_payloads.contains(&primary_type) {
             let twcc = facts
                 .extensions
                 .iter()
@@ -760,126 +767,6 @@ impl IngressOwner {
             self.drop();
             return;
         }
-        if packet.payload_type() != primary_type {
-            let primary_ssrc = self.media[&media]
-                .ssrc_repairs
-                .iter()
-                .find(|(rtx, _)| *rtx == packet.ssrc())
-                .map(|(_, primary)| *primary)
-                .or_else(|| {
-                    rid.and_then(|rid| self.encoding_by_rid.get(&media)?.get(rid).copied())
-                });
-            let primary_ssrc =
-                primary_ssrc.or_else(|| self.repair_by_ssrc.get(&packet.ssrc()).copied());
-            let Some(primary_ssrc) = primary_ssrc else {
-                self.drop();
-                return;
-            };
-            if self.encodings.contains_key(&packet.ssrc())
-                || self.declared_primary.contains_key(&packet.ssrc())
-                || self
-                    .repair_by_ssrc
-                    .get(&packet.ssrc())
-                    .is_some_and(|primary| *primary != primary_ssrc)
-                || rid
-                    .and_then(|rid| self.encoding_by_rid.get(&media)?.get(rid))
-                    .is_some_and(|primary| *primary != primary_ssrc)
-            {
-                self.drop();
-                return;
-            }
-            if repair.is_some()
-                || self.terminal_ssrcs.contains(&primary_ssrc)
-                || self
-                    .media_by_ssrc
-                    .get(&primary_ssrc)
-                    .is_some_and(|owner| *owner != media)
-                || self.encodings.get(&primary_ssrc).is_some_and(|encoding| {
-                    encoding.retired
-                        || encoding.media != media
-                        || encoding
-                            .repair_ssrc
-                            .is_some_and(|known| known != packet.ssrc())
-                })
-            {
-                self.drop();
-                return;
-            }
-            if let Some(observe) = observer {
-                observe(AuthenticatedRtp {
-                    arrival,
-                    mid: &facts.mid,
-                    rid,
-                    primary_ssrc,
-                    primary_codec,
-                    repair_payload_type: Some(packet.payload_type()),
-                    declared_repair_ssrc: facts.declared_repair_ssrc(primary_ssrc),
-                    is_repair: true,
-                    receive_extensions: &facts.extensions,
-                    allow_mixed_extensions: facts.allow_mixed_extensions,
-                    wire: &packet,
-                    protection,
-                });
-            }
-            let Some(normalized) = packet.restore_rtx(primary_ssrc, primary_type) else {
-                self.drop();
-                return;
-            };
-            let retained = queued_backing_bytes(
-                &packet,
-                &self.media[&media],
-                normalized.capacity(),
-                packet.payload().len() - 2,
-            );
-            if retained > self.max_bytes.saturating_sub(self.queued_media_bytes) {
-                self.drop();
-                return;
-            }
-            self.accept_packet(
-                arrival,
-                normalized,
-                Some(RepairIdentity {
-                    ssrc: packet.ssrc(),
-                    media,
-                }),
-                None,
-                None,
-                None,
-            );
-            return;
-        }
-        // A negotiated repair SSRC cannot create an unrelated primary encoding.
-        if self.media[&media]
-            .ssrc_repairs
-            .iter()
-            .any(|(rtx, _)| *rtx == packet.ssrc())
-            || self.repair_by_ssrc.contains_key(&packet.ssrc())
-        {
-            self.drop();
-            return;
-        }
-        let encoding = self.find_encoding(media, packet.ssrc(), rid);
-        let discovery = encoding.is_none();
-        let index = encoding.unwrap_or_else(|| packet.ssrc());
-        let state = self.encodings.get(&index);
-        // MID/RID may stop repeating after SSRC acknowledgment. Preserve the
-        // authenticated association, but never hide an explicit RID conflict.
-        if state.is_some_and(|state| {
-            state.retired
-                || state.ssrc.is_some_and(|known| known != packet.ssrc())
-                || state
-                    .rid
-                    .as_deref()
-                    .zip(rid)
-                    .is_some_and(|(known, signaled)| known != signaled)
-                || state
-                    .repair_ssrc
-                    .zip(repair.as_ref())
-                    .is_some_and(|(known, repair)| known != repair.ssrc)
-        }) {
-            self.drop();
-            return;
-        }
         let event_rid = state.and_then(|state| state.rid.as_deref()).or(rid);
         if let Some(observe) = observer {
             let repair_payload_type = facts
@@ -890,20 +777,37 @@ impl IngressOwner {
                 arrival,
                 mid: &facts.mid,
                 rid: event_rid,
-                primary_ssrc: packet.ssrc(),
+                primary_ssrc,
                 primary_codec,
                 repair_payload_type,
                 declared_repair_ssrc: repair_payload_type
-                    .and_then(|_| facts.declared_repair_ssrc(packet.ssrc())),
-                is_repair: false,
+                    .and_then(|_| facts.declared_repair_ssrc(primary_ssrc)),
+                is_repair: repair.is_some(),
                 receive_extensions: &facts.extensions,
                 allow_mixed_extensions: facts.allow_mixed_extensions,
                 wire: &packet,
                 protection,
             });
         }
-        let retained_bytes =
-            queued_backing_bytes(&packet, facts, backing_capacity, packet.payload().len());
+        let mut payload = packet.payload_range();
+        let sequence = if repair.is_some() {
+            let Some((original, media)) = crate::packet::split_rtx(packet.payload()) else {
+                self.drop();
+                return;
+            };
+            payload.start = payload.end.saturating_sub(media.len());
+            original
+        } else {
+            packet.sequence()
+        };
+        // An oversized slab need not escape with a small repaired packet.
+        let compact = repair.is_some() && backing_capacity > self.max_bytes;
+        let capacity = if compact {
+            bytes.len()
+        } else {
+            backing_capacity
+        };
+        let retained_bytes = queued_backing_bytes(&packet, facts, capacity, payload.len());
         let Some(queued_total) = self
             .queued_media_bytes
             .checked_add(retained_bytes)
@@ -912,6 +816,8 @@ impl IngressOwner {
             self.drop();
             return;
         };
+        let copy = compact.then(|| Bytes::copy_from_slice(&bytes));
+        let backing = copy.as_ref().unwrap_or(&bytes);
         let strings = self.media[&media]
             .mid
             .len()
@@ -926,7 +832,7 @@ impl IngressOwner {
                 }
             });
         let Some(extensions) =
-            strings.and_then(|strings| self.prepare_extensions(media, &packet, &bytes, strings))
+            strings.and_then(|strings| self.prepare_extensions(media, &packet, backing, strings))
         else {
             self.drop();
             return;
@@ -938,13 +844,13 @@ impl IngressOwner {
                 packet: ReceivedRtp {
                     arrival,
                     header: RtpHeader {
-                        sequence: packet.sequence(),
+                        sequence,
                         timestamp: packet.timestamp(),
-                        ssrc: packet.ssrc(),
-                        payload_type: packet.payload_type(),
+                        ssrc: primary_ssrc,
+                        payload_type: primary_type,
                         marker: packet.marker(),
                     },
-                    payload: bytes.slice(packet.payload_range()),
+                    payload: backing.slice(payload),
                     extensions,
                 },
             },
@@ -957,7 +863,7 @@ impl IngressOwner {
             let Some(notice) = QueuedEvent::new(
                 Event::EncodingDiscovered(EncodingInfo {
                     mid: Arc::from(self.media[&media].mid.as_ref()),
-                    ssrc: packet.ssrc(),
+                    ssrc: primary_ssrc,
                     kind: self.media[&media].kind,
                     rid: rid.map(Arc::from),
                     payloads: facts
@@ -982,28 +888,21 @@ impl IngressOwner {
             self.drop();
             return;
         };
-        let Some(reservation) = self.prepare_runtime(
-            index,
-            media,
-            discovery,
-            repair.as_ref().map(|repair| repair.ssrc),
-            owned_bytes,
-        ) else {
+        let Some(reservation) = self.prepare_runtime(index, media, discovery, repair, owned_bytes)
+        else {
             self.drop();
             return;
         };
         let mut new_encoding = discovery.then(|| Encoding {
             media,
-            ssrc: Some(packet.ssrc()),
+            ssrc: Some(primary_ssrc),
             repair_ssrc: None,
             rid: None,
             retired: false,
             payload_type: primary_type,
             receiver: ReceiveStream::new(
                 clock_rate,
-                self.media[&media]
-                    .nack_payloads
-                    .contains(&packet.payload_type()),
+                self.media[&media].nack_payloads.contains(&primary_type),
             ),
         });
         let Some(state) = new_encoding
@@ -1013,12 +912,10 @@ impl IngressOwner {
             self.drop();
             return;
         };
-        if !state.receiver.accept(
-            packet.sequence(),
-            packet.timestamp(),
-            arrival,
-            repair.is_some(),
-        ) {
+        if !state
+            .receiver
+            .accept(sequence, packet.timestamp(), arrival, repair.is_some())
+        {
             self.drop();
             return;
         }
@@ -1027,10 +924,10 @@ impl IngressOwner {
             .is_none()
             .then(|| rid.map(Box::<str>::from))
             .flatten();
-        state.ssrc = Some(packet.ssrc());
+        state.ssrc = Some(primary_ssrc);
         if repair.is_none()
             && state.payload_type != primary_type
-            && state.receiver.is_highest(packet.sequence())
+            && state.receiver.is_highest(sequence)
         {
             state.payload_type = primary_type;
             state
@@ -1040,8 +937,8 @@ impl IngressOwner {
         if let Some(rid) = &learned_rid {
             state.rid = Some(rid.clone());
         }
-        if let Some(repair) = &repair {
-            state.repair_ssrc = Some(repair.ssrc);
+        if let Some(repair) = repair {
+            state.repair_ssrc = Some(repair);
         }
         reservation.commit(self);
         if let Some(state) = new_encoding {
@@ -1050,7 +947,7 @@ impl IngressOwner {
                 .entry(media)
                 .or_default()
                 .insert(index);
-            self.media_by_ssrc.insert(packet.ssrc(), media);
+            self.media_by_ssrc.insert(primary_ssrc, media);
         }
         if let Some(rid) = learned_rid {
             self.encoding_by_rid
@@ -1059,8 +956,8 @@ impl IngressOwner {
                 .insert(rid, index);
         }
         if let Some(repair) = repair {
-            self.repair_by_ssrc.insert(repair.ssrc, index);
-            self.media_by_ssrc.insert(repair.ssrc, media);
+            self.repair_by_ssrc.insert(repair, index);
+            self.media_by_ssrc.insert(repair, media);
         }
         if let Some(notice) = notice {
             self.push_event(notice);
@@ -1502,11 +1399,7 @@ impl IngressOwner {
             .map(|value| std::str::from_utf8(value.value()))
             .transpose()
             .ok()?;
-        let by_ssrc = self
-            .media_by_ssrc
-            .get(&packet.ssrc())
-            .copied()
-            .filter(|index| self.active.contains(index));
+        let by_ssrc = self.media_by_ssrc.get(&packet.ssrc()).copied();
         if self.strict && by_ssrc.is_none() {
             return None;
         }
@@ -1530,7 +1423,10 @@ impl IngressOwner {
         let (index, codec_index) = if let Some(index) = by_ssrc {
             resolve(index)?
         } else {
-            // Bootstrap alone permits discovery without an explicit SSRC.
+            // Payload type alone cannot select among bundled media.
+            if by_mid.is_none() && self.active.len() != 1 {
+                return None;
+            }
             let mut candidates = self.media.keys().copied().filter_map(resolve);
             let selected = candidates.next()?;
             if candidates.next().is_some() {
@@ -1558,6 +1454,47 @@ impl IngressOwner {
             return None;
         }
         Some((index, codec_index, rid))
+    }
+
+    fn primary_identity(
+        &self,
+        media: u64,
+        ssrc: u32,
+        rid: Option<&str>,
+        repair: bool,
+    ) -> Option<u32> {
+        let facts = self.media.get(&media)?;
+        let fid = facts
+            .ssrc_repairs
+            .iter()
+            .find_map(|&(rtx, primary)| (rtx == ssrc).then_some(primary));
+        let learned = self.repair_by_ssrc.get(&ssrc).copied();
+        if !repair {
+            return (fid.is_none() && learned.is_none()).then_some(ssrc);
+        }
+        let by_rid = rid.and_then(|rid| self.encoding_by_rid.get(&media)?.get(rid).copied());
+        let primary = fid.or(learned).or(by_rid)?;
+        if ssrc == primary
+            || self.encodings.contains_key(&ssrc)
+            || self.declared_primary.contains_key(&ssrc)
+            || facts
+                .ssrc_repairs
+                .iter()
+                .any(|&(_, declared)| declared == ssrc)
+            || facts
+                .declared_repair_ssrc(primary)
+                .is_some_and(|expected| expected != ssrc)
+            || learned.is_some_and(|old| old != primary)
+            || by_rid.is_some_and(|old| old != primary)
+            || self.terminal_ssrcs.contains(&primary)
+            || self
+                .media_by_ssrc
+                .get(&primary)
+                .is_some_and(|owner| *owner != media)
+        {
+            return None;
+        }
+        Some(primary)
     }
 
     fn find_encoding(&self, media: u64, ssrc: u32, rid: Option<&str>) -> Option<u32> {
@@ -1789,15 +1726,20 @@ mod tests {
         );
         let sequences: Vec<_> = std::iter::from_fn(|| ingress.poll_event())
             .filter_map(|event| match event {
-                Event::Rtp { packet, .. } => Some(packet.header.sequence),
+                Event::Rtp { packet, rid, .. } => {
+                    assert_eq!(rid.as_deref(), Some("q"));
+                    assert_eq!((packet.header.ssrc, packet.header.payload_type), (11, 96));
+                    assert_eq!(packet.payload.as_ref(), [0x65]);
+                    Some(packet.header.sequence)
+                }
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            sequences,
-            [77],
-            "legacy primary delivery still deduplicates"
-        );
+        assert_eq!(sequences, [77]);
+        ingress.accept_rtp(now, repair_packet(33, 51, 78, b'h'), None);
+        assert!(received_rids(&mut ingress).is_empty());
+        ingress.accept_rtp(now, rid_packet(11, 78, None), None);
+        assert_eq!(received_rids(&mut ingress), [(11, Some("q".into()))]);
     }
 
     #[test]

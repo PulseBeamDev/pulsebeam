@@ -1494,7 +1494,7 @@ fn parse_codecs(
             if !repairable.contains(&apt) {
                 continue;
             }
-            if primary.retransmission_payload_type.is_some() {
+            if primary.retransmission_payload_type.is_some() || payloads.contains(&payload) {
                 return Err(NegotiationError::conflict());
             }
             primary.retransmission_payload_type = Some(payload);
@@ -1816,6 +1816,7 @@ fn parse_ssrcs(
         }
     }
     let mut groups = Vec::new();
+    let mut fid_members = HashSet::new();
     for value in raw
         .iter()
         .filter_map(|line| line.strip_prefix("a=ssrc-group:"))
@@ -1832,7 +1833,9 @@ fn parse_ssrcs(
                     .map_err(|_| NegotiationError::invalid())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let valid = (semantics.eq_ignore_ascii_case("FID") && members.len() == 2)
+        let valid = (semantics.eq_ignore_ascii_case("FID")
+            && members.len() == 2
+            && members.iter().all(|id| fid_members.insert(*id)))
             || (semantics.eq_ignore_ascii_case("SIM")
                 && kind == SectionKind::Video
                 && members.len() >= 2);
@@ -2440,6 +2443,14 @@ mod tests {
                 .replace("a=sendonly", "a=sendrecv"),
         );
         let mut entropy = EntropyConsumer::new(ConnectionEntropy::new([8; 32]));
+        let fid = "a=ssrc-group:FID 11111111 22222222";
+        for group in [
+            "a=ssrc-group:FID 11111111 11111111",
+            "a=ssrc-group:FID 11111111 22222222\na=ssrc-group:FID 22222222 11111111",
+        ] {
+            let invalid = SdpOffer::new(offer.as_str().replace(fid, group));
+            assert!(negotiate_inner(&config(), &invalid, at(), &mut entropy).is_err());
+        }
         let result = negotiate_inner(&config(), &offer, at(), &mut entropy).expect("negotiate RTX");
         assert!(
             result

@@ -35,9 +35,9 @@ const REPAIR_MAINTENANCE_BUDGET: usize = 256;
 pub(crate) struct MediaEgress {
     senders: BTreeMap<u64, Sender>,
     next_sender: Option<u64>,
-    by_ssrc: BTreeMap<u32, u64>,
     by_mid: BTreeMap<Box<str>, BTreeSet<u64>>,
-    issued_ssrcs: BTreeSet<u32>,
+    // Both identities point to a non-reused sender key, even after retirement.
+    issued_ssrcs: BTreeMap<u32, u64>,
     retiring: VecDeque<RetiringSender>,
     retirement_slots: usize,
     rtcp_senders: BTreeSet<u64>,
@@ -323,15 +323,18 @@ impl MediaEgress {
         let next_sender = senders
             .last_key_value()
             .map_or(Some(1), |(&id, _)| id.checked_add(1));
-        let by_ssrc = senders.iter().map(|(&id, s)| (s.ssrc, id)).collect();
         let mut by_mid: BTreeMap<Box<str>, BTreeSet<u64>> = BTreeMap::new();
-        let mut issued_ssrcs = BTreeSet::new();
+        let mut issued_ssrcs = BTreeMap::new();
         let mut padding_senders = BTreeSet::new();
         for (&id, s) in &senders {
             by_mid.entry(s.facts.mid.clone()).or_default().insert(id);
-            issued_ssrcs.insert(s.ssrc);
+            if issued_ssrcs.insert(s.ssrc, id).is_some() {
+                return Err(crate::AcceptError::CapabilityConflict);
+            }
             if s.facts.retransmission_payload_type.is_some() {
-                issued_ssrcs.insert(s.rtx_ssrc);
+                if issued_ssrcs.insert(s.rtx_ssrc, id).is_some() {
+                    return Err(crate::AcceptError::CapabilityConflict);
+                }
                 padding_senders.insert(id);
             }
         }
@@ -347,7 +350,6 @@ impl MediaEgress {
         let mut owner = Self {
             senders,
             next_sender,
-            by_ssrc,
             by_mid,
             issued_ssrcs,
             retiring,
@@ -449,16 +451,20 @@ impl MediaEgress {
             .then_some([sender.ssrc, sender.rtx_ssrc])
     }
 
+    fn primary_key(&self, ssrc: u32) -> Option<u64> {
+        let key = *self.issued_ssrcs.get(&ssrc)?;
+        (self.senders.get(&key)?.ssrc == ssrc).then_some(key)
+    }
+
     fn sender_description(&self, mid: &str, primary: Option<u32>) -> Option<&Sender> {
         // A specific installed sender has a wire description even while paused.
         // Without a primary, only an unambiguous active sender identifies a binding.
         let key = match primary {
-            Some(primary) => *self.by_ssrc.get(&primary)?,
+            Some(primary) => self.primary_key(primary)?,
             None => self.active_sender(mid, None)?,
         };
         let sender = self.senders.get(&key)?;
-        (sender.facts.mid.as_ref() == mid && primary.is_none_or(|ssrc| sender.ssrc == ssrc))
-            .then_some(sender)
+        (sender.facts.mid.as_ref() == mid).then_some(sender)
     }
 
     pub(crate) fn extension_form(
@@ -825,7 +831,7 @@ impl MediaEgress {
                         .filter(|key| self.senders.get(key).is_some_and(|sender| sender.bootstrap)),
                 );
             }
-            if let Some(&key) = self.by_ssrc.get(&encoding.primary) {
+            if let Some(key) = self.primary_key(encoding.primary) {
                 let sender = self.senders.get(&key).ok_or(Error::ConnectionState)?;
                 let mut facts = physical.egress_facts(sender.facts.id);
                 // Typed adoption cannot renegotiate an established SDP wire form.
@@ -852,7 +858,7 @@ impl MediaEgress {
                 continue;
             }
             for ssrc in std::iter::once(encoding.primary).chain(encoding.repair) {
-                if self.issued_ssrcs.contains(&ssrc) || !issued.insert(ssrc) {
+                if self.issued_ssrcs.contains_key(&ssrc) || !issued.insert(ssrc) {
                     return Err(Error::Collision);
                 }
             }
@@ -896,11 +902,11 @@ impl MediaEgress {
             update.active.insert(key, *active);
         }
         for primary in removed {
-            let key = self.by_ssrc.get(primary).ok_or(Error::Invalid)?;
-            if update.active.contains_key(key) {
+            let key = self.primary_key(*primary).ok_or(Error::Invalid)?;
+            if update.active.contains_key(&key) {
                 return Err(Error::Invalid);
             }
-            update.removed.insert(*key);
+            update.removed.insert(key);
         }
         if scope == ConfigurationScope::Complete {
             update.removed.extend(
@@ -950,9 +956,8 @@ impl MediaEgress {
         primary: u32,
         active: bool,
     ) -> Result<(), crate::RtpConfigurationError> {
-        let key = *self
-            .by_ssrc
-            .get(&primary)
+        let key = self
+            .primary_key(primary)
             .ok_or(crate::RtpConfigurationError::ConnectionState)?;
         self.set_sender_active(key, active);
         Ok(())
@@ -997,14 +1002,13 @@ impl MediaEgress {
             self.set_sender_active(key, active);
         }
         for (key, sender) in update.new_senders {
-            self.by_ssrc.insert(sender.ssrc, key);
             self.by_mid
                 .entry(sender.facts.mid.clone())
                 .or_default()
                 .insert(key);
-            self.issued_ssrcs.insert(sender.ssrc);
+            self.issued_ssrcs.insert(sender.ssrc, key);
             if sender.facts.retransmission_payload_type.is_some() {
-                self.issued_ssrcs.insert(sender.rtx_ssrc);
+                self.issued_ssrcs.insert(sender.rtx_ssrc, key);
                 if sender.active {
                     self.padding_senders.insert(key);
                 }
@@ -1030,7 +1034,6 @@ impl MediaEgress {
         let Some(sender) = self.senders.remove(&key) else {
             return;
         };
-        self.by_ssrc.remove(&sender.ssrc);
         if let Some(keys) = self.by_mid.get_mut(sender.facts.mid.as_ref()) {
             keys.remove(&key);
             if keys.is_empty() {
@@ -1155,12 +1158,12 @@ impl MediaEgress {
     }
 
     pub(crate) fn has_issued_ssrc(&self, ssrc: u32) -> bool {
-        self.issued_ssrcs.contains(&ssrc)
+        self.issued_ssrcs.contains_key(&ssrc)
     }
 
     #[cfg(test)]
     pub(crate) fn test_retained_repair_pending(&self, ssrc: u32, sequence: u16) -> Option<bool> {
-        let sender = *self.by_ssrc.get(&ssrc)?;
+        let sender = self.primary_key(ssrc)?;
         let index = self.retained.get(&sender)?.get(&sequence)?.index;
         Some(
             self.requested_repair(RetainedKey { sender, index })
@@ -1242,12 +1245,13 @@ impl MediaEgress {
         use crate::rtcp::{FeedbackReport, PacketForm};
 
         let reduced = packet.form == PacketForm::Reduced;
-        let sender = |ssrc| {
-            self.by_ssrc
+        let source = |ssrc| {
+            self.issued_ssrcs
                 .get(&ssrc)
                 .and_then(|key| self.senders.get(key))
                 .filter(|s| s.live() && (!reduced || s.reduced_size()))
         };
+        let sender = |ssrc| source(ssrc).filter(|s| s.ssrc == ssrc);
         packet
             .repair
             .retain(|request| sender(request.media_ssrc).is_some_and(|s| s.facts.nack));
@@ -1262,7 +1266,7 @@ impl MediaEgress {
             .retain_mut(|feedback| match &mut feedback.report {
                 FeedbackReport::Rfc8888 { reports, .. } => {
                     let mut blocks = std::mem::take(reports).into_vec();
-                    blocks.retain(|report| sender(report.ssrc).is_some());
+                    blocks.retain(|report| source(report.ssrc).is_some());
                     *reports = blocks.into_boxed_slice();
                     !reports.is_empty()
                 }
@@ -1275,7 +1279,7 @@ impl MediaEgress {
     }
 
     pub(crate) fn request_keyframe(&mut self, request: crate::rtcp::KeyframeRequest) {
-        let Some(&key) = self.by_ssrc.get(&request.media_ssrc) else {
+        let Some(key) = self.primary_key(request.media_ssrc) else {
             return;
         };
         let Some(sender) = self
@@ -1315,7 +1319,7 @@ impl MediaEgress {
     }
 
     pub(crate) fn request_repair(&mut self, at: Instant, media_ssrc: u32, sequence: u16) {
-        let Some(&sender) = self.by_ssrc.get(&media_ssrc) else {
+        let Some(sender) = self.primary_key(media_ssrc) else {
             return;
         };
         let Some(state) = self
@@ -1367,7 +1371,7 @@ impl MediaEgress {
         arrival: Instant,
         receipt: crate::rtcp::ReportReceipt,
     ) {
-        let Some(&key) = self.by_ssrc.get(&receipt.ssrc) else {
+        let Some(key) = self.primary_key(receipt.ssrc) else {
             return;
         };
         let Some(sender) = self.senders.get_mut(&key) else {
@@ -3256,8 +3260,13 @@ mod tests {
             ssrcs
         );
 
-        let mut ccfb = vec![0x8b, 205, 0, 8, 0, 0, 0, 9];
-        for ssrc in ssrcs {
+        let rtx = owner.senders[&1].rtx_ssrc;
+        assert_eq!(owner.primary_key(rtx), None);
+        let mut wrong = parse(&nack(rtx), now, PathEpoch::from_value(1), None).unwrap();
+        owner.filter_rtcp(&mut wrong);
+        assert!(wrong.repair.is_empty());
+        let mut ccfb = vec![0x8b, 205, 0, 11, 0, 0, 0, 9];
+        for ssrc in [ssrcs[0], ssrcs[1], rtx] {
             ccfb.extend_from_slice(&ssrc.to_be_bytes());
             ccfb.extend_from_slice(&[0, 1, 0, 1, 0x80, 1, 0, 0]);
         }
@@ -3275,7 +3284,7 @@ mod tests {
         };
         assert_eq!(
             reports.iter().map(|r| r.ssrc).collect::<Vec<_>>(),
-            [ssrcs[0]]
+            [ssrcs[0], rtx]
         );
         owner.senders.get_mut(&1).unwrap().active = false;
         owner.filter_rtcp(&mut mixed);
@@ -3827,7 +3836,8 @@ mod tests {
         egress.commit_configuration(update);
         egress.clean_retired(start);
         assert!(egress.by_mid.is_empty());
-        assert!(egress.by_ssrc.is_empty());
+        assert_eq!(egress.primary_key(ssrc), None);
+        assert_eq!(egress.primary_key(sibling_ssrc), None);
         assert_eq!(
             egress.runtime_bytes,
             runtime::ISSUED_SSRC_BYTES.checked_mul(2).unwrap()

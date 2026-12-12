@@ -768,13 +768,7 @@ fn normalize<'a>(
         };
     }
     let (sequence, payload) = if wire.is_repair {
-        let [high, low, payload @ ..] = wire.payload else {
-            return Err(DropReason::RepairPayload);
-        };
-        if payload.is_empty() {
-            return Err(DropReason::RepairPayload);
-        }
-        (u16::from_be_bytes([*high, *low]), payload)
+        pulsebeam_core::packet::split_rtx(wire.payload).ok_or(DropReason::RepairPayload)?
     } else {
         (wire.header.sequence, wire.payload)
     };

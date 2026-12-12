@@ -40,8 +40,9 @@ impl Case {
     }
 
     fn accepts(self) -> bool {
-        // The untouched outbound binding still pins 97 -> 96 and RID -> 3.
-        let compatible_namespace = self.pt != (98, 97) && !self.remap;
+        // Only surviving inbound owners pin the repair PT to its old primary.
+        let replaces_namespace = self.same_mid && self.remove_victim;
+        let compatible_namespace = (self.pt != (98, 97) || replaces_namespace) && !self.remap;
         let retains_identity =
             self.ids == OLD && self.same_mid && self.same_rid && self.pt == (96, 97);
         compatible_namespace && (self.ids == FRESH || retains_identity)
@@ -176,7 +177,7 @@ fn bounded_scoped_transition_matches_ownership_relation() {
             }
         }
     }
-    assert_eq!((checked, admitted), (1_536, 36));
+    assert_eq!((checked, admitted), (1_536, 40));
 }
 
 #[test]

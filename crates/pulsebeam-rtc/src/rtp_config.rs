@@ -449,7 +449,7 @@ pub(crate) struct RtpConfigurationState {
     live_metadata_bytes: usize,
     inbound_reserved: usize,
     next_record: Option<u64>,
-    payloads: BTreeMap<u8, Usage<PayloadFormat>>,
+    payloads: BTreeMap<(bool, u8), Usage<PayloadFormat>>,
     active_payloads: BTreeMap<(bool, u8), Usage<()>>,
     extension_ids: BTreeMap<u8, Usage<String>>,
     extension_uris: BTreeMap<String, Usage<u8>>,
@@ -486,7 +486,7 @@ pub(crate) struct RtpConfigurationUpdate {
     next_record: Option<u64>,
     new_ssrcs: BTreeMap<u32, bool>,
     live_metadata_bytes: usize,
-    payloads: UsageChanges<u8, PayloadFormat>,
+    payloads: UsageChanges<(bool, u8), PayloadFormat>,
     active_payloads: UsageChanges<(bool, u8), ()>,
     extension_ids: UsageChanges<u8, String>,
     extension_uris: UsageChanges<String, u8>,
@@ -782,7 +782,9 @@ impl RtpConfigurationState {
             for pt in std::iter::once(old.binding.codec.payload_type)
                 .chain(old.binding.codec.repair_payload_type)
             {
-                update.payloads.release(&self.payloads, &pt)?;
+                update
+                    .payloads
+                    .release(&self.payloads, &(old.outbound, pt))?;
                 if old.binding.encodings.iter().any(|encoding| encoding.active) {
                     update
                         .active_payloads
@@ -835,7 +837,7 @@ impl RtpConfigurationState {
                 if let Some(pt) = pt {
                     update.payloads.claim(
                         &self.payloads,
-                        pt,
+                        (record.outbound, pt),
                         PayloadFormat {
                             codec: record.binding.codec.parameters.clone(),
                             repair_of: repair.then_some(record.binding.codec.payload_type),
@@ -885,7 +887,7 @@ impl RtpConfigurationState {
             });
             if other.is_some_and(|other| {
                 other.binding.kind != record.binding.kind
-                    || other.binding.codec != record.binding.codec
+                    || other.binding.codec.parameters != record.binding.codec.parameters
             }) {
                 return Err(Error::Invalid);
             }
