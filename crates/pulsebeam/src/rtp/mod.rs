@@ -198,6 +198,64 @@ pub mod test_utils {
 
     use super::*;
 
+    use pulsebeam_core::dd::{self, RawDependencyDescriptor};
+    use str0m::rtp::{Extension, ExtensionSerializer, ExtensionValues};
+
+    pub(crate) fn dd_extension() -> Extension {
+        Extension::with_serializer(dd::URI, PeerDescriptor)
+    }
+
+    #[derive(Debug)]
+    struct PeerDescriptor;
+
+    impl ExtensionSerializer for PeerDescriptor {
+        fn write_to(&self, buf: &mut [u8], ev: &ExtensionValues) -> usize {
+            let Some(raw) = ev.user_values.get::<RawDependencyDescriptor>() else {
+                return 0;
+            };
+            let Some(dst) = buf.get_mut(..raw.0.len()) else {
+                return 0;
+            };
+            dst.copy_from_slice(&raw.0);
+            dst.len()
+        }
+
+        fn parse_value(&self, buf: &[u8], ev: &mut ExtensionValues) -> bool {
+            if !(dd::MANDATORY_LEN..=dd::MAX_DD_LEN).contains(&buf.len()) {
+                return false;
+            }
+            ev.user_values
+                .set(RawDependencyDescriptor(buf.iter().copied().collect()));
+            true
+        }
+
+        fn is_video(&self) -> bool {
+            true
+        }
+
+        fn is_audio(&self) -> bool {
+            false
+        }
+
+        fn requires_two_byte_form(&self, ev: &ExtensionValues) -> bool {
+            ev.user_values.get::<RawDependencyDescriptor>().is_some()
+        }
+    }
+
+    #[test]
+    fn peer_preserves_descriptor_bytes_only_within_extension_bounds() {
+        let mut values = ExtensionValues::default();
+        assert!(!PeerDescriptor.parse_value(&[0; dd::MANDATORY_LEN - 1], &mut values));
+        assert!(!PeerDescriptor.parse_value(&[0; dd::MAX_DD_LEN + 1], &mut values));
+        assert!(!PeerDescriptor.requires_two_byte_form(&values));
+        let wire = [42; dd::MAX_DD_LEN];
+        assert!(PeerDescriptor.parse_value(&wire, &mut values));
+        assert!(PeerDescriptor.requires_two_byte_form(&values));
+        let mut buf = [0; dd::MAX_DD_LEN];
+        assert_eq!(PeerDescriptor.write_to(&mut buf, &values), wire.len());
+        assert_eq!(buf, wire);
+    }
+
     impl RtpPacket {
         fn next_seq(&self) -> Self {
             let mut new_packet = self.clone();

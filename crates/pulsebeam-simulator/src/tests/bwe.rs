@@ -1,8 +1,7 @@
 //! End-to-end bandwidth-estimation behaviour.
 //!
-//! These exercise the interaction between pulsebeam's allocator and str0m's BWE, which unit
-//! tests on either side cannot cover: `desired` is computed by pulsebeam and consumed by str0m's
-//! probe controller, and the failure modes only appear once both are in the loop.
+//! Exercise the allocator and RTC feedback loop together. Observe delivery
+//! through the receiving SDK and the shaped link, not controller internals.
 
 use super::common::{
     Capacity, LinkProfile, LinkReport, LocalNodeSim, Participant, Playback, PlaybackExpectation,
@@ -418,30 +417,9 @@ fn screenshare_recovers_after_competing_camera_pause_test() {
         ]);
 }
 
-/// The real-world call: one screen share plus one camera, both directions live.
-///
-/// This is the scenario from production that motivated the BWE work. Two participants each
-/// publish and subscribe, so four simulcast ladders are in flight at once and every congestion
-/// controller is being driven by real media rather than a synthetic ramp.
-///
-/// The screen share replays a captured desktop at up to 15fps and falls to a 0.5fps heartbeat
-/// while static. That swing is what makes this worth simulating.
-///
-///   - during the quiet phase the sender is application limited, so str0m enters ALR and the
-///     probe controller alone keeps the bandwidth estimate alive. If probing stalls, the estimate
-///     decays while the screen is still.
-///   - when the user scrolls again the encoder immediately demands the full layer rate. If the
-///     estimate decayed during the quiet phase, that burst has nowhere to go and the viewer sees
-///     a freeze.
-///   - meanwhile the camera stream shares the same connection and must not be starved by the
-///     screen share's bursts. Production symptom: "the allocator doesn't think there is enough
-///     for the camera to be streamed".
-///
-/// Measured over 48s of the captured activity on [`LinkProfile::fiber`]: the camera direction
-/// carries ~1.16 Mbps, i.e. essentially the full 1.25 Mbps "f" layer, so the screen share's
-/// bursts are not starving it. The screen-share direction carries less in absolute terms purely
-/// because of its duty cycle - `(4s x 1.25Mbps + 20s x 83kbps) / 24s` is ~278 kbps - so it too is
-/// being delivered at its natural rate rather than throttled.
+/// The screen share alternates between active updates and a still heartbeat.
+/// Both participants must decode fresh pictures while the camera competes
+/// with the screen share for bandwidth.
 #[test]
 fn screenshare_and_camera_conference_test() {
     LocalNodeSim::new()
@@ -1295,19 +1273,7 @@ fn all_requested_gallery_sources_recover_after_capacity_returns_test() {
 /// The link starts at 500 kbps, which only affords `q`, then widens to 3 Mbps. The viewer asked
 /// for 720p throughout, so it has to find its way back to `f`.
 ///
-/// This is a rate-limited downlink recovery anchor: the viewer must move from the bottom layer to
-/// the requested top layer after its SFU egress recovers. It does not model publisher uplink
-/// congestion, because the simulator's publisher socket bypasses the SFU egress shaper.
-/// A steady 720p subscription should mostly carry video, not retransmission and padding.
-///
-/// A production capture showed a viewer receiving 46 MB over ~190s to deliver only 15 MB of
-/// actual video - 54% overhead - with `packetsLost` and `nackCount` at zero throughout, which
-/// rules out real loss recovery. That pattern is small, numerous RTX packets standing in for
-/// padding: str0m's pacer drawing from the RTX cache rather than sending blanks.
-///
-/// This asserts the ratio directly rather than only asserting total bytes delivered, which the
-/// existing throughput tests do not distinguish from overhead - a connection could clear its byte
-/// floor while spending most of the link on retransmission, and no test would notice.
+/// After warmup the receiver must still decode the requested 720p source.
 #[test]
 fn steady_subscription_keeps_requested_source_decodable_test() {
     LocalNodeSim::new()
@@ -1365,36 +1331,8 @@ fn estimate_survives_an_oscillating_lossy_link_test() {
     });
 }
 
-/// A still screen share on a healthy link must not talk the estimate down.
-///
-/// This is the production report, reduced to its smallest form: one publisher, one subscriber,
-/// one link, no bandwidth changes and no competing stream. Everything the older recovery plan
-/// used to reach this state - a co-tenant, a squeeze, a restore - turned out to be scaffolding
-/// around the actual failure rather than part of it.
-///
-/// # The invariant
-///
-/// While the source is still, the sender is *application limited*: it is sending a fraction of
-/// its layer rate because that is all a static screen share produces, not because the link is
-/// full. The link carries 6 Mbps against a 2.5 Mbps layer and drops nothing.
-///
-/// The headroom is deliberate and had to be raised once the share was modelled at the rate the
-/// client actually configures. At 2.5 Mbps on a 3 Mbps link the plan was running at 83%
-/// utilisation, where backing off is legitimate and the claim below would be unfair. An estimate that falls under those conditions is
-/// reporting the source's activity, not the network's capacity, and the two are unrelated.
-///
-/// # Why it fails today
-///
-/// str0m's delay-based rate control backs off to `observed_bitrate * BETA` on a delay increase
-/// (`delay/rate_control.rs`, `decrease`). `observed_bitrate` is the acked rate, so under ALR the
-/// backoff lands on the application-limited rate:
-///
-///     estimate=2151619  DelayBasedLimited                in_alr=true
-///     estimate= 133499  DelayBasedLimitedDelayIncreased  in_alr=true
-///
-/// a 94% cut on an idle 3 Mbps link. Recovery is then additive at the 1 kbps floor in the same
-/// file, so it takes thousands of feedback batches to climb back - which is what the viewer
-/// experiences as a stream that never comes back.
+/// A still screen share is application limited, not link limited. Keep enough
+/// headroom for the single layer and check both fresh pixels and congestion loss.
 #[test]
 fn still_screenshare_does_not_talk_down_a_healthy_link_test() {
     LocalNodeSim::new()

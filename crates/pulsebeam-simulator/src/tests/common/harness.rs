@@ -269,10 +269,7 @@ impl Participant {
         }
     }
 
-    /// A publisher whose content is screen sharing: strongly variable bitrate, long static
-    /// stretches. This is the case that exercises str0m's probe controller, because the sender
-    /// sits in ALR whenever the screen is still.
-    /// A screen share configured the way the client configures one.
+    /// Long static stretches alternate with bursts of desktop updates.
     ///
     /// `VIDEO_PRESETS.detail`: a single 2.5 Mbps layer. The full ladder is negotiated but only
     /// `f` is sent, so there is no rung to fall back to and the stream pauses outright rather
@@ -5269,8 +5266,7 @@ fn assert_room_state_consistent(handles: &PlanHandles, after: &str) {
     }
 }
 
-// Pinned str0m ICE-lite expires Binding Requests after 15 seconds and checks idle
-// pairs every 3 seconds. This bounds detection plus control/shard retirement.
+// Includes ICE-Lite idle detection and control/shard retirement.
 const CRASH_RETIREMENT_BUDGET: Duration = Duration::from_secs(20);
 
 fn require_native_audio(

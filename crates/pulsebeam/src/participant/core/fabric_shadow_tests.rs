@@ -441,11 +441,7 @@ fn endpoint_pair_at(
             || video_profile == Some(Profile::H264)
             || native && matches!(video_profile, Some(Profile::Vp9 | Profile::Av1)))
     {
-        use pulsebeam_core::dd;
-        config = config.set_extension(
-            13,
-            str0m::rtp::Extension::with_serializer(dd::URI, dd::Serializer),
-        );
+        config = config.set_extension(13, crate::rtp::test_utils::dd_extension());
     }
     let mut peer = config.build(clock.monotonic.into());
     peer.add_local_candidate(

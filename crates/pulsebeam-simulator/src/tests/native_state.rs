@@ -600,7 +600,6 @@ impl WirePeer {
     fn send_state(&self, record: wire::ClientStateRecord) {
         let bytes = codec::encode_client(&wire::ClientStateBatch {
             records: vec![record],
-            ..Default::default()
         })
         .unwrap();
         assert_eq!(

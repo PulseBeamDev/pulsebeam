@@ -4397,7 +4397,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "str0m 0.22.0",
  "tempfile",
  "tokio",
  "tokio-util",

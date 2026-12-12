@@ -21,9 +21,7 @@ sim = [
     "dep:axum",
     "dep:futures",
 ]
-# RTP header extension serializers. Only the str0m glue needs this; the codecs
-# themselves are transport-agnostic.
-str0m = ["dep:str0m"]
+
 # Shared descriptor fixtures for downstream crates' tests.
 test-utils = []
 
@@ -46,10 +44,9 @@ uuid = { version = "1.23.2", features = ["v7"] }
 axum = { version = "^0.8", optional = true }
 turmoil = { workspace = true, optional = true }
 reqwest = { version = "0.13.4", optional = true }
-str0m = { workspace = true, optional = true }
 
 [dev-dependencies]
+str0m.workspace = true
 bolero = "=0.13.7"
 bolero-generator = "=0.13.6"
-# Exercise the feature-gated str0m glue in this crate's own test runs.
-pulsebeam-core = { path = ".", features = ["str0m", "test-utils"] }
+pulsebeam-core = { path = ".", features = ["test-utils"] }

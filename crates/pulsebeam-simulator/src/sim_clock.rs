@@ -64,9 +64,8 @@ impl Drop for SimClocksGuard {
 /// Wall-clock epoch for the simulation: 2023-11-14T22:13:20Z, chosen only for being a plausible
 /// recent date.
 ///
-/// `CLOCK_REALTIME` cannot start at zero. Callers legitimately treat it as a real date and look
-/// *backwards* from it — str0m computes `SystemTime::now() - 1h` and panics if the result is
-/// before the Unix epoch. Monotonic time has no such constraint and starts at zero.
+/// Leave room for callers to subtract durations from wall time without
+/// crossing the Unix epoch. Monotonic time starts at zero.
 const SIM_EPOCH_SECS: u64 = 1_700_000_000;
 
 fn sim_elapsed() -> Duration {

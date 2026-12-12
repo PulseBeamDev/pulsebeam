@@ -22,17 +22,12 @@ mod workload;
 #[cfg(test)]
 #[ctor::ctor(unsafe)]
 fn init() {
-    // Honour RUST_LOG when set so a failing sim can be re-run at TRACE for a specific target
-    // (e.g. RUST_LOG=str0m::bwe_=trace). Without it, default to DEBUG for everything.
-    if std::env::var("RUST_LOG").is_ok() {
-        let _ = tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt().with_test_writer();
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = subscriber
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_test_writer()
             .try_init();
     } else {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_test_writer()
-            .try_init();
+        let _ = subscriber.with_max_level(tracing::Level::DEBUG).try_init();
     }
 }

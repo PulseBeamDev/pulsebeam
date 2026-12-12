@@ -314,18 +314,6 @@ pub struct Connection {
     native_receivers: native_receiver::NativeReceivers,
     native_rtp: native_rtp::NativeRtp,
 
-    /// Attributes str0m's own logs to this participant, for the simulator only.
-    ///
-    /// str0m is a library and logs without any notion of which peer it is serving, so a trace
-    /// contains interleaved lines from every connection with nothing to tell them apart. That is
-    /// not a cosmetic problem: probe results were read off such a trace and attributed to the
-    /// wrong link, producing a confident and wrong diagnosis. A span makes the attribution part
-    /// of the record instead of an inference.
-    ///
-    /// Built once here rather than per call. Constructing a span allocates and records fields,
-    /// so doing it inside the poll loop is what makes this expensive; entering an existing one is
-    /// comparatively cheap. It is still `sim`-only, because on the packet path even that cost is
-    /// unwarranted for something only a human reading a trace benefits from.
     // Cold: touched rarely
     disconnect_reason: Option<DisconnectReason>,
     native_handoff: Option<EndpointHandoff>,
@@ -915,11 +903,7 @@ impl Connection {
             return None;
         }
 
-        // Entered once per poll cycle rather than per packet, so every str0m line produced by
-        // this participant's work carries its identity for the cost of one guard.
-        //
-        // Cloned first because the guard would otherwise hold a borrow of `self` for the whole
-        // function. `Span` is a handle, so this is a refcount bump rather than a rebuild.
+        // Attribute interleaved RTC traces once per turn without borrowing self.
         #[cfg(feature = "sim")]
         let sim_span = self.transport.sim_span.clone();
         #[cfg(feature = "sim")]

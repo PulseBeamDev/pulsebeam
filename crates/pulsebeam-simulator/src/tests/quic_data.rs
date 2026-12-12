@@ -819,7 +819,6 @@ fn quic_data_proposal(delivery: DataV1Delivery) -> Result<Vec<u8>> {
             }),
             execution: None,
         }],
-        ..Default::default()
     })
     .map_err(|error| anyhow::anyhow!("DATA proposal: {error:?}"))
 }
@@ -840,7 +839,6 @@ async fn prepare_subscription(
                 desired,
                 execution,
             }],
-            ..Default::default()
         })
         .map_err(|error| anyhow::anyhow!("subscriber state: {error:?}"))
     };
@@ -4144,7 +4142,6 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 }),
                 execution: None,
             }],
-            ..Default::default()
         })
         .map_err(|error| anyhow::anyhow!("DATA retirement: {error:?}"))?;
         client

@@ -163,12 +163,8 @@ pub(in crate::tests) async fn prove_projected_video(
         publisher.quic_peer() == Some(source_edge.edge),
         "DD publisher used an unexpected edge"
     );
-    let mut receiver = sim_quic_agent_with_placement(
-        viewer_edge.placement,
-        local,
-        viewer_token,
-        sim_placement,
-    )?;
+    let mut receiver =
+        sim_quic_agent_with_placement(viewer_edge.placement, local, viewer_token, sim_placement)?;
     let send = replay_graph(&mut publisher, &source, graph);
     let receive = async {
         prove_dd_cadence(
@@ -486,7 +482,10 @@ pub(in crate::tests) async fn connect_dd_publisher(
     })
     .await
     .with_context(|| format!("{codec:?} DD publication not installed"))??;
-    ensure!(publisher.quic_peer() == Some(edge), "DD publisher used an unexpected edge");
+    ensure!(
+        publisher.quic_peer() == Some(edge),
+        "DD publisher used an unexpected edge"
+    );
     Ok((publisher, source))
 }
 

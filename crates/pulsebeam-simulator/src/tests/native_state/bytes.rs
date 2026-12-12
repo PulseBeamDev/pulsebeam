@@ -101,7 +101,7 @@ async fn publisher(
                     .as_ref()
                     .context("no current publication")?
                     .send(value, None)
-                    .await?
+                    .await?;
             }
             Step::ProbeAfterBurst => {
                 let owner = publication.as_ref().context("no current publication")?;

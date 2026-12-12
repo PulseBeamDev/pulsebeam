@@ -1,8 +1,6 @@
 use super::*;
 
-#[cfg(feature = "str0m")]
 mod native_fixture;
-#[cfg(feature = "str0m")]
 use native_fixture::from_native;
 
 const SPARSE: &[u8] = &[
@@ -147,9 +145,8 @@ fn rejects_invalid_counts_rates_and_tails() {
     );
 }
 
-#[cfg(feature = "str0m")]
 #[test]
-fn existing_decoder_agrees_on_sparse_positions() -> Result<(), VlaReadError> {
+fn peer_decoder_agrees_on_sparse_positions() -> Result<(), VlaReadError> {
     use str0m::rtp::{ExtensionSerializer, ExtensionValues, vla as native};
     let mut fixtures = vec![SPARSE.to_vec()];
     for mask in 1u8..16 {
