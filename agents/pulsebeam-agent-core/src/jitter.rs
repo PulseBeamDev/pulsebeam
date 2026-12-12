@@ -140,7 +140,7 @@ struct ProvisionalStart<T> {
 pub struct Buffer<S, P, T = Duration> {
     source: S,
     limits: Limits,
-    queue: Pending<T, Input<S, P, T>>,
+    queue: Pending<T, (T, Input<S, P, T>)>,
     provisional: Option<ProvisionalStart<T>>,
     clock: Option<T>,
     timestamp: Option<u64>,
@@ -180,14 +180,23 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
     }
 
     pub fn push(&mut self, now: T, input: Input<S, P, T>) -> Push<S, P, T> {
-        self.push_with_headroom(
-            now,
-            input,
-            Usage {
-                packets: usize::MAX,
-                bytes: usize::MAX,
-            },
-        )
+        self.push_with_headroom(now, input, self.limits.capacity)
+    }
+
+    /// Choose an absolute playout time for one input. The policy sees the
+    /// proposed packet and its maximum delay deadline. The result is clamped
+    /// to that interval. A missing predecessor is settled by playout time;
+    /// the reorder limit and older pending deadlines can force earlier release.
+    pub fn push_with_policy(
+        &mut self,
+        now: T,
+        input: Input<S, P, T>,
+        release: impl FnOnce(&Input<S, P, T>, T) -> T,
+    ) -> Push<S, P, T> {
+        self.push_with_start(now, input, self.limits.capacity, false, |input, latest| {
+            let at = release(input, latest).clamp(input.arrived_at, latest);
+            (at, at)
+        })
     }
 
     /// Apply both the per-source limits and the unused portion of a caller's
@@ -199,7 +208,9 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         input: Input<S, P, T>,
         outer: Usage,
     ) -> Push<S, P, T> {
-        self.push_with_start(now, input, outer, false)
+        self.push_with_start(now, input, outer, false, |input, expiry| {
+            (input.arrived_at, expiry)
+        })
     }
 
     pub(crate) fn push_waiting_for_prefix(
@@ -207,15 +218,9 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         now: T,
         input: Input<S, P, T>,
     ) -> Push<S, P, T> {
-        self.push_with_start(
-            now,
-            input,
-            Usage {
-                packets: usize::MAX,
-                bytes: usize::MAX,
-            },
-            true,
-        )
+        self.push_with_start(now, input, self.limits.capacity, true, |input, expiry| {
+            (input.arrived_at, expiry)
+        })
     }
 
     fn push_with_start(
@@ -224,32 +229,36 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         input: Input<S, P, T>,
         outer: Usage,
         defer_origin: bool,
+        policy: impl FnOnce(&Input<S, P, T>, T) -> (T, T),
     ) -> Push<S, P, T> {
         let (sequence, expiry) = match self.classify(now, &input) {
             Ok(position) => position,
             Err(reason) => return Push::Rejected { input, reason },
         };
+        let (playout, expiry) = policy(&input, expiry);
         let cold = self.next_position().is_none();
-        let displaced =
-            match self
-                .queue
-                .insert(sequence, expiry, input.retained_bytes.get(), input, outer)
-            {
-                Ok(displaced) => displaced,
-                Err(input) => {
-                    return Push::Rejected {
-                        input,
-                        reason: Rejected::Capacity,
-                    };
-                }
-            };
+        let displaced = match self.queue.insert(
+            sequence,
+            expiry,
+            input.retained_bytes.get(),
+            (playout, input),
+            outer,
+        ) {
+            Ok(displaced) => displaced,
+            Err((_, input)) => {
+                return Push::Rejected {
+                    input,
+                    reason: Rejected::Capacity,
+                };
+            }
+        };
         if defer_origin && cold && now < expiry {
             self.provisional = Some(ProvisionalStart {
                 first: sequence,
                 until: expiry,
             });
         }
-        displaced.map_or(Push::Queued, Push::Evicted)
+        displaced.map_or(Push::Queued, |(_, input)| Push::Evicted(input))
     }
 
     /// Drop buffered work before a newly queued boundary. A Latest consumer
@@ -305,10 +314,16 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         if let Some(start) = &self.provisional {
             return Some(start.until);
         }
-        if self.queue.contains(next) || self.distance_exceeded(next) {
+        if self.distance_exceeded(next) {
             return Some(clock);
         }
-        self.queue.deadline()
+        let earliest = self.queue.deadline()?;
+        Some(
+            self.queue
+                .head()
+                .map_or(earliest, |(at, _)| (*at).min(earliest))
+                .max(clock),
+        )
     }
 
     /// Return at most one ordered packet or gap. Call repeatedly within the
@@ -324,7 +339,10 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         let Some(next) = self.next_position() else {
             return Ok(None);
         };
-        if let Some(input) = self.queue.release() {
+        if self.deadline().is_some_and(|due| now < due) {
+            return Ok(None);
+        }
+        if let Some((_, input)) = self.queue.release() {
             let timestamp = self.timestamp.map_or_else(
                 || Some(u64::from(input.timestamp)),
                 |anchor| extend_u32(input.timestamp, anchor).ok(),

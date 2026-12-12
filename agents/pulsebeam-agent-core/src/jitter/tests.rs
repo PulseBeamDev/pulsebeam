@@ -111,6 +111,29 @@ fn clock_alone_settles_gaps_and_late_input_cannot_reopen_them() {
 }
 
 #[test]
+fn caller_playout_bounds_wait_for_an_observed_hole_only() {
+    let mut buffer = Buffer::new(1, limits(64, 4, 32));
+    let at = ORIGIN;
+    let due = time(at, 5);
+    for sequence in [100, 102] {
+        assert!(matches!(
+            buffer.push_with_policy(at, packet(1, sequence, 1, at, 4), |_, latest| due
+                .min(latest)),
+            Push::Queued
+        ));
+    }
+    assert_eq!(buffer.deadline(), Some(due));
+    assert!(buffer.poll(time(at, 4)).unwrap().is_none());
+    assert_eq!(take(&mut buffer, due).0, 100);
+    assert!(
+        matches!(buffer.poll(due).unwrap(), Some(Output::Gap { sequence, .. }) if sequence == (101..102))
+    );
+    assert_eq!(take(&mut buffer, due).0, 102);
+    assert_eq!(buffer.deadline(), None);
+    assert!(buffer.poll(time(at, 100)).unwrap().is_none());
+}
+
+#[test]
 fn wrap_keeps_source_order_without_forcing_timestamp_order() {
     let now = ORIGIN;
     let mut b = Buffer::new(1, limits(64, 4, 32));

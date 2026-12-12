@@ -42,20 +42,7 @@ pub enum AdapterConfig {
     ByteSender(byte_record::SendConfig),
     /// The negotiated receive mode comes from the preparation, not the limits.
     ByteReceiver(byte_record::ReceiveConfig),
-    /// Order exact primary packets before the host's codec leaf sees them.
-    MediaReceiver(MediaReceiveConfig),
 }
-
-#[derive(Clone, Copy, Debug)]
-pub struct MediaReceiveConfig(jitter::Limits);
-
-impl MediaReceiveConfig {
-    pub fn new(delay: Duration, reorder: u16, packets: usize, bytes: usize) -> Option<Self> {
-        jitter::Limits::for_rtp(delay, reorder, packets, bytes).map(Self)
-    }
-}
-
-pub type MediaReceiveStep = jitter::Output<MediaScope, RtpPacket, Instant>;
 
 /// Evidence of an actual local install, not permission to use the binding.
 #[derive(Debug)]
@@ -138,7 +125,6 @@ enum Adapter {
     ByteReceiver(byte_record::Receiver),
     RawSender { next: u64 },
     RawReceiver,
-    MediaReceiver(Box<jitter::Buffer<MediaScope, RtpPacket, Instant>>),
 }
 
 pub use pulsebeam_rtc::{
@@ -151,6 +137,28 @@ pub struct Primary<'a> {
     pub scope: MediaScope,
     pub resource: u64,
     pub packet: &'a RtpPacket,
+}
+
+impl Primary<'_> {
+    /// Optional ordered delivery. Reading the primary directly is arrival order
+    /// and does not construct an input or allocate a queue.
+    pub fn jitter_input(&self) -> jitter::Input<MediaScope, RtpPacket, Instant> {
+        let packet = self.packet;
+        let bytes = packet
+            .extensions
+            .iter()
+            .fold(packet.payload.len(), |size, extension| {
+                size.saturating_add(extension.value.len())
+            });
+        jitter::Input {
+            source: self.scope,
+            sequence: packet.position,
+            timestamp: packet.header.timestamp,
+            arrived_at: packet.arrival,
+            retained_bytes: NonZeroUsize::new(bytes).unwrap_or(NonZeroUsize::MIN),
+            packet: packet.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -528,11 +536,6 @@ impl Bindings {
                 next: initial.into(),
             },
             (None, PayloadFormat::Media { .. }, Direction::EdgeToClient) => Adapter::RawReceiver,
-            (
-                Some(AdapterConfig::MediaReceiver(config)),
-                PayloadFormat::Media { .. },
-                Direction::EdgeToClient,
-            ) => Adapter::MediaReceiver(Box::new(jitter::Buffer::new(scope, config.0))),
             _ => return Err(InvalidProfile.into()),
         };
         let mut paused = rtp.clone();
@@ -748,75 +751,7 @@ impl Bindings {
         match &installed.adapter {
             Adapter::ByteSender(sender) => sender.deadline(),
             Adapter::ByteReceiver(receiver) => receiver.deadline(),
-            Adapter::RawSender { .. } | Adapter::RawReceiver | Adapter::MediaReceiver(_) => None,
-        }
-    }
-
-    /// Push one authenticated primary (possibly normalized RTX) on its exact
-    /// admitted lifetime. Old identities cannot consume the new buffer.
-    pub fn push_media_event(
-        &mut self,
-        now: Instant,
-        event: &pump::Event,
-    ) -> Result<Option<u64>, Error> {
-        let Some(Primary {
-            resource,
-            scope: source,
-            packet,
-        }) = self.primary(event)
-        else {
-            return Ok(None);
-        };
-        let Some(Adapter::MediaReceiver(buffer)) =
-            self.slots.get_mut(&resource).and_then(Slot::live_adapter)
-        else {
-            return Ok(None);
-        };
-        let bytes = packet
-            .extensions
-            .iter()
-            .fold(packet.payload.len(), |size, extension| {
-                size.saturating_add(extension.value.len())
-            });
-        let input = jitter::Input {
-            source,
-            sequence: packet.position,
-            timestamp: packet.header.timestamp,
-            arrived_at: packet.arrival,
-            retained_bytes: NonZeroUsize::new(bytes.max(1)).ok_or(Error::NotLive)?,
-            packet: packet.clone(),
-        };
-        match buffer.push(now, input) {
-            jitter::Push::Queued | jitter::Push::Evicted(_) => Ok(Some(resource)),
-            jitter::Push::Rejected {
-                reason: jitter::Rejected::Clock,
-                ..
-            } => Err(Error::ReceiveTime),
-            jitter::Push::Rejected { .. } => Ok(None),
-        }
-    }
-
-    pub fn poll_media_receive(
-        &mut self,
-        resource: u64,
-        now: Instant,
-    ) -> Result<Option<MediaReceiveStep>, Error> {
-        let Some(Adapter::MediaReceiver(buffer)) =
-            self.slots.get_mut(&resource).and_then(Slot::live_adapter)
-        else {
-            return Err(Error::NotLive);
-        };
-        buffer.poll(now).map_err(|_| Error::ReceiveTime)
-    }
-
-    pub fn media_receive_deadline(&self, resource: u64) -> Option<Instant> {
-        let Slot::Installed(installed) = self.slots.get(&resource)? else {
-            return None;
-        };
-        installed.live.as_ref()?;
-        match &installed.adapter {
-            Adapter::MediaReceiver(buffer) => buffer.deadline(),
-            _ => None,
+            Adapter::RawSender { .. } | Adapter::RawReceiver => None,
         }
     }
 

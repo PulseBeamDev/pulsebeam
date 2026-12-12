@@ -173,6 +173,12 @@ impl<T: Copy + Ord, P> Pending<T, P> {
         Ok(displaced)
     }
 
+    pub fn head(&self) -> Option<&P> {
+        self.entries
+            .get(&self.next_position()?)
+            .map(|(_, _, packet)| packet)
+    }
+
     pub fn release(&mut self) -> Option<P> {
         let position = self.next_position()?;
         let packet = self.remove(position)?;

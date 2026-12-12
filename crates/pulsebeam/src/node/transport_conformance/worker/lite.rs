@@ -16,11 +16,8 @@ use pulsebeam_agent_core::{
 };
 use pulsebeam_agent_lite::{
     ClientAttempt, ConnectionEntropy,
-    bindings::{
-        AdapterConfig, Bindings, MediaReceiveConfig, MediaReceiveStep, MediaScope, RtpPayload,
-        WriteError,
-    },
-    byte_record,
+    bindings::{AdapterConfig, Bindings, MediaScope, RtpPayload, WriteError},
+    byte_record, jitter,
     pump::{CloseReason, Event, Output},
     udp,
 };
@@ -101,21 +98,14 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
 
-    let voice_receive = MediaReceiveConfig::new(Duration::from_millis(60), 32, 32, 32_000)
-        .context("Lite audio jitter budget")?;
     let voice_sink = rx
-        .install(
-            "listen",
-            Some(AdapterConfig::MediaReceiver(voice_receive)),
-            false,
-            |desired| {
-                desired.audio.selected.push(TrackSelector {
-                    room: ROOM.into(),
-                    participant_id: SOURCE.into(),
-                    track_id: "voice".into(),
-                });
-            },
-        )
+        .install("listen", None, false, |desired| {
+            desired.audio.selected.push(TrackSelector {
+                room: ROOM.into(),
+                participant_id: SOURCE.into(),
+                track_id: "voice".into(),
+            });
+        })
         .await?;
     let byte_sink = rx
         .install(
@@ -1184,6 +1174,9 @@ async fn verify_opus(
     sink: &Installed,
 ) -> Result<()> {
     let payload = bytes::Bytes::from_static(DATA);
+    let limits = jitter::Limits::for_rtp(Duration::from_millis(60), 32, 32, 32_000)
+        .context("Lite audio jitter budget")?;
+    let mut ordered = jitter::Buffer::new(sink.scope, limits);
     timeout(Duration::from_secs(4), async {
         const SAMPLE: u32 = 960;
         let seed = RtpPayload {
@@ -1208,14 +1201,16 @@ async fn verify_opus(
                 if primary.scope != sink.scope {
                     return None;
                 }
-                let packet = primary.packet;
-                Some(
-                    bindings
-                        .push_media_event(at, &event)
-                        .map(|_| (packet.position, packet.forward_payload())),
-                )
+                let queued =
+                    ordered.push_with_policy(at, primary.jitter_input(), |_, latest| latest);
+                Some((
+                    primary.packet.position,
+                    primary.packet.forward_payload(),
+                    queued,
+                ))
             })?;
-            if let Some((position, mut projected)) = output.transpose()? {
+            if let Some((position, mut projected, queued)) = output {
+                ensure!(matches!(queued, jitter::Push::Queued));
                 ensure!(projected.payload == payload && projected.extensions.is_empty());
                 if let Some((start, timestamp)) = first {
                     ensure!(
@@ -1239,9 +1234,9 @@ async fn verify_opus(
                 }
             }
             if !released
-                && let Some(MediaReceiveStep::Packet { input, .. }) = rx
-                    .bindings_mut()?
-                    .poll_media_receive(sink.resource, receiver_clock)?
+                && let Some(jitter::Output::Packet { input, .. }) = ordered
+                    .poll(receiver_clock)
+                    .map_err(|_| anyhow!("jitter clock regressed"))?
             {
                 let packet = input.packet;
                 ensure!(packet.header.ssrc == sink.instance.primary && packet.payload == payload);
