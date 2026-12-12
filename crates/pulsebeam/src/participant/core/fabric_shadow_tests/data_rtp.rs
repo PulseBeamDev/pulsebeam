@@ -1,6 +1,5 @@
 use std::{
     future::Future,
-    num::NonZeroUsize,
     pin::pin,
     task::{Context, Waker},
 };
@@ -33,7 +32,7 @@ impl Endpoint {
             endpoint_pair(str0m::media::MediaKind::Audio, direction, false, Some(sid));
         let mut rtc = config.rtc.connection;
         let installation = rtc
-            .install_bounded_data_channel(
+            .install_data_channel(
                 pair.clock.monotonic.into(),
                 DataChannelConfig {
                     id: Some(DataChannelId::from_value(sid.get())),
@@ -43,8 +42,8 @@ impl Endpoint {
                     reliability: DataReliability::MaxRetransmits(0),
                     priority: DataChannelPriority::MEDIUM,
                     negotiated: true,
+                    framing: pulsebeam_rtc::DataChannelFraming::Primary(wire),
                 },
-                NonZeroUsize::new(wire.wire_budget()).unwrap(),
             )
             .unwrap();
         assert!(rtc.bind_rtp_data_channel(installation, wire).is_none());
@@ -222,20 +221,17 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             sender_ntp: None,
         });
     };
-    tx.inject(wire(output_scope), 1, b"wrong-ssrc");
-    tx.inject(
-        wire(pulsebeam_proto::data_endpoint::SctpRtpScope {
-            payload_type: 102,
-            ..input_scope
-        }),
-        2,
-        b"wrong-pt",
-    );
-    for _ in 0..16 {
-        tx.step(capture);
+    let wrong_pt = wire(pulsebeam_proto::data_endpoint::SctpRtpScope {
+        payload_type: 102,
+        ..input_scope
+    });
+    for other in [output, wrong_pt] {
+        assert!(
+            tx.rtc
+                .bind_rtp_data_channel(tx.installation, other)
+                .is_none()
+        );
     }
-    turn(&mut fabric);
-    assert!(subscriber.try_receive().is_none());
 
     // Short bytes are not byte-record headers. Fabric and both carrier edges
     // must forward the payload without using the application record format.
@@ -339,4 +335,25 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     }
     turn(&mut fabric);
     assert!(subscriber.try_receive().is_none());
+
+    tx.inject(output, 44, b"wrong-ssrc");
+    let mut closed = false;
+    for _ in 0..128 {
+        tx.step(|_, event| match event {
+            Event::DataChannel(DataChannelEvent::Closed { .. }) => closed = true,
+            Event::DataChannel(DataChannelEvent::Message { .. }) => {
+                panic!("invalid packet enqueued")
+            }
+            _ => {}
+        });
+        if closed {
+            break;
+        }
+    }
+    assert!(closed);
+    assert!(
+        tx.rtc
+            .bind_rtp_data_channel(tx.installation, input)
+            .is_none()
+    );
 }

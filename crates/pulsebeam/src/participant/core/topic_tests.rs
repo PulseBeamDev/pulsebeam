@@ -31,6 +31,7 @@ fn unowned_topic_channels_cannot_create_routes() {
                     ordered: false,
                     reliability: Reliability::MaxRetransmits(0),
                     negotiated: false,
+                    framing: pulsebeam_rtc::DataChannelFraming::Messages,
                     id: None,
                     priority: pulsebeam_rtc::DataChannelPriority::MEDIUM,
                     protocol: "".into(),

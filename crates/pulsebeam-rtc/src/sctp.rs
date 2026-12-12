@@ -6,7 +6,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    num::NonZeroUsize,
     sync::Arc,
     time::Instant,
 };
@@ -18,8 +17,9 @@ use dcsctp::api::{
 };
 
 use crate::{
-    AcceptError, ConnectionLimits, DataChannelConfig, DataChannelEvent, DataChannelId,
-    DataChannelPriority, DataChannelStats, DataMessage, DataReliability, Event, WriteError,
+    AcceptError, ConnectionLimits, DataChannelConfig, DataChannelEvent, DataChannelFraming,
+    DataChannelId, DataChannelPriority, DataChannelStats, DataMessage, DataReliability, Event,
+    WriteError,
     negotiation::{DtlsRole, SctpSessionFacts},
 };
 
@@ -196,13 +196,34 @@ struct ConfigLease {
     bytes: usize,
 }
 
+impl DataChannelFraming {
+    fn packet_bytes(self) -> Option<usize> {
+        match self {
+            Self::Messages => None,
+            Self::Primary(wire) => Some(wire.wire_budget()),
+            Self::Resource(wire) => Some(wire.wire_budget()),
+        }
+    }
+
+    fn accepts(self, message: &Message) -> bool {
+        match self {
+            Self::Messages => !message.payload.is_empty(),
+            Self::Primary(wire) => {
+                message.ppid == BINARY_PPID && wire.parse(&message.payload).is_ok()
+            }
+            Self::Resource(wire) => {
+                message.ppid == BINARY_PPID && wire.payload(&message.payload).is_some()
+            }
+        }
+    }
+}
+
 struct Channel {
     lifetime: Generation,
     id: DataChannelId,
     stream: StreamId,
     config: DataChannelConfig,
     config_lease: Arc<ConfigLease>,
-    receive_budget: Option<NonZeroUsize>,
     state: ChannelState,
     reserved_events: u8,
     opened_emitted: bool,
@@ -406,7 +427,6 @@ impl Association {
                 config_lease: Arc::new(ConfigLease {
                     bytes: config_bytes,
                 }),
-                receive_budget: None,
                 state: if negotiated && connected {
                     ChannelState::Open
                 } else {
@@ -438,15 +458,6 @@ impl Association {
         at: Instant,
         config: DataChannelConfig,
     ) -> Result<DataChannelInstallation, (WriteError, DataChannelConfig)> {
-        self.install_with_receive_budget(at, config, None)
-    }
-
-    pub(crate) fn install_with_receive_budget(
-        &mut self,
-        at: Instant,
-        config: DataChannelConfig,
-        receive_budget: Option<NonZeroUsize>,
-    ) -> Result<DataChannelInstallation, (WriteError, DataChannelConfig)> {
         let admission = (|| {
             if self.stopped
                 || self.shutdown_deadline.is_some()
@@ -457,13 +468,6 @@ impl Association {
             }
             let stream = StreamId(config.id.ok_or(WriteError::InvalidState)?.value());
             if !self.admits_stream(stream, StreamUse::Declare)
-                || receive_budget.is_some_and(|budget| {
-                    stream.0 == 0
-                        || config.ordered
-                        || config.reliability != DataReliability::MaxRetransmits(0)
-                        || budget.get() > self.max_inbound_message_bytes
-                        || budget.get() > self.max_outbound_message_bytes
-                })
                 || self.pending_installations.contains_key(&stream)
                 || self
                     .resetting
@@ -490,15 +494,6 @@ impl Association {
         events.commit(&mut self.events);
         self.future_events += usize::from(CHANNEL_NOTIFICATIONS);
         let channel = DataChannelId::from_value(stream.0);
-        if let Some(message_cap) = receive_budget {
-            // dcSCTP charges partial payload across all messages on the stream.
-            // Reordered fragments can belong to different legal RTP packets.
-            const PARTIAL_PACKET_BUDGET: NonZeroUsize = NonZeroUsize::new(32).unwrap();
-            self.socket.set_receive_budget(
-                stream,
-                Some(message_cap.saturating_mul(PARTIAL_PACKET_BUDGET)),
-            );
-        }
         self.pending_installations.insert(
             stream,
             Channel {
@@ -509,7 +504,6 @@ impl Association {
                 config_lease: Arc::new(ConfigLease {
                     bytes: config_bytes,
                 }),
-                receive_budget,
                 state: ChannelState::Opening,
                 reserved_events: CHANNEL_NOTIFICATIONS,
                 opened_emitted: false,
@@ -613,9 +607,6 @@ impl Association {
         };
         self.socket
             .set_stream_priority(stream, channel.config.priority.weight());
-        if channel.receive_budget.is_none() {
-            self.socket.set_receive_budget(stream, None);
-        }
         channel.state = ChannelState::Open;
         self.channels.insert(stream, channel);
         if self.pending_installations.is_empty() {
@@ -655,9 +646,6 @@ impl Association {
         self.future_events -= usize::from(channel.reserved_events);
         self.reset_runtime_bytes -= RESET_BYTES;
         self.release_config(channel.config_lease);
-        if channel.receive_budget.is_some() && !self.resetting.contains_key(&stream) {
-            self.socket.set_receive_budget(stream, None);
-        }
         if self.pending_installations.is_empty() {
             self.installation_cursor = None;
         }
@@ -682,6 +670,14 @@ impl Association {
 
     fn validate_channel_config(&self, config: &DataChannelConfig) -> Result<(), WriteError> {
         if (!self.allow_dcep && !config.negotiated)
+            || config.framing.packet_bytes().is_some_and(|bytes| {
+                !config.negotiated
+                    || config.id.is_none_or(|id| id.value() == 0)
+                    || config.ordered
+                    || config.reliability != DataReliability::MaxRetransmits(0)
+                    || bytes > self.max_inbound_message_bytes
+                    || bytes > self.max_outbound_message_bytes
+            })
             || !ownership::fits_config(
                 config.label.len(),
                 config.protocol.len(),
@@ -695,27 +691,19 @@ impl Association {
         Ok(())
     }
 
-    pub(crate) fn supports_unordered_data(
-        &self,
-        installation: DataChannelInstallation,
-        message_bytes: usize,
-    ) -> bool {
-        matches!(
-            self.installation_state(installation),
-            Some(DataChannelInstallationState::Open { .. })
-        ) && self
-            .channel(StreamId(installation.channel().value()))
-            .is_some_and(|channel| {
-                channel.config.negotiated
-                    && !channel.config.ordered
-                    && channel.config.reliability == DataReliability::MaxRetransmits(0)
-                    && channel
-                        .receive_budget
-                        .is_some_and(|cap| cap.get() == message_bytes)
-            })
-            && message_bytes != 0
-            && message_bytes <= self.max_inbound_message_bytes
-            && message_bytes <= self.max_outbound_message_bytes
+    pub(crate) fn primary(&self, installation: DataChannelInstallation) -> Option<crate::BareRtp> {
+        let DataChannelInstallationState::Open { .. } = self.installation_state(installation)?
+        else {
+            return None;
+        };
+        match self
+            .channel(StreamId(installation.channel().value()))?
+            .config
+            .framing
+        {
+            DataChannelFraming::Primary(wire) => Some(wire),
+            _ => None,
+        }
     }
 
     pub(crate) fn send_installed(
@@ -751,7 +739,7 @@ impl Association {
             let payload_bytes = match &message {
                 DataMessage::Text(bytes) | DataMessage::Binary(bytes) => bytes.len(),
             };
-            if entry.receive_budget.is_some()
+            if entry.config.framing.packet_bytes().is_some()
                 && !matches!(&message, DataMessage::Binary(bytes) if !bytes.is_empty())
             {
                 return Err(WriteError::InvalidState);
@@ -761,8 +749,10 @@ impl Association {
                 self.peer_max_message_bytes,
                 self.max_buffered_bytes,
             ) || entry
-                .receive_budget
-                .is_some_and(|cap| payload_bytes > cap.get())
+                .config
+                .framing
+                .packet_bytes()
+                .is_some_and(|cap| payload_bytes > cap)
             {
                 return Err(WriteError::MessageTooLarge);
             }
@@ -1163,10 +1153,6 @@ impl Association {
                         self.stopped = true;
                         break;
                     }
-                    SocketEvent::OnReceiveBudgetExceeded(stream) => {
-                        self.close_stream(stream);
-                        self.discard_installation(stream, true);
-                    }
                     SocketEvent::OnConnected()
                     | SocketEvent::OnConnectionRestarted()
                     | SocketEvent::OnError(_, _)
@@ -1247,7 +1233,13 @@ impl Association {
         }
         match message.ppid {
             DCEP_PPID => {
-                if !self.allow_dcep || message.payload.len() > MAX_DCEP_MESSAGE_BYTES {
+                if !self.allow_dcep
+                    || message.payload.len() > MAX_DCEP_MESSAGE_BYTES
+                    || self
+                        .channel(stream)
+                        .is_some_and(|channel| channel.config.negotiated)
+                    || self.pending_installations.contains_key(&stream)
+                {
                     self.close_stream(stream);
                 } else {
                     self.handle_dcep(stream, &message.payload);
@@ -1265,17 +1257,11 @@ impl Association {
                 if self.reset_all_cursor.is_some() || channel.state != ChannelState::Open {
                     return;
                 }
-                if channel.receive_budget.is_some()
-                    && (message.ppid != BINARY_PPID || message.payload.is_empty())
-                {
-                    return;
-                }
                 let empty = message.ppid == EMPTY_TEXT_PPID || message.ppid == EMPTY_BINARY_PPID;
                 let semantic_len = if empty { 0 } else { message.payload.len() };
                 if !ownership::fits_inbound(semantic_len, self.max_inbound_message_bytes)
-                    || channel
-                        .receive_budget
-                        .is_some_and(|cap| semantic_len > cap.get())
+                    || (empty && message.payload.len() != 1)
+                    || !channel.config.framing.accepts(&message)
                 {
                     self.close_stream(stream);
                     return;
@@ -1380,7 +1366,6 @@ impl Association {
                         config_lease: Arc::new(ConfigLease {
                             bytes: config_bytes,
                         }),
-                        receive_budget: None,
                         state: ChannelState::Open,
                         reserved_events: CHANNEL_NOTIFICATIONS,
                         opened_emitted: false,
@@ -1567,13 +1552,6 @@ impl Association {
             }
             self.resetting.remove(&stream);
             self.reset_runtime_bytes -= RESET_BYTES;
-            if self
-                .pending_installations
-                .get(&stream)
-                .is_none_or(|pending| pending.receive_budget.is_none())
-            {
-                self.socket.set_receive_budget(stream, None);
-            }
             self.activate_installation(stream);
             self.release_idle_events();
             self.release_idle_packets();
@@ -1979,6 +1957,7 @@ fn decode_dcep_open(payload: &[u8]) -> Option<DataChannelConfig> {
         reliability,
         priority,
         negotiated: false,
+        framing: DataChannelFraming::Messages,
     })
 }
 
@@ -1996,6 +1975,7 @@ mod tests {
             reliability,
             priority: DataChannelPriority::HIGH,
             negotiated: false,
+            framing: DataChannelFraming::Messages,
         }
     }
 
@@ -2867,9 +2847,8 @@ mod tests {
             left.open(now, dcep.clone()),
             Err((WriteError::InvalidState, dcep))
         );
-        assert!(!left.supports_unordered_data(original, 1_058));
-        assert!(!left.supports_unordered_data(original, limits.max_inbound_data_message_bytes + 1));
-        assert!(!right.supports_unordered_data(original, 1_058));
+        assert_eq!(left.primary(original), None);
+        assert_eq!(right.primary(original), None);
         assert_eq!(right.installation_state(original), None);
         right.cancel_installation(now, original).unwrap();
         assert!(right.channel(stream).unwrap().state == ChannelState::Open);
@@ -2983,9 +2962,9 @@ mod tests {
         control.negotiated = true;
         control.id = Some(signal);
         left.open(now, data.clone()).unwrap();
-        let installation = right
-            .install_with_receive_budget(now, data, NonZeroUsize::new(LIMIT))
-            .unwrap();
+        let wire = crate::BareRtp::new(7, 102, u16::try_from(LIMIT).unwrap()).unwrap();
+        data.framing = DataChannelFraming::Primary(wire);
+        let installation = right.install(now, data).unwrap();
         left.open(now, control.clone()).unwrap();
         right.open(now, control).unwrap();
         left.connect(now);
@@ -3000,8 +2979,10 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(right.supports_unordered_data(installation, LIMIT));
-        let legal = Bytes::from(vec![1; LIMIT]);
+        assert_eq!(right.primary(installation), Some(wire));
+        let mut packet = Vec::with_capacity(LIMIT);
+        assert!(wire.write(1, 2, true, &vec![1; wire.payload_budget()], &mut packet));
+        let legal = Bytes::from(packet);
         let sibling = Bytes::from(vec![4; LIMIT]);
         let mut tails = Vec::new();
         for (id, bytes) in [(stream, &legal), (signal, &sibling)] {
@@ -3031,12 +3012,10 @@ mod tests {
         assert_eq!(right.queued_inbound_payload_bytes, 0);
         right_events.clear();
 
-        left.send(
-            now,
-            stream,
-            DataMessage::Binary(Bytes::from(vec![2; LIMIT + 1])),
-        )
-        .unwrap();
+        let mut oversized = legal.to_vec();
+        oversized.push(2);
+        left.send(now, stream, DataMessage::Binary(oversized.into()))
+            .unwrap();
         let independent = Bytes::from(vec![3; 4_096]);
         left.send(now, signal, DataMessage::Binary(independent.clone()))
             .unwrap();
@@ -3048,7 +3027,7 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(!right.supports_unordered_data(installation, LIMIT));
+        assert_eq!(right.primary(installation), None);
         assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Closed { channel }) if *channel == stream)));
         assert!(!right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, .. }) if *channel == stream)));
         assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == signal && *bytes == independent)));
@@ -4169,7 +4148,11 @@ mod tests {
         right.handle_message(Message::new(
             StreamId(channels[1].value()),
             EMPTY_TEXT_PPID,
-            Vec::with_capacity(128),
+            {
+                let mut bytes = Vec::with_capacity(128);
+                bytes.push(0);
+                bytes
+            },
         ));
         assert_eq!(right.queued_inbound_payload_bytes, capacity);
         let received = right

@@ -947,25 +947,6 @@ impl RtcConnection {
         sctp.install(at, config)
     }
 
-    /// Install an unordered, zero-retransmit binary channel with a whole-message
-    /// size limit and a receive-side partial payload budget on this exact stream.
-    /// Stream zero is reserved for existing signaling.
-    pub fn install_bounded_data_channel(
-        &mut self,
-        at: Instant,
-        config: DataChannelConfig,
-        receive_budget: std::num::NonZeroUsize,
-    ) -> Result<crate::DataChannelInstallation, (WriteError, DataChannelConfig)> {
-        let at = self.time.observe(at);
-        if let Err(reason) = self.check_writable() {
-            return Err((reason, config));
-        }
-        let Some(sctp) = self.sctp.as_mut() else {
-            return Err((WriteError::InvalidState, config));
-        };
-        sctp.install_with_receive_budget(at, config, Some(receive_budget))
-    }
-
     /// Read the actual state of this installation lifetime, not the current SID
     /// occupant. Existing channel events wake the caller; query this token before
     /// attaching a completion. None means canceled, failed, retired or unavailable.
@@ -974,18 +955,6 @@ impl RtcConnection {
         installation: crate::DataChannelInstallation,
     ) -> Option<crate::DataChannelInstallationState> {
         self.sctp.as_ref()?.installation_state(installation)
-    }
-
-    /// Check that this open installation uses the requested complete-message
-    /// and partial-reassembly bound on an unordered, zero-retransmit channel.
-    pub fn supports_unordered_data(
-        &self,
-        installation: crate::DataChannelInstallation,
-        message_bytes: usize,
-    ) -> bool {
-        self.sctp
-            .as_ref()
-            .is_some_and(|sctp| sctp.supports_unordered_data(installation, message_bytes))
     }
 
     /// Cancel only this installation. Before physical admission no reset is

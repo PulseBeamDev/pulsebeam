@@ -145,6 +145,7 @@ fn data_channel_admission_is_independent_of_buffered_payload_backpressure() {
         reliability: pulsebeam_rtc::DataReliability::Reliable,
         priority: pulsebeam_rtc::DataChannelPriority::MEDIUM,
         negotiated: false,
+        framing: pulsebeam_rtc::DataChannelFraming::Messages,
     };
     fixture
         .connection

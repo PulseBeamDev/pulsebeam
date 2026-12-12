@@ -145,7 +145,15 @@ application limit and a DCEP OPEN (12 header bytes and two independently
 length-prefixed fields, up to 131,082 bytes total). Without DCEP, only
 negotiated channels are allowed and the ceiling is the application limit,
 or one byte for empty messages. The edge uses negotiated channels and
-advertises the packet limit. A completed oversized message resets its stream.
+advertises the packet limit.
+
+Use `DataChannelFraming::Messages` for ordinary text and binary messages.
+For negotiated unordered channels with zero retransmissions, `Primary` binds
+an exact RTP scope and `Resource` identifies the inbound control sender.
+RTC validates each completed packet's PPID, framing and size before queuing
+an event. A violation closes that stream. Queued messages must still match the
+open installation at delivery. Incomplete messages share the association
+window, not a separate allowance per stream.
 
 The peer's advertised maximum independently bounds every outbound SCTP user
 message, including DCEP. An omitted peer attribute means 64 KiB; zero means no

@@ -24,6 +24,10 @@ impl SctpResourceRtp {
         Some(Self(BareRtp::new(ssrc, 111, wire_bytes)?))
     }
 
+    pub fn wire_budget(self) -> usize {
+        self.0.wire_budget()
+    }
+
     pub fn packet(self, sequence: u16, timestamp: u32, payload: &[u8]) -> Option<Vec<u8>> {
         if payload.is_empty() || payload.len() > self.0.payload_budget() {
             return None;

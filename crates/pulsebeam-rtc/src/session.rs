@@ -584,6 +584,14 @@ pub enum PlayoutDelayError {
     NotExactlyRepresentable,
 }
 
+/// Framing checked at completion, before an application event is queued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DataChannelFraming {
+    Messages,
+    Primary(crate::BareRtp),
+    Resource(crate::SctpResourceRtp),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataChannelConfig {
     pub id: Option<DataChannelId>,
@@ -593,6 +601,7 @@ pub struct DataChannelConfig {
     pub reliability: DataReliability,
     pub priority: DataChannelPriority,
     pub negotiated: bool,
+    pub framing: DataChannelFraming,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

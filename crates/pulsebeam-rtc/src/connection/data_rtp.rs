@@ -25,7 +25,9 @@ impl RtcConnection {
         installation: DataChannelInstallation,
         wire: BareRtp,
     ) -> Option<RtpDataChannel> {
-        self.supports_unordered_data(installation, wire.wire_budget())
+        self.sctp
+            .as_ref()
+            .is_some_and(|sctp| sctp.primary(installation) == Some(wire))
             .then_some(RtpDataChannel { installation, wire })
     }
 
@@ -37,7 +39,9 @@ impl RtcConnection {
         message: &'a DataMessage,
     ) -> Option<RtpDataPacket<'a>> {
         if installation != binding.installation
-            || !self.supports_unordered_data(binding.installation, binding.wire.wire_budget())
+            || self
+                .bind_rtp_data_channel(installation, binding.wire)
+                .is_none()
         {
             return None;
         }
@@ -58,7 +62,10 @@ impl RtcConnection {
         marker: bool,
         payload: &[u8],
     ) -> Result<(), WriteError> {
-        if !self.supports_unordered_data(binding.installation, binding.wire.wire_budget()) {
+        if self
+            .bind_rtp_data_channel(binding.installation, binding.wire)
+            .is_none()
+        {
             return Err(WriteError::InvalidState);
         }
         if payload.len() > binding.wire.payload_budget() {

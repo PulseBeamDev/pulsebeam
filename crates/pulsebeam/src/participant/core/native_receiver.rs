@@ -761,9 +761,11 @@ impl Connection {
         };
         let expected = if let Some(fabric) = &receiver.fabric {
             crate::participant::transport::fabric_data_config(fabric.parameters).filter(|_| {
-                receiver
-                    .installation
-                    .is_some_and(|installation| self.transport.supports_fabric_data(installation))
+                receiver.installation.is_some_and(|installation| {
+                    self.transport
+                        .bind_rtp_data(installation, fabric.parameters)
+                        .is_some()
+                })
             })
         } else {
             Some(crate::participant::transport::native_data_config(

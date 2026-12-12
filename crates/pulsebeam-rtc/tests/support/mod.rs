@@ -1111,6 +1111,7 @@ impl<M> PeerFixture<M> {
                         reliability: DataReliability::Reliable,
                         priority: DataChannelPriority::MEDIUM,
                         negotiated: true,
+                        framing: pulsebeam_rtc::DataChannelFraming::Messages,
                     },
                 )
                 .expect("reserve negotiated channel zero before transport readiness");

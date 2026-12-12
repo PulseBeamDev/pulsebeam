@@ -10,6 +10,7 @@ use crate::media::ChannelId;
 pub(crate) fn native_signaling_config() -> DataChannelConfig {
     DataChannelConfig {
         id: Some(ChannelId::from_value(0)),
+        framing: pulsebeam_rtc::DataChannelFraming::Messages,
         label: "v1/sys/signaling".into(),
         protocol: "".into(),
         ordered: true,
@@ -19,18 +20,22 @@ pub(crate) fn native_signaling_config() -> DataChannelConfig {
     }
 }
 
-pub(crate) fn web_resource_config() -> DataChannelConfig {
+pub(crate) fn web_resource_config() -> Option<DataChannelConfig> {
     use pulsebeam_core::rtp_wire::resource::{SCTP_RESOURCE_CHANNEL, SCTP_RESOURCE_LABEL};
 
-    DataChannelConfig {
+    Some(DataChannelConfig {
         id: Some(ChannelId::from_value(SCTP_RESOURCE_CHANNEL)),
         label: SCTP_RESOURCE_LABEL.into(),
+        framing: pulsebeam_rtc::DataChannelFraming::Resource(pulsebeam_rtc::SctpResourceRtp::new(
+            pulsebeam_rtc::ResourceSender::Client,
+            pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES,
+        )?),
         protocol: "".into(),
         ordered: false,
         reliability: DataReliability::MaxRetransmits(0),
         priority: DataChannelPriority::LOW,
         negotiated: true,
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -41,6 +46,7 @@ pub(crate) struct SignalingChannel {
     ordered: bool,
     reliability: DataReliability,
     negotiated: bool,
+    framing: pulsebeam_rtc::DataChannelFraming,
 }
 
 impl SignalingChannel {
@@ -52,6 +58,7 @@ impl SignalingChannel {
             ordered: config.ordered,
             reliability: config.reliability,
             negotiated: config.negotiated,
+            framing: config.framing,
         }
     }
 
@@ -68,6 +75,7 @@ impl SignalingChannel {
             && config.ordered == self.ordered
             && config.reliability == self.reliability
             && config.negotiated == self.negotiated
+            && config.framing == self.framing
     }
 }
 

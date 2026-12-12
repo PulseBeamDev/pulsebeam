@@ -4294,7 +4294,8 @@ impl ControllerActor {
                             }
                             _ => NegotiatorError::InvalidResources.into(),
                         })?;
-                    let resource = crate::participant::signaling::web_resource_config();
+                    let resource = crate::participant::signaling::web_resource_config()
+                        .ok_or(NegotiatorError::InvalidResources)?;
                     resources.web_resource_channel = Some(
                         crate::participant::signaling::SignalingChannel::compile(&resource),
                     );

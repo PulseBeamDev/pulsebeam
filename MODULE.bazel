@@ -280,15 +280,6 @@ crate.annotation(
     ],
     patch_args = ["-p1"],
 )
-# DATA_V1 streams bound partial payload at the reassembly owner, not after
-# handing a complete SCTP message to the application.
-crate.annotation(
-    crate = "dcsctp",
-    version = "=0.1.14",
-    repositories = ["crates"],
-    patches = ["//tools:patches/dcsctp-receive-budget.patch"],
-    patch_args = ["-p1"],
-)
 # Established-stream retry mechanism adapted from upstream turmoil-net ad57de6.
 # Keep legacy Sim integration; SYN and final-close semantics remain upstream 0.7.2.
 crate.annotation(

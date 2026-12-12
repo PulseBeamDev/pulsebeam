@@ -591,7 +591,8 @@ impl Connection {
         let expected = if let Some(fabric) = &publication.fabric {
             super::super::transport::fabric_data_config(fabric.parameters).filter(|_| {
                 self.transport
-                    .supports_fabric_data(publication.installation)
+                    .bind_rtp_data(publication.installation, fabric.parameters)
+                    .is_some()
             })
         } else {
             Some(super::super::transport::native_data_config(

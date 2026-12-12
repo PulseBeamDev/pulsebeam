@@ -24,6 +24,7 @@ fn config(reliability: DataReliability, ordered: bool) -> DataChannelConfig {
         reliability,
         priority: DataChannelPriority::HIGH,
         negotiated: false,
+        framing: pulsebeam_rtc::DataChannelFraming::Messages,
     }
 }
 
