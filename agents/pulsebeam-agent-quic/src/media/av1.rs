@@ -441,7 +441,7 @@ mod tests {
             0x12, 0, 0x0a, 1, 0xab, 0x36, 0x28, 4, 0x49, 0x83, 0xfe, 0xdc,
         ];
         let packets: Vec<_> = packetize(
-            PacketBudget::new(17, 0).unwrap(),
+            PacketBudget::new(5).unwrap(),
             u32::MAX,
             9,
             true,
@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(packets[2].payload, [0x90, 0xfe, 0xdc]);
         assert_eq!(packets[1].sequence, 0);
         assert!(packets[0].first && packets[2].last && !packets[2].marker);
-        let combined = packetize(PacketBudget::new(22, 0).unwrap(), 1, 9, true, true, &stream)
+        let combined = packetize(PacketBudget::new(10).unwrap(), 1, 9, true, true, &stream)
             .unwrap()
             .next()
             .unwrap();
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(reader.finish().unwrap().data, stream[2..]);
         assert!(matches!(
             packetize(
-                PacketBudget::new(20, 0).unwrap(),
+                PacketBudget::new(8).unwrap(),
                 0,
                 0,
                 true,

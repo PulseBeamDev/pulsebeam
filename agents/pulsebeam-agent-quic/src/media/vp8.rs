@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn writes_partition_starts_and_wraps_without_exceeding_budget() {
-        let budget = PacketBudget::new(15, 0).unwrap();
+        let budget = PacketBudget::new(3).unwrap();
         let packets = packetize(budget, u32::MAX, 9, &[&[0, 1, 2], &[3, 4]])
             .unwrap()
             .collect::<Vec<_>>();

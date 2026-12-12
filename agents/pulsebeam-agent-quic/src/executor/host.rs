@@ -20,13 +20,16 @@ use pulsebeam_core::{
         FabricPacket, Header, Profile,
         packet::{Agreement, BASE_BYTES, MAX_PACKET_BYTES},
     },
-    h264::{Depacketizer, MAX_ACCESS_UNIT_SIZE, Packetization, PacketizedChunk, Packetizer},
+    media::{H264, H264Packets, Packet, PacketBudget, PacketizeError},
 };
 use tokio::time::{self, Instant};
 
 use crate::{
     data_bindings::{FabricOffer, rtp_profile},
-    media::units::{Codec, SenderReport},
+    media::{
+        jitter::GapReason,
+        units::{self, Codec, SenderReport},
+    },
     records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
     transport::{
         self, DatagramAdmission,
@@ -45,7 +48,6 @@ const HTTP_BODY_LIMIT: usize = 2048;
 const HTTP_IN_FLIGHT: usize = 64;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const EFFECTS_PER_TURN: usize = 32;
-const RTP_HEADER: usize = 12;
 const MAX_VIDEO_SEND_AGE: Duration = Duration::from_millis(120);
 
 type Work<T> = Pin<Box<dyn Future<Output = T>>>;
@@ -93,10 +95,9 @@ struct PendingVideo {
     track_id: String,
     generation: Generation,
     binding: NonZeroU16,
-    timestamp: u32,
     accepted_at: Instant,
-    packets: Packetization,
-    next: PacketizedChunk,
+    packets: H264Packets,
+    next: Packet<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,57 +128,6 @@ pub struct ReceivedH264 {
     pub access_unit: Vec<u8>,
 }
 
-#[derive(Default)]
-struct VideoAssembly {
-    depacketizer: Depacketizer,
-    last: Option<(u16, u32)>,
-    first_sequence: u16,
-    discard: bool,
-}
-
-impl VideoAssembly {
-    fn push(
-        &mut self,
-        sequence: u16,
-        timestamp: u32,
-        marker: bool,
-        payload: &[u8],
-    ) -> Option<(u16, Vec<u8>)> {
-        let mut start = true;
-        if let Some((previous, time)) = self.last {
-            let distance = sequence.wrapping_sub(previous);
-            if distance == 0 || distance >= 0x8000 {
-                return None;
-            }
-            start = timestamp != time;
-            if distance != 1 {
-                self.depacketizer.reset();
-                self.discard = true;
-            } else if start {
-                self.discard = false;
-            }
-        }
-        self.last = Some((sequence, timestamp));
-        if self.discard {
-            return None;
-        }
-        if start {
-            self.first_sequence = sequence;
-        }
-        match self.depacketizer.push(payload, start, marker) {
-            Ok(Some(frame)) => {
-                self.discard = true;
-                Some((self.first_sequence, frame))
-            }
-            Ok(None) => None,
-            Err(_) => {
-                self.discard = true;
-                None
-            }
-        }
-    }
-}
-
 const MAX_QUEUED_RTP: usize = 32;
 const MAX_QUEUED_OPUS: usize = 32;
 const MAX_QUEUED_H264: usize = 2;
@@ -205,7 +155,7 @@ pub struct Agent {
     media_senders: BTreeMap<(MediaKind, String), MediaSender>,
     pending_video: Option<PendingVideo>,
     video_refresh: VecDeque<VideoRefresh>,
-    video_assemblies: BTreeMap<(Generation, NonZeroU16), VideoAssembly>,
+    video_assemblies: BTreeMap<(Generation, NonZeroU16), units::Depacketizer<Binding>>,
     received_h264: VecDeque<(Generation, NonZeroU16, ReceivedH264)>,
     received_opus: VecDeque<(Generation, NonZeroU16, ReceivedOpus)>,
     raw_rtp: Option<RawRtp>,
@@ -878,9 +828,6 @@ impl Agent {
         if self.pending_video.is_some() {
             return Err(H264SendError::Busy);
         }
-        if access_unit.len() > MAX_ACCESS_UNIT_SIZE {
-            return Err(H264SendError::Size);
-        }
         let live = self
             .core
             .quic_rtp_publication(pulsebeam_agent_core::MediaKind::Video, track_id)
@@ -898,13 +845,19 @@ impl Agent {
             return Err(H264SendError::NotReady);
         }
         // The packetizer's ordinary output fits a Whole frame on every path.
-        let mut packets = Packetizer::new(WHOLE_CAPACITY - BASE_BYTES).into_packets(access_unit);
+        let mut packets = PacketBudget::new(WHOLE_CAPACITY - BASE_BYTES)
+            .and_then(H264::new)
+            .ok_or(H264SendError::Size)?
+            .packetize(0, timestamp, access_unit)
+            .map_err(|error| match error {
+                PacketizeError::TooLarge => H264SendError::Size,
+                _ => H264SendError::InvalidAccessUnit,
+            })?;
         let next = packets.next().ok_or(H264SendError::InvalidAccessUnit)?;
         self.pending_video = Some(PendingVideo {
             track_id: track_id.into(),
             generation: live.generation,
             binding: live.binding,
-            timestamp,
             accepted_at: Instant::now(),
             packets,
             next,
@@ -931,8 +884,8 @@ impl Agent {
         match self.offer_media_rtp(
             kind,
             &video.track_id,
-            video.timestamp,
-            video.next.end_of_frame,
+            video.next.timestamp,
+            video.next.marker,
             &video.next.payload,
         ) {
             Ok(()) => {
@@ -1023,22 +976,11 @@ impl Agent {
         None
     }
 
-    fn receive_h264(&mut self, generation: Generation, binding: NonZeroU16, packet: &[u8]) {
-        let Some(live) = self
-            .core
-            .quic_rtp_receivers(MediaKind::Video)
-            .find(|live| live.generation == generation && live.binding == binding)
-        else {
-            return;
-        };
-        let Some(([0x80, pt, a, b, c, d, e, f, g, h, i, j], payload)) =
-            packet.split_first_chunk::<RTP_HEADER>()
-        else {
-            return;
-        };
-        if *pt & 0x7f != live.payload_type || u32::from_be_bytes([*g, *h, *i, *j]) != live.ssrc {
-            return;
-        }
+    fn receive_h264(&mut self, input: ReceivedPacket) {
+        let Binding {
+            generation,
+            id: binding,
+        } = input.binding;
         let key = (generation, binding);
         if self.video_assemblies.len() >= MAX_H264_ASSEMBLIES
             && !self.video_assemblies.contains_key(&key)
@@ -1052,21 +994,27 @@ impl Agent {
                 let Some(idle) = self
                     .video_assemblies
                     .iter()
-                    .find_map(|(key, assembly)| assembly.discard.then_some(*key))
+                    .find_map(|(key, assembly)| (!assembly.assembling_h264()).then_some(*key))
                 else {
                     return;
                 };
                 self.video_assemblies.remove(&idle);
             }
         }
-        let timestamp = u32::from_be_bytes([*c, *d, *e, *f]);
-        let last_sequence = u16::from_be_bytes([*a, *b]);
-        if let Some((first_sequence, access_unit)) = self
+        let assembly = self
             .video_assemblies
             .entry(key)
-            .or_default()
-            .push(last_sequence, timestamp, *pt & 0x80 != 0, payload)
+            .or_insert_with(|| units::Depacketizer::new(input.binding, Codec::H264));
+        let position = u64::from(input.extended_sequence());
+        if let Some(expected) = assembly.next_position()
+            && position > expected
         {
+            let _ = assembly.gap(input.binding, expected..position, GapReason::ReorderLimit);
+        }
+        if let Ok(Some(units::Event::Unit(unit))) =
+            assembly.push(input.binding, input.ordered(position, None))
+        {
+            let [.., a, b] = unit.first_sequence.to_be_bytes();
             if self.received_h264.len() >= MAX_QUEUED_H264 {
                 let _ = self.received_h264.pop_front();
             }
@@ -1074,11 +1022,11 @@ impl Agent {
                 generation,
                 binding,
                 ReceivedH264 {
-                    publication_id: live.publication_id.into(),
-                    timestamp,
-                    first_sequence,
-                    last_sequence,
-                    access_unit,
+                    timestamp: input.timestamp(),
+                    first_sequence: u16::from_be_bytes([a, b]),
+                    last_sequence: input.sequence(),
+                    publication_id: input.publication_id,
+                    access_unit: unit.data,
                 },
             ));
         }
@@ -1106,31 +1054,20 @@ impl Agent {
         None
     }
 
-    fn receive_opus(&mut self, generation: Generation, binding: NonZeroU16, packet: &[u8]) {
-        let Some(live) = self
-            .core
-            .quic_rtp_receivers(MediaKind::Audio)
-            .find(|live| live.generation == generation && live.binding == binding)
-        else {
-            return;
-        };
-        let Some(([0x80, pt, a, b, c, d, e, f, g, h, i, j], payload)) =
-            packet.split_first_chunk::<12>()
-        else {
-            return;
-        };
-        if payload.is_empty()
-            || *pt & 0x7f != live.payload_type
-            || u32::from_be_bytes([*g, *h, *i, *j]) != live.ssrc
-        {
+    fn receive_opus(&mut self, input: ReceivedPacket) {
+        let Binding {
+            generation,
+            id: binding,
+        } = input.binding;
+        if input.payload().is_empty() {
             return;
         }
         let frame = ReceivedOpus {
-            publication_id: live.publication_id.to_owned(),
-            sequence: u16::from_be_bytes([*a, *b]),
-            timestamp: u32::from_be_bytes([*c, *d, *e, *f]),
-            marker: *pt & 0x80 != 0,
-            payload: payload.to_vec(),
+            sequence: input.sequence(),
+            timestamp: input.timestamp(),
+            marker: input.marker(),
+            payload: input.payload().to_vec(),
+            publication_id: input.publication_id,
         };
         if self.received_opus.len() >= MAX_QUEUED_OPUS {
             self.received_opus.pop_front();
@@ -1275,23 +1212,26 @@ impl Agent {
             generation,
             id: binding,
         };
+        let Some(live) = self
+            .core
+            .quic_rtp_receivers(kind)
+            .find(|live| live.generation == generation && live.binding == binding)
+        else {
+            return Ok(());
+        };
+        if live.payload_type != payload_type || live.ssrc != ssrc {
+            return Ok(());
+        }
+        let input = ReceivedPacket {
+            binding: id,
+            publication_id: live.publication_id.to_owned(),
+            kind,
+            arrived_at,
+            ssrc,
+            payload_type,
+            packet,
+        };
         if self.timed.contains_key(&id) || self.raw_rtp.is_some() {
-            let Some(live) = self
-                .core
-                .quic_rtp_receivers(kind)
-                .find(|live| live.generation == generation && live.binding == binding)
-            else {
-                return Ok(());
-            };
-            let input = ReceivedPacket {
-                binding: id,
-                publication_id: live.publication_id.to_owned(),
-                kind,
-                arrived_at,
-                ssrc,
-                payload_type,
-                packet,
-            };
             let now = Instant::now().into_std();
             let report = self.report_at(id, now);
             if let Some(track) = self.timed.get_mut(&id) {
@@ -1304,18 +1244,10 @@ impl Agent {
                 }
             }
         } else {
-            // The compatibility frame adapters consume minimal RTP. Only the
-            // raw boundary exposes negotiated extensions to the application.
-            let mut bytes = Vec::with_capacity(RTP_HEADER.saturating_add(packet.payload().len()));
-            bytes.extend_from_slice(&[0x80, payload_type | (u8::from(header.marker) << 7)]);
-            let [.., a, b] = header.sequence.to_be_bytes();
-            bytes.extend_from_slice(&[a, b]);
-            bytes.extend_from_slice(&header.timestamp.to_be_bytes());
-            bytes.extend_from_slice(&ssrc.to_be_bytes());
-            bytes.extend_from_slice(packet.payload());
-            match kind {
-                MediaKind::Audio => self.receive_opus(generation, binding, &bytes),
-                MediaKind::Video => self.receive_h264(generation, binding, &bytes),
+            match header.profile {
+                Profile::Opus => self.receive_opus(input),
+                Profile::H264 => self.receive_h264(input),
+                _ => {}
             }
         }
         Ok(())
@@ -1719,32 +1651,5 @@ fn transient(message: &'static str) -> Failure {
     Failure {
         class: FailureClass::Transient,
         message: message.into(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::VideoAssembly;
-
-    #[test]
-    fn video_assembly_discards_incomplete_units_and_recovers_on_the_next_timestamp() {
-        let mut rx = VideoAssembly::default();
-        let nal = [0x65, 0xa5];
-        assert_eq!(rx.push(u16::MAX, 10, false, &nal), None);
-        assert_eq!(
-            rx.push(0, 10, true, &nal),
-            Some((
-                u16::MAX,
-                vec![0, 0, 0, 1, 0x65, 0xa5, 0, 0, 0, 1, 0x65, 0xa5]
-            ))
-        );
-        assert_eq!(rx.push(0, 10, true, &nal), None);
-        assert_eq!(rx.push(1, 20, false, &nal), None);
-        assert_eq!(rx.push(3, 20, true, &nal), None);
-        assert_eq!(rx.push(2, 20, false, &nal), None);
-        assert_eq!(
-            rx.push(4, 30, true, &nal),
-            Some((4, vec![0, 0, 0, 1, 0x65, 0xa5]))
-        );
     }
 }

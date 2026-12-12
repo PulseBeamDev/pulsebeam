@@ -67,7 +67,7 @@ fn emit(
 fn emit_opus(dir: &Path, name: &str, wire: &[u8], index: &str) {
     let mut output = BufWriter::new(File::create(dir.join(format!("OPUS-{name}.rtp"))).unwrap());
     let mut cursor = Cursor::new(wire, index).unwrap();
-    let packetizer = Opus::new(PacketBudget::new(1147, 0).unwrap());
+    let packetizer = Opus::new(PacketBudget::new(1135).unwrap());
     let mut wire = Vec::with_capacity(1147);
     let mut sequence = u32::from(u16::MAX) - 3;
     while let Some(packet) = cursor.next_due(Duration::from_secs(6)) {

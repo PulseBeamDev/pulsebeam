@@ -271,7 +271,7 @@ async fn send_read(
     sequence: u32,
     mut observe: impl FnMut(Binding, &Receive) -> Result<()>,
 ) -> Result<()> {
-    let opus = Opus::new(PacketBudget::new(1200, 12).context("RTP budget")?);
+    let opus = Opus::new(PacketBudget::new(1176).context("RTP budget")?);
     let packet = opus
         .packetize(
             sequence,

@@ -40,14 +40,6 @@ impl NalFlags {
         Self(0)
     }
 
-    pub const fn from_components(sps: bool, pps: bool, idr: bool) -> Self {
-        Self(
-            (if sps { FLAG_SPS } else { 0 })
-                | (if pps { FLAG_PPS } else { 0 })
-                | (if idr { FLAG_IDR } else { 0 }),
-        )
-    }
-
     #[inline]
     pub const fn sps(self) -> bool {
         self.0 & FLAG_SPS != 0
@@ -112,24 +104,10 @@ pub fn classify(payload: &[u8]) -> NalFlags {
         1..=23 => flags.note_nalu_type(first & NALU_TYPE_MASK),
 
         STAPA_NALU_TYPE => {
-            let mut offset = STAPA_HEADER_SIZE;
-            while offset.saturating_add(STAPA_NALU_LENGTH_SIZE) <= payload.len() {
-                let (Some(&hi), Some(&lo)) =
-                    (payload.get(offset), payload.get(offset.saturating_add(1)))
-                else {
-                    break;
-                };
-                let size = (usize::from(hi) << 8) | usize::from(lo);
-                offset = offset.saturating_add(STAPA_NALU_LENGTH_SIZE);
-                if size == 0 || offset.saturating_add(size) > payload.len() {
-                    break;
-                }
-                let Some(&nalu) = payload.get(offset) else {
-                    break;
-                };
-                flags.note_nalu_type(nalu & NALU_TYPE_MASK);
-                offset = offset.saturating_add(size);
-            }
+            let _ = walk_stap(payload, |header, _| {
+                flags.note_nalu_type(header & NALU_TYPE_MASK);
+                Ok(())
+            });
         }
 
         ty @ (FUA_NALU_TYPE | FUB_NALU_TYPE) => {
@@ -174,10 +152,38 @@ pub enum DepacketizationError {
     AccessUnitTooLarge,
 }
 
+fn walk_stap(
+    payload: &[u8],
+    mut visit: impl FnMut(u8, &[u8]) -> Result<(), DepacketizationError>,
+) -> Result<(), DepacketizationError> {
+    use DepacketizationError::InvalidStapA;
+    let mut rest = payload.get(STAPA_HEADER_SIZE..).ok_or(InvalidStapA)?;
+    loop {
+        let (length, data) = rest
+            .split_first_chunk::<STAPA_NALU_LENGTH_SIZE>()
+            .ok_or(InvalidStapA)?;
+        let (unit, tail) = data
+            .split_at_checked(usize::from(u16::from_be_bytes(*length)))
+            .ok_or(InvalidStapA)?;
+        visit(*unit.first().ok_or(InvalidStapA)?, unit)?;
+        if tail.is_empty() {
+            return Ok(());
+        }
+        rest = tail;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AccessUnit {
+    pub data: Vec<u8>,
+    pub flags: NalFlags,
+}
+
 #[derive(Debug)]
 pub struct Depacketizer {
     frame: Vec<u8>,
-    fua: Option<(u8, Vec<u8>)>,
+    fua: Option<u8>,
+    flags: NalFlags,
     started: bool,
     max_access_unit_size: usize,
 }
@@ -187,6 +193,7 @@ impl Default for Depacketizer {
         Self {
             frame: Vec::new(),
             fua: None,
+            flags: NalFlags::empty(),
             started: false,
             max_access_unit_size: MAX_ACCESS_UNIT_SIZE,
         }
@@ -208,6 +215,7 @@ impl Depacketizer {
 
     pub fn reset(&mut self) {
         self.frame.clear();
+        self.flags = NalFlags::empty();
         self.fua = None;
         self.started = false;
     }
@@ -217,7 +225,7 @@ impl Depacketizer {
         payload: &[u8],
         start_of_frame: bool,
         end_of_frame: bool,
-    ) -> Result<Option<Vec<u8>>, DepacketizationError> {
+    ) -> Result<Option<AccessUnit>, DepacketizationError> {
         if start_of_frame {
             self.reset();
             self.started = true;
@@ -240,7 +248,10 @@ impl Depacketizer {
             }
             let frame = std::mem::take(&mut self.frame);
             self.started = false;
-            return Ok(Some(frame));
+            return Ok(Some(AccessUnit {
+                data: frame,
+                flags: self.flags,
+            }));
         }
         Ok(None)
     }
@@ -254,59 +265,31 @@ impl Depacketizer {
                 if self.fua.is_some() || indicator & 0x80 != 0 {
                     return Err(DepacketizationError::UnexpectedFuA);
                 }
-                self.ensure_capacity(ANNEX_B_START_CODE.len().saturating_add(payload.len()))?;
-                self.frame.extend_from_slice(&ANNEX_B_START_CODE);
-                self.frame.extend_from_slice(payload);
+                self.append_nal(indicator, payload)?;
             }
             STAPA_NALU_TYPE => {
-                if self.fua.is_some() || indicator & 0x80 != 0 || payload.len() < STAPA_HEADER_SIZE
-                {
+                if self.fua.is_some() || indicator & 0x80 != 0 {
                     return Err(DepacketizationError::InvalidStapA);
                 }
-                let mut offset = STAPA_HEADER_SIZE;
-                let mut units = Vec::new();
-                while offset < payload.len() {
-                    let length_end = offset
-                        .checked_add(STAPA_NALU_LENGTH_SIZE)
-                        .ok_or(DepacketizationError::InvalidStapA)?;
-                    let Some(&[hi, lo]) = payload.get(offset..length_end) else {
-                        return Err(DepacketizationError::InvalidStapA);
-                    };
-                    let length = usize::from(u16::from_be_bytes([hi, lo]));
-                    offset = length_end;
-                    let unit_end = offset
-                        .checked_add(length)
-                        .ok_or(DepacketizationError::InvalidStapA)?;
-                    let unit = payload
-                        .get(offset..unit_end)
-                        .ok_or(DepacketizationError::InvalidStapA)?;
-                    let Some(&header) = unit.first() else {
-                        return Err(DepacketizationError::InvalidStapA);
-                    };
+                walk_stap(payload, |header, unit| {
                     if header & 0x80 != 0 || !(1..=23).contains(&(header & NALU_TYPE_MASK)) {
                         return Err(DepacketizationError::InvalidStapA);
                     }
-                    units.push(unit);
-                    offset = unit_end;
-                }
-                if units.is_empty() {
-                    return Err(DepacketizationError::InvalidStapA);
-                }
-                let size = units.iter().try_fold(0usize, |total, unit| {
-                    total
-                        .checked_add(ANNEX_B_START_CODE.len())
-                        .and_then(|total| total.checked_add(unit.len()))
-                });
-                self.ensure_capacity(size.ok_or(DepacketizationError::AccessUnitTooLarge)?)?;
-                for unit in units {
-                    self.frame.extend_from_slice(&ANNEX_B_START_CODE);
-                    self.frame.extend_from_slice(unit);
-                }
+                    self.append_nal(header, unit)
+                })?;
             }
             FUA_NALU_TYPE => self.push_fua(payload, indicator)?,
             FUB_NALU_TYPE => return Err(DepacketizationError::InvalidFuA),
             nalu_type => return Err(DepacketizationError::InvalidNalType(nalu_type)),
         }
+        Ok(())
+    }
+
+    fn append_nal(&mut self, header: u8, bytes: &[u8]) -> Result<(), DepacketizationError> {
+        self.ensure_capacity(ANNEX_B_START_CODE.len().saturating_add(bytes.len()))?;
+        self.flags.note_nalu_type(header & NALU_TYPE_MASK);
+        self.frame.extend_from_slice(&ANNEX_B_START_CODE);
+        self.frame.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -323,45 +306,17 @@ impl Depacketizer {
         if indicator & 0x80 != 0 || fu_header & FU_RESERVED_MASK != 0 || is_start && is_end {
             return Err(DepacketizationError::InvalidFuA);
         }
-        if is_start {
-            if self.fua.is_some() {
-                return Err(DepacketizationError::InvalidFuA);
-            }
-            let header = (indicator & 0xe0) | nalu_type;
-            self.ensure_capacity(
-                ANNEX_B_START_CODE
-                    .len()
-                    .saturating_add(1)
-                    .saturating_add(body.len()),
-            )?;
-            let mut data = Vec::with_capacity(body.len().saturating_add(1));
-            data.push(header);
-            data.extend_from_slice(body);
-            self.fua = Some((header, data));
-        } else {
-            let Some((header, data)) = self.fua.as_mut() else {
-                return Err(DepacketizationError::InvalidFuA);
-            };
-            if *header & 0x1f != nalu_type || *header & 0xe0 != indicator & 0xe0 {
-                return Err(DepacketizationError::InvalidFuA);
-            }
-            let next_size = self
-                .frame
-                .len()
-                .checked_add(ANNEX_B_START_CODE.len())
-                .and_then(|size| size.checked_add(data.len()))
-                .and_then(|size| size.checked_add(body.len()));
-            if next_size.is_none_or(|size| size > self.max_access_unit_size) {
-                return Err(DepacketizationError::AccessUnitTooLarge);
-            }
-            data.extend_from_slice(body);
+        let header = (indicator & 0xe0) | nalu_type;
+        if is_start && self.fua.is_none() {
+            self.append_nal(header, &[header])?;
+            self.fua = Some(header);
+        } else if is_start || self.fua != Some(header) {
+            return Err(DepacketizationError::InvalidFuA);
         }
+        self.ensure_capacity(body.len())?;
+        self.frame.extend_from_slice(body);
         if is_end {
-            let Some((_, data)) = self.fua.take() else {
-                return Err(DepacketizationError::InvalidFuA);
-            };
-            self.frame.extend_from_slice(&ANNEX_B_START_CODE);
-            self.frame.extend_from_slice(&data);
+            self.fua = None;
         }
         Ok(())
     }
@@ -660,7 +615,7 @@ mod tests {
             assert_eq!(chunk.end_of_frame, output.is_some());
         }
         assert!(count > 32);
-        assert_eq!(output, Some(access_unit));
+        assert_eq!(output.unwrap().data, access_unit);
         assert!(
             Packetizer::new(1_100)
                 .into_packets(vec![0, 0, 1])
@@ -683,7 +638,7 @@ mod tests {
                 .push(&chunk.payload, chunk.start_of_frame, chunk.end_of_frame)
                 .expect("valid H.264 packetization");
         }
-        assert_eq!(result.as_deref(), Some(access_unit.as_slice()));
+        assert_eq!(result.unwrap().data, access_unit);
     }
 
     #[test]
@@ -696,7 +651,7 @@ mod tests {
         let result = depacketizer
             .push(&payload, true, true)
             .expect("valid STAP-A");
-        assert_eq!(result.as_deref(), Some(expected.as_slice()));
+        assert_eq!(result.unwrap().data, expected);
     }
 
     #[test]
@@ -765,7 +720,7 @@ mod tests {
         );
         let valid = [0x65, 0x80];
         let result = depacketizer.push(&valid, true, true).expect("state reset");
-        assert_eq!(result.as_deref(), Some(&[0, 0, 0, 1, 0x65, 0x80][..]));
+        assert_eq!(result.unwrap().data, [0, 0, 0, 1, 0x65, 0x80]);
 
         let mut depacketizer = Depacketizer::with_max_access_unit_size(7);
         assert_eq!(depacketizer.push(&[0x67, 0x42], true, false), Ok(None));
@@ -810,7 +765,9 @@ mod tests {
                         .expect("a complete valid packetization");
                     assert_eq!(output.is_some(), chunk.end_of_frame);
                     if let Some(output) = output {
-                        assert_eq!(output, access_unit);
+                        assert_eq!(output.data, access_unit);
+                        let flags = output.flags;
+                        assert_eq!(seen, [flags.sps(), flags.pps(), flags.idr()]);
                     }
                 }
                 assert_eq!(seen, [*sps, *pps, *idr]);

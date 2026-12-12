@@ -234,8 +234,11 @@ fn fragmented_video_reorders_then_lost_keyframe_waits_for_clean_random_access() 
     let idr = vec![
         0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3, 4, 5, 6, 7,
     ];
-    let stage = H264::new(PacketBudget::new(16, 0).unwrap()).unwrap();
-    let mut ordered_packets: Vec<_> = stage.packetize(0, 1500, idr.clone()).unwrap().collect();
+    let stage = H264::new(PacketBudget::new(4).unwrap()).unwrap();
+    let mut ordered_packets: Vec<_> = stage
+        .packetize(65_535, 1500, idr.clone())
+        .unwrap()
+        .collect();
     ordered_packets.swap(1, 2);
     let mut jitter = jitter::Buffer::new(1, jitter::Limits::default());
     let mut depacket = Depacketizer::new(1, Codec::H264);
@@ -279,7 +282,12 @@ fn fragmented_video_reorders_then_lost_keyframe_waits_for_clean_random_access() 
     };
     assert_eq!(unit.access, Access::IndependentVideo);
     assert_eq!(unit.codec.clock_rate(), 90_000);
-    assert_eq!(unit.first_sequence, 0);
+    assert_eq!(unit.first_sequence, 65_535);
+    assert!(unit.last_sequence > u64::from(u16::MAX));
+    assert!(matches!(
+        depacket.push(1, ordered(at, unit.last_sequence, 1500, true, &[0x65, 1])),
+        Err(Rejected::OutOfOrder { .. })
+    ));
     assert!(recovery.take_refresh().is_none());
     let seq = unit.last_sequence.saturating_add(1);
     let mut seq = seq;

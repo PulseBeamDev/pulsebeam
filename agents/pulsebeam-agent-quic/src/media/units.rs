@@ -7,7 +7,7 @@ use pulsebeam_core::{
         DdReadError, DependencyDescriptor, DependencyDescriptorReader, MandatoryFields,
         read_mandatory,
     },
-    h264::{self, DepacketizationError, NalFlags},
+    h264::{self, DepacketizationError},
     rtp_serial::extend_u32,
 };
 
@@ -31,8 +31,9 @@ pub enum Codec {
 impl Codec {
     pub const fn clock_rate(self) -> u32 {
         match self {
-            Self::Opus => 48_000,
-            Self::H264 | Self::Vp8 | Self::Vp9 | Self::Av1 => 90_000,
+            Self::Opus => super::Opus::CLOCK_RATE,
+            Self::H264 => super::H264::CLOCK_RATE,
+            Self::Vp8 | Self::Vp9 | Self::Av1 => 90_000,
         }
     }
 }
@@ -156,7 +157,6 @@ struct Frame {
     timestamp: u32,
     arrived_at: Instant,
     dependency: Dependency,
-    flags: NalFlags,
 }
 
 struct Video {
@@ -252,6 +252,14 @@ impl<S: Copy + Eq> Depacketizer<S> {
             dd: DependencyDescriptorReader::new(),
             report: None,
         }
+    }
+
+    pub fn next_position(&self) -> Option<u64> {
+        self.sequence
+    }
+
+    pub fn assembling_h264(&self) -> bool {
+        matches!(&self.video, Some(VideoAssembly::H264(video)) if video.frame.is_some())
     }
 
     /// Apply a tighter video assembly bound before supplying any input.
@@ -410,7 +418,6 @@ impl Video {
         packet: &OrderedPacket<'_>,
         dependency: Dependency,
     ) -> Result<Option<Parts>, (Cause, u64)> {
-        let flags = h264::classify(packet.payload);
         let declared_start = match &dependency {
             Dependency::Parsed(dd) => dd.start_of_frame,
             Dependency::MissingContext(mandatory) => mandatory.start_of_frame,
@@ -427,7 +434,7 @@ impl Video {
         }
         if self.seeking {
             if declared_start
-                || flags.sps()
+                || h264::classify(packet.payload).sps()
                 || self
                     .discarded_timestamp
                     .is_some_and(|old| old != packet.timestamp)
@@ -445,21 +452,15 @@ impl Video {
             timestamp: packet.timestamp,
             arrived_at: packet.arrived_at,
             dependency,
-            flags: NalFlags::empty(),
         });
         frame.arrived_at = frame.arrived_at.min(packet.arrived_at);
-        frame.flags = NalFlags::from_components(
-            frame.flags.sps() || flags.sps(),
-            frame.flags.pps() || flags.pps(),
-            frame.flags.idr() || flags.idr(),
-        );
         match self.codec.push(packet.payload, start, packet.marker) {
             Ok(None) => Ok(None),
-            Ok(Some(data)) => {
+            Ok(Some(h264::AccessUnit { data, flags })) => {
                 let Some(frame) = self.frame.take() else {
                     return Ok(None);
                 };
-                let access = if frame.flags.sps() && frame.flags.pps() && frame.flags.idr() {
+                let access = if flags.sps() && flags.pps() && flags.idr() {
                     Access::IndependentVideo
                 } else {
                     Access::DependentVideo

@@ -5,7 +5,6 @@ use super::{
         FrameDependencyTemplate, Publisher, Reader, TemplateDependencyStructure, WriteError,
     },
 };
-use pulsebeam_core::fabric::{Extension, ExtensionKind};
 
 fn keyframe() -> DependencyDescriptor {
     let template = FrameDependencyTemplate {
@@ -25,7 +24,7 @@ fn keyframe() -> DependencyDescriptor {
 
 #[test]
 fn h264_and_descriptor_stages_use_logical_boundaries_across_frames() {
-    let h264 = H264::new(PacketBudget::new(29, 12).unwrap()).unwrap();
+    let h264 = H264::new(PacketBudget::new(5).unwrap()).unwrap();
     let mut writer = Publisher::new(0);
     let mut reader = Reader::new();
     let first = keyframe();
@@ -46,18 +45,13 @@ fn h264_and_descriptor_stages_use_logical_boundaries_across_frames() {
         let encoded = writer
             .write(packet, packet.first.then_some(&first))
             .unwrap();
-        let extensions = [Extension {
-            kind: ExtensionKind::DependencyDescriptor,
-            value: encoded.as_bytes(),
-        }];
-        let send = super::SendPacket::new(packet, &extensions);
-        assert_eq!(send.sequence, sequence);
-        assert_eq!(send.timestamp, 9000);
-        assert_eq!(send.payload, payload);
-        assert_eq!(send.extensions[0].value, descriptor);
-        let parsed = reader.read(send.extensions[0].value).unwrap();
+        assert_eq!(packet.sequence, sequence);
+        assert_eq!(packet.timestamp, 9000);
+        assert_eq!(packet.payload, payload);
+        assert_eq!(encoded.as_bytes(), descriptor);
+        let parsed = reader.read(encoded.as_bytes()).unwrap();
         assert_eq!(parsed.start_of_frame, packet.first);
-        assert_eq!(parsed.end_of_frame, send.marker);
+        assert_eq!(parsed.end_of_frame, packet.marker);
         assert_eq!(parsed.frame_number, 0);
         assert_eq!(parsed.attached_structure.is_some(), packet.first);
     }
@@ -115,7 +109,7 @@ fn h264_and_descriptor_stages_use_logical_boundaries_across_frames() {
 
 #[test]
 fn source_reset_and_malformed_encoder_facts_do_not_guess_a_template() {
-    let opus = Opus::new(PacketBudget::new(16, 0).unwrap());
+    let opus = Opus::new(PacketBudget::new(4).unwrap());
     let packet = opus.packetize(0, 960, false, &[0xf8, 1]).unwrap();
     let mut writer = Publisher::new(0);
     let mut reader = Reader::new();
@@ -147,10 +141,10 @@ fn source_reset_and_malformed_encoder_facts_do_not_guess_a_template() {
 }
 
 #[test]
-fn opus_is_one_borrowed_packet_and_passes_supplied_descriptor_through() {
-    assert!(PacketBudget::new(12, 0).is_none());
-    assert!(H264::new(PacketBudget::new(14, 0).unwrap()).is_none());
-    let opus = Opus::new(PacketBudget::new(28, 12).unwrap());
+fn opus_is_one_borrowed_packet_independent_of_marker() {
+    assert!(PacketBudget::new(0).is_none());
+    assert!(H264::new(PacketBudget::new(2).unwrap()).is_none());
+    let opus = Opus::new(PacketBudget::new(4).unwrap());
     assert_eq!(
         opus.packetize(4, 960, false, &[]),
         Err(PacketizeError::Empty)
@@ -159,20 +153,14 @@ fn opus_is_one_borrowed_packet_and_passes_supplied_descriptor_through() {
         opus.packetize(4, 960, false, &[0; 5]),
         Err(PacketizeError::TooLarge)
     );
-    let supplied = [0xc0, 0, 0, 0x80, 0, 0xe0];
-    let extensions = [Extension {
-        kind: ExtensionKind::DependencyDescriptor,
-        value: &supplied,
-    }];
     let unit = [0xf8, 0xff, 0xfe, 0x01];
     let packet = opus.packetize(4, 960, false, &unit).unwrap();
     assert!(packet.first && packet.last && !packet.marker);
-    let send = super::SendPacket::new(&packet, &extensions);
+
     assert_eq!(
-        (send.sequence, send.timestamp, send.marker),
+        (packet.sequence, packet.timestamp, packet.marker),
         (4, 960, false)
     );
-    assert_eq!(send.payload, unit);
-    let parsed = Reader::new().read(send.extensions[0].value).unwrap();
-    assert!(parsed.start_of_frame && parsed.end_of_frame);
+    assert_eq!(packet.payload, unit);
+    assert_eq!(packet.payload.as_ptr(), unit.as_ptr());
 }

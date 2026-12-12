@@ -181,7 +181,7 @@ fn av1_wire_obu_hashes(mut data: &[u8]) -> Vec<String> {
 
 #[cfg(test)]
 fn repacketize(unit: &Unit<u8>, sequence: u32, timestamp: u32) -> Vec<MediaPacket<Vec<u8>>> {
-    let budget = PacketBudget::new(620, 48).unwrap();
+    let budget = PacketBudget::new(560).unwrap();
     match &unit.framing {
         Framing::Whole if unit.codec == Codec::H264 => H264::new(budget)
             .unwrap()
@@ -460,7 +460,7 @@ fn producer_repacketizes_encoder_authored_spatial_references() {
             structures += usize::from(facts.attached_structure.is_some());
             let (descriptor, _) = vp9::Descriptor::parse(payload).unwrap();
             let timestamp = u32::try_from(units[i]["rtp_timestamp"].as_u64().unwrap()).unwrap();
-            let budget = PacketBudget::new(512, 32).unwrap();
+            let budget = PacketBudget::new(468).unwrap();
             let packets = vp9::packetize(
                 budget,
                 sequence as u32,

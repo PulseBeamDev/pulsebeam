@@ -421,7 +421,7 @@ mod tests {
     fn spatial_frame_end_is_not_necessarily_picture_end() {
         let source = [0xfc, 0x81, 0x23, 0x53, 0x03, 0x06, 0x82];
         let (descriptor, _) = Descriptor::parse(&source).unwrap();
-        let budget = PacketBudget::new(20, 0).unwrap();
+        let budget = PacketBudget::new(8).unwrap();
         let packets: Vec<_> = packetize(budget, u32::MAX, 123, false, &descriptor, &[1, 2, 3])
             .unwrap()
             .collect();

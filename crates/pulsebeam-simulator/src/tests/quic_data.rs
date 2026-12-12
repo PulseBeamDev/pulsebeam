@@ -2047,7 +2047,7 @@ async fn opus_exchange(
         .generation
         .context("admitted QUIC generation")?;
     let mut first = None;
-    let packetizer = Opus::new(PacketBudget::new(1280, 12).context("Opus RTP budget")?);
+    let packetizer = Opus::new(PacketBudget::new(1256).context("Opus RTP budget")?);
     let sliced = [0xf8; transport::framing::WHOLE_CAPACITY - BASE_BYTES + 1];
     for (offset, marker, payload) in [
         (0_u16, true, &[0xf8, 0xff, 0xfe][..]),
@@ -3431,7 +3431,7 @@ async fn descriptor_h264_exchange(
     );
     let mut depacketize = Depacketizer::new(binding, Codec::H264);
     let packetizer =
-        H264::new(PacketBudget::new(1200, 24).context("DD RTP budget")?).context("H.264 budget")?;
+        H264::new(PacketBudget::new(1164).context("DD RTP budget")?).context("H.264 budget")?;
     let wire =
         FabricOffer::CURRENT.bind_rtp_publisher(FabricOffer::CURRENT, Profile::H264, Some(true))?;
     let template = FrameDependencyTemplate {
