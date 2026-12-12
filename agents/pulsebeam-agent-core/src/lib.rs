@@ -27,6 +27,7 @@ mod signaling;
 mod topic;
 mod track;
 
+pub mod assembly;
 pub mod byte_record;
 pub mod client_sdp;
 pub mod ffi;
