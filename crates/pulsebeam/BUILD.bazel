@@ -869,6 +869,26 @@ rust_test(
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
 )
 
+rust_library(
+    name = "lite_fixture",
+    testonly = True,
+    crate_root = "qa/lite.rs",
+    srcs = ["qa/lite.rs"],
+    edition = crate_edition(),
+    lint_config = ":lints",
+    deps = [
+        "//agents/pulsebeam-agent-core",
+        "//agents/pulsebeam-agent-lite",
+        "//agents/pulsebeam-agent-lite:packet_client",
+        "//crates/pulsebeam-proto:pulsebeam-proto-json",
+        "//crates/pulsebeam-runtime",
+        "//crates/pulsebeam-udp",
+        "@crates//:anyhow",
+        "@crates//:reqwest",
+    ],
+    visibility = ["//agents/pulsebeam-agent-web:__pkg__"],
+)
+
 rust_test(
     name = "transport_conformance",
     crate_name = "pulsebeam",
@@ -911,6 +931,7 @@ rust_test(
         "//agents/pulsebeam-agent-core",
         "//agents/pulsebeam-agent-lite",
         "//agents/pulsebeam-agent-lite:packet_client",
+        ":lite_fixture",
         "//agents/pulsebeam-agent-native",
         "//agents/pulsebeam-agent-quic:executor-edge-test",
         "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
@@ -976,9 +997,9 @@ test_suite(
     ],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam", ":transport_conformance", ":cluster_tests"])
+rustfmt_test(name = "format", targets = [":pulsebeam", ":lite_fixture", ":transport_conformance", ":cluster_tests"])
 # The cargo_build_script macro names its Rust binary with a trailing underscore.
-rust_clippy_test(name = "server_clippy", targets = [":pulsebeam", ":unit_tests", ":server", ":cli_tests", ":transport_conformance", ":regional_proto_", ":replacement_edge_export"])
+rust_clippy_test(name = "server_clippy", targets = [":pulsebeam", ":unit_tests", ":server", ":cli_tests", ":lite_fixture", ":transport_conformance", ":regional_proto_", ":replacement_edge_export"])
 rust_clippy_test(name = "cluster_clippy", targets = [":cluster_tests"])
 rust_clippy_test(name = "sim_clippy", targets = [":" + target for target in SIM_LIBRARIES.values()])
 test_suite(name = "clippy", tests = [":server_clippy", ":cluster_clippy", ":sim_clippy"])

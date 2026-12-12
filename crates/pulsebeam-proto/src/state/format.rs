@@ -47,22 +47,28 @@ pub struct Vp9Parameters {
 }
 
 impl CodecFormat {
+    pub fn stock_opus() -> Self {
+        CodecFormat::from(codec_format::Codec::Opus(OpusParameters {
+            min_packet_time_ms: Some(10),
+            in_band_fec: Some(true),
+            ..Default::default()
+        }))
+    }
+
+    pub fn stock_h264() -> Self {
+        CodecFormat::from(codec_format::Codec::H264(H264Parameters {
+            profile_level_id: Some(0x42e01f),
+            level_asymmetry_allowed: Some(true),
+        }))
+    }
+
     /// Format envelope for a stock single-primary native QUIC media source.
     /// A peer must still negotiate the codec and any required extensions.
     pub fn native_quic_baseline(mime: &str) -> Option<Self> {
         use codec_format::Codec;
         Some(match mime {
-            "audio/opus" => Codec::Opus(OpusParameters {
-                min_packet_time_ms: Some(10),
-                in_band_fec: Some(true),
-                ..Default::default()
-            })
-            .into(),
-            "video/h264" => Codec::H264(H264Parameters {
-                profile_level_id: Some(0x42e01f),
-                level_asymmetry_allowed: Some(true),
-            })
-            .into(),
+            "audio/opus" => Self::stock_opus(),
+            "video/h264" => Self::stock_h264(),
             "video/vp8" => Codec::Vp8(Vp8Parameters {}).into(),
             "video/vp9" => Codec::Vp9(Vp9Parameters::default()).into(),
             "video/av1" => Self {

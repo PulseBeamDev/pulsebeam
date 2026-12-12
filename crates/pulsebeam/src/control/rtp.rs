@@ -48,21 +48,6 @@ pub(crate) fn fabric_profile(
     }
 }
 
-fn opus_format() -> wire::CodecFormat {
-    wire::CodecFormat::from(wire::codec_format::Codec::Opus(wire::OpusParameters {
-        min_packet_time_ms: Some(10),
-        in_band_fec: Some(true),
-        ..Default::default()
-    }))
-}
-
-fn h264_format() -> wire::CodecFormat {
-    wire::CodecFormat::from(wire::codec_format::Codec::H264(wire::H264Parameters {
-        profile_level_id: Some(0x42e01f),
-        level_asymmetry_allowed: Some(true),
-    }))
-}
-
 pub(crate) fn quic_capabilities(directional_video_dd: bool) -> wire::RtpCapabilities {
     let media = if directional_video_dd {
         &[
@@ -92,13 +77,13 @@ pub(crate) fn capabilities() -> wire::RtpCapabilities {
     wire::RtpCapabilities {
         codecs: vec![
             wire::RtpCodecCapability {
-                format: Some(opus_format()),
+                format: Some(wire::CodecFormat::stock_opus()),
                 feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()],
                 rtx_supported: false,
                 scalability_modes: vec![],
             },
             wire::RtpCodecCapability {
-                format: Some(h264_format()),
+                format: Some(wire::CodecFormat::stock_h264()),
                 feedback: vec![
                     wire::RtcpFeedback::TransportCc.as_str().into(),
                     wire::RtcpFeedback::Nack.as_str().into(),
@@ -524,7 +509,7 @@ mod tests {
             codec: Some(wire::RtpCodecParameters {
                 payload_type: Some(96),
                 feedback: vec![wire::RtcpFeedback::TransportCc.into()],
-                format: Some(h264_format()),
+                format: Some(wire::CodecFormat::stock_h264()),
                 ..Default::default()
             }),
             header_extensions: vec![wire::RtpHeaderExtensionParameters {
@@ -547,7 +532,7 @@ mod tests {
         rtp.encodings[0].scalability_mode = Some("L1T2".into());
         assert!(publication_binding(&rtp, wire::TrackKind::Video, &capabilities).is_err());
         for capability in &mut capabilities.codecs {
-            if capability.format.as_ref() == Some(&h264_format()) {
+            if capability.format.as_ref() == Some(&wire::CodecFormat::stock_h264()) {
                 capability.scalability_modes.push("S3T3h".into());
             }
         }
