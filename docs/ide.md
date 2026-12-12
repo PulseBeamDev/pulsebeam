@@ -26,12 +26,11 @@ trees. It does not compile through Cargo, execute package lifecycle scripts, or
 create a second dependency graph. Normal application actions do not consume
 these editor copies.
 
-The Rust setup is maintained by `rules_rust`. It installs ignored discovery and
-flycheck launchers under `.rules_rust_analyzer` and prints the Neovim configuration
-for the provisioned rust-analyzer and matching proc-macro server. The installed
-server launcher supplies declared Cargo, Rustc and Rustfmt paths, rather than
-ambient host tools. The printed configuration is authoritative, not an assumed
-launcher filename.
+The `rust_ide` target runs `rules_rust` setup and installs a server launcher
+alongside discovery and flycheck under `.rules_rust_analyzer`. The launcher
+supplies Cargo, Rustc and Rustfmt from the Bazel toolchain whenever your editor
+starts rust-analyzer. To use your own formatter, pass `--skip-rustfmt` before
+`neovim` or `print`.
 Use the printed settings unchanged rather than generating a Cargo-only project.
 For another client:
 

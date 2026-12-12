@@ -176,11 +176,10 @@ allocation-free. Review this behavior patch when updating the upstream revision.
   including concrete history inputs. Evidence-retention errors remain separate
   from the child failure phase. See the [evidence and replay contract](../crates/pulsebeam-simulator/docs/simulation.md#retain-and-replay-generated-failures).
   These diagnostics do not introduce SDK observations or private-state oracles.
-- Two bounded `rules_rust` patches keep its editor setup/discovery/flycheck
-  ownership: setup supplies declared tool paths through upstream launchers,
-  forwards tool runtime closures, and emits saved-file checks/default formatting;
-  flycheck's source-owner fallback excludes non-compiling filegroups. Rust tools
-  share the `rust-toolchain.toml` version, without separate analyzer pairing.
+- `rust_ide.py` uses the `rules_rust` setup command to install discovery and
+  flycheck. It adapts the settings for Neovim or JSON clients and installs a
+  server launcher with the matching Cargo, Rustc and Rustfmt environment.
+  A flycheck patch excludes non-compiling filegroups from owner lookup.
 - `ide.py` materializes ignored generated SDK/framework assets and locked editor
   dependency trees. Rust crate/configuration information comes exclusively from
   upstream rules_rust discovery. No bespoke language server/project graph exists.

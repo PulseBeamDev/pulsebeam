@@ -1,15 +1,37 @@
 import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 
-spec = importlib.util.spec_from_file_location("ide", Path(__file__).parents[1] / "ide.py")
-ide = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ide)
+def load_tool(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / f"{name}.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+ide = load_tool("ide")
+rust_ide = load_tool("rust_ide")
+
+
+class RustLauncherTests(unittest.TestCase):
+    def test_server_inherits_tool_paths_after_setup_and_refresh(self):
+        with tempfile.TemporaryDirectory(prefix="editor's checkout ") as root:
+            server = Path(root) / "server"
+            cargo = Path(root) / "cargo"
+            probe = "import os; print(os.environ['CARGO']); print(os.getenv('RUSTFMT'))"
+            for formatter in [Path(root) / "rustfmt", None]:
+                tools = {"CARGO": cargo}
+                if formatter:
+                    tools["RUSTFMT"] = formatter
+                rust_ide.launcher(server, sys.executable, tools)
+                output = subprocess.check_output([server, "-c", probe], env={"PATH": ""}, text=True)
+                self.assertEqual(output.splitlines(), [str(cargo), str(formatter)])
 
 
 class EditorMirrorTests(unittest.TestCase):

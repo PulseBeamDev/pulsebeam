@@ -66,9 +66,27 @@ py_test(
     deps = [":simulation_runner_lib"],
 )
 
+py_binary(
+    name = "rust_ide",
+    srcs = ["rust_ide.py"],
+    args = [
+        "$(rootpath @rules_rust//tools/rust_analyzer:setup)",
+        "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
+        "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
+        "$(rootpath @rules_rust//rust/private:rust_analyzer_detect_sysroot)",
+    ],
+    data = [
+        "@rules_rust//tools/rust_analyzer:setup",
+        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//rust/toolchain:current_rustc_files",
+        "@rules_rust//rust/toolchain:current_rust_stdlib_files",
+        "@rules_rust//rust/private:rust_analyzer_detect_sysroot",
+    ],
+)
+
 py_test(
     name = "ide_contract",
-    srcs = ["tests/ide_test.py", "ide.py"],
+    srcs = ["tests/ide_test.py", "ide.py", "rust_ide.py"],
     main = "tests/ide_test.py",
     env = {"PYTHONDONTWRITEBYTECODE": "1"},
 )
