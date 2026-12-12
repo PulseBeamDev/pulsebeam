@@ -169,6 +169,7 @@ struct SessionScope {
     room_id: Option<String>,
     pending_renewal: Option<credentials::Renewal>,
     authorization_revision: u64,
+    successor: Option<pulsebeam_proto::state::SuccessorReceipt>,
     signaling_terminal: bool,
 }
 
@@ -291,6 +292,7 @@ impl SessionScope {
             create_receipts: None,
             pending_renewal: None,
             authorization_revision: 0,
+            successor: None,
             signaling_terminal: false,
         }
     }
@@ -468,7 +470,6 @@ pub struct Agent {
     active: Option<Session>,
     request_namespace: [u8; 16],
     latest_create: Option<Generation>,
-    joined_successor: Option<pulsebeam_proto::state::SuccessorReceipt>,
     attempt: Option<Attempt>,
     retry: Option<Retry>,
     retry_attempts: u8,
@@ -480,7 +481,7 @@ pub struct Agent {
     reconciliation_wake: Option<TimerId>,
     intent_dirty: bool,
     closing: Option<Closing>,
-    orphaned_creates: BTreeMap<OperationId, OrphanedCreate>,
+    orphaned_creates: Vec<OrphanedCreate>,
     pending_data_sends: BTreeMap<OperationId, PendingDataSend>,
 }
 
@@ -519,7 +520,6 @@ impl Agent {
             active: None,
             request_namespace: namespace,
             latest_create: None,
-            joined_successor: None,
             attempt: None,
             retry: None,
             retry_attempts: 0,
@@ -531,7 +531,7 @@ impl Agent {
             reconciliation_wake: None,
             intent_dirty: false,
             closing: None,
-            orphaned_creates: BTreeMap::new(),
+            orphaned_creates: Vec::new(),
             pending_data_sends: BTreeMap::new(),
         })
     }
@@ -1847,7 +1847,6 @@ impl Agent {
         }
         if !unchanged {
             self.latest_create = None;
-            self.joined_successor = None;
         }
         let previous_failure = if unchanged && room.is_some() {
             self.snapshot.terminal_failure.take()
@@ -1937,6 +1936,14 @@ impl Agent {
         self.start_attempt(mode);
     }
 
+    fn successor(&self) -> Option<&pulsebeam_proto::state::SuccessorReceipt> {
+        let active = self.active.as_ref()?;
+        if active.room_id != self.snapshot.desired_room || active.room_id.is_none() {
+            return None;
+        }
+        active.successor.as_ref()
+    }
+
     fn start_attempt(&mut self, mode: AttemptMode) {
         self.admission_denial = None;
         if self.snapshot.terminal_failure.is_some()
@@ -1944,7 +1951,7 @@ impl Agent {
         {
             return;
         }
-        if self.replacing_joined(mode) && !self.has_successor() {
+        if self.replacing_joined(mode) && self.successor().is_none() {
             self.fail_terminal(Failure {
                 class: FailureClass::ResourceExpired,
                 message: "joined recovery receipt unavailable; rejoin explicitly".into(),
@@ -1952,7 +1959,7 @@ impl Agent {
             return;
         }
         // Retain late-response cleanup fences rather than evicting unknown admissions.
-        if self.orphaned_creates.len() >= MAX_ORPHANED_CREATES {
+        if admission::cleanup_capacity(&self.orphaned_creates) == 0 {
             self.fail_terminal(Failure {
                 class: FailureClass::InvalidConfiguration,
                 message: "pending admission cleanup capacity exhausted".into(),
@@ -2325,10 +2332,11 @@ impl Agent {
             token: self.config.token.clone(),
             revision: self.config_credential_revision,
         };
-        let maximum_attempts = self.config.retry.maximum_attempts.min(
-            u8::try_from(MAX_ORPHANED_CREATES.saturating_sub(self.orphaned_creates.len()))
-                .unwrap_or(u8::MAX),
-        );
+        let maximum_attempts = self
+            .config
+            .retry
+            .maximum_attempts
+            .min(admission::cleanup_capacity(&self.orphaned_creates));
         match CreateRequest::capture(
             operation,
             credential,
@@ -2431,7 +2439,7 @@ impl Agent {
     }
 
     fn handle_unavailable_attempt(&mut self, operation: OperationId) -> bool {
-        let has_successor = self.has_successor();
+        let has_successor = self.successor().is_some();
         if let Some(attempt) = self.attempt.as_mut()
             && let Some(request) = attempt.request.as_mut()
             && request.is_latest_receipt(operation, self.latest_create)
@@ -2536,7 +2544,12 @@ impl Agent {
             }
             return Ok(());
         }
-        if let Some(orphan) = self.orphaned_creates.remove(&operation) {
+        if let Some(index) = self
+            .orphaned_creates
+            .iter()
+            .position(|claim| claim.operations.contains(&operation))
+        {
+            let mut orphan = self.orphaned_creates.swap_remove(index);
             if let Ok(uri) = session_location(&orphan.endpoint, &response)
                 && orphan.predecessor.as_ref() != Some(&uri)
                 && self
@@ -2549,7 +2562,13 @@ impl Agent {
                     .and_then(|a| a.candidate.as_ref())
                     .is_none_or(|c| c.scope.resource_uri != uri)
             {
+                // All retries of this claim name the same physical resource.
                 self.emit_untracked_delete(uri, orphan.credential.token);
+            } else {
+                orphan.operations.retain(|alias| *alias != operation);
+                if !orphan.operations.is_empty() {
+                    self.orphaned_creates.push(orphan);
+                }
             }
             return Ok(());
         }
@@ -2682,13 +2701,13 @@ impl Agent {
                 let message = result.err().unwrap_or_else(|| {
                     "create response does not match requested physical identity".into()
                 });
+                self.accept_create();
                 self.emit_untracked_delete(uri, credential.token);
                 self.fail_uncertain_admission(credential_revision, Failure::protocol(message));
                 return Ok(());
             }
         };
         candidate.scope.create_receipts = Some(post.accepted_receipts());
-        self.clear_lite_successor();
         self.accept_create();
         if let Some(attempt) = self.attempt.as_mut() {
             attempt.candidate = Some(candidate);
@@ -2699,6 +2718,10 @@ impl Agent {
     }
 
     fn accept_create(&mut self) {
+        // Even an unusable answer can start predecessor drain.
+        if let Some(active) = &mut self.active {
+            active.successor = None;
+        }
         if let Some(retry) = self.retry.take() {
             self.effects
                 .push_back(Effect::Timer(TimerEffect::Cancel { timer: retry.timer }));
@@ -3375,7 +3398,6 @@ impl Agent {
         self.snapshot.evaluated_join_revision = join_revision;
         self.snapshot.accepted_join_revision = Some(join_revision);
         let previous_generation = self.active.as_ref().map(|session| session.generation);
-        self.joined_successor = None;
         if let Some(mut previous) = self.active.replace(session)
             && previous.generation != generation
         {
@@ -3437,10 +3459,17 @@ impl Agent {
         self.set_connection_state(state);
     }
 
-    fn fail_attempt(&mut self, failure: Failure) {
+    fn fail_attempt(&mut self, mut failure: Failure) {
         let Some(mut attempt) = self.attempt.take() else {
             return;
         };
+        if attempt.mode == AttemptMode::Replace
+            && attempt.room.is_some()
+            && attempt.candidate.is_some()
+            && failure.class == FailureClass::Transient
+        {
+            failure.class = FailureClass::ResourceExpired;
+        }
         self.snapshot.evaluated_join_revision = attempt.join_revision;
         if let Some(retry) = self.retry.take() {
             self.effects
@@ -3501,9 +3530,9 @@ impl Agent {
         if matches!(
             failure.class,
             FailureClass::ParticipantSuperseded | FailureClass::ResourceExpired
-        ) {
-            self.joined_successor = None;
-            self.clear_lite_successor();
+        ) && let Some(active) = &mut self.active
+        {
+            active.successor = None;
         }
         if self.attempt.is_some() {
             self.fail_attempt(failure);
@@ -4163,21 +4192,18 @@ impl Agent {
     }
 
     fn retire_creation(&mut self, request: CreateRequest) {
-        for (operation, pending) in request.unsettled() {
-            if pending {
-                self.effects
-                    .push_back(Effect::Http(HttpEffect::Cancel { operation }));
-            }
-            let _ = self.orphaned_creates.insert(operation, request.orphan());
+        if let Some(orphan) = request.into_orphan(|operation| {
+            self.effects
+                .push_back(Effect::Http(HttpEffect::Cancel { operation }));
+        }) {
+            self.orphaned_creates.push(orphan);
         }
     }
 
     fn track_delete(&mut self, resource_uri: String, token: String, closing: &mut Closing) {
-        self.track_delete_request(delete_request(resource_uri, &token), closing);
-    }
-
-    fn track_delete_request(&mut self, request: HttpRequest, closing: &mut Closing) {
-        let _ = closing.deletes.insert(self.emit_delete(request));
+        let _ = closing
+            .deletes
+            .insert(self.emit_delete(delete_request(resource_uri, &token)));
     }
 
     fn emit_untracked_delete(&mut self, resource_uri: String, token: String) {
@@ -4218,7 +4244,6 @@ impl Agent {
 
     fn finish_disconnected(&mut self) {
         agent_log!(self, Info, "agent session disconnected");
-        self.joined_successor = None;
         self.hide_catalog();
         self.active = None;
         self.attempt = None;
@@ -4271,7 +4296,7 @@ impl Agent {
                 .attempt
                 .as_ref()
                 .filter(|attempt| self.replacing_joined(attempt.mode))
-                .and(self.joined_successor.as_ref())
+                .and_then(|_| self.successor())
                 .map(|receipt| receipt.proof.as_slice()),
         })
         .map_err(|_| AgentError::InvalidOffer("SDP offer could not be encoded"))?;

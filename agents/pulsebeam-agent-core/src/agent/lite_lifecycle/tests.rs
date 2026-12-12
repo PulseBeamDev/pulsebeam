@@ -433,6 +433,16 @@ fn cancelled_response_cleans_only_the_captured_https_resource() {
     let emitted = effects(&mut agent);
     advance(&mut agent, &emitted, false);
     let emitted = effects(&mut agent);
+    let (alias, _) = request(&emitted, HttpMethod::Post);
+    agent
+        .handle(HostEvent::Http(HttpEvent::Failed {
+            operation: alias,
+            message: "lost replay".into(),
+        }))
+        .unwrap();
+    let emitted = effects(&mut agent);
+    advance(&mut agent, &emitted, false);
+    let emitted = effects(&mut agent);
     let (replay, _) = request(&emitted, HttpMethod::Post);
     agent
         .command(AgentCommand::RenewAuthorization("next.credential".into()))
@@ -453,6 +463,11 @@ fn cancelled_response_cleans_only_the_captured_https_resource() {
     assert_eq!(
         delete.headers,
         vec![header("Authorization", "Bearer first.credential")]
+    );
+    response(&mut agent, alias, created(1, LOCATION, r#""auth-1""#));
+    assert!(
+        effects(&mut agent).is_empty(),
+        "one DELETE per physical claim"
     );
     assert!(agent.snapshot.connection_id.is_none());
 }
@@ -509,7 +524,7 @@ fn lost_joined_carrier_without_proof_cannot_make_a_fresh_claim() {
             proof: Some(proof()),
         },
     );
-    assert!(!agent.has_successor());
+    assert!(agent.successor().is_none());
 }
 
 #[test]
@@ -607,7 +622,7 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
             proof: Some(proof()),
         },
     );
-    assert!(!agent.has_successor());
+    assert!(agent.successor().is_none());
     event(
         &mut agent,
         LiteEvent::Successor {
@@ -656,5 +671,5 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
     })));
     assert!(!emitted.iter().any(|effect| matches!(effect, Effect::Http(HttpEffect::Request { request, .. }) if request.method == HttpMethod::Delete)));
     assert_eq!(agent.snapshot.connection_id, Some(other));
-    assert!(!agent.has_successor());
+    assert!(agent.successor().is_none());
 }

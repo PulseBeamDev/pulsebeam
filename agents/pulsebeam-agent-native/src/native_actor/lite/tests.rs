@@ -269,8 +269,8 @@ async fn actor_waits_for_protected_udp_and_requeries_ownership_after_patch() {
             .wait_for(|state| state.accepted_credential_revision == Some(1))
             .await
             .unwrap();
-        edge.answer_ownership(before);
         assert!(edge.ownership_request(before).await > before);
+        edge.answer_ownership(before);
 
         let close = tokio::spawn(async move { agent.close().await.unwrap() });
         let delete = http_rx.recv().await.unwrap();
@@ -286,18 +286,4 @@ async fn actor_waits_for_protected_udp_and_requeries_ownership_after_patch() {
     })
     .await
     .unwrap();
-}
-
-#[test]
-fn a_rejected_patch_cannot_revive_a_pending_ownership_query() {
-    let now = Instant::now();
-    let grant = NonZeroU64::MIN;
-    let mut ownership = Ownership {
-        pending: Some(OwnershipRequest::Current(grant)),
-        ..Default::default()
-    };
-    ownership.invalidate(now, false);
-    ownership.invalidate(now, true);
-    assert!(ownership.observe(Some(grant), None, now).is_none());
-    assert_eq!(ownership.refresh, Some(now));
 }

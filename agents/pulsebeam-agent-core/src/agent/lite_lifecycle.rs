@@ -39,7 +39,6 @@ pub(super) struct Installed {
     pub(super) scope: SessionScope,
     pub(super) catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
     grant: Option<NonZeroU64>,
-    successor: Option<SuccessorProof>,
     pub(super) data_publications: BTreeMap<TrackOwner, DataPublication>,
 }
 
@@ -60,20 +59,6 @@ impl Agent {
         let mut agent = Self::new(config)?;
         agent.transport = Transport::Lite;
         Ok(agent)
-    }
-
-    pub(super) fn clear_lite_successor(&mut self) {
-        if let Some(Session::Lite(lite)) = self.active.as_mut() {
-            lite.successor = None;
-        }
-    }
-
-    pub(super) fn has_successor(&self) -> bool {
-        if self.transport == Transport::Lite {
-            matches!(&self.active, Some(Session::Lite(lite)) if lite.successor.is_some())
-        } else {
-            self.joined_successor.is_some()
-        }
     }
 
     pub(super) fn handle_lite(&mut self, event: LiteEvent) -> Result<(), AgentError> {
@@ -97,14 +82,8 @@ impl Agent {
                 let successor_receipt = if attempt.mode == AttemptMode::Fresh {
                     None
                 } else {
-                    let proof = match &self.active {
-                        Some(Session::Lite(lite)) if lite.scope.room_id.as_ref() == Some(&room) => {
-                            lite.successor.clone()
-                        }
-                        _ => None,
-                    };
-                    let Some(receipt) = proof
-                        .map(SuccessorProof::into_receipt)
+                    let Some(receipt) = self
+                        .successor()
                         .filter(|receipt| unix_now < receipt.expires_at_unix_seconds)
                     else {
                         self.fail_attempt(Failure {
@@ -113,7 +92,7 @@ impl Agent {
                         });
                         return Ok(());
                     };
-                    Some(receipt.proof)
+                    Some(receipt.proof.clone())
                 };
                 let create = Create {
                     room,
@@ -161,7 +140,6 @@ impl Agent {
                         scope,
                         catalog_disclosure,
                         grant: None,
-                        successor: None,
                         data_publications: BTreeMap::new(),
                     };
                     self.activate_session(
@@ -184,23 +162,15 @@ impl Agent {
                     && !lite.scope.signaling_terminal
                     && lite.grant == Some(grant_revision)
                 {
-                    lite.successor = proof;
+                    lite.scope.successor = proof.map(SuccessorProof::into_receipt);
                 }
             }
             LiteEvent::Lost { generation, class } => {
-                if let Some(attempt) = self
+                if self
                     .attempt
                     .as_ref()
-                    .filter(|attempt| attempt.generation == generation)
+                    .is_some_and(|attempt| attempt.generation == generation)
                 {
-                    // After a successor 201 the previous owner may already have
-                    // been drained. Never spend its proof again to repair UDP.
-                    let class =
-                        if attempt.mode == AttemptMode::Replace && attempt.candidate.is_some() {
-                            FailureClass::ResourceExpired
-                        } else {
-                            class
-                        };
                     self.fail_attempt(Failure {
                         class,
                         message: "Lite candidate transport lost".into(),
@@ -230,7 +200,7 @@ impl Agent {
         {
             if lite.grant != revision {
                 lite.grant = revision;
-                lite.successor = None;
+                lite.scope.successor = None;
             }
             revision.and_then(|_| lite.catalog_disclosure.clone())
         } else {

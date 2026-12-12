@@ -7,7 +7,7 @@ use std::{
 
 use agent_core::{
     ConnectionId, FailureClass, Generation, LiteEffect, LiteEvent, TopicMode,
-    lite_control::{BindingChange, CatalogDisclosure, LiteControl, SuccessorProof, Update},
+    lite_control::{BindingChange, CatalogDisclosure, LiteControl, Update},
 };
 use pulsebeam_agent_lite::{
     ClientAttempt,
@@ -159,7 +159,6 @@ struct Carrier {
     ready: bool,
     deadline: Option<Instant>,
     grant: Option<NonZeroU64>,
-    ownership: Ownership,
     rooms: BTreeSet<String>,
 }
 
@@ -168,18 +167,6 @@ enum CarrierEvent {
     Reconcile(Generation),
     Resource(Generation, ControlResult, bool),
     Refused(Generation, ResourceRefusal),
-}
-
-#[derive(Default)]
-struct Ownership {
-    pending: Option<OwnershipRequest>,
-    refresh: Option<Instant>,
-    expires: Option<Instant>,
-}
-
-enum OwnershipRequest {
-    Current(NonZeroU64),
-    Superseded,
 }
 
 impl Executor {
@@ -207,7 +194,7 @@ impl Executor {
         };
         let generation = carrier.generation;
         tokio::select! {
-            _ = deadline(carrier.next_wake()) => None,
+            _ = deadline(carrier.deadline) => None,
             result = carrier.socket.readable() => result.err().map(|error| {
                 self.lost(generation, FailureClass::Transient, &error)
             }),
@@ -510,7 +497,6 @@ impl Prepared {
             ready: false,
             deadline: Some(now),
             grant: None,
-            ownership: Ownership::default(),
             rooms: BTreeSet::new(),
         })
     }
@@ -530,32 +516,9 @@ impl Carrier {
         if !control.is_connected(generation) {
             self.bindings.attach_control(control, None, elapsed)?;
         }
-        control.authorize_catalog(generation, grant, disclosure, elapsed)?;
-        if self.grant != grant {
-            self.grant = grant;
-            self.ownership.invalidate(now, grant.is_some());
-        }
+        control.authorize_session(generation, grant, disclosure, elapsed)?;
+        self.grant = grant;
         Ok(())
-    }
-
-    fn next_wake(&self) -> Option<Instant> {
-        [
-            self.deadline,
-            self.ownership.refresh,
-            self.ownership.expires,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-
-    fn successor(&self, grant_revision: NonZeroU64, proof: Option<SuccessorProof>) -> LiteEvent {
-        LiteEvent::Successor {
-            generation: self.generation,
-            connection: self.connection.clone(),
-            grant_revision,
-            proof,
-        }
     }
 
     fn drive(
@@ -564,28 +527,6 @@ impl Carrier {
         origin: Instant,
     ) -> Result<(Option<CarrierEvent>, bool), udp::Error> {
         let now = Instant::now();
-        if let Some(grant) = self.grant {
-            if self.ownership.expires.is_some_and(|due| due <= now) {
-                self.ownership.expires = None;
-                self.ownership.refresh = Some(now);
-                return Ok((
-                    Some(CarrierEvent::Lifecycle(self.successor(grant, None))),
-                    true,
-                ));
-            }
-            if self.ownership.refresh.is_some_and(|due| due <= now) {
-                self.ownership.refresh = None;
-                if self.ownership.pending.is_none() {
-                    control
-                        .request_ownership(
-                            self.generation.get(),
-                            now.saturating_duration_since(origin),
-                        )
-                        .map_err(pulsebeam_agent_lite::bindings::Error::from)?;
-                    self.ownership.pending = Some(OwnershipRequest::Current(grant));
-                }
-            }
-        }
         match udp::drive(
             &mut self.socket,
             &mut self.bindings,
@@ -611,15 +552,17 @@ impl Carrier {
                     true,
                 ))
             }
-            udp::Turn::Observed(Some(Update::Ownership(proof))) => {
-                let result = self.ownership.observe(self.grant, proof, now);
-                Ok((
-                    result.map(|(grant, proof)| {
-                        CarrierEvent::Lifecycle(self.successor(grant, proof))
-                    }),
-                    true,
-                ))
-            }
+            udp::Turn::Observed(Some(Update::Ownership(proof))) => Ok((
+                self.grant.map(|grant_revision| {
+                    CarrierEvent::Lifecycle(LiteEvent::Successor {
+                        generation: self.generation,
+                        connection: self.connection.clone(),
+                        grant_revision,
+                        proof,
+                    })
+                }),
+                true,
+            )),
             udp::Turn::Observed(Some(Update::Catalog { .. })) => {
                 Ok((Some(CarrierEvent::Reconcile(self.generation)), true))
             }
@@ -647,56 +590,11 @@ impl Carrier {
     }
 }
 
-impl Ownership {
-    fn invalidate(&mut self, now: Instant, granted: bool) {
-        // LiteControl keeps its request serial across PATCH. Let it settle the
-        // outstanding ID, but never deliver that result to the new grant (even
-        // if PATCH rejection restored the old grant number).
-        if self.pending.is_some() {
-            self.pending = Some(OwnershipRequest::Superseded);
-        }
-        self.expires = None;
-        self.refresh = granted.then_some(now);
-    }
-
-    fn observe(
-        &mut self,
-        grant: Option<NonZeroU64>,
-        proof: Option<SuccessorProof>,
-        now: Instant,
-    ) -> Option<(NonZeroU64, Option<SuccessorProof>)> {
-        match self.pending.take()? {
-            OwnershipRequest::Current(issued) if grant == Some(issued) => {
-                let observed = proof.and_then(|proof| {
-                    let lifetime = Duration::from_secs(proof.expires_at_unix_seconds())
-                        .checked_sub(wall_time())?;
-                    (!lifetime.is_zero()).then_some(())?;
-                    Some((proof, now.checked_add(lifetime)?))
-                });
-                self.expires = observed.as_ref().map(|(_, expires)| *expires);
-                // Short-lived results need no second refresh before expiry.
-                self.refresh = self
-                    .expires
-                    .and_then(|expires| expires.checked_sub(Duration::from_secs(30)))
-                    .filter(|refresh| *refresh > now);
-                Some((issued, observed.map(|(proof, _)| proof)))
-            }
-            _ => {
-                self.refresh = grant.map(|_| now);
-                None
-            }
-        }
-    }
-}
-
 fn unix_now() -> u64 {
-    wall_time().as_secs()
-}
-
-fn wall_time() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
+        .as_secs()
 }
 
 #[cfg(test)]

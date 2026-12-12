@@ -3178,7 +3178,7 @@ impl Agent {
                         && active.room_id == self.snapshot.desired_room
                         && session.closed.is_none()
                     {
-                        self.joined_successor = session.successor_receipt;
+                        active.scope.successor = session.successor_receipt;
                     }
                     if let Some(reason) = session.closed {
                         let failure = match state::CloseReason::try_from(reason).ok() {

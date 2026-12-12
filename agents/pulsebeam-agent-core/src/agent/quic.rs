@@ -369,7 +369,7 @@ impl Agent {
             room: attempt.room.clone(),
             successor_receipt: self
                 .replacing_joined(attempt.mode)
-                .then_some(self.joined_successor.as_ref())
+                .then(|| self.successor())
                 .flatten()
                 .map(|receipt| receipt.proof.clone()),
         };

@@ -65,18 +65,43 @@ fn ownership_retries_exact_request_and_fences_predecessor() {
     assert_eq!(format!("{accepted:?}"), "SuccessorProof([REDACTED])");
     assert_eq!(accepted.into_receipt(), proof);
     assert!(control.receive(1, &first, at(152)).is_none());
-    control
-        .connect_shared(2, epoch(2), BUDGET, NonZeroU64::new(1), at(153))
-        .unwrap();
+    assert_eq!(control.next_deadline(), Some(at(151) + SESSION_RECHECK));
+    let due = control.next_deadline().unwrap();
+    let refresh = control.poll(due).unwrap().unwrap();
     assert_eq!(
-        control.request_ownership(1, at(154)),
-        Err(Error::Generation)
+        datagram::decode_ownership_request(&refresh.payload, BUDGET)
+            .unwrap()
+            .request,
+        2
     );
-    control.request_ownership(2, at(154)).unwrap();
-    assert_eq!(offer(&mut control, 154).generation, 2);
-    assert!(control.receive(1, &first, at(155)).is_none());
+
+    // A rejected PATCH restores the same grant, but never its old request.
+    control.authorize_session(1, None, None, due).unwrap();
+    assert_eq!(control.next_deadline(), None);
+    control
+        .authorize_session(1, NonZeroU64::new(1), None, due)
+        .unwrap();
+    let next = control.poll(due).unwrap().unwrap();
+    assert_eq!(
+        datagram::decode_ownership_request(&next.payload, BUDGET)
+            .unwrap()
+            .request,
+        3
+    );
+    assert!(control.receive(1, &reply(2, None), due).is_none());
     assert!(matches!(
-        control.receive(2, &reply(1, None), at(155)),
+        control.receive(1, &reply(3, None), due),
+        Some(Update::Ownership(None))
+    ));
+    control
+        .connect_shared(2, epoch(2), BUDGET, NonZeroU64::new(1), due)
+        .unwrap();
+    assert_eq!(control.request_ownership(1, due), Err(Error::Generation));
+    control.request_ownership(2, due).unwrap();
+    assert_eq!(control.poll(due).unwrap().unwrap().generation, 2);
+    assert!(control.receive(1, &first, due).is_none());
+    assert!(matches!(
+        control.receive(2, &reply(1, None), due),
         Some(Update::Ownership(None))
     ));
 }

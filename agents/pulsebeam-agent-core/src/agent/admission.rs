@@ -83,7 +83,13 @@ impl AcceptedReceipts {
     }
 }
 
+pub(super) fn cleanup_capacity(orphans: &[OrphanedCreate]) -> u8 {
+    let used = orphans.iter().map(|claim| claim.operations.len()).sum();
+    u8::try_from(super::MAX_ORPHANED_CREATES.saturating_sub(used)).unwrap_or(u8::MAX)
+}
+
 pub(super) struct OrphanedCreate {
+    pub(super) operations: Vec<OperationId>,
     pub(super) credential: Credential,
     pub(super) endpoint: String,
     pub(super) predecessor: Option<String>,
@@ -147,12 +153,25 @@ impl CreateRequest {
         }
     }
 
-    pub(super) fn orphan(&self) -> OrphanedCreate {
-        OrphanedCreate {
-            credential: self.credential.clone(),
-            endpoint: self.request.uri.clone(),
-            predecessor: self.predecessor.clone(),
-        }
+    pub(super) fn into_orphan(self, mut cancel: impl FnMut(OperationId)) -> Option<OrphanedCreate> {
+        let operations: Vec<_> = self
+            .receipts
+            .into_iter()
+            .filter_map(|receipt| {
+                match receipt.state {
+                    ReceiptState::Pending => cancel(receipt.operation),
+                    ReceiptState::Complete => return None,
+                    ReceiptState::Uncertain => {}
+                }
+                Some(receipt.operation)
+            })
+            .collect();
+        (!operations.is_empty()).then_some(OrphanedCreate {
+            operations,
+            credential: self.credential,
+            endpoint: self.request.uri,
+            predecessor: self.predecessor,
+        })
     }
 
     pub(super) fn failed(&mut self, operation: OperationId) -> bool {
@@ -230,13 +249,6 @@ impl CreateRequest {
 
     pub(super) fn can_retry(&self) -> bool {
         !self.accepted && self.receipts.len() < usize::from(self.maximum_attempts)
-    }
-
-    pub(super) fn unsettled(&self) -> impl Iterator<Item = (OperationId, bool)> + '_ {
-        self.receipts.iter().filter_map(|receipt| {
-            (receipt.state != ReceiptState::Complete)
-                .then_some((receipt.operation, receipt.state == ReceiptState::Pending))
-        })
     }
 
     pub(super) fn accept(&mut self) -> Vec<OperationId> {

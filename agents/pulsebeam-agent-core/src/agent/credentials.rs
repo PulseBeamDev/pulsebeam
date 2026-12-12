@@ -189,19 +189,10 @@ impl Agent {
             {
                 return;
             }
-            let observed = match active {
-                Session::Lite(lite) => lite.scope.authorization_revision,
-                Session::Legacy(legacy) => {
-                    let Some(grant) = legacy
-                        .state
-                        .session()
-                        .and_then(|session| session.authorization.as_ref())
-                    else {
-                        return;
-                    };
-                    grant.revision.max(legacy.authorization_revision)
-                }
-            };
+            let observed = active.authorization_revision;
+            if observed == 0 {
+                return;
+            }
             let Some(expected_revision) = observed.checked_add(1) else {
                 self.credential_outcome(
                     self.config_credential_revision,
@@ -255,8 +246,15 @@ impl Agent {
         pending.issued = true;
         let first = pending.attempts == 0;
         pending.attempts = pending.attempts.saturating_add(1);
-        if first && lite {
-            self.lite_authorization(generation, None);
+        if first {
+            if lite {
+                self.lite_authorization(generation, None);
+            } else if let Some(web) = active
+                .legacy_mut()
+                .filter(|leg| leg.web_resource_channel.is_some())
+            {
+                web.state.pause_web_session();
+            }
         }
         self.effects.push_back(Effect::Http(HttpEffect::Request {
             operation,
@@ -280,6 +278,15 @@ impl Agent {
                 lite.scope.generation,
                 NonZeroU64::new(lite.scope.authorization_revision),
             );
+        }
+        if let Some(web) = self
+            .active
+            .as_mut()
+            .and_then(Session::legacy_mut)
+            .filter(|leg| leg.web_resource_channel.is_some())
+        {
+            web.state.refresh_web_session(self.data_now);
+            self.request_reconciliation();
         }
         let status = if pending.uncertain {
             CredentialStatus::Uncertain
@@ -350,10 +357,14 @@ impl Agent {
         {
             pending.accepted = true;
             pending.catalog_disclosure = disclosure;
+            if lite {
+                active.authorization_revision = pending.expected_revision;
+            }
             if let Some(web) = active
                 .legacy_mut()
                 .filter(|legacy| legacy.web_resource_channel.is_some())
             {
+                web.scope.successor = None;
                 web.state.refresh_web_session(self.data_now);
                 self.request_reconciliation();
             }
@@ -472,16 +483,8 @@ impl Agent {
         let Some(renewal) = active.pending_renewal.as_ref() else {
             return;
         };
-        let grant_ready = match active.legacy() {
-            None => true,
-            Some(legacy) => legacy
-                .state
-                .session()
-                .and_then(|session| session.authorization.as_ref())
-                .is_some_and(|grant| grant.revision >= renewal.expected_revision),
-        };
         if renewal.accepted
-            && grant_ready
+            && active.authorization_revision >= renewal.expected_revision
             && let Some(renewal) = active.pending_renewal.take()
         {
             let revision = renewal.credential.revision;
@@ -490,19 +493,12 @@ impl Agent {
             if let Some(legacy) = active.legacy_mut() {
                 legacy.state.accept_subscription_grant(revision);
                 if legacy.web_resource_channel.is_some() {
-                    let exact = legacy
-                        .state
-                        .session()
-                        .and_then(|session| session.authorization.as_ref())
-                        .is_some_and(|grant| grant.revision == renewal.expected_revision);
+                    let exact = legacy.authorization_revision == renewal.expected_revision;
                     self.disclose_web_catalog(renewal.catalog_disclosure.filter(|_| exact));
                 }
-            } else {
-                if let Session::Lite(lite) = active {
-                    lite.catalog_disclosure = renewal.catalog_disclosure;
-                }
-                active.authorization_revision = renewal.expected_revision;
-                let generation = active.generation;
+            } else if let Session::Lite(lite) = active {
+                lite.catalog_disclosure = renewal.catalog_disclosure;
+                let generation = lite.scope.generation;
                 self.lite_authorization(generation, NonZeroU64::new(renewal.expected_revision));
             }
             self.bump_snapshot();

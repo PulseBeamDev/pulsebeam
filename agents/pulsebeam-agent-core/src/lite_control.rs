@@ -34,6 +34,7 @@ pub(crate) const FAST_RETRY: [Duration; 3] = [
     Duration::from_millis(600),
 ];
 pub(crate) const DISCOVERY_RECHECK: Duration = Duration::from_secs(2);
+const SESSION_RECHECK: Duration = Duration::from_secs(30);
 const RESOURCE_RECHECK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -122,9 +123,9 @@ pub struct LiteControl {
 }
 
 #[derive(Debug)]
-struct OwnershipQuery {
-    request: u64,
-    retry: Retry,
+enum OwnershipQuery {
+    Due(Duration),
+    Pending { request: u64, retry: Retry },
 }
 
 #[derive(Debug, Default)]
@@ -420,25 +421,36 @@ impl LiteControl {
         self.queries.get(room).map(Query::snapshot)
     }
 
-    /// Request the proof for this exact installed association. Coalesce
-    /// refreshes while a request is outstanding; retries keep the exact ID.
+    /// Keep the installed association's ownership proof current. Repeated
+    /// requests coalesce without changing the outstanding serial or retry.
     pub fn request_ownership(&mut self, generation: u64, now: Duration) -> Result<(), Error> {
-        let budget = self.budget_for(generation).ok_or(Error::Generation)?;
-        if self.ownership.is_none() {
-            let request = next_serial(&mut self.ownership_serial)?;
-            let bytes =
-                datagram::encode_ownership_request(&ControlOwnershipRequest { request }, budget)
-                    .map_err(Error::Codec)?;
-            self.ownership = Some(OwnershipQuery {
-                request,
-                retry: Retry::new(bytes, now),
-            });
+        if !self.is_connected(generation) {
+            return Err(Error::Generation);
+        }
+        if !matches!(self.ownership, Some(OwnershipQuery::Pending { .. })) {
+            self.ownership = Some(OwnershipQuery::Due(now));
         }
         Ok(())
     }
 
-    pub(crate) fn cancel_ownership(&mut self) {
-        self.ownership = None;
+    /// Fence the previous query even if a rejected PATCH restores its grant.
+    pub fn authorize_session(
+        &mut self,
+        generation: u64,
+        grant: Option<NonZeroU64>,
+        disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
+        now: Duration,
+    ) -> Result<(), Error> {
+        if !self.is_connected(generation) {
+            return Err(Error::Generation);
+        }
+        self.authorize_catalog(generation, grant, disclosure, now)?;
+        self.reset_ownership(grant.map(|_| now));
+        Ok(())
+    }
+
+    pub(crate) fn reset_ownership(&mut self, due: Option<Duration>) {
+        self.ownership = due.map(OwnershipQuery::Due);
     }
 
     /// Current earliest deadline, not a timer identity. Re-read after every
@@ -471,10 +483,22 @@ impl LiteControl {
                 query.poll(&room, now, budget, &mut self.catalog_serial)?
             }
             Target::Ownership => {
-                let Some(query) = &mut self.ownership else {
+                if matches!(self.ownership, Some(OwnershipQuery::Due(_))) {
+                    let request = next_serial(&mut self.ownership_serial)?;
+                    let bytes = datagram::encode_ownership_request(
+                        &ControlOwnershipRequest { request },
+                        budget,
+                    )
+                    .map_err(Error::Codec)?;
+                    self.ownership = Some(OwnershipQuery::Pending {
+                        request,
+                        retry: Retry::new(bytes, now),
+                    });
+                }
+                let Some(OwnershipQuery::Pending { retry, .. }) = &mut self.ownership else {
                     return Ok(None);
                 };
-                query.retry.offer(now, RESOURCE_RECHECK)
+                retry.offer(now, RESOURCE_RECHECK)
             }
         };
         Ok(Some(Transmission {
@@ -512,11 +536,15 @@ impl LiteControl {
                 return None;
             }
             if result.closed.is_none() {
-                let query = self.ownership.as_ref()?;
-                if query.request != result.request || query.retry.attempts == 0 {
+                let OwnershipQuery::Pending { request, .. } = self.ownership.as_ref()? else {
+                    return None;
+                };
+                if *request != result.request {
                     return None;
                 }
-                self.ownership = None;
+                self.reset_ownership(now.checked_add(SESSION_RECHECK));
+            } else {
+                self.reset_ownership(None);
             }
             return Some(match result.authorization {
                 None => Update::Ownership(result.successor.map(SuccessorProof)),
@@ -616,11 +644,13 @@ impl LiteControl {
                     .iter()
                     .filter_map(|(room, query)| Some((query.deadline()?, Target::Catalog(room)))),
             )
-            .chain(
-                self.ownership
-                    .as_ref()
-                    .and_then(|query| Some((query.retry.deadline?, Target::Ownership))),
-            )
+            .chain(self.ownership.as_ref().and_then(|query| {
+                let at = match query {
+                    OwnershipQuery::Due(at) => *at,
+                    OwnershipQuery::Pending { retry, .. } => retry.deadline?,
+                };
+                Some((at, Target::Ownership))
+            }))
             .min_by_key(|(at, _)| *at)
     }
 }

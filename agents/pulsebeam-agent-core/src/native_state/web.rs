@@ -18,14 +18,11 @@ use crate::lite_control::{LiteControl, Update};
 mod lookup;
 mod selectors;
 
-const SESSION_RECHECK: Duration = Duration::from_secs(30);
-
 pub(super) struct WebResources {
     generation: u64,
     bootstrap: WebResourceBootstrap,
     control: LiteControl,
     sequence: u16,
-    session_refresh: Option<Duration>,
     lookups: lookup::Lookups,
     lookup_work_pending: bool,
     selectors: selectors::Reads,
@@ -268,7 +265,6 @@ impl NativeState {
             bootstrap,
             control,
             sequence: 0,
-            session_refresh: None,
             lookups: lookup::Lookups::default(),
             lookup_work_pending: false,
             selectors: selectors::Reads::default(),
@@ -323,12 +319,17 @@ impl NativeState {
         }
     }
 
+    pub(crate) fn pause_web_session(&mut self) {
+        if let Some(web) = &mut self.web {
+            web.control.reset_ownership(None);
+        }
+    }
+
     pub(crate) fn refresh_web_session(&mut self, now: Duration) {
         if let Some(web) = &mut self.web {
-            web.control.cancel_ownership();
+            web.control.reset_ownership(Some(now));
             web.lookups.reset(0, now);
             web.selectors.pause(now);
-            web.session_refresh = Some(now);
         }
     }
 
@@ -336,7 +337,6 @@ impl NativeState {
         self.catalog_control()?
             .next_deadline()
             .into_iter()
-            .chain(self.web.as_ref().and_then(|web| web.session_refresh))
             .chain(self.web.as_ref().and_then(|web| web.lookups.deadline()))
             .chain(self.web.as_ref().and_then(|web| web.selectors.deadline()))
             .chain(
@@ -433,12 +433,6 @@ impl NativeState {
         }
         let web = self.web_mut()?;
         web.lookup_work_pending = lookup_work_pending;
-        if web.session_refresh.is_some_and(|at| at <= now) {
-            web.control
-                .request_ownership(web.generation, now)
-                .map_err(|_| SignalingError::Encode)?;
-            web.session_refresh = None;
-        }
         let earliest = [
             web.control.next_deadline(),
             web.lookups.deadline(),
@@ -527,7 +521,6 @@ impl NativeState {
                     closed,
                     successor,
                 }) => {
-                    web.session_refresh = now.checked_add(SESSION_RECHECK);
                     let grant = authorization.revision;
                     let session = wire::SessionState {
                         authorization: Some(authorization),
