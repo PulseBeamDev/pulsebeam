@@ -91,16 +91,23 @@ py_test(
     env = {"PYTHONDONTWRITEBYTECODE": "1"},
 )
 
+py_library(
+    name = "binding_workspace",
+    srcs = ["binding_workspace.py"],
+)
+
 py_binary(
     name = "native-codegen",
     srcs = ["native-codegen.py"],
     main = "native-codegen.py",
+    deps = [":binding_workspace"],
 )
 
 py_binary(
     name = "ubrn-codegen",
     srcs = ["ubrn-codegen.py"],
     main = "ubrn-codegen.py",
+    deps = [":binding_workspace"],
 )
 
 IDE_INPUTS = {

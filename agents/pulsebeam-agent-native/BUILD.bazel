@@ -211,10 +211,12 @@ rust_binary(
     lint_config = ":lints",
 )
 
+_BINDING_INPUTS = [":native_library", "Cargo.toml", "uniffi.toml", "//agents/pulsebeam-agent-core:binding_metadata"]
+
 run_binary(
     name = "bindings",
     tool = "//tools:native-codegen",
-    srcs = [":native_library", "//:cargo_metadata_inputs"],
+    srcs = _BINDING_INPUTS,
     tools = [":bindgen", "@pulsebeam_rust_host_tools//:cargo", "@pulsebeam_rust_host_tools//:rustc", "@pulsebeam_rust_host_tools//:rustc_lib"],
     out_dirs = ["generated-bindings"],
     args = [
@@ -230,7 +232,7 @@ run_binary(
 run_binary(
     name = "node_bindings",
     tool = "//tools:native-codegen",
-    srcs = [":native_library", "//:cargo_metadata_inputs"],
+    srcs = _BINDING_INPUTS,
     tools = ["@build_tools//:uniffi-bindgen-react-native__uniffi-bindgen-react-native", "@pulsebeam_rust_host_tools//:cargo", "@pulsebeam_rust_host_tools//:rustc", "@pulsebeam_rust_host_tools//:rustc_lib"],
     out_dirs = ["node-bindings"],
     args = [

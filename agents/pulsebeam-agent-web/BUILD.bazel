@@ -127,7 +127,7 @@ rust_library(
 run_binary(
     name = "uniffi_bindings",
     tool = "//tools:ubrn-codegen",
-    srcs = ["//:cargo_metadata_inputs", "ubrn.config.yaml", "ubrn.wasm.toml", "package.json"],
+    srcs = ["//agents/pulsebeam-agent-core:binding_metadata", "Cargo.toml", "uniffi.toml", "ubrn.config.yaml", "ubrn.wasm.toml", "package.json"],
     tools = [":uniffi_metadata", "//agents/pulsebeam-agent-core:native_library", "@build_tools//:uniffi-bindgen-react-native__uniffi-bindgen-react-native", "@pulsebeam_rust_host_tools//:cargo", "@pulsebeam_rust_host_tools//:rustc", "@pulsebeam_rust_host_tools//:rustc_lib"],
     out_dirs = ["uniffi/bindings"],
     outs = ["generated/wasm/src/lib.rs", "generated/wasm/src/pulsebeam_agent_web_module.rs", "generated/wasm/src/pulsebeam_agent_core_module.rs", "generated/index.web.ts", "generated/wasm/Cargo.toml"],

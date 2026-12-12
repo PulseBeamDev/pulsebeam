@@ -6,12 +6,11 @@ Generated Rust is compiled and processed by wasm-bindgen in separate actions.
 """
 
 import argparse
-import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
-import tomllib
+
+from tools.binding_workspace import metadata_workspace
 
 
 def main():
@@ -24,14 +23,10 @@ def main():
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
     generator = Path(args.generator).resolve()
-    cargo = Path(args.cargo).resolve()
-    rustc = Path(args.rustc).resolve()
     libraries = {
         "pulsebeam_agent_web": Path(args.web_library).resolve(),
         "pulsebeam_agent_core": Path(args.core_library).resolve(),
     }
-    source = Path.cwd()
-    manifest = tomllib.loads((source / "Cargo.toml").read_text())
     outputs = {
         "generated/wasm/src/lib.rs": Path(args.lib_output).resolve(),
         "generated/wasm/src/pulsebeam_agent_web_module.rs": Path(args.web_module_output).resolve(),
@@ -40,27 +35,11 @@ def main():
         "generated/wasm/Cargo.toml": Path(args.manifest_output).resolve(),
     }
     bindings = Path(args.bindings_output).resolve()
-    with tempfile.TemporaryDirectory(prefix="pulsebeam-ubrn-") as temp:
-        workspace = Path(temp) / "workspace"
-        workspace.mkdir()
-        for name in ("Cargo.toml", "Cargo.lock"):
-            shutil.copyfile(source / name, workspace / name)
-        members = {Path(member) for member in manifest["workspace"]["members"]}
-        for member in sorted(members):
-            # A copied parent already includes its nested workspace members.
-            if any(parent in members for parent in member.parents):
-                continue
-            shutil.copytree(source / member, workspace / member)
-        empty = Path("tools/rust/empty.rs")
-        shutil.copyfile(source / empty, workspace / empty)
-        home = Path(temp) / "cargo-home"
-        home.mkdir()
-        env = os.environ | {
-            "CARGO": str(cargo), "RUSTC": str(rustc), "CARGO_HOME": str(home),
-            "CARGO_NET_OFFLINE": "true", "RUSTC_WRAPPER": "",
-            "RUSTC_WORKSPACE_WRAPPER": "",
-        }
-        package = workspace / "agents/pulsebeam-agent-web"
+    with metadata_workspace("web", args.cargo, args.rustc) as (workspace, env):
+        member = Path("agents/pulsebeam-agent-web")
+        package = workspace / member
+        for name in ("package.json", "ubrn.config.yaml", "ubrn.wasm.toml"):
+            shutil.copyfile(member / name, package / name)
         for namespace, library in libraries.items():
             subprocess.run(
                 [str(generator), "generate", "wasm", "bindings", "--library",
