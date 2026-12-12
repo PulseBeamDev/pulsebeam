@@ -17,6 +17,44 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+pub(super) async fn sim_placement(
+    request: pulsebeam_agent_core::HttpRequest,
+) -> Option<pulsebeam_agent_core::HttpResponse> {
+    use pulsebeam_agent_core::{HttpMethod, HttpResponse};
+    let method = match request.method {
+        HttpMethod::Post => http::Method::POST,
+        HttpMethod::Patch => http::Method::PATCH,
+        HttpMethod::Delete => http::Method::DELETE,
+    };
+    let origin = request.uri.strip_prefix("https://")?;
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(format!("http://{origin}"));
+    for header in request.headers {
+        builder = builder.header(header.name, header.value);
+    }
+    let response = create_http_client()
+        .execute(builder.body(request.body).ok()?)
+        .await
+        .ok()?;
+    let (parts, body) = response.into_parts();
+    Some(HttpResponse {
+        effective_uri: None,
+        status: parts.status.as_u16(),
+        headers: parts
+            .headers
+            .iter()
+            .filter_map(|(name, value)| {
+                Some(pulsebeam_agent_core::HttpHeader {
+                    name: name.as_str().into(),
+                    value: value.to_str().ok()?.into(),
+                })
+            })
+            .collect(),
+        body,
+    })
+}
+
 pub fn create_http_client() -> Box<dyn AsyncHttpClient> {
     Box::new(HttpClient(
         Client::builder(TokioExecutor::new()).build(Connector),

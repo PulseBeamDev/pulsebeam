@@ -9,10 +9,7 @@ use anyhow::{Context, Result, ensure};
 use pulsebeam::node::{IceTcpConfig, NodeBuilder};
 use pulsebeam_agent_quic::{
     data_bindings::{FabricBinding, FabricOffer},
-    fabric::{
-        FabricPacket, Header, Profile,
-        packet::{BASE_BYTES, MAX_PACKET_BYTES},
-    },
+    fabric::{FabricPacket, Header, Profile, packet::MAX_PACKET_BYTES},
     frame::{Frame, Kind, Phase},
     quiche_driver::Submission,
     transport::{
@@ -424,7 +421,7 @@ fn replay(delivery: DataV1Delivery) {
 }
 
 #[test]
-fn quic_media_opus_uses_negotiated_rtp_binding_and_timing() {
+fn lite_opus_uses_negotiated_rtp_binding_and_timing() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     replay_scenario(host, Scenario::Opus);
 }
@@ -456,12 +453,6 @@ fn quic_install_witness() -> Result<()> {
         "quic",
         quic_mobility_replaces_failed_path_using_authenticated_placement,
     )
-}
-
-#[test]
-fn quic_mobility_preserves_media_and_generation_on_local_socket_replacement() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    replay_scenario(host, Scenario::Mobility);
 }
 
 #[test]
@@ -1236,44 +1227,7 @@ async fn reject_reliable_expectation(
     Ok(())
 }
 
-async fn sim_placement(
-    request: pulsebeam_agent_core::HttpRequest,
-) -> Option<pulsebeam_agent_core::HttpResponse> {
-    use super::common::client::create_http_client;
-    use pulsebeam_agent_core::{HttpMethod, HttpResponse};
-    let method = match request.method {
-        HttpMethod::Post => http::Method::POST,
-        HttpMethod::Patch => http::Method::PATCH,
-        HttpMethod::Delete => http::Method::DELETE,
-    };
-    let origin = request.uri.strip_prefix("https://")?;
-    let mut builder = http::Request::builder()
-        .method(method)
-        .uri(format!("http://{origin}"));
-    for header in request.headers {
-        builder = builder.header(header.name, header.value);
-    }
-    let response = create_http_client()
-        .execute(builder.body(request.body).ok()?)
-        .await
-        .ok()?;
-    let (parts, body) = response.into_parts();
-    Some(HttpResponse {
-        effective_uri: None,
-        status: parts.status.as_u16(),
-        headers: parts
-            .headers
-            .iter()
-            .filter_map(|(name, value)| {
-                Some(pulsebeam_agent_core::HttpHeader {
-                    name: name.as_str().into(),
-                    value: value.to_str().ok()?.into(),
-                })
-            })
-            .collect(),
-        body,
-    })
-}
+use super::http_client::sim_placement;
 
 fn sim_quic_agent(
     address: SocketAddr,
@@ -1984,480 +1938,6 @@ async fn prepare_agent_opus_publisher(
             .map_err(|error| anyhow::anyhow!("Opus Agent readiness: {error:?}"))?;
     };
     Ok((publisher, publication_id))
-}
-
-async fn opus_exchange(
-    address: SocketAddr,
-    edge: SocketAddr,
-    publisher_token: &str,
-    receiver_token: &str,
-    rebind: bool,
-) -> Result<()> {
-    use pulsebeam_agent_core::media::{Opus, PacketBudget};
-    use pulsebeam_agent_core::{AgentCommand, AudioSubscription, DesiredState, MediaKind};
-    use pulsebeam_agent_quic::{
-        executor::rtp::{Receive, SendPacket, SendPacketError},
-        fabric::{Extension, ExtensionKind, WireError},
-        records::RtcpSenderReport,
-    };
-    let (mut publisher, publication_id) =
-        prepare_agent_opus_publisher(address, edge, publisher_token).await?;
-    let mut receiver = sim_quic_agent(address, edge, receiver_token)?.with_raw_rtp();
-    receiver.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
-        rtp_sources: vec![stage_rtp_source(&publication_id, "audio/opus")],
-        audio: AudioSubscription {
-            pinned: vec![publication_id.clone()],
-            ..Default::default()
-        },
-        ..Default::default()
-    }))?;
-    receiver.command(AgentCommand::Join("stage".into()))?;
-    while !receiver.opus_receiver_ready(&publication_id) {
-        ensure!(
-            receiver.snapshot().terminal_failure.is_none(),
-            "Opus receiver failed: {:?}",
-            receiver.snapshot().terminal_failure
-        );
-        receiver
-            .turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("Opus receiver readiness: {error:?}"))?;
-    }
-    let source = publisher
-        .rtp_publication(MediaKind::Audio, "voice")
-        .context("ready RTP publication")?;
-    ensure!(source.publication_id() == publication_id && source.ssrc() != 0);
-    ensure!(matches!(
-        publisher.send_rtp(
-            &source,
-            SendPacket {
-                sequence: 0,
-                timestamp: 0,
-                marker: false,
-                extensions: &[],
-                payload: &vec![1; MAX_PACKET_BYTES],
-            }
-        ),
-        Err(SendPacketError::Invalid(WireError::Oversize))
-    ));
-    let generation = publisher
-        .snapshot()
-        .generation
-        .context("admitted QUIC generation")?;
-    let mut first = None;
-    let packetizer = Opus::new(PacketBudget::new(1256).context("Opus RTP budget")?);
-    let sliced = [0xf8; transport::framing::WHOLE_CAPACITY - BASE_BYTES + 1];
-    for (offset, marker, payload) in [
-        (0_u16, true, &[0xf8, 0xff, 0xfe][..]),
-        (2, true, &sliced[..]),
-        (1, false, &[0xf8, 0xfe][..]),
-    ] {
-        if rebind && offset == 2 {
-            publisher.rebind(edge.ip()).await?;
-        }
-        let timestamp = (1 + u32::from(offset)).saturating_mul(960);
-        let descriptor = [0xc0, 0, offset.to_le_bytes()[0]];
-        let extensions = [Extension {
-            kind: ExtensionKind::DependencyDescriptor,
-            value: &descriptor,
-        }];
-        let packet = packetizer
-            .packetize(u32::from(offset), timestamp, marker, payload)
-            .map_err(|error| anyhow::anyhow!("Opus packetize: {error:?}"))?;
-        loop {
-            match publisher.send_rtp(&source, SendPacket::new(&packet, &extensions)) {
-                Ok(()) => break,
-                Err(SendPacketError::Datagram(
-                    DatagramAdmission::Full | DatagramAdmission::ControlTurn,
-                )) => {}
-                Err(error) => anyhow::bail!("raw RTP send: {error:?}"),
-            }
-            publisher
-                .turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("Opus Agent drive: {error:?}"))?;
-        }
-        let receive = async {
-            loop {
-                if let Some(event) = receiver.next_rtp() {
-                    let Receive::Packet(packet) = event else {
-                        anyhow::bail!("unexpected raw receive event: {event:?}");
-                    };
-                    ensure!(
-                        packet.publication_id == publication_id
-                            && packet.kind == MediaKind::Audio
-                            && packet.ssrc != 0
-                            && packet.marker() == marker
-                            && packet.payload() == payload
-                            && packet.extensions().eq(extensions),
-                        "unexpected negotiated RTP packet: {packet:?}"
-                    );
-                    return Ok((packet.sequence(), packet.timestamp(), packet.binding));
-                }
-                receiver
-                    .turn()
-                    .await
-                    .map_err(|error| anyhow::anyhow!("Opus receive: {error:?}"))?;
-            }
-        };
-        let timing = pulsebeam_runtime::select! {
-            result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), receive) =>
-                result.map_err(|_| anyhow::anyhow!("Opus packet at timestamp {timestamp} was not received"))??,
-            error = async { loop { if let Err(error) = publisher.turn().await { break error; } } } =>
-                anyhow::bail!("Opus Agent drive: {error:?}"),
-        };
-        let (sequence, timestamp, binding) = *first.get_or_insert(timing);
-        ensure!(
-            timing.0 == sequence.wrapping_add(offset)
-                && timing.1 == timestamp.wrapping_add(u32::from(offset).saturating_mul(960))
-                && timing.2 == binding
-        );
-        ensure!(publisher.snapshot().generation == Some(generation));
-        ensure!(publisher.opus_publication_id("voice") == Some(publication_id.as_str()));
-    }
-    let (_, _, binding) = first.context("first raw RTP packet")?;
-    ensure!(
-        receiver.rtp_sender_report(binding).is_none(),
-        "arrival time is not a report"
-    );
-    let utc = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let ntp = (utc.as_secs().saturating_add(2_208_988_800) << 32)
-        | ((u64::from(utc.subsec_nanos()) << 32) / 1_000_000_000);
-    let report = RtcpSenderReport {
-        ssrc: source.ssrc().try_into()?,
-        ntp,
-        rtp_timestamp: 2880,
-        packets: 3,
-        octets: 0,
-    };
-    let timed = || SendPacket {
-        sequence: 3,
-        timestamp: 3840,
-        marker: true,
-        extensions: &[],
-        payload: &[0xf8],
-    };
-    let send = async {
-        let mut anchored = false;
-        let mut sent = false;
-        loop {
-            if !anchored {
-                match publisher.send_rtp_sender_report(&source, report) {
-                    Ok(()) => anchored = true,
-                    Err(SendPacketError::Datagram(
-                        DatagramAdmission::Full | DatagramAdmission::ControlTurn,
-                    )) => {}
-                    Err(error) => anyhow::bail!("send RTP anchor: {error:?}"),
-                }
-            } else if !sent {
-                match publisher.send_rtp(&source, timed()) {
-                    Ok(()) => sent = true,
-                    Err(SendPacketError::Datagram(
-                        DatagramAdmission::Full | DatagramAdmission::ControlTurn,
-                    )) => {}
-                    Err(error) => anyhow::bail!("send timed RTP: {error:?}"),
-                }
-            }
-            publisher
-                .turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("drive RTP anchor: {error:?}"))?;
-        }
-    };
-    let receive = async {
-        let mut timestamp = None;
-        loop {
-            if let Some(Receive::Packet(packet)) = receiver.next_rtp() {
-                ensure!(packet.binding == binding && packet.payload() == timed().payload);
-                timestamp = Some(packet.timestamp());
-            }
-            if let (Some(timestamp), Some(anchor)) =
-                (timestamp, receiver.rtp_sender_report(binding))
-            {
-                ensure!(
-                    anchor.rtp_timestamp == timestamp,
-                    "SR must use receiver RTP coordinates"
-                );
-                let expected = ntp.saturating_add((1u64 << 32) / 50);
-                // The exported sender fit is independent of the receiver RTP
-                // continuity bridge. Allow fixed-point/ns conversion rounding.
-                let tolerance = 8;
-                ensure!(
-                    anchor.ntp.abs_diff(expected) < tolerance,
-                    "SR sender coordinate: {anchor:?}, expected near {expected}"
-                );
-                return anyhow::Ok(());
-            }
-            receiver
-                .turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("receive RTP anchor: {error:?}"))?;
-        }
-    };
-    pulsebeam_runtime::select! {
-        result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), receive) =>
-            result.context("no sender report for timed RTP")??,
-        result = send => return result,
-    }
-    if !rebind {
-        timed_opus_readers(&mut publisher, &mut receiver, &source).await?;
-    }
-    publisher.command(AgentCommand::Disconnect)?;
-    receiver.command(AgentCommand::Disconnect)?;
-    ensure!(
-        receiver.rtp_sender_report(binding).is_none(),
-        "retired binding clock must not survive disconnect"
-    );
-    ensure!(matches!(
-        publisher.send_rtp(
-            &source,
-            SendPacket {
-                sequence: 3,
-                timestamp: 3840,
-                marker: true,
-                extensions: &[],
-                payload: &[0xf8],
-            }
-        ),
-        Err(SendPacketError::NotReady)
-    ));
-    Ok(())
-}
-
-async fn timed_opus_readers(
-    publisher: &mut pulsebeam_agent_quic::executor::host::Agent,
-    receiver: &mut pulsebeam_agent_quic::executor::host::Agent,
-    voice: &pulsebeam_agent_quic::executor::rtp::Publication,
-) -> Result<()> {
-    use pulsebeam_agent_core::media::{
-        jitter::GapReason,
-        units::{Cause, Event},
-    };
-    use pulsebeam_agent_core::{
-        AgentCommand, AudioSubscription, DesiredState, MediaKind, PublicationIntent,
-    };
-    use pulsebeam_agent_quic::executor::timed::{Policy, Receive};
-
-    publisher.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: publisher.snapshot().desired_revision.saturating_add(1),
-        connected: true,
-        publications: ["voice", "control"]
-            .into_iter()
-            .map(|track| PublicationIntent {
-                slot: track.into(),
-                track_id: track.into(),
-                kind: MediaKind::Audio,
-                active: true,
-            })
-            .collect(),
-        ..Default::default()
-    }))?;
-    let control = loop {
-        if let Some(control) = publisher.rtp_publication(MediaKind::Audio, "control") {
-            break control;
-        }
-        publisher
-            .turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("second Opus publication: {error:?}"))?;
-    };
-    receiver.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: receiver.snapshot().desired_revision.saturating_add(1),
-        connected: true,
-        rtp_sources: vec![
-            stage_rtp_source(voice.publication_id(), "audio/opus"),
-            stage_rtp_source(control.publication_id(), "audio/opus"),
-        ],
-        audio: AudioSubscription {
-            pinned: vec![
-                voice.publication_id().into(),
-                control.publication_id().into(),
-            ],
-            ..Default::default()
-        },
-        ..Default::default()
-    }))?;
-    let recording = receiver
-        .rtp_subscription(MediaKind::Audio, voice.publication_id())
-        .context("recording binding")?;
-    let fresh = loop {
-        if let Some(fresh) = receiver.rtp_subscription(MediaKind::Audio, control.publication_id()) {
-            break fresh;
-        }
-        receiver
-            .turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("second Opus receiver: {error:?}"))?;
-    };
-    receiver
-        .attach_encoded(
-            recording,
-            Policy::Recording {
-                reorder: Duration::from_millis(8),
-            },
-        )
-        .map_err(|error| anyhow::anyhow!("recording policy: {error:?}"))?;
-    receiver
-        .attach_encoded(
-            fresh,
-            Policy::Freshness {
-                reorder: Duration::from_millis(4),
-                max_age: Duration::from_millis(40),
-            },
-        )
-        .map_err(|error| anyhow::anyhow!("freshness policy: {error:?}"))?;
-    paced_timed_rtp(
-        publisher,
-        receiver,
-        [(&control, fresh, Some(0)), (voice, recording, None)],
-    )
-    .await?;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
-        while receiver
-            .encoded_stats(fresh)
-            .context("freshness stats")?
-            .expired_events
-            == 0
-        {
-            receiver
-                .turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("media expiry timer: {error:?}"))?;
-        }
-        anyhow::Ok(())
-    })
-    .await
-    .context("freshness expiry must wake an idle host")??;
-    ensure!(matches!(receiver.next_encoded(fresh), Some(Receive::Loss(loss)) if loss.expired == 1));
-
-    for ordinal in 1_u32..=36 {
-        let sequence = if ordinal == 1 {
-            4
-        } else {
-            ordinal.saturating_add(4)
-        };
-        paced_timed_rtp(
-            publisher,
-            receiver,
-            [
-                (voice, recording, Some(sequence)),
-                (&control, fresh, Some(ordinal)),
-            ],
-        )
-        .await?;
-        ensure!(
-            matches!(receiver.next_encoded(fresh), Some(Receive::Media(Event::Unit(unit))) if unit.source == fresh && unit.data == [0xf8, 0xfe])
-        );
-    }
-    let mut retained = 0;
-    let mut deadline_gap = None;
-    let mut overflow = None;
-    while let Some(event) = receiver.next_encoded(recording) {
-        match event {
-            Receive::Media(Event::Unit(unit)) => {
-                ensure!(unit.source == recording && unit.data == [0xf8, 0xfe]);
-                retained += 1;
-            }
-            Receive::Media(Event::Discontinuity(gap)) => {
-                ensure!(gap.source == recording && gap.cause == Cause::Gap(GapReason::Deadline));
-                ensure!(deadline_gap.replace(gap.sequence).is_none());
-            }
-            Receive::Loss(loss) => ensure!(overflow.replace(loss).is_none()),
-        }
-    }
-    let stats = receiver
-        .encoded_stats(recording)
-        .context("recording stats")?;
-    let gap = deadline_gap.context("bounded recording must report a hole")?;
-    let loss = overflow.context("full queue must retain overflow evidence")?;
-    ensure!(gap.end.saturating_sub(gap.start) == 1);
-    ensure!(retained == 31 && stats.received == 36 && stats.gaps == 1);
-    ensure!(
-        loss.overflow == 5 && loss.overflow == stats.handoff_overflow && stats.expired_events == 0
-    );
-    ensure!(stats.residence_max > Duration::ZERO);
-    ensure!(
-        receiver
-            .encoded_stats(fresh)
-            .context("fast reader")?
-            .handoff_overflow
-            == 0
-    );
-    Ok(())
-}
-
-async fn paced_timed_rtp(
-    publisher: &mut pulsebeam_agent_quic::executor::host::Agent,
-    receiver: &mut pulsebeam_agent_quic::executor::host::Agent,
-    lanes: [(
-        &pulsebeam_agent_quic::executor::rtp::Publication,
-        pulsebeam_agent_quic::executor::rtp::Binding,
-        Option<u32>,
-    ); 2],
-) -> Result<()> {
-    use pulsebeam_agent_quic::executor::rtp::{SendPacket, SendPacketError};
-    let expected = lanes.map(|(_, binding, sequence)| {
-        receiver
-            .encoded_stats(binding)
-            .map(|stats| stats.received.saturating_add(u64::from(sequence.is_some())))
-    });
-    let sending = async {
-        for (publication, _, sequence) in lanes {
-            let Some(sequence) = sequence else {
-                continue;
-            };
-            loop {
-                let packet = SendPacket {
-                    sequence,
-                    timestamp: sequence.saturating_add(1).saturating_mul(960),
-                    marker: true,
-                    extensions: &[],
-                    payload: &[0xf8, 0xfe],
-                };
-                match publisher.send_rtp(publication, packet) {
-                    Ok(()) => break,
-                    Err(SendPacketError::Datagram(
-                        DatagramAdmission::Full | DatagramAdmission::ControlTurn,
-                    )) => {}
-                    Err(error) => anyhow::bail!("send timed Opus: {error:?}"),
-                }
-                publisher
-                    .turn()
-                    .await
-                    .map_err(|error| anyhow::anyhow!("pace publisher: {error:?}"))?;
-            }
-        }
-        loop {
-            publisher
-                .turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("drive timed publisher: {error:?}"))?;
-        }
-    };
-    let receiving = async {
-        while !lanes
-            .iter()
-            .zip(expected)
-            .all(|((_, binding, _), expected)| {
-                expected.is_some_and(|expected| {
-                    receiver
-                        .encoded_stats(*binding)
-                        .is_some_and(|stats| stats.received == expected)
-                })
-            })
-        {
-            receiver
-                .turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("drive timed receiver: {error:?}"))?;
-        }
-        anyhow::Ok(())
-    };
-    pulsebeam_runtime::select! {
-        result = sending => result,
-        result = pulsebeam_runtime::time::timeout(Duration::from_secs(1), receiving) => result.context("timed packet not received")?,
-    }
 }
 
 async fn mixed_opus_exchange(
@@ -3740,7 +3220,6 @@ enum Scenario {
     WholeVp9,
     SpatialVp9Bandwidth(Box<SpatialVp9Bandwidth>),
     Opus,
-    Mobility,
     FailedPath,
     MixedOpus {
         host: std::net::IpAddr,
@@ -3848,8 +3327,12 @@ async fn witness(scenario: Scenario) -> Result<()> {
     let builder = builder
         .workers(shards)
         .room_partition_size(1)
-        .round_robin_rooms()
-        .with_native_quic();
+        .round_robin_rooms();
+    let builder = if matches!(scenario, Scenario::Opus) {
+        builder
+    } else {
+        builder.with_native_quic()
+    };
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run(shutdown.clone()));
     pulsebeam_runtime::select! {
         notification = ready.recv() => ensure!(notification.is_some(), "node stopped before startup"),
@@ -3981,14 +3464,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
             return failed_path_exchange(address, edge, &credential).await;
         }
         let Scenario::Data { delivery, .. } = scenario else {
-            return opus_exchange(
-                address,
-                edge,
-                &credential,
-                &subscriber_token,
-                matches!(scenario, Scenario::Mobility),
-            )
-            .await;
+            return super::lite::opus_exchange(address, &credential, &subscriber_token).await;
         };
         let (placement, location) = issue(address, &credential, "00000000-0000-4000-8000-000000000002", None).await?;
         let mut client = Client::new(edge, &placement).await?;

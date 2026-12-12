@@ -4325,6 +4325,7 @@ dependencies = [
  "opusic-sys",
  "pulsebeam",
  "pulsebeam-agent-core",
+ "pulsebeam-agent-lite",
  "pulsebeam-agent-native",
  "pulsebeam-agent-quic",
  "pulsebeam-core",

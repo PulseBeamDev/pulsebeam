@@ -1,4 +1,4 @@
-//! Real network executor for the packet client example in conformance and browser tests.
+//! Packet client executor for conformance, browser and simulated network tests.
 use std::{
     collections::BTreeMap,
     net::IpAddr,
@@ -29,6 +29,16 @@ use pulsebeam_runtime::{
     time::{Instant, timeout},
 };
 
+pub trait Signaling {
+    fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse>>;
+}
+
+impl Signaling for reqwest::Client {
+    async fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse> {
+        execute(self, request).await
+    }
+}
+
 pub fn client(certificate: &[u8]) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_der(certificate)?)
@@ -57,7 +67,7 @@ pub type Carrier = packet_client::Leg<pulsebeam_udp::UdpSocket>;
 
 impl Client {
     pub async fn join(
-        http: &reqwest::Client,
+        http: &impl Signaling,
         config: AgentConfig,
         room: &str,
         ip: IpAddr,
@@ -84,7 +94,7 @@ impl Client {
 
     pub async fn lifecycle(
         &mut self,
-        http: &reqwest::Client,
+        http: &impl Signaling,
         check: JoinCheck,
         replacing: bool,
     ) -> Result<()> {
@@ -114,7 +124,7 @@ impl Client {
                         !replacing || request.method != HttpMethod::Delete,
                         "replacement deleted its predecessor over HTTPS"
                     );
-                    let response = execute(http, &request).await?;
+                    let response = http.exchange(&request).await?;
                     ensure!(
                         response.status == expected,
                         "unexpected Lite HTTP status {}",
@@ -140,7 +150,7 @@ impl Client {
                         });
                     }
                     if check == JoinCheck::ReplayPost && request.method == HttpMethod::Post {
-                        let repeated = execute(http, &request).await?;
+                        let repeated = http.exchange(&request).await?;
                         ensure!(
                             repeated.status == response.status
                                 && repeated.body == response.body
@@ -394,7 +404,7 @@ impl Client {
         now.saturating_duration_since(self.clock_origin)
     }
 
-    pub async fn leave(&mut self, http: &reqwest::Client) -> Result<()> {
+    pub async fn leave(&mut self, http: &impl Signaling) -> Result<()> {
         self.command(AgentCommand::Disconnect)?;
         self.lifecycle(http, JoinCheck::Ordinary, false).await?;
         ensure!(

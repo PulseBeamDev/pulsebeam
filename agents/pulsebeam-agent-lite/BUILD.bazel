@@ -13,24 +13,26 @@ filegroup(
 
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
-rust_library(
-    name = "pulsebeam-agent-lite",
+[rust_library(
+    name = "pulsebeam-agent-lite" + suffix,
+    crate_name = "pulsebeam_agent_lite",
+    testonly = bool(suffix),
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [
-        "//agents/pulsebeam-agent-core",
+        "//agents/pulsebeam-agent-core:pulsebeam-agent-core" + suffix,
         "//crates/pulsebeam-core:pulsebeam-core-portable",
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
         "//crates/pulsebeam-rtc",
-        "//crates/pulsebeam-udp",
+        "//crates/pulsebeam-udp:pulsebeam-udp" + suffix,
         "@crates//:thiserror",
     ] + select({
         "@platforms//os:linux": ["@crates//:nix"],
         "//conditions:default": [],
     }),
-)
+) for suffix in ["", "-sim"]]
 
 rust_test(
     name = "unit_tests",
@@ -40,14 +42,16 @@ rust_test(
     deps = ["@crates//:serde_json"],
 )
 
-rust_library(
-    name = "packet_client",
+[rust_library(
+    name = "packet_client" + suffix,
+    crate_name = "packet_client",
+    testonly = bool(suffix),
     crate_root = "examples/packet_client.rs",
     srcs = ["examples/packet_client.rs"],
     edition = crate_edition(),
     lint_config = ":lints",
-    deps = [":pulsebeam-agent-lite"],
-)
+    deps = [":pulsebeam-agent-lite" + suffix],
+) for suffix in ["", "-sim"]]
 
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-lite", ":unit_tests", ":packet_client"])
 rustfmt_test(name = "format", targets = [":pulsebeam-agent-lite", ":packet_client"])

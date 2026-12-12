@@ -869,25 +869,26 @@ rust_test(
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
 )
 
-rust_library(
-    name = "lite_fixture",
+[rust_library(
+    name = "lite_fixture" + suffix,
+    crate_name = "lite_fixture",
     testonly = True,
     crate_root = "qa/lite.rs",
     srcs = ["qa/lite.rs"],
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [
-        "//agents/pulsebeam-agent-core",
-        "//agents/pulsebeam-agent-lite",
-        "//agents/pulsebeam-agent-lite:packet_client",
+        "//agents/pulsebeam-agent-core:pulsebeam-agent-core" + suffix,
+        "//agents/pulsebeam-agent-lite:pulsebeam-agent-lite" + suffix,
+        "//agents/pulsebeam-agent-lite:packet_client" + suffix,
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
-        "//crates/pulsebeam-runtime",
-        "//crates/pulsebeam-udp",
+        "//crates/pulsebeam-runtime:pulsebeam-runtime" + suffix,
+        "//crates/pulsebeam-udp:pulsebeam-udp" + suffix,
         "@crates//:anyhow",
         "@crates//:reqwest",
     ],
-    visibility = ["//agents/pulsebeam-agent-web:__pkg__"],
-)
+    visibility = ["//crates/pulsebeam-simulator:__pkg__"] if suffix else ["//agents/pulsebeam-agent-web:__pkg__"],
+) for suffix in ["", "-sim"]]
 
 rust_test(
     name = "transport_conformance",

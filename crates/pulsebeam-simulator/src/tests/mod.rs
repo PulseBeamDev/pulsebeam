@@ -11,6 +11,7 @@ pub mod cross_shard;
 pub mod data_channel;
 pub mod histories;
 mod http_client;
+mod lite;
 mod locked_corpus;
 pub mod native_runtime;
 pub mod native_state;
