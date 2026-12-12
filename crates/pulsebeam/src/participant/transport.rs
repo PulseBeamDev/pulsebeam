@@ -34,20 +34,6 @@ const MAX_PENDING_TCP: usize = 8;
 pub(crate) const MAX_PENDING_FANOUT: usize = 256;
 const MAX_ENCODINGS: usize = super::upstream::MAX_UPSTREAM_ENCODED_STREAMS;
 
-fn extend_serial(previous: Option<u64>, value: u64, bits: u32) -> u64 {
-    let modulus = 1u64.wrapping_shl(bits);
-    let mask = modulus.wrapping_sub(1);
-    let Some(previous) = previous else {
-        return modulus.saturating_add(value & mask);
-    };
-    let delta = value.wrapping_sub(previous) & mask;
-    if delta < modulus.wrapping_shr(1) {
-        previous.saturating_add(delta)
-    } else {
-        previous.saturating_sub(modulus.wrapping_sub(delta))
-    }
-}
-
 #[allow(
     clippy::disallowed_types,
     reason = "copy into RTC-owned immutable storage; Bytes never cross a shard handoff"
@@ -1185,11 +1171,20 @@ impl RtcDriver {
             .find(|payload| payload.payload_type == rtp.header.payload_type)?;
         let frequency = payload.frequency;
         let kind = payload.codec;
-        let sequence = extend_serial(encoding.sequence, u64::from(rtp.header.sequence), 16);
-        let timestamp = extend_serial(encoding.timestamp, u64::from(rtp.header.timestamp), 32);
+        // Leave room for packets from the preceding cycle at startup.
+        let sequence = match encoding.sequence {
+            None => (1 << 16) + u64::from(rtp.header.sequence),
+            Some(high) => pulsebeam_core::rtp_serial::extend_u16(rtp.header.sequence, high).ok()?,
+        };
+        let timestamp = match encoding.timestamp {
+            None => (1 << 32) + u64::from(rtp.header.timestamp),
+            Some(high) => {
+                pulsebeam_core::rtp_serial::extend_u32(rtp.header.timestamp, high).ok()?
+            }
+        };
+        let packet = RtpPacket::from_rtc(rtp, kind, frequency, sequence, timestamp, rid)?;
         encoding.sequence = Some(encoding.sequence.unwrap_or(sequence).max(sequence));
         encoding.timestamp = Some(encoding.timestamp.unwrap_or(timestamp).max(timestamp));
-        let packet = RtpPacket::from_rtc(rtp, kind, frequency, sequence, timestamp, rid)?;
         if encoding.rid.is_none() {
             encoding.rid = rid;
         }
@@ -1681,6 +1676,19 @@ mod tests {
                 .convert_rtp(packet.clone(), Mid::from("other"), None)
                 .is_none()
         );
+        let mut next = packet.clone();
+        next.header.sequence = 0;
+        next.header.timestamp = 2400 + (1 << 31);
+        assert!(transport.convert_rtp(next.clone(), mid, None).is_none());
+        next.header.timestamp = 3360;
+        next.header.sequence = 0x7fff;
+        assert!(transport.convert_rtp(next.clone(), mid, None).is_none());
+        next.header.sequence = 0;
+        let wrapped = transport.convert_rtp(next, mid, None).unwrap();
+        assert_eq!(*wrapped.seq_no, 2 << 16);
+        let late = transport.convert_rtp(packet.clone(), mid, None).unwrap();
+        assert_eq!(late.seq_no, ingress.seq_no);
+        assert_eq!(late.rtp_ts, ingress.rtp_ts);
         let mut wrong_pt = packet.clone();
         wrong_pt.header.payload_type = 112;
         let rid = Rid::new("late").unwrap();
@@ -1900,21 +1908,5 @@ mod tests {
         assert_eq!(sender.highest_accepted, Some(65_539));
         assert!(sender.write_original_index(131_072, |index| index == 65_536));
         assert!(!sender.write_original_index(65_535, |_| panic!("before sender origin")));
-    }
-
-    #[test]
-    fn serial_wrap_and_late_holes_preserve_the_high_water_era() {
-        let before = extend_serial(None, 65534, 16);
-        let after = extend_serial(Some(before), 1, 16);
-        assert_eq!(after.saturating_sub(before), 3);
-        assert_eq!(
-            extend_serial(Some(after), 65535, 16),
-            before.saturating_add(1)
-        );
-        let timestamp = extend_serial(None, u64::from(u32::MAX), 32);
-        assert_eq!(
-            extend_serial(Some(timestamp), 0, 32),
-            timestamp.saturating_add(1)
-        );
     }
 }

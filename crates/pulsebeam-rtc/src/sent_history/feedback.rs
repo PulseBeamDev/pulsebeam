@@ -1,4 +1,5 @@
 use super::*;
+use pulsebeam_core::rtp_serial::extend_u16;
 use pulsebeam_feedback::{IndependentReport, SendFeedback, SendReport, SendStatus};
 
 impl SentHistory {
@@ -37,7 +38,7 @@ impl SentHistory {
             } => {
                 let base = self.sender.newest_feedback_packet().map_or_else(
                     || Some(u64::from(base_sequence)),
-                    |newest| unwrap_near(u64::from(base_sequence), newest.0, 1 << 16),
+                    |newest| extend_u16(base_sequence, newest.0).ok(),
                 );
                 let reference = unambiguous_generation(
                     i64::from(reference_time),
@@ -101,9 +102,7 @@ impl SentHistory {
                     let anchor = self.sender.space_anchor(space);
                     let base = anchor.map_or_else(
                         || Some(u64::from(report.begin_sequence)),
-                        |(newest, _)| {
-                            unwrap_near(u64::from(report.begin_sequence), newest.0, 1 << 16)
-                        },
+                        |(newest, _)| extend_u16(report.begin_sequence, newest.0).ok(),
                     );
                     let generation = unambiguous_generation(
                         i64::from(report_timestamp),

@@ -144,12 +144,18 @@ impl SentHistory {
         let (Some(epoch), Some(identity)) = (context.path_epoch, context.rtp) else {
             return Err(HistoryError::InvalidCommit);
         };
-        let feedback_sequence = identity.twcc_sequence.map(|sequence| {
-            PacketId(self.sender.newest_feedback_packet().map_or_else(
-                || u64::from(sequence),
-                |newest| unwrap_forward(sequence, newest.0),
-            ))
-        });
+        let feedback_sequence = match identity.twcc_sequence {
+            None => None,
+            Some(sequence) => {
+                let index = match self.sender.newest_feedback_packet() {
+                    None => u64::from(sequence),
+                    Some(newest) => {
+                        unwrap_forward(sequence, newest.0).ok_or(HistoryError::InvalidCommit)?
+                    }
+                };
+                Some(PacketId(index))
+            }
+        };
         Ok(Some(pulsebeam_feedback::SendCommit {
             at: context.at.saturating_duration_since(self.origin),
             wire_len: context.wire_len,
@@ -333,26 +339,13 @@ impl PacketFeedback {
     }
 }
 
-fn unwrap_forward(value: u16, previous: u64) -> u64 {
-    let mut candidate = (previous & !0xffff) | u64::from(value);
+fn unwrap_forward(value: u16, previous: u64) -> Option<u64> {
+    let candidate = (previous & !0xffff) | u64::from(value);
     if candidate <= previous {
-        candidate = candidate.saturating_add(1 << 16);
+        candidate.checked_add(1 << 16)
+    } else {
+        Some(candidate)
     }
-    candidate
-}
-
-fn unwrap_near(value: u64, reference: u64, modulus: u64) -> Option<u64> {
-    let base = reference / modulus * modulus;
-    let mut candidate = i128::from(base) + i128::from(value);
-    let reference = i128::from(reference);
-    let modulus = i128::from(modulus);
-    let half = modulus / 2;
-    if candidate + half < reference {
-        candidate += modulus;
-    } else if candidate > reference + half {
-        candidate -= modulus;
-    }
-    u64::try_from(candidate).ok()
 }
 
 fn unwrap_near_signed(value: i64, reference: Option<i64>, modulus: i64) -> i64 {
