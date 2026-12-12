@@ -1205,7 +1205,7 @@ fn source(reference: u64, label: &str) -> wire::Track {
         kind: Some(wire::track::Kind::Data(wire::DataTrack {
             byte_record: false,
             capture_clock: None,
-            delivery: wire::DataDelivery::Ordered as i32,
+            delivery: wire::DataDelivery::Latest as i32,
             record_dd: false,
         })),
     }
@@ -3518,8 +3518,9 @@ fn fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source
         panic!("Fabric DATA receiver")
     };
     assert_eq!(fabric.parameters, parameters);
-    assert_eq!(fabric.endpoint.source.get(), 10);
-    assert_eq!(fabric.endpoint.branch.get(), 3);
+    let endpoint = fabric.endpoint.unwrap();
+    assert_eq!(endpoint.source.get(), 10);
+    assert_eq!(endpoint.branch.get(), 3);
     assert_eq!(fabric.capture_clock.unwrap().epoch, 10);
 
     let mut quic = NativeSession::with_binding_profile(validation::BindingProfile::Quic);

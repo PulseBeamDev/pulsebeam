@@ -3155,7 +3155,7 @@ impl ShardExecution {
                         meta,
                         encoding,
                         incarnation,
-                        emission: Emission::DATA,
+                        emission: Emission::BYTE_RECORD,
                         direct: Some(source),
                     });
             }

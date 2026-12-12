@@ -177,7 +177,7 @@ impl PublicationFact {
                     wire::DataDelivery::Unspecified => return None,
                 };
                 if data.byte_record {
-                    return Some(MediaTrack::byte_record(meta, lane));
+                    return Some(MediaTrack::byte_record(meta, lane, self.fabric_data_source));
                 }
                 MediaTrack::native_data_publication(
                     meta,

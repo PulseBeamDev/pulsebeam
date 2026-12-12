@@ -1739,11 +1739,7 @@ impl NativeSession {
                     if matches!(subscription.binding.as_ref().and_then(|binding| binding.transport.as_ref()),
                         Some(wire::track_binding::Transport::SctpDataV1(_)))
             );
-        let web_offer = if web_bytes {
-            let incarnation = source
-                .track
-                .fabric_data_source()
-                .ok_or_else(|| failure(wire::FailureCode::Incompatible))?;
+        let web_offer = if web_bytes && let Some(incarnation) = source.track.fabric_data_source() {
             Some(wire::DataV1ReceiverOffer {
                 source: incarnation.get(),
                 branch: branches

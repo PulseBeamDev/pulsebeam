@@ -295,7 +295,7 @@ impl Source {
     pub(crate) fn profile(&self) -> Profile {
         match self.0.format {
             SourceFormat::Rtp(profile) => profile,
-            SourceFormat::Data(_) => Profile::Data,
+            SourceFormat::Data(_) => Profile::ByteRecord,
         }
     }
 

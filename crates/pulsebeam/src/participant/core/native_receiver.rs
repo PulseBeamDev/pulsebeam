@@ -829,6 +829,7 @@ impl Connection {
             return None;
         }
         let fabric = receiver.fabric.as_ref()?;
+        let endpoint = fabric.endpoint?;
         let source = self
             .native_receivers
             .sources
@@ -836,7 +837,7 @@ impl Connection {
         if source.retired
             || !source.bound
             || source.handle.is_none()
-            || !matches!(&source.track, Track::Data(track) if track.fabric_source == Some(fabric.endpoint.source) && track.capture_clock == fabric.capture_clock)
+            || !matches!(&source.track, Track::Data(track) if track.fabric_source == Some(endpoint.source) && track.capture_clock == fabric.capture_clock)
         {
             return None;
         }
@@ -845,7 +846,7 @@ impl Connection {
             .bind_rtp_data(installation, fabric.parameters)?;
         Some(ReceiverStage {
             source: receiver.source,
-            endpoint: fabric.endpoint,
+            endpoint,
             installation,
         })
     }
@@ -955,7 +956,8 @@ impl Connection {
             || !receiver.opened
             || receiver.failed
             || receiver.retiring
-            || source.data_incarnation() != Some(fabric.endpoint.source)
+            || source.profile() != pulsebeam_core::fabric::Profile::ByteRecord
+            || source.data_incarnation() != fabric.endpoint.map(|endpoint| endpoint.source)
         {
             return None;
         }
@@ -1059,12 +1061,11 @@ impl Connection {
             return;
         };
         if installed {
-            if authority.profile() == pulsebeam_core::fabric::Profile::Data {
-                if self
-                    .direct_native_data_output(grant, authority.source())
-                    .is_none()
-                    || self.settle_direct_data_receiver(reference, authority)
-                {
+            if self
+                .direct_native_data_output(grant, authority.source())
+                .is_some()
+            {
+                if self.settle_direct_data_receiver(reference, authority) {
                     return;
                 }
             } else if self

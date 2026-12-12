@@ -811,7 +811,7 @@ fn exercise_direct_data_match(
     assert!(!shard.receiver().install_direct_rtp(
         &fabric,
         &wrong.source(),
-        Emission::data(false),
+        Emission::BYTE_RECORD,
         None,
         grant.clone(),
         &wakes,
@@ -819,7 +819,7 @@ fn exercise_direct_data_match(
     assert!(shard.receiver().install_direct_rtp(
         &fabric,
         &source,
-        Emission::data(false),
+        Emission::BYTE_RECORD,
         None,
         grant.clone(),
         &wakes,

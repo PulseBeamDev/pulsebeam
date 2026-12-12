@@ -1284,11 +1284,15 @@ impl Track {
         })
     }
 
-    pub(crate) fn byte_record(meta: TrackMeta, lane: DataLane) -> Self {
+    pub(crate) fn byte_record(
+        meta: TrackMeta,
+        lane: DataLane,
+        fabric_source: Option<std::num::NonZeroU64>,
+    ) -> Self {
         Self::Data(DataTrack {
             meta,
             topic: None,
-            fabric_source: None,
+            fabric_source,
             record_dd: false,
             byte_record: true,
             capture_clock: None,

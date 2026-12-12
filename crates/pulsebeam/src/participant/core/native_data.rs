@@ -113,7 +113,7 @@ impl DirectDataSource {
         let [a, b, c, d, ..] = position.to_le_bytes();
         let Ok(image) = FabricPacket::new(
             Header {
-                profile: Profile::Data,
+                profile: Profile::ByteRecord,
                 sequence: u32::from_le_bytes([a, b, c, d]),
                 marker: packet.marker(),
                 timestamp: packet.timestamp(),
@@ -820,13 +820,17 @@ impl Connection {
             .fabric
             .as_ref()
             .and_then(|fabric| fabric.capture_clock.clone());
-        let track = Track::native_data_publication(
-            admitted.meta.clone(),
-            publication.lane,
-            data_v1_source,
-            capture_clock,
-            false,
-        );
+        let track = if capture_clock.is_none() {
+            Track::byte_record(admitted.meta.clone(), publication.lane, data_v1_source)
+        } else {
+            Track::native_data_publication(
+                admitted.meta.clone(),
+                publication.lane,
+                data_v1_source,
+                capture_clock,
+                false,
+            )
+        };
         if first_admission {
             events.publish_track(track.clone());
         }

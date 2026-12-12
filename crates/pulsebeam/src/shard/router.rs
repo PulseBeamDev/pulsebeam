@@ -2860,12 +2860,21 @@ impl ShardRuntime {
         if publisher_sends.is_empty() {
             return;
         }
-        let Ok(mut report) = bound.fanout.offer(
-            now,
-            packet.arrival,
-            packet.position,
-            (*packet.image).clone(),
+        // Only the peer export still uses the legacy record profile.
+        let Ok(image) = pulsebeam_core::fabric::FabricPacket::new(
+            pulsebeam_core::fabric::Header {
+                profile: pulsebeam_core::fabric::Profile::Data,
+                ..packet.image.header()
+            },
+            &[],
+            Box::<[u8]>::from(packet.image.payload()),
         ) else {
+            return;
+        };
+        let Ok(mut report) = bound
+            .fanout
+            .offer(now, packet.arrival, packet.position, image)
+        else {
             return;
         };
         let Some(frozen) = bound.fanout.transit(packet.position) else {

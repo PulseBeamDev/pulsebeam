@@ -4,7 +4,7 @@ use crate::participant::policy::{
     PublicationExecution, ReceiverExecution, ReceiverRtpConfiguration, VideoPolicy,
 };
 use crate::track::{DataLane, Track};
-use pulsebeam_proto::{prelude::Message as _, state as wire};
+use pulsebeam_proto::{data_control::SubscriberBinding, prelude::Message as _, state as wire};
 use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
 
 use super::rtp::policy;
@@ -128,14 +128,15 @@ pub(crate) struct Receiver {
 
 pub(crate) enum ReceiveTransport {
     FabricData(Box<FabricDataReceiver>),
-    QuicData(Box<FabricDataReceiver<wire::QuicDataV1Parameters>>),
+    QuicData(Box<FabricDataReceiver<wire::QuicDataV1Parameters, SubscriberBinding>>),
     QuicRtp(Box<wire::QuicRtpParameters>),
     Rtp(Box<ReceiverRtpConfiguration>),
 }
 
-pub(crate) struct FabricDataReceiver<P = wire::SctpDataV1Parameters> {
+pub(crate) struct FabricDataReceiver<P = wire::SctpDataV1Parameters, E = Option<SubscriberBinding>>
+{
     pub(crate) parameters: P,
-    pub(crate) endpoint: pulsebeam_proto::data_control::SubscriberBinding,
+    pub(crate) endpoint: E,
     pub(crate) capture_clock: Option<wire::DataV1CaptureClock>,
 }
 
@@ -219,14 +220,17 @@ pub(crate) fn receiver(
                 transport @ (wire::track_binding::Transport::SctpDataV1(_)
                 | wire::track_binding::Transport::QuicDataV1(_)),
             ),
-        ) if !data.byte_record && subscription.kind == wire::TrackKind::Data as i32 => {
-            let offer = data_v1_offer
-                .filter(|offer| offer.capture_clock == data.capture_clock)
-                .ok_or(wire::FailureCode::Incompatible)?;
-            let endpoint = offer
-                .endpoint()
-                .filter(|endpoint| Some(endpoint.source) == source.fabric_data_source())
-                .ok_or(wire::FailureCode::Incompatible)?;
+        ) if subscription.kind == wire::TrackKind::Data as i32 => {
+            let endpoint = match data_v1_offer {
+                Some(offer) if offer.capture_clock == data.capture_clock => Some(
+                    offer
+                        .endpoint()
+                        .filter(|endpoint| Some(endpoint.source) == source.fabric_data_source())
+                        .ok_or(wire::FailureCode::Incompatible)?,
+                ),
+                None if data.byte_record && source.fabric_data_source().is_none() => None,
+                _ => return Err(wire::FailureCode::Incompatible),
+            };
             if data.record_dd
                 && !matches!(transport, wire::track_binding::Transport::QuicDataV1(p) if p.record_dd)
             {
@@ -239,16 +243,18 @@ pub(crate) fn receiver(
                     Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
                         parameters: *parameters,
                         endpoint,
-                        capture_clock: offer.capture_clock.clone(),
+                        capture_clock: data.capture_clock.clone(),
                     })))
                 }
                 wire::track_binding::Transport::QuicDataV1(parameters)
-                    if wire::DataV1Binding::Quic(*parameters).matches_delivery(data.delivery) =>
+                    if !data.byte_record
+                        && wire::DataV1Binding::Quic(*parameters)
+                            .matches_delivery(data.delivery) =>
                 {
                     Ok(ReceiveTransport::QuicData(Box::new(FabricDataReceiver {
                         parameters: *parameters,
-                        endpoint,
-                        capture_clock: offer.capture_clock.clone(),
+                        endpoint: endpoint.ok_or(wire::FailureCode::Incompatible)?,
+                        capture_clock: data.capture_clock.clone(),
                     })))
                 }
                 _ => Err(wire::FailureCode::InvalidConfiguration),

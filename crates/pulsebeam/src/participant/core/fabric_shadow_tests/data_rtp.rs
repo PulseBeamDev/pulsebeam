@@ -206,7 +206,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         publisher.publish(fabric::Packet {
             image: FabricPacket::new(
                 Header {
-                    profile: Profile::Data,
+                    profile: Profile::ByteRecord,
                     sequence: rtp.sequence().into(),
                     marker: rtp.marker(),
                     timestamp: rtp.timestamp(),

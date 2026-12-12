@@ -1290,13 +1290,10 @@ impl Connection {
         let publication = grant.publication();
         let receiver = grant.target().receiver;
         use super::direct_rtp::{Output, Selector};
-        let output = if emission.profile() == pulsebeam_core::fabric::Profile::Data {
+        let output = if let Some(writer) = self.direct_native_data_output(&grant, source) {
             if selected_encoding.is_some() {
                 return false;
             }
-            let Some(writer) = self.direct_native_data_output(&grant, source) else {
-                return false;
-            };
             Output::Data(writer)
         } else {
             let endpoint = if receiver.is_some() {

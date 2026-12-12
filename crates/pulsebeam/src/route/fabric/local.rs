@@ -128,6 +128,11 @@ impl Emission {
         required_av1_dd: false,
     };
 
+    pub(crate) const BYTE_RECORD: Self = Self {
+        profile: Profile::ByteRecord,
+        ..Self::DATA
+    };
+
     pub(crate) const fn data(record_dd: bool) -> Self {
         if record_dd {
             let kind = ExtensionKind::DependencyDescriptor;

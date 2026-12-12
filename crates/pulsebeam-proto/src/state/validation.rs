@@ -381,7 +381,7 @@ fn validate_live_for(live: &LiveResource, profile: BindingProfile) -> Result {
                 (Some(publication_spec::Kind::Data(data)), Some(track::Kind::Data(source)))
                     if data.delivery == source.delivery
                         && data.capture_clock == source.capture_clock
-                        && is_byte_record_binding(data.binding.as_ref()) == source.byte_record =>
+                        && matches_data_format(data.binding.as_ref(), source) =>
                 {
                     false
                 }
@@ -635,13 +635,20 @@ fn track_kind(kind: &track::Kind) -> i32 {
     }
 }
 
+fn matches_data_format(binding: Option<&TrackBinding>, source: &DataTrack) -> bool {
+    match binding.and_then(|binding| binding.transport.as_ref()) {
+        Some(track_binding::Transport::SctpDataV1(parameters)) => {
+            !source.record_dd && DataV1Binding::Sctp(*parameters).matches_delivery(source.delivery)
+        }
+        _ => is_byte_record_binding(binding) == source.byte_record,
+    }
+}
+
 fn validate_receiver_format(binding: Option<&TrackBinding>, track: &Track) -> Result {
     match track.kind.as_ref() {
         Some(track::Kind::Audio(source)) => validate_source_format(binding, source.format.as_ref()),
         Some(track::Kind::Video(source)) => validate_source_format(binding, source.format.as_ref()),
-        Some(track::Kind::Data(source))
-            if source.byte_record != is_byte_record_binding(binding) =>
-        {
+        Some(track::Kind::Data(source)) if !matches_data_format(binding, source) => {
             Err(ValidationError::Binding)
         }
         _ => Ok(()),
