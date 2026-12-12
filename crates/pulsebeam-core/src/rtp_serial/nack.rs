@@ -54,8 +54,9 @@ impl NackSchedule {
         if let Ok(index) = self
             .holes
             .binary_search_by_key(&position, |hole| hole.position)
+            && let Some(hole) = self.holes.get_mut(index)
         {
-            self.holes[index].attempts = self.timing.attempts;
+            hole.attempts = self.timing.attempts;
         }
         let Some(highest) = highest.filter(|highest| *highest < position) else {
             return;

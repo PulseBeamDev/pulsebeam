@@ -38,7 +38,7 @@ const OMISSION_ID: u8 = 10;
 fn primary_budget(profile: Profile) -> usize {
     // DATA has one managed envelope across lanes, including the RTX OSN.
     match profile {
-        Profile::Data => MAX_WAN_RTP_BYTES - size_of::<u16>(),
+        Profile::Data => const { MAX_WAN_RTP_BYTES - size_of::<u16>() },
         _ => MAX_WAN_RTP_BYTES,
     }
 }
@@ -239,7 +239,7 @@ impl Window {
     /// The immutable primary PT and its RFC 4588 RTX mapping.
     pub const fn payload_types(self) -> [u8; 2] {
         let primary = self.profile as u8;
-        [primary, primary + RTX_PT_OFFSET]
+        [primary, primary.strict_add(RTX_PT_OFFSET)]
     }
 
     pub const fn emission(self) -> u16 {

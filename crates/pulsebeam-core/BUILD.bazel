@@ -122,7 +122,7 @@ rust_library(
 rust_test(
     name = "unit_tests",
     crate = ":pulsebeam-core",
-    data = ["src/dd/tests/generation.rs", "src/h264.rs"],
+    data = ["src/dd/tests/generation.rs", "src/h264.rs", "src/packet.rs"],
     crate_features = ["reqwest", "str0m", "test-utils"],
     lint_config = ":lints",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
