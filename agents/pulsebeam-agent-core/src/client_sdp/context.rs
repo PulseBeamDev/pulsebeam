@@ -1078,7 +1078,10 @@ impl Context {
         }
         let (_, mut pending) = self.pending.take().ok_or(Error::CandidateState)?;
         if outcome != ApplyOutcome::NotApplied {
-            pending.declarable = outcome == ApplyOutcome::Applied;
+            // Stopping an abandoned transceiver advances SDP without revoking
+            // unchanged reservations. Cancellation never authorizes new bindings.
+            pending.declarable = outcome == ApplyOutcome::Applied
+                || (self.accepted.declarable && pending.bindings == self.accepted.bindings);
             for binding in self
                 .accepted
                 .retained
@@ -1107,7 +1110,7 @@ impl Context {
         Ok(())
     }
 
-    /// None after an applied-but-cancelled candidate, even though SDP advanced.
+    /// A cancelled change to the binding set must be reconciled before declaration.
     pub fn bindings(&self) -> Option<&Bindings> {
         self.accepted.declarable.then_some(&self.accepted.bindings)
     }

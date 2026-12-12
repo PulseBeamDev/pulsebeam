@@ -607,7 +607,7 @@ fn allocation_lowers_only_actual_sections_and_reconciles_cancelled_physical_hist
         Ok(ApplyOutcome::AppliedButCancelled)
     );
     let context = executor.context_mut();
-    assert!(context.bindings().is_none());
+    assert_eq!(context.bindings(), Some(context.applied_bindings()));
     assert!(context.stopped("abandoned"));
     assert!(!context.stopped("physical-replacement"));
     assert_eq!(context.applied_bindings().receptions, [preserved]);
