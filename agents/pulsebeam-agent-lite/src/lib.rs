@@ -7,6 +7,7 @@
 use std::{net::SocketAddr, num::NonZeroU64, time::Instant};
 
 pub use pulsebeam_agent_core::{HttpRequest, HttpResponse, jitter, lite_http};
+pub use pulsebeam_core::media;
 pub use pulsebeam_proto::native_lite;
 pub use pulsebeam_rtc::{ConnectionEntropy, ConnectionLimits};
 

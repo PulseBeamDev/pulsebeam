@@ -8,8 +8,8 @@ use pulsebeam_core::{
 };
 
 pub mod av1;
-pub mod descriptor;
 pub use pulsebeam_agent_core::jitter;
+pub use pulsebeam_core::media::{Packet, descriptor};
 pub mod units;
 pub mod vp8;
 pub mod vp9;
@@ -51,26 +51,14 @@ pub enum PacketizeError {
     InvalidFraming,
 }
 
-/// Packetized RTP, with independent frame boundaries (the Opus marker is not
-/// a frame end). Keep this value if the raw sender asks you to retry.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Packet<P> {
-    pub sequence: u32,
-    pub timestamp: u32,
-    pub marker: bool,
-    pub first: bool,
-    pub last: bool,
-    pub payload: P,
-}
-
-impl<P: AsRef<[u8]>> Packet<P> {
-    pub fn as_send_packet<'a>(&'a self, extensions: &'a [Extension<'a>]) -> SendPacket<'a> {
-        SendPacket {
-            sequence: self.sequence,
-            timestamp: self.timestamp,
-            marker: self.marker,
+impl<'a> SendPacket<'a> {
+    pub fn new(packet: &'a Packet<impl AsRef<[u8]>>, extensions: &'a [Extension<'a>]) -> Self {
+        Self {
+            sequence: packet.sequence,
+            timestamp: packet.timestamp,
+            marker: packet.marker,
             extensions,
-            payload: self.payload.as_ref(),
+            payload: packet.payload.as_ref(),
         }
     }
 }

@@ -16,7 +16,7 @@ use pulsebeam_agent_quic::{
     executor::{
         host::Agent,
         recorder::{Limits, RecordError, Recorder},
-        rtp::{Binding, Publication, SendPacketError},
+        rtp::{Binding, Publication, SendPacket, SendPacketError},
         timed::{Policy, Receive},
     },
     media::{
@@ -309,7 +309,7 @@ async fn send_encoded(
     let send = async {
         for packet in packets {
             loop {
-                match publisher.send_rtp(source, packet.as_send_packet(&[])) {
+                match publisher.send_rtp(source, SendPacket::new(packet, &[])) {
                     Ok(()) => break,
                     Err(SendPacketError::Datagram(
                         DatagramAdmission::ControlTurn | DatagramAdmission::Full,

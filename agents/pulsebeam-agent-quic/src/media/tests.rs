@@ -2,7 +2,7 @@ use super::{
     H264, Opus, PacketBudget, PacketizeError,
     descriptor::{
         DdReadError, DdWriteError, DecodeTargetIndication, DependencyDescriptor,
-        FrameDependencyTemplate, Reader, TemplateDependencyStructure, WriteError, Writer,
+        FrameDependencyTemplate, Publisher, Reader, TemplateDependencyStructure, WriteError,
     },
 };
 use pulsebeam_core::fabric::{Extension, ExtensionKind};
@@ -26,7 +26,7 @@ fn keyframe() -> DependencyDescriptor {
 #[test]
 fn h264_and_descriptor_stages_use_logical_boundaries_across_frames() {
     let h264 = H264::new(PacketBudget::new(29, 12).unwrap()).unwrap();
-    let mut writer = Writer::default();
+    let mut writer = Publisher::new(0);
     let mut reader = Reader::new();
     let first = keyframe();
     let annex_b = vec![0, 0, 1, 0x65, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -46,8 +46,11 @@ fn h264_and_descriptor_stages_use_logical_boundaries_across_frames() {
         let encoded = writer
             .write(packet, packet.first.then_some(&first))
             .unwrap();
-        let extensions = [encoded.extension()];
-        let send = packet.as_send_packet(&extensions);
+        let extensions = [Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: encoded.as_bytes(),
+        }];
+        let send = super::SendPacket::new(packet, &extensions);
         assert_eq!(send.sequence, sequence);
         assert_eq!(send.timestamp, 9000);
         assert_eq!(send.payload, payload);
@@ -75,10 +78,10 @@ fn h264_and_descriptor_stages_use_logical_boundaries_across_frames() {
     ));
     dependent.fields.set_custom_fdiffs(true);
     let encoded = writer.write(&packet, Some(&dependent)).unwrap();
-    assert_eq!(encoded.extension().value, &[0xc0, 0, 1, 0x12, 0]);
+    assert_eq!(encoded.as_bytes(), &[0xc0, 0, 1, 0x12, 0]);
     assert_eq!(
         reader
-            .read(encoded.extension().value)
+            .read(encoded.as_bytes())
             .unwrap()
             .frame_dependencies
             .frame_diffs
@@ -101,7 +104,7 @@ fn h264_and_descriptor_stages_use_logical_boundaries_across_frames() {
         .unwrap();
     let encoded = writer.write(&packet, Some(&updated)).unwrap();
     assert_eq!(
-        reader.read(encoded.extension().value).unwrap(),
+        reader.read(encoded.as_bytes()).unwrap(),
         DependencyDescriptor {
             start_of_frame: true,
             end_of_frame: true,
@@ -111,139 +114,15 @@ fn h264_and_descriptor_stages_use_logical_boundaries_across_frames() {
 }
 
 #[test]
-fn publisher_retries_same_time_layer_updates_without_advancing_state() {
-    use super::{Packet, descriptor::Publisher};
-    let mut base = keyframe();
-    base.frame_number = u16::MAX;
-    let upper_dependencies = FrameDependencyTemplate {
-        spatial_id: 1,
-        frame_diffs: [1].into_iter().collect(),
-        ..base.frame_dependencies.clone()
-    };
-    base.attached_structure
-        .as_mut()
-        .unwrap()
-        .templates
-        .push(upper_dependencies.clone());
-    let upper = DependencyDescriptor {
-        frame_number: 0,
-        template_id: 1,
-        frame_dependencies: upper_dependencies,
-        ..Default::default()
-    };
-    let mut publisher = Publisher::new(u16::MAX);
-    let packet = |sequence, first, last, marker| Packet {
-        sequence,
-        timestamp: 41,
-        first,
-        last,
-        marker,
-        payload: [0x82],
-    };
-    let start = packet(u32::MAX, true, false, false);
-    let mut retained = Vec::new();
-    assert!(
-        !publisher
-            .write_if(&start, Some(&base), |ext| {
-                retained.extend_from_slice(ext.value);
-                false
-            })
-            .unwrap()
-    );
-    assert_eq!(publisher.next_frame(), u16::MAX);
-    let mut no_structure = base.clone();
-    no_structure.attached_structure = None;
-    assert_eq!(
-        publisher.write_if(&start, Some(&no_structure), |_| panic!("missing structure")),
-        Err(WriteError::Encode(DdWriteError::NoStructure))
-    );
-    let mut reader = Reader::new();
-    assert!(
-        publisher
-            .write_if(&start, Some(&base), |ext| {
-                assert_eq!(ext.value, retained);
-                assert_eq!(reader.read(ext.value).unwrap().spatial_id(), 0);
-                true
-            })
-            .unwrap()
-    );
-    let end = packet(0, false, true, false);
-    assert!(
-        !publisher
-            .write_if(&end, None, |ext| {
-                assert_eq!(ext.value, &[0x40, 0xff, 0xff]);
-                false
-            })
-            .unwrap()
-    );
-    assert_eq!(publisher.next_frame(), u16::MAX);
-    assert!(
-        publisher
-            .write_if(&end, None, |ext| {
-                assert_eq!(ext.value, &[0x40, 0xff, 0xff]);
-                assert!(reader.read(ext.value).unwrap().end_of_frame);
-                true
-            })
-            .unwrap()
-    );
-    assert_eq!(publisher.next_frame(), 0);
-    let upper_packet = packet(1, true, true, true);
-    let mut missing = upper.clone();
-    missing.frame_dependencies.frame_diffs[0] = 2;
-    missing.fields.set_custom_fdiffs(true);
-    assert_eq!(
-        publisher.write_if(&upper_packet, Some(&missing), |_| panic!(
-            "unseen reference"
-        )),
-        Err(WriteError::MissingReference)
-    );
-    assert!(
-        publisher
-            .write_if(&upper_packet, Some(&upper), |ext| {
-                assert_eq!(ext.value, &[0xc1, 0, 0]);
-                let parsed = reader.read(ext.value).unwrap();
-                assert_eq!(parsed.spatial_id(), 1);
-                assert_eq!(parsed.frame_dependencies.frame_diffs.as_slice(), &[1]);
-                true
-            })
-            .unwrap()
-    );
-    assert_eq!(publisher.next_frame(), 1);
-
-    // The next phase uses the same template but references the frame before
-    // the previous one. The custom fdiff follows the five presence bits.
-    let mut shifted = upper;
-    shifted.frame_number = 1;
-    shifted.frame_dependencies.frame_diffs[0] = 2;
-    assert_eq!(
-        publisher.write_if(&packet(2, true, true, true), Some(&shifted), |_| {
-            panic!("a new reference distance needs an override")
-        }),
-        Err(WriteError::Encode(DdWriteError::Inconsistent))
-    );
-    shifted.fields.set_custom_fdiffs(true);
-    assert!(
-        publisher
-            .write_if(&packet(2, true, true, true), Some(&shifted), |ext| {
-                assert_eq!(ext.value, &[0xc1, 0, 1, 0x12, 0x20]);
-                let parsed = reader.read(ext.value).unwrap();
-                assert_eq!(parsed.frame_dependencies.frame_diffs.as_slice(), &[2]);
-                true
-            })
-            .unwrap()
-    );
-}
-
-#[test]
 fn source_reset_and_malformed_encoder_facts_do_not_guess_a_template() {
     let opus = Opus::new(PacketBudget::new(16, 0).unwrap());
     let packet = opus.packetize(0, 960, false, &[0xf8, 1]).unwrap();
-    let mut writer = Writer::default();
+    let mut writer = Publisher::new(0);
     let mut reader = Reader::new();
     let mut facts = keyframe();
     let encoded = writer.write(&packet, Some(&facts)).unwrap();
-    reader.read(encoded.extension().value).unwrap();
-    writer.reset();
+    reader.read(encoded.as_bytes()).unwrap();
+    writer = Publisher::new(0);
     reader.reset();
     facts.attached_structure = None;
     assert!(matches!(
@@ -288,7 +167,7 @@ fn opus_is_one_borrowed_packet_and_passes_supplied_descriptor_through() {
     let unit = [0xf8, 0xff, 0xfe, 0x01];
     let packet = opus.packetize(4, 960, false, &unit).unwrap();
     assert!(packet.first && packet.last && !packet.marker);
-    let send = packet.as_send_packet(&extensions);
+    let send = super::SendPacket::new(&packet, &extensions);
     assert_eq!(
         (send.sequence, send.timestamp, send.marker),
         (4, 960, false)

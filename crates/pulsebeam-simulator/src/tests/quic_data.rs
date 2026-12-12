@@ -2067,7 +2067,7 @@ async fn opus_exchange(
             .packetize(u32::from(offset), timestamp, marker, payload)
             .map_err(|error| anyhow::anyhow!("Opus packetize: {error:?}"))?;
         loop {
-            match publisher.send_rtp(&source, packet.as_send_packet(&extensions)) {
+            match publisher.send_rtp(&source, SendPacket::new(&packet, &extensions)) {
                 Ok(()) => break,
                 Err(SendPacketError::Datagram(
                     DatagramAdmission::Full | DatagramAdmission::ControlTurn,
@@ -3381,14 +3381,14 @@ async fn descriptor_h264_exchange(
         data_bindings::FabricOffer,
         executor::{
             host::H264SendError,
-            rtp::{Receive, SendPacketError},
+            rtp::{Receive, SendPacket, SendPacketError},
         },
-        fabric::{ExtensionKind, FabricPacket, Header, Profile, WireError},
+        fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile, WireError},
         media::{
             H264, PacketBudget,
             descriptor::{
-                DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate,
-                TemplateDependencyStructure, Writer,
+                DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate, Publisher,
+                TemplateDependencyStructure,
             },
             jitter,
             units::{Codec, Depacketizer, Dependency, Event},
@@ -3468,7 +3468,7 @@ async fn descriptor_h264_exchange(
     };
     dependent.frame_dependencies.frame_diffs.push(2);
     dependent.fields.set_custom_fdiffs(true);
-    let mut describe = Writer::default();
+    let mut describe = Publisher::new(0);
     let mut sequence = 0_u32;
     let (mut timestamp_offset, mut frame_offset) = (None, None);
     let mut last_received: Option<(u32, u32)> = None;
@@ -3517,14 +3517,17 @@ async fn descriptor_h264_exchange(
         for packet in packets {
             if sequence == 0 {
                 ensure!(
-                    publisher.send_rtp(&source, packet.as_send_packet(&[]))
+                    publisher.send_rtp(&source, SendPacket::new(&packet, &[]))
                         == Err(SendPacketError::Invalid(WireError::RequiredFeature))
                 );
             }
             let dd = describe
                 .write(&packet, packet.first.then_some(&facts))
                 .map_err(|error| anyhow::anyhow!("DD write: {error:?}"))?;
-            let extensions = [dd.extension()];
+            let extensions = [Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value: dd.as_bytes(),
+            }];
             let header = Header {
                 profile: Profile::H264,
                 marker: packet.marker,
@@ -3532,11 +3535,11 @@ async fn descriptor_h264_exchange(
                 timestamp,
             };
             let source_dd = source_dd_reader
-                .read(dd.extension().value)
+                .read(dd.as_bytes())
                 .map_err(|error| anyhow::anyhow!("source DD: {error:?}"))?;
             let send = async {
                 loop {
-                    match publisher.send_rtp(&source, packet.as_send_packet(&extensions)) {
+                    match publisher.send_rtp(&source, SendPacket::new(&packet, &extensions)) {
                         Ok(()) => break,
                         Err(SendPacketError::Datagram(
                             DatagramAdmission::ControlTurn | DatagramAdmission::Full,

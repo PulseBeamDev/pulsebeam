@@ -364,7 +364,7 @@ fn raw_and_republished_units_match_independent_observations() {
                                     arrived_at: at + packet_time,
                                     marker: packet.marker,
                                     payload: &packet.payload,
-                                    descriptor: Some(ext.value),
+                                    descriptor: Some(ext),
                                 },
                             )
                             .unwrap_or_else(|err| panic!("{label} republish {units}: {err:?}"));
@@ -475,7 +475,7 @@ fn producer_repacketizes_encoder_authored_spatial_references() {
                 assert!(
                     publisher
                         .write_if(&packet, packet.first.then_some(&facts), |ext| {
-                            let parsed = output_dd.read(ext.value).unwrap();
+                            let parsed = output_dd.read(ext).unwrap();
                             assert_eq!(parsed.start_of_frame, packet.first);
                             assert_eq!(parsed.end_of_frame, packet.last);
                             assert_eq!(parsed.frame_number, facts.frame_number);
@@ -497,7 +497,7 @@ fn producer_repacketizes_encoder_authored_spatial_references() {
                                         arrived_at: at,
                                         marker: packet.marker,
                                         payload: &packet.payload,
-                                        descriptor: Some(ext.value),
+                                        descriptor: Some(ext),
                                     },
                                 )
                                 .unwrap();

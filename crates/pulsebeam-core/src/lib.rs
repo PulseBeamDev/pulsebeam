@@ -22,6 +22,7 @@ pub mod framing;
 pub mod h264;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod identity;
+pub mod media;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net;
 /// Transport-independent RTP and compound RTCP wire views.
