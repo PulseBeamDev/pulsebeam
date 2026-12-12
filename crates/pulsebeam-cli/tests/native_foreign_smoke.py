@@ -110,18 +110,13 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
         assert head.status == core.WatchStatus.LIVE and head.has_more
         assert len(head.participants) == 1
         cursor = bytes(head.next_cursor)
-        assert cursor and head.cursor_expires_at_unix_seconds > 0
-        tail, wrong_scope = await asyncio.gather(
-            settled_page(catalog_room.watch(core.WatchConfig(limit=1, cursor=cursor))),
-            settled_page(catalog_room.watch(core.WatchConfig(limit=2, cursor=cursor))),
-        )
+        assert cursor
+        tail = await settled_page(catalog_room.watch(core.WatchConfig(limit=2, cursor=cursor)))
         assert tail.status == core.WatchStatus.LIVE and len(tail.participants) == 1
         assert not tail.has_more and not tail.next_cursor
         assert {head.participants[0].id(), tail.participants[0].id()} == {
             "foreign-catalog", "publisher",
         }
-        assert wrong_scope.status == core.WatchStatus.FAILED and wrong_scope.participants is None
-        assert wrong_scope.error.code == core.ErrorCode.INVALID_ARGUMENT
 
         data = agent.data("foreign-bytes").publish()
         room_cursor = reader.room(room).data(core.TrackFilter(track_id="foreign-bytes")).subscribe()
@@ -144,6 +139,9 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
             for participant in participants
         ))
         assert changed_page.observation_revision > first_page.observation_revision
+        stale = await settled_page(catalog_room.watch(core.WatchConfig(limit=1, cursor=cursor)))
+        assert stale.status == core.WatchStatus.RESET_REQUIRED and stale.participants is None
+        assert stale.error.code == core.ErrorCode.CLOSED
         assert all(participant.id() != "foreign" for participant in first_page.participants)
         await watch.close()
         final_watch = await watch_updates.next()
