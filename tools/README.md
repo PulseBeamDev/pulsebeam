@@ -106,22 +106,29 @@ for other consumers; the universe name does not imply native-agent execution.
 The native agent's normal and simulation-feature libraries use libwebrtc, not
 that fork.
 
-The transform exposes root `crypto`, `dtls`, `change`, `format`, `sdp` and `rtp_`
-modules. It widens line-leading `pub(crate)` and bare child-module declarations
-only in `src/{crypto,change,format,sdp,rtp}/**/*.rs` and `src/dtls.rs`. Missing
-required files/trees or missing/ambiguous root declarations fail pin refresh. Upstream internals are not a stable API:
-future source changes may require adapting the transform or RTC consumers, and
-compilation failures must be repaired rather than bypassing exposure. Standalone
-Cargo compilation is not a supported patched build path.
+Only `negotiation` (SDP), `receive_feedback` (TWCC) and the transport SRTP
+adapter need private declarations. `STR0M_DECLARATIONS` in
+`update-rust-pins.py` selects the file, enclosing implementation and name.
+Already public declarations produce no diff. The generator checks each
+resulting file against `STR0M_PUBLIC_SHA256`, so even changes inside macros
+or function bodies require review.
+
+On a digest mismatch, compare the old and new upstream files and check the
+actual callers before updating that file's digest. Verify the reported hash
+against the reviewed file with only the selected declarations made public.
+Remove selectors as upstream exposes the API. Do not widen a module tree to
+fix a compilation failure. Run `./bazel test //tools:rust_pins_contract` and
+the RTC and transport tests. Standalone Cargo compilation does not apply
+Bazel's visibility changes.
 
 The separately maintained `patches/str0m-rtc-protect-into.patch` adds checked
 packet-storage layouts and caller-output SRTP/SRTCP protection. Existing allocating
 methods delegate to the same implementation. Insufficient output leaves bytes and
 the SRTCP index unchanged; after validation, the index is reserved before encryption
 so a provider panic cannot expose ciphertext and permit nonce reuse. RTC uses the
-caller-owned path, including ICE-TCP prefix space, to make actual packet capacity
-available before protection. Provider-internal storage behavior is unchanged, not universally
-allocation-free. Review this behavior patch when updating the upstream revision.
+caller-owned path to reserve packet capacity before protection. The TCP writer
+owns the length prefix separately. Review this behavior patch when updating
+the upstream revision.
 
 ## Adopted upstream integrations
 

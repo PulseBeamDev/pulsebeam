@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -120,17 +121,42 @@ class RtcVisibilityTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         (self.root / "tools/patches").mkdir(parents=True)
         self.source = self.root / "upstream"
-        self.files = {
-            "src/lib.rs": b'pub mod crypto;\nmod dtls;\npub(crate) mod change;\nmod format;\nmod sdp;\n#[path = "rtp/mod.rs"]\nmod rtp_;\nmod unrelated;\npub(crate) use untouched;\n',
-            "src/dtls.rs": b'pub(crate) struct Dtls;\n',
-            "src/crypto/mod.rs": b'pub(crate) use keys::*;\nmod keys;\npub mod public;\n',
-            "src/change/mod.rs": b'\tpub(crate) fn change() {}\nmod test {\n    mod nested {}\n}\n',
-            "src/format/mod.rs": b'// mod untouched; pub(crate) docs\nconst TEXT: &str = "pub(crate)";\n',
-            "src/sdp/mod.rs": b'pub(crate)  struct Sdp;\r\n',
-            "src/rtp/mod.rs": b'#[path = "elsewhere.rs"]\nmod child;\n',
-            "src/rtp/rtcp/header.rs": b'    pub(crate) struct Header;',
-            "src/unrelated.rs": b'pub(crate) struct Private;\nmod child;\n',
+        marked = {
+            "src/lib.rs": b"mod dtls;\n@mod sdp;\n#[path = \"rtp/mod.rs\"]\n@mod rtp_;\nmod unrelated;\n",
+            "src/rtp/mod.rs": b"mod srtp;\n@pub(crate) use srtp::SrtpContext;\n@mod rtcp;\npub(crate) use header::extend_u16;\n",
+            "src/rtp/rtcp/mod.rs": b"""@mod twcc;
+impl Rtcp {
+    pub(crate) fn read_packet() {}
+    @pub(crate) fn write_packet() {}
+}
+macro_rules! demo { () => {
+    pub(crate) fn write_packet() {}
+} }
+""",
+            "src/sdp/mod.rs": b"""mod data;
+pub(crate) use data::RtpMap;
+@pub(crate) use data::{FormatParam, Sdp, Session, SessionAttribute, Setup};
+@pub(crate) use data::{MediaAttribute, MediaLine, MediaType, Msid, Proto};""",
+            "src/sdp/data.rs": b"""impl Other {
+    pub(crate) fn parse() {}
+}
+impl Sdp {
+    @pub(crate) fn parse() {
+        pub(crate) fn setup() {}
+    }
+    @pub(crate) fn assert_consistency() {}
+    @pub(crate) fn setup() {}
+    pub fn ice_creds() {}
+    @pub(crate) fn fingerprint() {}
+}
+""",
         }
+        self.assertEqual(set(marked), set(pins.STR0M_DECLARATIONS))
+        self.files = {name: data.replace(b"@", b"") for name, data in marked.items()}
+        self.expected = {name: re.sub(rb"@(?:pub\(crate\) )?", b"pub ", data) for name, data in marked.items()}
+        self.files["src/crypto/mod.rs"] = self.expected["src/crypto/mod.rs"] = b"mod hidden;\n"
+        hashes = {name: hashlib.sha256(self.expected[name]).hexdigest() for name in marked}
+        self.enterContext(patch.object(pins, "STR0M_PUBLIC_SHA256", hashes))
         for name, data in self.files.items():
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,47 +207,38 @@ class RtcVisibilityTests(unittest.TestCase):
         for name, data in self.files.items():
             self.assertEqual((self.source / name).read_bytes(), data)
         self.apply_patch(patch)
-        expected = self.files | {
-            "src/lib.rs": self.files["src/lib.rs"].replace(b"mod dtls;", b"pub mod dtls;").replace(b"pub(crate) mod", b"pub mod").replace(b"\nmod format;", b"\npub mod format;").replace(b"\nmod sdp;", b"\npub mod sdp;").replace(b"\nmod rtp_;", b"\npub mod rtp_;"),
-            "src/dtls.rs": b'pub struct Dtls;\n',
-            "src/crypto/mod.rs": b'pub use keys::*;\npub mod keys;\npub mod public;\n',
-            "src/change/mod.rs": b'\tpub fn change() {}\npub mod test {\n    pub mod nested {}\n}\n',
-            "src/sdp/mod.rs": b'pub  struct Sdp;\r\n',
-            "src/rtp/mod.rs": b'#[path = "elsewhere.rs"]\npub mod child;\n',
-            "src/rtp/rtcp/header.rs": b'    pub struct Header;',
-        }
-        for name, data in expected.items():
+        paths = re.findall(rb"^--- a/(.*)$", patch, re.MULTILINE)
+        self.assertEqual(paths, sorted(name.encode() for name in pins.STR0M_DECLARATIONS))
+        for name, data in self.expected.items():
             self.assertEqual((self.source / name).read_bytes(), data, name)
         self.assertEqual(pins.str0m_visibility_patch(self.source), b"")
 
-    def test_missing_required_structure_fails(self):
-        for relative in ("src/lib.rs", "src/dtls.rs", "src/crypto/mod.rs", "src/change/mod.rs",
-                         "src/format/mod.rs", "src/sdp/mod.rs", "src/rtp/mod.rs"):
-            with self.subTest(relative=relative):
-                path = self.source / relative
-                path.unlink()
-                # rtp has a nested file, so remove its tree for the missing-tree case.
-                nested = self.source / "src/rtp/rtcp/header.rs"
-                if relative == "src/rtp/mod.rs":
-                    nested.unlink()
-                with self.assertRaisesRegex(ValueError, "str0m visibility: missing"):
+    def test_missing_or_drifted_declarations_fail_closed(self):
+        for name in pins.STR0M_DECLARATIONS:
+            path = self.source / name
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "str0m visibility: missing"):
+                pins.str0m_visibility_patch(self.source)
+            path.write_bytes(self.files[name])
+        for name, old, new in [
+            ("lib", b"mod sdp;", b"mod sdp;\nmod sdp;"),
+            ("lib", b"mod sdp;", b"macro_rules! m { () => {\nmod sdp;\n} }"),
+            ("sdp/mod", b"MediaType", b"Unexpected, MediaType"),
+            ("sdp/data", b"impl Sdp {", b"impl Sdp {\n    fn setup() {}"),
+            ("sdp/data", b"impl Sdp {", b"impl Other {"),
+            ("sdp/data", b"assert_consistency", b"renamed"),
+            ("sdp/data", b"fn setup() {}", b"fn setup() { changed(); }"),
+            ("rtp/rtcp/mod", b"fn read_packet() {}", b"fn read_packet() { changed!(); }"),
+        ]:
+            with self.subTest(name=name, replacement=new):
+                path = self.source / f"src/{name}.rs"
+                original = path.read_bytes()
+                path.write_bytes(original.replace(old, new, 1))
+                with self.assertRaisesRegex(ValueError, "str0m visibility:"):
                     pins.str0m_visibility_patch(self.source)
-                path.write_bytes(self.files[relative])
-                if relative == "src/rtp/mod.rs":
-                    nested.write_bytes(self.files["src/rtp/rtcp/header.rs"])
+                path.write_bytes(original)
 
-    def test_missing_or_ambiguous_root_declarations_fail(self):
-        path = self.source / "src/lib.rs"
-        for module in ("crypto", "dtls", "change", "format", "sdp", "rtp_"):
-            original = path.read_bytes()
-            for data in (re.sub(rb"^.*mod " + module.encode() + rb";\n", b"", original, flags=re.MULTILINE),
-                         original + f"mod {module};\n".encode()):
-                path.write_bytes(data)
-                with self.assertRaisesRegex(ValueError, f"expected one root declaration for {module}"):
-                    pins.str0m_visibility_patch(self.source)
-            path.write_bytes(original)
-
-    def test_resolved_identity_selects_source_and_changed_source_changes_patch(self):
+    def test_resolved_identity_selects_source_and_removes_empty_patch(self):
         deps = {name: self.spec for name in ("str0m", "is")}
         decoy = self.lock[0] | {"source": "git+https://example.test/other#abc123", "manifest_path": "/not/the/rtc/source"}
         self.metadata["packages"].insert(0, decoy)
@@ -232,11 +249,10 @@ class RtcVisibilityTests(unittest.TestCase):
         self.assertTrue(changed)
         pins.rtc_visibility(self.root, self.lock, deps, self.metadata)
         self.assertEqual(output.read_bytes(), first)
-        (self.source / "src/dtls.rs").write_bytes(b'pub(crate) struct NewUpstream;\n')
-        pins.rtc_visibility(self.root, self.lock, deps, self.metadata)
-        self.assertNotEqual(output.read_bytes(), first)
-        self.apply_patch(output.read_bytes())
-        self.assertEqual((self.source / "src/dtls.rs").read_bytes(), b'pub struct NewUpstream;\n')
+        self.apply_patch(first)
+        _, changed = pins.rtc_visibility(self.root, self.lock, deps, self.metadata)
+        self.assertFalse(changed)
+        self.assertFalse(output.exists())
 
     def test_revision_and_branch_identities_and_resolution_failures(self):
         self.assertEqual(pins.locked_package(self.lock, "str0m", self.spec), self.lock[0])
@@ -250,6 +266,9 @@ class RtcVisibilityTests(unittest.TestCase):
         for packages in ([], self.metadata["packages"] * 2):
             with self.assertRaisesRegex(ValueError, "expected one resolved RTC str0m manifest"):
                 pins.rtc_visibility(self.root, self.lock, deps, {"packages": packages})
+        forged = [p | {"source": p["source"].replace("#abc123", "#different")} for p in self.lock]
+        with self.assertRaisesRegex(ValueError, "lock commit"):
+            pins.rtc_visibility(self.root, forged, deps, self.metadata)
         other = {"git": self.spec["git"], "rev": "different"}
         with self.assertRaisesRegex(ValueError, "must resolve from the same Git source"):
             pins.rtc_visibility(self.root, [self.lock[0], self.lock[1] | {"source": self.source_id.replace("abc123", "different")}],

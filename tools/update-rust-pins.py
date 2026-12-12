@@ -6,6 +6,7 @@ translation, not dependency resolution; crate-universe resolves the crates.
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -67,37 +68,67 @@ def native_tracing_override(lock, native_lock):
             'override_target_lib = "@crates//:tracing", repositories = ["str0m_native"])\n')
 
 
+# Exact declaration heads, grouped by file and enclosing impl. The digest
+# commits to every other byte, including macro bodies and lexical context.
+STR0M_DECLARATIONS = {
+    "src/lib.rs": {None: ("mod rtp_;", "mod sdp;")},
+    "src/sdp/mod.rs": {None: (
+        "use data::{FormatParam, Sdp, Session, SessionAttribute, Setup};",
+        "use data::{MediaAttribute, MediaLine, MediaType, Msid, Proto};",
+    )},
+    "src/sdp/data.rs": {"Sdp": ("parse", "assert_consistency", "fingerprint", "ice_creds", "setup")},
+    "src/rtp/mod.rs": {None: ("use srtp::SrtpContext;", "mod rtcp;")},
+    "src/rtp/rtcp/mod.rs": {None: ("mod twcc;",), "Rtcp": ("write_packet",)},
+}
+STR0M_PUBLIC_SHA256 = {
+    "src/lib.rs": "965ccc6c614e812ac4015bb384eb26aecf6e5c17017b04517e3473cf916d2fc6",
+    "src/sdp/mod.rs": "6ffde56521674b7a63deafa8f6193c3b842acede9d834d726180fdf15daa53e7",
+    "src/sdp/data.rs": "a7881c9b5fdf319d5f9815f4d10c20cf0dddb817d5444f9a8f549741837e1309",
+    "src/rtp/mod.rs": "7b720f8c98e15279e2b3ffdeaebf9afd4eeda8fb5ef73644e43943da8c91fd5b",
+    "src/rtp/rtcp/mod.rs": "4793dd0a394359fe699667570ab994c38339d14b99773b5df10c5a45b586edbf",
+}
+
+
+def str0m_public_image(name, before):
+    def unique(pattern, scope, item):
+        matches = list(re.finditer(pattern, scope, re.MULTILINE))
+        if len(matches) != 1:
+            raise ValueError(f"str0m visibility: expected one {item} in {name}, found {len(matches)}")
+        return matches[0]
+
+    edits = []
+    for owner, items in STR0M_DECLARATIONS[name].items():
+        start, scope = 0, before
+        if owner:
+            block = unique(rb"^impl " + owner.encode() + rb" \{\n(?s:.*?)^}$", before, f"impl {owner}")
+            start, scope = block.start(), block.group()
+        for item in items:
+            indent, head = (b"    ", f"fn {item}(") if owner else (b"", item)
+            pattern = b"^" + indent + rb"((?:pub(?:\(crate\))? )?)" + re.escape(head.encode())
+            match = unique(pattern, scope, f"{owner}::{item}" if owner else item)
+            edits.append((start + match.start(1), start + match.end(1)))
+    after = before
+    for start, end in sorted(edits, reverse=True):
+        after = after[:start] + b"pub " + after[end:]
+    digest = hashlib.sha256(after).hexdigest()
+    if digest != STR0M_PUBLIC_SHA256[name]:
+        raise ValueError(f"str0m visibility: unreviewed source in {name} (public image {digest})")
+    return after
+
+
 def str0m_visibility_patch(source):
     """Expose only RTC's required internals, without modifying Cargo's checkout."""
-    source = Path(source)
-    files = {source / "src/lib.rs", source / "src/dtls.rs"}
-    for module in ("crypto", "change", "format", "sdp", "rtp"):
-        folder = source / "src" / module
-        children = set(folder.rglob("*.rs"))
-        if not folder.is_dir() or not children:
-            raise ValueError(f"str0m visibility: missing Rust source tree {folder}")
-        files.update(children)
-    for required in files:
-        if not required.is_file():
-            raise ValueError(f"str0m visibility: missing required file {required}")
     result = []
-    for path in sorted(files):
+    for name in sorted(STR0M_DECLARATIONS):
+        path = Path(source) / name
+        if not path.is_file():
+            raise ValueError(f"str0m visibility: missing required file {path}")
         before = path.read_bytes()
-        after = before
-        if path == source / "src/lib.rs":
-            for module in ("crypto", "dtls", "change", "format", "sdp", "rtp_"):
-                declaration = rb"^([ \t]*)(pub(?:\(crate\))?[ \t]+)?(mod[ \t]+" + module.encode() + rb"[ \t]*;)"
-                matches = list(re.finditer(declaration, after, re.MULTILINE))
-                if len(matches) != 1:
-                    raise ValueError(f"str0m visibility: expected one root declaration for {module} in {path}, found {len(matches)}")
-                after = re.sub(declaration, lambda m: m[1] + (m[2].replace(b"pub(crate)", b"pub") if m[2] else b"pub ") + m[3],
-                               after, flags=re.MULTILINE)
-        else:
-            after = re.sub(rb"^([ \t]*)pub\(crate\)", rb"\1pub", after, flags=re.MULTILINE)
-            after = re.sub(rb"^([ \t]*)mod(?=[ \t]+[A-Za-z_])", rb"\1pub mod", after, flags=re.MULTILINE)
-        relative = path.relative_to(source).as_posix().encode()
-        if before != after:
-            result.append(b"diff --git a/" + relative + b" b/" + relative + b"\n")
+        after = str0m_public_image(name, before)
+        if before == after:
+            continue
+        relative = name.encode()
+        result.append(b"diff --git a/" + relative + b" b/" + relative + b"\n")
         for line in difflib.diff_bytes(difflib.unified_diff, before.splitlines(keepends=True),
                                       after.splitlines(keepends=True), b"a/" + relative, b"b/" + relative):
             result.append(line if line.endswith(b"\n") else line + b"\n\\ No newline at end of file\n")
@@ -109,12 +140,18 @@ def rtc_visibility(root, lock, deps, metadata):
     if packages["str0m"]["source"] != packages["is"]["source"]:
         raise ValueError("RTC str0m and is must resolve from the same Git source and revision")
     selected = packages["str0m"]
+    if urlsplit(selected["source"]).fragment != deps["str0m"]["rev"]:
+        raise ValueError("RTC str0m lock commit does not match the requested revision")
     matches = [p for p in metadata["packages"]
                if (p["name"], p["version"], p.get("source")) == (selected["name"], selected["version"], selected["source"])]
     if len(matches) != 1:
         raise ValueError(f"expected one resolved RTC str0m manifest for {selected}, found {len(matches)}")
     patch = str0m_visibility_patch(Path(matches[0]["manifest_path"]).parent)
-    (root / "tools/patches/str0m-rtc-visibility.patch").write_bytes(patch)
+    output = root / "tools/patches/str0m-rtc-visibility.patch"
+    if patch:
+        output.write_bytes(patch)
+    else:
+        output.unlink(missing_ok=True)
     return selected, bool(patch)
 
 
