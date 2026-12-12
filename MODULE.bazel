@@ -107,14 +107,6 @@ http_file(
     executable = True,
 )
 
-# utoipa-swagger-ui 9.0.2's default asset, fetched before sandboxed actions.
-http_file(
-    name = "swagger_ui_assets",
-    urls = ["https://github.com/swagger-api/swagger-ui/archive/refs/tags/v5.17.14.zip"],
-    sha256 = "481244d0812097b11fbaeef79f71d942b171617f9c9f9514e63acbe13e71ccdc",
-    downloaded_file_path = "swagger-ui.zip",
-)
-
 http_file(
     name = "bombadil_linux_x86_64",
     urls = ["https://github.com/antithesishq/bombadil/releases/download/v0.8.0/bombadil-x86_64-linux"],
@@ -312,20 +304,6 @@ crate.annotation(
         "//tools:patches/turmoil-udp-destination.patch",
     ],
     patch_args = ["-p1"],
-)
-# Upstream emits an absolute build-script sandbox path into its RustEmbed derive.
-# Resolve OUT_DIR during compilation using rust-embed's maintained interpolation.
-crate.annotation(
-    crate = "utoipa-swagger-ui",
-    repositories = ["crates"],
-    patches = ["//tools:patches/swagger-ui-relocatable-embed.patch"],
-    patch_args = ["-p1"],
-    build_script_data = ["@swagger_ui_assets//file"],
-    build_script_env = {"SWAGGER_UI_DOWNLOAD_URL": "file://$(execpath @swagger_ui_assets//file)"},
-    # RustEmbed includes filesystem timestamps in generated metadata. Metadata-only
-    # and full compilation materialize assets in different action sandboxes.
-    rustc_env = {"SOURCE_DATE_EPOCH": "0"},
-    label_injections = {"@swagger_ui_assets//file": "@swagger_ui_assets"},
 )
 use_repo(crate, "crates")
 

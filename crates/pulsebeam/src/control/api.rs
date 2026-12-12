@@ -24,7 +24,6 @@ use pulsebeam_queue::TrySendError;
 use pulsebeam_runtime::time::Instant;
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
-use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
     control::controller::{
@@ -1192,7 +1191,9 @@ pub(crate) fn cors() -> tower_http::cors::CorsLayer {
 }
 
 pub fn router(controller: ControllerSender, cfg: ApiConfig, key_registry: KeyRegistry) -> Router {
-    let openapi = build_openapi(&cfg.base_path);
+    let openapi = serde_json::to_vec(&build_openapi(&cfg.base_path))
+        .map(|json| ([(CONTENT_TYPE, "application/json")], json))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     let api = Router::new()
         .route("/native/webrtc", post(create_native_webrtc))
         .route("/native/lite", post(create_native_lite))
@@ -1231,7 +1232,7 @@ pub fn router(controller: ControllerSender, cfg: ApiConfig, key_registry: KeyReg
         )
         .layer(middleware::from_fn(track_route_duration));
     Router::new()
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi))
+        .route("/api-docs/openapi.json", axum::routing::get(openapi))
         .nest(&cfg.base_path, api)
         .with_state(AppState {
             controller,
@@ -2347,10 +2348,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn openapi_contains_only_native_whip_and_whep_signaling_routes() {
-        let openapi = build_openapi("/api/v1");
-        let paths: Vec<_> = openapi.paths.paths.keys().cloned().collect();
+    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+    async fn router_serves_only_the_openapi_document() {
+        let (controller, _) =
+            pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
+        let app = router(controller, cfg(), auth_registry());
+        for uri in ["/swagger-ui", "/swagger-ui/"] {
+            let request = Request::get(uri).body(Body::empty()).unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let request = Request::get("/api-docs/openapi.json")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        let body = to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let mut paths: Vec<_> = document["paths"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        paths.sort_unstable();
         assert_eq!(
             paths,
             [
@@ -2364,7 +2390,6 @@ mod tests {
                 "/whip/{connection_id}"
             ]
         );
-        let document = serde_json::to_value(&openapi).unwrap();
         for (path, methods) in [
             ("/whip", &["get", "options", "post"][..]),
             ("/whip/{connection_id}", &["delete", "get", "options"][..]),
@@ -2398,52 +2423,6 @@ mod tests {
                 !json.contains(old),
                 "old contract remained in OpenAPI: {old}"
             );
-        }
-    }
-
-    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn router_serves_embedded_swagger_assets() {
-        let (controller, _) =
-            pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
-        let app = router(controller, cfg(), auth_registry());
-        let redirect = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/swagger-ui")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
-        assert_eq!(redirect.headers()[LOCATION], "/swagger-ui/");
-
-        for (uri, content_type) in [
-            ("/swagger-ui/", "text/html"),
-            ("/swagger-ui/swagger-ui.css", "text/css"),
-            ("/api-docs/openapi.json", "application/json"),
-        ] {
-            let response = app
-                .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "{uri}");
-            assert!(
-                response.headers()[CONTENT_TYPE]
-                    .to_str()
-                    .unwrap()
-                    .starts_with(content_type)
-            );
-            let body = to_bytes(response.into_body(), 4 * 1024 * 1024)
-                .await
-                .unwrap();
-            assert!(!body.is_empty(), "{uri}");
-            if uri == "/api-docs/openapi.json" {
-                let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert!(document["paths"]["/native/webrtc"].is_object());
-            }
         }
     }
 
