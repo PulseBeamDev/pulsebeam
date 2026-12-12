@@ -757,10 +757,18 @@ fn web_exact_lookup_never_enters_ordered_state_and_fences_retirement() {
     let refresh = client.control_deadline().unwrap();
     let latest = lookup(&mut client, refresh);
     assert_ne!(latest.request, sent.request);
+    for _ in 0..crate::resource_control::FAST_RETRY.len() {
+        let tick = client.control_deadline().unwrap();
+        assert_eq!(lookup(&mut client, tick), latest);
+    }
+    let refresh = client.control_deadline().unwrap();
+    let fresh = lookup(&mut client, refresh);
+    assert_ne!(fresh.request, latest.request);
+    assert!(reply(&mut client, latest.request, 9, "peer", refresh).is_empty());
     client.stage(resource.clone(), None).unwrap();
     assert!(client.next_frame().unwrap().is_none());
     assert!(client.poll_web(refresh).unwrap().is_none());
-    assert!(reply(&mut client, latest.request, 9, "peer", refresh).is_empty());
+    assert!(reply(&mut client, fresh.request, 9, "peer", refresh).is_empty());
     assert!(client.logical_offer(&resource).is_none());
 }
 

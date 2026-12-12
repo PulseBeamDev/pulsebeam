@@ -401,41 +401,49 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
             }],
         },
     );
-    control.open_catalog("room", NOW).unwrap();
-    let request =
-        datagram::decode_catalog_request(&control.poll(NOW).unwrap().unwrap().payload, BUDGET)
-            .unwrap();
-    let catalog = datagram::encode_catalog_result(
-        &wire::ControlCatalogResult {
-            query: request.query,
+    assert!(
+        agent
+            .reconcile_lite(
+                &mut control,
+                GEN,
+                "room",
+                "alice",
+                bindings.session().profiles.table(),
+                NOW
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let request = datagram::decode_source_lookup_request(
+        &control.poll(NOW).unwrap().unwrap().payload,
+        BUDGET,
+    )
+    .unwrap();
+    let answer = datagram::encode_source_lookup_result(
+        &wire::ControlSourceLookupResult {
             request: request.request,
-            outcome: Some(wire::control_catalog_result::Outcome::Page(
-                wire::ControlCatalogPage {
-                    room: "room".into(),
-                    view_revision: 1,
-                    records: vec![wire::ControlCatalogRecord {
-                        value: Some(wire::control_catalog_record::Value::Track(wire::Track {
-                            room_id: "room".into(),
-                            publication_id: "pub_bob".into(),
-                            participant_id: "bob".into(),
-                            track_id: "bytes".into(),
-                            kind: Some(wire::track::Kind::Data(wire::DataTrack {
-                                delivery: wire::DataDelivery::Ordered.into(),
-                                byte_record: true,
-                                ..Default::default()
-                            })),
-                        })),
-                    }],
-                    progress: Some(wire::control_catalog_page::Progress::Complete(
-                        wire::control_catalog_page::Complete {},
-                    )),
+            grant_revision: request.grant_revision,
+            outcome: Some(wire::control_source_lookup_result::Outcome::Track(
+                wire::Track {
+                    room_id: "room".into(),
+                    publication_id: "pub_bob".into(),
+                    participant_id: "bob".into(),
+                    track_id: "bytes".into(),
+                    kind: Some(wire::track::Kind::Data(wire::DataTrack {
+                        delivery: wire::DataDelivery::Ordered.into(),
+                        byte_record: true,
+                        ..Default::default()
+                    })),
                 },
             )),
         },
         BUDGET,
     )
     .unwrap();
-    assert!(control.receive(GEN, &catalog, NOW).is_some());
+    assert!(matches!(
+        control.receive(GEN, &answer, NOW),
+        Some(Update::Source)
+    ));
     let change = reconcile(&bindings, &agent, &mut control);
     let BindingChange::Prepare(target) = &change else {
         panic!("expected subscription");

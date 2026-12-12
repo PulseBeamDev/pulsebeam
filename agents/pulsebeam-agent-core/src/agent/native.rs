@@ -741,6 +741,17 @@ pub(super) fn audio_options() -> Option<state::resource_settings::Receive> {
     ))
 }
 
+impl crate::TrackSelector {
+    pub(crate) fn address(&self, kind: state::TrackKind) -> state::LogicalSourceAddress {
+        state::LogicalSourceAddress {
+            room: self.room.clone(),
+            participant_id: self.participant_id.clone(),
+            kind: kind as i32,
+            track_id: self.track_id.clone(),
+        }
+    }
+}
+
 fn logical_subscription(
     selector: &crate::TrackSelector,
     kind: state::TrackKind,
@@ -753,12 +764,7 @@ fn logical_subscription(
         }),
         declaration: Some(state::resource_spec::Declaration::LogicalSubscription(
             state::LogicalSubscriptionSpec {
-                source: Some(state::LogicalSourceAddress {
-                    room: selector.room.clone(),
-                    participant_id: selector.participant_id.clone(),
-                    kind: kind as i32,
-                    track_id: selector.track_id.clone(),
-                }),
+                source: Some(selector.address(kind)),
             },
         )),
     }

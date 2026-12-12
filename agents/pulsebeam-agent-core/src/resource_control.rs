@@ -9,6 +9,7 @@
 
 mod catalog;
 mod managed;
+mod read;
 
 pub use managed::{BindingChange, Preparation};
 
@@ -24,6 +25,7 @@ use pulsebeam_proto::state::{
     control_result::Outcome, datagram, resource_request::Attachment,
     validation::is_application_name,
 };
+use read::Walk;
 
 /// Simultaneously active, reserved, or retiring resource lifetimes.
 pub const MAX_RESOURCES: usize = 128;
@@ -82,6 +84,8 @@ pub enum Update {
         room: String,
         problem: Option<CatalogProblem>,
     },
+    /// A literal subscription was resolved or withdrawn. Reconcile Lite bindings.
+    Source,
     Ownership(Option<SuccessorProof>),
     Session {
         authorization: pulsebeam_proto::state::Authorization,
@@ -118,16 +122,11 @@ pub struct ResourceControl {
     resources: BTreeMap<u64, Resource>,
     catalog_scope: Option<NonZeroU64>,
     catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
-    catalog_serial: u64,
+    read_serial: u64,
+    pub(crate) sources: read::Sources,
     queries: BTreeMap<String, Query>,
     ownership_serial: u64,
-    ownership: Option<OwnershipQuery>,
-}
-
-#[derive(Debug)]
-enum OwnershipQuery {
-    Due(Duration),
-    Pending { request: u64, retry: Retry },
+    ownership: Option<Walk>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,7 +254,7 @@ impl ResourceControl {
         self.resource_generation = Some(resource_generation);
         self.generation = generation;
         self.budget = Some(max_rtp_payload.min(datagram::MAX_CONTROL_BYTES));
-        self.catalog_serial = 0;
+        self.read_serial = 0;
         self.ownership_serial = 0;
         self.reset_catalog(catalog_scope, now);
         Ok(())
@@ -279,6 +278,7 @@ impl ResourceControl {
     fn detach(&mut self) {
         self.budget = None;
         self.resource_generation = None;
+        self.sources = read::Sources::default();
         self.ownership = None;
         self.resources.retain(|_, resource| {
             resource.sent = None;
@@ -494,8 +494,8 @@ impl ResourceControl {
         if !self.is_connected(generation) {
             return Err(Error::Generation);
         }
-        if !matches!(self.ownership, Some(OwnershipQuery::Pending { .. })) {
-            self.ownership = Some(OwnershipQuery::Due(now));
+        if !matches!(self.ownership, Some(Walk::Pending { .. })) {
+            self.reset_ownership(Some(now));
         }
         Ok(())
     }
@@ -512,12 +512,17 @@ impl ResourceControl {
             return Err(Error::Generation);
         }
         self.authorize_catalog(generation, grant, disclosure, now)?;
+        if let Some(grant) = grant {
+            self.sources.authorize(grant.get(), now);
+        } else {
+            self.sources.pause();
+        }
         self.reset_ownership(grant.map(|_| now));
         Ok(())
     }
 
     pub(crate) fn reset_ownership(&mut self, due: Option<Duration>) {
-        self.ownership = due.map(OwnershipQuery::Due);
+        self.ownership = due.map(|at| Walk::Due(Some(at)));
     }
 
     /// Current earliest deadline, not a timer identity. Re-read after every
@@ -547,22 +552,20 @@ impl ResourceControl {
                 let Some(query) = self.queries.get_mut(&room) else {
                     return Ok(None);
                 };
-                query.poll(&room, now, budget, &mut self.catalog_serial)?
+                query.poll(&room, now, budget, &mut self.read_serial)?
             }
+            Target::Source(id) => self.sources.poll(id, now, budget, &mut self.read_serial)?,
             Target::Ownership => {
-                if matches!(self.ownership, Some(OwnershipQuery::Due(_))) {
-                    let request = next_serial(&mut self.ownership_serial)?;
-                    let bytes = datagram::encode_ownership_request(
-                        &ControlOwnershipRequest { request },
-                        budget,
-                    )
-                    .map_err(Error::Codec)?;
-                    self.ownership = Some(OwnershipQuery::Pending {
-                        request,
-                        retry: Retry::new(bytes, now),
-                    });
+                if matches!(self.ownership, Some(Walk::Due(_))) {
+                    self.ownership =
+                        Some(Walk::prepare(&mut self.ownership_serial, now, |request| {
+                            datagram::encode_ownership_request(
+                                &ControlOwnershipRequest { request },
+                                budget,
+                            )
+                        })?);
                 }
-                let Some(OwnershipQuery::Pending { retry, .. }) = &mut self.ownership else {
+                let Some(Walk::Pending { retry, .. }) = &mut self.ownership else {
                     return Ok(None);
                 };
                 retry.offer(now, RESOURCE_RECHECK)
@@ -607,10 +610,7 @@ impl ResourceControl {
                     return None;
                 }
                 if result.closed.is_none() {
-                    let OwnershipQuery::Pending { request, .. } = self.ownership.as_ref()? else {
-                        return None;
-                    };
-                    if *request != result.request {
+                    if !self.ownership.as_ref()?.expects(result.request) {
                         return None;
                     }
                     self.reset_ownership(now.checked_add(SESSION_RECHECK));
@@ -706,12 +706,13 @@ impl ResourceControl {
                     .queries
                     .iter_mut()
                     .find(|(room, query)| query.expects(room, &result))?;
-                let problem = query.apply(room, result, now, budget, &mut self.catalog_serial);
+                let problem = query.apply(room, result, now, budget, &mut self.read_serial);
                 Some(Update::Catalog {
                     room: room.clone(),
                     problem,
                 })
             }
+            Response::SourceLookup(result) if !web => self.sources.observe(result, now),
             Response::SourceLookup(_) | Response::Selector(_) => None,
         }
     }
@@ -734,13 +735,12 @@ impl ResourceControl {
                     .iter()
                     .filter_map(|(room, query)| Some((query.deadline()?, Target::Catalog(room)))),
             )
-            .chain(self.ownership.as_ref().and_then(|query| {
-                let at = match query {
-                    OwnershipQuery::Due(at) => *at,
-                    OwnershipQuery::Pending { retry, .. } => retry.deadline?,
-                };
-                Some((at, Target::Ownership))
-            }))
+            .chain(self.sources.next().map(|(at, id)| (at, Target::Source(id))))
+            .chain(
+                self.ownership
+                    .as_ref()
+                    .and_then(|query| Some((query.deadline()?, Target::Ownership))),
+            )
             .min_by_key(|(at, _)| *at)
     }
 }
@@ -749,6 +749,7 @@ impl ResourceControl {
 enum Target<'a> {
     Resource(u64),
     Catalog(&'a str),
+    Source(u64),
     Ownership,
 }
 

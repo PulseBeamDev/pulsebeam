@@ -1,4 +1,7 @@
-use super::{Error, Retry, next_serial};
+use super::{
+    Error,
+    read::{RESTART, Walk},
+};
 use pulsebeam_core::grants::{DiscoverScope, TrackKind};
 use pulsebeam_proto::state::{
     ControlCatalogPage, ControlCatalogRecord, ControlCatalogRequest, ControlCatalogResult, Failure,
@@ -8,7 +11,6 @@ use pulsebeam_proto::state::{control_catalog_record::Value, track};
 use std::time::Duration;
 
 const RECHECK: Duration = Duration::from_secs(15);
-const RESTART: Duration = Duration::from_secs(1);
 // Bound both stored rows and work, even for a scan returning only empty pages.
 pub(super) const MAX_PAGES: usize = 64;
 
@@ -45,16 +47,9 @@ pub(super) struct Query {
     stale: bool,
     collecting: Option<CatalogView>,
     pages: usize,
-    start: Option<Duration>,
-    pending: Option<Request>,
-}
-
-#[derive(Debug)]
-struct Request {
+    walk: Walk,
     query: u64,
-    request: u64,
     cursor: Vec<u8>,
-    retry: Retry,
 }
 
 impl Query {
@@ -65,8 +60,9 @@ impl Query {
             stale: false,
             collecting: None,
             pages: 0,
-            start,
-            pending: None,
+            walk: Walk::Due(start),
+            query: 0,
+            cursor: Vec::new(),
         }
     }
 
@@ -77,8 +73,8 @@ impl Query {
         self.stale = self.completed.is_some();
         self.collecting = None;
         self.pages = 0;
-        self.start = start;
-        self.pending = None;
+        self.walk = Walk::Due(start);
+        self.cursor.clear();
     }
 
     pub(super) fn conceal(&mut self) {
@@ -140,18 +136,13 @@ impl Query {
     }
 
     pub(super) fn hint(&mut self, now: Duration) {
-        if self.pending.is_none()
-            && let Some(start) = &mut self.start
-        {
+        if let Walk::Due(Some(start)) = &mut self.walk {
             *start = (*start).min(now.saturating_add(RESTART));
         }
     }
 
     pub(super) fn deadline(&self) -> Option<Duration> {
-        self.pending
-            .as_ref()
-            .and_then(|request| request.retry.deadline)
-            .or(self.start)
+        self.walk.deadline()
     }
 
     pub(super) fn poll(
@@ -161,30 +152,29 @@ impl Query {
         budget: usize,
         serial: &mut u64,
     ) -> Result<Vec<u8>, Error> {
-        if let Some(request) = &mut self.pending
-            && !request.retry.fast_exhausted()
-        {
-            return Ok(request.retry.offer(now, RESTART));
-        }
-        // On timeout or periodic recheck discard the pending cut, including
-        // every continuation. The next offer is a new query from page one.
-        self.reset(None, false);
-        let id = next_serial(serial)?;
-        let mut request = Request::new(id, id, room, Vec::new(), now, budget)?;
-        let payload = request.retry.offer(now, RESTART);
-        self.pending = Some(request);
-        Ok(payload)
+        self.walk.poll(serial, now, |request, _| {
+            self.query = request;
+            self.collecting = None;
+            self.pages = 0;
+            self.cursor.clear();
+            self.stale = self.completed.is_some();
+            datagram::encode_catalog_request(
+                &ControlCatalogRequest {
+                    query: request,
+                    request,
+                    room: room.to_owned(),
+                    cursor: Vec::new(),
+                },
+                budget,
+            )
+        })
     }
 
     pub(super) fn expects(&self, room: &str, result: &ControlCatalogResult) -> bool {
         if matches!(&result.outcome, Some(Outcome::Page(page)) if page.room != room) {
             return false;
         }
-        self.pending.as_ref().is_some_and(|request| {
-            request.query == result.query
-                && request.request == result.request
-                && request.retry.attempts != 0
-        })
+        self.query == result.query && self.walk.expects(result.request)
     }
 
     pub(super) fn apply(
@@ -195,7 +185,6 @@ impl Query {
         budget: usize,
         serial: &mut u64,
     ) -> Option<CatalogProblem> {
-        let request = self.pending.take()?;
         let problem = match result.outcome? {
             Outcome::Failure(failure) => {
                 let code = failure.code();
@@ -210,7 +199,7 @@ impl Query {
                 );
                 return Some(CatalogProblem::Rejected(failure));
             }
-            Outcome::Page(page) => self.apply_page(room, request, page, now, budget, serial),
+            Outcome::Page(page) => self.apply_page(room, page, now, budget, serial),
         };
         if let Some(problem) = &problem {
             let delay = if *problem == CatalogProblem::InvalidCut {
@@ -226,7 +215,6 @@ impl Query {
     fn apply_page(
         &mut self,
         room: &str,
-        request: Request,
         page: ControlCatalogPage,
         now: Duration,
         budget: usize,
@@ -252,20 +240,28 @@ impl Query {
                 self.stale = false;
             }
             Some(Progress::NextCursor(cursor)) => {
-                if cursor == request.cursor {
+                if cursor == self.cursor {
                     return Some(CatalogProblem::InvalidCut);
                 }
                 if self.pages >= MAX_PAGES {
                     return Some(CatalogProblem::Capacity);
                 }
-                let Ok(id) = next_serial(serial) else {
-                    return Some(CatalogProblem::Capacity);
-                };
-                match Request::new(request.query, id, room, cursor, now, budget) {
-                    Ok(next) => self.pending = Some(next),
+                match Walk::prepare(serial, now, |request| {
+                    datagram::encode_catalog_request(
+                        &ControlCatalogRequest {
+                            query: self.query,
+                            request,
+                            room: room.to_owned(),
+                            cursor: cursor.clone(),
+                        },
+                        budget,
+                    )
+                }) {
+                    Ok(next) => self.walk = next,
                     Err(Error::Codec(error)) => return Some(CatalogProblem::Codec(error)),
-                    Err(_) => return Some(CatalogProblem::InvalidCut),
+                    Err(_) => return Some(CatalogProblem::Capacity),
                 }
+                self.cursor = cursor;
                 self.collecting
                     .get_or_insert_with(|| CatalogView {
                         view_revision: page.view_revision,
@@ -287,30 +283,5 @@ fn same_row(a: &ControlCatalogRecord, b: &ControlCatalogRecord) -> bool {
         }
         (Some(Value::Track(a)), Some(Value::Track(b))) => a.publication_id == b.publication_id,
         _ => false,
-    }
-}
-
-impl Request {
-    fn new(
-        query: u64,
-        request: u64,
-        room: &str,
-        cursor: Vec<u8>,
-        now: Duration,
-        budget: usize,
-    ) -> Result<Self, Error> {
-        let wire = ControlCatalogRequest {
-            query,
-            request,
-            room: room.to_owned(),
-            cursor,
-        };
-        let bytes = datagram::encode_catalog_request(&wire, budget).map_err(Error::Codec)?;
-        Ok(Self {
-            query,
-            request,
-            cursor: wire.cursor,
-            retry: Retry::new(bytes, now),
-        })
     }
 }

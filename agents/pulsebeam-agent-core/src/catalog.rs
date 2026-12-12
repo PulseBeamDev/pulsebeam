@@ -182,23 +182,16 @@ impl Catalogs {
     ) -> Vec<(TrackOwner, WatchState)> {
         let denied = matches!(problem, Some(CatalogProblem::Rejected(failure)) if failure.code() == wire::FailureCode::PermissionDenied);
         let view = snapshot.collecting.or(snapshot.completed);
-        let completed = snapshot.completed.filter(|_| !snapshot.stale);
-        let completed_rows = completed.map(|view| participants(view.records.iter()));
-        let visible = if snapshot.collecting.is_some() || snapshot.stale {
-            Some(participants(
-                snapshot
-                    .completed
-                    .into_iter()
-                    .chain(snapshot.collecting)
-                    .flat_map(|view| &view.records),
-            ))
-        } else {
-            None
-        };
-        let all_rows = visible
-            .as_deref()
-            .or(completed_rows.as_deref())
-            .unwrap_or_default();
+        let completed = snapshot
+            .completed
+            .filter(|_| !snapshot.stale && snapshot.collecting.is_none());
+        let rows = participants(
+            snapshot
+                .completed
+                .into_iter()
+                .chain(snapshot.collecting)
+                .flat_map(|view| &view.records),
+        );
         let epoch = self.web_epoch;
         let mut changed = Vec::new();
         self.watches.retain(|&owner, watch| {
@@ -207,12 +200,10 @@ impl Catalogs {
             }
             let continuation = !watch.state.cursor.is_empty();
             let offset = if continuation {
-                completed
-                    .zip(completed_rows.as_ref())
-                    .and_then(|(view, rows)| {
-                        parse_cursor(&watch.state.cursor, room, epoch, view.view_revision)
-                            .filter(|&index| index > 0 && index < rows.len())
-                    })
+                completed.and_then(|view| {
+                    parse_cursor(&watch.state.cursor, room, epoch, view.view_revision)
+                        .filter(|&index| index > 0 && index < rows.len())
+                })
             } else {
                 Some(0)
             };
@@ -242,21 +233,25 @@ impl Catalogs {
                 )),
                 _ => None,
             };
-            let source = if continuation {
-                completed_rows.as_deref().unwrap_or_default()
-            } else {
-                all_rows
-            };
             let page =
                 view.filter(|_| !status.is_terminal())
                     .zip(offset)
                     .and_then(|(view, start)| {
-                        let view = if continuation { completed? } else { view };
-                        let end = start
-                            .saturating_add(watch.state.limit as usize)
-                            .min(source.len());
-                        let rows = source.get(start..end)?;
-                        let next_cursor = if status == WatchStatus::Live && end < source.len() {
+                        let limit = watch.state.limit as usize;
+                        let end = start.saturating_add(limit);
+                        let participants = rows
+                            .iter()
+                            .skip(start)
+                            .take(limit)
+                            .map(|(&id, publications)| CatalogParticipantInfo {
+                                id: id.to_owned(),
+                                publications: publications
+                                    .values()
+                                    .filter_map(|track| publication(track))
+                                    .collect(),
+                            })
+                            .collect();
+                        let next_cursor = if status == WatchStatus::Live && end < rows.len() {
                             make_cursor(room, epoch, view.view_revision, end)?
                         } else {
                             Vec::new()
@@ -264,7 +259,7 @@ impl Catalogs {
                         Some(
                             CatalogPage {
                                 revision: view.view_revision,
-                                participants: rows.to_vec(),
+                                participants,
                                 has_more: !next_cursor.is_empty(),
                                 next_cursor,
                                 cursor_expires_at_unix_seconds: 0,
@@ -320,57 +315,49 @@ fn parse_cursor(cursor: &[u8], room: &str, epoch: u64, revision: u64) -> Option<
     .flatten()
 }
 
+// Retain only references while merging the current prefix with the previous
+// cut. Materialize SDK records only for rows visible in a requested page.
 fn participants<'a>(
     records: impl Iterator<Item = &'a wire::ControlCatalogRecord>,
-) -> Vec<CatalogParticipantInfo> {
+) -> BTreeMap<&'a str, BTreeMap<&'a str, &'a wire::Track>> {
     use wire::control_catalog_record::Value;
     let mut participants = BTreeMap::new();
-    // A page refresh can update rows, but omission means removal only after completion.
     for record in records {
         match &record.value {
             Some(Value::Participant(row)) => {
                 participants
-                    .entry(row.participant_id.clone())
+                    .entry(row.participant_id.as_str())
                     .or_insert_with(BTreeMap::new);
             }
             Some(Value::Track(track)) => {
-                if let Ok(publication) = publication(track.clone()) {
-                    participants
-                        .entry(track.participant_id.clone())
-                        .or_insert_with(BTreeMap::new)
-                        .insert(publication.id.clone(), publication);
-                }
+                participants
+                    .entry(track.participant_id.as_str())
+                    .or_insert_with(BTreeMap::new)
+                    .insert(track.publication_id.as_str(), track);
             }
             None => {}
         }
     }
     participants
-        .into_iter()
-        .map(|(id, publications)| CatalogParticipantInfo {
-            id,
-            publications: publications.into_values().collect(),
-        })
-        .collect()
 }
 
-fn publication(track: wire::Track) -> Result<CatalogPublicationInfo, ErrorInfo> {
-    let invalid = || ErrorInfo::new(ErrorCode::Internal, "invalid catalog publication");
-    let effective_format = crate::ffi::EffectiveMediaFormat::from_track(&track);
-    let kind = match track.kind.ok_or_else(invalid)? {
+fn publication(track: &wire::Track) -> Option<CatalogPublicationInfo> {
+    let effective_format = crate::ffi::EffectiveMediaFormat::from_track(track);
+    let kind = match track.kind.as_ref()? {
         wire::track::Kind::Audio(_) => CatalogPublicationKind::Audio,
         wire::track::Kind::Video(_) => CatalogPublicationKind::Video,
         wire::track::Kind::Data(data) => CatalogPublicationKind::Data {
-            delivery: match wire::DataDelivery::try_from(data.delivery).map_err(|_| invalid())? {
+            delivery: match wire::DataDelivery::try_from(data.delivery).ok()? {
                 wire::DataDelivery::Latest => crate::ffi::TopicMode::Latest,
                 wire::DataDelivery::Lossy => crate::ffi::TopicMode::Lossy,
                 wire::DataDelivery::Ordered => crate::ffi::TopicMode::Ordered,
-                _ => return Err(invalid()),
+                _ => return None,
             },
         },
     };
-    Ok(CatalogPublicationInfo {
-        id: track.publication_id,
-        track_id: track.track_id,
+    Some(CatalogPublicationInfo {
+        id: track.publication_id.clone(),
+        track_id: track.track_id.clone(),
         kind,
         effective_format,
     })

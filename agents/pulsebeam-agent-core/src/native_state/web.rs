@@ -23,9 +23,7 @@ pub(super) struct WebResources {
     bootstrap: WebResourceBootstrap,
     control: ResourceControl,
     sequence: u16,
-    lookups: lookup::Lookups,
     lookup_work_pending: bool,
-    selectors: selectors::Reads,
 }
 
 fn intent(
@@ -212,9 +210,7 @@ impl NativeState {
             bootstrap,
             control,
             sequence: 0,
-            lookups: lookup::Lookups::default(),
             lookup_work_pending: false,
-            selectors: selectors::Reads::default(),
         });
         Ok(())
     }
@@ -269,14 +265,14 @@ impl NativeState {
     pub(crate) fn pause_web_session(&mut self) {
         if let Some(web) = &mut self.web {
             web.control.reset_ownership(None);
+            web.control.sources.pause();
         }
     }
 
     pub(crate) fn refresh_web_session(&mut self, now: Duration) {
         if let Some(web) = &mut self.web {
             web.control.reset_ownership(Some(now));
-            web.lookups.reset(0, now);
-            web.selectors.pause(now);
+            web.control.sources.pause();
         }
     }
 
@@ -284,8 +280,6 @@ impl NativeState {
         self.catalog_control()?
             .next_deadline()
             .into_iter()
-            .chain(self.web.as_ref().and_then(|web| web.lookups.deadline()))
-            .chain(self.web.as_ref().and_then(|web| web.selectors.deadline()))
             .chain(
                 self.web
                     .as_ref()
@@ -355,7 +349,7 @@ impl NativeState {
                     .map_err(|_| SignalingError::Invalid("Web resource capacity"))?
             };
             if matches!(resource, Resource::SubscriptionSelector(_)) {
-                web.selectors.remove(reference);
+                web.control.sources.remove(reference);
             }
             if let Some(spec) = &spec {
                 let (action, attachment) = intent(&web.bootstrap, spec, previous)?;
@@ -380,28 +374,10 @@ impl NativeState {
         }
         let web = self.web_mut()?;
         web.lookup_work_pending = lookup_work_pending;
-        let earliest = [
-            web.control.next_deadline(),
-            web.lookups.deadline(),
-            web.selectors.deadline(),
-        ]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(lane, due)| Some((due?, lane)))
-        .min();
-        let payload = match earliest {
-            Some((due, 1)) if due <= now => web.lookups.poll(now)?,
-            Some((due, 2)) if due <= now => web.selectors.poll(now)?,
-            Some((due, 0)) if due <= now => web
-                .control
-                .poll(now)
-                .map_err(|_| SignalingError::Encode)?
-                .map(|output| output.payload),
-            _ => None,
-        };
-        let Some(payload) = payload else {
+        let Some(output) = web.control.poll(now).map_err(|_| SignalingError::Encode)? else {
             return Ok(None);
         };
+        let payload = output.payload;
         let sequence = web.sequence;
         web.sequence = sequence.wrapping_add(1);
         let packet = SctpResourceRtp::new(ResourceSender::Client, MAX_CONTROL_BYTES)
@@ -430,7 +406,8 @@ impl NativeState {
         let response = match Response::decode(payload, MAX_CONTROL_BYTES) {
             Err(_) => return Ok(Vec::new()),
             Ok(Response::SourceLookup(result)) => {
-                let Some((reference, outcome)) = web.lookups.receive(result, now) else {
+                let Some((reference, outcome)) = web.control.sources.receive_lookup(result, now)
+                else {
                     return Ok(Vec::new());
                 };
                 return Ok(self
@@ -439,7 +416,9 @@ impl NativeState {
                     .collect());
             }
             Ok(Response::Selector(result)) => {
-                let Some((reference, revision, outcome)) = web.selectors.accept(result, now) else {
+                let Some((reference, revision, outcome)) =
+                    web.control.sources.receive_selector(result, now)
+                else {
                     return Ok(Vec::new());
                 };
                 return Ok(self
@@ -474,13 +453,12 @@ impl NativeState {
                     };
                     let changed = self.observe_session(session)?;
                     let web = self.web_mut()?;
-                    web.lookups.reset(grant, now);
                     let mut changes = Vec::new();
                     if changed {
                         changes.push(Change::Session);
                     }
                     if closed.is_none() {
-                        for (reference, revision) in web.selectors.authorize(grant, now) {
+                        for (reference, revision) in web.control.sources.authorize(grant, now) {
                             changes.extend(self.reset_web_selector(reference, revision, None)?);
                         }
                     }
@@ -505,7 +483,7 @@ impl NativeState {
                 if !owned.retiring
                     && matches!(owned.resource, Resource::SubscriptionSelector(_)) =>
             {
-                web.selectors.install(reference, revision, now);
+                web.control.sources.selector(reference, revision, now);
                 return Ok(self
                     .reset_web_selector(reference, revision, None)?
                     .into_iter()
@@ -544,7 +522,7 @@ impl NativeState {
             })),
             Some(Outcome::Gone(failure)) => {
                 web.control.forget_gone(reference);
-                web.selectors.remove(reference);
+                web.control.sources.remove(reference);
                 let reason = if failure.code() == wire::FailureCode::PermissionDenied {
                     wire::AbsenceReason::PermissionRevoked
                 } else {

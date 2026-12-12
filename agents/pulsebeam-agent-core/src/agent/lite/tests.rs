@@ -2,12 +2,7 @@ use std::{num::NonZeroU64, time::Duration};
 
 use pulsebeam_proto::{
     native_lite::{CCFB, ExtensionForm, RtpProfile},
-    state::{
-        control_catalog_page::{Complete, Progress},
-        control_catalog_record::Value,
-        control_catalog_result::Outcome,
-        datagram,
-    },
+    state::datagram,
 };
 
 use super::*;
@@ -376,7 +371,9 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
             ..Default::default()
         }))
         .unwrap();
-    assert_eq!(agent.lite_catalog_rooms(), BTreeSet::from([ROOM]));
+    control
+        .reconcile_lookups(agent.lite_lookups(), NOW)
+        .unwrap();
     let [voice]: [LiteTarget; 1] = agent
         .lite_targets(ROOM, "me", &profiles, &control)
         .try_into()
@@ -384,37 +381,38 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
     assert_eq!(voice.profile_id(), 3);
     assert_eq!(voice.direction(), Direction::EdgeToClient);
     control.open_catalog(ROOM, NOW).unwrap();
-    let request =
-        datagram::decode_catalog_request(&control.poll(NOW).unwrap().unwrap().payload, BUDGET)
-            .unwrap();
-    let row = wire::ControlCatalogRecord {
-        value: Some(Value::Track(wire::Track {
-            publication_id: "pub_dict".into(),
-            participant_id: "writer".into(),
-            room_id: ROOM.into(),
-            track_id: "dict".into(),
-            kind: Some(Kind::Data(wire::DataTrack {
-                delivery: wire::DataDelivery::Lossy.into(),
-                byte_record: true,
-                ..Default::default()
-            })),
-        })),
-    };
-    let complete = datagram::encode_catalog_result(
-        &wire::ControlCatalogResult {
-            query: request.query,
+    // Lose the whole catalog. A known pin and a literal lookup do not wait on it.
+    datagram::decode_catalog_request(&control.poll(NOW).unwrap().unwrap().payload, BUDGET).unwrap();
+    let request = datagram::decode_source_lookup_request(
+        &control.poll(NOW).unwrap().unwrap().payload,
+        BUDGET,
+    )
+    .unwrap();
+    let answer = datagram::encode_source_lookup_result(
+        &wire::ControlSourceLookupResult {
             request: request.request,
-            outcome: Some(Outcome::Page(wire::ControlCatalogPage {
-                room: ROOM.into(),
-                view_revision: 1,
-                records: vec![row],
-                progress: Some(Progress::Complete(Complete {})),
-            })),
+            grant_revision: request.grant_revision,
+            outcome: Some(wire::control_source_lookup_result::Outcome::Track(
+                wire::Track {
+                    publication_id: "pub_dict".into(),
+                    participant_id: "writer".into(),
+                    room_id: ROOM.into(),
+                    track_id: "dict".into(),
+                    kind: Some(Kind::Data(wire::DataTrack {
+                        delivery: wire::DataDelivery::Lossy.into(),
+                        byte_record: true,
+                        ..Default::default()
+                    })),
+                },
+            )),
         },
         BUDGET,
     )
     .unwrap();
-    assert!(control.receive(1, &complete, NOW).is_some());
+    assert!(matches!(
+        control.receive(1, &answer, NOW),
+        Some(crate::resource_control::Update::Source)
+    ));
     let [_, subscribed]: [LiteTarget; 2] = agent
         .lite_targets(ROOM, "me", &profiles, &control)
         .try_into()
@@ -426,6 +424,19 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
     assert_eq!(subscribe.publication_id, "pub_dict");
     assert_eq!(subscribe.binding_id, Some(8));
     assert_eq!(subscribed.receive_mode, Some(TopicMode::Lossy));
+    control.authorize_session(1, None, None, NOW).unwrap();
+    assert_eq!(
+        agent.lite_targets(ROOM, "me", &profiles, &control),
+        vec![voice.clone()]
+    );
+    control
+        .authorize_session(1, NonZeroU64::new(2), None, NOW)
+        .unwrap();
+    assert!(control.receive(1, &answer, NOW).is_none());
+    assert_eq!(
+        agent.lite_targets(ROOM, "me", &profiles, &control),
+        vec![voice.clone()]
+    );
 
     control
         .connect_shared(
@@ -436,11 +447,10 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
             NOW,
         )
         .unwrap();
-    assert!(control.catalog(ROOM).is_some_and(|view| view.stale));
-    assert_eq!(agent.lite_targets(ROOM, "me", &profiles, &control).len(), 2);
     control
-        .set_catalog_scope(2, NonZeroU64::new(2), NOW)
+        .reconcile_lookups(agent.lite_lookups(), NOW)
         .unwrap();
+    assert!(control.receive(1, &answer, NOW).is_none());
     assert_eq!(
         agent.lite_targets(ROOM, "me", &profiles, &control),
         vec![voice]

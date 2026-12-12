@@ -30,11 +30,11 @@ impl NativeSession {
     // Silently fence the old grant; answer an expired current grant with
     // refusal, never with absence.
     fn source_read(&self, grant: u64, unix_now: u64) -> Option<bool> {
-        (self.reserves_web_resource_keys && self.grant_revision == grant)
+        (self.resource_wire.is_some() && self.grant_revision == grant)
             .then(|| self.authorization_current(unix_now))
     }
 
-    pub(in crate::control::native) fn lookup_web_source<'a>(
+    pub(in crate::control::native) fn lookup_source<'a>(
         &self,
         request: wire::ControlSourceLookupRequest,
         unix_now: u64,
@@ -70,7 +70,9 @@ impl NativeSession {
         budget: usize,
     ) -> Option<wire::ControlSelectorPageResult> {
         use wire::control_selector_page_result::Outcome;
-        if !wire::datagram::is_web_resource_key(request.resource) {
+        if !self.reserves_web_resource_keys
+            || !wire::datagram::is_web_resource_key(request.resource)
+        {
             return None;
         }
         let authorized = self.source_read(request.grant_revision, unix_now)?;

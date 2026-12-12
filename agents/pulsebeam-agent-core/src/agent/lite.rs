@@ -201,48 +201,33 @@ impl Agent {
         }
     }
 
-    /// Catalog queries are demand, not readiness. The carrier can prepare a
-    /// known pinned source while any of these rooms is still being paged.
-    fn lite_catalog_rooms(&self) -> BTreeSet<&str> {
+    fn lite_lookups(&self) -> Vec<wire::LogicalSourceAddress> {
         if !self.desired.connected {
-            return BTreeSet::new();
+            return Vec::new();
         }
-        self.snapshot
-            .desired_room
+        let mut names = BTreeSet::new();
+        for selector in &self.desired.audio.selected {
+            names.insert((selector.clone(), wire::TrackKind::Audio));
+        }
+        for selector in self
+            .desired
+            .video
             .iter()
-            .map(String::as_str)
-            .chain(
-                self.desired
-                    .audio
-                    .selected
-                    .iter()
-                    .map(|source| source.room.as_str()),
-            )
-            .chain(
-                self.desired
-                    .video
-                    .iter()
-                    .filter_map(|video| video.selector.as_ref())
-                    .map(|source| source.room.as_str()),
-            )
-            .chain(
-                self.desired
-                    .rtp_sources
-                    .iter()
-                    .map(|source| source.room.as_str()),
-            )
-            .chain(
-                self.desired
-                    .topics
-                    .subscribers
-                    .iter()
-                    .map(|source| source.room.as_str()),
-            )
-            .chain(
-                self.resources
-                    .inherited_data_demand()
-                    .map(|source| source.room.as_str()),
-            )
+            .filter_map(|video| video.selector.as_ref())
+        {
+            names.insert((selector.clone(), wire::TrackKind::Video));
+        }
+        for selector in self
+            .desired
+            .topics
+            .source_demand(&self.resources)
+            .into_keys()
+        {
+            names.insert((selector, wire::TrackKind::Data));
+        }
+        names
+            .into_iter()
+            .map(|(selector, kind)| selector.address(kind))
             .collect()
     }
 
@@ -272,15 +257,36 @@ impl Agent {
             {
                 return Ok(Vec::new());
             }
-            if !control.is_connected(generation) {
-                return Err(Error::Generation);
-            }
-            let rooms = self.lite_catalog_rooms();
-            control.retain_catalog(|room| rooms.contains(room));
-            for room in rooms {
-                control.open_catalog(room, now)?;
-            }
         }
+        if !control.is_connected(generation) {
+            return Err(Error::Generation);
+        }
+        // A bare publication ID may need a profile from the joined room.
+        // Literal addresses and pins with supplied formats do not depend on enumeration.
+        if self.desired.connected
+            && self
+                .desired
+                .audio
+                .pinned
+                .iter()
+                .chain(
+                    self.desired
+                        .video
+                        .iter()
+                        .filter(|video| video.selector.is_none())
+                        .map(|video| &video.publication_id),
+                )
+                .any(|id| {
+                    !self
+                        .desired
+                        .rtp_sources
+                        .iter()
+                        .any(|source| source.publication_id == *id)
+                })
+        {
+            control.open_catalog(room, now)?;
+        }
+        control.reconcile_lookups(self.lite_lookups(), now)?;
         let targets = self.lite_targets(room, participant, profiles, control);
         control.reconcile_targets(generation, targets, now)
     }
@@ -355,17 +361,11 @@ impl Agent {
             }
         }
 
-        let rooms = self.lite_catalog_rooms();
         let pinned = |id: &str, kind| {
-            // Known pins need not wait for a query. If discovery also knows the
-            // publication, prefer the edge's admitted format over disclosed facts.
-            for room in &rooms {
-                if let Some(track) =
-                    catalog_track(control, room, |track| track.publication_id == id)
-                    && let Some(codec) = media_format(track, kind)
-                {
-                    return Some((track.room_id.clone(), receive_profile(codec)?));
-                }
+            if let Some(track) = catalog_track(control, room, |track| track.publication_id == id)
+                && let Some(codec) = media_format(track, kind)
+            {
+                return Some((track.room_id.clone(), receive_profile(codec)?));
             }
             let source = self
                 .desired
@@ -381,9 +381,11 @@ impl Agent {
             Some((source.room.clone(), receive_profile(&codec)?))
         };
         let selected = |selector: &TrackSelector, kind| {
-            let track = catalog_track(control, &selector.room, |track| {
-                matches_selector(track, selector) && media_format(track, kind).is_some()
-            })?;
+            let wire_kind = match kind {
+                MediaKind::Audio => wire::TrackKind::Audio,
+                MediaKind::Video => wire::TrackKind::Video,
+            };
+            let track = control.sources.resolved(&selector.address(wire_kind))?;
             let codec = media_format(track, kind)?;
             Some((
                 track.publication_id.clone(),
@@ -432,17 +434,18 @@ impl Agent {
         }
         if let Some(id) = byte_profile(Direction::EdgeToClient) {
             for (selector, demand) in self.desired.topics.source_demand(&self.resources) {
-                if let Some((track, mode)) = catalog_track(control, &selector.room, |track| {
-                    matches_selector(track, &selector) && matches!(&track.kind, Some(Kind::Data(_)))
-                })
-                .and_then(|track| {
-                    let Some(Kind::Data(data)) = &track.kind else {
-                        return None;
-                    };
-                    (data.byte_record && !data.record_dd).then_some(())?;
-                    let mode = TopicMode::from_delivery(data.delivery)?;
-                    demand.accepts(mode).then_some((track, mode))
-                }) && !(track.room_id == room && track.participant_id == participant)
+                if let Some((track, mode)) = control
+                    .sources
+                    .resolved(&selector.address(wire::TrackKind::Data))
+                    .and_then(|track| {
+                        let Some(Kind::Data(data)) = &track.kind else {
+                            return None;
+                        };
+                        (data.byte_record && !data.record_dd).then_some(())?;
+                        let mode = TopicMode::from_delivery(data.delivery)?;
+                        demand.accepts(mode).then_some((track, mode))
+                    })
+                    && !(track.room_id == room && track.participant_id == participant)
                 {
                     targets.push(subscription(
                         LiteResource::DataSubscription(selector),
@@ -465,12 +468,6 @@ fn media_format(track: &wire::Track, kind: MediaKind) -> Option<&wire::CodecForm
         (MediaKind::Video, Some(Kind::Video(track))) => track.format.as_ref(),
         _ => None,
     }
-}
-
-fn matches_selector(track: &wire::Track, selector: &TrackSelector) -> bool {
-    track.room_id == selector.room
-        && track.participant_id == selector.participant_id
-        && track.track_id == selector.track_id
 }
 
 fn catalog_track<'a>(

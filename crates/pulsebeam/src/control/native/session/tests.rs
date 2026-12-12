@@ -3090,21 +3090,21 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     };
     assert!(!model.permissions.can_discover_source(&resolved));
     let found = model
-        .lookup_web_source(request(1, "label"), 99, |_| Some(resolved))
+        .lookup_source(request(1, "label"), 99, |_| Some(resolved))
         .unwrap();
     assert_eq!(found.request, 7);
     assert_eq!(found.grant_revision, 1);
     assert!(matches!(found.outcome, Some(Outcome::Track(track)) if track.track_id == "label"));
     assert_eq!(
         model
-            .lookup_web_source(request(1, "label"), 99, |_| None)
+            .lookup_source(request(1, "label"), 99, |_| None)
             .unwrap()
             .outcome,
         Some(Outcome::Absent(true))
     );
     for (label, now) in [("other", 99), ("label", 100)] {
         let refused = model
-            .lookup_web_source(request(1, label), now, |_| {
+            .lookup_source(request(1, label), now, |_| {
                 panic!("unauthorized lookup resolved its source")
             })
             .unwrap();
@@ -3118,7 +3118,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
         .unwrap();
     assert!(
         model
-            .lookup_web_source(request(1, "label"), 101, |_| panic!(
+            .lookup_source(request(1, "label"), 101, |_| panic!(
                 "stale grant reached resolution"
             ))
             .is_none()

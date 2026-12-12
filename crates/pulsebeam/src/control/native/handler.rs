@@ -169,10 +169,8 @@ impl StateProtocolHandler {
             return Ok(false);
         };
         let request = match request {
-            Request::SourceLookup(request) if lite.carrier == ResourceCarrier::Web => {
-                let Some(mut result) =
-                    self.model
-                        .lookup_web_source(request, unix_now, lookup_source)
+            Request::SourceLookup(request) => {
+                let Some(mut result) = self.model.lookup_source(request, unix_now, lookup_source)
                 else {
                     return Ok(false);
                 };

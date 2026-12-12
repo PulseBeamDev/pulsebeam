@@ -93,9 +93,7 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
         .await?;
     let mut rx = Peer::join(&http, endpoint, SINK, Family::V6, JoinCheck::Ordinary).await?;
     rx.await_ownership().await?;
-    rx.catalog_contains(&voice_source.publication, &byte_source.publication)
-        .await?;
-
+    ensure!(rx.control.catalog(ROOM).is_none());
     let voice_sink = rx
         .install("listen", false, |desired| {
             desired.audio.selected.push(TrackSelector {
@@ -104,6 +102,8 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
                 track_id: "voice".into(),
             });
         })
+        .await?;
+    rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
     let screen = rx
         .install("screen", false, |desired| {
@@ -798,7 +798,12 @@ impl Peer {
         lose_result: bool,
         change: impl FnOnce(&mut DesiredState),
     ) -> Result<Installed> {
-        let changes = self.change_desired(change)?;
+        let mut changes = self.change_desired(change)?;
+        if changes.is_empty() {
+            self.await_update(|update| matches!(update, Update::Source).then_some(()))
+                .await?;
+            changes = self.reconcile(self.active()?)?;
+        }
         self.install_changes(name, lose_result, changes).await
     }
 
@@ -1022,6 +1027,8 @@ impl Peer {
 
     async fn catalog_contains(&mut self, voice: &str, records: &str) -> Result<()> {
         use wire::control_catalog_record::Value;
+        self.control
+            .open_catalog(ROOM, self.control_time(Instant::now()))?;
         timeout(Duration::from_secs(4), async {
             loop {
                 if let Some(problem) = self.drive(Instant::now(), |_, _, _, update| match update {
