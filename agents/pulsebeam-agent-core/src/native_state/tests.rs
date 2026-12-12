@@ -139,7 +139,6 @@ fn frame(records: Vec<wire::ServerStateRecord>, initial_complete: bool) -> Vec<u
     codec::encode_server(&wire::ServerStateBatch {
         records,
         initial_complete,
-        ..Default::default()
     })
     .unwrap()
 }

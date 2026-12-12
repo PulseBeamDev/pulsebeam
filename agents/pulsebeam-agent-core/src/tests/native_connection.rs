@@ -16,7 +16,6 @@ pub(crate) fn observe(
             payload: codec::encode_server(&state::ServerStateBatch {
                 records,
                 initial_complete: false,
-                ..Default::default()
             })
             .unwrap(),
         }))
@@ -422,7 +421,6 @@ pub(super) fn complete_initial_state(
             payload: codec::encode_server(&state::ServerStateBatch {
                 records: Vec::new(),
                 initial_complete: true,
-                ..Default::default()
             })
             .unwrap(),
         }))

@@ -702,7 +702,7 @@ impl Context {
                 {
                     return Err(Error::Envelope(mid));
                 }
-                *media = prior.ok_or_else(|| Error::Envelope(mid))?;
+                *media = prior.ok_or(Error::Envelope(mid))?;
                 continue;
             }
             if media.section.stopped {

@@ -178,6 +178,12 @@ fn intent(
 }
 
 impl NativeState {
+    fn web_mut(&mut self) -> Result<&mut WebResources, SignalingError> {
+        self.web
+            .as_mut()
+            .ok_or(SignalingError::Invalid("missing Web resources"))
+    }
+
     pub(crate) fn catalog_control(&self) -> Option<&LiteControl> {
         self.web
             .as_ref()
@@ -393,10 +399,7 @@ impl NativeState {
                 break;
             };
             let revision = self.next_revision()?;
-            let web = self
-                .web
-                .as_mut()
-                .ok_or(SignalingError::Invalid("missing Web resources"))?;
+            let web = self.web_mut()?;
             let reference = if let Some(reference) = previous {
                 reference
             } else {
@@ -428,10 +431,7 @@ impl NativeState {
             }
             self.mark_desired_sent(reference, revision, &resource, spec, retirement.is_some())?;
         }
-        let web = self
-            .web
-            .as_mut()
-            .ok_or(SignalingError::Invalid("missing Web resources"))?;
+        let web = self.web_mut()?;
         web.lookup_work_pending = lookup_work_pending;
         if web.session_refresh.is_some_and(|at| at <= now) {
             web.control
@@ -537,7 +537,7 @@ impl NativeState {
                             .map(crate::lite_control::SuccessorProof::into_receipt),
                     };
                     let changed = self.observe_session(session)?;
-                    let web = self.web.as_mut().expect("Web control");
+                    let web = self.web_mut()?;
                     web.lookups.reset(grant, now);
                     let mut changes = Vec::new();
                     if changed {

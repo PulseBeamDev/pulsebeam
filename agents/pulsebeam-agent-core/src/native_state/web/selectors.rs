@@ -121,7 +121,7 @@ impl Reads {
         )
         .map_err(|_| SignalingError::Encode)?;
         read.due = now.checked_add(FAST_RETRY.get(read.attempts).copied().unwrap_or(RECHECK));
-        read.attempts += 1;
+        read.attempts = read.attempts.saturating_add(1);
         Ok(Some(payload))
     }
 
@@ -146,10 +146,12 @@ impl Reads {
                     read.restart(now.checked_add(RECHECK));
                     return None;
                 }
+                read.offset = read
+                    .offset
+                    .checked_add(u32::try_from(page.matches.len()).ok()?)?;
                 read.request = 0;
                 read.attempts = 0;
                 read.cut = page.cut;
-                read.offset += page.matches.len() as u32;
                 read.due = Some(now);
             }
             PageOutcome::Page(_) => return None,
@@ -223,7 +225,7 @@ impl NativeState {
     ) -> Result<Option<Change>, SignalingError> {
         let Some(owned) = self
             .owned
-            .get(&reference)
+            .get_mut(&reference)
             .filter(|owned| !owned.retiring && owned.sent_revision == revision)
         else {
             return Ok(None);
@@ -245,10 +247,7 @@ impl NativeState {
         let spec = owned.sent.clone();
         if page.offset == 0 {
             // A timed-out partial read may restart at the same still-current cut.
-            self.owned
-                .get_mut(&reference)
-                .expect("validated owned selector")
-                .selector_revision = 0;
+            owned.selector_revision = 0;
         }
         let cut = page.cut;
         let slice = wire::SubscriptionSelectorState {
@@ -263,11 +262,7 @@ impl NativeState {
         };
         if validation::validate_selector_state(&slice).is_err() {
             self.take_selector_assembly(reference)?;
-            self.web
-                .as_mut()
-                .expect("Web selector")
-                .selectors
-                .finish(reference, None, now);
+            self.web_mut()?.selectors.finish(reference, None, now);
             return Ok(None);
         }
         let state = self.stage_selector_slice(
@@ -281,19 +276,15 @@ impl NativeState {
             },
         )?;
         if let Some(state) = state {
-            self.web
-                .as_mut()
-                .expect("Web selector")
-                .selectors
-                .finish(reference, Some(cut), now);
+            self.web_mut()?.selectors.finish(reference, Some(cut), now);
             self.apply_owned(reference, state)
         } else {
-            if self.owned[&reference].selector_assembly.is_none() {
-                self.web
-                    .as_mut()
-                    .expect("Web selector")
-                    .selectors
-                    .finish(reference, None, now);
+            if self
+                .owned
+                .get(&reference)
+                .is_none_or(|owned| owned.selector_assembly.is_none())
+            {
+                self.web_mut()?.selectors.finish(reference, None, now);
             }
             Ok(None)
         }

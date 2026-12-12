@@ -396,7 +396,6 @@ impl NativeState {
                 // Reserve representability with the largest revision/ref encodings.
                 self.encode_batch(&wire::ClientStateBatch {
                     records: alloc::vec![desired_record(u64::MAX, u64::MAX, Some(spec.clone()))],
-                    ..Default::default()
                 })
                 .map_err(|_| SignalingError::Encode)?;
             }
@@ -610,7 +609,6 @@ impl NativeState {
                 desired: None,
                 execution: Some(report.as_ref().clone()),
             }],
-            ..Default::default()
         })
         .map_err(|_| SignalingError::Encode)?;
         let old = owned.execution.as_ref().map_or(0, |report| {
@@ -804,7 +802,7 @@ impl NativeState {
             selector_assembly: None,
             execution: previous.and_then(|owned| owned.execution.clone()),
             reported_offer: previous.and_then(|owned| owned.reported_offer),
-            retiring: retiring,
+            retiring,
         };
         let old_bytes = previous.map_or(0, Owned::retained_bytes);
         self.account(old_bytes, next.retained_bytes())?;

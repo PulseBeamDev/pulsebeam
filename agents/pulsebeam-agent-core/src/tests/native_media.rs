@@ -556,7 +556,6 @@ fn connected_with_tracks(
             payload: codec::encode_server(&state::ServerStateBatch {
                 records: Vec::new(),
                 initial_complete: true,
-                ..Default::default()
             })
             .unwrap(),
         }))

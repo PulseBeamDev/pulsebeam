@@ -117,19 +117,14 @@ impl Lookups {
 impl NativeState {
     pub(super) fn stage_web_lookups(&mut self, now: Duration) -> Result<bool, SignalingError> {
         for _ in 0..codec::MAX_RECORDS {
-            if let Some(reference) = self.retiring.iter().copied().find(|reference| {
-                self.owned
-                    .get(reference)
-                    .is_some_and(|owned| self.uses_web_lookup(&owned.resource))
+            if let Some((reference, resource)) = self.retiring.iter().find_map(|&reference| {
+                let resource = &self.owned.get(&reference)?.resource;
+                self.uses_web_lookup(resource)
+                    .then(|| (reference, resource.clone()))
             }) {
-                let resource = self.owned[&reference].resource.clone();
                 let revision = self.next_revision()?;
                 self.mark_desired_sent(reference, revision, &resource, None, true)?;
-                self.web
-                    .as_mut()
-                    .expect("Web lookup")
-                    .lookups
-                    .retire(reference);
+                self.web_mut()?.lookups.retire(reference);
                 self.apply_owned(
                     reference,
                     wire::ConfirmedState {
@@ -151,7 +146,10 @@ impl NativeState {
                 return Ok(false);
             };
             let revision = self.next_revision()?;
-            let target = &self.targets[&resource];
+            let target = self
+                .targets
+                .get(&resource)
+                .ok_or(SignalingError::Invalid("missing lookup target"))?;
             let reference = target.reference.unwrap_or(revision);
             let spec = target.spec.clone();
             let Some(Declaration::LogicalSubscription(lookup)) = &spec.declaration else {
@@ -162,11 +160,7 @@ impl NativeState {
                 .clone()
                 .ok_or(SignalingError::Invalid("source lookup address"))?;
             self.mark_desired_sent(reference, revision, &resource, Some(spec), false)?;
-            self.web
-                .as_mut()
-                .expect("Web lookup")
-                .lookups
-                .stage(reference, address, now);
+            self.web_mut()?.lookups.stage(reference, address, now);
         }
         Ok(true)
     }

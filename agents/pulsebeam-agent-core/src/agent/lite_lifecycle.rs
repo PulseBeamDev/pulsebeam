@@ -270,7 +270,7 @@ impl Agent {
                 lite.grant = revision;
                 lite.successor = None;
             }
-            revision.and(lite.catalog_disclosure.clone())
+            revision.and_then(|_| lite.catalog_disclosure.clone())
         } else {
             None
         };

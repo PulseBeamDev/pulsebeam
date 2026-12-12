@@ -3175,26 +3175,26 @@ impl Agent {
                         && active.room_id == self.snapshot.desired_room
                         && session.closed.is_none()
                     {
-                        self.joined_successor = session.successor_receipt.clone();
+                        self.joined_successor = session.successor_receipt;
                     }
                     if let Some(reason) = session.closed {
                         let failure = match state::CloseReason::try_from(reason).ok() {
                             Some(
                                 state::CloseReason::ReconstructionRequired
                                 | state::CloseReason::InternalError,
-                            ) => Failure::transient(session.diagnostic.clone()),
+                            ) => Failure::transient(session.diagnostic),
                             Some(
                                 state::CloseReason::AuthorizationExpired
                                 | state::CloseReason::AuthorizationRevoked,
                             ) => Failure {
                                 class: FailureClass::Authorization,
-                                message: session.diagnostic.clone(),
+                                message: session.diagnostic,
                             },
                             Some(state::CloseReason::ParticipantReplaced) => Failure {
                                 class: FailureClass::ParticipantSuperseded,
-                                message: session.diagnostic.clone(),
+                                message: session.diagnostic,
                             },
-                            _ => Failure::protocol(session.diagnostic.clone()),
+                            _ => Failure::protocol(session.diagnostic),
                         };
                         if failure.class == FailureClass::Transient {
                             let generation = active.generation;

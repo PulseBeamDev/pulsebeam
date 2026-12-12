@@ -1148,7 +1148,6 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
             payload: codec::encode_server(&state::ServerStateBatch {
                 records: vec![record],
                 initial_complete: false,
-                ..Default::default()
             })
             .unwrap(),
         });
@@ -4204,7 +4203,6 @@ fn malformed_native_state_is_transactional_and_cancels_a_pending_renewal() {
             ]
         },
         initial_complete: false,
-        ..Default::default()
     }
     .encode_to_vec();
     assert!(matches!(
@@ -5119,7 +5117,6 @@ fn native_owned_source_readiness_does_not_wait_for_discovery_completion() {
                     payload: codec::encode_server(&pulsebeam_proto::state::ServerStateBatch {
                         records: Vec::new(),
                         initial_complete: true,
-                        ..Default::default()
                     })
                     .unwrap(),
                 }))
@@ -5157,7 +5154,6 @@ fn native_owned_source_readiness_does_not_wait_for_discovery_completion() {
                     payload: codec::encode_server(&pulsebeam_proto::state::ServerStateBatch {
                         records: Vec::new(),
                         initial_complete: true,
-                        ..Default::default()
                     })
                     .unwrap(),
                 }))
@@ -5322,7 +5318,6 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
                     &pulsebeam_proto::state::ServerStateBatch {
                         records: vec![native_connection::grant(1)],
                         initial_complete: true,
-                        ..Default::default()
                     },
                 )
                 .unwrap(),
