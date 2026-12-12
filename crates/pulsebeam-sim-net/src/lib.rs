@@ -1,4 +1,4 @@
-//! Socket and address ownership for deterministic, single-threaded simulations.
+//! Virtual-time network for deterministic, single-threaded simulations.
 
 use std::{
     cell::Cell,
@@ -6,32 +6,141 @@ use std::{
     io,
     net::IpAddr,
     rc::Rc,
+    time::Duration,
 };
 
+use tokio::{
+    runtime::{Builder, RngSeed, Runtime},
+    task::{JoinHandle, LocalSet},
+    time::Instant,
+};
 pub use turmoil_net::shim::tokio::net;
-use turmoil_net::{EnterGuard, HostId, KernelConfig, Net};
+use turmoil_net::{EnterGuard, HostId, KernelConfig, Net, Packet};
 
 thread_local! {
     static CURRENT_IP: Cell<Option<IpAddr>> = const { Cell::new(None) };
+    static ELAPSED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 pub fn current_ip() -> Option<IpAddr> {
     CURRENT_IP.get()
 }
 
-/// Hosts are registered before any socket is opened. Stable address order also
-/// fixes the order in which the kernel drains simultaneous transmissions.
-pub struct Network {
-    guard: EnterGuard,
-    hosts: BTreeMap<IpAddr, HostId>,
-    names: Rc<BTreeMap<String, IpAddr>>,
+pub fn elapsed() -> Duration {
+    ELAPSED.get()
 }
 
-impl Network {
-    pub fn enter(
+pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub struct Config {
+    pub tick: Duration,
+    pub seed: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_millis(1),
+            seed: 0,
+        }
+    }
+}
+
+impl Config {
+    fn kernel(&self) -> io::Result<KernelConfig> {
+        if self.tick.is_zero() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // The kernel counts egress sweeps, not task polls. One second per retry.
+        let sweeps = Duration::from_secs(1)
+            .as_nanos()
+            .div_ceil(self.tick.as_nanos());
+        let threshold = u32::try_from(sweeps).map_err(|_| io::ErrorKind::InvalidInput)?;
+        Ok(KernelConfig::default().retx_threshold(threshold))
+    }
+}
+
+struct Selected;
+
+impl Selected {
+    fn enter(guard: &EnterGuard, ip: IpAddr, id: HostId) -> Self {
+        guard.set_current(id);
+        CURRENT_IP.set(Some(ip));
+        Self
+    }
+}
+
+impl Drop for Selected {
+    fn drop(&mut self) {
+        CURRENT_IP.set(None);
+    }
+}
+
+struct Host {
+    id: HostId,
+    local: LocalSet,
+    runtime: Runtime,
+    origin: Instant,
+    task: Option<JoinHandle<Result>>,
+}
+
+impl Host {
+    fn new(id: HostId, seed: u64) -> io::Result<Self> {
+        let runtime = Builder::new_current_thread()
+            .enable_time()
+            .rng_seed(RngSeed::from_bytes(&seed.to_le_bytes()))
+            .start_paused(true)
+            .build()?;
+        let (origin, local) = {
+            let _entered = runtime.enter();
+            (Instant::now(), LocalSet::new())
+        };
+        Ok(Self {
+            id,
+            local,
+            runtime,
+            origin,
+            task: None,
+        })
+    }
+
+    fn drive(&self, now: Duration) -> io::Result<()> {
+        self.runtime.block_on(self.local.run_until(async {
+            let delta = now
+                .checked_sub(self.origin.elapsed())
+                .ok_or_else(|| io::Error::other("host clock advanced beyond the network"))?;
+            tokio::time::advance(delta).await;
+            // Keep the root runnable: sleeping here allows Tokio to auto-advance
+            // an idle host. Bound both local and runtime-spawned child work.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            if self.origin.elapsed() != now {
+                return Err(io::Error::other("host clock drift"));
+            }
+            Ok(())
+        }))
+    }
+}
+
+/// Hosts share a virtual epoch, but never a runnable queue.
+pub struct Driver {
+    guard: EnterGuard,
+    hosts: BTreeMap<IpAddr, Host>,
+    names: Rc<BTreeMap<String, IpAddr>>,
+    tick: Duration,
+    now: Duration,
+    egress: Vec<Packet>,
+    flights: BTreeMap<(Duration, u64), Packet>,
+    sequence: u64,
+}
+
+impl Driver {
+    pub fn new(
+        config: Config,
         interfaces: impl IntoIterator<Item = (IpAddr, Option<String>)>,
     ) -> io::Result<Self> {
-        let mut net = Net::with_config(KernelConfig::default());
+        let mut net = Net::with_config(config.kernel()?);
         let mut names = BTreeMap::new();
         let mut addresses = BTreeSet::new();
         for (ip, name) in interfaces {
@@ -53,14 +162,20 @@ impl Network {
         let names = Rc::new(names);
         let resolver = Rc::clone(&names);
         net.set_resolver(move |name| resolver.get(name).copied());
-        let hosts = addresses
-            .into_iter()
-            .map(|ip| (ip, net.add_host(ip)))
-            .collect();
+        let mut hosts = BTreeMap::new();
+        for (index, ip) in addresses.into_iter().enumerate() {
+            let seed = config.seed.wrapping_add(index as u64);
+            hosts.insert(ip, Host::new(net.add_host(ip), seed)?);
+        }
         Ok(Self {
             guard: net.enter(),
             hosts,
             names,
+            tick: config.tick,
+            now: Duration::ZERO,
+            egress: Vec::new(),
+            flights: BTreeMap::new(),
+            sequence: 0,
         })
     }
 
@@ -68,80 +183,72 @@ impl Network {
         self.names.get(name).copied()
     }
 
-    pub fn select(&self, ip: IpAddr) -> io::Result<()> {
-        let host = self.hosts.get(&ip).ok_or(io::ErrorKind::AddrNotAvailable)?;
-        self.guard.set_current(*host);
-        CURRENT_IP.set(Some(ip));
+    pub fn start(
+        &mut self,
+        ip: IpAddr,
+        task: impl Future<Output = Result> + 'static,
+    ) -> io::Result<()> {
+        let host = self
+            .hosts
+            .get_mut(&ip)
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        if host.task.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let _selected = Selected::enter(&self.guard, ip, host.id);
+        let _entered = host.runtime.enter();
+        host.task = Some(host.local.spawn_local(task));
         Ok(())
+    }
+
+    /// Advance one quantum. Returns true once all foreground tasks have settled.
+    pub fn step(&mut self) -> Result<bool> {
+        self.now = self
+            .now
+            .checked_add(self.tick)
+            .ok_or("virtual time exhausted")?;
+        ELAPSED.set(self.now);
+        while self
+            .flights
+            .first_key_value()
+            .is_some_and(|((due, _), _)| *due <= self.now)
+        {
+            if let Some((_, packet)) = self.flights.pop_first() {
+                self.guard.deliver(packet);
+            }
+        }
+        let mut finished = true;
+        for (&ip, host) in &mut self.hosts {
+            let _selected = Selected::enter(&self.guard, ip, host.id);
+            host.drive(self.now)?;
+            if host.task.as_ref().is_some_and(JoinHandle::is_finished)
+                && let Some(task) = host.task.take()
+            {
+                host.runtime.block_on(task)??;
+            }
+            finished &= host.task.is_none();
+        }
+        self.guard.egress_all(&mut self.egress);
+        for packet in self.egress.drain(..) {
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .ok_or("flight sequence exhausted")?;
+            self.flights.insert((self.now, self.sequence), packet);
+        }
+        Ok(finished)
     }
 }
 
-impl Drop for Network {
+impl Drop for Driver {
     fn drop(&mut self) {
-        CURRENT_IP.set(None);
+        while let Some((ip, host)) = self.hosts.pop_first() {
+            let _selected = Selected::enter(&self.guard, ip, host.id);
+            drop(host);
+        }
+        ELAPSED.set(Duration::ZERO);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use net::{TcpListener, TcpStream, UdpSocket};
-    use std::{
-        net::Ipv4Addr,
-        pin::pin,
-        task::{Context, Poll, Waker},
-    };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test(start_paused = true)]
-    async fn registered_hosts_exchange_stream_and_datagram() -> io::Result<()> {
-        tokio::time::timeout(std::time::Duration::from_secs(1), exchange()).await?
-    }
-
-    async fn exchange() -> io::Result<()> {
-        let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
-        let network = Network::enter([(b, Some("server".into())), (a, None)])?;
-        assert_eq!(network.lookup("server"), Some(b));
-        assert_eq!(network.lookup("missing"), None);
-        network.select(b)?;
-        let listener = TcpListener::bind((b, 80)).await?;
-        let udp = UdpSocket::bind((b, 80)).await?;
-        network.select(a)?;
-        let client = UdpSocket::bind((a, 80)).await?;
-        client.send_to(b"udp", "server:80").await?;
-        let mut connect = pin!(TcpStream::connect("server:80"));
-        let mut packets = Vec::new();
-        let mut stream = None;
-        for _ in 0..16 {
-            if let Poll::Ready(result) = connect
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-            {
-                stream = Some(result?);
-                break;
-            }
-            network.guard.egress_all(&mut packets);
-            for packet in packets.drain(..) {
-                network.guard.deliver(packet);
-            }
-        }
-        let mut stream = stream.ok_or(io::ErrorKind::TimedOut)?;
-        stream.write_all(b"tcp").await?;
-        network.guard.egress_all(&mut packets);
-        for packet in packets {
-            network.guard.deliver(packet);
-        }
-        drop(stream);
-        drop(client);
-        network.select(b)?;
-        let (mut received, peer) = listener.accept().await?;
-        assert_eq!(peer.ip(), a);
-        let mut bytes = [0; 3];
-        received.read_exact(&mut bytes).await?;
-        assert_eq!(&bytes, b"tcp");
-        assert_eq!(udp.recv_from(&mut bytes).await?, (3, (a, 80).into()));
-        assert_eq!(&bytes, b"udp");
-        Ok(())
-    }
-}
+mod tests;
