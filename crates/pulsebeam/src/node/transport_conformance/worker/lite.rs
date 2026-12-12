@@ -9,7 +9,7 @@ use pulsebeam_agent_core::{
     Agent, AgentCommand, ConnectionId, ConnectionState, DesiredState, Effect, Generation,
     HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
     LiteEffect, LiteEvent, MediaKind, PublicationIntent, TimerEffect, TimerEvent, TopicMode,
-    TopicPublisher, TopicSubscriber, TrackSelector,
+    TopicPublisher, TopicSubscriber, TrackSelector, VideoSubscription,
     byte_record::MAX_BYTES,
     lite_control::{BindingChange, LiteControl, Update},
     lite_http::MAX_ANSWER_BYTES,
@@ -79,6 +79,16 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
             });
         })
         .await?;
+    let camera = tx
+        .install("camera", None, false, |desired| {
+            desired.publications.push(PublicationIntent {
+                slot: "camera".into(),
+                kind: MediaKind::Video,
+                track_id: "camera".into(),
+                active: true,
+            });
+        })
+        .await?;
     let byte_source = tx
         .install(
             "bytes",
@@ -104,6 +114,20 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
                 room: ROOM.into(),
                 participant_id: SOURCE.into(),
                 track_id: "voice".into(),
+            });
+        })
+        .await?;
+    let screen = rx
+        .install("screen", None, false, |desired| {
+            desired.video.push(VideoSubscription {
+                slot: 0,
+                publication_id: camera.publication.clone(),
+                selector: None,
+                decode_target: None,
+                height: 180,
+                min_height: 0,
+                min_fps: 0,
+                priority: 0,
             });
         })
         .await?;
@@ -134,6 +158,16 @@ pub(super) async fn witness(endpoint: &str, certificate: &[u8]) -> Result<()> {
     verify_opus(&mut tx, &mut rx, &voice_source, &voice_sink)
         .await
         .context("qualify the installed Lite Opus route")?;
+    verify_video(&mut tx, &mut rx, camera.scope, screen.scope).await?;
+    for change in tx.change_desired(|desired| {
+        desired
+            .publications
+            .retain(|item| item.track_id != camera.name);
+    })? {
+        tx.bindings_mut()?.apply(change)?;
+    }
+    let result = tx.await_result(camera.resource, 2).await?;
+    ensure!(matches!(result.outcome, Some(Outcome::Retired(_))));
     verify_byte_record(&mut tx, &mut rx, byte_source.resource, byte_sink.resource)
         .await
         .context("qualify the installed Lite byte route")?;
@@ -586,13 +620,18 @@ impl Peer {
             codec
                 .format
                 .as_ref()
-                .is_some_and(|f| f.mime_type == "audio/opus")
+                .is_some_and(|f| matches!(f.mime_type.as_str(), "audio/opus" | "video/h264"))
         });
         for codec in &mut rtp.codecs {
             codec.feedback = vec!["ack ccfb".into()];
+            if codec.rtx_supported {
+                codec.feedback.extend(["nack".into(), "nack pli".into()]);
+            }
         }
-        rtp.header_extensions
-            .retain(|uri| uri == pulsebeam_rtc::MID_EXTENSION);
+        rtp.header_extensions.retain(|uri| {
+            uri == pulsebeam_rtc::MID_EXTENSION
+                || uri == pulsebeam_agent_lite::media::descriptor::WEBRTC_URI
+        });
         let directional = DirectionCapabilities {
             rtp,
             extension_forms: vec![ExtensionForm::OneByte],
@@ -1189,6 +1228,78 @@ fn check_raw_admission(bindings: &mut Bindings, scope: MediaScope) -> Result<Rtp
     Ok(packet)
 }
 
+async fn verify_video(
+    tx: &mut Peer,
+    rx: &mut Peer,
+    source: MediaScope,
+    sink: MediaScope,
+) -> Result<()> {
+    use pulsebeam_agent_lite::media::PacketBudget;
+    use pulsebeam_testdata::{QualityVideoLayer, QualityVideoSource, quality_corpus_video};
+    let frame = quality_corpus_video(QualityVideoSource::Zero, QualityVideoLayer::P180)
+        .frame(0)
+        .context("missing H264 entry")?;
+    let budget = PacketBudget::new(960).context("video payload budget")?;
+    let mut packets = packet_client::keyframe(budget, 9000, frame.encoded.to_vec())
+        .map_err(anyhow::Error::msg)?;
+    let mut pending = None;
+    let mut ordered = packet_client::Ordered::new(sink);
+    let mut pictures = packet_client::Pictures::new(sink);
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let now = Instant::now();
+            tx.drive(now, |_, _, _, _| None::<()>)?;
+            if pending.is_none() {
+                pending = packets
+                    .next()
+                    .transpose()
+                    .map_err(|error| anyhow!("DD encode: {error:?}"))?;
+            }
+            if let Some(packet) = pending.take() {
+                let sender = tx.bindings_mut()?.sender(source);
+                ensure!(
+                    sender
+                        .payload_budget(&packet.extensions)
+                        .is_some_and(|n| n >= packet.payload.len())
+                );
+                if let Err(rejected) = sender.submit(Instant::now().into(), packet) {
+                    ensure!(
+                        rejected.reason == WriteError::WouldBlock,
+                        "Lite video: {:?}",
+                        rejected.reason
+                    );
+                    pending = Some(rejected.packet);
+                }
+            }
+            let mut at = now.into();
+            if let Some(pushed) = rx.drive(now, |bindings, clock, event, _| {
+                at = clock;
+                let primary = bindings.primary(&event)?;
+                (primary.scope == sink).then(|| ordered.push(at, &primary))
+            })? {
+                ensure!(matches!(pushed, jitter::Push::Queued));
+            }
+            let released = ordered
+                .poll(at)
+                .map_err(|_| anyhow!("jitter clock regressed"))?;
+            if let Some(unit) = pictures
+                .poll(at, released)
+                .map_err(|reason| anyhow!("Lite picture: {reason:?}"))?
+            {
+                ensure!(pending.is_none() && packets.next().is_none());
+                ensure!(unit.flags.sps() && unit.flags.pps() && unit.flags.idr());
+                // Compare every NAL, independent of three vs four byte Annex B delimiters.
+                let canonical = pulsebeam_agent_lite::h264::Packetizer::new(960);
+                ensure!(canonical.packetize(&unit.data) == canonical.packetize(frame.encoded));
+                return Ok(());
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .context("cold Lite DD picture did not reach the receiver")?
+}
+
 async fn verify_opus(
     tx: &mut Peer,
     rx: &mut Peer,
@@ -1196,9 +1307,7 @@ async fn verify_opus(
     sink: &Installed,
 ) -> Result<()> {
     let payload = bytes::Bytes::from_static(DATA);
-    let limits = jitter::Limits::for_rtp(Duration::from_millis(60), 32, 32, 32_000)
-        .context("Lite audio jitter budget")?;
-    let mut ordered = jitter::Buffer::new(sink.scope, limits);
+    let mut ordered = packet_client::Ordered::new(sink.scope);
     timeout(Duration::from_secs(4), async {
         const SAMPLE: u32 = 960;
         let seed = RtpPayload {
@@ -1228,15 +1337,12 @@ async fn verify_opus(
                 if primary.scope != sink.scope {
                     return None;
                 }
-                let queued =
-                    ordered.push_with_policy(at, primary.jitter_input(), |_, latest| latest);
-                Some((
-                    primary.packet.position,
-                    primary.packet.forward_payload(),
-                    queued,
-                ))
+                let queued = ordered.push(at, &primary);
+                Some((primary.packet.clone(), queued))
             })?;
-            if let Some((position, mut projected, queued)) = output {
+            if let Some((packet, queued)) = output {
+                let position = packet.position;
+                let projected = packet.forward_payload();
                 ensure!(matches!(queued, jitter::Push::Queued));
                 ensure!(projected.payload == payload && projected.extensions.is_empty());
                 if let Some((start, timestamp)) = first {
@@ -1258,10 +1364,12 @@ async fn verify_opus(
                     // The receiving leg has an independent random timestamp origin.
                     // Echo into the next sample slot of the original publishing clock.
                     first = Some((position, projected.timestamp));
-                    projected.timestamp = SAMPLE * 2;
-                    tx.bindings_mut()?
-                        .sender(source.scope)
-                        .submit(Instant::now().into(), projected)?;
+                    packet_client::forward(
+                        tx.bindings_mut()?.sender(source.scope),
+                        Instant::now().into(),
+                        &packet,
+                        SAMPLE * 2,
+                    )?;
                 }
             }
             if !released

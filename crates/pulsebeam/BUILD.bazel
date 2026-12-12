@@ -910,6 +910,7 @@ rust_test(
     deps = _DEPS + all_crate_deps(normal_dev = True) + [
         "//agents/pulsebeam-agent-core",
         "//agents/pulsebeam-agent-lite",
+        "//agents/pulsebeam-agent-lite:packet_client",
         "//agents/pulsebeam-agent-native:pulsebeam-agent-native-transport",
         "//agents/pulsebeam-agent-quic:executor-edge-test",
         "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",

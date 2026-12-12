@@ -23,5 +23,9 @@ nix = { version = "0.31", default-features = false, features = ["net"] }
 [dev-dependencies]
 serde_json = "1"
 
+[[example]]
+name = "packet_client"
+crate-type = ["rlib"]
+
 [lints]
 workspace = true

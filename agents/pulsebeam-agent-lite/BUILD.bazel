@@ -8,7 +8,7 @@ exports_files(["Cargo.toml"])
 
 filegroup(
     name = "cargo_metadata_inputs",
-    srcs = ["Cargo.toml"] + glob(["src/**/*.rs"]),
+    srcs = ["Cargo.toml"] + glob(["src/**/*.rs", "examples/**/*.rs"]),
 )
 
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
@@ -40,5 +40,14 @@ rust_test(
     deps = ["@crates//:serde_json"],
 )
 
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-lite", ":unit_tests"])
-rustfmt_test(name = "format", targets = [":pulsebeam-agent-lite"])
+rust_library(
+    name = "packet_client",
+    crate_root = "examples/packet_client.rs",
+    srcs = ["examples/packet_client.rs"],
+    edition = crate_edition(),
+    lint_config = ":lints",
+    deps = [":pulsebeam-agent-lite"],
+)
+
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-lite", ":unit_tests", ":packet_client"])
+rustfmt_test(name = "format", targets = [":pulsebeam-agent-lite", ":packet_client"])
