@@ -1,8 +1,10 @@
 # Lean RTC connection contract
 
-This document describes the independently exercised `pulsebeam-rtc` transport
-engine. Production PulseBeam still uses direct str0m; this is not a production
-cutover contract or a Rust-compatible replacement for str0m.
+PulseBeam uses `RtcConnection` for WebRTC and Lite, not a str0m peer connection.
+Only three adapters need [private str0m declarations](../../../tools/README.md#update-rtcs-upstream-str0m):
+`negotiation` reads SDP, `receive_feedback` writes TWCC reports and
+`pulsebeam-transport` uses the SRTP context. Packet parsing, replay decisions
+and scheduling stay with PulseBeam.
 
 The public Rust definitions are authoritative. The [README](../README.md) gives
 the shortest development path; [congestion control](congestion-control.md)
