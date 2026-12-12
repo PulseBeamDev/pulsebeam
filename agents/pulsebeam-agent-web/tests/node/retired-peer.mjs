@@ -46,6 +46,10 @@ export async function retiredPeer({ Agent, AgentStatus, ErrorCode }, config) {
   let requests = 0;
   const sdp = [
     "v=0",
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+    "a=mid:audio",
+    "a=inactive",
+    "a=rtpmap:111 opus/48000/2",
     "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
     "a=mid:data",
   ].join("\r\n");
@@ -59,6 +63,11 @@ export async function retiredPeer({ Agent, AgentStatus, ErrorCode }, config) {
     }
     createDataChannel(label, options) {
       return { label, ...options, close() {} };
+    }
+    addTransceiver(kind, { direction }) {
+      assert.equal(kind, "audio");
+      assert.equal(direction, "inactive");
+      return new RTCRtpTransceiver();
     }
     async createOffer() {
       return { type: "offer", sdp };
@@ -87,6 +96,7 @@ export async function retiredPeer({ Agent, AgentStatus, ErrorCode }, config) {
   // which attempt to retire, when to retry, and how to close pending owners.
   const originalFetch = globalThis.fetch;
   Object.assign(globalThis, {
+    RTCRtpTransceiver: class {},
     Window: class {
       static [Symbol.hasInstance](value) {
         return value === globalThis;
@@ -250,5 +260,6 @@ export async function retiredPeer({ Agent, AgentStatus, ErrorCode }, config) {
     globalThis.fetch = originalFetch;
     delete globalThis.Window;
     delete globalThis.RTCPeerConnection;
+    delete globalThis.RTCRtpTransceiver;
   }
 }

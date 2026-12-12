@@ -203,10 +203,35 @@ export async function coldMedia({
           profile?.format.codec.mime_type === format,
         "intent selects the applied directional profile",
       );
-      assert(
-        instance.get(3).some((value) => fields(value).get(1)[0] === leg.ssrc),
-        "intent carries the actual primary SSRC on the applied MID",
-      );
+      const encoding = instance
+        .get(3)
+        .map(fields)
+        .find((entry) => entry.get(1)[0] === leg.ssrc);
+      assert(encoding, "intent carries the live primary on the applied MID");
+      const repair = encoding.get(2)?.[0];
+      if (format === "audio/opus") {
+        assert(
+          profile.rtx_payload_type === undefined && repair === undefined,
+          "Opus uses only its primary SSRC",
+        );
+      } else {
+        const applied =
+          direction === "client_to_edge"
+            ? peer.localDescription
+            : peer.remoteDescription;
+        const section = sections(applied.sdp).find(
+          (s) => mid(s) === leg.leg.mid,
+        );
+        assert(
+          profile.rtx_payload_type !== undefined &&
+            repair !== undefined &&
+            repair !== leg.ssrc &&
+            section
+              ?.split(/\r?\n/)
+              .includes(`a=ssrc-group:FID ${leg.ssrc} ${repair}`),
+          `${direction} ${format}: intent matches the applied FID pair`,
+        );
+      }
       attempts.add(`${intent.get(1)[0]}/${intent.get(2)[0]}`);
     }
     assert(
@@ -416,7 +441,13 @@ export async function coldMedia({
         `${codec}: observed bootstrap reserves`,
       );
       for (let i = 0; i < Math.max(sendReserves, receiveReserves); i++) {
-        await play("video", codec, `${codec}-reserve-${i}`);
+        const warm = await play("video", codec, `${codec}-reserve-${i}`);
+        if (i === 0) {
+          assert(
+            !cold(tx, warm.send) && !cold(rx, warm.receive),
+            `${codec}: used compatible bootstrap reserves`,
+          );
+        }
       }
       const result = await play("video", codec, `${codec}-cold`);
       assert(

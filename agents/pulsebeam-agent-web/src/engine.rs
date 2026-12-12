@@ -1505,10 +1505,11 @@ mod tests {
     fn catalog_failed_state_survives_reads_until_transfer_or_close() {
         use agent_core::ffi::{ErrorCode, WatchConfig, WatchStatus};
         use agent_core::{DataChannelEvent, HttpEffect, HttpEvent, HttpHeader, HttpResponse};
-        use pulsebeam_core::rtp_wire::resource::{
-            ResourceSender, SCTP_RESOURCE_LABEL, SctpResourceRtp,
+        use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
+        use pulsebeam_proto::{
+            native_lite::{Direction, RtpProfile},
+            state::{self as wire, datagram},
         };
-        use pulsebeam_proto::state::{self as wire, codec, datagram};
 
         for close in [false, true] {
             let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
@@ -1519,7 +1520,6 @@ mod tests {
             while actor.wake_core() {}
             let generation = handle.snapshot().generation.unwrap();
             let channel = agent_core::ChannelId::new(400).unwrap();
-            let catalog_channel = agent_core::ChannelId::new(401).unwrap();
             actor.event(HostEvent::Rtc(RtcEvent::OfferCreated {
                 generation,
                 offer: "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\n"
@@ -1528,10 +1528,7 @@ mod tests {
                     reserved_mids: Vec::new(),
                     slots: Vec::new(),
                     signaling_channel: channel,
-                    data_channels: vec![agent_core::DataChannelBinding {
-                        label: SCTP_RESOURCE_LABEL.into(),
-                        channel: catalog_channel,
-                    }],
+                    data_channels: Vec::new(),
                 },
             }));
             let operation = actor
@@ -1559,7 +1556,10 @@ mod tests {
                         "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
                         "profile": "pulsebeam.media.v1", "rtp_capabilities": {},
                         "data_delivery": ["LATEST", "LOSSY", "ORDERED"], "answer": "answer",
-                        "resources": { "generation": 1, "media_packet_bytes": 1200, "profiles": [] }
+                        "resources": { "generation": 1, "media_packet_bytes": 1200, "profiles": [
+                            RtpProfile::sctp_byte_record(1, Direction::ClientToEdge),
+                            RtpProfile::sctp_byte_record(2, Direction::EdgeToClient),
+                        ] }
                     }))
                     .unwrap(),
                 },
@@ -1569,72 +1569,64 @@ mod tests {
                 generation,
                 channel,
             }));
-            actor.event(HostEvent::DataChannel(DataChannelEvent::Opened {
-                generation,
-                channel: catalog_channel,
-            }));
             actor.event(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }));
+            let budget = datagram::MAX_CONTROL_BYTES;
+            let client_rtp = SctpResourceRtp::new(ResourceSender::Client, budget).unwrap();
+            let edge_rtp = SctpResourceRtp::new(ResourceSender::Edge, budget).unwrap();
+            let next_request = |actor: &mut Actor<FakeHost>| {
+                while actor.wake_core() {}
+                let (operation, payload) = actor
+                    .host
+                    .effects
+                    .borrow_mut()
+                    .drain(..)
+                    .find_map(|effect| match effect {
+                        Effect::DataChannel(agent_core::DataChannelEffect::Send {
+                            operation,
+                            channel: actual,
+                            payload,
+                            ..
+                        }) if actual == channel => Some((operation, payload)),
+                        _ => None,
+                    })
+                    .expect("resource request");
+                actor.event(HostEvent::DataChannel(DataChannelEvent::Sent {
+                    generation,
+                    channel,
+                    operation,
+                }));
+                payload
+            };
+            let ownership = next_request(&mut actor);
+            let query =
+                datagram::decode_ownership_request(client_rtp.payload(&ownership).unwrap(), budget)
+                    .unwrap();
+            let authorization = datagram::encode_ownership_result(
+                &wire::ControlOwnershipResult {
+                    request: query.request,
+                    authorization: Some(wire::Authorization {
+                        expires_at_unix_seconds: 10001,
+                        revision: 1,
+                    }),
+                    ..Default::default()
+                },
+                budget,
+            )
+            .unwrap();
             actor.event(HostEvent::DataChannel(DataChannelEvent::Message {
                 generation,
                 channel,
                 binary: true,
-                payload: codec::encode_server(&wire::ServerStateBatch {
-                    initial_complete: true,
-                    records: vec![wire::ServerStateRecord {
-                        key: Some(wire::ResourceKey {
-                            key: Some(wire::resource_key::Key::Session(true)),
-                        }),
-                        confirmed: Some(wire::ConfirmedState {
-                            evaluated_revision: 0,
-                            rejection: None,
-                            value: Some(wire::confirmed_state::Value::Session(
-                                wire::SessionState {
-                                    authorization: Some(wire::Authorization {
-                                        expires_at_unix_seconds: 10001,
-                                        revision: 1,
-                                    }),
-                                    closed: None,
-                                    diagnostic: String::new(),
-                                    successor_receipt: None,
-                                },
-                            )),
-                        }),
-                    }],
-                    ..Default::default()
-                })
-                .unwrap(),
+                payload: edge_rtp.packet(0, 0, &authorization).unwrap(),
             }));
             let (owner, _) = handle
                 .open_catalog_watch("room".into(), WatchConfig::default())
                 .unwrap();
             actor.process(receiver.try_recv().unwrap());
-            while actor.wake_core() {}
-            let client_rtp =
-                SctpResourceRtp::new(ResourceSender::Client, datagram::MAX_CONTROL_BYTES).unwrap();
-            let request = actor
-                .host
-                .effects
-                .borrow()
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::DataChannel(agent_core::DataChannelEffect::Send {
-                        channel,
-                        payload,
-                        ..
-                    }) if *channel == catalog_channel => datagram::decode_catalog_request(
-                        client_rtp.payload(payload)?,
-                        datagram::MAX_CONTROL_BYTES,
-                    )
-                    .ok(),
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
-                    panic!(
-                        "catalog open missing: {:?}; effects: {:?}",
-                        handle.snapshot(),
-                        actor.host.effects.borrow()
-                    )
-                });
+            let open = next_request(&mut actor);
+            let request =
+                datagram::decode_catalog_request(client_rtp.payload(&open).unwrap(), budget)
+                    .unwrap();
             let reply = datagram::encode_catalog_result(
                 &wire::ControlCatalogResult {
                     query: request.query,
@@ -1649,8 +1641,6 @@ mod tests {
                 datagram::MAX_CONTROL_BYTES,
             )
             .unwrap();
-            let edge_rtp =
-                SctpResourceRtp::new(ResourceSender::Edge, datagram::MAX_CONTROL_BYTES).unwrap();
             // Pause between Core mutation and the actor turn to exercise synchronous reads.
             handle
                 .control
@@ -1658,9 +1648,9 @@ mod tests {
                 .borrow_mut()
                 .handle(HostEvent::DataChannel(DataChannelEvent::Message {
                     generation,
-                    channel: catalog_channel,
+                    channel,
                     binary: true,
-                    payload: edge_rtp.packet(0, 0, &reply).unwrap(),
+                    payload: edge_rtp.packet(1, 0, &reply).unwrap(),
                 }))
                 .unwrap();
             let failed = handle.catalog_states();
