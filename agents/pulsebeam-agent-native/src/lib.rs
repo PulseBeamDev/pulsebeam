@@ -17,12 +17,6 @@
 pub use agent_core;
 pub use pulsebeam_core::net::AsyncHttpClient;
 pub mod ffi;
-mod lite_audio;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "standalone leaf for the Lite actor cutover")
-)]
-mod lite_video;
 pub mod media;
 mod native_actor;
 mod native_media;
@@ -31,7 +25,6 @@ mod native_packet_diagnostics;
 mod native_peer;
 mod native_receiver;
 mod native_source;
-#[cfg(feature = "transport-conformance")]
 mod qualification_network;
 
 pub use native_actor::*;

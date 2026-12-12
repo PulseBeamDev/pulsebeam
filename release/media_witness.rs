@@ -150,7 +150,7 @@ async fn agent_with_observer(
     });
     config.decoded_video_observer = observer;
     let http = reqwest::Client::builder().no_proxy().build()?;
-    Ok(Agent::spawn(config, Host::new(Box::new(http))).await?)
+    Ok(Agent::spawn(config, Host::new(Box::new(http)).with_loopback_interfaces()).await?)
 }
 
 async fn joined(agent: &Agent) -> Result<()> {

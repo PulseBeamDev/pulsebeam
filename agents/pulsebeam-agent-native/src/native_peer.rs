@@ -192,6 +192,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         slots: &[MediaSlot],
         specs: &[DataChannelSpec],
         bootstrap_av1_receiver: bool,
+        loopback: Option<crate::qualification_network::LoopbackInterfaces>,
     ) -> Result<Self, rtc::PeerError> {
         let mut profiles = HashMap::new();
         for profile in &config.video_publications {
@@ -204,16 +205,16 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                 ));
             }
         }
-        let mut session = native_media::session(runtime, config.audio_input, config.video_input)?;
-        #[cfg(not(feature = "transport-conformance"))]
-        let mut peer_config: rtc::RtcConfiguration = rtc::PeerConfiguration::default().into();
-        #[cfg(feature = "transport-conformance")]
-        let mut peer_config = {
+        let mut session =
+            native_media::session(runtime, config.audio_input, config.video_input, loopback)?;
+        let mut peer_config = if loopback.is_some() {
             session.set_factory_options(rtc::FactoryOptions {
                 ignored_network_adapters: rtc::NetworkAdapterMask::NONE,
                 ..Default::default()
             })?;
             crate::qualification_network::configuration()
+        } else {
+            rtc::PeerConfiguration::default().into()
         };
         // Prefer the full GCM tag used by Fabric WAN while preserving stock fallback.
         peer_config.options.crypto_options = rtc::CryptoOptions::prefer_gcm();
@@ -1447,7 +1448,8 @@ mod tests {
                 _ => continue,
             }
         };
-        let mut peer = NativePeer::new(runtime, &config, generation, &slots, &specs, true).unwrap();
+        let mut peer =
+            NativePeer::new(runtime, &config, generation, &slots, &specs, true, None).unwrap();
         let resources = loop {
             let progress = peer.progress().unwrap();
             let mut found = None;

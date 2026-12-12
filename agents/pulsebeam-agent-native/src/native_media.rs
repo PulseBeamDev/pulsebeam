@@ -507,6 +507,7 @@ pub(crate) fn session<R: rtc::SessionRuntime>(
     runtime: R,
     audio: AudioInput,
     video: VideoInput,
+    loopback: Option<crate::qualification_network::LoopbackInterfaces>,
 ) -> Result<rtc::Session<R>, rtc::PeerError> {
     // A forwarded H264 lane can change SPS/PPS under the same SSRC. Do not
     // release an IDR ahead of reordered parameter sets using the previous lane.
@@ -548,11 +549,9 @@ pub(crate) fn session<R: rtc::SessionRuntime>(
     {
         builder = builder.event_log_factory(crate::native_packet_diagnostics::Factory::new());
     }
-    #[cfg(feature = "transport-conformance")]
-    {
-        builder = builder.network_manager_factory(&rtc::NetworkManagerFactory::from_provider(
-            crate::qualification_network::LoopbackInterfaces,
-        ));
+    if let Some(interfaces) = loopback {
+        builder =
+            builder.network_manager_factory(&rtc::NetworkManagerFactory::from_provider(interfaces));
     }
     builder.video_decoder_factory(&decoder).build()
 }

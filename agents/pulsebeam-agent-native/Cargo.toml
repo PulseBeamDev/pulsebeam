@@ -17,9 +17,6 @@ crate-type = ["cdylib", "rlib", "staticlib"]
 [features]
 bindgen = ["uniffi/cargo-metadata", "uniffi/cli"]
 sim = ["agent_core/sim"]
-# Private owner qualification variant, never enabled by packaging targets.
-transport-conformance = ["dep:pulsebeam-agent-lite", "dep:pulsebeam-proto", "dep:pulsebeam-rtc", "dep:pulsebeam-runtime", "dep:pulsebeam-udp"]
-
 [dependencies]
 agent_core = { package = "pulsebeam-agent-core", version = "0.1.0", path = "../pulsebeam-agent-core" }
 http = "1.4.1"
@@ -30,16 +27,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uniffi = { version = "=0.31.0", default-features = false, features = ["tokio"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-pulsebeam-agent-lite = { path = "../pulsebeam-agent-lite", optional = true }
-pulsebeam-proto = { workspace = true, features = ["json"], optional = true }
-pulsebeam-rtc = { path = "../../crates/pulsebeam-rtc", optional = true }
-pulsebeam-runtime = { path = "../../crates/pulsebeam-runtime", optional = true }
-pulsebeam-udp = { path = "../../crates/pulsebeam-udp", optional = true }
-
-[dev-dependencies]
-serde_json = "1"
 
 [lints]
 workspace = true

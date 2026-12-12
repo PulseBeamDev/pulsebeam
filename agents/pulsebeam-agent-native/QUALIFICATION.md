@@ -104,12 +104,10 @@ to select affected checks and reuse unchanged evidence.
 | Web artifact/type/runtime contracts | `//agents/pulsebeam-agent-web:node_runtime_tests`, `:uniffi_types`, `:public_contract` |
 | Irreducible browser glue against the local SFU | `//agents/pulsebeam-agent-web:browser` |
 
-The dual-stack owner uses a test-only native library variant with explicit
-IPv4/IPv6 loopback enumeration through the existing network-manager provider.
-It retains threaded execution, stock OS packet sockets, ICE/DTLS/SCTP and the
-production SFU. Only that variant removes the loopback adapter ignore mask and
-enables IPv6 gathering; shipping constructors, configuration and packaging are
-unchanged. Its claim is real loopback connectivity with supplied interfaces,
+The dual-stack owner uses `Host::with_loopback_interfaces()` on the same Native
+library as the CLI. This restricts ICE gathering to real IPv4 and IPv6 loopback
+interfaces. It retains threaded execution, stock OS packet sockets, ICE/DTLS/SCTP
+and the production SFU. Its claim is real loopback connectivity with supplied interfaces,
 not default deployed discovery, routed/global IPv6, media quality or ordered
 topic recovery. The stock production-native witness remains a separate boundary.
 The [Linux test-host prerequisites](../../crates/pulsebeam/docs/linux-only.md#ci)

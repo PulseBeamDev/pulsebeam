@@ -147,7 +147,7 @@ rust_binary(
     edition = "2024",
     testonly = True,
     deps = [
-        "//agents/pulsebeam-agent-native:pulsebeam-agent-native-transport",
+        "//agents/pulsebeam-agent-native",
         "//crates/pulsebeam-auth",
         "@crates//:anyhow",
         "@crates//:reqwest",

@@ -787,7 +787,8 @@ async fn spawn_peers(
                 port,
                 witness,
                 answer,
-            })),
+            }))
+            .with_loopback_interfaces(),
         )
         .await?;
         agents.push(agent);

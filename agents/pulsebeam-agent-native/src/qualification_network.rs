@@ -1,7 +1,8 @@
-//! Explicit real loopback enumeration for the owner qualification executable only.
+//! Real loopback enumeration for hosts restricted to local ICE candidates.
 use pulsebeam_webrtc_sys as rtc;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+#[derive(Clone, Copy)]
 pub(crate) struct LoopbackInterfaces;
 
 struct Manager {
