@@ -21,6 +21,7 @@ use pulsebeam_agent_lite::{
             self, DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate,
             TemplateDependencyStructure,
         },
+        units,
     },
     resource_control::{CatalogDisclosure, ResourceControl, SuccessorProof},
 };
@@ -131,6 +132,62 @@ impl Ordered {
 
     pub fn poll(&mut self, at: Instant) -> Result<Option<Released>, jitter::ClockWentBackwards> {
         self.0.poll(at)
+    }
+}
+
+/// Drain on packet input and on the ordering deadline. A gap is a decoder
+/// discontinuity; do not let later packets complete the interrupted picture.
+pub struct Encoded {
+    pub ordered: Ordered,
+    scope: MediaScope,
+    decoder: units::Depacketizer<MediaScope>,
+}
+
+impl Encoded {
+    pub fn new(scope: MediaScope, codec: units::Codec) -> Self {
+        Self {
+            ordered: Ordered::new(scope),
+            scope,
+            decoder: units::Depacketizer::new(scope, codec),
+        }
+    }
+
+    pub fn poll(&mut self, at: Instant) -> Result<Option<units::Event<MediaScope>>, &'static str> {
+        while let Some(released) = self.ordered.poll(at).map_err(|_| "clock regressed")? {
+            let result = match released {
+                Released::Gap { sequence, reason } => self
+                    .decoder
+                    .gap(self.scope, sequence, reason)
+                    .map(|gap| Some(units::Event::Discontinuity(gap))),
+                Released::Packet {
+                    input,
+                    sequence,
+                    timestamp,
+                } => {
+                    let packet = &input.packet;
+                    self.decoder.push(
+                        input.source,
+                        units::OrderedPacket {
+                            sequence,
+                            timestamp: input.timestamp,
+                            rtp_time: timestamp,
+                            arrived_at: input.arrived_at,
+                            marker: packet.header.marker,
+                            payload: &packet.payload,
+                            descriptor: packet
+                                .extensions
+                                .iter()
+                                .find(|ext| ext.uri.as_ref() == descriptor::WEBRTC_URI)
+                                .map(|ext| ext.value.as_ref()),
+                        },
+                    )
+                }
+            };
+            if let Some(event) = result.map_err(|_| "packet outside the current ordered stream")? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
     }
 }
 

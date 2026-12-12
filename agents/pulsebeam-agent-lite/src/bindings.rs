@@ -753,12 +753,33 @@ impl Bindings {
                 (report.mid.as_ref() == live.rtp.mid)
                     .then_some(Feedback::Receiver(live.scope, report))
             }
+            // Before the first write RTC has no committed output scope. The primary
+            // is reserved for this generation even after its installation retires.
+            Event::KeyframeRequested { ssrc } => {
+                let live = self.live(*self.by_primary.get(ssrc)?)?;
+                (live.preparation.direction() == Direction::ClientToEdge)
+                    .then_some(Feedback::Refresh(live.scope))
+            }
             Event::ScopedKeyframeRequested { scope } if self.authorizes(*scope) => {
                 Some(Feedback::Refresh(*scope))
             }
             Event::BandwidthEstimate(rate) => Some(Feedback::Budget(*rate)),
             _ => None,
         }
+    }
+
+    /// Request a fresh picture on this exact live receive installation.
+    /// The RTC leg checks negotiated PLI support for the primary encoding.
+    pub fn request_refresh(&mut self, scope: MediaScope) -> Result<(), WriteError> {
+        let primary = resource_id(scope)
+            .and_then(|id| self.live(id))
+            .filter(|live| {
+                live.scope == scope && live.preparation.direction() == Direction::EdgeToClient
+            })
+            .ok_or(WriteError::InvalidState)?
+            .instance
+            .primary;
+        self.session.rtc.request_keyframe(primary)
     }
 
     /// A stale view returns the caller's packet, even across resource or SSRC reuse.

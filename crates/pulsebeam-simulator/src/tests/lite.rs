@@ -14,6 +14,33 @@ use pulsebeam_agent_lite::{
 };
 use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 
+mod video;
+pub(super) use video::{h264_exchange, video_samples};
+
+fn native(
+    address: SocketAddr,
+    rtc_host: std::net::IpAddr,
+    rtc_token: &str,
+) -> Result<std::sync::Arc<pulsebeam_agent_native::ffi::Agent>> {
+    use super::common::{client::create_http_client, native::NativeHost};
+    use pulsebeam_agent_native::{Agent as RuntimeAgent, AudioInput, Config, Host, VideoInput};
+    let host = NativeHost::bind(rtc_host)?;
+    let mut config = Config::new(AgentConfig {
+        endpoint: format!("http://{address}"),
+        token: rtc_token.into(),
+        retry: Default::default(),
+        log_level: Default::default(),
+    });
+    config.media.audio_input = AudioInput::EncodedOpus { channels: 2 };
+    config.media.video_input = VideoInput::EncodedH264;
+    let (runtime, actor) =
+        RuntimeAgent::managed_with_services(config, Host::new(create_http_client()), move || {
+            host.runtime()
+        })?;
+    tokio::task::spawn_local(actor);
+    Ok(pulsebeam_agent_native::ffi::Agent::from_runtime(runtime))
+}
+
 struct Placement;
 
 impl Signaling for Placement {
@@ -183,28 +210,11 @@ pub(super) async fn mixed_opus_exchange(
     rtc_token: &str,
     contention: bool,
 ) -> Result<()> {
-    use super::common::{client::create_http_client, native::NativeHost};
     use pulsebeam_agent_core::{DataEvent, ffi::PublicationExecution};
-    use pulsebeam_agent_native::{
-        Agent as RuntimeAgent, AudioInput, Config, Host, InputFrame, MediaStreamUpdate,
-        OutputFrame, ReceiveMode, ffi::Agent,
-    };
+    use pulsebeam_agent_native::{InputFrame, MediaStreamUpdate, OutputFrame, ReceiveMode};
 
     let (mut client, mut intent, voice, publication) = voice(address, token, contention).await?;
-    let host = NativeHost::bind(rtc_host)?;
-    let mut config = Config::new(AgentConfig {
-        endpoint: format!("http://{address}"),
-        token: rtc_token.into(),
-        retry: Default::default(),
-        log_level: Default::default(),
-    });
-    config.media.audio_input = AudioInput::EncodedOpus { channels: 2 };
-    let (runtime, actor) =
-        RuntimeAgent::managed_with_services(config, Host::new(create_http_client()), move || {
-            host.runtime()
-        })?;
-    tokio::task::spawn_local(actor);
-    let rtc = Agent::from_runtime(runtime);
+    let rtc = native(address, rtc_host, rtc_token)?;
     let subscriber = rtc
         .room("stage".into())?
         .participant("alice".into())?

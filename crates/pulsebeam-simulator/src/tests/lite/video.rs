@@ -1,0 +1,373 @@
+use super::*;
+use pulsebeam_agent_core::{
+    VideoSubscription,
+    ffi::{PublicationExecution, VideoObservation},
+};
+use pulsebeam_agent_lite::media::{H264, PacketBudget, units};
+use pulsebeam_agent_native::{H264Frame, InputFrame, MediaStreamUpdate, OutputFrame, ReceiveMode};
+use pulsebeam_rtc_simulation::NativeH264AccessUnit;
+
+pub(in crate::tests) fn video_samples() -> Result<(NativeH264AccessUnit, NativeH264AccessUnit)> {
+    let mut units = {
+        use pulsebeam_rtc_simulation::{
+            NativeH264FixtureEncoding, SimulationWorld, stock_h264_fixture_for_encoding,
+        };
+        stock_h264_fixture_for_encoding(
+            &SimulationWorld::acquire(),
+            NativeH264FixtureEncoding {
+                width: 1280,
+                height: 720,
+                bitrate_kbps: 1_000,
+            },
+            1,
+            3,
+        )
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?
+        .into_iter()
+    };
+    let unit = units
+        .find(|unit| unit.keyframe)
+        .context("stock H.264 keyframe")?;
+    let delta = units
+        .find(|unit| !unit.keyframe)
+        .context("stock H.264 delta frame")?;
+    Ok((unit, delta))
+}
+
+fn watch(participant: &str, name: &str) -> VideoSubscription {
+    VideoSubscription {
+        slot: 0,
+        publication_id: String::new(),
+        selector: Some(TrackSelector {
+            room: "stage".into(),
+            participant_id: participant.into(),
+            track_id: name.into(),
+        }),
+        decode_target: None,
+        height: 720,
+        min_height: 0,
+        min_fps: 0,
+        priority: 1,
+    }
+}
+
+async fn picture(
+    client: &mut Client,
+    reader: &mut packet_client::Encoded,
+) -> Result<units::Unit<MediaScope>> {
+    loop {
+        if let Some(event) = reader
+            .poll(Instant::now().into_std())
+            .map_err(anyhow::Error::msg)?
+        {
+            let units::Event::Unit(unit) = event else {
+                anyhow::bail!("gap in local H.264 picture");
+            };
+            ensure!(client.bindings()?.authorizes(unit.source));
+            return Ok(unit);
+        }
+        let event = if let Some(deadline) = reader.ordered.deadline() {
+            let Ok(event) = timeout_at(deadline.into(), next(client)).await else {
+                continue;
+            };
+            event?
+        } else {
+            next(client).await?
+        };
+        if let Some(primary) = client.bindings()?.primary(&event) {
+            ensure!(matches!(
+                reader.ordered.push(Instant::now().into(), &primary),
+                jitter::Push::Queued
+            ));
+        }
+    }
+}
+
+async fn send_picture(
+    client: &mut Client,
+    scope: MediaScope,
+    sample: &NativeH264AccessUnit,
+) -> Result<()> {
+    let limit = client
+        .bindings_mut()?
+        .sender(scope)
+        .payload_budget(&[])
+        .context("H.264 packet budget")?;
+    // Leave room for the receiving WebRTC leg's additional extensions and RTX.
+    let budget = PacketBudget::new(limit.min(1024)).context("WebRTC packet budget")?;
+    let packets = H264::new(budget)
+        .context("H.264 budget")?
+        .packetize(0, sample.rtp_timestamp, sample.data.clone())
+        .map_err(|error| anyhow::anyhow!("H.264 packetization: {error:?}"))?;
+    for part in packets {
+        let mut packet = RtpPayload {
+            timestamp: part.timestamp,
+            marker: part.marker,
+            payload: part.payload.into(),
+            extensions: Vec::new(),
+        };
+        while let Err(rejected) = client
+            .bindings_mut()?
+            .sender(scope)
+            .submit(Instant::now().into(), packet)
+        {
+            ensure!(
+                rejected.reason == WriteError::WouldBlock,
+                "H.264 send: {:?}",
+                rejected.reason
+            );
+            packet = rejected.packet;
+            if let Ok(result) = timeout(Duration::from_millis(1), drive(client)).await {
+                result?;
+            }
+        }
+    }
+    drive(client).await
+}
+
+pub(in crate::tests) async fn h264_exchange(
+    address: SocketAddr,
+    rtc_host: std::net::IpAddr,
+    token: &str,
+    rtc_token: &str,
+    sibling_token: Option<&str>,
+) -> Result<()> {
+    let (unit, delta) = video_samples()?;
+    let mut intent = DesiredState {
+        revision: 2,
+        connected: true,
+        publications: vec![PublicationIntent {
+            slot: "camera".into(),
+            track_id: "camera".into(),
+            kind: MediaKind::Video,
+            active: true,
+        }],
+        ..Default::default()
+    };
+    let mut client = join(address, token, intent.clone()).await?;
+    let (camera, publication, _) = installed(
+        &mut client,
+        &LiteResource::MediaPublication(MediaSlot::LocalVideo("camera".into())),
+    )
+    .await?;
+    let mut sibling = if let Some(token) = sibling_token {
+        let mut rx = join(
+            address,
+            token,
+            DesiredState {
+                revision: 2,
+                connected: true,
+                video: vec![watch("alice", "camera")],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let (sink, id, _) = installed(&mut rx, &LiteResource::VideoSubscription(0)).await?;
+        ensure!(id == publication);
+        Some((rx, packet_client::Encoded::new(sink, units::Codec::H264)))
+    } else {
+        None
+    };
+    let rtc = native(address, rtc_host, rtc_token)?;
+    let subscriber = rtc
+        .room("stage".into())?
+        .participant("alice".into())?
+        .video("camera".into())?
+        .subscribe(Some(VideoObservation {
+            visible: true,
+            height: 720,
+            min_height: 0,
+            min_fps: 0,
+            priority: 1,
+        }))?;
+    let updates = subscriber.updates()?;
+    let source = rtc.create_video_input(Default::default()).await?;
+    let reverse = rtc.video("return".into())?.publish(Default::default())?;
+    let _pipe = source.pipe_to(&reverse)?;
+    let demand = reverse.updates()?;
+    let feedback = source.feedback();
+    rtc.join("stage".into())?;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let state = updates
+                .next()
+                .await?
+                .context("WebRTC video subscription updates")?;
+            ensure!(
+                state.error.is_none() && state.execution_error.is_none(),
+                "WebRTC video subscription: {state:?}"
+            );
+            if state.execution == PublicationExecution::Installed {
+                ensure!(state.source_track_id.as_deref() == Some(publication.as_str()));
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("WebRTC H.264 did not install: {:?}", subscriber.state()))??;
+    let encoded = subscriber.observe(ReceiveMode::Encoded).await?;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let event = next(&mut client).await?;
+            if matches!(client.bindings()?.feedback(&event), Some(Feedback::Refresh(scope)) if scope == camera) {
+                return anyhow::Ok(());
+            }
+        }
+    }).await.context("Lite publisher did not receive keyframe request")??;
+    ensure!(
+        unit.data.len() > usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES),
+        "fixture must require multiple datagrams"
+    );
+    let (mut timestamp_offset, mut sibling_offset) = (None, None);
+    for sample in [&unit, &delta] {
+        let receive = async {
+            loop {
+                match encoded.next().await {
+                    MediaStreamUpdate::Track { .. } => {}
+                    MediaStreamUpdate::Frame { frame } => {
+                        let OutputFrame::H264 {
+                            keyframe,
+                            payload,
+                            timestamp,
+                        } = frame.frame
+                        else {
+                            anyhow::bail!("expected H.264 from WebRTC observer");
+                        };
+                        ensure!(
+                            keyframe == sample.keyframe && payload == sample.data,
+                            "unexpected WebRTC encoded video access unit"
+                        );
+                        return Ok(timestamp);
+                    }
+                    update => anyhow::bail!("unexpected WebRTC H.264 observation: {update:?}"),
+                }
+            }
+        };
+        let receive_sibling = async {
+            if let Some((rx, reader)) = &mut sibling {
+                let frame = picture(rx, reader).await?;
+                ensure!(frame.data == sample.data, "Lite H.264 access unit changed");
+                let stamp = frame.rtp_time.context("Lite H.264 timestamp")?;
+                let offset =
+                    u32::try_from(stamp & u64::from(u32::MAX))?.wrapping_sub(sample.rtp_timestamp);
+                ensure!(*sibling_offset.get_or_insert(offset) == offset);
+            }
+            anyhow::Ok(())
+        };
+        let timestamp = pulsebeam_runtime::select! {
+            result = timeout(Duration::from_secs(2), async { tokio::try_join!(receive, receive_sibling) }) => {
+                result.context("H.264 receivers did not observe the published unit")??.0
+            },
+            result = send_picture(&mut client, camera, sample) => return result,
+        };
+        let offset = timestamp.wrapping_sub(sample.rtp_timestamp);
+        ensure!(
+            *timestamp_offset.get_or_insert(offset) == offset,
+            "WebRTC H.264 timestamp delta changed"
+        );
+    }
+    let placement = if sibling.is_some() {
+        "direct_match_same_owner"
+    } else {
+        "direct_match_split_owners"
+    };
+    ensure!(
+        pulsebeam::sim_metrics::routing_counter(placement) > 0,
+        "expected {placement}"
+    );
+    if let Some((mut rx, _)) = sibling {
+        rx.leave(&Placement).await?;
+    }
+
+    reverse.ready().await?;
+    let reverse_id = reverse
+        .state()
+        .admission
+        .publication_id
+        .context("WebRTC video publication ID")?;
+    intent.video.push(watch("bob", "return"));
+    replace(&mut client, &mut intent).await?;
+    let (sink, id, _) = installed(&mut client, &LiteResource::VideoSubscription(0)).await?;
+    ensure!(id == reverse_id);
+    while !reverse.state().forwarding_requested {
+        demand
+            .next()
+            .await?
+            .context("WebRTC video publication demand")?;
+    }
+    source
+        .submit(InputFrame::H264 {
+            frame: H264Frame {
+                timestamp_us: 0,
+                width: unit.width.try_into()?,
+                height: unit.height.try_into()?,
+                keyframe: true,
+                temporal_index: None,
+                base_layer_sync: false,
+                payload: unit.data.clone(),
+            },
+        })
+        .await?;
+    let mut reader = packet_client::Encoded::new(sink, units::Codec::H264);
+    let frame = timeout(Duration::from_secs(2), picture(&mut client, &mut reader))
+        .await
+        .context("Lite did not receive WebRTC H.264")??;
+    ensure!(frame.source == sink && frame.data == unit.data);
+    if let Ok(result) = timeout(Duration::from_millis(600), drive(&mut client)).await {
+        result?;
+    }
+    client.bindings_mut()?.request_refresh(sink)?;
+    let wait_feedback = async {
+        // The encoded producer reports a keyframe request when libwebrtc
+        // rejects a delta capture in response to the PLI.
+        pulsebeam_runtime::time::sleep(Duration::from_millis(100)).await;
+        source
+            .submit(InputFrame::H264 {
+                frame: H264Frame {
+                    timestamp_us: source.capture_time_us().await?.max(1),
+                    width: delta.width.try_into()?,
+                    height: delta.height.try_into()?,
+                    keyframe: false,
+                    temporal_index: None,
+                    base_layer_sync: false,
+                    payload: delta.data,
+                },
+            })
+            .await?;
+        use pulsebeam_agent_native::ffi::FeedbackUpdate;
+        loop {
+            match feedback.next().await {
+                FeedbackUpdate::Feedback { feedback } if feedback.keyframe_requested => {
+                    return Ok(());
+                }
+                FeedbackUpdate::Feedback { .. } => {}
+                update => anyhow::bail!("unexpected WebRTC H.264 feedback: {update:?}"),
+            }
+        }
+    };
+    pulsebeam_runtime::select! {
+        result = timeout(Duration::from_secs(2), wait_feedback) => result.context("WebRTC publisher did not receive Lite PLI")??,
+        result = drive(&mut client) => return result,
+    }
+    intent.video.clear();
+    intent.publications.clear();
+    replace(&mut client, &mut intent).await?;
+    timeout(Duration::from_secs(2), async {
+        while client.bindings()?.authorizes(sink) || client.bindings()?.authorizes(camera) {
+            next(&mut client).await?;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("Lite video bindings did not retire")??;
+    ensure!(client.bindings_mut()?.request_refresh(sink) == Err(WriteError::InvalidState));
+    ensure!(
+        client
+            .bindings_mut()?
+            .sender(camera)
+            .payload_budget(&[])
+            .is_none()
+    );
+    rtc.close().await?;
+    client.leave(&Placement).await
+}

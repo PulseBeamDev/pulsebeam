@@ -222,7 +222,7 @@ struct Received {
     voice: bool,
     camera: bool,
     bytes: bool,
-    video: Option<(packet_client::Ordered, units::Depacketizer<MediaScope>)>,
+    video: Option<packet_client::Encoded>,
     messages: Option<message::Receiver>,
 }
 
@@ -245,13 +245,10 @@ impl Received {
         match live.preparation.target() {
             LiteResource::AudioSubscription(_) => self.voice |= !packet.payload.is_empty(),
             LiteResource::VideoSubscription(0) if !self.camera => {
-                let (order, _) = self.video.get_or_insert_with(|| {
-                    (
-                        packet_client::Ordered::new(primary.scope),
-                        units::Depacketizer::new(primary.scope, units::Codec::H264),
-                    )
+                let video = self.video.get_or_insert_with(|| {
+                    packet_client::Encoded::new(primary.scope, units::Codec::H264)
                 });
-                if !matches!(order.push(at, &primary), jitter::Push::Queued) {
+                if !matches!(video.ordered.push(at, &primary), jitter::Push::Queued) {
                     return Err("browser H.264 packet refused by reorder window".into());
                 }
             }
@@ -278,32 +275,12 @@ impl Received {
     }
 
     fn release(&mut self, now: std::time::Instant, elapsed: Duration) -> TestResult<()> {
-        if let Some((order, decoder)) = &mut self.video {
-            while let Some(released) = order.poll(now).map_err(|_| "video clock regressed")? {
-                let jitter::Output::Packet {
-                    input, timestamp, ..
-                } = released
-                else {
+        if let Some(video) = &mut self.video {
+            while let Some(event) = video.poll(now)? {
+                let units::Event::Unit(unit) = event else {
                     return Err("gap in browser keyframe".into());
                 };
-                let event = decoder
-                    .push(
-                        input.source,
-                        units::OrderedPacket {
-                            sequence: input.sequence,
-                            timestamp: input.timestamp,
-                            rtp_time: timestamp,
-                            arrived_at: input.arrived_at,
-                            marker: input.packet.header.marker,
-                            payload: &input.packet.payload,
-                            descriptor: None,
-                        },
-                    )
-                    .map_err(|err| format!("browser video: {err:?}"))?;
-                if let Some(units::Event::Unit(unit)) = event
-                    && unit.access == units::Access::IndependentVideo
-                    && !unit.data.is_empty()
-                {
+                if unit.access == units::Access::IndependentVideo && !unit.data.is_empty() {
                     self.camera = true;
                     break;
                 }

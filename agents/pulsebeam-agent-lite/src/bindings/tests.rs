@@ -293,6 +293,10 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     assert_eq!(scope, live.scope);
     assert!(bindings.authorizes(scope));
     assert!(bindings.sender(scope).payload_budget(&[]).is_some());
+    assert_eq!(
+        bindings.request_refresh(scope),
+        Err(WriteError::InvalidState)
+    );
     assert!(matches!(
         bindings.apply(BindingChange::Retire {
             generation: GEN - 1,

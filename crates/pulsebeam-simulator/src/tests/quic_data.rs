@@ -367,6 +367,11 @@ fn latest_delivers_on_the_negotiated_binding() {
 }
 
 #[test]
+fn quic_descriptor_h264_preserves_selection_and_order() {
+    run_media_witness(|_| Scenario::DescriptorH264);
+}
+
+#[test]
 fn quic_data_record_dd_preserves_fragment_metadata() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     replay_scenario(host, Scenario::DataRecordDd);
@@ -456,72 +461,35 @@ fn quic_install_witness() -> Result<()> {
 }
 
 #[test]
-#[allow(
-    clippy::expect_used,
-    reason = "mixed simulated Opus exchange must complete"
-)]
 fn lite_opus_exchanges_with_webrtc_encoded_endpoints() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
-        .hosts([host])
-        .expect("valid simulation topology");
-    sim.start(host, async move {
-        witness(Scenario::MixedOpus {
-            host,
-            contention: false,
-        })
-        .await?;
-        Ok(())
-    })
-    .expect("register simulation host");
-    super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
-        .expect("mixed Opus replay");
+    run_media_witness(|host| Scenario::MixedOpus {
+        host,
+        contention: false,
+    });
 }
 
 #[test]
-#[allow(
-    clippy::expect_used,
-    reason = "mixed traffic must complete in deterministic replay"
-)]
 fn lite_mixed_keeps_control_media_and_reliable_data_progressing() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
-        .hosts([host])
-        .expect("valid simulation topology");
-    sim.start(host, async move {
-        witness(Scenario::MixedOpus {
-            host,
-            contention: true,
-        })
-        .await?;
-        Ok(())
-    })
-    .expect("register simulation host");
-    super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
-        .expect("mixed traffic replay");
+    run_media_witness(|host| Scenario::MixedOpus {
+        host,
+        contention: true,
+    });
 }
 
 #[test]
-#[allow(
-    clippy::expect_used,
-    reason = "mixed simulated H.264 exchange must complete"
-)]
-fn quic_media_h264_exchanges_with_webrtc_encoded_endpoints() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
-        .hosts([host])
-        .expect("valid simulation topology");
-    sim.start(host, async move {
-        witness(Scenario::MixedH264 {
-            host,
-            cross_shard: true,
-        })
-        .await?;
-        Ok(())
-    })
-    .expect("register simulation host");
-    super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
-        .expect("mixed H.264 replay");
+fn lite_h264_exchanges_with_webrtc_encoded_endpoints() {
+    run_media_witness(|host| Scenario::MixedH264 {
+        host,
+        cross_shard: true,
+    });
+}
+
+#[test]
+fn lite_h264_same_shard() {
+    run_media_witness(|host| Scenario::MixedH264 {
+        host,
+        cross_shard: false,
+    });
 }
 
 #[allow(clippy::unwrap_used, reason = "simulated node fixture must complete")]
@@ -595,7 +563,7 @@ fn quic_temporal_targets_change_native_decode_cadence_across_shards() {
 fn prove_cross_shard_target_switches(graph: dd_video::Graph) {
     let delivered = || pulsebeam::sim_metrics::routing_counter("fabric_quic_rtp_shard_enqueued");
     let before = delivered();
-    run_video_witness(|host| Scenario::DdVideoTargets {
+    run_media_witness(|host| Scenario::DdVideoTargets {
         host,
         graph,
         cross_shard: true,
@@ -619,35 +587,41 @@ fn quic_key_picture_vp9_targets_decode_complete_pictures() {
 
 #[test]
 fn quic_whole_vp9_preserves_encoded_units() {
-    run_video_witness(|_| Scenario::WholeVp9);
+    run_media_witness(|_| Scenario::WholeVp9);
 }
 
 #[test]
 fn quic_whole_stock_av1_with_dd_decodes() {
-    run_video_witness(|host| Scenario::StockAv1Whole { host });
+    run_media_witness(|host| Scenario::StockAv1Whole { host });
 }
 
 fn prove_target_switches(graph: dd_video::Graph) {
-    run_video_witness(|host| Scenario::DdVideoTargets {
+    run_media_witness(|host| Scenario::DdVideoTargets {
         host,
         graph,
         cross_shard: false,
     });
 }
 
-fn run_video_witness(scenario: impl FnOnce(std::net::IpAddr) -> Scenario) {
+fn run_media_witness(scenario: impl FnOnce(std::net::IpAddr) -> Scenario) {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = crate::tests::common::network(0, Duration::from_secs(100))
+    let scenario = scenario(host);
+    let (stop, timeout) = match scenario {
+        Scenario::MixedH264 { .. } | Scenario::MixedOpus { .. } | Scenario::DescriptorH264 => {
+            (10, 10)
+        }
+        _ => (100, 15),
+    };
+    let mut sim = crate::tests::common::network(0, Duration::from_secs(stop))
         .hosts([host])
         .expect("valid simulation topology");
-    let scenario = scenario(host);
     sim.start(host, async move {
         witness(scenario).await?;
         Ok(())
     })
     .expect("register simulation host");
-    super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(15))
-        .expect("descriptor-aware video delivery");
+    super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(timeout))
+        .expect("media delivery");
 }
 
 #[test]
@@ -761,26 +735,6 @@ fn replay_scenario(host: std::net::IpAddr, scenario: Scenario) {
             .unwrap()
             .unwrap();
     });
-}
-
-#[test]
-#[allow(clippy::expect_used, reason = "same-shard H.264 witness must complete")]
-fn quic_media_h264_same_shard() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
-        .hosts([host])
-        .expect("valid simulation topology");
-    sim.start(host, async move {
-        witness(Scenario::MixedH264 {
-            host,
-            cross_shard: false,
-        })
-        .await?;
-        Ok(())
-    })
-    .expect("register simulation host");
-    super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
-        .expect("same-shard H.264 replay");
 }
 
 fn quic_data_proposal(delivery: DataV1Delivery) -> Result<Vec<u8>> {
@@ -1920,473 +1874,45 @@ fn pinned_video(publication_id: String) -> pulsebeam_agent_core::VideoSubscripti
     }
 }
 
-async fn mixed_h264_exchange(
+async fn descriptor_source(
     address: SocketAddr,
     edge: SocketAddr,
-    rtc_host: std::net::IpAddr,
-    quic_token: &str,
-    rtc_token: &str,
-    native_receiver_token: Option<&str>,
+    token: &str,
+    viewer: &str,
 ) -> Result<()> {
-    let cross_shard = native_receiver_token.is_none();
-    use super::common::{client::create_http_client, native::NativeHost};
-    use pulsebeam_agent_core::media::units::Event;
-    use pulsebeam_agent_core::{
-        AgentCommand, AgentConfig, DesiredState, MediaKind, PublicationIntent, SelectorStatus,
-        TrackFilter,
-        ffi::{PublicationExecution, VideoObservation},
-    };
-    use pulsebeam_agent_native::{
-        Agent as RuntimeAgent, Config, H264Frame, Host, InputFrame, MediaStreamUpdate, OutputFrame,
-        ReceiveMode, VideoInput, ffi::Agent,
-    };
-    use pulsebeam_agent_quic::executor::timed::{Policy, Receive};
-    let mut quic = sim_quic_agent(address, edge, quic_token)?;
-    let camera = PublicationIntent {
-        slot: "camera".into(),
-        track_id: "camera".into(),
-        kind: MediaKind::Video,
-        active: true,
-    };
-    let mut publications = vec![camera.clone()];
-    if native_receiver_token.is_some() {
-        quic.enable_h264_dependency_descriptors("descriptor-camera")?;
-        publications.push(PublicationIntent {
+    use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
+    let (key, delta) = super::lite::video_samples()?;
+    let mut publisher = sim_quic_agent(address, edge, token)?;
+    publisher.enable_h264_dependency_descriptors("descriptor-camera")?;
+    publisher.command(AgentCommand::ReplaceDesired(DesiredState {
+        revision: 1,
+        publications: vec![PublicationIntent {
             slot: "descriptor-camera".into(),
             track_id: "descriptor-camera".into(),
-            ..camera.clone()
-        });
-    }
-    quic.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision: 1,
-        publications,
+            kind: MediaKind::Video,
+            active: true,
+        }],
         ..Default::default()
     }))?;
-    let mut diverted = cross_shard.then(|| {
-        pulsebeam_runtime::net::set_wrong_owner_injection_with(edge.ip(), |packet, shards| {
-            transport::routing::destination(packet, usize::from(shards))
-        })
-    });
-    quic.command(AgentCommand::Join("stage".into()))?;
-    let publication = loop {
-        ensure!(
-            quic.snapshot().terminal_failure.is_none(),
-            "QUIC video publication: {:?}",
-            quic.snapshot().terminal_failure
-        );
-        if let Some(id) = quic.h264_publication_id("camera") {
-            break id.to_owned();
-        }
-        quic.turn()
+    publisher.command(AgentCommand::Join("stage".into()))?;
+    while publisher
+        .rtp_publication(MediaKind::Video, "descriptor-camera")
+        .is_none()
+    {
+        publisher
+            .turn()
             .await
-            .map_err(|error| anyhow::anyhow!("QUIC video publication: {error:?}"))?;
-    };
-    if let Some(receipt) = &mut diverted {
-        receipt
-            .try_recv()
-            .context("QUIC wrong-ingress injection did not run")?;
-        ensure!(
-            pulsebeam::sim_metrics::routing_counter("quic_wrong_ingress_received") > 0,
-            "the QUIC owner did not receive forwarded ingress"
-        );
+            .map_err(|error| anyhow::anyhow!("DD publication: {error:?}"))?;
     }
-    let mut native_receiver = if let Some(token) = native_receiver_token {
-        let mut receiver = sim_quic_agent(address, edge, token)?;
-        receiver.command(AgentCommand::ReplaceDesired(DesiredState {
-            revision: 1,
-            video: vec![pinned_video(publication.clone())],
-            rtp_sources: vec![stage_h264_source(&publication)],
-            ..Default::default()
-        }))?;
-        receiver.command(AgentCommand::Join("stage".into()))?;
-        pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-            while !receiver.h264_receiver_ready(&publication) {
-                receiver
-                    .turn()
-                    .await
-                    .map_err(|error| anyhow::anyhow!("native H.264 receiver: {error:?}"))?;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("native H.264 receiver did not install")??;
-        Some(receiver)
-    } else {
-        None
-    };
-    let mut units = {
-        use pulsebeam_rtc_simulation::{
-            NativeH264FixtureEncoding, SimulationWorld, stock_h264_fixture_for_encoding,
-        };
-        stock_h264_fixture_for_encoding(
-            &SimulationWorld::acquire(),
-            NativeH264FixtureEncoding {
-                width: 1280,
-                height: 720,
-                bitrate_kbps: 1_000,
-            },
-            1,
-            3,
-        )
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?
-        .into_iter()
-    };
-    let host = NativeHost::bind(rtc_host)?;
-    let unit = units
-        .find(|unit| unit.keyframe)
-        .context("stock H.264 keyframe")?;
-    let delta = units
-        .find(|unit| !unit.keyframe)
-        .context("stock H.264 delta frame")?;
-    let mut config = Config::new(AgentConfig {
-        endpoint: format!("http://{address}"),
-        token: rtc_token.into(),
-        retry: Default::default(),
-        log_level: Default::default(),
-    });
-    config.media.video_input = VideoInput::EncodedH264;
-    let (runtime, actor) =
-        RuntimeAgent::managed_with_services(config, Host::new(create_http_client()), move || {
-            host.runtime()
-        })?;
-    tokio::task::spawn_local(actor);
-    let rtc = Agent::from_runtime(runtime);
-    let subscriber = rtc
-        .room("stage".into())?
-        .participant("alice".into())?
-        .video("camera".into())?
-        .subscribe(Some(VideoObservation {
-            visible: true,
-            height: 720,
-            min_height: 0,
-            min_fps: 0,
-            priority: 1,
-        }))?;
-    let updates = subscriber.updates()?;
-    let source = rtc.create_video_input(Default::default()).await?;
-    let reverse = rtc.video("return".into())?.publish(Default::default())?;
-    let _pipe = source.pipe_to(&reverse)?;
-    let demand = reverse.updates()?;
-    let feedback = source.feedback();
-    rtc.join("stage".into())?;
-    loop {
-        let state = updates
-            .next()
-            .await?
-            .context("WebRTC video subscription updates")?;
-        ensure!(
-            state.error.is_none() && state.execution_error.is_none(),
-            "WebRTC video subscription: {state:?}"
-        );
-        if state.execution == PublicationExecution::Installed {
-            ensure!(state.source_track_id.as_deref() == Some(publication.as_str()));
-            break;
-        }
-    }
-    let encoded = subscriber.observe(ReceiveMode::Encoded).await?;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        while !quic.take_h264_keyframe_request("camera") {
-            quic.turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("QUIC video refresh: {error:?}"))?;
-        }
-        anyhow::Ok(())
-    })
+    let mut receiver = sim_quic_agent(address, edge, viewer)?;
+    receiver.command(AgentCommand::Join("stage".into()))?;
+    descriptor_h264_exchange(
+        &mut publisher,
+        receiver.with_raw_rtp(),
+        edge.ip(),
+        [&key.data, &delta.data],
+    )
     .await
-    .context("QUIC publisher did not receive receiver keyframe request")??;
-    ensure!(
-        unit.data.len() > usize::from(transport::UDP_PAYLOAD_BYTES),
-        "fixture must require multiple QUIC datagrams"
-    );
-    let (mut timestamp_offset, mut native_timestamp_offset) = (None, None);
-    for sample in [&unit, &delta] {
-        quic.send_h264("camera", sample.rtp_timestamp, sample.data.clone())
-            .map_err(|error| anyhow::anyhow!("QUIC video send: {error:?}"))?;
-        ensure!(
-            quic.send_h264("camera", sample.rtp_timestamp, Vec::new())
-                == Err(pulsebeam_agent_quic::executor::host::H264SendError::Busy)
-        );
-        let receive = async {
-            loop {
-                match encoded.next().await {
-                    MediaStreamUpdate::Track { .. } => {}
-                    MediaStreamUpdate::Frame { frame } => {
-                        let OutputFrame::H264 {
-                            keyframe,
-                            payload,
-                            timestamp,
-                        } = frame.frame
-                        else {
-                            anyhow::bail!("expected H.264 from WebRTC observer");
-                        };
-                        ensure!(
-                            keyframe == sample.keyframe && payload == sample.data,
-                            "unexpected WebRTC encoded video access unit"
-                        );
-                        return Ok(timestamp);
-                    }
-                    update => anyhow::bail!("unexpected WebRTC H.264 observation: {update:?}"),
-                }
-            }
-        };
-        let receive_native = async {
-            let Some(receiver) = &mut native_receiver else {
-                return Ok(());
-            };
-            loop {
-                if let Some(frame) = receiver.next_h264() {
-                    ensure!(
-                        frame.publication_id == publication && frame.access_unit == sample.data,
-                        "native H.264 receiver did not preserve the access unit"
-                    );
-                    let offset = frame.timestamp.wrapping_sub(sample.rtp_timestamp);
-                    ensure!(
-                        *native_timestamp_offset.get_or_insert(offset) == offset,
-                        "native H.264 timestamp delta changed"
-                    );
-                    return Ok(());
-                }
-                receiver
-                    .turn()
-                    .await
-                    .map_err(|error| anyhow::anyhow!("native H.264 receiver: {error:?}"))?;
-            }
-        };
-        let receive_both = async {
-            let (timestamp, ()) = tokio::try_join!(receive, receive_native)?;
-            anyhow::Ok(timestamp)
-        };
-        let timestamp = pulsebeam_runtime::select! {
-            result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), receive_both) => result.context("H.264 receivers did not both observe the published unit")??,
-            error = async { loop { if let Err(error) = quic.turn().await { break error; } } } => anyhow::bail!("QUIC video drive: {error:?}"),
-        };
-        let offset = timestamp.wrapping_sub(sample.rtp_timestamp);
-        ensure!(
-            *timestamp_offset.get_or_insert(offset) == offset,
-            "H.264 RTP timestamp delta changed"
-        );
-    }
-    ensure!(
-        pulsebeam::sim_metrics::routing_counter(if cross_shard {
-            "fabric_rtp_h264_shard_enqueued"
-        } else {
-            "fabric_rtp_h264_local_enqueued"
-        }) > 0,
-        "mixed H.264 must use the configured ownership path"
-    );
-    if let Some(receiver) = native_receiver.take() {
-        descriptor_h264_exchange(
-            &mut quic,
-            receiver.with_raw_rtp(),
-            edge.ip(),
-            [&unit.data, &delta.data],
-        )
-        .await?;
-    }
-    reverse.ready().await?;
-    let reverse_id = reverse
-        .state()
-        .admission
-        .publication_id
-        .context("WebRTC video publication ID")?;
-    let selector_error = |error| anyhow::anyhow!("QUIC media selector: {error:?}");
-    let selector = quic
-        .open_media_selector(
-            "stage".into(),
-            MediaKind::Video,
-            TrackFilter {
-                participant_id: Some("bob".into()),
-                track_id: Some("return".into()),
-            },
-        )
-        .map_err(selector_error)?;
-    let sibling = quic
-        .open_media_selector(
-            "stage".into(),
-            MediaKind::Video,
-            TrackFilter {
-                participant_id: None,
-                track_id: Some("return".into()),
-            },
-        )
-        .map_err(selector_error)?;
-    let (matched, binding) = pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        loop {
-            ensure!(
-                quic.snapshot().terminal_failure.is_none(),
-                "QUIC video subscription: {:?}",
-                quic.snapshot().terminal_failure
-            );
-            let state = quic
-                .media_selector_state(selector)
-                .context("selector closed")?;
-            let sibling_state = quic
-                .media_selector_state(sibling)
-                .context("sibling closed")?;
-            ensure!(
-                state.error.is_none() && sibling_state.error.is_none(),
-                "selector rejected"
-            );
-            if state.status == SelectorStatus::Complete
-                && let [matched] = state.matches.as_slice()
-                && let Some(primary) = quic
-                    .selected_rtp(selector, matched)
-                    .map_err(selector_error)?
-                && let Some(sibling_rtp) = quic
-                    .selected_rtp(sibling, matched)
-                    .map_err(selector_error)?
-            {
-                ensure!(
-                    primary == sibling_rtp,
-                    "overlap allocated a second RTP binding"
-                );
-                ensure!(
-                    matched.room == "stage"
-                        && matched.participant_id == "bob"
-                        && matched.track_id == "return"
-                );
-                ensure!(primary.publication_id == reverse_id && primary.mime_type == "video/h264");
-                ensure!(primary.incarnation != 0);
-                break anyhow::Ok((matched.clone(), primary.binding));
-            }
-            quic.turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("QUIC video subscription: {error:?}"))?;
-        }
-    })
-    .await
-    .context("QUIC video subscription did not install")??;
-    let policy = Policy::Recording {
-        reorder: Duration::from_millis(20),
-    };
-    quic.attach_encoded(binding, policy)
-        .map_err(|error| anyhow::anyhow!("attach timed H.264 reader: {error:?}"))?;
-    ensure!(quic.close_media_selector(selector));
-    ensure!(quic.media_selector_state(selector).is_none());
-    ensure!(
-        quic.selected_rtp(selector, &matched)
-            .map_err(selector_error)?
-            .is_none()
-    );
-    ensure!(
-        quic.selected_rtp(sibling, &matched)
-            .map_err(selector_error)?
-            .is_some_and(|live| live.binding == binding)
-    );
-    while !reverse.state().forwarding_requested {
-        demand
-            .next()
-            .await?
-            .context("WebRTC video publication demand")?;
-    }
-    source
-        .submit(InputFrame::H264 {
-            frame: H264Frame {
-                timestamp_us: 0,
-                width: unit.width.try_into()?,
-                height: unit.height.try_into()?,
-                keyframe: true,
-                temporal_index: None,
-                base_layer_sync: false,
-                payload: unit.data.clone(),
-            },
-        })
-        .await?;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(event) = quic.next_encoded(binding) {
-                let Receive::Media(Event::Unit(frame)) = event else {
-                    anyhow::bail!("unexpected timed H.264 event: {event:?}");
-                };
-                ensure!(
-                    frame.source == binding && frame.data == unit.data,
-                    "timed QUIC reader did not preserve the access unit"
-                );
-                return Ok(());
-            }
-            quic.turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("QUIC video receiver: {error:?}"))?;
-        }
-    })
-    .await
-    .context("QUIC did not receive WebRTC H.264")??;
-    pulsebeam_runtime::time::sleep(Duration::from_millis(600)).await;
-    loop {
-        match quic.request_rtp_keyframe(binding) {
-            Ok(()) => break,
-            Err(DatagramAdmission::Full | DatagramAdmission::ControlTurn) => {}
-            Err(error) => anyhow::bail!("QUIC keyframe request: {error:?}"),
-        }
-        quic.turn()
-            .await
-            .map_err(|error| anyhow::anyhow!("QUIC keyframe request: {error:?}"))?;
-    }
-    let wait_feedback = async {
-        // The encoded producer reports a keyframe request when libwebrtc
-        // rejects a delta capture in response to the PLI.
-        pulsebeam_runtime::time::sleep(Duration::from_millis(100)).await;
-        source
-            .submit(InputFrame::H264 {
-                frame: H264Frame {
-                    timestamp_us: source.capture_time_us().await?.max(1),
-                    width: delta.width.try_into()?,
-                    height: delta.height.try_into()?,
-                    keyframe: false,
-                    temporal_index: None,
-                    base_layer_sync: false,
-                    payload: delta.data,
-                },
-            })
-            .await?;
-        use pulsebeam_agent_native::ffi::FeedbackUpdate;
-        loop {
-            match feedback.next().await {
-                FeedbackUpdate::Feedback { feedback } if feedback.keyframe_requested => {
-                    return Ok(());
-                }
-                FeedbackUpdate::Feedback { .. } => {}
-                update => anyhow::bail!("unexpected WebRTC H.264 feedback: {update:?}"),
-            }
-        }
-    };
-    pulsebeam_runtime::select! {
-        result = pulsebeam_runtime::time::timeout(Duration::from_secs(2), wait_feedback) => result.context("WebRTC publisher did not receive QUIC PLI")??,
-        error = async { loop { if let Err(error) = quic.turn().await { break error; } } } => anyhow::bail!("QUIC keyframe request drive: {error:?}"),
-    }
-    ensure!(quic.detach_encoded(binding));
-    ensure!(quic.next_encoded(binding).is_none());
-    ensure!(quic.close_media_selector(sibling));
-    let revision = quic
-        .snapshot()
-        .desired_revision
-        .checked_add(1)
-        .context("QUIC desired revision exhausted")?;
-    quic.command(AgentCommand::ReplaceDesired(DesiredState {
-        revision,
-        connected: true,
-        ..Default::default()
-    }))?;
-    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-        while quic.h264_receiver_ready(&reverse_id) || quic.h264_publication_id("camera").is_some()
-        {
-            quic.turn()
-                .await
-                .map_err(|error| anyhow::anyhow!("QUIC video retirement: {error:?}"))?;
-        }
-        anyhow::Ok(())
-    })
-    .await
-    .context("QUIC video bindings did not retire")??;
-    ensure!(quic.request_rtp_keyframe(binding) == Err(DatagramAdmission::Unsupported));
-    ensure!(!quic.take_h264_keyframe_request("camera"));
-    ensure!(quic.next_h264().is_none());
-    ensure!(
-        quic.send_h264("camera", unit.rtp_timestamp, unit.data)
-            == Err(pulsebeam_agent_quic::executor::host::H264SendError::NotReady)
-    );
-    rtc.close().await?;
-    Ok(())
 }
 
 pub(super) mod dd_video;
@@ -2841,6 +2367,7 @@ enum Scenario {
         sctp_host: Option<std::net::IpAddr>,
     },
     DataRecordDd,
+    DescriptorH264,
     SpatialVp9 {
         target: u32,
     },
@@ -2963,7 +2490,10 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .workers(shards)
         .room_partition_size(1)
         .round_robin_rooms();
-    let builder = if matches!(scenario, Scenario::Opus | Scenario::MixedOpus { .. }) {
+    let builder = if matches!(
+        scenario,
+        Scenario::Opus | Scenario::MixedOpus { .. } | Scenario::MixedH264 { .. }
+    ) {
         builder
     } else {
         builder.with_native_quic()
@@ -3080,13 +2610,15 @@ async fn witness(scenario: Scenario) -> Result<()> {
             )
             .await;
         }
+        if let Scenario::DescriptorH264 = scenario {
+            return descriptor_source(address,edge,&credential,&subscriber_token).await;
+        }
         if let Scenario::MixedH264 { host, cross_shard } = scenario {
             let native_receiver = (!cross_shard)
                 .then(|| sign("native-viewer", 60))
                 .transpose()?;
-            return mixed_h264_exchange(
+            return super::lite::h264_exchange(
                 address,
-                edge,
                 host,
                 &credential,
                 &subscriber_token,
