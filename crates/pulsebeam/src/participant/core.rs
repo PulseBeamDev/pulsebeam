@@ -1250,7 +1250,7 @@ impl Connection {
             OutputLeg {
                 mid,
                 primary: Some(primary),
-                max_wire_bytes: usize::MAX,
+                max_wire_bytes: usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES),
             },
             hints,
             timeline,

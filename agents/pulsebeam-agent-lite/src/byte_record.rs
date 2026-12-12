@@ -8,23 +8,21 @@ pub use pulsebeam_agent_core::{TopicMode, rtp_data::Step as ReceiveStep};
 use pulsebeam_agent_core::{jitter::ClockWentBackwards, rtp_data};
 use pulsebeam_core::{
     fabric::{MAX_UDP_PAYLOAD_BYTES, MAX_WAN_RTP_BYTES},
-    rtp_wire::{PacketLayout, RTP_HEADER_BYTES},
+    rtp_wire::RTP_HEADER_BYTES,
 };
 use pulsebeam_proto::{
     native_lite::{Direction, ExtensionForm, InvalidProfile, PayloadFormat},
     state::LiteRtpInstance,
 };
 use pulsebeam_rtc::{
-    BoundedRtp, Event, MID_EXTENSION, MediaScope, RtcConnection, RtpBinding, RtpConfigurationError,
-    RtpConfigurationPatch, RtpExtensionForm, RtpWrite, WriteError,
+    BoundedRtp, Event, MediaScope, RtcConnection, RtpBinding, RtpConfigurationError,
+    RtpConfigurationPatch, RtpWrite, WriteError,
 };
 use thiserror::Error;
 
 use crate::NegotiatedProfiles;
 
 const CANONICAL_PAYLOAD_BYTES: usize = MAX_WAN_RTP_BYTES - RTP_HEADER_BYTES;
-const MAX_SRTP_TAG_BYTES: usize = 16;
-const RTX_OSN_BYTES: usize = 2;
 
 /// Host-selected authority and monotonic time origin for a single binding.
 /// Use a fresh scope for each lifetime, even across physical connections.
@@ -80,7 +78,9 @@ impl NegotiatedProfiles {
         let direction = Direction::ClientToEdge;
         let binding = byte_binding(self, direction, profile_id, instance)?;
         let max_udp_bytes = config.max_udp_bytes.min(usize::from(MAX_UDP_PAYLOAD_BYTES));
-        let payload_budget = send_budget(&binding, max_udp_bytes)?;
+        let payload_budget = binding
+            .udp_payload_budget(instance.primary, &[], max_udp_bytes)
+            .ok_or(InstallError::Budget)?;
         let key = BindingKey::new(&binding, lifetime)?;
         let shared = rtp_data::Sender::new(key.stream(payload_budget)?, config.first_sequence);
         key.install(rtc, direction, binding)?;
@@ -130,29 +130,6 @@ fn byte_binding(
         return Err(InvalidProfile);
     }
     Ok(binding)
-}
-
-fn send_budget(binding: &RtpBinding, max_udp_bytes: usize) -> Result<usize, InstallError> {
-    let (mid, len) = binding
-        .extensions
-        .iter()
-        .find(|mapping| mapping.uri == MID_EXTENSION)
-        .map(|mapping| (mapping.id, binding.mid.len()))
-        .ok_or(InvalidProfile)?;
-    // No caller metadata is emitted. Allow the larger RFC 8285 element form:
-    // the typed RTC API selects fixed layout from all installed mappings.
-    let repair = if binding.codec.repair_payload_type.is_some() {
-        RTX_OSN_BYTES
-    } else {
-        0
-    };
-    let overhead = PacketLayout::new(repair, [(mid, len)].into_iter(), RtpExtensionForm::TwoByte)
-        .and_then(|layout| layout.wire_bytes().checked_add(MAX_SRTP_TAG_BYTES))
-        .ok_or(InstallError::Budget)?;
-    max_udp_bytes
-        .checked_sub(overhead)
-        .map(|budget| budget.min(CANONICAL_PAYLOAD_BYTES))
-        .ok_or(InstallError::Budget)
 }
 
 struct BindingKey {

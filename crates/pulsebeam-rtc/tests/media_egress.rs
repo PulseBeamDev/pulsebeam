@@ -331,14 +331,13 @@ fn invalid_stream_and_index_rejections_do_not_consume_primary_work() {
     );
     let mut oversized = packet;
     oversized.payload = vec![0; usize::from(u16::MAX)].into();
-    assert_eq!(
-        fixture
-            .connection
-            .write_rtp(fixture.at(), &mid, oversized)
-            .expect_err("one RTP datagram must fit its transport envelope")
-            .reason,
-        WriteError::InvalidRtp
-    );
+    let retained = oversized.payload.as_ptr();
+    let refusal = fixture
+        .connection
+        .write_rtp(fixture.at(), &mid, oversized)
+        .expect_err("one RTP datagram must fit its transport envelope");
+    assert_eq!(refusal.reason, WriteError::RtpTooLarge);
+    assert_eq!(refusal.packet.payload.as_ptr(), retained);
     fixture
         .write_rtp(rejected.packet)
         .expect("retry original index");

@@ -46,6 +46,16 @@ pub struct BoundedRtp {
     pub replace_queued: bool,
 }
 
+impl BoundedRtp {
+    pub(crate) const PATH: Self = Self {
+        max_wire_bytes: usize::MAX,
+        max_primary_wire_bytes: None,
+        clock: None,
+        scope: None,
+        replace_queued: false,
+    };
+}
+
 /// Adapter-owned incarnation identity, never serialized into RTP or RTCP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MediaScope {

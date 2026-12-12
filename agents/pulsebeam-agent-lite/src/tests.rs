@@ -243,6 +243,13 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
     let binding = profiles
         .binding(Direction::ClientToEdge, 4, &instance)
         .unwrap();
+    let mut short = binding.clone();
+    short.mid = "abc".into();
+    // A three-byte MID consumes exactly one aligned word in one-byte form.
+    assert_eq!(
+        short.udp_payload_budget(instance.primary, &[], 1_232),
+        Some(1_232 - 12 - 4 - 4 - 16 - 2)
+    );
     let lifetime = byte_record::Lifetime {
         scope: pulsebeam_rtc::MediaScope::new(1.try_into().unwrap()),
         clock_origin: at,

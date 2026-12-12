@@ -23,7 +23,7 @@ use pulsebeam_proto::{
     },
 };
 use pulsebeam_rtc::{
-    BoundedRtp, Event, MediaScope, RtcConnection, RtpBinding, RtpConfigurationError,
+    BoundedRtp, Event, MediaScope, RejectedRtp, RtcConnection, RtpBinding, RtpConfigurationError,
     RtpConfigurationPatch, RtpPacket, RtpWrite, UdpRtpControlStream, WriteError,
 };
 use pulsebeam_udp::UdpSocket;
@@ -660,37 +660,41 @@ impl Bindings {
         }
     }
 
-    /// Admit one already-packetized media write; the host supplies its budget
-    /// and retains codec bytes if it wants to retry a refused write.
+    /// Admit one packet against the managed UDP ceiling or a smaller host budget.
+    /// Rejection returns the original packet, including before RTC admission.
     pub fn write_media(
         &mut self,
         resource: u64,
         at: Instant,
         packet: RtpWrite,
         policy: BoundedRtp,
-    ) -> Result<(), WriteError> {
-        let Some(Slot::Installed(installed)) = self.slots.get(&resource) else {
-            return Err(WriteError::InvalidState);
+    ) -> Result<(), RejectedRtp> {
+        let installed = match self.slots.get(&resource) {
+            Some(Slot::Installed(installed))
+                if installed.live.is_some()
+                    && matches!(installed.adapter, Adapter::MediaSender)
+                    && installed.preparation.direction() == Direction::ClientToEdge =>
+            {
+                installed
+            }
+            _ => {
+                return Err(RejectedRtp {
+                    reason: WriteError::InvalidState,
+                    packet,
+                });
+            }
         };
-        if installed.live.is_none()
-            || !matches!(installed.adapter, Adapter::MediaSender)
-            || installed.preparation.direction() != Direction::ClientToEdge
-        {
-            return Err(WriteError::InvalidState);
-        }
-        self.session
-            .rtc
-            .write_rtp_bounded(
-                at,
-                &installed.instance.mid,
-                Some(installed.instance.primary),
-                packet,
-                BoundedRtp {
-                    scope: Some(installed.scope),
-                    ..policy
-                },
-            )
-            .map_err(|rejected| rejected.reason)
+        self.session.rtc.write_rtp_bounded(
+            at,
+            &installed.instance.mid,
+            Some(installed.instance.primary),
+            packet,
+            BoundedRtp {
+                max_wire_bytes: policy.max_wire_bytes.min(MAX_UDP_PAYLOAD_BYTES.into()),
+                scope: Some(installed.scope),
+                ..policy
+            },
+        )
     }
 
     /// Check immediately before handoff, including for a held RTC output.

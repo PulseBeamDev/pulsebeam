@@ -508,11 +508,6 @@ fn verify_protected_metadata(
             ..Default::default()
         })
         .unwrap();
-    edge.update_rtp(RtpConfigurationPatch {
-        inbound: vec![binding],
-        ..Default::default()
-    })
-    .unwrap();
     const CAP: usize = MAX_UDP_PAYLOAD_BYTES as usize;
     // RTP, aligned two-byte MID/DD/ACT block, AEAD tag and RTX original sequence.
     const OVERHEAD: usize = 12 + 4 + 32 + 16 + 2;
@@ -532,6 +527,20 @@ fn verify_protected_metadata(
             },
         ],
     };
+    let exact = sample(101);
+    assert_eq!(
+        binding.udp_payload_budget(primary, &exact.extensions, usize::MAX),
+        Some(exact.payload.len())
+    );
+    assert_eq!(
+        binding.udp_payload_budget(primary, &exact.extensions, CAP - 1),
+        Some(exact.payload.len().checked_sub(1).unwrap())
+    );
+    edge.update_rtp(RtpConfigurationPatch {
+        inbound: vec![binding],
+        ..Default::default()
+    })
+    .unwrap();
     let mut policy = BoundedRtp {
         max_wire_bytes: CAP - 1,
         max_primary_wire_bytes: None,
@@ -549,10 +558,12 @@ fn verify_protected_metadata(
         assert_eq!(refused.reason, WriteError::InvalidRtp);
         assert_eq!(refused.packet.extensions[0].uri.as_ref(), uri);
     }
+    let retained = exact.payload.as_ptr();
     let refused = client
-        .write_rtp_bounded(now, &mid, Some(primary), sample(101), policy)
+        .write_rtp_bounded(now, &mid, Some(primary), exact, policy)
         .unwrap_err();
     assert_eq!(refused.reason, WriteError::RtpTooLarge);
+    assert_eq!(refused.packet.payload.as_ptr(), retained);
     policy.max_wire_bytes = CAP;
     for sequence in 100..=102 {
         client

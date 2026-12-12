@@ -8,8 +8,8 @@ use arrayvec::ArrayVec;
 pub const MAJOR: u8 = 1;
 pub const REGISTRY_REVISION: u8 = 1;
 pub const MAX_UDP_PAYLOAD_BYTES: u16 = 1_280 - 40 - 8;
-// Provisioned WAN SRTP uses the full 16-byte GCM tag.
-pub const MAX_WAN_RTP_BYTES: usize = MAX_UDP_PAYLOAD_BYTES as usize - 16;
+pub const SRTP_GCM_TAG_BYTES: usize = 16;
+pub const MAX_WAN_RTP_BYTES: usize = MAX_UDP_PAYLOAD_BYTES as usize - SRTP_GCM_TAG_BYTES;
 
 const RTP_BASE_BYTES: usize = 12;
 const EXTENSION_PREFIX_BYTES: usize = 4;

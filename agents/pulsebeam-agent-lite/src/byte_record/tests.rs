@@ -2,8 +2,8 @@ use super::*;
 use pulsebeam_agent_core::byte_record::{MAX_BYTES, Record};
 use pulsebeam_proto::{native_lite::*, state as wire};
 use pulsebeam_rtc::{
-    ConnectionEntropy, ConnectionLimits, NetworkInput, Output, Transmit, TransmitKind,
-    TransmitTarget, UdpRtpBootstrap, UdpRtpControl, UdpRtpRole,
+    ConnectionEntropy, ConnectionLimits, MID_EXTENSION, NetworkInput, Output, Transmit,
+    TransmitKind, TransmitTarget, UdpRtpBootstrap, UdpRtpControl, UdpRtpRole,
 };
 
 const STEP: Duration = Duration::from_millis(10);
@@ -124,6 +124,9 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
             let Event::Rtp { mid, packet, .. } = &event else {
                 return;
             };
+            if next_sequence == first_sequence {
+                assert_eq!(packet.payload.len(), CAP - (12 + 4 + 8 + 16 + 2));
+            }
             assert_eq!(packet.header.sequence, next_sequence);
             next_sequence = next_sequence.wrapping_add(1);
             assert_eq!(packet.header.timestamp, timestamp);
@@ -329,7 +332,7 @@ fn pump(
                     assert_eq!(actual_scope, Some(scope));
                     assert!(from.handoff_pending(id));
                     if matches!(transmit.kind, TransmitKind::Original { .. }) {
-                        assert!(transmit.payload.len() <= CAP - RTX_OSN_BYTES);
+                        assert!(transmit.payload.len() <= CAP - 2);
                         originals = originals.saturating_add(1);
                     }
                     deliver(now, transmit, to);

@@ -2,9 +2,11 @@ use std::{
     collections::BTreeSet,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU16,
 };
 
 use nix::{errno::Errno, ifaddrs::getifaddrs, net::if_::InterfaceFlags};
+use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::native_lite::MAX_UDP_CANDIDATES;
 use pulsebeam_udp::{BindOptions, UdpSocket};
 
@@ -41,6 +43,7 @@ pub async fn bind_candidates(addresses: Vec<IpAddr>) -> io::Result<(UdpSocket, V
 
     let mut options = BindOptions::new(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0));
     options.receive_ecn = true;
+    options.nonfragmenting_max_datagram_bytes = NonZeroU16::new(MAX_UDP_PAYLOAD_BYTES);
     let bound = if ipv6 {
         match pulsebeam_udp::bind(options.clone()).await {
             Err(error) if ipv4 && ipv6_unavailable(&error) => {

@@ -164,6 +164,7 @@ pub(crate) struct MediaLayout {
 }
 
 impl MediaLayout {
+    #[cfg(test)]
     pub(crate) const STANDARD: Self = Self {
         emit_mid: true,
         path: None,
@@ -409,6 +410,7 @@ impl MediaEgress {
         clippy::result_large_err,
         reason = "keep caller-owned input inline instead of allocating an error wrapper"
     )]
+    #[cfg(test)]
     pub(crate) fn admit(
         &mut self,
         at: Instant,
@@ -517,6 +519,7 @@ impl MediaEgress {
         Ok((original.wire_bytes(), repair))
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_encoding(
         &mut self,
         at: Instant,
@@ -529,13 +532,7 @@ impl MediaEgress {
             mid,
             ssrc,
             media,
-            crate::BoundedRtp {
-                max_wire_bytes: usize::MAX,
-                max_primary_wire_bytes: None,
-                clock: None,
-                replace_queued: false,
-                scope: None,
-            },
+            crate::BoundedRtp::PATH,
             MediaLayout::STANDARD,
         )
     }
@@ -1927,10 +1924,9 @@ impl MediaEgress {
                 .flatten()
                 .filter(|extension| retains_repair_extension(sender, extension.id()))
                 .map(|extension| (extension.id(), extension.value().len()));
-            let layout = layout::PacketLayout::new(
-                original.payload().len().checked_add(2)?,
-                forwarded.chain(repair_header_extensions(sender, retained.layout.emit_mid)),
-                sender_extension_form(sender),
+            let layout = layout::Header::sender(sender, true, retained.layout.emit_mid).layout(
+                original.payload().len().checked_add(size_of::<u16>())?,
+                forwarded,
             )?;
             return layout.wire_bytes().checked_add(RTP_TRANSPORT_ALLOWANCE);
         }
@@ -1945,19 +1941,9 @@ impl MediaEgress {
 
     fn padding_transport_bytes(&self) -> Option<usize> {
         let sender = self.senders.get(&self.padding_candidate()?)?;
-        let header = layout::PacketLayout::new(
-            0,
-            repair_header_extensions(sender, true),
-            sender_extension_form(sender),
-        )?
-        .wire_bytes();
-        let padding = self
-            .controller
-            .padding_request_bytes()
-            .saturating_sub(header)
-            .clamp(1, 255);
+        let (header, count) = padding_layout(sender, self.controller.padding_request_bytes())?;
         header
-            .checked_add(padding)?
+            .checked_add(usize::from(count))?
             .checked_add(RTP_TRANSPORT_ALLOWANCE)
     }
 
@@ -2515,13 +2501,24 @@ impl MediaEgress {
             .twcc_extension_id
             .map(|_| wire_u16(self.next_twcc));
         let timestamp = sender.latest_rtp.map_or(0, wire_u32);
-        let Some(mut packet) = build_rtp(
+        let Some((_, count)) = padding_layout(sender, requested) else {
+            self.controller.padding_unavailable();
+            return PrepareResult::Fatal;
+        };
+        let mut padding = [0; u8::MAX as usize];
+        let Some(bytes) = padding.get_mut(..usize::from(count)) else {
+            return PrepareResult::Fatal;
+        };
+        if let Some(last) = bytes.last_mut() {
+            *last = count;
+        }
+        let Some(packet) = build_rtp(
             sender,
             false,
             sequence,
             timestamp,
             twcc,
-            &[1],
+            bytes,
             payload_type,
             ssrc,
             true,
@@ -2531,8 +2528,6 @@ impl MediaEgress {
             self.controller.padding_unavailable();
             return PrepareResult::Fatal;
         };
-        packet.pop();
-        packet.extend_from_slice(&padding_bytes(requested, packet.len()));
         if !self.fits_send_window(bytes_in_flight, packet.len()) {
             return PrepareResult::Blocked;
         }
@@ -2560,23 +2555,6 @@ impl MediaEgress {
     }
 }
 
-fn repair_header_extensions(
-    sender: &Sender,
-    emit_mid: bool,
-) -> impl Iterator<Item = (u8, usize)> + Clone {
-    let mid = sender
-        .facts
-        .mid_extension_id
-        .filter(|_| emit_mid)
-        .map(|id| (id, sender.facts.mid.len()));
-    let rid = sender
-        .repaired_rid_extension_id
-        .zip(sender.rid.as_ref())
-        .map(|(id, rid)| (id, rid.len()));
-    let twcc = sender.facts.twcc_extension_id.map(|id| (id, 2));
-    mid.into_iter().chain(rid).chain(twcc)
-}
-
 fn padding_source(sender: &Sender) -> (u16, u8, u32) {
     (
         wire_u16(sender.next_rtx_sequence),
@@ -2585,14 +2563,14 @@ fn padding_source(sender: &Sender) -> (u16, u8, u32) {
     )
 }
 
-fn padding_bytes(requested: usize, header_bytes: usize) -> Vec<u8> {
-    // A generation quantum may overshoot by one complete packet. Commit charges
-    // its actual protected wire length, including the negotiated SRTP trailer.
-    let count =
-        u8::try_from(requested.saturating_sub(header_bytes).clamp(1, 255)).unwrap_or(u8::MAX);
-    let mut padding = vec![0; usize::from(count)];
-    padding[usize::from(count) - 1] = count;
-    padding
+fn padding_layout(sender: &Sender, requested: usize) -> Option<(usize, u8)> {
+    let header = layout::Header::sender(sender, true, true)
+        .layout(0, std::iter::empty())?
+        .wire_bytes();
+    let count = requested
+        .saturating_sub(header)
+        .clamp(1, usize::from(u8::MAX));
+    Some((header, u8::try_from(count).ok()?))
 }
 
 fn wire_u16(value: u64) -> u16 {
@@ -2698,30 +2676,11 @@ fn rtp_extensions<'a>(
     forwarded_extensions: &'a [(u8, Vec<u8>)],
     emit_mid: bool,
 ) -> impl Iterator<Item = (u8, &'a [u8])> + Clone {
-    let mid = sender
-        .facts
-        .mid_extension_id
-        .filter(|_| emit_mid)
-        .map(|id| (id, sender.facts.mid.as_bytes()));
-    let rid_id = if ssrc == sender.rtx_ssrc {
-        sender.repaired_rid_extension_id
-    } else {
-        sender.rid_extension_id
-    };
-    let rid = rid_id
-        .zip(sender.rid.as_ref())
-        .map(|(id, rid)| (id, rid.as_bytes()));
-    let twcc = sender
-        .facts
-        .twcc_extension_id
-        .zip(twcc)
-        .map(|(id, value)| (id, value.as_slice()));
+    let header = layout::Header::sender(sender, ssrc == sender.rtx_ssrc, emit_mid);
     forwarded_extensions
         .iter()
         .map(|(id, value)| (*id, value.as_slice()))
-        .chain(mid)
-        .chain(rid)
-        .chain(twcc)
+        .chain(header.elements(twcc))
 }
 
 #[allow(clippy::too_many_arguments)]

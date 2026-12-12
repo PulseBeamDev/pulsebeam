@@ -483,19 +483,7 @@ impl RtcConnection {
         primary: u32,
         packet: RtpWrite,
     ) -> Result<(), RejectedRtp> {
-        let at = self.time.observe(at);
-        if let Err(reason) = self.check_writable() {
-            return Err(RejectedRtp { reason, packet });
-        }
-        if self.transport.state() != TransportState::Connected {
-            return Err(RejectedRtp {
-                reason: WriteError::InvalidState,
-                packet,
-            });
-        }
-        self.egress
-            .admit_encoding(at, mid, Some(primary), packet)
-            .map_err(|(reason, packet)| RejectedRtp { reason, packet })
+        self.write_rtp_bounded(at, mid, Some(primary), packet, crate::BoundedRtp::PATH)
     }
 
     #[allow(
@@ -508,19 +496,7 @@ impl RtcConnection {
         mid: &str,
         packet: RtpWrite,
     ) -> Result<(), RejectedRtp> {
-        let at = self.time.observe(at);
-        if let Err(reason) = self.check_writable() {
-            return Err(RejectedRtp { reason, packet });
-        }
-        if self.transport.state() != TransportState::Connected {
-            return Err(RejectedRtp {
-                reason: WriteError::InvalidState,
-                packet,
-            });
-        }
-        self.egress
-            .admit(at, mid, packet)
-            .map_err(|(reason, packet)| RejectedRtp { reason, packet })
+        self.write_rtp_bounded(at, mid, None, packet, crate::BoundedRtp::PATH)
     }
 
     /// Admit only when both primary and negotiated RTX fit the current leg.
@@ -561,8 +537,9 @@ impl RtcConnection {
         policy: crate::BoundedRtp,
         pair: [u32; 2],
     ) -> Result<(), RejectedRtp> {
-        const BASE_RTP_HEADER: usize = 12;
-        const GCM_TAG: usize = 16;
+        use pulsebeam_core::{
+            fabric::SRTP_GCM_TAG_BYTES as GCM_TAG, rtp_wire::RTP_HEADER_BYTES as BASE_RTP_HEADER,
+        };
         if policy.scope.is_none()
             || self.feedback != Some(PacketFeedbackKind::Rfc8888)
             || self.transport.rtp_wire_bytes(BASE_RTP_HEADER).ok()
