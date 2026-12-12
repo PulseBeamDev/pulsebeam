@@ -1073,7 +1073,7 @@ mod tests {
         let encoded = encode_selector_page_request(&request, MAX_CONTROL_BYTES).unwrap();
         assert_eq!(
             decode_selector_page_request(&encoded, MAX_CONTROL_BYTES),
-            Ok(request.clone())
+            Ok(request)
         );
         assert!(decode_selector_page_result(&encoded, MAX_CONTROL_BYTES).is_err());
         assert!(decode_source_lookup_request(&encoded, MAX_CONTROL_BYTES).is_err());

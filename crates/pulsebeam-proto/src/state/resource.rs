@@ -31,7 +31,8 @@ pub struct Operation {
 
 #[derive(Debug, PartialEq)]
 pub enum Evaluation<T> {
-    Replay(Option<ResourceObservation>),
+    /// No execution change. Read the current result through `Reducer::observation`.
+    Replay,
     Apply(Operation, T),
     Cutoff(Operation),
 }
@@ -94,7 +95,7 @@ impl Reducer {
                 if entry.request != request {
                     return Err(Refusal::Changed);
                 }
-                return Ok(Evaluation::Replay(self.observation(resource)));
+                return Ok(Evaluation::Replay);
             }
             if matches!(entry.stage, Stage::Cutting(_)) {
                 return Err(Refusal::Settling);
@@ -116,23 +117,20 @@ impl Reducer {
             if previous.is_some_and(|entry| !matches!(entry.stage, Stage::Terminal(_))) {
                 (Stage::Cutting(outcome), Evaluation::Cutoff(operation))
             } else {
-                (Stage::Terminal(outcome), Evaluation::Replay(None))
+                (Stage::Terminal(outcome), Evaluation::Replay)
             }
         } else if let Some(Stage::Terminal(outcome)) = previous.map(|entry| &entry.stage) {
             let gone = match outcome {
                 Outcome::Gone(failure) => failure.clone(),
                 _ => failure(FailureCode::ResourceGone),
             };
-            (
-                Stage::Terminal(Outcome::Gone(gone)),
-                Evaluation::Replay(None),
-            )
+            (Stage::Terminal(Outcome::Gone(gone)), Evaluation::Replay)
         } else {
             match validate(&request) {
                 Ok(prepared) => (Stage::Applying, Evaluation::Apply(operation, prepared)),
                 Err(code) => (
                     Stage::Evaluated(Outcome::Failure(failure(code))),
-                    Evaluation::Replay(None),
+                    Evaluation::Replay,
                 ),
             }
         };
@@ -144,10 +142,7 @@ impl Reducer {
                 stage,
             },
         );
-        Ok(match effect {
-            Evaluation::Replay(None) => Evaluation::Replay(self.observation(resource)),
-            effect => effect,
-        })
+        Ok(effect)
     }
 
     pub fn revision(&self, resource: u64) -> Option<u64> {

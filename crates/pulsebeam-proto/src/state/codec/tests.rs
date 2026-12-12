@@ -83,7 +83,6 @@ fn publication(revision: u64) -> ClientStateBatch {
                 )),
             }),
         }],
-        ..Default::default()
     }
 }
 
@@ -543,7 +542,6 @@ fn logical_subscription_accepts_only_an_enabled_exact_source_offer() {
                 outcome: Some(execution_report::Outcome::LogicalReceiver(report)),
             }),
         }],
-        ..Default::default()
     };
     assert!(encode_client(&proposal(report.clone())).is_err());
     report.source_revision = subscription.source_revision;
@@ -750,7 +748,6 @@ fn server_records_cannot_be_client_proposals() {
                 ..Default::default()
             }),
         }],
-        ..Default::default()
     };
     assert!(decode_client(&encode_server(&observation).unwrap()).is_err());
     assert!(decode_server(&encode_client(&publication(1)).unwrap()).is_err());
@@ -840,7 +837,6 @@ fn structural_preflight_bounds_repeated_empty_messages_groups_and_bad_varints() 
         records: (1..=u64::try_from(MAX_RECORDS).unwrap())
             .map(|r| publication(r).records.remove(0))
             .collect(),
-        ..Default::default()
     };
     assert_eq!(decode_client(&encode_client(&full).unwrap()), Ok(full));
     let records = [0x0a, 0].repeat(MAX_RECORDS + 1);
@@ -866,7 +862,6 @@ fn structural_preflight_bounds_repeated_empty_messages_groups_and_bad_varints() 
         Ok(ServerStateBatch {
             initial_complete: true,
             records: vec![],
-            ..Default::default()
         })
     );
     let batch = publication(1);
@@ -1133,7 +1128,6 @@ fn owned_confirmation_is_self_contained_and_execution_failure_is_not_rejection()
             }),
             confirmed: Some(confirmed),
         }],
-        ..Default::default()
     };
     let accepted = batch(confirmed.clone());
     assert_eq!(
@@ -1498,7 +1492,6 @@ fn session_and_owned_absence_have_distinct_failure_and_direction_rules() {
             key: Some(ResourceKey { key: Some(key) }),
             confirmed: Some(state),
         }],
-        ..Default::default()
     };
     let grant = SessionState {
         authorization: Some(Authorization {
@@ -1766,7 +1759,6 @@ fn execution_failures_are_required_scoped_and_independently_revisioned() {
                 })),
             }),
         }],
-        ..Default::default()
     };
     assert_eq!(
         decode_client(&encode_client(&batch).unwrap()),

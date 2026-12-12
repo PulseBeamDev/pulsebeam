@@ -115,7 +115,7 @@ impl NativeSession {
                 reducer.settled(op);
                 None
             }
-            Evaluation::Replay(_) => None,
+            Evaluation::Replay => None,
         };
         let mut command = None;
         if let Some(value) = value {

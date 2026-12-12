@@ -50,7 +50,7 @@ fn missed_observation_rechecks_the_exact_revision_without_reapplying() {
     let unrelated = datagram::decode_resource_request(&unrelated, BUDGET).unwrap();
     assert!(matches!(
         edge.evaluate::<()>(unrelated, |_| Err(FailureCode::PermissionDenied)),
-        Ok(Evaluation::Replay(Some(_)))
+        Ok(Evaluation::Replay)
     ));
     assert!(
         matches!(client.receive(1, &observation(&edge, sibling), at(2)), Some(Update::Resource(result)) if result.resource == sibling)
@@ -59,7 +59,7 @@ fn missed_observation_rechecks_the_exact_revision_without_reapplying() {
     assert_eq!(offer(&mut client, 150).payload, sent);
     assert!(matches!(
         edge.evaluate::<()>(request.clone(), |_| panic!()),
-        Ok(Evaluation::Replay(Some(_)))
+        Ok(Evaluation::Replay)
     ));
     assert!(client.receive(2, &delayed, at(151)).is_none());
     assert!(
@@ -77,7 +77,7 @@ fn missed_observation_rechecks_the_exact_revision_without_reapplying() {
     assert_eq!(offer(&mut client, 5151).payload, sent);
     assert!(matches!(
         edge.evaluate::<()>(request, |_| panic!()),
-        Ok(Evaluation::Replay(Some(_)))
+        Ok(Evaluation::Replay)
     ));
     assert!(
         matches!(client.receive(1, &observation(&edge, voice), at(5152)), Some(Update::Resource(result)) if matches!(result.outcome, Some(Outcome::Gone(_))))

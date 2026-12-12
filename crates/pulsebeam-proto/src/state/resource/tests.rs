@@ -80,14 +80,16 @@ fn out_of_order_requests_and_lost_results_do_not_repeat_effects() {
     ));
     assert_eq!(
         reducer.evaluate(desired.clone(), |_| panic!()),
-        Ok(Evaluation::<()>::Replay(None))
+        Ok(Evaluation::<()>::Replay)
     );
+    assert!(reducer.observation(1).is_none());
     assert!(reducer.ready(op, live(), READY));
     let lost = reducer.observation(1).unwrap();
     assert_eq!(
         reducer.evaluate(desired.clone(), |_| panic!()),
-        Ok(Evaluation::<()>::Replay(Some(lost.clone())))
+        Ok(Evaluation::<()>::Replay)
     );
+    assert_eq!(reducer.observation(1).as_ref(), Some(&lost));
 
     let cutoff = reducer
         .revoke(1, FailureCode::PermissionDenied)
@@ -96,11 +98,11 @@ fn out_of_order_requests_and_lost_results_do_not_repeat_effects() {
     assert!(!reducer.ready(op, live(), READY));
     assert!(reducer.observation(1).is_none());
     assert!(reducer.settled(cutoff));
-    let Ok(Evaluation::<()>::Replay(Some(recovered))) = reducer.evaluate(desired, |_| panic!())
-    else {
-        panic!("recheck lost terminal observation")
-    };
-    let recovered = recovered.result.unwrap();
+    assert_eq!(
+        reducer.evaluate(desired, |_| panic!()),
+        Ok(Evaluation::<()>::Replay)
+    );
+    let recovered = reducer.observation(1).unwrap().result.unwrap();
     let lost = lost.result.unwrap();
     assert_eq!(recovered.revision, lost.revision);
     assert!(recovered.version > lost.version);
@@ -123,8 +125,9 @@ fn terminal_fence_precedes_settlement_and_tombstones_never_reuse_keys() {
     assert!(!reducer.ready(pending, live(), READY));
     assert_eq!(
         reducer.evaluate(retiring, |_| panic!()),
-        Ok(Evaluation::<()>::Replay(None))
+        Ok(Evaluation::<()>::Replay)
     );
+    assert!(reducer.observation(1).is_none());
     assert!(!reducer.settled(pending));
     assert!(reducer.settled(cutoff));
     assert!(!reducer.settled(cutoff));
@@ -134,7 +137,11 @@ fn terminal_fence_precedes_settlement_and_tombstones_never_reuse_keys() {
     ));
     assert!(matches!(
         reducer.evaluate::<()>(request(1, 3), |_| panic!()),
-        Ok(Evaluation::Replay(Some(message))) if matches!(message.result.as_ref().and_then(|result| result.outcome.as_ref()), Some(Outcome::Gone(_)))
+        Ok(Evaluation::Replay)
+    ));
+    assert!(matches!(
+        reducer.observation(1).unwrap().result.unwrap().outcome,
+        Some(Outcome::Gone(_))
     ));
     assert_eq!(
         reducer.evaluate(request(2, 1), |_| panic!()),
@@ -149,10 +156,13 @@ fn a_validation_refusal_is_replayed_without_preparing_an_effect() {
     let refused = reducer
         .evaluate::<()>(desired.clone(), |_| Err(FailureCode::PermissionDenied))
         .unwrap();
+    assert_eq!(refused, Evaluation::Replay);
+    let observation = reducer.observation(1).unwrap();
     assert!(
-        matches!(&refused, Evaluation::Replay(Some(message)) if matches!(message.result.as_ref().and_then(|result| result.outcome.as_ref()), Some(Outcome::Failure(error)) if error.code() == FailureCode::PermissionDenied))
+        matches!(observation.result.as_ref().and_then(|result| result.outcome.as_ref()), Some(Outcome::Failure(error)) if error.code() == FailureCode::PermissionDenied)
     );
     assert_eq!(reducer.evaluate(desired, |_| panic!()), Ok(refused));
+    assert_eq!(reducer.observation(1), Some(observation));
     assert_eq!(
         reducer.evaluate(request(1, 1), |_| panic!()),
         Err::<Evaluation<()>, _>(Refusal::Stale)
