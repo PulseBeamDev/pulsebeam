@@ -26,13 +26,12 @@ use pulsebeam_rtc::{
     BoundedRtp, Event, MediaScope, RejectedRtp, RtcConnection, RtpBinding, RtpConfigurationError,
     RtpConfigurationPatch, RtpPacket, RtpWrite, UdpRtpControlStream, WriteError,
 };
-use pulsebeam_udp::UdpSocket;
 use thiserror::Error;
 
-use crate::{ClientSession, byte_record, udp};
+use crate::{ClientSession, byte_record, pump};
 
 pub struct Bindings {
-    session: Box<ClientSession>,
+    pub(crate) session: Box<ClientSession>,
     closed: bool,
     last_resource: u64,
     slots: BTreeMap<u64, Slot>,
@@ -700,15 +699,19 @@ impl Bindings {
         authorizes(&self.slots, scope)
     }
 
-    /// Perform one output step; the host owns the turn budget and wakeups.
-    pub(crate) fn poll_udp(
+    pub fn receive_udp(
         &mut self,
-        socket: &mut UdpSocket,
         at: Instant,
-    ) -> Result<udp::Step, udp::Error> {
-        udp::poll(socket, &mut self.session.rtc, at, |scope| {
-            authorizes(&self.slots, scope)
-        })
+        arrival: Instant,
+        input: pump::Datagram<'_>,
+    ) -> Result<(), pump::ReceiveError> {
+        self.session.receive_udp(at, arrival, input)
+    }
+
+    /// Recheck scoped authority at the final writer offer.
+    pub fn poll_output(&mut self, at: Instant) -> Result<pump::Output<'_>, pump::Error> {
+        self.session
+            .poll_authorized(at, |scope| authorizes(&self.slots, scope))
     }
 
     /// Fence the whole predecessor before allowing a successor to drive media.

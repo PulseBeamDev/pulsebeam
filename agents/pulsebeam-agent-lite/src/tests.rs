@@ -250,12 +250,44 @@ fn establishes_only_offered_profiles_and_installs_exact_byte_record_facts() {
             .establish(2, answer(profile.clone()), at),
         Err(BootstrapError::Generation)
     ));
-    let ClientSession {
-        mut rtc, profiles, ..
-    } = prepare_with(offered)
+    let mut session = prepare_with(offered)
         .0
         .establish(1, answer(profile), at)
         .unwrap();
+    let pump::Output::Send(first) = session.poll_output(at).unwrap() else {
+        panic!("controlling ICE must start without a consumer");
+    };
+    let request = first.datagram().unwrap();
+    assert_eq!(request.payload.get(..2), Some([0, 1].as_slice()));
+    assert_eq!(
+        request.payload.get(4..8),
+        Some([0x21, 0x12, 0xa4, 0x42].as_slice())
+    );
+    let oversized = pump::Datagram {
+        local: request.local,
+        remote: request.remote,
+        ecn: None,
+        payload: &[0; 1233],
+    };
+    first.complete(false).unwrap();
+    assert!(matches!(
+        session.receive_udp(at, at, oversized),
+        Err(pump::ReceiveError::InputLimitExceeded)
+    ));
+    let wake = (0..16).find_map(|_| match session.poll_output(at).unwrap() {
+        pump::Output::Idle(Some(wake)) if wake > at => Some(wake),
+        pump::Output::Idle(Some(_)) => None,
+        pump::Output::Send(write) => {
+            write.complete(true).unwrap();
+            None
+        }
+        pump::Output::Event(event) => panic!("unexpected startup event {event:?}"),
+        _ => panic!("ICE checks stopped before receiving any reply"),
+    });
+    assert!(wake.is_some(), "startup did not yield to its ICE timer");
+    let ClientSession {
+        mut rtc, profiles, ..
+    } = session;
     let instance = wire::LiteRtpInstance {
         mid: "bytes".into(),
         primary: 401,

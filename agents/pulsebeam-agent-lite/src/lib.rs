@@ -22,6 +22,7 @@ use pulsebeam_rtc::{
 pub mod bindings;
 pub mod byte_record;
 mod profiles;
+pub mod pump;
 pub mod udp;
 pub use profiles::NegotiatedProfiles;
 

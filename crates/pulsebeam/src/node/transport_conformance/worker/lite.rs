@@ -17,7 +17,9 @@ use pulsebeam_agent_core::{
 use pulsebeam_agent_lite::{
     ClientAttempt,
     bindings::{AdapterConfig, Bindings, MediaReceiveConfig, MediaReceiveStep},
-    byte_record, udp,
+    byte_record,
+    pump::Output,
+    udp,
 };
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
 use pulsebeam_proto::{
@@ -426,7 +428,7 @@ impl Peer {
                     connection,
                     bootstrap,
                 }) => {
-                    let (socket, attempt) = prepared
+                    let (mut socket, attempt) = prepared
                         .take()
                         .context("bootstrap without prepared Lite carrier")?;
                     let now = Instant::now();
@@ -445,42 +447,43 @@ impl Peer {
                             candidates,
                         )?;
                     }
-                    let session =
+                    let mut session =
                         Box::new(attempt.establish(generation.get(), answer, now.into())?);
-                    let mut carrier = Carrier {
-                        socket,
-                        connection: connection.clone(),
-                        grant: None,
-                        bindings: Bindings::new(session),
-                    };
                     let rejected = timeout(Duration::from_secs(4), async {
                         loop {
-                            let turn = udp::drive(
-                                &mut carrier.socket,
-                                &mut carrier.bindings,
-                                &mut self.control,
-                                Instant::now().into(),
-                                self.clock_origin.into(),
-                                |_, _, event, _| matches!(event, Event::Connected).then_some(()),
-                            )?;
-                            match turn {
-                                udp::Turn::Observed(()) => {
+                            let at =
+                                udp::receive(&mut socket, &mut session, Instant::now().into())?;
+                            match session.poll_output(at)? {
+                                Output::Send(write) => udp::submit(&mut socket, write)?,
+                                Output::Event(Event::Connected) => {
                                     ensure!(
                                         check != JoinCheck::RefuseFingerprint,
                                         "wrong fingerprint established protected Lite control"
                                     );
                                     return Ok::<_, anyhow::Error>(false);
                                 }
-                                udp::Turn::Closed(CloseReason::TransportFailure)
+                                Output::Event(Event::DataChannel(_)) => {
+                                    anyhow::bail!("unexpected Lite SCTP startup")
+                                }
+                                Output::Event(_) => (),
+                                Output::Closed(CloseReason::TransportFailure)
                                     if check == JoinCheck::RefuseFingerprint =>
                                 {
                                     return Ok(true);
                                 }
-                                udp::Turn::Closed(reason) => {
+                                Output::Closed(reason) => {
                                     anyhow::bail!("Lite RTC closed before ready: {reason:?}")
                                 }
-                                udp::Turn::Idle(_) | udp::Turn::Yield => {
-                                    sleep(Duration::from_millis(1)).await;
+                                Output::Idle(Some(deadline)) => {
+                                    let wait =
+                                        deadline.saturating_duration_since(Instant::now().into());
+                                    if let Ok(result) = timeout(wait, socket.readable()).await {
+                                        result?;
+                                    }
+                                }
+                                Output::Idle(None) => socket.readable().await?,
+                                Output::Discarded => {
+                                    anyhow::bail!("media offered before Lite readiness")
                                 }
                             }
                         }
@@ -492,6 +495,13 @@ impl Peer {
                         self.command(AgentCommand::Disconnect)?;
                         continue;
                     }
+                    ensure!(session.rtc.data_channel_capacity().is_none());
+                    let carrier = Carrier {
+                        socket,
+                        connection: connection.clone(),
+                        grant: None,
+                        bindings: Bindings::new(session),
+                    };
                     carrier.bindings.check_control_ready()?;
                     ensure!(self.carriers.insert(generation, carrier).is_none());
                     self.event(HostEvent::Lite(LiteEvent::Ready {

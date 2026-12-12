@@ -9,13 +9,13 @@ pub use host::{bind_candidates, bind_host};
 use std::{io, time::Instant};
 
 use pulsebeam_agent_core::lite_control::{LiteControl, Update};
-use pulsebeam_rtc::{
-    CloseReason, EcnCodepoint, Event, MediaScope, NetworkInput, Output, ReceiveError,
-    RtcConnection, Transmit, TransmitTarget,
-};
 use pulsebeam_udp::{Ecn, SendStop, UdpSocket};
 
-use crate::bindings::{self, Bindings};
+use crate::{
+    ClientSession,
+    bindings::{self, Bindings},
+    pump::{self, CloseReason, Datagram, EcnCodepoint, Event, Output, ReceiveError},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -23,12 +23,8 @@ pub enum Error {
     Socket(#[from] io::Error),
     #[error(transparent)]
     Receive(#[from] ReceiveError),
-    #[error("the Lite connection produced a non-UDP transmit")]
-    NonUdp,
-    #[error("the Lite connection could not settle its UDP handoff")]
-    Handoff,
-    #[error("unexpected Lite RTC output")]
-    Output,
+    #[error(transparent)]
+    Pump(#[from] pump::Error),
     #[error(transparent)]
     Bindings(#[from] bindings::Error),
 }
@@ -54,41 +50,37 @@ pub fn drive<T>(
 ) -> Result<Turn<T>, Error> {
     let elapsed = |at: Instant| at.saturating_duration_since(clock_origin);
     bindings.offer_control(control, now, elapsed(now))?;
-    let at = receive(socket, bindings.transport_mut().0, now)?;
-    for _ in 0..32 {
-        match bindings.poll_udp(socket, at)? {
-            Step::Progress => (),
-            Step::Event(event) => {
-                let update = bindings.receive_control(control, &event, at, elapsed(at))?;
-                if let Some(observed) = observe(bindings, at, event, update) {
-                    return Ok(Turn::Observed(observed));
+    let at = receive(socket, &mut bindings.session, now)?;
+    let next = 'turn: {
+        for _ in 0..32 {
+            let event = match bindings.poll_output(at)? {
+                Output::Send(pending) => {
+                    submit(socket, pending)?;
+                    continue;
                 }
+                Output::Discarded => continue,
+                Output::Event(event) => event,
+                Output::Idle(next) => break 'turn next,
+                Output::Closed(reason) => return Ok(Turn::Closed(reason)),
+            };
+            let update = bindings.receive_control(control, &event, at, elapsed(at))?;
+            if let Some(observed) = observe(bindings, at, event, update) {
+                return Ok(Turn::Observed(observed));
             }
-            Step::Idle(next) => {
-                let control_wake = bindings
-                    .control_deadline(control)
-                    .and_then(|due| clock_origin.checked_add(due));
-                let next = [next, control_wake].into_iter().flatten().min();
-                return Ok(Turn::Idle(next));
-            }
-            Step::Closed(reason) => return Ok(Turn::Closed(reason)),
         }
-    }
-    Ok(Turn::Yield)
-}
-
-pub(crate) enum Step {
-    Progress,
-    Event(Event),
-    Idle(Option<Instant>),
-    Closed(CloseReason),
+        return Ok(Turn::Yield);
+    };
+    let control_wake = bindings
+        .control_deadline(control)
+        .and_then(|due| clock_origin.checked_add(due));
+    Ok(Turn::Idle([next, control_wake].into_iter().flatten().min()))
 }
 
 /// Ingest one bounded socket batch. Use the returned execution time in
 /// subsequent polls, since a receive timestamp can be newer than `at`.
-fn receive(
+pub fn receive(
     socket: &mut UdpSocket,
-    rtc: &mut RtcConnection,
+    session: &mut ClientSession,
     mut at: Instant,
 ) -> Result<Instant, Error> {
     let batch = match socket.try_recv_batch() {
@@ -99,7 +91,7 @@ fn receive(
     for packet in batch.iter() {
         let arrival = packet.received_at.monotonic.into_std();
         at = at.max(arrival);
-        let input = NetworkInput::Udp {
+        let input = Datagram {
             local: packet.destination,
             remote: packet.source,
             ecn: packet.ecn.map(|ecn| match ecn {
@@ -108,9 +100,9 @@ fn receive(
                 Ecn::Ect1 => EcnCodepoint::Ect1,
                 Ecn::Ce => EcnCodepoint::Ce,
             }),
-            payload: packet.payload.to_vec().into(),
+            payload: packet.payload,
         };
-        match rtc.receive(at, arrival, input) {
+        match session.receive_udp(at, arrival, input) {
             Ok(())
             | Err(ReceiveError::InvalidNetworkEnvelope | ReceiveError::InputLimitExceeded) => (),
             Err(ReceiveError::Closed) => break,
@@ -120,49 +112,22 @@ fn receive(
     Ok(at)
 }
 
-/// One RTC output. The host bounds the number of steps per turn. A rejected or
-/// blocked UDP offer is never queued a second time outside RTC.
-pub(crate) fn poll(
-    socket: &mut UdpSocket,
-    rtc: &mut RtcConnection,
-    at: Instant,
-    authorized: impl FnOnce(MediaScope) -> bool,
-) -> Result<Step, Error> {
-    match rtc.poll_for_handoff(at, None) {
-        Output::Transmit(transmit) => {
-            send(socket, transmit)?;
-            Ok(Step::Progress)
-        }
-        Output::Handoff {
-            id,
-            scope,
-            transmit,
-        } => {
-            let result = if scope.is_none_or(authorized) && rtc.handoff_pending(id) {
-                send(socket, transmit)
-            } else {
-                Ok(false)
-            };
-            if !rtc.resolve_handoff(id, matches!(result, Ok(true))) {
-                return Err(Error::Handoff);
-            }
-            result?;
-            Ok(Step::Progress)
-        }
-        Output::Event(event) => Ok(Step::Event(event)),
-        Output::Idle { next_wakeup } => Ok(Step::Idle(next_wakeup)),
-        Output::Closed(reason) => Ok(Step::Closed(reason)),
-        _ => Err(Error::Output),
-    }
+/// Attempt exactly one immediate UDP write and settle the offer.
+pub fn submit(socket: &mut UdpSocket, pending: pump::Pending<'_>) -> Result<(), Error> {
+    let accepted = send(socket, pending.datagram()?)?;
+    Ok(pending.complete(accepted)?)
 }
 
-fn send(socket: &mut UdpSocket, transmit: Transmit) -> Result<bool, Error> {
-    let TransmitTarget::Udp { local, remote, ecn } = transmit.target else {
-        return Err(Error::NonUdp);
-    };
+fn send(socket: &mut UdpSocket, datagram: Datagram<'_>) -> Result<bool, Error> {
+    let Datagram {
+        local,
+        remote,
+        ecn,
+        payload,
+    } = datagram;
     let report = socket.try_send_one(
         remote,
-        &transmit.payload,
+        payload,
         Some(local.ip()),
         socket.supports_ect0() && ecn == Some(EcnCodepoint::Ect0),
     );
