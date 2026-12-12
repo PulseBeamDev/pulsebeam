@@ -4300,6 +4300,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsebeam-sim-net"
+version = "0.3.2"
+dependencies = [
+ "tokio",
+ "turmoil-net",
+]
+
+[[package]]
 name = "pulsebeam-simulator"
 version = "0.3.2"
 dependencies = [
@@ -6232,6 +6240,16 @@ dependencies = [
  "scoped-tls",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "turmoil-net"
+version = "0.1.0"
+source = "git+https://github.com/tokio-rs/turmoil.git?rev=5388c6a008a2950c87f1e4f0339f5038236b9a1e#5388c6a008a2950c87f1e4f0339f5038236b9a1e"
+dependencies = [
+ "bytes",
+ "indexmap",
+ "tokio",
 ]
 
 [[package]]

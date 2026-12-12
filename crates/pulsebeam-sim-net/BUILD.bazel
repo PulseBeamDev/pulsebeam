@@ -1,0 +1,29 @@
+load("@crates//:defs.bzl", "all_crate_deps", "crate_edition")
+load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
+
+package(default_visibility = ["//visibility:public"])
+exports_files(["Cargo.toml"])
+filegroup(name = "workflow_inputs", srcs = ["README.md"])
+filegroup(name = "cargo_metadata_inputs", srcs = ["Cargo.toml"] + glob(["src/**/*.rs"]))
+cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
+extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
+
+rust_library(
+    name = "pulsebeam-sim-net",
+    crate_root = "src/lib.rs",
+    srcs = glob(["src/**/*.rs"]),
+    edition = crate_edition(),
+    rustc_env_files = [":cargo_env"],
+    lint_config = ":lints",
+    deps = all_crate_deps(normal = True),
+    visibility = [
+        "//crates/pulsebeam-runtime:__pkg__",
+        "//crates/pulsebeam-simulator:__pkg__",
+        "//crates/pulsebeam-udp:__pkg__",
+    ],
+)
+
+rust_test(name = "unit_tests", crate = ":pulsebeam-sim-net", lint_config = ":lints")
+rustfmt_test(name = "format", targets = [":pulsebeam-sim-net"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-sim-net", ":unit_tests"])

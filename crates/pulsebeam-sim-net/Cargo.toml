@@ -1,0 +1,13 @@
+[package]
+name = "pulsebeam-sim-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+turmoil-net = { git = "https://github.com/tokio-rs/turmoil.git", rev = "5388c6a008a2950c87f1e4f0339f5038236b9a1e" }

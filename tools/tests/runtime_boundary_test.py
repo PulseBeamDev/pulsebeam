@@ -32,7 +32,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
                 packages = set(dependency_packages(document, {"dependencies", "build-dependencies"}))
                 self.assertTrue(packages.isdisjoint({"pulsebeam-runtime", "pulsebeam-fabric", "pulsebeam"}), packages)
 
-    def test_production_transport_bazel_graph_excludes_runtime_and_fabric(self):
+    def test_production_transport_bazel_graph_excludes_runtime_fabric_and_simulation(self):
         dependencies = ENGINE_GRAPH.read_text().splitlines()
         self.assertIn("//crates/pulsebeam-rtc:pulsebeam-rtc", dependencies)
         self.assertIn("//agents/pulsebeam-agent-quic:pulsebeam-agent-quic", dependencies)
@@ -40,6 +40,8 @@ class RuntimeBoundaryTests(unittest.TestCase):
         for dependency in dependencies:
             self.assertNotRegex(dependency, r"^//crates/pulsebeam(?:-runtime|-fabric)?[:/]")
             self.assertNotRegex(dependency, r"//noq(?:-proto)?-\d")
+            self.assertNotIn("//crates/pulsebeam-sim-net:", dependency)
+            self.assertNotIn("turmoil-net-", dependency)
 
 
 if __name__ == "__main__":
