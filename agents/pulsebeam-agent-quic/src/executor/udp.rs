@@ -40,10 +40,12 @@ impl UdpAssociation {
             .iter()
             .copied()
             .find(|addr| addr.is_ipv4() == local.is_ipv4())
-            .ok_or_else(|| OpenError::Socket(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no QUIC endpoint in the local address family",
-            )))?;
+            .ok_or_else(|| {
+                OpenError::Socket(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no QUIC endpoint in the local address family",
+                ))
+            })?;
         let socket = socket::bind(SocketAddr::new(local, 0))
             .await
             .map_err(OpenError::Socket)?

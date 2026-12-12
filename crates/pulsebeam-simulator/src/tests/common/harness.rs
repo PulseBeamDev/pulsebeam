@@ -6257,7 +6257,7 @@ async fn check_passive_tcp_expiry(
         deadline > slack,
         "first-STUN deadline is below timing resolution"
     );
-    let mut stream = turmoil::net::TcpStream::connect(listener).await?;
+    let mut stream = pulsebeam_runtime::net::tcp::TcpStream::connect(listener).await?;
     let connected = tokio::time::Instant::now();
     let mut byte = [0];
     let early = tokio::time::timeout_at(connected + deadline - slack, stream.read(&mut byte)).await;

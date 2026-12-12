@@ -4,10 +4,8 @@ use super::media::{
 };
 use super::native::NativeHost;
 use super::provenance::{self, FixturePublisher, FixturePublishers};
+pub use crate::tests::http_client::create_http_client;
 use anyhow::Context;
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, AudioSubscription, ConnectionState, DataEvent, DataUpdate, DesiredState,
     MediaKind, Publication as CatalogPublication, TopicMessage, TopicMode, TopicNotification,
@@ -19,7 +17,7 @@ use pulsebeam_agent_native::{
     VideoSourceConfig,
 };
 use pulsebeam_core::identity::{ParticipantId, RoomId};
-use pulsebeam_core::net::{HttpError, HttpRequest, HttpResult};
+use pulsebeam_core::net::{HttpRequest, HttpResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -5812,135 +5810,5 @@ impl AsyncHttpClient for AdmissionClient {
             }
             Ok(response)
         })
-    }
-}
-
-pub fn create_http_client() -> Box<dyn AsyncHttpClient> {
-    let client = Client::builder(TokioExecutor::new()).build(connector::connector());
-    let client = HyperClientWrapper(client);
-    Box::new(client)
-}
-
-pub struct HyperClientWrapper<C>(pub Client<C, Full<Bytes>>);
-
-impl<C> AsyncHttpClient for HyperClientWrapper<C>
-where
-    // These bounds are required for Hyper to actually send a request
-    C: tower::Service<http::Uri> + Clone + Send + Sync + 'static,
-    C::Response: hyper::rt::Read
-        + hyper::rt::Write
-        + hyper_util::client::legacy::connect::Connection
-        + Send
-        + Unpin,
-    C::Future: Send + Unpin,
-    C::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    fn execute(&self, req: HttpRequest) -> HttpResult<'_> {
-        let client = self.0.clone();
-
-        Box::pin(async move {
-            // 1. Convert http::Request<Vec<u8>> -> http::Request<Full<Bytes>>
-            let (parts, body) = req.into_parts();
-            let hyper_req = http::Request::from_parts(parts, Full::new(Bytes::from(body)));
-
-            // 2. Execute via Hyper
-            let res = client
-                .request(hyper_req)
-                .await
-                .map_err(|e| Box::new(e) as HttpError)?;
-
-            // 3. Buffer the streaming body back into a Vec<u8>
-            let (parts, res_body) = res.into_parts();
-            let bytes = res_body
-                .collect()
-                .await
-                .map_err(|e| Box::new(e) as HttpError)?
-                .to_bytes();
-
-            Ok(http::Response::from_parts(parts, bytes.to_vec()))
-        })
-    }
-}
-
-mod connector {
-    use hyper::Uri;
-    use pin_project_lite::pin_project;
-    use std::{future::Future, io::Error, pin::Pin};
-    use tokio::io::AsyncWrite;
-    use tower::Service;
-    use turmoil::net::TcpStream;
-
-    type Fut = Pin<Box<dyn Future<Output = Result<TurmoilConnection, Error>> + Send>>;
-
-    pub fn connector()
-    -> impl Service<Uri, Response = TurmoilConnection, Error = Error, Future = Fut> + Clone {
-        tower::service_fn(|uri: Uri| {
-            Box::pin(async move {
-                let conn = TcpStream::connect(uri.authority().unwrap().as_str()).await?;
-                Ok::<_, Error>(TurmoilConnection { fut: conn })
-            }) as Fut
-        })
-    }
-
-    pin_project! {
-        pub struct TurmoilConnection{
-            #[pin]
-            fut: turmoil::net::TcpStream
-        }
-    }
-
-    impl hyper::rt::Read for TurmoilConnection {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> std::task::Poll<Result<(), Error>> {
-            // Use a stack buffer for reads to avoid unsafe operations on the
-            // underlying `ReadBufCursor`. This avoids UB while allowing compatibility
-            // with Hyper's legacy runtime traits.
-            let mut temp = [0u8; 8192];
-            let mut tbuf = tokio::io::ReadBuf::new(&mut temp);
-
-            match tokio::io::AsyncRead::poll_read(self.project().fut, cx, &mut tbuf) {
-                std::task::Poll::Ready(Ok(())) => {
-                    let n = tbuf.filled().len();
-                    if n > 0 {
-                        buf.put_slice(tbuf.filled());
-                    }
-                    std::task::Poll::Ready(Ok(()))
-                }
-                other => other,
-            }
-        }
-    }
-
-    impl hyper::rt::Write for TurmoilConnection {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &[u8],
-        ) -> std::task::Poll<Result<usize, Error>> {
-            Pin::new(&mut self.fut).poll_write(cx, buf)
-        }
-
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Error>> {
-            Pin::new(&mut self.fut).poll_flush(cx)
-        }
-
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Error>> {
-            Pin::new(&mut self.fut).poll_shutdown(cx)
-        }
-    }
-
-    impl hyper_util::client::legacy::connect::Connection for TurmoilConnection {
-        fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
-            hyper_util::client::legacy::connect::Connected::new()
-        }
     }
 }

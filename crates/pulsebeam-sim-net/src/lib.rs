@@ -44,6 +44,7 @@ pub struct Config {
     pub latency: RangeInclusive<Duration>,
     pub stop: Duration,
     pub packets_per_path: usize,
+    pub tcp_window: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for Config {
@@ -54,6 +55,7 @@ impl Default for Config {
             latency: Duration::ZERO..=Duration::ZERO,
             stop: Duration::from_secs(10),
             packets_per_path: 4096,
+            tcp_window: None,
         }
     }
 }
@@ -68,7 +70,11 @@ impl Config {
             .as_nanos()
             .div_ceil(self.tick.as_nanos());
         let threshold = u32::try_from(sweeps).map_err(|_| io::ErrorKind::InvalidInput)?;
-        Ok(KernelConfig::default().retx_threshold(threshold))
+        let mut kernel = KernelConfig::default().retx_threshold(threshold);
+        if let Some(window) = self.tcp_window {
+            kernel = kernel.send_buf_cap(window.get()).recv_buf_cap(window.get());
+        }
+        Ok(kernel)
     }
 }
 

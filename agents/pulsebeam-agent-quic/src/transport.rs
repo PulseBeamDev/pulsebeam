@@ -74,6 +74,7 @@ pub mod control;
 pub mod framing;
 pub mod server;
 pub mod server_tls;
+#[cfg(feature = "executor")]
 pub mod socket;
 
 pub use server_tls::ServerTls;

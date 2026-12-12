@@ -98,7 +98,7 @@ ctor = "1.0.10"
 hex = "0.4.3"
 more-asserts = { workspace = true }
 pulsebeam-testdata = { path = "../pulsebeam-testdata" }
-turmoil = { workspace = true }
+pulsebeam-sim-net = { path = "../pulsebeam-sim-net" }
 tower = { version = "0.5.3", features = ["util"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]

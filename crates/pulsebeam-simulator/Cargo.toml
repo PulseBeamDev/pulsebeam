@@ -33,7 +33,7 @@ rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "a
 openh264.workspace = true
 opus.workspace = true
 opusic-sys.workspace = true
-pin-project-lite = "0.2.17"
+pulsebeam-sim-net = { path = "../pulsebeam-sim-net" }
 rand.workspace = true
 bolero-generator = "=0.13.6"
 rand_chacha = "=0.9.0"

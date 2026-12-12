@@ -10,9 +10,15 @@ use std::{
 #[cfg(feature = "sim-net")]
 use pulsebeam_sim_net::net as simulated;
 #[cfg(feature = "sim")]
-pub use simulated::TcpStream;
+pub use simulated::{
+    TcpStream,
+    tcp::{OwnedReadHalf, OwnedWriteHalf},
+};
 #[cfg(not(feature = "sim"))]
-pub use tokio::net::{TcpListener, TcpStream};
+pub use tokio::net::{
+    TcpListener, TcpStream,
+    tcp::{OwnedReadHalf, OwnedWriteHalf},
+};
 #[cfg(all(feature = "sim", not(feature = "sim-net")))]
 use turmoil::net as simulated;
 
@@ -94,37 +100,11 @@ fn bind_native(addr: SocketAddr, ipv6_only: bool) -> io::Result<TcpListener> {
 
 /// A framed TCP connection. Framing limits and protocol policy belong to the caller.
 pub type Connection = TcpStream;
-pub struct Reader(pulsebeam_tcp::FrameReader<tokio::io::ReadHalf<TcpStream>>);
-pub struct Writer(pulsebeam_tcp::FrameWriter<tokio::io::WriteHalf<TcpStream>>);
-
-impl Reader {
-    pub fn is_partial(&self) -> bool {
-        self.0.is_partial()
-    }
-
-    pub async fn recv(&mut self) -> io::Result<Option<bytes::Bytes>> {
-        self.0.recv().await
-    }
-}
-
-impl Writer {
-    /// A cancelled or failed send may have written a partial frame; retire the connection.
-    pub async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        self.0.send(packet).await
-    }
-
-    pub async fn send_checked(
-        &mut self,
-        packet: &[u8],
-        check: impl FnMut(&mut std::task::Context<'_>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.0.send_checked(packet, check).await
-    }
-}
+pub type Reader = pulsebeam_tcp::FrameReader<OwnedReadHalf>;
+pub type Writer = pulsebeam_tcp::FrameWriter<OwnedWriteHalf>;
 
 pub fn split(connection: Connection, max_frame_bytes: usize) -> io::Result<(Reader, Writer)> {
-    let (reader, writer) = pulsebeam_tcp::split(connection, max_frame_bytes)?;
-    Ok((Reader(reader), Writer(writer)))
+    pulsebeam_tcp::framed(connection.into_split(), max_frame_bytes)
 }
 
 /// Serve an SFU-owned router until the supplied shutdown future resolves.

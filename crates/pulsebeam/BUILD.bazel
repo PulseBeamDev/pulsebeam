@@ -801,6 +801,8 @@ filegroup(
 )
 sfu_variant_sources(glob(["README.md", "src/**"], exclude = ["src/bin/**"]))
 
+_SIM_DEPS = all_crate_deps(normal = True) + ["//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-clock", "//crates/pulsebeam-membership", "//agents/pulsebeam-agent-quic:pulsebeam-agent-quic-sim", "//crates/pulsebeam-transport:dtls_srtp", ":regional_proto"]
+
 SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + variant for variant in VARIANTS}
 
 [rust_library(
@@ -817,21 +819,31 @@ SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + vari
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-udp:pulsebeam-udp-sim", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-clock", "//crates/pulsebeam-runtime:pulsebeam-runtime-sim", "//crates/pulsebeam-membership", "//agents/pulsebeam-agent-quic:pulsebeam-agent-quic-sim", "//crates/pulsebeam-transport:dtls_srtp", ":regional_proto"],
+    deps = _SIM_DEPS + ["//crates/pulsebeam-udp:pulsebeam-udp-sim", "//crates/pulsebeam-runtime:pulsebeam-runtime-sim"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 ) for variant, target in SIM_LIBRARIES.items()]
 
 rust_test(
     name = "unit_tests",
-    crate = ":pulsebeam-sim",
+    crate_name = "pulsebeam",
+    crate_root = "src/lib.rs",
+    srcs = _SRCS,
+    compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]),
+    edition = crate_edition(),
+    rustc_env_files = [":cargo_env"],
     crate_features = ["sim"],
     # Unit witnesses are compile-bound; the simulator keeps its own optimized build.
     rustc_flags = ["-Copt-level=1", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
     lint_config = ":lints",
-    aliases = aliases(normal_dev = True, proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True) + ["//crates/pulsebeam-core", "//crates/pulsebeam-testdata:pulsebeam-testdata", "//server/rust:pulsebeam-server"],
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    
+    aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),
+    deps = _SIM_DEPS + all_crate_deps(normal_dev = True) + [
+        "//crates/pulsebeam-sim-net",
+        "//crates/pulsebeam-runtime:pulsebeam-runtime-net",
+        "//crates/pulsebeam-udp:pulsebeam-udp-net",
+        "//crates/pulsebeam-testdata",
+        "//server/rust:pulsebeam-server",
+    ],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
 )
 
 rust_binary(

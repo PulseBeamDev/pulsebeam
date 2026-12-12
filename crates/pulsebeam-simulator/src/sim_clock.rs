@@ -69,6 +69,9 @@ impl Drop for SimClocksGuard {
 const SIM_EPOCH_SECS: u64 = 1_700_000_000;
 
 fn sim_elapsed() -> Duration {
+    #[cfg(feature = "sim-net")]
+    return pulsebeam_sim_net::elapsed();
+    #[cfg(not(feature = "sim-net"))]
     turmoil::sim_elapsed().unwrap_or(Duration::ZERO)
 }
 

@@ -34,7 +34,7 @@ pub struct FrameWriter<W> {
 
 /// Split a stream into independent framed halves.
 ///
-/// Rejects limits exceeding the unsigned 16-bit wire length before splitting.
+/// Rejects limits exceeding the unsigned 16-bit wire length.
 #[allow(
     clippy::type_complexity,
     reason = "the return value exposes the independent standard Tokio read/write halves directly"
@@ -43,13 +43,20 @@ pub fn split<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
     max_frame_bytes: usize,
 ) -> io::Result<(FrameReader<ReadHalf<T>>, FrameWriter<WriteHalf<T>>)> {
+    framed(tokio::io::split(stream), max_frame_bytes)
+}
+
+/// Frame already split halves, including socket-owned halves.
+pub fn framed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    (read, write): (R, W),
+    max_frame_bytes: usize,
+) -> io::Result<(FrameReader<R>, FrameWriter<W>)> {
     if max_frame_bytes > usize::from(u16::MAX) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "RFC 4571 limit exceeds u16",
         ));
     }
-    let (read, write) = tokio::io::split(stream);
     Ok((
         FrameReader {
             io: read,

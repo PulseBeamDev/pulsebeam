@@ -12,13 +12,14 @@ use pulsebeam_rtc_simulation::{
     ExternalPacket, ManagedRuntime, NetworkAddress, NetworkEndpoint, NetworkError, OutboundKind,
     PacketBridge, SimulationWorld,
 };
+use pulsebeam_runtime::net::tcp::{OwnedWriteHalf, TcpStream};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Mutex, mpsc},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use turmoil::net::{TcpStream, UdpSocket, tcp::OwnedWriteHalf};
+use turmoil::net::UdpSocket;
 
 const PACKETS: usize = 128;
 const TASKS: usize = 512;

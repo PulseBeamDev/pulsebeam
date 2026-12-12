@@ -25,7 +25,6 @@ rust_library(
         "//agents/pulsebeam-agent-core",
         "//crates/pulsebeam-core",
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
-        "//crates/pulsebeam-udp:pulsebeam-udp",
     ],
     target_compatible_with = ["@platforms//os:linux"],
 )
@@ -43,7 +42,6 @@ rust_library(
         "//agents/pulsebeam-agent-core:pulsebeam-agent-core-sim",
         "//crates/pulsebeam-core",
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
-        "//crates/pulsebeam-udp:pulsebeam-udp-sim",
     ],
     target_compatible_with = ["@platforms//os:linux"],
 )

@@ -11,24 +11,41 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 
-use super::common::client::create_http_client;
+use super::http_client::create_http_client;
+use pulsebeam_runtime::net::tcp::{TcpListener, TcpStream};
+use pulsebeam_sim_net::{Config, Driver, Path, set_pair};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroUsize,
+};
+
+const SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+
+fn network(tcp_window: Option<NonZeroUsize>) -> std::io::Result<Driver> {
+    Driver::new(
+        Config {
+            seed: 0x7c9,
+            tcp_window,
+            ..Config::default()
+        },
+        [(SERVER, Some("server".into())), (CLIENT, None)],
+    )
+}
 
 #[test]
 fn pooled_http_post_survives_partition_without_duplicate_admission() {
     let _clocks = crate::sim_clock::SimClocksGuard::init();
     let connections = Arc::new(AtomicUsize::new(0));
     let admissions = Arc::new(AtomicUsize::new(0));
-    let mut sim = turmoil::Builder::new()
-        .rng_seed(0x7c9)
-        .simulation_duration(Duration::from_secs(10))
-        .build();
+    let mut sim = network(None).unwrap();
     let accepted = connections.clone();
     let admitted = admissions.clone();
-    sim.host("server", move || {
+    sim.serve(SERVER, move || {
         let accepted = accepted.clone();
         let admitted = admitted.clone();
         async move {
-            let listener = turmoil::net::TcpListener::bind("0.0.0.0:80").await?;
+            let listener = TcpListener::bind((SERVER, 80).into()).await?;
             loop {
                 let (stream, _) = listener.accept().await?;
                 accepted.fetch_add(1, Ordering::SeqCst);
@@ -57,8 +74,9 @@ fn pooled_http_post_survives_partition_without_duplicate_admission() {
                 });
             }
         }
-    });
-    sim.client("client", async move {
+    })
+    .unwrap();
+    sim.start(CLIENT, async move {
         let http = create_http_client();
         let request = |method| {
             http::Request::builder()
@@ -69,7 +87,7 @@ fn pooled_http_post_survives_partition_without_duplicate_admission() {
         };
         http.execute(request(http::Method::GET)).await.unwrap();
         tokio::task::yield_now().await;
-        turmoil::partition("client", "server");
+        set_pair(CLIENT, SERVER, Path::Partitioned)?;
         let post = async {
             let response = http.execute(request(http::Method::POST)).await.unwrap();
             assert_eq!(response.status(), http::StatusCode::OK);
@@ -78,7 +96,7 @@ fn pooled_http_post_survives_partition_without_duplicate_admission() {
         let repair = async {
             tokio::time::sleep(Duration::from_millis(1500)).await;
             assert_eq!(admissions.load(Ordering::SeqCst), 0);
-            turmoil::repair("client", "server");
+            set_pair(CLIENT, SERVER, Path::Open).unwrap();
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(post, repair);
@@ -95,8 +113,9 @@ fn pooled_http_post_survives_partition_without_duplicate_admission() {
             1,
             "POST was admitted more than once"
         );
-        Ok::<_, Box<dyn std::error::Error>>(())
-    });
+        Ok(())
+    })
+    .unwrap();
     sim.run().unwrap();
 }
 
@@ -105,40 +124,25 @@ fn retransmitted_fin_drains_after_receive_backpressure() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let _clocks = crate::sim_clock::SimClocksGuard::init();
-    let received = Arc::new(AtomicUsize::new(0));
-    let mut sim = turmoil::Builder::new()
-        .rng_seed(0x7c9)
-        .tcp_capacity(1)
-        .simulation_duration(Duration::from_secs(10))
-        .build();
-    let observed = received.clone();
-    sim.host("server", move || {
-        let observed = observed.clone();
-        async move {
-            let listener = turmoil::net::TcpListener::bind("0.0.0.0:80").await?;
-            let (mut stream, _) = listener.accept().await?;
-            // One Data fills the receive channel. FIN must wait in reassembly,
-            // then drain on retransmission after the application frees capacity.
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let mut bytes = Vec::new();
-            stream.read_to_end(&mut bytes).await?;
-            assert_eq!(bytes, b"ordered exactly once");
-            observed.store(bytes.len(), Ordering::SeqCst);
-            Ok(())
-        }
-    });
-    sim.client("client", async move {
-        let mut stream = turmoil::net::TcpStream::connect("server:80").await?;
-        stream.write_all(b"ordered exactly once").await?;
-        stream.shutdown().await?;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while received.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("FIN remained stuck after the receive channel drained");
+    const PAYLOAD: &[u8] = b"ordered exactly once";
+    let mut sim = network(NonZeroUsize::new(PAYLOAD.len())).unwrap();
+    sim.start(SERVER, async {
+        let listener = TcpListener::bind((SERVER, 80).into()).await?;
+        let (mut stream, _) = listener.accept().await?;
+        // Leave the byte window full for longer than the retransmission interval.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut bytes)).await??;
+        assert_eq!(bytes, PAYLOAD);
         Ok(())
-    });
+    })
+    .unwrap();
+    sim.start(CLIENT, async {
+        let mut stream = TcpStream::connect("server:80").await?;
+        stream.write_all(PAYLOAD).await?;
+        stream.shutdown().await?;
+        Ok(())
+    })
+    .unwrap();
     sim.run().unwrap();
 }

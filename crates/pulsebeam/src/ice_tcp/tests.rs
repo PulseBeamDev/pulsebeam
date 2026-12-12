@@ -611,8 +611,15 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
 #[cfg(feature = "sim")]
 #[test]
 fn stalled_partial_reader_and_writer_close_with_virtual_time() {
-    let mut sim = turmoil::Builder::new().tcp_capacity(1).build();
-    sim.client(host(), async {
+    use pulsebeam_sim_net::{Config, Driver};
+
+    let config = Config {
+        // The STUN binding fits, but a maximum framed write cannot finish.
+        tcp_window: std::num::NonZeroUsize::new(stun(address(1)).len() + 2),
+        ..Config::default()
+    };
+    let mut sim = Driver::new(config, [(host(), None)]).unwrap();
+    sim.start(host(), async {
         for stalled_writer in [false, true] {
             let limits = Limits {
                 max_frame_bytes: usize::from(u16::MAX),
@@ -638,6 +645,6 @@ fn stalled_partial_reader_and_writer_close_with_virtual_time() {
             service.finish().await.unwrap();
         }
         Ok(())
-    });
+    }).unwrap();
     sim.run().unwrap();
 }

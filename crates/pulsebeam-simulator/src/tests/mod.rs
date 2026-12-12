@@ -1,3 +1,5 @@
+use pulsebeam_agent_native::AsyncHttpClient;
+
 pub mod audio;
 pub mod bwe;
 pub mod calibration;
@@ -8,6 +10,7 @@ pub mod convergence;
 pub mod cross_shard;
 pub mod data_channel;
 pub mod histories;
+mod http_client;
 mod locked_corpus;
 pub mod native_runtime;
 pub mod native_state;
@@ -15,7 +18,6 @@ pub mod properties;
 mod quic_data;
 pub mod room_isolation;
 pub mod subscriptions;
-pub mod tcp_transport;
 pub mod video;
 mod workload;
 

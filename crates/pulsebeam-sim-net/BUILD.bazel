@@ -18,6 +18,7 @@ rust_library(
     lint_config = ":lints",
     deps = all_crate_deps(normal = True),
     visibility = [
+        "//crates/pulsebeam:__pkg__",
         "//crates/pulsebeam-runtime:__pkg__",
         "//crates/pulsebeam-simulator:__pkg__",
         "//crates/pulsebeam-udp:__pkg__",

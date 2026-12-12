@@ -9,7 +9,7 @@ publish = false
 pulsebeam-agent-core = { path = "../pulsebeam-agent-core" }
 pulsebeam-core = { path = "../../crates/pulsebeam-core" }
 pulsebeam-proto = { path = "../../crates/pulsebeam-proto" }
-pulsebeam-udp = { path = "../../crates/pulsebeam-udp" }
+pulsebeam-udp = { path = "../../crates/pulsebeam-udp", optional = true }
 reqwest = { version = "0.13.4", optional = true }
 tokio = { workspace = true, optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
@@ -24,8 +24,8 @@ rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "a
 tokio.workspace = true
 
 [features]
-executor = ["dep:reqwest", "dep:tokio"]
-sim = ["pulsebeam-udp/sim"]
+executor = ["dep:reqwest", "dep:tokio", "dep:pulsebeam-udp"]
+sim = ["pulsebeam-udp?/sim"]
 portable-scalar = ["pulsebeam-udp/portable-scalar"]
 
 [lints]
