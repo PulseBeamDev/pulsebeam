@@ -396,15 +396,18 @@ fn sctp_and_quic_exchange_reliable_data() {
 )]
 fn replay_mixed(delivery: DataV1Delivery) {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = turmoil::Builder::new().build();
-    sim.client(host, async move {
+    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
+        .hosts([host])
+        .expect("valid simulation topology");
+    sim.start(host, async move {
         witness(Scenario::Data {
             delivery,
             sctp_host: Some(host),
         })
         .await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .expect("mixed DATA replay");
 }
@@ -434,13 +437,14 @@ fn quic_media_opus_uses_negotiated_rtp_binding_and_timing() {
 fn quic_mobility_replaces_failed_path_using_authenticated_placement() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     // The blackholed UDP path is declared lost at the negotiated 15s idle timeout.
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(25))
-        .build();
-    sim.client(host, async {
+    let mut sim = crate::tests::common::network(0, Duration::from_secs(25))
+        .hosts([host])
+        .expect("valid simulation topology");
+    sim.start(host, async {
         witness(Scenario::FailedPath).await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .expect("authenticated QUIC replacement");
 }
@@ -467,15 +471,18 @@ fn quic_mobility_preserves_media_and_generation_on_local_socket_replacement() {
 )]
 fn quic_media_opus_exchanges_with_webrtc_encoded_endpoints() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = turmoil::Builder::new().build();
-    sim.client(host, async move {
+    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
+        .hosts([host])
+        .expect("valid simulation topology");
+    sim.start(host, async move {
         witness(Scenario::MixedOpus {
             host,
             contention: false,
         })
         .await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .expect("mixed Opus replay");
 }
@@ -487,15 +494,18 @@ fn quic_media_opus_exchanges_with_webrtc_encoded_endpoints() {
 )]
 fn quic_mixed_keeps_control_media_and_reliable_data_progressing() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = turmoil::Builder::new().build();
-    sim.client(host, async move {
+    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
+        .hosts([host])
+        .expect("valid simulation topology");
+    sim.start(host, async move {
         witness(Scenario::MixedOpus {
             host,
             contention: true,
         })
         .await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .expect("mixed traffic replay");
 }
@@ -507,15 +517,18 @@ fn quic_mixed_keeps_control_media_and_reliable_data_progressing() {
 )]
 fn quic_media_h264_exchanges_with_webrtc_encoded_endpoints() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = turmoil::Builder::new().build();
-    sim.client(host, async move {
+    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
+        .hosts([host])
+        .expect("valid simulation topology");
+    sim.start(host, async move {
         witness(Scenario::MixedH264 {
             host,
             cross_shard: true,
         })
         .await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .expect("mixed H.264 replay");
 }
@@ -633,14 +646,15 @@ fn prove_target_switches(graph: dd_video::Graph) {
 
 fn run_video_witness(scenario: impl FnOnce(std::net::IpAddr) -> Scenario) {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(100))
-        .build();
+    let mut sim = crate::tests::common::network(0, Duration::from_secs(100))
+        .hosts([host])
+        .expect("valid simulation topology");
     let scenario = scenario(host);
-    sim.client(host, async move {
+    sim.start(host, async move {
         witness(scenario).await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(15))
         .expect("descriptor-aware video delivery");
 }
@@ -696,7 +710,6 @@ fn run_spatial_vp9_receivers(
     use tokio::sync::oneshot;
 
     let seed = super::common::sim_seed();
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
@@ -706,11 +719,10 @@ fn run_spatial_vp9_receivers(
     let (begin, begun) = oneshot::channel();
     let (finish, finished) = oneshot::channel();
     let budget = Duration::from_secs(budget_secs);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(budget)
-        .rng_seed(seed)
-        .build();
-    sim.client(server, async move {
+    let mut sim = crate::tests::common::network(seed, budget)
+        .hosts([server, viewer])
+        .expect("valid simulation topology");
+    sim.start(server, async move {
         witness(Scenario::SpatialVp9Bandwidth(Box::new(
             SpatialVp9Bandwidth {
                 server,
@@ -722,8 +734,9 @@ fn run_spatial_vp9_receivers(
         )))
         .await?;
         Ok(())
-    });
-    sim.client(viewer, async move {
+    })
+    .expect("register simulation host");
+    sim.start(viewer, async move {
         let host = super::common::native::NativeHost::bind(viewer)?;
         let (address, id, other) = publication.await.context("VP9 publisher stopped")?;
         receive(address, host, &id, check(viewer, other), || {
@@ -736,7 +749,8 @@ fn run_spatial_vp9_receivers(
             .send(())
             .map_err(|()| anyhow::anyhow!("VP9 replay stopped"))?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     let cross_shard_packets =
         || pulsebeam::sim_metrics::routing_counter("fabric_rtp_shard_enqueued");
     let before = cross_shard_packets();
@@ -762,15 +776,18 @@ fn replay_scenario(host: std::net::IpAddr, scenario: Scenario) {
 #[allow(clippy::expect_used, reason = "same-shard H.264 witness must complete")]
 fn quic_media_h264_same_shard() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    let mut sim = turmoil::Builder::new().build();
-    sim.client(host, async move {
+    let mut sim = crate::tests::common::network(0, Duration::from_secs(10))
+        .hosts([host])
+        .expect("valid simulation topology");
+    sim.start(host, async move {
         witness(Scenario::MixedH264 {
             host,
             cross_shard: false,
         })
         .await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .expect("same-shard H.264 replay");
 }
@@ -1770,11 +1787,11 @@ fn verify_final_fragment_receipt(
 
 async fn failed_path_exchange(address: SocketAddr, edge: SocketAddr, token: &str) -> Result<()> {
     use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
+    use pulsebeam_sim_net::net::UdpSocket;
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
     };
-    use turmoil::net::UdpSocket;
 
     let proxy = Rc::new(UdpSocket::bind(SocketAddr::new(edge.ip(), 0)).await?);
     let proxy_address = proxy.local_addr()?;

@@ -5,6 +5,33 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
 };
 
+thread_local! {
+    static WATCH: Cell<Option<(SocketAddr, SocketAddr, usize)>> = const { Cell::new(None) };
+}
+
+/// Count successful socket reads on one directed tuple on the simulation thread.
+pub struct ReadWatch(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl ReadWatch {
+    pub fn start(source: SocketAddr, destination: SocketAddr) -> io::Result<Self> {
+        if WATCH.get().is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        WATCH.set(Some((source, destination, 0)));
+        Ok(Self(std::marker::PhantomData))
+    }
+
+    pub fn count(&self) -> usize {
+        WATCH.get().map_or(0, |(_, _, count)| count)
+    }
+}
+
+impl Drop for ReadWatch {
+    fn drop(&mut self) {
+        WATCH.set(None);
+    }
+}
+
 /// One logical socket. Each physical bind identifies an actual destination.
 pub struct Interfaces {
     local: SocketAddr,
@@ -86,9 +113,15 @@ impl Interfaces {
             match socket.try_recv_from(payload) {
                 Ok((len, source)) => {
                     self.prefer_loopback.set(!loopback);
+                    let destination = socket.local_addr()?;
+                    if let Some((from, to, count)) = WATCH.get()
+                        && (source, destination) == (from, to)
+                    {
+                        WATCH.set(Some((from, to, count.saturating_add(1))));
+                    }
                     return Ok(Metadata {
                         source,
-                        destination: socket.local_addr()?,
+                        destination,
                         len,
                         stride: len.max(1),
                         received_at: ReceiveTime::now(),

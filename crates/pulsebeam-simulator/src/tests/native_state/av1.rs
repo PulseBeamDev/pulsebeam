@@ -309,22 +309,7 @@ async fn install(
     };
     validation::validate_spec(&spec)
         .map_err(|error| anyhow::anyhow!("AV1 binding spec: {error:?}"))?;
-    peer.desire(reference, reference, Some(spec.clone()));
-    loop {
-        let state = peer.confirmed(reference, reference).await?;
-        anyhow::ensure!(state.rejection.is_none(), "AV1 binding rejected: {state:?}");
-        let Some(wire::confirmed_state::Value::Owned(live)) = state.value else {
-            anyhow::bail!("AV1 binding absent: {state:?}");
-        };
-        anyhow::ensure!(live.spec.as_ref() == Some(&spec), "AV1 binding changed");
-        anyhow::ensure!(
-            live.execution != wire::ExecutionStatus::Failed as i32,
-            "AV1 installation failed: {live:?}"
-        );
-        if live.execution == wire::ExecutionStatus::Installed as i32 {
-            return live.track.context("installed AV1 track");
-        }
-    }
+    peer.install(reference, reference, &spec).await
 }
 
 async fn publisher_pli_count(peer: &PeerConnection, ssrc: u32) -> anyhow::Result<u32> {
@@ -737,11 +722,10 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
             connect(host, egress, "av1-viewer", false, dd).await?;
         let remote = receiver.receiver().track().context("remote AV1 track")?;
         let sink = remote.attach_sink()?;
-        viewer.subscribe_video(ROOM, "av1-source", "camera");
-        let binding = wire::TrackBinding {
-            transport: Some(wire::track_binding::Transport::Rtp(parameters)),
-        };
-        bind_logical_video(&mut viewer, &track.publication_id, &binding, 2, 0).await?;
+        viewer
+            .lookup_video(ROOM, "av1-source", "camera", &track.publication_id)
+            .await?;
+        install(&mut viewer, 1, subscription(&track, parameters)).await?;
         let mut previous = None;
         for _ in 0..3 {
             let picture = loop {
@@ -808,26 +792,26 @@ fn native_state_av1_carries_dd_without_selection_across_shards() {
 
 fn prove_native_state_av1(shards: usize, dd: bool) {
     let seed = std::env::var("PULSEBEAM_SIM_SEED").map_or(1, |seed| seed.parse().unwrap());
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(8))
-        .rng_seed(seed)
-        .build();
     let subnet = reserve_subnet();
     let server = subnet_ip(subnet, 1);
     let client = subnet_ip(subnet, 2);
-    sim.host(server, move || async move {
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(8))
+        .hosts([server, client])
+        .expect("valid simulation topology");
+    sim.serve(server, move || async move {
         sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
-    });
-    sim.client(client, async move {
+    })
+    .expect("register simulation host");
+    sim.start(client, async move {
         session(NativeHost::bind(client)?, server, shards > 1, dd).await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     run_sim_or_timeout(&mut sim, Duration::from_secs(30)).expect("managed Native AV1 replay");
 }

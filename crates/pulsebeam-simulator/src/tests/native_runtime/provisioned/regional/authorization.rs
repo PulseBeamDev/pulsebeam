@@ -31,7 +31,7 @@ struct DecodeProgress {
 
 impl ControlViewer {
     pub(super) fn install(
-        sim: &mut turmoil::Sim<'_>,
+        sim: &mut pulsebeam_sim_net::Driver,
         client: IpAddr,
         edge: IpAddr,
         publisher: &'static str,
@@ -41,7 +41,7 @@ impl ControlViewer {
         let (decoded, progress) = watch::channel(DecodeProgress::default());
         let (wire, wire_observer) = oneshot::channel();
         let (lifetime, finished) = oneshot::channel();
-        sim.client(client, async move {
+        sim.start(client, async move {
             let observe = async {
                 let expected: String = expected.await.context("H264 source was not published")?;
                 let host = NativeHost::bind(client)?;
@@ -74,7 +74,8 @@ impl ControlViewer {
                 _ = finished => Ok(()),
             };
             result.map_err(Into::into)
-        });
+        })
+        .expect("register simulation host");
         Self {
             publication,
             decoded: progress,
@@ -152,7 +153,7 @@ pub(super) async fn prove_cutoff(
         pending.dropped_live == [2, 1] && pending.independent_offers == 0,
         "repair was not pending: {pending:?}"
     );
-    turmoil::hold(standby, edge);
+    pulsebeam_sim_net::set_pair(standby, edge, pulsebeam_sim_net::Path::Held)?;
 
     let control_before = (*decoded.borrow(), control_wire.peaks().received_count);
     let updates = feed.updates()?;
@@ -182,7 +183,7 @@ pub(super) async fn prove_cutoff(
         at_revocation.position == pending.position && at_revocation.independent_offers == 0,
         "repair was not pending at the effective cutoff: {at_revocation:?}"
     );
-    turmoil::release(standby, edge);
+    pulsebeam_sim_net::set_pair(standby, edge, pulsebeam_sim_net::Path::Open)?;
 
     // Keep both viewer sessions and their UDP associations live throughout the drain.
     tokio::time::sleep(Duration::from_millis(350)).await;

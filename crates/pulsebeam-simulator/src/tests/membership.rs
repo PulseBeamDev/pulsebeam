@@ -149,13 +149,15 @@ fn membership_discovery_partition_restart_and_stale_replay() {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|s| s.parse().unwrap())
         .unwrap_or(1);
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(1500))
-        .tick_duration(Duration::from_millis(250))
-        .rng_seed(seed)
-        .build();
+    let mut sim = pulsebeam_sim_net::Config {
+        seed,
+        tick: Duration::from_millis(250),
+        stop: Duration::from_secs(1500),
+        ..Default::default()
+    }
+    .hosts((1..=5).chain([99]).map(|n| addr(n).ip()))
+    .expect("valid simulation topology");
     let transport = ChannelTransport::default();
     let capture: Capture = Arc::new(Mutex::new(Some(Vec::new())));
     let (reports, mut received) = mpsc::channel(8);
@@ -163,7 +165,7 @@ fn membership_discovery_partition_restart_and_stale_replay() {
         let transport = transport.clone();
         let capture = capture.clone();
         let reports = reports.clone();
-        sim.host(addr(peer).ip(), move || {
+        sim.serve(addr(peer).ip(), move || {
             let transport = transport.clone();
             let capture = capture.clone();
             let reports = reports.clone();
@@ -172,18 +174,20 @@ fn membership_discovery_partition_restart_and_stale_replay() {
                     .await
                     .map_err(Into::into)
             }
-        });
+        })
+        .expect("register simulation host");
     }
     let (start_new, starting) = oneshot::channel();
     let new_transport = transport.clone();
     let new_capture = capture.clone();
-    sim.client(addr(5).ip(), async move {
+    sim.start(addr(5).ip(), async move {
         starting.await?;
         run_peer(5, new_transport, new_capture, reports)
             .await
             .map_err(Into::into)
-    });
-    sim.client(addr(99).ip(), async move {
+    })
+    .expect("register simulation host");
+    sim.start(addr(99).ip(), async move {
         let scenario = async move {
             let mut peers = BTreeMap::new();
             for _ in 0..4 {
@@ -324,6 +328,7 @@ fn membership_discovery_partition_restart_and_stale_replay() {
             Ok::<(), anyhow::Error>(())
         };
         scenario.await.map_err(Into::into)
-    });
+    })
+    .expect("register simulation host");
     sim.run().unwrap();
 }

@@ -12,7 +12,7 @@ use std::{
 };
 
 use tokio::{
-    runtime::{Builder, RngSeed, Runtime},
+    runtime::{Builder, RngSeed, Runtime, UnhandledPanic},
     task::{JoinHandle, LocalSet},
     time::Instant,
 };
@@ -61,6 +61,10 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn hosts(self, addresses: impl IntoIterator<Item = IpAddr>) -> io::Result<Driver> {
+        Driver::new(self, addresses.into_iter().map(|ip| (ip, None)))
+    }
+
     fn kernel(&self) -> io::Result<KernelConfig> {
         if self.tick.is_zero() || self.latency.is_empty() || self.packets_per_path == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -130,12 +134,15 @@ impl Host {
     fn new(seed: u64, started: Duration) -> io::Result<Self> {
         let runtime = Builder::new_current_thread()
             .enable_time()
+            .unhandled_panic(UnhandledPanic::ShutdownRuntime)
             .rng_seed(RngSeed::from_bytes(&seed.to_le_bytes()))
             .start_paused(true)
             .build()?;
         let (origin, local) = {
             let _entered = runtime.enter();
-            (Instant::now(), LocalSet::new())
+            let mut local = LocalSet::new();
+            local.unhandled_panic(UnhandledPanic::ShutdownRuntime);
+            (Instant::now(), local)
         };
         Ok(Self {
             started,

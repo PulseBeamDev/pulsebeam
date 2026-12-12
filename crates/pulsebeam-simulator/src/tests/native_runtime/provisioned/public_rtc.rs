@@ -5,7 +5,6 @@ use pulsebeam_rtc_simulation::{RtpTransceiverDirection::SendOnly, VideoEncoderFa
 #[test]
 fn public_rtc_regional() -> anyhow::Result<()> {
     let seed = crate::tests::common::sim_seed();
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
@@ -13,7 +12,7 @@ fn public_rtc_regional() -> anyhow::Result<()> {
 
     let (mut sim, [ingress, egress, client], mut regional) =
         regional::Fixture::cold_path(seed, root.path())?;
-    sim.client(client, async move {
+    sim.start(client, async move {
         regional.connect();
         tokio::time::timeout(
             Duration::from_secs(12),
@@ -22,7 +21,7 @@ fn public_rtc_regional() -> anyhow::Result<()> {
         .await
         .context("regional public RTC deadline")??;
         Ok(())
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("regional public RTC: {error:#}"))
 }

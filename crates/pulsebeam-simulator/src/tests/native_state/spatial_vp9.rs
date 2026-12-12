@@ -308,65 +308,43 @@ pub(in crate::tests) async fn receive(
         connect_viewer(address, host, "vp9-viewer", &vec!["vp9"; slots]).await?;
     let mut outputs = outputs.into_iter();
     let (binding, sink) = outputs.next().context("missing initial VP9 slot")?;
-    let declaration = match check {
-        Check::WanRepair {
-            publisher, track, ..
-        }
-        | Check::ColdStart {
-            publisher, track, ..
-        } => wire::resource_spec::Declaration::LogicalSubscription(wire::LogicalSubscriptionSpec {
-            source: Some(wire::LogicalSourceAddress {
-                room: "stage".into(),
-                participant_id: publisher.into(),
-                kind: wire::TrackKind::Video as i32,
-                track_id: track.into(),
-            }),
-        }),
-        _ => wire::resource_spec::Declaration::Subscription(wire::SubscriptionSpec {
-            publication_id: publication.into(),
-            kind: wire::TrackKind::Video as i32,
-            source_room: "stage".into(),
-            binding: Some(binding.clone()),
-        }),
-    };
     let reference = 1;
-    let mut spec = wire::ResourceSpec {
-        declaration: Some(declaration),
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: Some(wire::resource_settings::Receive::Video(
-                wire::VideoReceiveOptions {
-                    max_height: matches!(
-                        check,
-                        Check::HeightChanges { .. }
-                            | Check::ColdStart {
-                                prove_relay_projection: true,
-                                ..
-                            }
-                    )
-                    .then_some(180),
-                    ..Default::default()
-                },
-            )),
-        }),
-    };
-    let first_source = if matches!(check, Check::WanRepair { .. } | Check::ColdStart { .. }) {
-        viewer.desire(reference, reference, Some(spec.clone()));
-        Some(
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                bind_logical_video(&mut viewer, publication, &binding, 2, 0),
-            )
-            .await
-            .context("VP9 logical subscription did not install")??,
-        )
+    let ceiling = matches!(
+        check,
+        Check::HeightChanges { .. }
+            | Check::ColdStart {
+                prove_relay_projection: true,
+                ..
+            }
+    )
+    .then_some(180);
+    let mut spec = video_subscription(publication, binding, ceiling);
+    if let Check::WanRepair {
+        publisher, track, ..
+    }
+    | Check::ColdStart {
+        publisher, track, ..
+    } = check
+    {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            viewer
+                .lookup_video("stage", publisher, track, publication)
+                .await?;
+            install(&mut viewer, reference, reference, &spec).await
+        })
+        .await
+        .context("VP9 logical subscription did not install")??;
     } else {
         install(&mut viewer, reference, reference, &spec).await?;
-        None
-    };
+    }
     start_replay()?;
     match check {
-        Check::WanRepair { edge, .. } => {
+        Check::WanRepair {
+            edge,
+            publisher,
+            track,
+            ..
+        } => {
             use pulsebeam::sim_metrics::wan_repair;
             let wait = Duration::from_secs(5);
             expect_height(&sink, "WAN delivery", 720, wait, false).await?;
@@ -417,7 +395,11 @@ pub(in crate::tests) async fn receive(
 
             // Cut only publisher-node to viewer-node traffic. Both RTC legs and
             // the reverse inter-node direction remain reachable.
-            turmoil::partition_oneway(edge.0.ip(), edge.1.ip());
+            pulsebeam_sim_net::set_path(
+                edge.0.ip(),
+                edge.1.ip(),
+                pulsebeam_sim_net::Path::Partitioned,
+            )?;
             tokio::time::sleep(Duration::from_millis(500)).await;
             while sink.try_next_frame().is_some() {}
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -425,19 +407,26 @@ pub(in crate::tests) async fn receive(
                 sink.try_next_frame().is_none(),
                 "viewer decoded during the inter-node cut"
             );
-            turmoil::repair_oneway(edge.0.ip(), edge.1.ip());
+            pulsebeam_sim_net::set_path(edge.0.ip(), edge.1.ip(), pulsebeam_sim_net::Path::Open)?;
             // A new association can withdraw and re-present the same publication.
-            // Keep the application intent and PeerConnection, but install the new
-            // physical binding only after the new source revision is offered.
+            // Keep the PeerConnection. Wait for cutoff of the original binding
+            // before resolving the source again and installing the spare slot.
             let (binding, replacement_sink) =
                 outputs.next().context("missing replacement VP9 slot")?;
             tokio::time::timeout(Duration::from_secs(21), async {
-                bind_logical_video(
+                let retired = viewer.result().await?;
+                anyhow::ensure!(
+                    matches!(retired, wire::control_result::Outcome::Gone(_)),
+                    "original binding not fenced: {retired:?}"
+                );
+                viewer
+                    .lookup_video("stage", publisher, track, publication)
+                    .await?;
+                install(
                     &mut viewer,
-                    publication,
-                    &binding,
-                    3,
-                    first_source.context("missing original source revision")?,
+                    2,
+                    2,
+                    &video_subscription(publication, binding, None),
                 )
                 .await?;
                 expect_height(
@@ -482,21 +471,9 @@ pub(in crate::tests) async fn receive(
                         },
                     )),
                 });
-                use wire::logical_subscription_state::Execution;
-                let revision = 3; // Revision 2 was the prepared receiver report.
-                let source_revision = first_source.context("missing original source revision")?;
-                let installed = Execution::Installed(binding.clone());
-                viewer.desire(reference, revision, Some(spec.clone()));
-                tokio::time::timeout(
-                    wait,
-                    viewer.logical_when(revision, |state| {
-                        state.spec.as_ref() == Some(&spec)
-                            && state.source_revision == source_revision
-                            && state.execution.as_ref() == Some(&installed)
-                    }),
-                )
-                .await
-                .context("regional VP9 promotion did not retain its original binding")??;
+                tokio::time::timeout(wait, install(&mut viewer, reference, 2, &spec))
+                    .await
+                    .context("regional VP9 promotion did not retain its original binding")??;
             }
             expect_height(
                 &sink,
@@ -662,25 +639,8 @@ async fn check_resize_with_screen(
         connect_viewer(address, host, "vp9-viewer", &["vp9", "h264"]).await?;
     let (screen_binding, screen_sink) = outputs.pop().context("missing screen decoder")?;
     let (camera_binding, camera_sink) = outputs.pop().context("missing camera decoder")?;
-    let video = |publication: &str, binding, height| wire::ResourceSpec {
-        declaration: Some(wire::resource_spec::Declaration::Subscription(
-            wire::SubscriptionSpec {
-                publication_id: publication.to_owned(),
-                source_room: "stage".into(),
-                kind: wire::TrackKind::Video as i32,
-                binding: Some(binding),
-            },
-        )),
-        settings: Some(wire::ResourceSettings {
-            enabled: Some(true),
-            receive: Some(wire::resource_settings::Receive::Video(
-                wire::VideoReceiveOptions {
-                    max_height: Some(height),
-                    ..Default::default()
-                },
-            )),
-        }),
-    };
+    let video =
+        |publication: &str, binding, height| video_subscription(publication, binding, Some(height));
     install(
         &mut viewer,
         1,
@@ -1054,32 +1014,16 @@ pub(in crate::tests) async fn check_viewer_isolation(
             .and_then(|encoding| encoding.ssrc)
             .context("VP9 viewer primary SSRC")?;
         udp.watch_receive_edge(ssrc);
-        viewer.desire(
+        viewer
+            .lookup_video("stage", "vp9-source", "spatial-camera", publication)
+            .await?;
+        install(
+            &mut viewer,
             1,
             1,
-            Some(wire::ResourceSpec {
-                declaration: Some(wire::resource_spec::Declaration::LogicalSubscription(
-                    wire::LogicalSubscriptionSpec {
-                        source: Some(wire::LogicalSourceAddress {
-                            room: "stage".into(),
-                            participant_id: "vp9-source".into(),
-                            kind: wire::TrackKind::Video as i32,
-                            track_id: "spatial-camera".into(),
-                        }),
-                    },
-                )),
-                settings: Some(wire::ResourceSettings {
-                    enabled: Some(true),
-                    receive: Some(wire::resource_settings::Receive::Video(
-                        wire::VideoReceiveOptions {
-                            max_height: Some(max_height),
-                            ..Default::default()
-                        },
-                    )),
-                }),
-            }),
-        );
-        bind_logical_video(&mut viewer, publication, &binding, 2, 0).await?;
+            &video_subscription(publication, binding, Some(max_height)),
+        )
+        .await?;
         Ok::<_, anyhow::Error>((viewer, sink, ssrc))
     };
     let wait = Duration::from_secs(10);
@@ -1295,93 +1239,54 @@ pub(in crate::tests) async fn open_logical_h264(
 ) -> anyhow::Result<(WirePeer, VideoSink)> {
     let (mut viewer, mut outputs) = connect_viewer(server, host, subject, &["h264"]).await?;
     let (binding, sink) = outputs.pop().context("missing H264 receive slot")?;
-    viewer.desire(
-        1,
-        1,
-        Some(wire::ResourceSpec {
-            declaration: Some(wire::resource_spec::Declaration::LogicalSubscription(
-                wire::LogicalSubscriptionSpec {
-                    source: Some(wire::LogicalSourceAddress {
-                        room: "stage".into(),
-                        participant_id: publisher.into(),
-                        kind: wire::TrackKind::Video as i32,
-                        track_id: track.into(),
-                    }),
-                },
-            )),
-            settings: Some(wire::ResourceSettings {
-                enabled: Some(true),
-                receive: Some(wire::resource_settings::Receive::Video(
-                    wire::VideoReceiveOptions::default(),
-                )),
-            }),
-        }),
-    );
-    tokio::time::timeout(
-        Duration::from_secs(8),
-        bind_logical_video(&mut viewer, publication, &binding, 2, 0),
-    )
+    tokio::time::timeout(Duration::from_secs(8), async {
+        viewer
+            .lookup_video("stage", publisher, track, publication)
+            .await?;
+        install(
+            &mut viewer,
+            1,
+            1,
+            &video_subscription(publication, binding, None),
+        )
+        .await
+    })
     .await
     .context("logical H264 receiver did not install")??;
     Ok((viewer, sink))
 }
 
-async fn bind_logical_video(
-    viewer: &mut WirePeer,
+fn video_subscription(
     publication: &str,
-    binding: &wire::TrackBinding,
-    report_revision: u64,
-    previous_source: u64,
-) -> anyhow::Result<u64> {
-    use wire::logical_subscription_state::Execution;
-    let offer = viewer
-        .logical_when(1, |state| {
-            state.source_revision > previous_source && state.source.is_some()
-        })
-        .await?;
-    anyhow::ensure!(
-        offer
-            .source
-            .as_ref()
-            .is_some_and(|source| source.publication_id == publication),
-        "logical video intent resolved to a different publication: {offer:?}"
-    );
-    viewer.report_prepared_receiver(offer.source_revision, report_revision, binding.clone());
-    let settled = viewer
-        .logical_when(1, |state| {
-            state.source_revision >= offer.source_revision && state.execution.is_some()
-        })
-        .await?;
-    anyhow::ensure!(
-        settled.source_revision == offer.source_revision
-            && settled.execution == Some(Execution::Installed(binding.clone())),
-        "logical video receiver did not install: {settled:?}"
-    );
-    Ok(offer.source_revision)
+    binding: wire::TrackBinding,
+    max_height: Option<u32>,
+) -> wire::ResourceSpec {
+    wire::ResourceSpec {
+        declaration: Some(wire::resource_spec::Declaration::Subscription(
+            wire::SubscriptionSpec {
+                publication_id: publication.into(),
+                kind: wire::TrackKind::Video.into(),
+                source_room: "stage".into(),
+                binding: Some(binding),
+            },
+        )),
+        settings: Some(wire::ResourceSettings {
+            enabled: Some(true),
+            receive: Some(wire::resource_settings::Receive::Video(
+                wire::VideoReceiveOptions {
+                    max_height,
+                    ..Default::default()
+                },
+            )),
+        }),
+    }
 }
 
 async fn install(
     viewer: &mut WirePeer,
-    reference: u64,
+    key: u64,
     revision: u64,
     spec: &wire::ResourceSpec,
 ) -> anyhow::Result<()> {
-    viewer.desire(reference, revision, Some(spec.clone()));
-    loop {
-        let state = viewer.confirmed(reference, revision).await?;
-        anyhow::ensure!(
-            state.rejection.is_none(),
-            "VP9 receive policy rejected: {state:?}"
-        );
-        let Some(wire::confirmed_state::Value::Owned(owned)) = state.value else {
-            anyhow::bail!("VP9 subscription absent: {state:?}");
-        };
-        anyhow::ensure!(
-            owned.execution != wire::ExecutionStatus::Failed as i32,
-            "VP9 subscription failed: {owned:?}"
-        );
-        if owned.execution == wire::ExecutionStatus::Installed as i32 {
-            return Ok(());
-        }
-    }
+    viewer.install(key, revision, spec).await.map(|_| ())
 }

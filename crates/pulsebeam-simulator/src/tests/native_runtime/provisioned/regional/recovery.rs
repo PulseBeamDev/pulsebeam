@@ -128,9 +128,6 @@ pub(in crate::tests::native_runtime::provisioned) async fn run_enrolled_fixture_
         {
             return Ok(());
         }
-        // The simulated reuseport receive pump can keep the closed RTC port
-        // bound until its 50 ms liveness tick, even after the node has joined.
-        sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -155,7 +152,6 @@ fn connect(
 #[test]
 fn routed_media_recovery() -> anyhow::Result<()> {
     let seed = crate::tests::common::sim_seed();
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
@@ -170,11 +166,11 @@ fn routed_media_recovery() -> anyhow::Result<()> {
             restart: Some(restart_request),
         }),
     )?;
-    sim.client(client, async move {
+    sim.start(client, async move {
         observe_recovery([origin, direct, recipient, client], reports, restart)
             .await
             .map_err(Into::into)
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("regional routed media recovery: {error:#}"))
 }

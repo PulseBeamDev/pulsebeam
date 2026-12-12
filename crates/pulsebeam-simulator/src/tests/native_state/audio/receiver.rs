@@ -119,7 +119,7 @@ impl NativeAudioReceiver {
             .map_err(|error| anyhow::anyhow!("actual Native receive spec: {error:?}"))?;
         assert_opus_gcm(&peer.peer, &media.mid)?;
         let sink = transceiver.receiver().attach_encoded_audio_sink()?;
-        peer.audio_desire(30, 30, Some(&spec))?;
+        peer.desire(30, 30, Some(&spec))?;
         let mut receiver = Self {
             peer,
             sink,
@@ -132,7 +132,7 @@ impl NativeAudioReceiver {
     }
 
     async fn state(&mut self) -> anyhow::Result<()> {
-        let outcome = self.peer.audio_result().await?;
+        let outcome = self.peer.result().await?;
         let wire::control_result::Outcome::Live(live) = outcome else {
             anyhow::bail!("Native audio receive rejected: {outcome:?}");
         };
@@ -147,7 +147,7 @@ impl NativeAudioReceiver {
 
     pub(super) async fn enabled(&mut self, revision: u64, enabled: bool) -> anyhow::Result<()> {
         self.spec.settings.as_mut().unwrap().enabled = Some(enabled);
-        self.peer.audio_desire(30, revision, Some(&self.spec))?;
+        self.peer.desire(30, revision, Some(&self.spec))?;
         self.state().await
     }
 
@@ -185,7 +185,7 @@ impl NativeAudioReceiver {
     }
 
     pub(super) async fn absent(&mut self) -> anyhow::Result<()> {
-        let outcome = self.peer.audio_result().await?;
+        let outcome = self.peer.result().await?;
         anyhow::ensure!(
             matches!(outcome, wire::control_result::Outcome::Gone(ref failure)
                 if failure.code() == wire::FailureCode::ResourceGone),

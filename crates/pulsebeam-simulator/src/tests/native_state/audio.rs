@@ -10,7 +10,6 @@ use pulsebeam_rtc_simulation::{
 use pulsebeam_testdata::{QualityAudioSource, quality_corpus_audio};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) mod control;
 mod receiver;
 
 const MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
@@ -290,7 +289,7 @@ async fn silence(
 impl WirePeer {
     async fn audio_state(&mut self, activity: wire::MediaActivity) -> anyhow::Result<wire::Track> {
         loop {
-            let outcome = self.audio_result().await?;
+            let outcome = self.result().await?;
             let wire::control_result::Outcome::Live(live) = outcome else {
                 anyhow::bail!("expected live publication: {outcome:?}");
             };
@@ -414,7 +413,7 @@ impl WirePeer {
             .context("observed publication")?
             .clone();
         let spec = declaration(&binding)?;
-        self.audio_desire(20, 20, Some(&spec))?;
+        self.desire(20, 20, Some(&spec))?;
         let id = self.audio_state(wire::MediaActivity::Idle).await?;
         anyhow::ensure!(
             id.track_id == "microphone"
@@ -556,7 +555,7 @@ impl WirePeer {
 
         let mut disabled = spec.clone();
         disabled.settings.as_mut().unwrap().enabled = Some(false);
-        self.audio_desire(20, 21, Some(&disabled))?;
+        self.desire(20, 21, Some(&disabled))?;
         anyhow::ensure!(
             self.audio_state(wire::MediaActivity::Idle).await? == id,
             "disable changed identity"
@@ -570,7 +569,7 @@ impl WirePeer {
         })
         .await
         .context("disabled source receive window")?;
-        self.audio_desire(20, 22, Some(&spec))?;
+        self.desire(20, 22, Some(&spec))?;
         anyhow::ensure!(
             self.audio_state(wire::MediaActivity::Active).await? == id,
             "resume changed identity"
@@ -581,10 +580,10 @@ impl WirePeer {
             "resumed source did not deliver"
         );
         native.frames(1)?;
-        self.audio_desire(20, 23, None)?;
+        self.desire(20, 23, None)?;
         anyhow::ensure!(
             matches!(
-                self.audio_result().await?,
+                self.result().await?,
                 wire::control_result::Outcome::Retired(_)
             ),
             "audio cutoff did not complete"

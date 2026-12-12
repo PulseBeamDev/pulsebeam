@@ -521,7 +521,11 @@ pub(super) async fn execute(
         .await;
     for op in &history.ops {
         if let Op::Hold(i) = op {
-            turmoil::release(ips[fault_target(*i)], ips["server"]);
+            pulsebeam_sim_net::set_pair(
+                ips[fault_target(*i)],
+                ips["server"],
+                pulsebeam_sim_net::Path::Open,
+            )?;
         }
     }
     *shared.lock().unwrap() = witness;
@@ -708,7 +712,11 @@ async fn execute_inner(
                 let who = fault_target(*i);
                 let held_at_us = super::super::native::now_us()?;
                 state.holds.insert(*i, Instant::now());
-                turmoil::hold(ips[who], ips["server"]);
+                pulsebeam_sim_net::set_pair(
+                    ips[who],
+                    ips["server"],
+                    pulsebeam_sim_net::Path::Held,
+                )?;
                 if *i > 0 {
                     let before =
                         observation(&handles[who]).context("held publisher observation")?;
@@ -749,7 +757,11 @@ async fn execute_inner(
             }
             Op::Release(i) => {
                 let who = fault_target(*i);
-                turmoil::release(ips[who], ips["server"]);
+                pulsebeam_sim_net::set_pair(
+                    ips[who],
+                    ips["server"],
+                    pulsebeam_sim_net::Path::Open,
+                )?;
                 state.holds.remove(i);
                 held_media.remove(i);
                 state.recovery_at = state.recovery_at.max(Instant::now());

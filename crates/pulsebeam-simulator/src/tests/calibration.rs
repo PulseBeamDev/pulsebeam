@@ -212,24 +212,23 @@ async fn delivery(
 
 fn run(claim: &'static str, shards: usize, admission: bool) {
     let seed = sim_seed();
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
-        .rng_seed(seed)
-        .build();
     let subnet = reserve_subnet();
     let server = subnet_ip(subnet, 1);
     let client = subnet_ip(subnet, 2);
-    sim.host(server, move || async move {
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(60))
+        .hosts([server, client])
+        .expect("valid simulation topology");
+    sim.serve(server, move || async move {
         sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
-    });
-    sim.client(client, async move {
+    })
+    .expect("register simulation host");
+    sim.start(client, async move {
         let result: anyhow::Result<()> = async {
         let source = peer(client, server, "source", true).await?;
         ready(&source).await?;
@@ -271,7 +270,7 @@ fn run(claim: &'static str, shards: usize, admission: bool) {
         Ok(())
         }.await;
         result.map_err(Into::into)
-    });
+    }).expect("register simulation host");
     run_sim_or_timeout(&mut sim, Duration::from_secs(120)).expect("calibration public control");
 }
 

@@ -13,13 +13,13 @@ use pulsebeam_rtc_simulation::{
     PacketBridge, SimulationWorld,
 };
 use pulsebeam_runtime::net::tcp::{OwnedWriteHalf, TcpStream};
+use pulsebeam_sim_net::net::UdpSocket;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Mutex, mpsc},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use turmoil::net::UdpSocket;
 
 const PACKETS: usize = 128;
 const TASKS: usize = 512;
@@ -47,8 +47,11 @@ impl Services {
             }
             let world = SimulationWorld::acquire();
             let native_origin = world.controlled.now();
-            let sim_origin = turmoil::sim_elapsed()
-                .ok_or_else(|| anyhow::anyhow!("native host requires a Turmoil context"))?;
+            let sim_origin = pulsebeam_sim_net::elapsed();
+            anyhow::ensure!(
+                pulsebeam_sim_net::current_ip().is_some(),
+                "native host needs a network context"
+            );
             anyhow::ensure!(
                 tokio::runtime::Handle::try_current().is_ok(),
                 "native callback clock anchor requires the simulator Tokio context"
@@ -117,16 +120,20 @@ impl Services {
 /// Both existing simulation-loop owners call this wrapper. A bounded native
 /// continuation consumes ready work without advancing Turmoil time. Native
 /// deadlines are visited between its ordinary fixed-duration ticks.
-pub fn step(sim: &mut turmoil::Sim<'_>) -> turmoil::Result<bool> {
+pub fn step(sim: &mut pulsebeam_sim_net::Driver) -> pulsebeam_sim_net::Result<bool> {
     let services = SERVICES.with(|slot| slot.borrow().upgrade());
     if let Some(services) = &services
-        && services.borrow_mut().progress(sim.elapsed())?
+        && services
+            .borrow_mut()
+            .progress(pulsebeam_sim_net::elapsed())?
     {
         return Ok(false);
     }
     let finished = sim.step()?;
     if let Some(services) = SERVICES.with(|slot| slot.borrow().upgrade()) {
-        let more = services.borrow_mut().progress(sim.elapsed())?;
+        let more = services
+            .borrow_mut()
+            .progress(pulsebeam_sim_net::elapsed())?;
         return Ok(finished && !more);
     }
     Ok(finished)
@@ -796,8 +803,11 @@ mod tests {
 
     #[test]
     fn retired_udp_receivers_release_the_socket_before_tuple_reuse() {
-        let mut sim = turmoil::Builder::new().build();
-        sim.client("native-host", async {
+        let host = "192.168.0.2".parse().unwrap();
+        let mut sim = pulsebeam_sim_net::Config::default()
+            .hosts([host])
+            .expect("valid simulation topology");
+        sim.start(host, async {
             let source = NetworkAddress::new("192.168.0.2".parse().unwrap(), 49152).unwrap();
             let mut flows = Flows::default();
             for _ in 0..3 {
@@ -829,7 +839,8 @@ mod tests {
                 // a retry, wall-clock wait or virtual-time advance.
             }
             Ok(())
-        });
+        })
+        .expect("register simulation host");
         sim.run().unwrap();
     }
 

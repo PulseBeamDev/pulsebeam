@@ -2736,7 +2736,7 @@ async fn execute_plan(
                 let from_ip = resolve(name_to_ip, from, description)?;
                 let to_ip = resolve(name_to_ip, to, description)?;
                 disturbances.insert((0, (*from).min(*to), (*from).max(*to)));
-                turmoil::partition(from_ip, to_ip);
+                pulsebeam_sim_net::set_pair(from_ip, to_ip, pulsebeam_sim_net::Path::Partitioned)?;
             }
 
             Step::Repair {
@@ -2748,7 +2748,7 @@ async fn execute_plan(
                 let from_ip = resolve(name_to_ip, from, description)?;
                 let to_ip = resolve(name_to_ip, to, description)?;
                 disturbances.remove(&(0, (*from).min(*to), (*from).max(*to)));
-                turmoil::repair(from_ip, to_ip);
+                pulsebeam_sim_net::set_pair(from_ip, to_ip, pulsebeam_sim_net::Path::Open)?;
             }
 
             Step::Hold {
@@ -2760,7 +2760,7 @@ async fn execute_plan(
                 let from_ip = resolve(name_to_ip, from, description)?;
                 let to_ip = resolve(name_to_ip, to, description)?;
                 disturbances.insert((1, (*from).min(*to), (*from).max(*to)));
-                turmoil::hold(from_ip, to_ip);
+                pulsebeam_sim_net::set_pair(from_ip, to_ip, pulsebeam_sim_net::Path::Held)?;
             }
 
             Step::Release {
@@ -2772,7 +2772,7 @@ async fn execute_plan(
                 let from_ip = resolve(name_to_ip, from, description)?;
                 let to_ip = resolve(name_to_ip, to, description)?;
                 disturbances.remove(&(1, (*from).min(*to), (*from).max(*to)));
-                turmoil::release(from_ip, to_ip);
+                pulsebeam_sim_net::set_pair(from_ip, to_ip, pulsebeam_sim_net::Path::Open)?;
             }
 
             Step::Join {
@@ -6283,7 +6283,7 @@ pub struct LocalNodeSim {
     passive_tcp_deadline: Option<Duration>,
     num_shards: usize,
     link: LinkProfile,
-    ip_version: turmoil::IpVersion,
+    ipv6: bool,
     predeclare_topics: bool,
     media_receipt: bool,
 }
@@ -6308,7 +6308,7 @@ impl LocalNodeSim {
             passive_tcp_deadline: None,
             num_shards: DEFAULT_SIM_SHARDS,
             link: LinkProfile::default(),
-            ip_version: turmoil::IpVersion::V4,
+            ipv6: false,
             predeclare_topics: true,
             media_receipt: false,
         }
@@ -6390,7 +6390,7 @@ impl LocalNodeSim {
     /// The default remains IPv4 so existing scenario names stay concise; this
     /// switch changes every bound and advertised address together.
     pub fn with_ipv6(mut self) -> Self {
-        self.ip_version = turmoil::IpVersion::V6;
+        self.ipv6 = true;
         self
     }
 
@@ -6421,19 +6421,12 @@ impl LocalNodeSim {
     }
 
     fn run_inner(self, plan: Vec<Step>) -> HashMap<&'static str, LinkReport> {
-        // Determinism. Both must be in force for the whole plan: the clock so dependencies read
-        // simulated rather than real time, the RNG so map iteration order and key generation
-        // repeat. Seeded per plan and per thread, since `cargo test` gives each plan its own
-        // thread and turmoil drives that plan's hosts on it.
-        //
-        // The guard is dropped at the end of this function rather than at process exit, so the
-        // real clock is back in force before the runtime tears down.
-        let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
+        // Seed each plan on the thread driving all its hosts.
         let _transport_capture = pulsebeam_agent_native::capture_native_transport();
         crate::sim_rand::set_thread_rng(self.rng_seed);
         fastrand::seed(self.rng_seed);
         // Loss, reordering and duplication come from the shaper's own stream, not
-        // from turmoil's RNG, so it has to be seeded too or a sweep replays one
+        // from the network RNG, so it must be seeded too or a sweep replays one
         // impairment pattern under every seed.
         pulsebeam_runtime::net::shaper::seed_impairments(self.rng_seed);
         tracing::info!(
@@ -6480,26 +6473,13 @@ impl LocalNodeSim {
                 .sum::<Duration>()
                 + Duration::from_secs(60);
 
-        let mut sim = turmoil::Builder::new()
-            .ip_version(self.ip_version.clone())
-            .simulation_duration(sim_duration)
-            .tick_duration(self.tick_duration)
-            .min_message_latency(self.link.min_latency)
-            .max_message_latency(self.link.max_latency)
-            // turmoil's fail_rate partitions the link and clears its in-flight queue; it is not
-            // a per-datagram loss percentage. Ordinary lossy profiles use the simulator's
-            // datagram dropper below. Explicit Step::Partition still exercises outages.
-            .fail_rate(0.0)
-            .rng_seed(self.rng_seed)
-            .build();
-
         let subnet = self.subnet.unwrap_or_else(reserve_subnet);
-        let server_ip = if self.ip_version == turmoil::IpVersion::V6 {
+        let server_ip = if self.ipv6 {
             subnet_ip_v6(subnet, 1)
         } else {
             subnet_ip(subnet, 1)
         };
-        let coordinator_ip = if self.ip_version == turmoil::IpVersion::V6 {
+        let coordinator_ip = if self.ipv6 {
             subnet_ip_v6(subnet, 254)
         } else {
             subnet_ip(subnet, 254)
@@ -6516,7 +6496,7 @@ impl LocalNodeSim {
         let mut ip_counter = 2u8;
         for room in &self.rooms {
             for participant in &room.participants {
-                let ip = if self.ip_version == turmoil::IpVersion::V6 {
+                let ip = if self.ipv6 {
                     subnet_ip_v6(subnet, ip_counter)
                 } else {
                     subnet_ip(subnet, ip_counter)
@@ -6540,9 +6520,18 @@ impl LocalNodeSim {
             BTreeMap::new()
         };
 
+        let mut sim = pulsebeam_sim_net::Config {
+            tick: self.tick_duration,
+            latency: self.link.min_latency..=self.link.max_latency,
+            seed: self.rng_seed,
+            stop: sim_duration,
+            ..Default::default()
+        }
+        .hosts(name_to_ip.values().copied().chain([coordinator_ip]))
+        .expect("valid simulation topology");
         let (startup_tx, mut startup_rx) = mpsc::channel(1);
         let (command_tx, mut command_rx) = mpsc::channel(1);
-        sim.host(server_ip, move || {
+        sim.serve(server_ip, move || {
             let startup_tx = startup_tx.clone();
             async move {
                 let rng = pulsebeam_runtime::rand::seeded_rng(seed);
@@ -6567,7 +6556,8 @@ impl LocalNodeSim {
                     .await
                     .map_err(Into::into)
             }
-        });
+        })
+        .expect("register simulation host");
 
         let mut handles = PlanHandles::new();
         let quality_references: Arc<Mutex<BTreeMap<String, &'static QualityVideoReference>>> =
@@ -6671,11 +6661,12 @@ impl LocalNodeSim {
                         .unwrap_or_default(),
                 };
 
-                sim.client(ip, async move {
+                sim.start(ip, async move {
                     run_participant(task, shared, cmd_rx)
                         .await
                         .map_err(Into::into)
-                });
+                })
+                .expect("register simulation host");
             }
         }
 
@@ -6683,7 +6674,7 @@ impl LocalNodeSim {
         let reports_inner = reports.clone();
         let udp_ips = name_to_ip.clone();
         let (min_latency, max_latency) = (self.link.min_latency, self.link.max_latency);
-        sim.client(coordinator_ip, async move {
+        sim.start(coordinator_ip, async move {
             let mut handles = handles;
             startup_rx
                 .recv()
@@ -6717,7 +6708,8 @@ impl LocalNodeSim {
                 serde_json::to_writer(std::fs::File::create_new(path)?, &claims)?;
             }
             Ok::<(), Box<dyn std::error::Error>>(())
-        });
+        })
+        .expect("register simulation host");
 
         let wall_budget = sim_duration * 3 + Duration::from_secs(120);
         let started = Instant::now();
@@ -6730,10 +6722,12 @@ impl LocalNodeSim {
             while let Ok(command) = command_rx.try_recv() {
                 match command {
                     SimCommand::StopServer(stopped) => {
-                        sim.crash(server_ip);
+                        sim.crash(server_ip).expect("stop registered node");
                         let _ = stopped.send(());
                     }
-                    SimCommand::RestartServer => sim.bounce(server_ip),
+                    SimCommand::RestartServer => {
+                        sim.bounce(server_ip).expect("restart registered node");
+                    }
                     SimCommand::UdpDelay(action, reply) => {
                         let result = match action {
                             UdpDelay::Arm {
@@ -6751,13 +6745,7 @@ impl LocalNodeSim {
                     }
                 }
             }
-            let stepped = match udp_flight.dispatch() {
-                Some(dispatch) => {
-                    tracing::dispatcher::with_default(dispatch, || super::native::step(&mut sim))
-                }
-                None => super::native::step(&mut sim),
-            };
-            if stepped.expect("simulation failed") {
+            if super::native::step(&mut sim).expect("simulation failed") {
                 break;
             }
         }

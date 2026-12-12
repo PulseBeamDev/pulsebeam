@@ -635,24 +635,22 @@ fn native_agents_prove_media_topics_reconnect_and_close() {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse().expect("simulation seed must be a u64"))
         .unwrap_or(NATIVE_RUNTIME_SEED);
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
     let _ = stock_opus_fixture();
     let cluster_dir = tempfile::tempdir().expect("single-node cluster state directory");
 
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(90))
-        .rng_seed(seed)
-        .build();
     let subnet = reserve_subnet();
     let server_ip = subnet_ip(subnet, 1);
     let alice_ip = subnet_ip(subnet, 2);
     let bob_ip = subnet_ip(subnet, 3);
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(90))
+        .hosts([server_ip, alice_ip, bob_ip, subnet_ip(subnet, 254)])
+        .expect("valid simulation topology");
 
     let state = cluster_dir.path().to_owned();
-    sim.host(server_ip, move || {
+    sim.serve(server_ip, move || {
         let state = state.clone();
         async move {
             let gossip = "127.0.0.1:7946".parse().unwrap();
@@ -677,7 +675,8 @@ fn native_agents_prove_media_topics_reconnect_and_close() {
             .await
             .map_err(Into::into)
         }
-    });
+    })
+    .expect("register simulation host");
 
     let (reports_tx, mut reports_rx) = tokio::sync::mpsc::channel(2);
     let barriers = PeerBarriers {
@@ -688,20 +687,22 @@ fn native_agents_prove_media_topics_reconnect_and_close() {
     };
     let alice_reports = reports_tx.clone();
     let alice_barriers = barriers.clone();
-    sim.client(alice_ip, async move {
+    sim.start(alice_ip, async move {
         let report = run_peer("alice", "bob", alice_ip, server_ip, false, alice_barriers).await?;
         alice_reports.send(report).await?;
         Ok(())
-    });
-    sim.client(bob_ip, async move {
+    })
+    .expect("register simulation host");
+    sim.start(bob_ip, async move {
         let report = run_peer("bob", "alice", bob_ip, server_ip, true, barriers).await?;
         reports_tx.send(report).await?;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
 
     let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
     let collected = Arc::clone(&reports);
-    sim.client(subnet_ip(subnet, 254), async move {
+    sim.start(subnet_ip(subnet, 254), async move {
         for _ in 0..2 {
             let report = reports_rx
                 .recv()
@@ -710,7 +711,8 @@ fn native_agents_prove_media_topics_reconnect_and_close() {
             collected.lock().unwrap().push(report);
         }
         Ok(())
-    });
+    })
+    .expect("register simulation host");
 
     let exchanges_before =
         pulsebeam::sim_metrics::routing_counter("native_capture_exchange_accepted");
@@ -757,17 +759,15 @@ fn native_joined_recovery_cannot_preempt_the_live_issuer() {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse().expect("simulation seed must be a u64"))
         .unwrap_or(NATIVE_RUNTIME_SEED);
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(65))
-        .rng_seed(seed)
-        .build();
     let subnet = reserve_subnet();
     let issuer_ip = subnet_ip(subnet, 1);
     let receiver_ip = subnet_ip(subnet, 2);
     let client_ip = subnet_ip(subnet, 3);
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(65))
+        .hosts([issuer_ip, receiver_ip, client_ip])
+        .expect("valid simulation topology");
     let root = tempfile::tempdir().unwrap();
     provisioned::install_provisioned_nodes(
         &mut sim,
@@ -779,11 +779,12 @@ fn native_joined_recovery_cannot_preempt_the_live_issuer() {
     .unwrap();
     let witness = Arc::new(Mutex::new(None));
     let client_witness = witness.clone();
-    sim.client(client_ip, async move {
+    sim.start(client_ip, async move {
         let keys = prove_joined_recovery(client_ip, issuer_ip, receiver_ip).await?;
         *client_witness.lock().unwrap() = Some(keys);
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     use std::io::{Read, Seek};
     use tracing_subscriber::{Layer, layer::SubscriberExt};
     let mut logs = tempfile::tempfile().unwrap();
@@ -1025,7 +1026,7 @@ async fn prove_joined_recovery(
     receive_payload(b"before".as_slice(), initial_id.as_str())
         .await
         .context("initial WAN DATA probe")?;
-    turmoil::partition(issuer_ip, receiver_ip);
+    pulsebeam_sim_net::set_pair(issuer_ip, receiver_ip, pulsebeam_sim_net::Path::Partitioned)?;
     let bound = feed.state();
     anyhow::ensure!(bound.source_track_id.as_deref() == Some(initial_id.as_str()));
 
@@ -1054,7 +1055,7 @@ async fn prove_joined_recovery(
             feed.state()
         )
     })??;
-    turmoil::repair(issuer_ip, receiver_ip);
+    pulsebeam_sim_net::set_pair(issuer_ip, receiver_ip, pulsebeam_sim_net::Path::Open)?;
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let state = feed_updates
@@ -1184,18 +1185,16 @@ fn native_claims_h264_and_av1_senders_after_join() {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse().expect("simulation seed must be a u64"))
         .unwrap_or(NATIVE_RUNTIME_SEED);
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
     let subnet = reserve_subnet();
     let server = subnet_ip(subnet, 1);
     let client = subnet_ip(subnet, 2);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(25))
-        .rng_seed(seed)
-        .build();
-    sim.host(server, move || async move {
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(25))
+        .hosts([server, client])
+        .expect("valid simulation topology");
+    sim.serve(server, move || async move {
         sfu_node_builder(
             server,
             pulsebeam_runtime::rand::seeded_rng(seed),
@@ -1204,8 +1203,9 @@ fn native_claims_h264_and_av1_senders_after_join() {
         .run(tokio_util::sync::CancellationToken::new())
         .await
         .map_err(Into::into)
-    });
-    sim.client(client, async move {
+    })
+    .expect("register simulation host");
+    sim.start(client, async move {
         async move {
             let host = NativeHost::bind(client)?;
             let token = pulsebeam_server::sign_participant_token(
@@ -1472,7 +1472,7 @@ fn native_claims_h264_and_av1_senders_after_join() {
         }
         .await
         .map_err(Into::into)
-    });
+    }).expect("register simulation host");
     run_sim_or_timeout(&mut sim, Duration::from_secs(20)).expect("same-session video codec slots");
 }
 
@@ -1581,18 +1581,16 @@ fn native_roomless_reception_survives_join_and_leave() {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse().expect("simulation seed must be a u64"))
         .unwrap_or(NATIVE_RUNTIME_SEED);
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(30))
-        .rng_seed(seed)
-        .build();
     let subnet = reserve_subnet();
     let server_ip = subnet_ip(subnet, 1);
     let client_ip = subnet_ip(subnet, 2);
-    sim.host(server_ip, move || async move {
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(30))
+        .hosts([server_ip, client_ip])
+        .expect("valid simulation topology");
+    sim.serve(server_ip, move || async move {
         sfu_node_builder(
             server_ip,
             pulsebeam_runtime::rand::seeded_rng(seed),
@@ -1601,12 +1599,14 @@ fn native_roomless_reception_survives_join_and_leave() {
         .run(tokio_util::sync::CancellationToken::new())
         .await
         .map_err(Into::into)
-    });
-    sim.client(client_ip, async move {
+    })
+    .expect("register simulation host");
+    sim.start(client_ip, async move {
         roomless_presence_scenario(client_ip, server_ip)
             .await
             .map_err(Into::into)
-    });
+    })
+    .expect("register simulation host");
     run_sim_or_timeout(&mut sim, Duration::from_secs(30))
         .expect("roomless presence simulation failed");
 }

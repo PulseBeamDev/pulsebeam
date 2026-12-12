@@ -42,15 +42,12 @@ enum RoutingFixture<'a> {
 fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
     const SHARDS: usize = 2;
     let seed = crate::tests::common::sim_seed();
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let [issuer, peer, client] = [1, 2, 3].map(|host| subnet_ip(subnet, host));
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(35))
-        .rng_seed(seed)
-        .build();
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(35))
+        .hosts([issuer, peer, client])?;
     let root = tempfile::tempdir()?;
     let nodes = install_nodes(
         &mut sim,
@@ -63,7 +60,7 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
     )?;
     let witness = Rc::new(RefCell::new(None));
     let capture = witness.clone();
-    sim.client(client, async move {
+    sim.start(client, async move {
         let room = "admission-refinement";
         use crate::tests::native_state::WirePeer;
 
@@ -78,7 +75,7 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
             candidate.connection().to_owned(),
         ));
         Ok(())
-    });
+    })?;
 
     let mut logs = tempfile::tempfile()?;
     let subscriber = tracing_subscriber::registry().with(
@@ -227,7 +224,6 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
@@ -238,6 +234,7 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
         Duration::from_secs(20),
         root.path(),
         RoutingFixture::DirectQuicPair,
+        None,
     )?;
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
@@ -258,7 +255,7 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
         placement: (node, 7070).into(),
         edge: (node, 3478).into(),
     });
-    sim.client(client, async move {
+    sim.start(client, async move {
         match case {
             QuicVideoCase::Whole(capture) => {
                 Box::pin(prove_whole_video(
@@ -282,7 +279,7 @@ fn prove_provisioned_quic_video(case: QuicVideoCase) -> anyhow::Result<()> {
             }
         }
         Ok(())
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("two-node QUIC video: {error:#}"))
 }
@@ -293,15 +290,17 @@ fn provisioned_video_pair(
     duration: Duration,
     root: &std::path::Path,
     routing: RoutingFixture<'_>,
-) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 3])> {
+    extra_host: Option<IpAddr>,
+) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 3])> {
     let subnet = reserve_subnet();
     let [publisher, viewer, client] = [1, 2, 3].map(|host| subnet_ip(subnet, host));
-    let mut sim = turmoil::Builder::new()
-        .min_message_latency(latency)
-        .max_message_latency(latency)
-        .simulation_duration(duration)
-        .rng_seed(seed)
-        .build();
+    let mut sim = pulsebeam_sim_net::Config {
+        seed,
+        stop: duration,
+        latency: latency..=latency,
+        ..Default::default()
+    }
+    .hosts([publisher, viewer, client].into_iter().chain(extra_host))?;
     install_nodes(
         &mut sim,
         root,
@@ -318,7 +317,6 @@ fn prove_provisioned_av1(dd: bool, latency: Duration) -> anyhow::Result<()> {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
@@ -328,8 +326,9 @@ fn prove_provisioned_av1(dd: bool, latency: Duration) -> anyhow::Result<()> {
         Duration::from_secs(20),
         root.path(),
         RoutingFixture::Direct,
+        None,
     )?;
-    sim.client(client, async move {
+    sim.start(client, async move {
         crate::tests::native_state::av1::prove_warm_wan_av1(
             NativeHost::bind(client)?,
             publisher,
@@ -338,7 +337,7 @@ fn prove_provisioned_av1(dd: bool, latency: Duration) -> anyhow::Result<()> {
         )
         .await?;
         Ok(())
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(25))
         .map_err(|error| anyhow::anyhow!("two-node AV1 (DD={dd}) failed: {error:#}"))
 }
@@ -390,11 +389,11 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
 
+    let extra_host = isolation.then(|| subnet_ip(reserve_subnet(), 1));
     let (mut sim, [ingress, egress, client], mut regional) = if routed {
         let (sim, hosts, fixture) = regional::Fixture::cold_path(seed, root.path())?;
         (sim, hosts, Some(fixture))
@@ -405,6 +404,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
             Duration::from_secs(run_for),
             root.path(),
             RoutingFixture::DirectQuic,
+            extra_host,
         )?;
         (sim, hosts, None)
     };
@@ -431,12 +431,11 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
         .await
     };
     let wan = ((ingress, 7443).into(), (egress, 7443).into());
-    if isolation {
+    if let Some(source_client) = extra_host {
         // Native RTC and simulated QUIC allocate ephemeral ports independently.
-        let source_client = subnet_ip(reserve_subnet(), 1);
         let (publish, publication) = tokio::sync::oneshot::channel();
         let (viewer_lifetime, viewer_done) = tokio::sync::oneshot::channel::<()>();
-        sim.client(source_client, async move {
+        sim.start(source_client, async move {
             let (mut publisher, source) = connect(source_client).await?;
             publish
                 .send(source.publication_id().to_owned())
@@ -446,8 +445,8 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
                 _ = viewer_done => {},
             }
             Ok(())
-        });
-        sim.client(client, async move {
+        })?;
+        sim.start(client, async move {
             let _viewer_lifetime = viewer_lifetime;
             let publication = publication
                 .await
@@ -460,11 +459,11 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
             )
             .await?;
             Ok(())
-        });
+        })?;
         return run_sim_or_timeout(&mut sim, Duration::from_secs(run_for + 5))
             .map_err(|error| anyhow::anyhow!("VP9 viewer isolation: {error:#}"));
     }
-    sim.client(client, async move {
+    sim.start(client, async move {
         if let Some(fixture) = &mut regional {
             fixture.connect();
         }
@@ -530,7 +529,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
             return Err("VP9 did not cross the WAN".into());
         }
         Ok(())
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(run_for + 5))
         .map_err(|error| anyhow::anyhow!("VP9 WAN scenario: {error:#}"))
 }
@@ -727,7 +726,6 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
@@ -738,10 +736,11 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
         Duration::from_secs(32),
         root.path(),
         RoutingFixture::DirectQuic,
+        None,
     )?;
     let counter = pulsebeam::sim_metrics::routing_counter;
     let ladder_before = counter("wan_vp9_ladder_installed");
-    sim.client(client, async move {
+    sim.start(client, async move {
         let key = pulsebeam_server::insecure_dev_api_key()?;
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -778,7 +777,7 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
             result = replay(&mut publisher, &source, pulsebeam_runtime::time::Instant::now(), true) => result?,
         }
         Ok(())
-    });
+    })?;
     let before = counter("fabric_rtp_vp9_wan_enqueued");
     run_sim_or_timeout(&mut sim, Duration::from_secs(25)).map_err(|error| {
         anyhow::anyhow!(
@@ -801,16 +800,13 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let ips = [1, 2, 3].map(|host| subnet_ip(subnet, host));
     let client = subnet_ip(subnet, 4);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(25))
-        .rng_seed(seed)
-        .build();
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(25))
+        .hosts(ips.into_iter().chain([client]))?;
     let root = tempfile::tempdir()?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(3);
     let identities = install_nodes(
@@ -823,7 +819,7 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
         RoutingFixture::Direct,
     )?;
     drop(tx);
-    sim.client(client, async move {
+    sim.start(client, async move {
         async move {
             let key = pulsebeam_server::insecure_dev_api_key()?;
             let wall_now = std::time::SystemTime::now()
@@ -1156,10 +1152,13 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
         }
         .await
         .map_err(|error: anyhow::Error| anyhow::anyhow!("{error:#}").into())
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("WAN standby video simulation failed: {error:#}"))?;
-    println!("WAN standby video virtual elapsed: {:?}", sim.elapsed());
+    println!(
+        "WAN standby video virtual elapsed: {:?}",
+        pulsebeam_sim_net::elapsed()
+    );
     Ok(())
 }
 
@@ -1410,22 +1409,19 @@ fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let (node_ip, client_ip) = (subnet_ip(subnet, 1), subnet_ip(subnet, 2));
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(25))
-        .rng_seed(seed)
-        .build();
-    sim.host(node_ip, move || async move {
+    let mut sim =
+        crate::tests::common::network(seed, Duration::from_secs(25)).hosts([node_ip, client_ip])?;
+    sim.serve(node_ip, move || async move {
         sfu_node_builder(node_ip, pulsebeam_runtime::rand::seeded_rng(seed), 2)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
-    });
-    sim.client(client_ip, async move {
+    })?;
+    sim.start(client_ip, async move {
         prove_payload(
             client_ip,
             node_ip,
@@ -1440,13 +1436,13 @@ fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
         .await
         .map(|_| ())
         .map_err(Into::into)
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("two-shard Ordered simulation failed: {error:#}"))
 }
 
 pub(super) fn install_provisioned_nodes(
-    sim: &mut turmoil::Sim<'_>,
+    sim: &mut pulsebeam_sim_net::Driver,
     root: &std::path::Path,
     ips: &[IpAddr],
     edges: &[(usize, usize)],
@@ -1464,7 +1460,7 @@ pub(super) fn install_provisioned_nodes(
 }
 
 fn install_nodes(
-    sim: &mut turmoil::Sim<'_>,
+    sim: &mut pulsebeam_sim_net::Driver,
     root: &std::path::Path,
     ips: &[IpAddr],
     edges: &[(usize, usize)],
@@ -1593,7 +1589,7 @@ fn install_nodes(
         let enrolled = std::cell::RefCell::new(enrolled);
         let ports = std::cell::RefCell::new(std::mem::take(&mut regional_ports[index]));
         let identities: Vec<_> = nodes.iter().map(|entry| entry.2.0).collect();
-        sim.host(ip, move || {
+        sim.serve(ip, move || {
             let options = options.clone();
             let standby = standby.clone();
             let registry = registry.clone();
@@ -1639,7 +1635,7 @@ fn install_nodes(
                     .await
                     .map_err(Into::into)
             }
-        });
+        })?;
     }
     Ok(nodes
         .into_iter()
@@ -1671,7 +1667,6 @@ fn prove_provisioned_cluster(
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
@@ -1698,24 +1693,21 @@ fn prove_provisioned_cluster(
     } else {
         Vec::new()
     };
-    let mut builder = turmoil::Builder::new();
-    if repair == RepairProof::DataHandoff {
-        // The only loss in this case is the named handoff fault, not path jitter.
-        let latency = Duration::from_millis(1);
-        builder
-            .min_message_latency(latency)
-            .max_message_latency(latency);
+    let mut sim = pulsebeam_sim_net::Config {
+        seed,
+        stop: Duration::from_secs(if relays.is_some() || exercise_media_repair {
+            40
+        } else {
+            25
+        }),
+        latency: if repair == RepairProof::DataHandoff {
+            Duration::from_millis(1)..=Duration::from_millis(1)
+        } else {
+            Duration::ZERO..=Duration::from_millis(100)
+        },
+        ..Default::default()
     }
-    let mut sim = builder
-        .simulation_duration(Duration::from_secs(
-            if relays.is_some() || exercise_media_repair {
-                40
-            } else {
-                25
-            },
-        ))
-        .rng_seed(seed)
-        .build();
+    .hosts(ips.iter().copied().chain([client_ip]))?;
 
     let identities = install_provisioned_nodes(&mut sim, root.path(), &ips, edges, seed)?;
     let left_id = identities[0];
@@ -1723,7 +1715,7 @@ fn prove_provisioned_cluster(
     let witness = Arc::new(Mutex::new(None));
     let capture = witness.clone();
     let verify_subscriptions = edges == [(0, 1)];
-    sim.client(client_ip, async move {
+    sim.start(client_ip, async move {
         let keys = prove_payload(
             client_ip,
             publisher_ip,
@@ -1742,7 +1734,7 @@ fn prove_provisioned_cluster(
         .await?;
         *capture.lock().unwrap() = Some(keys);
         Ok(())
-    });
+    })?;
     let mut logs = tempfile::tempfile()?;
     let subscriber = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
@@ -2259,7 +2251,7 @@ async fn prove_payload(
         const DURING_PARTITION: &[u8] = b"must not cross the retired WAN paths";
         const AFTER_REPAIR: &[u8] = b"fresh payload after WAN path recovery";
         for relay in relays {
-            turmoil::partition(relay, viewer_ip);
+            pulsebeam_sim_net::set_pair(relay, viewer_ip, pulsebeam_sim_net::Path::Partitioned)?;
         }
         if let Ok(result) = wait_payload(
             DURING_PARTITION,
@@ -2271,7 +2263,7 @@ async fn prove_payload(
             result?;
         }
         for relay in relays.into_iter().rev() {
-            turmoil::repair(relay, viewer_ip);
+            pulsebeam_sim_net::set_pair(relay, viewer_ip, pulsebeam_sim_net::Path::Open)?;
         }
         let before_recovery = branch_receipts();
         let before_upstream = upstream_receipts();

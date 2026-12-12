@@ -129,17 +129,14 @@ fn directed_cut_and_repair() -> anyhow::Result<()> {
 
 fn run_program(program: Program) -> anyhow::Result<Option<Failure>> {
     let seed = program.seed;
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let ips = [1, 2, 3].map(|host| subnet_ip(subnet, host));
     let client = subnet_ip(subnet, 4);
     let root = tempfile::tempdir()?;
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(24))
-        .rng_seed(seed)
-        .build();
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(24))
+        .hosts(ips.into_iter().chain([client]))?;
     let mut fixture = single_region();
     install_nodes(
         &mut sim,
@@ -152,11 +149,11 @@ fn run_program(program: Program) -> anyhow::Result<Option<Failure>> {
     )?;
     let failure = Rc::new(RefCell::new(None));
     let observe = Rc::clone(&failure);
-    sim.client(client, async move {
+    sim.start(client, async move {
         fixture.connect();
         *observe.borrow_mut() = observe_program(&program, client, ips).await?;
         Ok(())
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(15))
         .map_err(|error| anyhow::anyhow!("regional replay: {error:#}"))?;
     Ok(failure.take())
@@ -216,7 +213,7 @@ async fn observe_program(
         })
     };
 
-    turmoil::partition_oneway(from, to);
+    pulsebeam_sim_net::set_path(from, to, pulsebeam_sim_net::Path::Partitioned)?;
     let before_cut_probe = traffic();
     source.send(CUT.to_vec(), None).await?;
     if let Ok(output) = timeout(
@@ -229,7 +226,11 @@ async fn observe_program(
     }
     anyhow::ensure!(traffic() == before_cut_probe, "cut link received WAN data");
 
-    turmoil::repair_oneway(ips[program.repair.from], ips[program.repair.to]);
+    pulsebeam_sim_net::set_path(
+        ips[program.repair.from],
+        ips[program.repair.to],
+        pulsebeam_sim_net::Path::Open,
+    )?;
     let before_repair_probe = traffic();
     let output = timeout(DEADLINE, async {
         let mut ticks = interval(Duration::from_millis(75));

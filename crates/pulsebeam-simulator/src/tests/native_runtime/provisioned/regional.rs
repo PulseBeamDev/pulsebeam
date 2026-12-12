@@ -65,7 +65,7 @@ impl Fixture {
     pub(super) fn cold_path(
         seed: u64,
         root: &std::path::Path,
-    ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 3], Self)> {
+    ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 3], Self)> {
         let (sim, [publisher, _, _, viewer, client], fixture) =
             Self::cold_path_with_enrollment(seed, root, None)?;
         Ok((sim, [publisher, viewer, client], fixture))
@@ -75,7 +75,7 @@ impl Fixture {
         seed: u64,
         root: &std::path::Path,
         enrollment: Option<recovery::Enrollment>,
-    ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
+    ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5], Self)> {
         Self::cold_path_configured(seed, root, true, enrollment, Duration::from_secs(24))
     }
 
@@ -85,7 +85,7 @@ impl Fixture {
         quic: bool,
         enrollment: Option<recovery::Enrollment>,
         duration: Duration,
-    ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
+    ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5], Self)> {
         use SimRegionalRole::{Gateway, Router};
         let mut fixture = Self {
             roles: vec![Router, Gateway, Gateway, Router],
@@ -107,12 +107,13 @@ impl Fixture {
         let [publisher, border_a, border_b, viewer, client] =
             [1, 2, 3, 4, 5].map(|host| subnet_ip(subnet, host));
         let latency = Duration::from_millis(5);
-        let mut sim = turmoil::Builder::new()
-            .min_message_latency(latency)
-            .max_message_latency(latency)
-            .simulation_duration(duration)
-            .rng_seed(seed)
-            .build();
+        let mut sim = pulsebeam_sim_net::Config {
+            seed,
+            stop: duration,
+            latency: latency..=latency,
+            ..Default::default()
+        }
+        .hosts([publisher, border_a, border_b, viewer, client])?;
         install_nodes(
             &mut sim,
             root,
@@ -256,16 +257,13 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let ips = [1, 2, 3, 4].map(|host| subnet_ip(subnet, host));
     let client = subnet_ip(subnet, 5);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(65))
-        .rng_seed(seed)
-        .build();
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(65))
+        .hosts(ips.into_iter().chain([client]))?;
     let root = tempfile::tempdir()?;
     let mut fixture = Fixture {
         roles: vec![Router, Router, Edge, Edge],
@@ -287,12 +285,12 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         None,
         RoutingFixture::Regional(&mut fixture, false),
     )?;
-    sim.client(client, async move {
+    sim.start(client, async move {
         fixture.connect();
         prove_weighted(client, ips, fixture.costs, &mut fixture.streams)
             .await
             .map_err(Into::into)
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(15))
         .map_err(|error| anyhow::anyhow!("regional weighted routes: {error:#}"))
 }
@@ -327,17 +325,14 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let ips = [1, 2, 3].map(|host| subnet_ip(subnet, host));
     let client = subnet_ip(subnet, 4);
     let root = tempfile::tempdir()?;
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(20))
-        .rng_seed(seed)
-        .build();
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(20))
+        .hosts(ips.into_iter().chain([client]))?;
     let project = ProjectId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 55]);
     let dev_key = pulsebeam_server::insecure_dev_api_key()?;
     let (_, secret) = dev_key.rsplit_once('.').context("development key format")?;
@@ -360,7 +355,7 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
         None,
         RoutingFixture::Regional(&mut fixture, false),
     )?;
-    sim.client(client, async move {
+    sim.start(client, async move {
         fixture.connect();
         let observe = async {
             let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
@@ -471,7 +466,7 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
             Ok(())
         };
         observe.await.map_err(Into::into)
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .map_err(|error| anyhow::anyhow!("regional project isolation: {error:#}"))
 }
@@ -584,19 +579,21 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let ips = [1, 2, 3, 4].map(|host| subnet_ip(subnet, host));
     let client = subnet_ip(subnet, 5);
     let latency = Duration::from_millis(5);
-    let mut sim = turmoil::Builder::new()
-        .min_message_latency(latency)
-        .max_message_latency(latency)
-        .simulation_duration(Duration::from_secs(24))
-        .rng_seed(seed)
-        .build();
+    let control_ip =
+        matches!(scenario, ProtectionCase::AuthorizationCutoff).then(|| subnet_ip(subnet, 6));
+    let mut sim = pulsebeam_sim_net::Config {
+        seed,
+        stop: Duration::from_secs(24),
+        latency: latency..=latency,
+        ..Default::default()
+    }
+    .hosts(ips.into_iter().chain([client]).chain(control_ip))?;
     let root = tempfile::tempdir()?;
 
     let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
@@ -645,16 +642,10 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     };
     let publisher_name = "video-publisher";
     let publish = token(publisher_name, &["join", "publish"])?;
-    let control_viewer = matches!(scenario, ProtectionCase::AuthorizationCutoff).then(|| {
-        authorization::ControlViewer::install(
-            &mut sim,
-            subnet_ip(subnet, 6),
-            ips[3],
-            publisher_name,
-            TRACK,
-        )
+    let control_viewer = control_ip.map(|ip| {
+        authorization::ControlViewer::install(&mut sim, ip, ips[3], publisher_name, TRACK)
     });
-    sim.client(client, async move {
+    sim.start(client, async move {
         fixture.connect();
         let inspect = inspect.await?;
         let (mut publisher, source) = connect_dd_publisher(
@@ -847,7 +838,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     };
                     let before = frame().await.context("no picture before losing both WAN arms")?;
                     for relay in [ips[1], ips[2]] {
-                        turmoil::partition(relay, ips[3]);
+                        pulsebeam_sim_net::set_pair(relay, ips[3],pulsebeam_sim_net::Path::Partitioned)?;
                     }
                     timeout(Duration::from_secs(2), wait(false))
                         .await.context("protection remained admitted in isolation")??;
@@ -856,7 +847,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     anyhow::ensure!(sink.try_next_frame().is_none(), "viewer decoded during total WAN isolation");
                     // Restore only the primary. Playback may recover, but the
                     // still-isolated standby cannot justify protection again.
-                    turmoil::repair(ips[1], ips[3]);
+                    pulsebeam_sim_net::set_pair(ips[1], ips[3],pulsebeam_sim_net::Path::Open)?;
                     let degraded = fresh_picture(before.rtp_timestamp).await?;
                     anyhow::ensure!(!inspect.media_protection(room, publication).await.map_err(relay_error)?,
                         "a single restored path readmitted protection");
@@ -866,7 +857,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     }
                     // Packet delivery can return even when feedback timeout has
                     // closed the old standby association.
-                    turmoil::repair(ips[2], ips[3]);
+                    pulsebeam_sim_net::set_pair(ips[2], ips[3],pulsebeam_sim_net::Path::Open)?;
                     fresh_picture(watermark).await?;
                 }
                 ProtectionCase::StandbyLoss => {
@@ -877,14 +868,14 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                             if control_cut {
                                 fixture.streams[3].disconnect().await;
                             } else {
-                                turmoil::partition_oneway(ips[2], ips[3]);
+                                pulsebeam_sim_net::set_path(ips[2], ips[3],pulsebeam_sim_net::Path::Partitioned)?;
                             }
                             timeout(Duration::from_secs(2), wait(false))
                                 .await.context("protection stayed admitted without a fresh standby")??;
                             if control_cut {
                                 fixture.streams[3].connect();
                             } else {
-                                turmoil::repair_oneway(ips[2], ips[3]);
+                                pulsebeam_sim_net::set_path(ips[2], ips[3],pulsebeam_sim_net::Path::Open)?;
                             }
                             timeout(Duration::from_secs(4), wait(true))
                                 .await.context("protection did not rewarm after standby rejoined")??;
@@ -939,7 +930,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         };
         pulsebeam_runtime::select! { result = observe => result, result = send => result }
             .map_err(Into::into)
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("regional H264 protection ({scenario:?}): {error:#}"))
 }
@@ -964,16 +955,13 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let ips = [1, 2, 3, 4, 5, 6, 7, 8].map(|host| subnet_ip(subnet, host));
     let client = subnet_ip(subnet, 9);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(48))
-        .rng_seed(seed)
-        .build();
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(48))
+        .hosts(ips.into_iter().chain([client]))?;
     let root = tempfile::tempdir()?;
     let mut fixture = Fixture {
         roles: vec![
@@ -1005,12 +993,12 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
         None,
         RoutingFixture::Regional(&mut fixture, false),
     )?;
-    sim.client(client, async move {
+    sim.start(client, async move {
         fixture.connect();
         prove_siblings(client, ips, &fixture.costs[6], &mut fixture.streams)
             .await
             .map_err(|error| anyhow::anyhow!("{error:#}").into())
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(15))
         .map_err(|error| anyhow::anyhow!("sibling media: {error:#}"))
 }
@@ -1161,7 +1149,7 @@ async fn prove_siblings(
     // only viable gateway. Either initial choice must support this round trip.
     for link in [primary, primary + 2] {
         let (from, to) = SIBLING_EDGES[link];
-        turmoil::repair(ips[from], ips[to]);
+        pulsebeam_sim_net::set_pair(ips[from], ips[to], pulsebeam_sim_net::Path::Open)?;
         controls[link].connect();
     }
     withdraw_sibling_gateway(ips, controls, alternate).await;
@@ -1185,7 +1173,8 @@ async fn prove_siblings(
 async fn withdraw_sibling_gateway(ips: [IpAddr; 8], controls: &mut [ControlBridge], border: usize) {
     for link in [border, border + 2] {
         let (from, to) = SIBLING_EDGES[link];
-        turmoil::partition(ips[from], ips[to]);
+        pulsebeam_sim_net::set_pair(ips[from], ips[to], pulsebeam_sim_net::Path::Partitioned)
+            .expect("registered path");
         controls[link].disconnect().await;
     }
 }
@@ -1555,15 +1544,16 @@ async fn prove_weighted(
 
     // Stall just viewer B's last mile. Both WAN branches must still carry
     // exactly one copy, and viewer A must receive before B's link is released.
-    turmoil::hold(ips[3], client);
+    pulsebeam_sim_net::set_pair(ips[3], client, pulsebeam_sim_net::Path::Held)?;
     let (impaired, released_at) = tokio::join!(
         world.probe("viewer-b-held", &both, [0, 0, 1, 1, 1]),
         async {
             tokio::time::sleep(Duration::from_millis(140)).await;
-            turmoil::release(ips[3], client);
-            tokio::time::Instant::now()
+            pulsebeam_sim_net::set_pair(ips[3], client, pulsebeam_sim_net::Path::Open)?;
+            Ok::<_, std::io::Error>(tokio::time::Instant::now())
         },
     );
+    let released_at = released_at?;
     let impaired = impaired?;
     anyhow::ensure!(
         impaired.arrival(0)? < released_at && impaired.arrival(1)? >= released_at,
@@ -1585,7 +1575,7 @@ async fn prove_weighted(
     let upstream_control = &control[2].counts;
     let control_before = upstream_control.get();
     let viewer_generation = b.snapshot().generation.context("live viewer B")?;
-    turmoil::partition(ips[0], ips[1]);
+    pulsebeam_sim_net::set_pair(ips[0], ips[1], pulsebeam_sim_net::Path::Partitioned)?;
     tokio::time::sleep(Duration::from_secs(7)).await;
     world
         .probe("blackholed", &[(&receiver_b, false)], [0; 5])
@@ -1598,7 +1588,7 @@ async fn prove_weighted(
             .all(|(after, before)| after.frames > before.frames),
         "the same regional streams must stay active when the media path is blackholed"
     );
-    turmoil::repair(ips[0], ips[1]);
+    pulsebeam_sim_net::set_pair(ips[0], ips[1], pulsebeam_sim_net::Path::Open)?;
     world.warm("path-restored", &[&receiver_b]).await?;
     world.probe("after-blackhole", &b_only, relay_b).await?;
     println!("[simulation-premise] regional-path media-blackhole-control-progress");

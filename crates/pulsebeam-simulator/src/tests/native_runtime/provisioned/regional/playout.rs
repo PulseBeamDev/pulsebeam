@@ -144,7 +144,7 @@ fn wan_marker(bytes: &[u8]) -> Option<(u16, WanMarker)> {
 }
 
 fn elapsed() -> Duration {
-    turmoil::sim_elapsed().expect("regional protection must run under simulation")
+    pulsebeam_sim_net::elapsed()
 }
 
 enum CallbackKind {
@@ -379,7 +379,11 @@ pub(super) async fn prove(
                 );
                 anyhow::ensure!(!route.admitted().await?, "drained leg was still admitted");
             }
-            turmoil::partition(route.relays[0], route.edge);
+            pulsebeam_sim_net::set_pair(
+                route.relays[0],
+                route.edge,
+                pulsebeam_sim_net::Path::Partitioned,
+            )?;
             // Keep the pre-cut ordinary route selected for the initial bridge.
             sleep(ROUTE_LOSS_DELAY).await;
             route.primary_control.disconnect().await;

@@ -483,22 +483,19 @@ pub(super) fn prove_joined_rtc_install() -> anyhow::Result<()> {
 
 fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
     let seed = super::super::common::sim_seed();
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
     let (server, client) = (subnet_ip(subnet, 1), subnet_ip(subnet, 2));
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(15))
-        .rng_seed(seed)
-        .build();
-    sim.host(server, move || async move {
+    let mut sim =
+        crate::tests::common::network(seed, Duration::from_secs(15)).hosts([server, client])?;
+    sim.serve(server, move || async move {
         sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
-    });
-    sim.client(client, async move {
+    })?;
+    sim.start(client, async move {
         let host = NativeHost::bind(client)?;
         let (_, _lease) = host.runtime()?;
         match case {
@@ -519,7 +516,7 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
             }
         }
         Ok(())
-    });
+    })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("public RTC ({shards} shards): {error:#}"))
 }

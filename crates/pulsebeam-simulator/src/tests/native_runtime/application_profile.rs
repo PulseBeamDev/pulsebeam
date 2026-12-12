@@ -379,20 +379,27 @@ fn application_subscription_profile() {
     let mode = std::env::var("PULSEBEAM_PROFILE_MODE").unwrap();
     assert!(matches!(mode.as_str(), "exact" | "set"));
     let seed = NATIVE_RUNTIME_SEED;
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
     let cluster = tempfile::tempdir().unwrap();
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(150))
-        .rng_seed(seed)
-        .build();
     let subnet = reserve_subnet();
     let server = subnet_ip(subnet, 1);
     let client = subnet_ip(subnet, 2);
+    let has_replacement = offered <= BUDGET;
+    let feed_count = offered + usize::from(has_replacement);
+    let publishers: Vec<_> = (0..feed_count.div_ceil(TRACKS_PER_HOST))
+        .map(|host| subnet_ip(subnet, (host + 3).try_into().unwrap()))
+        .collect();
     let data_dir = cluster.path().to_owned();
-    sim.host(server, move || {
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(150))
+        .hosts(
+            [server, client]
+                .into_iter()
+                .chain(publishers.iter().copied()),
+        )
+        .expect("valid simulation topology");
+    sim.serve(server, move || {
         let data_dir = data_dir.clone();
         async move {
             let gossip = "127.0.0.1:7946".parse().unwrap();
@@ -413,17 +420,15 @@ fn application_subscription_profile() {
                 .await
                 .map_err(Into::into)
         }
-    });
-    let has_replacement = offered <= BUDGET;
-    let feed_count = offered + usize::from(has_replacement);
+    })
+    .expect("register simulation host");
     let mut feeds = Vec::with_capacity(feed_count);
-    for host in 0..feed_count.div_ceil(TRACKS_PER_HOST) {
-        let ip = subnet_ip(subnet, (host + 3).try_into().unwrap());
+    for (host, ip) in publishers.into_iter().enumerate() {
         let id = format!("publisher-{host:03}");
         let (owner, commands) = mpsc::channel(1);
         let commands = RefCell::new(Some(commands));
         let host_id = id.clone();
-        sim.host(ip, move || {
+        sim.serve(ip, move || {
             let commands = commands.borrow_mut().take().expect("no publisher restart");
             let id = host_id.clone();
             async move {
@@ -431,7 +436,8 @@ fn application_subscription_profile() {
                     .await
                     .map_err(Into::into)
             }
-        });
+        })
+        .expect("register simulation host");
         for track in host * TRACKS_PER_HOST..((host + 1) * TRACKS_PER_HOST).min(feed_count) {
             feeds.push(Feed {
                 name: (id.clone(), format!("camera-{track:03}")),
@@ -440,7 +446,7 @@ fn application_subscription_profile() {
         }
     }
     let replacement = if has_replacement { feeds.pop() } else { None };
-    sim.client(client, async move {
+    sim.start(client, async move {
         workload(
             NativeHost::bind(client)?,
             server,
@@ -450,6 +456,7 @@ fn application_subscription_profile() {
         )
         .await
         .map_err(Into::into)
-    });
+    })
+    .expect("register simulation host");
     run_sim_or_timeout(&mut sim, Duration::from_secs(60)).unwrap();
 }

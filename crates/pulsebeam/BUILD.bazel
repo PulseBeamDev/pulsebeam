@@ -807,7 +807,7 @@ SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + vari
 
 [rust_library(
     name = target,
-    testonly = variant != "control",
+    testonly = True,
     tags = [] if variant == "control" else ["manual"],
     crate_name = "pulsebeam",
     crate_root = "src/lib.rs" if variant == "control" else ":calibration-" + variant + "-root",
@@ -819,7 +819,7 @@ SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + vari
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = _SIM_DEPS + ["//crates/pulsebeam-udp:pulsebeam-udp-sim", "//crates/pulsebeam-runtime:pulsebeam-runtime-sim"],
+    deps = _SIM_DEPS + ["//crates/pulsebeam-udp:pulsebeam-udp-net", "//crates/pulsebeam-runtime:pulsebeam-runtime-net"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 ) for variant, target in SIM_LIBRARIES.items()]
 

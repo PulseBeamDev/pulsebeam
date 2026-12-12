@@ -13,18 +13,17 @@ fn sparse_regional_rooms_isolate_catalog_and_delivery_under_churn() -> anyhow::R
     let rooms = setting("PULSEBEAM_REGIONAL_SCALE_ROOMS", 1, ROOM_LIMIT)?.unwrap_or(DEFAULT_ROOMS);
     let duration = Duration::from_secs(24 + rooms as u64 / 8);
     let seed = crate::tests::common::sim_seed();
-    let _sim_clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
     let (mut sim, [origin, _, _, edge, client], mut fixture) =
         Fixture::cold_path_configured(seed, root.path(), false, None, duration)?;
-    sim.client(client, async move {
+    sim.start(client, async move {
         fixture.connect();
         exercise(client, origin, edge, &fixture.streams, rooms)
             .await
             .map_err(Into::into)
-    });
+    })?;
     run_sim_or_timeout(&mut sim, duration)
         .map_err(|error| anyhow::anyhow!("regional scale profile: {error:#}"))
 }

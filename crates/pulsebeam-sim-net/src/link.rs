@@ -40,6 +40,7 @@ struct Link {
     latency: Option<RangeInclusive<Duration>>,
     held: BTreeMap<Deadline, Flight>,
     queued: usize,
+    tcp_tail: Duration,
 }
 
 struct Lifetime {
@@ -51,6 +52,7 @@ pub(super) struct Links {
     hosts: BTreeMap<IpAddr, Lifetime>,
     paths: BTreeMap<Edge, Link>,
     latency: RangeInclusive<Duration>,
+    tick: Duration,
     rng: fastrand::Rng,
     limit: usize,
     pending: BTreeMap<Deadline, Flight>,
@@ -93,6 +95,7 @@ impl Links {
                 .collect(),
             paths: BTreeMap::new(),
             latency: config.latency.clone(),
+            tick: config.tick,
             rng: fastrand::Rng::with_seed(config.seed),
             limit: config.packets_per_path,
             pending: BTreeMap::new(),
@@ -174,6 +177,7 @@ impl Links {
                 self.counters.dropped = self.counters.dropped.saturating_add(link.queued as u64);
                 link.held.clear();
                 link.queued = 0;
+                link.tcp_tail = Duration::ZERO;
             }
         }
     }
@@ -190,12 +194,33 @@ impl Links {
             return Ok(());
         }
         let range = link.latency.as_ref().unwrap_or(&self.latency);
-        let ns = self
-            .rng
-            .u128(range.start().as_nanos()..=range.end().as_nanos());
-        let delay =
-            Duration::from_nanos(u64::try_from(ns).map_err(|_| io::ErrorKind::InvalidInput)?);
-        let due = now.checked_add(delay).ok_or(io::ErrorKind::InvalidInput)?;
+        // Independent path jitter with a bounded exponential tail (rate 5).
+        let span = range.end().saturating_sub(*range.start());
+        let delay = if span.is_zero() {
+            *range.start()
+        } else {
+            let fraction = (-(-self.rng.f64()).ln_1p() / 5.0).min(1.0);
+            // Sample jitter in scheduler quanta. Sub-tick noise must not
+            // randomly permute a burst delivered in the same network turn.
+            let jitter = span.mul_f64(fraction).min(span);
+            let residual = jitter
+                .as_nanos()
+                .checked_rem(self.tick.as_nanos())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let residual = Duration::from_nanos(
+                u64::try_from(residual).map_err(|_| io::ErrorKind::InvalidInput)?,
+            );
+            range
+                .start()
+                .saturating_add(jitter.saturating_sub(residual))
+        };
+        let mut due = now.checked_add(delay).ok_or(io::ErrorKind::InvalidInput)?;
+        // Model a FIFO stream path. The kernel discards out-of-order segments,
+        // so independent jitter inside one TCP burst would synthesize loss.
+        if matches!(packet.payload, Transport::Tcp(_)) {
+            due = due.max(link.tcp_tail);
+            link.tcp_tail = due;
+        }
         self.sequence = self
             .sequence
             .checked_add(1)

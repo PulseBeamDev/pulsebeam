@@ -154,13 +154,19 @@ pub fn sfu_node_builder(
     builder
 }
 
-/// Run a Turmoil simulation run with a real-time timeout.
-///
-/// This prevents tests from hanging forever if the simulation time stops advancing.
-///
-/// The timeout is enforced by periodically stepping the simulation and checking the
-/// wall clock.
-pub fn run_sim_or_timeout(sim: &mut turmoil::Sim<'_>, timeout: Duration) -> turmoil::Result<()> {
+pub fn network(seed: u64, stop: Duration) -> pulsebeam_sim_net::Config {
+    pulsebeam_sim_net::Config {
+        seed,
+        stop,
+        latency: Duration::ZERO..=Duration::from_millis(100),
+        ..Default::default()
+    }
+}
+
+pub fn run_sim_or_timeout(
+    sim: &mut pulsebeam_sim_net::Driver,
+    timeout: Duration,
+) -> pulsebeam_sim_net::Result<()> {
     let start = Instant::now();
 
     loop {

@@ -35,7 +35,6 @@ fn network(tcp_window: Option<NonZeroUsize>) -> std::io::Result<Driver> {
 
 #[test]
 fn pooled_http_post_survives_partition_without_duplicate_admission() {
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     let connections = Arc::new(AtomicUsize::new(0));
     let admissions = Arc::new(AtomicUsize::new(0));
     let mut sim = network(None).unwrap();
@@ -123,7 +122,6 @@ fn pooled_http_post_survives_partition_without_duplicate_admission() {
 fn retransmitted_fin_drains_after_receive_backpressure() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     const PAYLOAD: &[u8] = b"ordered exactly once";
     let mut sim = network(NonZeroUsize::new(PAYLOAD.len())).unwrap();
     sim.start(SERVER, async {

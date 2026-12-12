@@ -300,38 +300,39 @@ fn prove(shards: usize) {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|seed| seed.parse().unwrap())
         .unwrap_or(1);
-    let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(DEADLINE)
-        .rng_seed(seed)
-        .build();
     let subnet = reserve_subnet();
     let server = subnet_ip(subnet, 1);
-    sim.host(server, move || async move {
+    let publisher_ip = subnet_ip(subnet, 2);
+    let receiver_ip = subnet_ip(subnet, 3);
+    let mut sim = crate::tests::common::network(seed, DEADLINE)
+        .hosts([server, publisher_ip, receiver_ip])
+        .expect("valid simulation topology");
+    sim.serve(server, move || async move {
         sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
-    });
+    })
+    .expect("register simulation host");
     let (steps, inputs) = mpsc::channel(1);
     let (done, outcomes) = mpsc::channel(1);
-    let publisher_ip = subnet_ip(subnet, 2);
-    let receiver_ip = subnet_ip(subnet, 3);
-    sim.client(publisher_ip, async move {
+    sim.start(publisher_ip, async move {
         tokio::time::timeout(DEADLINE, publisher(publisher_ip, server, inputs, done))
             .await
             .context("byte publisher deadline")??;
         Ok(())
-    });
-    sim.client(receiver_ip, async move {
+    })
+    .expect("register simulation host");
+    sim.start(receiver_ip, async move {
         tokio::time::timeout(DEADLINE, receiver(receiver_ip, server, steps, outcomes))
             .await
             .context("byte receiver deadline")??;
         Ok(())
-    });
+    })
+    .expect("register simulation host");
     run_sim_or_timeout(&mut sim, Duration::from_secs(30)).expect("WebRTC byte-record lifetime");
 }
 

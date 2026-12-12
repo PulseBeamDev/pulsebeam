@@ -541,7 +541,7 @@ pub(in crate::tests) async fn replay_observed_h264(
     observe: &mut dyn FnMut(H264BasePicture) -> Duration,
 ) -> Result<()> {
     let start = Instant::now();
-    let elapsed = turmoil::sim_elapsed().context("stamp H264 source in simulation")?;
+    let elapsed = pulsebeam_sim_net::elapsed();
     replay_capture(
         publisher,
         source,
