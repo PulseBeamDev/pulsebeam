@@ -106,7 +106,16 @@ impl ReceiveFeedback {
             Some(PacketFeedbackKind::Rfc8888) => (SpaceId(u64::from(ssrc)), sequence),
             None => return,
         };
-        let sequence = extend(receiver.highest(space).map(|id| id.0), sequence);
+        let sequence = match receiver.highest(space) {
+            // Leave room for reordered receipts from the preceding cycle.
+            None => (1 << 16) + u64::from(sequence),
+            Some(PacketId(highest)) => {
+                let Ok(position) = pulsebeam_core::rtp_serial::extend_u16(sequence, highest) else {
+                    return;
+                };
+                position
+            }
+        };
         let _ = receiver.observe(
             EPOCH,
             Receipt {
@@ -302,15 +311,6 @@ fn ticks(at: Duration) -> u64 {
     (at.as_micros() / 250) as u64
 }
 
-fn extend(highest: Option<u64>, sequence: u16) -> u64 {
-    let Some(highest) = highest else {
-        return u64::from(sequence) + 65536;
-    };
-    highest.saturating_add_signed(i64::from(i16::from_be_bytes(
-        sequence.wrapping_sub(highest as u16).to_be_bytes(),
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +350,7 @@ mod tests {
         receiver.reserve(usize::MAX).unwrap();
         receiver.observe(start, 7, 99, Some(u16::MAX - 1), None);
         receiver.observe(at(start, 1), 8, 50, Some(0), None);
+        receiver.observe(at(start, 1), 8, 51, Some(0x8000), None);
         receiver.observe(at(start, 2), 9, 1, Some(u16::MAX), None);
         receiver.observe(at(start, 3), 9, 1, Some(u16::MAX), None);
         assert!(receiver.poll(at(start, 49), 9).is_none());

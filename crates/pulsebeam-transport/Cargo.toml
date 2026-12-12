@@ -14,7 +14,7 @@ workspace = true
 
 [features]
 default = ["datagram"]
-datagram = ["dep:pulsebeam-cc", "dep:pulsebeam-feedback", "dep:noq-proto", "dep:rustls", "dep:rcgen", "dep:sha2"]
+datagram = ["dep:pulsebeam-core", "dep:pulsebeam-cc", "dep:pulsebeam-feedback", "dep:noq-proto", "dep:rustls", "dep:rcgen", "dep:sha2"]
 dtls-srtp = ["dep:pulsebeam-core", "dep:is", "dep:str0m", "dep:pulsebeam-cc", "dep:pulsebeam-feedback"]
 test-utils = ["pulsebeam-dtls/test-utils"]
 

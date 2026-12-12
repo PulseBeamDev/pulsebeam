@@ -412,7 +412,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
 
 #[test]
 fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
-    use pulsebeam_core::rtp_serial::nack::{NackSchedule, Timing};
+    use pulsebeam_core::rtp_nack::{NackSchedule, Timing};
 
     use crate::dtls_srtp::wan::{
         Direction,

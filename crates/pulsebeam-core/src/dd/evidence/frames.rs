@@ -58,8 +58,11 @@ impl Frames {
     }
 
     pub fn observe(&mut self, sequence: u64, evidence: &Qualified) -> FrameStatus {
-        let raw = u64::from(evidence.descriptor.frame_number);
-        let Some(number) = self.high.map_or(Some(raw), |high| extend_frame(high, raw)) else {
+        let raw = evidence.descriptor.frame_number;
+        let Ok(number) = self.high.map_or_else(
+            || Ok(u64::from(raw)),
+            |high| crate::rtp_serial::extend_u16(raw, high),
+        ) else {
             return FrameStatus::Unresolved;
         };
         let high = self.high.map_or(number, |high| high.max(number));
@@ -93,9 +96,9 @@ impl Frames {
     /// Check behind the forwarding frontier without establishing a new frame
     /// or advancing the frame-number anchor.
     pub fn observe_late(&mut self, sequence: u64, evidence: &Qualified) -> FrameStatus {
-        let number = self
-            .high
-            .and_then(|high| extend_frame(high, u64::from(evidence.descriptor.frame_number)));
+        let number = self.high.and_then(|high| {
+            crate::rtp_serial::extend_u16(evidence.descriptor.frame_number, high).ok()
+        });
         let Some((number, frame)) = number.and_then(|n| self.frames.get_mut(&n).map(|f| (n, f)))
         else {
             return FrameStatus::Unresolved;
@@ -162,15 +165,5 @@ impl Frame {
         } else {
             FrameStatus::Resolved(number)
         }
-    }
-}
-
-fn extend_frame(anchor: u64, raw: u64) -> Option<u64> {
-    const CYCLE: u64 = 1 << 16;
-    let ahead = raw.wrapping_sub(anchor) & u64::from(u16::MAX);
-    match ahead.cmp(&(CYCLE / 2)) {
-        std::cmp::Ordering::Equal => None,
-        std::cmp::Ordering::Less => anchor.checked_add(ahead),
-        std::cmp::Ordering::Greater => anchor.checked_sub(CYCLE.saturating_sub(ahead)),
     }
 }

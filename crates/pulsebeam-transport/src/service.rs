@@ -1015,13 +1015,8 @@ impl Transport {
             } => {
                 let extended = match self.highest_received {
                     None => u64::from(attempt),
-                    Some(highest) => {
-                        let low = u32::try_from(highest & u64::from(u32::MAX))
-                            .map_err(|_| Error::SequenceWindow)?;
-                        highest
-                            .checked_add_signed(i64::from(attempt.wrapping_sub(low).cast_signed()))
-                            .ok_or(Error::SequenceWindow)?
-                    }
+                    Some(highest) => pulsebeam_core::rtp_serial::extend_u32(attempt, highest)
+                        .map_err(|_| Error::SequenceWindow)?,
                 };
                 let origin = self.origin.ok_or(Error::NotStarted)?.0;
                 let arrival = Duration::from_nanos(

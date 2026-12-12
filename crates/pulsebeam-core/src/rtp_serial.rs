@@ -1,7 +1,5 @@
 //! Extend wrapping RTP coordinates relative to a known position.
 
-pub mod nack;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtensionError {
     Ambiguous,

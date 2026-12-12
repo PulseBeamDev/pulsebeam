@@ -7,10 +7,8 @@ use std::time::{Duration, Instant};
 
 use pulsebeam_core::{
     packet::GenericNack,
-    rtp_serial::{
-        extend_u16,
-        nack::{NackSchedule, Timing},
-    },
+    rtp_nack::{NackSchedule, Timing},
+    rtp_serial::extend_u16,
 };
 
 const REORDER_WINDOW: usize = NackSchedule::WINDOW;

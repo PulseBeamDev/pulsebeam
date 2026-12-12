@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use str0m::crypto::CryptoProvider;
 use str0m::crypto::dtls::{KeyingMaterial, SrtpProfile};
 use str0m::rtp::RtpHeader;
-use str0m::rtp_::{SrtpContext, extend_u16};
+use str0m::rtp_::SrtpContext;
 
 use self::replay_window::ReplayWindow;
 use pulsebeam_core::packet::RtpPacket;
@@ -288,14 +288,8 @@ impl ReceiveAdmission {
         reserved: bool,
         authenticate: impl FnOnce(u64) -> Result<T, SrtpError>,
     ) -> Result<T, SrtpError> {
-        let index = extend_sequence(
-            self.rx_last.get(&ssrc).map(|state| state.window.highest),
-            sequence,
-        );
-        if index >= MAX_SRTP_INDEX {
-            return Err(SrtpError::InvalidPacket);
-        }
         let Some(state) = self.rx_last.get_mut(&ssrc) else {
+            let index = u64::from(sequence);
             let states = self
                 .reserved_rx
                 .saturating_add(self.unreserved_rx)
@@ -322,6 +316,11 @@ impl ReceiveAdmission {
             }
             return result;
         };
+        let index = pulsebeam_core::rtp_serial::extend_u16(sequence, state.window.highest)
+            .map_err(|_| SrtpError::InvalidPacket)?;
+        if index >= MAX_SRTP_INDEX {
+            return Err(SrtpError::InvalidPacket);
+        }
         let previous = (state.window.highest, state.window.bitmap);
         if !state.window.accept(index) {
             return Err(SrtpError::Replay);
@@ -610,10 +609,6 @@ fn to_str0m_header_facts(packet: &RtpHeaderFacts) -> RtpHeader {
         ext_vals: Default::default(),
         header_len: packet.header_len,
     }
-}
-
-fn extend_sequence(previous: Option<u64>, sequence: u16) -> u64 {
-    extend_u16(previous, sequence)
 }
 
 #[cfg(test)]

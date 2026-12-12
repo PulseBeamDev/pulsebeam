@@ -10,7 +10,7 @@ use std::{
 
 use pulsebeam_core::{
     fabric::wan::{OmissionRun, Window},
-    rtp_serial::nack::{NackSchedule, Timing},
+    rtp_nack::{NackSchedule, Timing},
 };
 use pulsebeam_link::{
     LinkTime, LinkTx, NetworkId, ReceiveTime,

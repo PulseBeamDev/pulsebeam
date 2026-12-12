@@ -2799,12 +2799,7 @@ fn canonical_report(sender: &Sender, time: crate::SenderReportTime) -> Option<(u
         .highest_sender_report
         .unwrap_or(epoch_rtp)
         .max(epoch_rtp);
-    let delta = wire.wrapping_sub(wire_u32(floor));
-    if delta == 1 << 31 {
-        return None;
-    }
-    let delta = i32::from_ne_bytes(delta.to_ne_bytes());
-    let timestamp = floor.checked_add_signed(i64::from(delta))?;
+    let timestamp = pulsebeam_core::rtp_serial::extend_u32(wire, floor).ok()?;
     if sender
         .highest_sender_report
         .is_some_and(|previous| timestamp < previous)

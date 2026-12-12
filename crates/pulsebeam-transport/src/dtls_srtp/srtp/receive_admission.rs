@@ -16,6 +16,28 @@ fn receive(rtp_streams: usize, rtcp_streams: usize) -> ReceiveAdmission {
 }
 
 #[test]
+fn sequence_extension_rejects_unrepresentable_indexes_before_replay() {
+    let mut rx = receive(1, 0);
+    assert_eq!(rx.admit_rtp(STREAM, 0xfffe, false, Ok), Ok(0xfffe));
+    assert_eq!(rx.admit_rtp(STREAM, 0, false, Ok), Ok(0x1_0000));
+    assert_eq!(rx.admit_rtp(STREAM, 0xffff, false, Ok), Ok(0xffff));
+    for (highest, sequence) in [
+        (0x1_0000, 0x8000),
+        (0, 0xffff),
+        (super::MAX_SRTP_INDEX - 1, 0),
+    ] {
+        rx.rx_last.get_mut(&STREAM).unwrap().window.highest = highest;
+        assert_eq!(
+            rx.admit_rtp::<()>(STREAM, sequence, true, |_| panic!("invalid index")),
+            Err(super::SrtpError::InvalidPacket)
+        );
+        let state = &rx.rx_last[&STREAM];
+        assert_eq!((state.window.highest, state.window.bitmap), (highest, 7));
+        assert!(!state.reserved);
+    }
+}
+
+#[test]
 fn receive_admission_refused_authentication_does_not_commit() {
     let mut rx = receive(1, 1);
     let refuse_rtp = |_| Err::<u64, _>(Crypto);

@@ -5,7 +5,6 @@
 use std::time::Instant;
 
 const HALF_SEQUENCE_RANGE: u64 = 1 << 15;
-const TIMESTAMP_HALF: u32 = 1 << 31;
 const MAX_SRTP_INDEX: u64 = (1 << 48) - 1;
 
 /// The last accepted handoff, not merely a queued RTP write. The caller must
@@ -122,7 +121,7 @@ impl<B: Copy + Eq> Timeline<B> {
                 // The input is already in the global sample coordinate. If
                 // the old offset puts it behind a committed floor, splice at
                 // that floor instead of restarting an arrival-based mapper.
-                let continuous = unwrap_timestamp(
+                let continuous = pulsebeam_core::rtp_serial::extend_u32(
                     input.timestamp.wrapping_add(previous.timestamp_offset),
                     floor,
                 );
@@ -156,9 +155,10 @@ impl<B: Copy + Eq> Timeline<B> {
             return Err(Rejected::Stale);
         }
         let timestamp = input.timestamp.wrapping_add(epoch.timestamp_offset);
-        if let Some(extended) =
-            unwrap_timestamp(timestamp, self.timestamp_high.max(epoch.anchor_timestamp))
-            && extended > self.timestamp_high
+        if let Ok(extended) = pulsebeam_core::rtp_serial::extend_u32(
+            timestamp,
+            self.timestamp_high.max(epoch.anchor_timestamp),
+        ) && extended > self.timestamp_high
         {
             if next.epoch.is_some_and(|old| old.source == epoch.source) {
                 next.sample_interval = extended
@@ -196,15 +196,6 @@ fn start_epoch<B>(
         timestamp_offset: low32(timestamp).wrapping_sub(input.timestamp),
         anchor_timestamp: timestamp,
         wallclock,
-    }
-}
-
-fn unwrap_timestamp(raw: u32, anchor: u64) -> Option<u64> {
-    let ahead = raw.wrapping_sub(low32(anchor));
-    match ahead.cmp(&TIMESTAMP_HALF) {
-        std::cmp::Ordering::Equal => None,
-        std::cmp::Ordering::Less => anchor.checked_add(u64::from(ahead)),
-        std::cmp::Ordering::Greater => anchor.checked_sub(u64::from(ahead.wrapping_neg())),
     }
 }
 
