@@ -14,17 +14,19 @@ pub enum Error {
 
 /// Z/Y delimit OBU fragments, not RTP frames. W controls element lengths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Aggregation {
+pub struct Aggregation<'a> {
+    elements: &'a [u8],
     pub continuation: bool,
     pub continues: bool,
     pub new_sequence: bool,
     count: u8,
 }
 
-impl Aggregation {
-    pub fn parse(payload: &[u8]) -> Result<(Self, &[u8]), Error> {
+impl<'a> Aggregation<'a> {
+    pub fn parse(payload: &'a [u8]) -> Result<Self, Error> {
         let (&byte, elements) = payload.split_first().ok_or(Error::Framing)?;
         let header = Self {
+            elements,
             continuation: byte & 0x80 != 0,
             continues: byte & 0x40 != 0,
             new_sequence: byte & 8 != 0,
@@ -33,10 +35,10 @@ impl Aggregation {
         if elements.is_empty() || (header.continuation && header.new_sequence) {
             return Err(Error::Framing);
         }
-        Ok((header, elements))
+        Ok(header)
     }
 
-    fn next_element<'a>(&self, remaining: &mut &'a [u8], index: usize) -> Result<&'a [u8], Error> {
+    fn next_element(&self, remaining: &mut &'a [u8], index: usize) -> Result<&'a [u8], Error> {
         let count = usize::from(self.count);
         let size = if count != 0 && index == count.saturating_sub(1) {
             remaining.len()
@@ -116,29 +118,47 @@ pub struct Reconstructed {
     pub layer: Option<Layer>,
 }
 
+#[derive(Default)]
+struct FrameInfo {
+    layer: Option<Layer>,
+    has_frame: bool,
+    has_sequence: bool,
+}
+
+impl FrameInfo {
+    fn observe(&mut self, header: Header) -> Result<(), Error> {
+        let layer = header.layer();
+        if self.layer.zip(layer).is_some_and(|(a, b)| a != b) {
+            return Err(Error::Framing);
+        }
+        self.layer = self.layer.or(layer);
+        self.has_sequence |= header.kind() == 1;
+        self.has_frame |= matches!(header.kind(), 3 | 6);
+        Ok(())
+    }
+}
+
 pub(crate) struct Reconstruction {
     limit: usize,
-    unit: Reconstructed,
+    data: Vec<u8>,
+    sequence_header: Option<Range<usize>>,
     fragment: Vec<u8>,
-    has_frame_header: bool,
+    info: FrameInfo,
 }
 
 impl Reconstruction {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
-            unit: Reconstructed {
-                data: Vec::new(),
-                sequence_header: None,
-                layer: None,
-            },
+            data: Vec::new(),
+            sequence_header: None,
             fragment: Vec::new(),
-            has_frame_header: false,
+            info: FrameInfo::default(),
         }
     }
 
-    pub(crate) fn push(&mut self, payload: &[u8]) -> Result<(), Error> {
-        let (header, mut bytes) = Aggregation::parse(payload)?;
+    pub(crate) fn append_packet(&mut self, header: Aggregation<'_>) -> Result<(), Error> {
+        let mut bytes = header.elements;
         if header.continuation == self.fragment.is_empty() {
             return Err(Error::Framing);
         }
@@ -150,7 +170,7 @@ impl Reconstruction {
             if continuation || continues {
                 let space = self
                     .limit
-                    .saturating_sub(self.unit.data.len())
+                    .saturating_sub(self.data.len())
                     .saturating_sub(self.fragment.len());
                 if element.len() > space {
                     return Err(Error::Limit);
@@ -172,10 +192,14 @@ impl Reconstruction {
     }
 
     pub(crate) fn finish(self) -> Result<Reconstructed, Error> {
-        if !self.fragment.is_empty() || !self.has_frame_header {
+        if !self.fragment.is_empty() || !self.info.has_frame {
             return Err(Error::Framing);
         }
-        Ok(self.unit)
+        Ok(Reconstructed {
+            data: self.data,
+            sequence_header: self.sequence_header,
+            layer: self.info.layer,
+        })
     }
 
     fn append(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
@@ -187,24 +211,18 @@ impl Reconstruction {
             // Delimiter, tile list and padding are not part of the RTP unit.
             return Ok(());
         }
-        let layer = header.layer();
-        if self.unit.layer.zip(layer).is_some_and(|(a, b)| a != b) {
-            return Err(Error::Framing);
-        }
-        self.unit.layer = self.unit.layer.or(layer);
+        self.info.observe(header)?;
         let size = header.len().saturating_add(leb_len(bytes.len()));
-        if size.saturating_add(bytes.len()) > self.limit.saturating_sub(self.unit.data.len()) {
+        if size.saturating_add(bytes.len()) > self.limit.saturating_sub(self.data.len()) {
             return Err(Error::Limit);
         }
-        let start = self.unit.data.len();
-        self.unit.data.push(header.byte | 2);
-        self.unit.data.extend(header.extension);
-        write_leb(bytes.len(), &mut self.unit.data);
-        self.unit.data.extend_from_slice(bytes);
-        match header.kind() {
-            1 => self.unit.sequence_header = Some(start..self.unit.data.len()),
-            3 | 6 => self.has_frame_header = true,
-            _ => {}
+        let start = self.data.len();
+        self.data.push(header.byte | 2);
+        self.data.extend(header.extension);
+        write_leb(bytes.len(), &mut self.data);
+        self.data.extend_from_slice(bytes);
+        if header.kind() == 1 {
+            self.sequence_header = Some(start..self.data.len());
         }
         Ok(())
     }
@@ -271,20 +289,13 @@ pub fn packetize(
         .ok_or(PacketizeError::Empty)?;
     let mut rest = frame;
     let mut current = Some(first);
-    let mut layer = None;
-    let mut has_sequence = false;
-    let mut has_frame = false;
+    let mut info = FrameInfo::default();
     while let Some(obu) = current {
-        let next_layer = obu.header.layer();
-        if layer.zip(next_layer).is_some_and(|(a, b)| a != b) {
-            return Err(PacketizeError::InvalidFraming);
-        }
-        layer = layer.or(next_layer);
-        has_sequence |= obu.header.kind() == 1;
-        has_frame |= matches!(obu.header.kind(), 3 | 6);
+        info.observe(obu.header)
+            .map_err(|_| PacketizeError::InvalidFraming)?;
         current = next_obu(&mut rest).map_err(|_| PacketizeError::InvalidFraming)?;
     }
-    if !has_frame || (new_sequence && !has_sequence) {
+    if !info.has_frame || (new_sequence && !info.has_sequence) {
         return Err(PacketizeError::InvalidFraming);
     }
     Ok(Packets {
@@ -416,6 +427,12 @@ fn write_leb(mut length: usize, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Reconstruction {
+        fn push(&mut self, payload: &[u8]) -> Result<(), Error> {
+            self.append_packet(Aggregation::parse(payload)?)
+        }
+    }
 
     #[test]
     fn reconstructs_aggregation_and_fragmented_extended_obu() {

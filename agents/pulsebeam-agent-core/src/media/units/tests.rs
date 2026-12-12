@@ -156,16 +156,30 @@ fn av1_uses_dd_for_frame_boundaries_and_requires_explicit_whole_source_mode() {
         whole.push(1, ordered(at, 20, timestamp, true, &base)),
         Ok(Some(Event::Unit(_)))
     ));
+    let temporal = [0x10, 0x34, 0x20, 0xef];
+    let Some(Event::Unit(unit)) = whole
+        .push(1, ordered(at, 21, timestamp + 1, true, &temporal))
+        .unwrap()
+    else {
+        panic!("whole source must retain temporal frames");
+    };
+    assert_eq!(unit.data, [0x36, 0x20, 1, 0xef]);
+    assert!(matches!(unit.dependency, Dependency::Absent));
+    assert_eq!(unit.access, Access::DependentVideo);
+    assert!(matches!(
+        VideoRecovery::new(1).apply(Event::Unit(unit)),
+        Recovery::Withheld(_)
+    ));
     let continued = [0x50, 0x30, 0xcd];
     assert!(
         whole
-            .push(1, ordered(at, 21, timestamp + 1, false, &continued))
+            .push(1, ordered(at, 22, timestamp + 2, false, &continued))
             .unwrap()
             .is_none()
     );
-    whole.gap(1, 22..23, GapReason::ReorderLimit).unwrap();
+    whole.gap(1, 23..24, GapReason::ReorderLimit).unwrap();
     assert!(
-        matches!(whole.push(1, ordered(at, 23, timestamp + 1, true, &[0x90, 0xef])),
+        matches!(whole.push(1, ordered(at, 24, timestamp + 2, true, &[0x90, 0xef])),
         Ok(Some(Event::Discontinuity(gap))) if gap.cause == Cause::MissingBoundary)
     );
 }

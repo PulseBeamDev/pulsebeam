@@ -53,8 +53,7 @@ impl Assembly {
         let first = previous
             .as_ref()
             .map_or(packet.sequence, |f| f.first_sequence);
-        let (aggregation, _) =
-            av1::Aggregation::parse(packet.payload).map_err(|e| (cause(e), first))?;
+        let aggregation = av1::Aggregation::parse(packet.payload).map_err(|e| (cause(e), first))?;
         let (start, end, number, parsed_layer) = match &dependency {
             Dependency::Parsed(dd) if !self.whole_source => (
                 dd.start_of_frame,
@@ -102,8 +101,8 @@ impl Assembly {
             Some(frame)
                 if !start
                     && frame.timestamp == packet.timestamp
-                    && frame.dd_number.zip(number).is_none_or(|(a, b)| a == b)
-                    && frame.dd_layer.zip(parsed_layer).is_none_or(|(a, b)| a == b) =>
+                    && frame.dd_number == number
+                    && frame.dd_layer == parsed_layer =>
             {
                 frame
             }
@@ -111,10 +110,9 @@ impl Assembly {
         };
         frame
             .obus
-            .push(packet.payload)
+            .append_packet(aggregation)
             .map_err(|e| (cause(e), first))?;
         frame.arrived_at = frame.arrived_at.min(packet.arrived_at);
-        frame.dd_layer = frame.dd_layer.or(parsed_layer);
         if !end {
             self.frame = Some(frame);
             return Ok(None);
@@ -125,7 +123,7 @@ impl Assembly {
             spatial_id: 0,
         });
         if frame.dd_layer.is_some_and(|dd| dd != layer)
-            || (self.whole_source && (layer.spatial_id != 0 || layer.temporal_id != 0))
+            || (self.whole_source && layer.spatial_id != 0)
         {
             return Err((Cause::InvalidFraming, first));
         }

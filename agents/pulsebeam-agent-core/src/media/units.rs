@@ -288,8 +288,8 @@ impl<S: Copy + Eq> Depacketizer<S> {
         self
     }
 
-    /// Use marker-delimited AV1 only for a negotiated unlayered source without
-    /// dependency descriptors. Set this before supplying any input.
+    /// For a negotiated single-spatial stream without DD, release whole AV1
+    /// pictures. Temporal IDs are metadata, not permission to skip frames.
     #[must_use]
     pub fn with_av1_whole_source(mut self) -> Self {
         if let Some(VideoAssembly::Av1(video)) = &mut self.video {
