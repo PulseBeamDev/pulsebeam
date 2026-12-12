@@ -20,7 +20,7 @@ WITNESS_FIELDS = (
 )
 SIM = "//crates/pulsebeam-simulator:media_fast"
 CORPUS = "//crates/pulsebeam-testdata:corpus_inventory"
-REPLAY = "//agents/pulsebeam-agent-quic:codec_matrix"
+REPLAY = "//agents/pulsebeam-agent-core:codec_matrix"
 CROSS_SHARD_TEMPORAL = "quic_temporal_targets_change_native_decode_cadence_across_shards"
 PROOFS = {
     "local-h264": f"{SIM} filter=whole_source_fabric_h264_reaches_",

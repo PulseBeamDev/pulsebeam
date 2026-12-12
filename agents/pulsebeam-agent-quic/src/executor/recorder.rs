@@ -10,10 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use pulsebeam_core::dd::DecodeTargetIndication;
+use pulsebeam_agent_core::media::descriptor::DecodeTargetIndication;
 
 use super::{rtp::Binding, timed::Receive};
-use crate::media::units::{Codec, Dependency, Event, Framing, SenderTime, Unit};
+use pulsebeam_agent_core::media::units::{Codec, Dependency, Event, Framing, SenderTime, Unit};
 
 const INDEX: &str = "index.tsv";
 const HEADER: &str = "event\tepoch\tpublication_id\tfile\tclock_hz\trtp_time\tfirst_seq\tlast_seq\tsender_rtp\tsender_ntp\tdetail\tbytes\tdd_frame\tspatial_id\ttemporal_id\tactive_targets\tframe_targets\n";
@@ -269,7 +269,7 @@ fn coordinate(value: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{
+    use pulsebeam_agent_core::media::{
         jitter::GapReason,
         units::{Access, Cause, Discontinuity},
     };
@@ -315,7 +315,7 @@ mod tests {
             arrived_at: std::time::Instant::now(),
             access: Access::Audio,
             dependency: Dependency::Absent,
-            framing: crate::media::units::Framing::Whole,
+            framing: pulsebeam_agent_core::media::units::Framing::Whole,
             data: vec![0xf8, 0xff, 0xfe],
         }))
     }
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn records_same_timestamp_spatial_units_and_does_not_carry_target_masks_over_gaps() {
-        use pulsebeam_core::dd::{
+        use pulsebeam_agent_core::media::descriptor::{
             DecodeTargetIndication::{NotPresent, Required},
             DependencyDescriptor, FrameDependencyTemplate,
         };

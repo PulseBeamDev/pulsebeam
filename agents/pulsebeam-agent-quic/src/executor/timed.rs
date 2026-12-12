@@ -7,15 +7,13 @@ use std::{
 };
 
 use super::rtp::{Binding, ReceivedPacket};
-use crate::{
-    media::{
-        jitter::{self, GapReason},
-        units::{
-            Access, Cause, Codec, Depacketizer, Discontinuity, Event, Recovery, SenderReport,
-            VideoRecovery,
-        },
+use crate::transport::DatagramAdmission;
+use pulsebeam_agent_core::media::{
+    jitter::{self, GapReason},
+    units::{
+        Access, Cause, Codec, Depacketizer, Discontinuity, Event, Recovery, SenderReport,
+        VideoRecovery,
     },
-    transport::DatagramAdmission,
 };
 
 pub(super) const TRACKS: usize = 16;

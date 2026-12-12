@@ -9,17 +9,15 @@ use std::{
     time::Duration,
 };
 
+use pulsebeam_agent_core::media::units::{Codec, Event, Unit};
 use pulsebeam_agent_core::{
     AgentCommand, AgentConfig, ConnectionState, MediaKind, SelectorStatus, TrackFilter, TrackOwner,
 };
-use pulsebeam_agent_quic::{
-    executor::{
-        host::Agent,
-        recorder::{Limits, Recorder},
-        rtp::Binding,
-        timed::{Policy, Receive},
-    },
-    media::units::{Codec, Event, Unit},
+use pulsebeam_agent_quic::executor::{
+    host::Agent,
+    recorder::{Limits, Recorder},
+    rtp::Binding,
+    timed::{Policy, Receive},
 };
 use tokio::sync::{mpsc, oneshot};
 

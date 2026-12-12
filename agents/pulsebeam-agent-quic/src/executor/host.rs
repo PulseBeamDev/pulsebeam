@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use pulsebeam_agent_core::media::{H264, H264Packets, Packet, PacketBudget, PacketizeError};
 use pulsebeam_agent_core::{
     Agent as CoreAgent, AgentCommand, AgentConfig, AgentError, Effect, Failure, FailureClass,
     Generation, HostEvent, HttpEffect, HttpEvent, HttpMethod, HttpRequest, HttpResponse, MediaKind,
@@ -15,26 +16,23 @@ use pulsebeam_agent_core::{
     SelectorTrackKind, Snapshot, TimerEffect, TimerEvent, TimerId, TrackFilter, TrackOwner,
     ffi::ErrorInfo,
 };
-use pulsebeam_core::{
-    fabric::{
-        FabricPacket, Header, Profile,
-        packet::{Agreement, BASE_BYTES, MAX_PACKET_BYTES},
-    },
-    media::{H264, H264Packets, Packet, PacketBudget, PacketizeError},
+use pulsebeam_core::fabric::{
+    FabricPacket, Header, Profile,
+    packet::{Agreement, BASE_BYTES, MAX_PACKET_BYTES},
 };
 use tokio::time::{self, Instant};
 
 use crate::{
     data_bindings::{FabricOffer, rtp_profile},
-    media::{
-        jitter::GapReason,
-        units::{self, Codec, SenderReport},
-    },
     records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
     transport::{
         self, DatagramAdmission,
         framing::{SendError, SendProgress, Sender, WHOLE_CAPACITY},
     },
+};
+use pulsebeam_agent_core::media::{
+    jitter::GapReason,
+    units::{self, Codec, SenderReport},
 };
 
 use super::{

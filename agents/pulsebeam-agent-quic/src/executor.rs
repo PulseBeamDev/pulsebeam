@@ -44,7 +44,7 @@ pub(crate) enum Event {
     SenderReport {
         generation: Generation,
         binding: NonZeroU16,
-        report: crate::media::units::SenderReport,
+        report: pulsebeam_agent_core::media::units::SenderReport,
         received_at: Instant,
     },
     Rtp {
@@ -453,54 +453,50 @@ impl Association {
                     });
                     const DATA_INPUT_BUDGET: usize = 16;
                     for _ in 0..DATA_INPUT_BUDGET {
-                        let datagram =
-                            self.transport
-                                .read_native_datagram(|datagram| match datagram {
-                                    NativeDatagram::Packet { binding, wire } => {
-                                        let (selected, true) = authorize(binding)? else {
+                        let datagram = self.transport.read_native_datagram(|datagram| {
+                            match datagram {
+                                NativeDatagram::Packet { binding, wire } => {
+                                    let (selected, true) = authorize(binding)? else {
+                                        return None;
+                                    };
+                                    receive_packet(
+                                        receivers, offer, generation, binding, selected, now, wire,
+                                    )
+                                }
+                                NativeDatagram::Endpoint(datagram)
+                                    if datagram.kind == DatagramKind::Rtcp =>
+                                {
+                                    if let Ok(report) = RtcpSenderReport::decode(datagram.payload) {
+                                        let (ReceiveBinding::Media { ssrc, .. }, true) =
+                                            authorize(datagram.binding)?
+                                        else {
                                             return None;
                                         };
-                                        receive_packet(
-                                            receivers, offer, generation, binding, selected, now,
-                                            wire,
-                                        )
-                                    }
-                                    NativeDatagram::Endpoint(datagram)
-                                        if datagram.kind == DatagramKind::Rtcp =>
-                                    {
-                                        if let Ok(report) =
-                                            RtcpSenderReport::decode(datagram.payload)
-                                        {
-                                            let (ReceiveBinding::Media { ssrc, .. }, true) =
-                                                authorize(datagram.binding)?
-                                            else {
-                                                return None;
-                                            };
-                                            (ssrc == report.ssrc.get()).then_some(
-                                                Event::SenderReport {
+                                        (ssrc == report.ssrc.get()).then_some(Event::SenderReport {
+                                            generation,
+                                            binding: datagram.binding,
+                                            report:
+                                                pulsebeam_agent_core::media::units::SenderReport {
+                                                    rtp_timestamp: report.rtp_timestamp,
+                                                    ntp: report.ntp,
+                                                },
+                                            received_at: now,
+                                        })
+                                    } else {
+                                        PictureLossIndication::decode(datagram.payload).ok().map(
+                                            |pli| {
+                                                Event::Core(QuicEvent::PictureLoss {
                                                     generation,
                                                     binding: datagram.binding,
-                                                    report: crate::media::units::SenderReport {
-                                                        rtp_timestamp: report.rtp_timestamp,
-                                                        ntp: report.ntp,
-                                                    },
-                                                    received_at: now,
-                                                },
-                                            )
-                                        } else {
-                                            PictureLossIndication::decode(datagram.payload)
-                                                .ok()
-                                                .map(|pli| {
-                                                    Event::Core(QuicEvent::PictureLoss {
-                                                        generation,
-                                                        binding: datagram.binding,
-                                                        media_ssrc: pli.media_ssrc,
-                                                    })
+                                                    media_ssrc: pli.media_ssrc,
                                                 })
-                                        }
+                                            },
+                                        )
                                     }
-                                    NativeDatagram::Endpoint(_) => None,
-                                })?;
+                                }
+                                NativeDatagram::Endpoint(_) => None,
+                            }
+                        })?;
                         if let Ok(Some(event)) = datagram {
                             return Some(event);
                         }

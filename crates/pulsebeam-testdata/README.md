@@ -18,7 +18,7 @@ normal development or acceptance; never regenerate fixtures as package preparati
 On Linux x86_64, run the two checks separately:
 
 ```sh
-./bazel test //agents/pulsebeam-agent-quic:codec_interop
+./bazel test //crates/pulsebeam-testdata:codec_interop
 ./bazel test //agents/pulsebeam-agent-quic:data_receipt_contract
 ```
 

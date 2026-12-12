@@ -1,6 +1,11 @@
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use pulsebeam_agent_core::media::{
+    jitter::GapReason,
+    units::{Access, Cause, Codec, Dependency, Event, Framing},
+    vp9::Descriptor,
+};
 use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
 use pulsebeam_agent_quic::{
     executor::{
@@ -9,11 +14,6 @@ use pulsebeam_agent_quic::{
         timed::{Policy, Receive as TimedReceive},
     },
     fabric::{Extension, ExtensionKind},
-    media::{
-        jitter::GapReason,
-        units::{Access, Cause, Codec, Dependency, Event, Framing},
-        vp9::Descriptor,
-    },
 };
 use pulsebeam_core::dd::DependencyDescriptorReader;
 use pulsebeam_runtime::time::{Instant, sleep_until, timeout};

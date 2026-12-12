@@ -1994,11 +1994,11 @@ async fn opus_exchange(
     receiver_token: &str,
     rebind: bool,
 ) -> Result<()> {
+    use pulsebeam_agent_core::media::{Opus, PacketBudget};
     use pulsebeam_agent_core::{AgentCommand, AudioSubscription, DesiredState, MediaKind};
     use pulsebeam_agent_quic::{
         executor::rtp::{Receive, SendPacket, SendPacketError},
         fabric::{Extension, ExtensionKind, WireError},
-        media::{Opus, PacketBudget},
         records::RtcpSenderReport,
     };
     let (mut publisher, publication_id) =
@@ -2231,16 +2231,14 @@ async fn timed_opus_readers(
     receiver: &mut pulsebeam_agent_quic::executor::host::Agent,
     voice: &pulsebeam_agent_quic::executor::rtp::Publication,
 ) -> Result<()> {
+    use pulsebeam_agent_core::media::{
+        jitter::GapReason,
+        units::{Cause, Event},
+    };
     use pulsebeam_agent_core::{
         AgentCommand, AudioSubscription, DesiredState, MediaKind, PublicationIntent,
     };
-    use pulsebeam_agent_quic::{
-        executor::timed::{Policy, Receive},
-        media::{
-            jitter::GapReason,
-            units::{Cause, Event},
-        },
-    };
+    use pulsebeam_agent_quic::executor::timed::{Policy, Receive};
 
     publisher.command(AgentCommand::ReplaceDesired(DesiredState {
         revision: publisher.snapshot().desired_revision.saturating_add(1),
@@ -2812,6 +2810,7 @@ async fn mixed_h264_exchange(
 ) -> Result<()> {
     let cross_shard = native_receiver_token.is_none();
     use super::common::{client::create_http_client, native::NativeHost};
+    use pulsebeam_agent_core::media::units::Event;
     use pulsebeam_agent_core::{
         AgentCommand, AgentConfig, DesiredState, MediaKind, PublicationIntent, SelectorStatus,
         TrackFilter,
@@ -2821,10 +2820,7 @@ async fn mixed_h264_exchange(
         Agent as RuntimeAgent, Config, H264Frame, Host, InputFrame, MediaStreamUpdate, OutputFrame,
         ReceiveMode, VideoInput, ffi::Agent,
     };
-    use pulsebeam_agent_quic::{
-        executor::timed::{Policy, Receive},
-        media::units::Event,
-    };
+    use pulsebeam_agent_quic::executor::timed::{Policy, Receive};
     let mut quic = sim_quic_agent(address, edge, quic_token)?;
     let camera = PublicationIntent {
         slot: "camera".into(),
@@ -3376,6 +3372,15 @@ async fn descriptor_h264_exchange(
     local: std::net::IpAddr,
     [keyframe, delta]: [&[u8]; 2],
 ) -> Result<()> {
+    use pulsebeam_agent_core::media::{
+        H264, PacketBudget,
+        descriptor::{
+            DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate, Publisher,
+            TemplateDependencyStructure,
+        },
+        jitter,
+        units::{Codec, Depacketizer, Dependency, Event},
+    };
     use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind};
     use pulsebeam_agent_quic::{
         data_bindings::FabricOffer,
@@ -3384,15 +3389,6 @@ async fn descriptor_h264_exchange(
             rtp::{Receive, SendPacket, SendPacketError},
         },
         fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile, WireError},
-        media::{
-            H264, PacketBudget,
-            descriptor::{
-                DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate, Publisher,
-                TemplateDependencyStructure,
-            },
-            jitter,
-            units::{Codec, Depacketizer, Dependency, Event},
-        },
     };
     const TRACK: &str = "descriptor-camera";
     let source = publisher

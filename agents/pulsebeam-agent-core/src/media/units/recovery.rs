@@ -74,7 +74,7 @@ impl<S: Copy + Eq> VideoRecovery<S> {
         }
     }
 
-    pub(crate) fn lose_context(&mut self) {
+    pub fn lose_context(&mut self) {
         self.mark_loss();
         if let Some(dd) = &mut self.dd {
             dd.structure = None;

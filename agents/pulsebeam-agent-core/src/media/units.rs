@@ -15,8 +15,7 @@ use super::{av1, jitter::GapReason, vp8, vp9};
 
 mod av1_unit;
 mod recovery;
-mod vp8_unit;
-mod vp9_unit;
+mod vp;
 pub use recovery::{Recovery, VideoRecovery};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +46,7 @@ pub struct SenderReport {
 }
 
 impl SenderReport {
-    pub(crate) fn is_after(self, previous: Self) -> bool {
+    pub fn is_after(self, previous: Self) -> bool {
         let forward = self.ntp.wrapping_sub(previous.ntp);
         forward != 0 && forward < 1 << 63
     }
@@ -201,8 +200,8 @@ pub struct Depacketizer<S> {
 
 enum VideoAssembly {
     H264(Video),
-    Vp8(vp8_unit::Assembly),
-    Vp9(vp9_unit::Assembly),
+    Vp8(vp::Assembly),
+    Vp9(vp::Assembly),
     Av1(av1_unit::Assembly),
 }
 
@@ -210,8 +209,7 @@ impl VideoAssembly {
     fn lose(&mut self) {
         match self {
             Self::H264(video) => video.lose(),
-            Self::Vp8(video) => video.lose(),
-            Self::Vp9(video) => video.lose(),
+            Self::Vp8(video) | Self::Vp9(video) => video.lose(),
             Self::Av1(video) => video.lose(),
         }
     }
@@ -223,8 +221,16 @@ impl VideoAssembly {
     ) -> Result<Option<Parts>, (Cause, u64)> {
         match self {
             Self::H264(video) => video.push(packet, dependency),
-            Self::Vp8(video) => video.push(packet, dependency),
-            Self::Vp9(video) => video.push(packet, dependency),
+            Self::Vp8(video) => video.push(
+                packet,
+                dependency,
+                vp8::Descriptor::parse(packet.payload).map(|(d, p)| (vp::Descriptor::Vp8(d), p)),
+            ),
+            Self::Vp9(video) => video.push(
+                packet,
+                dependency,
+                vp9::Descriptor::parse(packet.payload).map(|(d, p)| (vp::Descriptor::Vp9(d), p)),
+            ),
             Self::Av1(video) => video.push(packet, dependency),
         }
     }
@@ -238,10 +244,10 @@ impl<S: Copy + Eq> Depacketizer<S> {
             video: match codec {
                 Codec::Opus => None,
                 Codec::H264 => Some(VideoAssembly::H264(Video::default())),
-                Codec::Vp8 => Some(VideoAssembly::Vp8(vp8_unit::Assembly::new(
+                Codec::Vp8 => Some(VideoAssembly::Vp8(vp::Assembly::new(
                     h264::MAX_ACCESS_UNIT_SIZE,
                 ))),
-                Codec::Vp9 => Some(VideoAssembly::Vp9(vp9_unit::Assembly::new(
+                Codec::Vp9 => Some(VideoAssembly::Vp9(vp::Assembly::new(
                     h264::MAX_ACCESS_UNIT_SIZE,
                 ))),
                 Codec::Av1 => Some(VideoAssembly::Av1(av1_unit::Assembly::new(
@@ -273,8 +279,9 @@ impl<S: Copy + Eq> Depacketizer<S> {
                     ..Video::default()
                 };
             }
-            Some(VideoAssembly::Vp8(video)) => *video = vp8_unit::Assembly::new(limit),
-            Some(VideoAssembly::Vp9(video)) => *video = vp9_unit::Assembly::new(limit),
+            Some(VideoAssembly::Vp8(video) | VideoAssembly::Vp9(video)) => {
+                *video = vp::Assembly::new(limit);
+            }
             Some(VideoAssembly::Av1(video)) => video.set_limit(limit),
             None => {}
         }

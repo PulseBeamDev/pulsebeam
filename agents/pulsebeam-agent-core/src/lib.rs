@@ -36,6 +36,7 @@ pub mod lite_control;
 pub mod lite_http;
 mod lite_transport;
 pub use lite_transport::*;
+pub mod media;
 pub mod observer;
 pub mod rtp_data;
 

@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use pulsebeam_agent_quic::media::{Opus, PacketBudget};
+use pulsebeam_agent_core::media::{Opus, PacketBudget};
 use pulsebeam_rtc::{RtpExtensionForm, RtpHeader};
 use serde_json::Value;
 use std::time::Duration;

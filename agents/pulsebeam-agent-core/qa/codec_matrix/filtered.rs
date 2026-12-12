@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pulsebeam_agent_quic::media::{
+use pulsebeam_agent_core::media::{
     jitter::GapReason,
     units::{Depacketizer, Event, OrderedPacket, Recovery, VideoRecovery},
 };

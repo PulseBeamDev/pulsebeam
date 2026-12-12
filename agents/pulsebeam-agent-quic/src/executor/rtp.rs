@@ -8,8 +8,33 @@ use std::{
 use pulsebeam_agent_core::{Generation, MediaKind};
 use pulsebeam_core::fabric::{Extension, FabricPacket, WireError};
 
-pub use crate::media::SendPacket;
-use crate::{media::jitter, transport::DatagramAdmission};
+use crate::transport::DatagramAdmission;
+use pulsebeam_agent_core::media::{Packet, jitter, units::OrderedPacket};
+
+/// Source packet coordinates. The installed publication supplies the SSRC,
+/// payload type and codec profile.
+pub struct SendPacket<'a> {
+    /// Extended RTP sequence; its low 16 bits are the RTP sequence number.
+    pub sequence: u32,
+    pub timestamp: u32,
+    pub marker: bool,
+    /// Semantic extensions, not SDP numeric IDs. Unnegotiated advisory
+    /// metadata may be omitted; unnegotiated dependency/timing facts fail.
+    pub extensions: &'a [Extension<'a>],
+    pub payload: &'a [u8],
+}
+
+impl<'a> SendPacket<'a> {
+    pub fn new(packet: &'a Packet<impl AsRef<[u8]>>, extensions: &'a [Extension<'a>]) -> Self {
+        Self {
+            sequence: packet.sequence,
+            timestamp: packet.timestamp,
+            marker: packet.marker,
+            extensions,
+            payload: packet.payload.as_ref(),
+        }
+    }
+}
 
 /// Opaque lifetime of one installed binding on this client.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,12 +123,8 @@ impl ReceivedPacket {
 
     /// Adapt a packet after sequence ordering. Pass the extended sequence and
     /// presentation timestamp supplied by the ordering stage.
-    pub fn ordered(
-        &self,
-        sequence: u64,
-        rtp_time: Option<u64>,
-    ) -> crate::media::units::OrderedPacket<'_> {
-        crate::media::units::OrderedPacket {
+    pub fn ordered(&self, sequence: u64, rtp_time: Option<u64>) -> OrderedPacket<'_> {
+        OrderedPacket {
             sequence,
             timestamp: self.timestamp(),
             rtp_time,

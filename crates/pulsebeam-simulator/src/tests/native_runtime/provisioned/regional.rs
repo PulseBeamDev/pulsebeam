@@ -574,7 +574,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     };
     use SimRegionalRole::{Edge, Router};
     use pulsebeam::entity::{ProjectRoomKey, PublicationKey, RoomId, TrackKind};
-    use pulsebeam_agent_quic::media::units::Codec;
+    use pulsebeam_agent_core::media::units::Codec;
 
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())

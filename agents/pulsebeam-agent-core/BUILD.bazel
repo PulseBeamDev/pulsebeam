@@ -3,7 +3,7 @@ load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@crates//:defs.bzl", "aliases", "crate_edition")
 load("//tools:wasm-deps.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test", "rust_clippy_test", "rustfmt_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test", "rust_clippy_test", "rustfmt_test")
 
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "*.json", "*.yaml", "scripts/*.sh"], allow_empty = True))
@@ -94,5 +94,45 @@ test_suite(
     tests = [":session_effect_transition_proof", ":unit_tests"],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-agent-core"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-core", ":pulsebeam-agent-core-sim", ":native_library", ":unit_tests"])
+CODEC_REPLAY_SRCS = ["qa/codec_matrix.rs", "qa/codec_matrix/filtered.rs"]
+CODEC_REPLAY_INPUTS = [
+    "//crates/pulsebeam-testdata:layered_pilot_inputs",
+    "//crates/pulsebeam-testdata:video_matrix_cases",
+    "//crates/pulsebeam-testdata:video_matrix_inputs",
+]
+CODEC_REPLAY_ENV = {
+    "CODEC_CASES": "$(location //crates/pulsebeam-testdata:video_matrix_cases)",
+    "CODEC_FIXTURES": "$${pwd}/crates/pulsebeam-testdata/fixtures",
+}
+CODEC_REPLAY_DEPS = [
+    ":pulsebeam-agent-core",
+    "//crates/pulsebeam-core:pulsebeam-core-portable",
+    "//crates/pulsebeam-testdata:wire_capture",
+    "@crates//:serde_json",
+    "@crates//:sha2",
+]
+
+rust_test(
+    name = "codec_matrix",
+    srcs = CODEC_REPLAY_SRCS + ["qa/codec_matrix/export.rs"],
+    crate_root = "qa/codec_matrix.rs",
+    compile_data = CODEC_REPLAY_INPUTS,
+    edition = crate_edition(),
+    rustc_env = CODEC_REPLAY_ENV,
+    deps = CODEC_REPLAY_DEPS,
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+rust_binary(
+    name = "codec_rtp_export",
+    srcs = CODEC_REPLAY_SRCS + ["qa/codec_matrix/export.rs"],
+    crate_root = "qa/codec_matrix.rs",
+    edition = crate_edition(),
+    deps = CODEC_REPLAY_DEPS + ["//crates/pulsebeam-rtc"],
+    testonly = True,
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//crates/pulsebeam-testdata:__pkg__"],
+)
+
+rustfmt_test(name = "format", targets = [":pulsebeam-agent-core", ":codec_matrix"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-core", ":pulsebeam-agent-core-sim", ":native_library", ":unit_tests", ":codec_matrix", ":codec_rtp_export"])

@@ -1,4 +1,4 @@
-//! Captured RTP replay at the QUIC ordering and encoded-unit seams.
+//! Captured RTP replay at the portable ordering and encoded-unit seams.
 
 #[cfg(test)]
 use std::{
@@ -7,9 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pulsebeam_agent_quic::media::units::Codec;
+use pulsebeam_agent_core::media::units::Codec;
 #[cfg(test)]
-use pulsebeam_agent_quic::media::{
+use pulsebeam_agent_core::media::{
     H264, Packet as MediaPacket, PacketBudget, av1,
     descriptor::{Publisher, Reader},
     jitter::{Buffer, GapReason, Input, Limits, Output, Push},
@@ -591,7 +591,7 @@ fn replay(
                 assert!(matches!(
                     buffer.push(now, input()),
                     Push::Rejected {
-                        reason: pulsebeam_agent_quic::media::jitter::Rejected::Duplicate,
+                        reason: pulsebeam_agent_core::media::jitter::Rejected::Duplicate,
                         ..
                     }
                 ));

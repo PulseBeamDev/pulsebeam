@@ -8,6 +8,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
+use pulsebeam_agent_core::media::{
+    Opus, Packet, PacketBudget,
+    units::{Access, Codec, Event},
+};
 use pulsebeam_agent_native::agent_core::{
     AgentCommand, AudioSubscription, ConnectionState, DesiredState, MediaKind, PublicationIntent,
     RtpSource, VideoSubscription,
@@ -18,10 +22,6 @@ use pulsebeam_agent_quic::{
         recorder::{Limits, RecordError, Recorder},
         rtp::{Binding, Publication, SendPacket, SendPacketError},
         timed::{Policy, Receive},
-    },
-    media::{
-        Opus, Packet, PacketBudget,
-        units::{Access, Codec, Event},
     },
     quiche_driver::{Error as QuicError, Submission},
     transport::{

@@ -13,7 +13,7 @@ exports_files(
 )
 exports_files(
     ["fixtures/codec-inventory-v1.tsv"],
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__", "//crates/pulsebeam-simulator:__pkg__"],
+    visibility = ["//crates/pulsebeam-simulator:__pkg__"],
 )
 
 codec_interop()
@@ -31,7 +31,7 @@ filegroup(
 filegroup(
     name = "layered_pilot_inputs",
     srcs = glob(["fixtures/vp9-pilot/**"]),
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
+    visibility = ["//agents/pulsebeam-agent-core:__pkg__"],
 )
 
 filegroup(
@@ -76,7 +76,7 @@ filegroup(
         for codec in ["av1", "h264", "vp8", "vp9"]
         for file in ["encoded.tsv", "wire.bin", "wire.tsv", "observations.json", "faults.json"]
     ]),
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
+    visibility = ["//agents/pulsebeam-agent-core:__pkg__"],
 )
 
 py_binary(
@@ -94,7 +94,7 @@ genrule(
     cmd = "$(location :embed_video_cases) $(location fixtures/codec-inventory-v1.tsv) $@",
     tools = [":embed_video_cases"],
     testonly = True,
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
+    visibility = ["//agents/pulsebeam-agent-core:__pkg__"],
 )
 
 rust_library(
@@ -103,7 +103,7 @@ rust_library(
     edition = crate_edition(),
     lint_config = ":lints",
     testonly = True,
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
+    visibility = ["//agents/pulsebeam-agent-core:__pkg__"],
 )
 
 py_test(

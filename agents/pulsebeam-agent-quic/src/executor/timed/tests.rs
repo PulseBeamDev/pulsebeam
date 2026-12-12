@@ -1,12 +1,12 @@
 use std::num::NonZeroU16;
 
-use pulsebeam_core::dd::{
+use pulsebeam_agent_core::media::descriptor::{
     DecodeTargetIndication::{NotPresent, Required, Switch},
     DependencyDescriptor, FrameDependencyTemplate, TemplateDependencyStructure,
 };
 
 use super::*;
-use crate::media::units::{Dependency, Framing, SenderTime, Unit};
+use pulsebeam_agent_core::media::units::{Dependency, Framing, SenderTime, Unit};
 
 #[allow(
     clippy::disallowed_methods,

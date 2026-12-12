@@ -2,7 +2,7 @@
 
 load("@rules_python//python:defs.bzl", "py_test")
 
-_EXPORT = "//agents/pulsebeam-agent-quic:codec_rtp_export"
+_EXPORT = "//agents/pulsebeam-agent-core:codec_rtp_export"
 _RECEIVER = "//crates/pulsebeam-libwebrtc-sys:codec_receive"
 _PYTHON = "@codec_authoring_tools//:bin/python3"
 _MAIN = "scripts/codec_interop.py"

@@ -4,6 +4,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use pulsebeam_agent_core::media::units::{
+    Access, Cause, Codec, Depacketizer, Dependency, Event, OrderedPacket,
+};
 use pulsebeam_agent_core::{AgentCommand, DesiredState, MediaKind, PublicationIntent};
 use pulsebeam_agent_quic::{
     executor::{
@@ -11,7 +14,6 @@ use pulsebeam_agent_quic::{
         timed::{Policy, Receive},
     },
     fabric::Profile,
-    media::units::{Access, Cause, Codec, Depacketizer, Dependency, Event, OrderedPacket},
 };
 use pulsebeam_rtc_simulation::{
     DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedImage, EncodedImageFrameType,
