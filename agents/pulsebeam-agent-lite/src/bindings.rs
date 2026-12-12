@@ -241,8 +241,59 @@ impl<'a> Sender<'a> {
         Ok(Ready { prepared, next })
     }
 
+    /// Submit a caller-packetized payload or indivisible sample unchanged.
     pub fn submit(self, at: Instant, packet: RtpPayload) -> Result<(), RejectedRtp<RtpPayload>> {
         self.ready(at, packet).map(Ready::submit)
+    }
+
+    /// Submit at most one fragment of sliceable encoded input. Only the last
+    /// fragment carries the proposed marker. Supply that fragment's metadata
+    /// on each call; no offsets or additional bytes are put on the wire.
+    /// Success returns any suffix, rejection the entire unconsumed input.
+    pub fn submit_slice(
+        self,
+        at: Instant,
+        mut input: RtpPayload,
+    ) -> Result<Option<RtpPayload>, RejectedRtp<RtpPayload>> {
+        let Some(limit) = self.payload_budget(&input.extensions) else {
+            let reason = if self.installed.is_none() {
+                WriteError::InvalidState
+            } else {
+                WriteError::InvalidRtp
+            };
+            return Err(RejectedRtp {
+                reason,
+                packet: input,
+            });
+        };
+        if input.payload.len() <= limit {
+            return self.submit(at, input).map(|()| None);
+        }
+        if limit == 0 {
+            return Err(RejectedRtp {
+                reason: WriteError::RtpTooLarge,
+                packet: input,
+            });
+        }
+        let prefix = RtpPayload {
+            timestamp: input.timestamp,
+            marker: false,
+            payload: input.payload.slice(..limit),
+            extensions: std::mem::take(&mut input.extensions),
+        };
+        match self.submit(at, prefix) {
+            Ok(()) => {
+                input.payload = input.payload.slice(limit..);
+                Ok(Some(input))
+            }
+            Err(rejected) => {
+                input.extensions = rejected.packet.extensions;
+                Err(RejectedRtp {
+                    reason: rejected.reason,
+                    packet: input,
+                })
+            }
+        }
     }
 }
 

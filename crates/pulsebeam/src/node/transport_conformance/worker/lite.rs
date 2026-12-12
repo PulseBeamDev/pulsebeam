@@ -1159,11 +1159,33 @@ fn check_raw_admission(bindings: &mut Bindings, scope: MediaScope) -> Result<Rtp
     // Same resource and SSRC, but an operation from a different physical lifetime.
     let stale = MediaScope::new((scope.owner().get() ^ (1_u128 << 64)).try_into()?);
     check_refusal(bindings, stale, &packet, WriteError::InvalidState)?;
-    bindings
+    let suffix = bindings
         .sender(scope)
-        .ready(Instant::now().into(), packet.clone())?
-        .submit();
+        .submit_slice(Instant::now().into(), oversized.clone())?
+        .context("missing suffix after one full packet")?;
+    ensure!(
+        suffix.marker
+            && suffix.timestamp == oversized.timestamp
+            && suffix.payload == oversized.payload.slice(limit..)
+            && suffix.extensions.is_empty()
+    );
     check_refusal(bindings, scope, &packet, WriteError::WouldBlock)?;
+    let retry = bindings
+        .sender(scope)
+        .submit_slice(Instant::now().into(), oversized.clone())
+        .err()
+        .context("blocked slice consumed input")?;
+    ensure!(
+        retry.reason == WriteError::WouldBlock
+            && retry.packet == oversized
+            && retry.packet.payload.as_ptr() == oversized.payload.as_ptr()
+    );
+    ensure!(
+        bindings
+            .sender(scope)
+            .submit_slice(Instant::now().into(), suffix)?
+            .is_none()
+    );
     Ok(packet)
 }
 
@@ -1182,12 +1204,17 @@ async fn verify_opus(
         let seed = RtpPayload {
             timestamp: SAMPLE,
             marker: true,
-            payload: payload.clone(),
+            payload: [DATA, DATA].concat().into(),
             extensions: Vec::new(),
         };
-        tx.bindings_mut()?
-            .sender(source.scope)
-            .submit(Instant::now().into(), seed)?;
+        let sender = tx.bindings_mut()?.sender(source.scope);
+        let limit = sender.payload_budget(&[]).context("no raw budget")?;
+        let cap = usize::from(MAX_UDP_PAYLOAD_BYTES) - limit + DATA.len();
+        let suffix = sender
+            .with_udp_limit(cap)
+            .submit_slice(Instant::now().into(), seed)?
+            .context("slice must return the second sample")?;
+        ensure!(suffix.payload == payload && suffix.marker && suffix.timestamp == SAMPLE);
         let mut first: Option<(u64, u32)> = None;
         let mut echoed = false;
         let mut released = false;
@@ -1224,6 +1251,10 @@ async fn verify_opus(
                     );
                     echoed = true;
                 } else {
+                    ensure!(
+                        !projected.marker,
+                        "non-final slice carried the original marker"
+                    );
                     // The receiving leg has an independent random timestamp origin.
                     // Echo into the next sample slot of the original publishing clock.
                     first = Some((position, projected.timestamp));
