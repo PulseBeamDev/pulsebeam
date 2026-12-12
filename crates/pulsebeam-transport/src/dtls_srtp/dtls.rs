@@ -454,7 +454,7 @@ mod tests {
             server_srtp
                 .unprotect_rtp(&protected, false)
                 .expect("unprotect RTP")
-                .0,
+                .bytes,
             rtp
         );
 

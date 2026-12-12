@@ -164,18 +164,25 @@ impl Protector {
         ))
     }
 
-    pub fn open_rtp(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error> {
+    #[cfg(test)]
+    fn open_rtp(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error> {
         check_wire_len(sealed.len())?;
-        let header = rtp_header(sealed, RTP_TAG_BYTES)?;
+        self.open_parsed_rtp(sealed, &rtp_header(sealed, RTP_TAG_BYTES)?)
+    }
+
+    fn open_parsed_rtp(
+        &mut self,
+        sealed: &[u8],
+        header: &RtpHeaderFacts<'_>,
+    ) -> Result<Vec<u8>, Error> {
         self.receive
             .admit_receive(header.ssrc, header.sequence, || {
                 decrypt_rtp(
                     &mut self.crypto.rx,
                     sealed,
-                    &header,
+                    header,
                     u64::from(header.sequence),
                 )
-                .map(|(plaintext, _)| plaintext)
             })
     }
 

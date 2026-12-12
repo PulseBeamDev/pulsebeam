@@ -33,8 +33,7 @@ pub enum DtlsRole {
     Passive,
 }
 
-pub use srtp::{ReplayLimits, RtpMetadata, SrtpError, wan};
-use srtp::{outbound_rtp_metadata, outbound_twcc_sequence};
+pub use srtp::{ReplayLimits, SrtpError, wan};
 
 const MAX_EVENTS: usize = 256;
 const MAX_CANDIDATE_PAIRS: usize = 128;
@@ -114,7 +113,7 @@ pub enum TransportEvent {
         path_epoch: PathEpoch,
         bytes: Vec<u8>,
         protected_bytes: usize,
-        metadata: RtpMetadata,
+        index: u64,
         ecn: Option<EcnCodepoint>,
     },
     Rtcp {
@@ -737,8 +736,8 @@ impl Transport {
                     DatagramKind::Rtp => {
                         let protected_bytes = bytes.len();
                         match srtp.unprotect_rtp(bytes, self.allowed_inbound_ssrcs.is_some()) {
-                            Ok((bytes, metadata)) => {
-                                if self.inbound_payload_types.contains(&metadata.payload_type) {
+                            Ok(packet) => {
+                                if self.inbound_payload_types.contains(&packet.payload_type) {
                                     let path_epoch = self
                                         .selected
                                         .as_ref()
@@ -747,9 +746,9 @@ impl Transport {
                                     self.push_event(TransportEvent::Rtp {
                                         arrival,
                                         path_epoch,
-                                        bytes,
+                                        bytes: packet.bytes,
                                         protected_bytes,
-                                        metadata,
+                                        index: packet.index,
                                         ecn,
                                     })?;
                                 }
@@ -969,16 +968,16 @@ impl Transport {
             }
         }
         let rtp = if kind == DatagramKind::Rtp {
-            let metadata =
-                outbound_rtp_metadata(packet).map_err(|_| TransportError::InvalidInput)?;
-            let twcc_sequence = outbound_twcc_sequence(packet, twcc_extension_id)
+            let parsed = pulsebeam_core::packet::RtpPacket::parse(packet)
+                .map_err(|_| TransportError::InvalidInput)?;
+            let twcc_sequence = srtp::outbound_twcc_sequence(&parsed, twcc_extension_id)
                 .map_err(|_| TransportError::InvalidInput)?;
             if twcc_extension_id.is_some() && twcc_sequence.is_none() {
                 return Err(TransportError::InvalidInput);
             }
             Some(PreparedRtpIdentity {
-                ssrc: metadata.ssrc,
-                sequence: metadata.sequence,
+                ssrc: parsed.ssrc(),
+                sequence: parsed.sequence(),
                 index: index.ok_or(TransportError::InvalidInput)?,
                 twcc_sequence,
                 service: classification

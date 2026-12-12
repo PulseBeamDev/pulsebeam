@@ -68,38 +68,20 @@ impl ProtectionLayout {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RtpMetadata {
-    pub sequence: u16,
-    pub authenticated_index: Option<u64>,
-    pub timestamp: u32,
-    pub ssrc: u32,
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct AuthenticatedRtp {
+    pub bytes: Vec<u8>,
+    pub index: u64,
     pub payload_type: u8,
-    pub marker: bool,
-    pub header_len: usize,
 }
 
-pub(crate) fn outbound_rtp_metadata(packet: &[u8]) -> Result<RtpMetadata, SrtpError> {
-    let parsed = RtpPacket::parse(packet).map_err(|_| SrtpError::InvalidPacket)?;
-    Ok(RtpMetadata {
-        sequence: parsed.sequence(),
-        authenticated_index: None,
-        timestamp: parsed.timestamp(),
-        ssrc: parsed.ssrc(),
-        payload_type: parsed.payload_type(),
-        marker: parsed.marker(),
-        header_len: parsed.payload_range().start,
-    })
-}
-
-pub(crate) fn outbound_twcc_sequence(
-    packet: &[u8],
+pub(super) fn outbound_twcc_sequence(
+    parsed: &RtpPacket<'_>,
     twcc_extension_id: Option<u8>,
 ) -> Result<Option<u16>, SrtpError> {
     let Some(id) = twcc_extension_id else {
         return Ok(None);
     };
-    let parsed = RtpPacket::parse(packet).map_err(|_| SrtpError::InvalidPacket)?;
     Ok(parsed
         .extensions()
         .map_err(|_| SrtpError::InvalidPacket)?
@@ -154,6 +136,20 @@ struct ReceiveAdmission {
     reserved_rx: usize,
     limits: ReplayLimits,
     rtcp_rx_last: BTreeMap<u32, ReplayWindow>,
+}
+
+fn admit_replay<T>(
+    window: &mut ReplayWindow,
+    index: u64,
+    authenticate: impl FnOnce() -> Result<T, SrtpError>,
+) -> Result<T, SrtpError> {
+    let mut candidate = ReplayWindow { ..*window };
+    if !candidate.accept(index) {
+        return Err(SrtpError::Replay);
+    }
+    let result = authenticate()?;
+    *window = candidate;
+    Ok(result)
 }
 
 impl ReceiveAdmission {
@@ -222,42 +218,33 @@ impl ReceiveAdmission {
             if !self.limits.fits_rtp(states) {
                 return Err(SrtpError::OutputFull);
             }
-            let result = authenticate(index);
-            if result.is_ok() {
-                self.rx_last.insert(
-                    ssrc,
-                    RtpReplayState {
-                        window: ReplayWindow {
-                            highest: index,
-                            bitmap: 1,
-                        },
-                        reserved,
+            let result = authenticate(index)?;
+            self.rx_last.insert(
+                ssrc,
+                RtpReplayState {
+                    window: ReplayWindow {
+                        highest: index,
+                        bitmap: 1,
                     },
-                );
-                if !reserved {
-                    self.unreserved_rx = self.unreserved_rx.saturating_add(1);
-                }
+                    reserved,
+                },
+            );
+            if !reserved {
+                self.unreserved_rx = self.unreserved_rx.saturating_add(1);
             }
-            return result;
+            return Ok(result);
         };
         let index = pulsebeam_core::rtp_serial::extend_u16(sequence, state.window.highest)
             .map_err(|_| SrtpError::InvalidPacket)?;
         if index >= MAX_SRTP_INDEX {
             return Err(SrtpError::InvalidPacket);
         }
-        let previous = (state.window.highest, state.window.bitmap);
-        if !state.window.accept(index) {
-            return Err(SrtpError::Replay);
-        }
-        let result = authenticate(index);
-        if result.is_err() {
-            state.window.highest = previous.0;
-            state.window.bitmap = previous.1;
-        } else if reserved && !state.reserved {
+        let result = admit_replay(&mut state.window, index, || authenticate(index))?;
+        if reserved && !state.reserved {
             state.reserved = true;
             self.unreserved_rx = self.unreserved_rx.saturating_sub(1);
         }
-        result
+        Ok(result)
     }
 
     fn admit_rtcp<T>(
@@ -273,28 +260,17 @@ impl ReceiveAdmission {
             {
                 return Err(SrtpError::OutputFull);
             }
-            let result = authenticate();
-            if result.is_ok() {
-                self.rtcp_rx_last.insert(
-                    ssrc,
-                    ReplayWindow {
-                        highest: index,
-                        bitmap: 1,
-                    },
-                );
-            }
-            return result;
+            let result = authenticate()?;
+            self.rtcp_rx_last.insert(
+                ssrc,
+                ReplayWindow {
+                    highest: index,
+                    bitmap: 1,
+                },
+            );
+            return Ok(result);
         };
-        let previous = (window.highest, window.bitmap);
-        if !window.accept(index) {
-            return Err(SrtpError::Replay);
-        }
-        let result = authenticate();
-        if result.is_err() {
-            window.highest = previous.0;
-            window.bitmap = previous.1;
-        }
-        result
+        admit_replay(window, index, authenticate)
     }
 }
 
@@ -446,11 +422,15 @@ impl SrtpLayer {
         &mut self,
         packet: &[u8],
         reserved: bool,
-    ) -> Result<(Vec<u8>, RtpMetadata), SrtpError> {
+    ) -> Result<AuthenticatedRtp, SrtpError> {
         let parsed = RtpHeaderFacts::parse(packet).map_err(|_| SrtpError::InvalidPacket)?;
         self.receive
             .admit_rtp(parsed.ssrc, parsed.sequence, reserved, |index| {
-                decrypt_rtp(&mut self.rx, packet, &parsed, index)
+                Ok(AuthenticatedRtp {
+                    bytes: decrypt_rtp(&mut self.rx, packet, &parsed, index)?,
+                    index,
+                    payload_type: parsed.payload_type,
+                })
             })
     }
 
@@ -491,32 +471,27 @@ fn decrypt_rtp(
     packet: &[u8],
     parsed: &RtpHeaderFacts<'_>,
     index: u64,
-) -> Result<(Vec<u8>, RtpMetadata), SrtpError> {
+) -> Result<Vec<u8>, SrtpError> {
     let header = to_str0m_header_facts(parsed);
+    let prefix = packet
+        .get(..header.header_len)
+        .ok_or(SrtpError::InvalidPacket)?;
     let plaintext = context
         .unprotect_rtp(packet, &header, index)
         .ok_or(SrtpError::Crypto)?;
-    let metadata = RtpMetadata {
-        sequence: parsed.sequence,
-        authenticated_index: Some(index),
-        timestamp: parsed.timestamp,
-        ssrc: parsed.ssrc,
-        payload_type: parsed.payload_type,
-        marker: parsed.marker,
-        header_len: parsed.header_len,
-    };
-    let capacity = header
-        .header_len
-        .checked_add(plaintext.len())
-        .ok_or(SrtpError::OutputFull)?;
-    let mut output = Vec::with_capacity(capacity);
-    output.extend_from_slice(
-        packet
-            .get(..header.header_len)
-            .ok_or(SrtpError::InvalidPacket)?,
-    );
-    output.extend_from_slice(plaintext);
-    Ok((output, metadata))
+    // The payload borrows the receive context until its next use.
+    let mut image = Vec::new();
+    image
+        .try_reserve_exact(
+            prefix
+                .len()
+                .checked_add(plaintext.len())
+                .ok_or(SrtpError::OutputFull)?,
+        )
+        .map_err(|_| SrtpError::OutputFull)?;
+    image.extend_from_slice(prefix);
+    image.extend_from_slice(plaintext);
+    Ok(image)
 }
 
 fn to_str0m_header_facts(packet: &RtpHeaderFacts<'_>) -> RtpHeader {
@@ -670,18 +645,19 @@ mod tests {
                 ),
                 before
             );
-            assert_eq!(
-                receiver
-                    .unprotect_rtp(&protected, false)
-                    .expect("authenticated RTP")
-                    .0,
-                rtp
-            );
+            let first = receiver
+                .unprotect_rtp(&protected, false)
+                .expect("authenticated RTP");
+            let expected = rtp.clone();
+            assert_eq!(first.index, 1);
+            assert_eq!(first.bytes, expected);
             assert_eq!(
                 receiver.unprotect_rtp(&protected, false),
                 Err(SrtpError::Replay)
             );
             rtp[2..4].copy_from_slice(&2u16.to_be_bytes());
+            let payload = RtpPacket::parse(&rtp).unwrap().payload_range();
+            rtp[payload].fill(0x42);
             sender.reclaim(protected);
             let second = sender.protect_rtp(&rtp, 2, None).unwrap();
             assert_eq!(second.as_ptr(), pointer);
@@ -700,7 +676,10 @@ mod tests {
                 Some(receiver.receive.unreserved_rx),
                 before.1.checked_add(1)
             );
-            assert_eq!(receiver.unprotect_rtp(&second, false).unwrap().0, rtp);
+            let received = receiver.unprotect_rtp(&second, false).unwrap();
+            assert_eq!(received.index, 2);
+            assert_eq!(received.bytes, rtp);
+            assert_eq!(first.bytes, expected);
             let window = &mut receiver.receive.rx_last.get_mut(&ssrc).unwrap().window;
             window.highest = MAX_SRTP_INDEX - 1;
             window.bitmap = 1;
@@ -739,7 +718,10 @@ mod tests {
             let mut rtp = [0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 3];
             rtp[8..12].copy_from_slice(&ssrc.to_be_bytes());
             let protected = sender.protect_rtp(&rtp, 1, None).unwrap();
-            assert_eq!(receiver.unprotect_rtp(&protected, reserved).unwrap().0, rtp);
+            assert_eq!(
+                receiver.unprotect_rtp(&protected, reserved).unwrap().bytes,
+                rtp
+            );
             assert_eq!(receiver.receive.rx_last[&ssrc].reserved, reserved);
         }
         assert_eq!(receiver.receive.unreserved_rx, 1);
@@ -764,13 +746,16 @@ mod tests {
         assert!(!receiver.receive.rx_last.contains_key(&9));
         assert_eq!(receiver.receive.unreserved_rx, 0);
         receiver.reserve_ssrcs(4, &BTreeSet::from([10]));
-        assert_eq!(receiver.unprotect_rtp(&protected, true).unwrap().0, extra);
+        assert_eq!(
+            receiver.unprotect_rtp(&protected, true).unwrap().bytes,
+            extra
+        );
         receiver.retire_ssrc(8);
         assert!(!receiver.receive.rx_last.contains_key(&8));
         receiver.reserve_ssrcs(3, &empty);
         extra[2..4].copy_from_slice(&2u16.to_be_bytes());
         let second = sender.protect_rtp(&extra, 2, None).unwrap();
-        assert_eq!(receiver.unprotect_rtp(&second, true).unwrap().0, extra);
+        assert_eq!(receiver.unprotect_rtp(&second, true).unwrap().bytes, extra);
         let rtcp = rtcp_header(0);
         let layout = sender.rtcp_layout(rtcp.len()).unwrap();
         assert_eq!(

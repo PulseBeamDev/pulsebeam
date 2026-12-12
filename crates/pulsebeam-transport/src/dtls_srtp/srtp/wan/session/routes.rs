@@ -518,26 +518,25 @@ impl Session {
             .ticket;
         let expires = self.active_deadline(window, now).ok_or(Error::Window)?;
         let position = window.spec.admits(header.sequence).ok_or(Error::Window)?;
-        let plaintext = self
+        let mut plaintext = self
             .protector
             .as_mut()
             .ok_or(Error::Window)?
-            .open_rtp(wire)
+            .open_parsed_rtp(wire, &header)
             .map_err(Error::Protection)?;
         self.history.observe(now, ssrc, position, ecn);
         if let Purpose::Rtx(binding) = window.spec.purpose {
             let (primary, _) = self
                 .rtx_primary(window, binding, now)
                 .ok_or(Error::Window)?;
-            let restored = RtpPacket::parse(&plaintext).map_err(|_| Error::Window)?;
-            if restored.payload_type() != binding.repair_pt {
-                return Err(Error::Window);
-            }
-            let sequence = restored.rtx_original_sequence().ok_or(Error::Window)?;
+            let sequence = RtpPacket::restore_rtx(
+                &mut plaintext,
+                binding.repair_pt,
+                primary.spec.ssrc.get(),
+                binding.primary_pt,
+            )
+            .ok_or(Error::Window)?;
             let position = primary.spec.admits(sequence).ok_or(Error::Window)?;
-            let plaintext = restored
-                .restore_rtx(primary.spec.ssrc.get(), binding.primary_pt)
-                .ok_or(Error::Window)?;
             return Ok(Opened {
                 window: primary,
                 expires,

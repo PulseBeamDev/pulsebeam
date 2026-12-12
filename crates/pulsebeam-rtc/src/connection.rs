@@ -1516,12 +1516,12 @@ impl RtcConnection {
                 path_epoch,
                 bytes,
                 protected_bytes,
-                metadata,
+                index,
                 ecn,
             } => {
                 let protection = crate::rtp::RtpProtection {
                     bytes: protected_bytes,
-                    index: metadata.authenticated_index,
+                    index: Some(index),
                     direct_full_tag: self.transport.direct_udp_rtp_epoch() == Some(path_epoch)
                         && protected_bytes.checked_sub(bytes.len()) == Some(16),
                 };

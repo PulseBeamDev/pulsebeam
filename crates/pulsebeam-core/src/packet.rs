@@ -226,11 +226,6 @@ impl<'a> RtpPacket<'a> {
         read_u32(self.header.csrc, 0).ok()
     }
 
-    /// Read the RFC 4588 original sequence prefix after validating the repair binding.
-    pub fn rtx_original_sequence(&self) -> Option<u16> {
-        split_rtx(self.payload()).map(|(sequence, _)| sequence)
-    }
-
     /// Encode RTX when the bound primary and repair streams share extension
     /// mappings. Senders with different repair mappings write their own header.
     pub fn serialize_rtx(
@@ -240,59 +235,52 @@ impl<'a> RtpPacket<'a> {
         repair_sequence: u16,
         wire_budget: usize,
     ) -> Option<Vec<u8>> {
-        self.rewrite_rtp(
-            repair_ssrc,
-            repair_pt,
-            repair_sequence,
-            &self.sequence().to_be_bytes(),
-            self.payload(),
-            wire_budget,
-        )
-    }
-
-    /// Normalize to the primary RTP header after authenticating and resolving
-    /// the exact repair SSRC/PT. Padding on the RTX image is not primary data.
-    pub fn restore_rtx(&self, primary_ssrc: u32, primary_pt: u8) -> Option<Vec<u8>> {
-        let (sequence, payload) = split_rtx(self.payload())?;
-        self.rewrite_rtp(
-            primary_ssrc,
-            primary_pt,
-            sequence,
-            &[],
-            payload,
-            self.bytes.len(),
-        )
-    }
-
-    fn rewrite_rtp(
-        &self,
-        ssrc: u32,
-        payload_type: u8,
-        sequence: u16,
-        prefix: &[u8],
-        payload: &[u8],
-        wire_budget: usize,
-    ) -> Option<Vec<u8>> {
-        let header = self.bytes.get(..self.header.header_len)?;
-        let [first, second, _, _, a, b, c, d, _, _, _, _, extra @ ..] = header else {
-            return None;
-        };
-        let bytes = header
-            .len()
-            .checked_add(prefix.len())?
-            .checked_add(payload.len())?;
-        if bytes > wire_budget || !mux_payload_type(payload_type) {
+        let bytes = self.payload_end.checked_add(2)?;
+        if bytes > wire_budget {
             return None;
         }
         let mut out = Vec::with_capacity(bytes);
-        out.extend([first & !0x20, (second & 0x80) | payload_type]);
-        out.extend(sequence.to_be_bytes());
-        out.extend([*a, *b, *c, *d]);
-        out.extend(ssrc.to_be_bytes());
-        out.extend_from_slice(extra);
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(payload);
+        out.extend_from_slice(self.bytes.get(..self.header.header_len)?);
+        Self::rewrite_identity(&mut out, repair_ssrc, repair_pt, repair_sequence)?;
+        out.extend(self.sequence().to_be_bytes());
+        out.extend_from_slice(self.payload());
         Some(out)
+    }
+
+    /// Normalize an authenticated repair in its existing allocation. Padding
+    /// and the original sequence prefix are not part of the primary payload.
+    pub fn restore_rtx(
+        bytes: &mut Vec<u8>,
+        repair_pt: u8,
+        primary_ssrc: u32,
+        primary_pt: u8,
+    ) -> Option<u16> {
+        let repair = RtpPacket::parse(bytes).ok()?;
+        if repair.payload_type() != repair_pt {
+            return None;
+        }
+        let (sequence, _) = split_rtx(repair.payload())?;
+        let payload = repair.payload_range();
+        let start = payload.start.checked_add(2)?;
+        let end = payload.end.checked_sub(2)?;
+        Self::rewrite_identity(bytes, primary_ssrc, primary_pt, sequence)?;
+        bytes.copy_within(start..payload.end, payload.start);
+        bytes.truncate(end);
+        Some(sequence)
+    }
+
+    fn rewrite_identity(bytes: &mut [u8], ssrc: u32, pt: u8, sequence: u16) -> Option<()> {
+        if !mux_payload_type(pt) {
+            return None;
+        }
+        let [first, second, high, low, _, _, _, _, a, b, c, d, ..] = bytes else {
+            return None;
+        };
+        *first &= !0x20;
+        *second = (*second & 0x80) | pt;
+        [*high, *low] = sequence.to_be_bytes();
+        [*a, *b, *c, *d] = ssrc.to_be_bytes();
+        Some(())
     }
 
     /// Includes the two-byte extension profile's appbits, when present.
@@ -783,16 +771,16 @@ mod tests {
             3, 0, 0, 3,
         ];
         let primary = RtpPacket::parse(&primary_wire).unwrap();
-        let repair = primary.serialize_rtx(10, 97, 0, 25).unwrap();
+        let mut wire = primary.serialize_rtx(10, 97, 0, 25).unwrap();
         assert!(primary.serialize_rtx(10, 97, 0, 24).is_none());
-        let repair = RtpPacket::parse(&repair).unwrap();
+        let repair = RtpPacket::parse(&wire).unwrap();
         assert_eq!(
             (repair.ssrc(), repair.payload_type(), repair.sequence()),
             (10, 97, 0)
         );
-        assert_eq!(repair.rtx_original_sequence(), Some(u16::MAX));
-        let restored = repair.restore_rtx(9, 96).unwrap();
-        let restored = RtpPacket::parse(&restored).unwrap();
+        assert_eq!(RtpPacket::restore_rtx(&mut wire, 98, 9, 96), None);
+        assert_eq!(RtpPacket::restore_rtx(&mut wire, 97, 9, 96), Some(u16::MAX));
+        let restored = RtpPacket::parse(&wire).unwrap();
         assert_eq!(
             (
                 restored.ssrc(),
