@@ -1005,7 +1005,7 @@ impl MediaEgress {
             self.padding_senders.remove(&key);
             self.cancel_sender_work(key);
         } else if !sender.scope_retired {
-            if sender.committed_packets > 0 {
+            if sender.canonical_offset.is_some() {
                 self.rtcp_senders.insert(key);
             }
             if sender.facts.retransmission_payload_type.is_some() {
@@ -1764,7 +1764,11 @@ impl MediaEgress {
                     self.recycle_original(packet);
                     return;
                 };
-                self.rtcp_senders.insert(sender);
+                if queued.clock.is_some() {
+                    self.rtcp_senders.insert(sender);
+                } else {
+                    self.rtcp_senders.remove(&sender);
+                }
                 if state.scope_retired && state.facts.retransmission_payload_type.is_some() {
                     self.padding_senders.insert(sender);
                 }

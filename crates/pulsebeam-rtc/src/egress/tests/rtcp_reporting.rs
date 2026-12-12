@@ -18,7 +18,8 @@ fn sender_report_correspondence_preserves_wire_facts() {
     };
     assert!(canonical_report(&egress.senders[&1], time).is_none());
     for (sequence, payload_len) in [(1, 123), (2, 654), (3, 80), (4, 91)] {
-        // Only the accepted originals carry the clock epoch that this report should use.
+        // A clockless primary (for example, Lite control) has no SR to send.
+        // The second commit supplies the clock; rejected or queued writes cannot replace it.
         let accepted = sequence <= 2;
         let packet_clock = if accepted {
             clock
@@ -43,7 +44,7 @@ fn sender_report_correspondence_preserves_wire_facts() {
                 BoundedRtp {
                     max_wire_bytes: usize::MAX,
                     max_primary_wire_bytes: None,
-                    clock: Some(packet_clock),
+                    clock: (sequence != 1).then_some(packet_clock),
                     replace_queued: false,
                     scope: None,
                 },
@@ -88,6 +89,14 @@ fn sender_report_correspondence_preserves_wire_facts() {
                 },
                 wire_len as u64,
             );
+            if sequence == 1 {
+                assert!(egress.rtcp_senders.is_empty());
+                egress.set_sender_active(1, false);
+                egress.set_sender_active(1, true);
+                assert!(egress.rtcp_senders.is_empty());
+            } else {
+                assert!(egress.rtcp_senders.contains(&1));
+            }
         } else {
             egress.reject_protected(start);
         }
