@@ -62,18 +62,24 @@ pkg_tar(
 
 py_binary(name = "unpacker", srcs = ["tests/unpack.py"], main = "tests/unpack.py")
 
+_UNPACKED_AUTH_SRCS = ["unpacked/vendor/pulsebeam-auth/src/" + path for path in [
+    "api_key.rs",
+    "disclosure.rs",
+    "grants.rs",
+    "grants/tests.rs",
+    "identity.rs",
+    "identity/canonical.rs",
+    "keys.rs",
+    "lib.rs",
+]]
+
 genrule(
     name = "unpacked",
     srcs = [":package"],
     outs = ["unpacked/Cargo.toml", "unpacked/README.md", "unpacked/LICENSE",
             "unpacked/src/lib.rs", "unpacked/src/development.rs",
             "unpacked/src/development.json", "unpacked/vendor/pulsebeam-auth/Cargo.toml",
-            "unpacked/vendor/pulsebeam-auth/README.md", "unpacked/vendor/pulsebeam-auth/LICENSE",
-            "unpacked/vendor/pulsebeam-auth/src/lib.rs",
-            "unpacked/vendor/pulsebeam-auth/src/keys.rs", "unpacked/vendor/pulsebeam-auth/src/identity.rs",
-            "unpacked/vendor/pulsebeam-auth/src/api_key.rs",
-            "unpacked/vendor/pulsebeam-auth/src/grants.rs",
-            "unpacked/vendor/pulsebeam-auth/src/grants/tests.rs"],
+            "unpacked/vendor/pulsebeam-auth/README.md", "unpacked/vendor/pulsebeam-auth/LICENSE"] + _UNPACKED_AUTH_SRCS,
     tools = [":unpacker"],
     cmd = "$(location :unpacker) $(location :package) $(RULEDIR)/unpacked",
 )
@@ -82,11 +88,7 @@ rust_library(
     name = "packaged_auth",
     crate_name = "pulsebeam_auth",
     crate_root = "unpacked/vendor/pulsebeam-auth/src/lib.rs",
-    srcs = ["unpacked/vendor/pulsebeam-auth/src/lib.rs",
-            "unpacked/vendor/pulsebeam-auth/src/keys.rs", "unpacked/vendor/pulsebeam-auth/src/identity.rs",
-            "unpacked/vendor/pulsebeam-auth/src/api_key.rs",
-            "unpacked/vendor/pulsebeam-auth/src/grants.rs",
-            "unpacked/vendor/pulsebeam-auth/src/grants/tests.rs"],
+    srcs = _UNPACKED_AUTH_SRCS,
     edition = crate_edition(package_name = "crates/pulsebeam-auth"),
     aliases = aliases(package_name = "crates/pulsebeam-auth"),
     deps = all_crate_deps(normal = True, package_name = "crates/pulsebeam-auth"),
