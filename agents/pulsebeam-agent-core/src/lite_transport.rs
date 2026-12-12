@@ -1,4 +1,7 @@
 use core::num::NonZeroU64;
+
+/// Maximum response body collected by the host for Lite creation.
+pub const MAX_LITE_ANSWER_BYTES: usize = 1_048_576;
 use pulsebeam_proto::native_lite::{Bootstrap, DirectionalCapabilities, UdpAssociation};
 
 use crate::{ConnectionId, FailureClass, Generation, lite_control::SuccessorProof};

@@ -41,13 +41,10 @@ impl ConnectionId {
         // Treat the admission reply as the identity authority, but never copy
         // arbitrary response text into the support report.
         let payload = value.strip_prefix("conn_0")?;
-        (payload.len() == 26 && payload.bytes().all(|byte| ENTITY_ID_DIGITS.contains(&byte)))
-            .then(|| Self::from_server(value))
-    }
-
-    pub(crate) fn from_lite_response(value: String) -> Option<Self> {
-        let id = Self::from_native_response(value)?;
-        let payload = id.as_str().strip_prefix("conn_0")?.as_bytes();
+        let payload = payload.as_bytes();
+        if payload.len() != 26 || !payload.iter().all(|byte| ENTITY_ID_DIGITS.contains(byte)) {
+            return None;
+        }
         let digit = |index| {
             let byte = payload.get(index)?;
             ENTITY_ID_DIGITS.iter().position(|symbol| symbol == byte)
@@ -59,7 +56,7 @@ impl ConnectionId {
             && digit(12)? & 0b1 == 0b1
             && digit(13)? & 0b10000 == 0
             && digit(25)? & 0b11 == 0)
-            .then_some(id)
+            .then(|| Self::from_server(value))
     }
 }
 opaque_id!(TrackId);
@@ -72,14 +69,14 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn lite_connection_id_matches_canonical_uuid_v7() {
+    fn connection_id_matches_canonical_uuid_v7() {
         use pulsebeam_core::identity::ConnectionId as Canonical;
 
         let canonical = Canonical::from_bytes([
             42, 38, 79, 120, 55, 23, 117, 138, 132, 158, 17, 7, 240, 100, 173, 212,
         ])
         .as_str();
-        assert!(ConnectionId::from_lite_response(canonical.clone()).is_some());
+        assert!(ConnectionId::from_native_response(canonical.clone()).is_some());
         for offset in 5..canonical.len() {
             for replacement in ENTITY_ID_DIGITS.iter().copied().chain(*b"ojI") {
                 let mut mutated = canonical.clone().into_bytes();
@@ -89,7 +86,7 @@ mod tests {
                     .parse::<Canonical>()
                     .is_ok_and(|parsed| parsed.as_str() == value);
                 assert_eq!(
-                    ConnectionId::from_lite_response(value.clone()).is_some(),
+                    ConnectionId::from_native_response(value.clone()).is_some(),
                     expected,
                     "{value}"
                 );

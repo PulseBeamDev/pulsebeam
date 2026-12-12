@@ -2377,14 +2377,17 @@ impl Agent {
             let (Some(Ok(prepared)), Some(resources), Some(candidate)) = (
                 attempt.media_preparation.as_mut(),
                 attempt.resources.as_ref(),
-                attempt.candidate.as_ref(),
+                attempt
+                    .candidate
+                    .as_ref()
+                    .and_then(|candidate| candidate.web.as_ref()),
             ) else {
                 return;
             };
             if let Ok(observed) = crate::rtc_preparation::prepare_bootstrap_bindings(
                 bindings,
                 &resources.slots,
-                &candidate.capabilities.rtp,
+                &candidate.rtp,
             ) {
                 for (slot, binding) in observed {
                     if matches!(

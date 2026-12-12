@@ -14,32 +14,19 @@ pub(super) struct Renewal {
     pub issued: bool,
 }
 
-enum RenewalTarget<'a> {
-    Legacy(&'a str),
-    Lite(&'a crate::lite_http::Session),
-}
-
-impl RenewalTarget<'_> {
-    fn request(&self, pending: &Renewal) -> Option<HttpRequest> {
-        let prior = pending.expected_revision.saturating_sub(1);
-        let token = &pending.credential.token;
-        match self {
-            Self::Lite(http) => http.patch(token, NonZeroU64::new(prior)?).ok(),
-            Self::Legacy(uri) => Some(HttpRequest {
-                method: HttpMethod::Patch,
-                uri: (*uri).into(),
-                headers: vec![
-                    HttpHeader {
-                        name: "Authorization".into(),
-                        value: format!("Bearer {token}"),
-                    },
-                    HttpHeader {
-                        name: "If-Match".into(),
-                        value: format!("\"auth-{prior}\""),
-                    },
-                ],
-                body: Vec::new(),
-            }),
+impl Renewal {
+    fn request(&self, uri: &str) -> HttpRequest {
+        let prior = self.expected_revision.saturating_sub(1);
+        let mut headers = request_headers(&self.credential.token, false);
+        headers.push(HttpHeader {
+            name: "If-Match".into(),
+            value: format!("\"auth-{prior}\""),
+        });
+        HttpRequest {
+            method: HttpMethod::Patch,
+            uri: uri.into(),
+            headers,
+            body: Vec::new(),
         }
     }
 }
@@ -242,13 +229,8 @@ impl Agent {
             });
         }
         let generation = active.generation;
-        let (scope, target) = match active {
-            Session::Legacy(legacy) => (
-                &mut legacy.scope,
-                RenewalTarget::Legacy(&legacy.resource_uri),
-            ),
-            Session::Lite(lite) => (&mut lite.scope, RenewalTarget::Lite(&lite.http)),
-        };
+        let lite = matches!(active, Session::Lite(_));
+        let scope: &mut SessionScope = active;
         let Some(pending) = scope.pending_renewal.as_mut() else {
             return;
         };
@@ -267,15 +249,13 @@ impl Agent {
         {
             return;
         }
-        let Some(request) = target.request(pending) else {
-            return;
-        };
+        let request = pending.request(&scope.resource_uri);
         let operation = self.ids.operation();
         pending.operation = Some(operation);
         pending.issued = true;
         let first = pending.attempts == 0;
         pending.attempts = pending.attempts.saturating_add(1);
-        if first && matches!(target, RenewalTarget::Lite(_)) {
+        if first && lite {
             self.lite_authorization(generation, None);
         }
         self.effects.push_back(Effect::Http(HttpEffect::Request {
@@ -340,21 +320,18 @@ impl Agent {
         let Some(active) = self.active.as_mut() else {
             return false;
         };
-        let wrong_location = matches!(active, Session::Lite(lite)
-            if !crate::lite_http::direct_response(lite.http.location(), response));
+        let wrong_location = !response.direct(&active.resource_uri);
         let lite = matches!(active, Session::Lite(_));
         let observed = active.authorization_revision;
-        let disclosure = match active {
-            Session::Lite(lite) if !wrong_location => {
-                parse_catalog_disclosure(response, &lite.scope.participant_id)
-            }
-            Session::Legacy(session)
-                if session.web_resource_channel.is_some()
-                    && crate::lite_http::direct_response(&session.resource_uri, response) =>
-            {
-                parse_catalog_disclosure(response, &session.participant_id)
-            }
-            _ => None,
+        let disclosure = if !wrong_location
+            && (lite
+                || active
+                    .legacy()
+                    .is_some_and(|session| session.web_resource_channel.is_some()))
+        {
+            parse_catalog_disclosure(response, &active.participant_id)
+        } else {
+            None
         };
         let Some(pending) = active
             .pending_renewal

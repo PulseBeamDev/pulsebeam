@@ -654,6 +654,19 @@ fn unsuccessful_admission_evaluates_only_its_captured_credential_and_cannot_enab
         let observed = format!("{:?} {:?}", agent.snapshot(), notifications);
         assert!(!observed.contains(SECRET));
         assert!(!observed.contains("bootstrap-latest-secret"));
+        if status == 201 {
+            let Effect::Http(HttpEffect::Request { request, .. }) = next_effect(&mut agent) else {
+                panic!("a malformed answer with a valid Location must release that resource");
+            };
+            assert_eq!(request.method, HttpMethod::Delete);
+            assert_eq!(request.uri, PARTICIPANT_URI);
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .any(|h| h.name == "Authorization" && h.value == format!("Bearer {SECRET}"))
+            );
+        }
         if class != FailureClass::Transient {
             assert_eq!(
                 next_effect(&mut agent),

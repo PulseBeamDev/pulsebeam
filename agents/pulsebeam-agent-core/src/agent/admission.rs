@@ -68,6 +68,7 @@ struct Receipt {
 }
 
 pub(super) struct AcceptedReceipts {
+    pub(super) endpoint: String,
     generation: Generation,
     operations: Vec<OperationId>,
 }
@@ -82,23 +83,10 @@ impl AcceptedReceipts {
     }
 }
 
-pub(super) enum Request {
-    Legacy(HttpRequest),
-    Lite(Box<crate::lite_http::CreateAttempt>),
-}
-
-impl Request {
-    fn http(&self) -> &HttpRequest {
-        match self {
-            Self::Legacy(request) => request,
-            Self::Lite(attempt) => attempt.request(),
-        }
-    }
-}
-
 pub(super) struct OrphanedCreate {
     pub(super) credential: Credential,
-    pub(super) lite: Option<crate::lite_http::OrphanLocation>,
+    pub(super) endpoint: String,
+    pub(super) predecessor: Option<String>,
 }
 
 pub(super) struct CreateRequest {
@@ -106,7 +94,8 @@ pub(super) struct CreateRequest {
     pub(super) credential: Credential,
     pub(super) issued_at: core::time::Duration,
     generation: Generation,
-    pub(super) request: Request,
+    pub(super) request: HttpRequest,
+    pub(super) predecessor: Option<String>,
     maximum_attempts: u8,
     receipts: Vec<Receipt>,
     uncertain: bool,
@@ -124,10 +113,11 @@ impl CreateRequest {
         operation: OperationId,
         credential: Credential,
         generation: Generation,
-        request: Request,
+        request: HttpRequest,
+        predecessor: Option<String>,
         maximum_attempts: u8,
     ) -> Result<(Self, HttpEffect), Error> {
-        if maximum_attempts == 0 || request.http().body.len() > MAX_CREATE_BODY_BYTES {
+        if maximum_attempts == 0 || request.body.len() > MAX_CREATE_BODY_BYTES {
             return Err(Error::InvalidRequest);
         }
         let captured = Self {
@@ -136,6 +126,7 @@ impl CreateRequest {
             issued_at: core::time::Duration::ZERO,
             generation,
             request,
+            predecessor,
             maximum_attempts,
             receipts: vec![Receipt {
                 operation,
@@ -152,17 +143,15 @@ impl CreateRequest {
         HttpEffect::Request {
             operation: self.operation,
             generation: Some(self.generation),
-            request: self.request.http().clone(),
+            request: self.request.clone(),
         }
     }
 
     pub(super) fn orphan(&self) -> OrphanedCreate {
         OrphanedCreate {
             credential: self.credential.clone(),
-            lite: match &self.request {
-                Request::Legacy(_) => None,
-                Request::Lite(attempt) => Some(attempt.orphan()),
-            },
+            endpoint: self.request.uri.clone(),
+            predecessor: self.predecessor.clone(),
         }
     }
 
@@ -229,6 +218,7 @@ impl CreateRequest {
 
     pub(super) fn accepted_receipts(&self) -> AcceptedReceipts {
         AcceptedReceipts {
+            endpoint: self.request.uri.clone(),
             generation: self.generation,
             operations: self
                 .receipts
@@ -315,14 +305,9 @@ mod tests {
         original
             .headers
             .push(idempotency_header([1; 16], generation));
-        let (mut captured, effect) = CreateRequest::capture(
-            initial,
-            credential(),
-            generation,
-            Request::Legacy(original.clone()),
-            2,
-        )
-        .unwrap();
+        let (mut captured, effect) =
+            CreateRequest::capture(initial, credential(), generation, original.clone(), None, 2)
+                .unwrap();
         assert_eq!(frame(effect, initial, generation), original);
         assert_eq!(captured.retry(retry), Err(Error::RequestPending));
         assert!(captured.failed(initial));

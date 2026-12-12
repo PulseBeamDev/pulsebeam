@@ -1,12 +1,42 @@
 use core::num::NonZeroU64;
 
 use super::*;
-use crate::{LiteEffect, LiteEvent, lite_control::SuccessorProof, lite_http};
+use crate::{LiteEffect, LiteEvent, lite_control::SuccessorProof};
 use pulsebeam_proto::{native_lite::Create, state::control_result::Outcome};
+
+pub(super) fn parse_bootstrap(
+    response: &HttpResponse,
+    generation: Generation,
+) -> Result<(SessionIdentity, Effect), String> {
+    if credentials::authorization_etag(response) != Some(1) {
+        return Err("invalid initial Lite authorization revision".into());
+    }
+    if response.body.len() > crate::MAX_LITE_ANSWER_BYTES {
+        return Err("oversized Lite bootstrap".into());
+    }
+    let bootstrap: pulsebeam_proto::native_lite::Bootstrap =
+        serde_json::from_slice(&response.body).map_err(|_| "invalid Lite bootstrap")?;
+    bootstrap
+        .validate()
+        .map_err(|_| "invalid Lite association")?;
+    let connection = crate::ConnectionId::from_native_response(bootstrap.connection_id.clone())
+        .ok_or("invalid Lite connection")?;
+    Ok((
+        SessionIdentity {
+            connection_id: connection.clone(),
+            room_id: Some(bootstrap.room_id.clone()),
+            participant_id: bootstrap.participant_id.clone(),
+        },
+        Effect::Lite(LiteEffect::ApplyBootstrap {
+            generation,
+            connection,
+            bootstrap: Box::new(bootstrap),
+        }),
+    ))
+}
 
 pub(super) struct Installed {
     pub(super) scope: SessionScope,
-    pub(super) http: lite_http::Session,
     pub(super) catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
     grant: Option<NonZeroU64>,
     successor: Option<SuccessorProof>,
@@ -20,19 +50,13 @@ pub(super) struct DataPublication {
     pub(super) outcome: Outcome,
 }
 
-impl Installed {
-    pub(super) fn delete(&self) -> HttpRequest {
-        // All installed credentials have already passed bearer validation.
-        delete_request(self.http.location().into(), &self.scope.credential.token)
-    }
-}
-
 impl Agent {
-    /// Construct the existing agent for the Native Lite actor. The current
-    /// Native entrypoint still constructs its legacy SDP agent.
+    /// Drive a Lite association with the same HTTPS and generation policy as WebRTC.
     #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)]
     pub fn new_lite(config: AgentConfig) -> Result<Self, AgentError> {
+        if !config.endpoint.starts_with("https://") {
+            return Err(ValidationError::Endpoint.into());
+        }
         let mut agent = Self::new(config)?;
         agent.transport = Transport::Lite;
         Ok(agent)
@@ -70,70 +94,81 @@ impl Agent {
                 let Some(room) = attempt.room.clone() else {
                     return Ok(());
                 };
+                let successor_receipt = if attempt.mode == AttemptMode::Fresh {
+                    None
+                } else {
+                    let proof = match &self.active {
+                        Some(Session::Lite(lite)) if lite.scope.room_id.as_ref() == Some(&room) => {
+                            lite.successor.clone()
+                        }
+                        _ => None,
+                    };
+                    let Some(receipt) = proof
+                        .map(SuccessorProof::into_receipt)
+                        .filter(|receipt| unix_now < receipt.expires_at_unix_seconds)
+                    else {
+                        self.fail_attempt(Failure {
+                            class: FailureClass::ResourceExpired,
+                            message: "missing or expired Lite ownership proof".into(),
+                        });
+                        return Ok(());
+                    };
+                    Some(receipt.proof)
+                };
                 let create = Create {
                     room,
                     association,
                     capabilities: *capabilities,
-                    successor_receipt: None,
+                    successor_receipt,
                 };
-                let key = admission::idempotency_header(self.request_namespace, generation).value;
-                let request = if attempt.mode == AttemptMode::Fresh {
-                    lite_http::CreateAttempt::new(
-                        &self.config.endpoint,
-                        &self.config.token,
-                        None,
-                        &key,
-                        create,
-                    )
-                } else if let Some(Session::Lite(predecessor)) = self.active.as_ref()
-                    && let Some(proof) = predecessor.successor.clone()
-                {
-                    predecessor.http.successor(
-                        lite_http::AuthenticatedOwnership {
-                            connection: &predecessor.scope.connection_id,
-                            proof,
-                        },
-                        unix_now,
-                        &self.config.token,
-                        &key,
-                        create,
-                    )
-                } else {
-                    Err(lite_http::Error::Predecessor)
+                let Some(body) = create
+                    .validate()
+                    .ok()
+                    .and_then(|()| serde_json::to_vec(&create).ok())
+                else {
+                    self.fail_attempt(Failure {
+                        class: FailureClass::InvalidConfiguration,
+                        message: "invalid Lite association offer".into(),
+                    });
+                    return Ok(());
                 };
-                match request {
-                    Ok(request) => self.submit_create(admission::Request::Lite(Box::new(request))),
-                    Err(error) => self.fail_attempt(Failure {
-                        class: if error == lite_http::Error::Predecessor {
-                            FailureClass::ResourceExpired
-                        } else {
-                            FailureClass::InvalidConfiguration
-                        },
-                        message: error.to_string(),
-                    }),
-                }
+                self.submit_create(HttpRequest {
+                    method: HttpMethod::Post,
+                    uri: format!("{}/api/v1/native/lite", self.config.endpoint),
+                    headers: admission_headers(&self.config.token),
+                    body,
+                });
             }
             LiteEvent::Ready {
                 generation,
                 connection,
             } => {
-                if !self.attempt.as_ref().is_some_and(|attempt| {
+                if self.attempt.as_ref().is_some_and(|attempt| {
                     attempt.generation == generation
                         && attempt.stage == AttemptStage::ApplyingAnswer
                         && attempt.join_revision == self.snapshot.join_revision
                         && attempt
-                            .lite
+                            .candidate
                             .as_ref()
-                            .is_some_and(|lite| lite.scope.connection_id == connection)
-                }) {
-                    return Ok(());
-                }
-                if let Some(mut attempt) = self.attempt.take()
-                    && let Some(lite) = attempt.lite.take()
+                            .is_some_and(|candidate| candidate.scope.connection_id == connection)
+                }) && let Some(attempt) = self.attempt.take()
+                    && let Some(candidate) = attempt.candidate
                 {
-                    let revision = NonZeroU64::new(lite.scope.authorization_revision);
-                    self.activate_session(Session::Lite(lite), attempt.join_revision);
-                    self.lite_authorization(generation, revision);
+                    let catalog_disclosure = candidate.catalog_disclosure;
+                    let mut scope = candidate.scope;
+                    scope.authorization_revision = 1;
+                    let installed = Installed {
+                        scope,
+                        catalog_disclosure,
+                        grant: None,
+                        successor: None,
+                        data_publications: BTreeMap::new(),
+                    };
+                    self.activate_session(
+                        Session::Lite(Box::new(installed)),
+                        attempt.join_revision,
+                    );
+                    self.lite_authorization(generation, Some(NonZeroU64::MIN));
                     self.request_reconciliation();
                 }
             }
@@ -160,11 +195,12 @@ impl Agent {
                 {
                     // After a successor 201 the previous owner may already have
                     // been drained. Never spend its proof again to repair UDP.
-                    let class = if attempt.mode == AttemptMode::Replace && attempt.lite.is_some() {
-                        FailureClass::ResourceExpired
-                    } else {
-                        class
-                    };
+                    let class =
+                        if attempt.mode == AttemptMode::Replace && attempt.candidate.is_some() {
+                            FailureClass::ResourceExpired
+                        } else {
+                            class
+                        };
                     self.fail_attempt(Failure {
                         class,
                         message: "Lite candidate transport lost".into(),
@@ -181,74 +217,6 @@ impl Agent {
             }
             LiteEvent::Closed { generation } => self.transport_closed(generation),
         }
-        Ok(())
-    }
-
-    pub(super) fn lite_bootstrap_response(
-        &mut self,
-        response: &HttpResponse,
-        credential: Credential,
-    ) -> Result<(), AgentError> {
-        let Some(attempt) = self.attempt.as_ref() else {
-            return Ok(());
-        };
-        let Some(request) = attempt.request.as_ref() else {
-            return Ok(());
-        };
-        let admission::Request::Lite(post) = &request.request else {
-            return Ok(());
-        };
-        let revision = credentials::authorization_etag(response).filter(|revision| *revision == 1);
-        let created = post.accept(response);
-        let (created, revision) = match (created, revision) {
-            (Ok(created), Some(revision)) => (created, revision),
-            (created, _) => {
-                let message = match created {
-                    Err(error) => error.to_string(),
-                    Ok(_) => "invalid initial Lite authorization revision".into(),
-                };
-                if let Ok(location) = post.accept_location(response) {
-                    self.emit_untracked_delete(location, credential.token.clone());
-                }
-                self.fail_uncertain_admission(credential.revision, Failure::protocol(message));
-                return Ok(());
-            }
-        };
-        let generation = attempt.generation;
-        let connection_id = created.session.connection_id().clone();
-        let mut scope = SessionScope::new(
-            generation,
-            credential,
-            SessionIdentity {
-                connection_id: connection_id.clone(),
-                participant_id: created.bootstrap.participant_id.clone(),
-                room_id: Some(created.bootstrap.room_id.clone()),
-            },
-        );
-        scope.authorization_revision = revision;
-        scope.create_receipts = Some(request.accepted_receipts());
-        self.clear_lite_successor();
-        self.accept_create();
-        if let Some(attempt) = self.attempt.as_mut() {
-            attempt.lite = Some(Box::new(Installed {
-                scope,
-                http: created.session,
-                catalog_disclosure: parse_catalog_disclosure(
-                    response,
-                    &created.bootstrap.participant_id,
-                ),
-                grant: None,
-                successor: None,
-                data_publications: BTreeMap::new(),
-            }));
-        }
-        self.effects
-            .push_back(Effect::Lite(LiteEffect::ApplyBootstrap {
-                generation,
-                connection: connection_id,
-                bootstrap: Box::new(created.bootstrap),
-            }));
-        self.update_attempt_state();
         Ok(())
     }
 

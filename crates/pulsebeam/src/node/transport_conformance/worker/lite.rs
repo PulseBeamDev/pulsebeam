@@ -8,11 +8,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use pulsebeam_agent_core::{
     Agent, AgentCommand, ConnectionId, ConnectionState, DesiredState, Effect, Generation,
     HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpRequest, HttpResponse,
-    LiteEffect, LiteEvent, MediaKind, PublicationIntent, TimerEffect, TimerEvent, TopicMode,
-    TopicPublisher, TopicSubscriber, TrackSelector, VideoSubscription,
+    LiteEffect, LiteEvent, MAX_LITE_ANSWER_BYTES, MediaKind, PublicationIntent, TimerEffect,
+    TimerEvent, TopicMode, TopicPublisher, TopicSubscriber, TrackSelector, VideoSubscription,
     byte_record::MAX_BYTES,
     lite_control::{BindingChange, LiteControl, Update},
-    lite_http::MAX_ANSWER_BYTES,
 };
 use pulsebeam_agent_lite::{
     ClientAttempt, ConnectionEntropy,
@@ -1084,7 +1083,7 @@ async fn execute(client: &reqwest::Client, request: &HttpRequest) -> Result<Http
         body: Vec::new(),
     };
     while let Some(chunk) = response.chunk().await? {
-        ensure!(reply.body.len().saturating_add(chunk.len()) <= MAX_ANSWER_BYTES);
+        ensure!(reply.body.len().saturating_add(chunk.len()) <= MAX_LITE_ANSWER_BYTES);
         reply.body.extend_from_slice(&chunk);
     }
     Ok(reply)

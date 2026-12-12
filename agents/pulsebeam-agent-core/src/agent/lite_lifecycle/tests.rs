@@ -1,8 +1,111 @@
-use super::*;
-use crate::lite_http::tests::{
-    ENDPOINT, LOCATION, POST_URI, PROOF, ROOM, SUBJECT, SUCCESSOR_LOCATION, TOKEN, answer, create,
-    id, reply,
+use crate::ConnectionId;
+use pulsebeam_core::identity;
+use pulsebeam_proto::{
+    native_lite::{
+        AssociationRole, Bootstrap, ControlBinding, DirectionCapabilities, DirectionalCapabilities,
+        ProfileTable, UdpAssociation,
+    },
+    state::{ControlOwnershipResult, SuccessorReceipt, datagram},
 };
+
+use super::*;
+use crate::lite_control::{LiteControl, Update};
+
+const ENDPOINT: &str = "https://edge.example:8443";
+const POST_URI: &str = "https://edge.example:8443/api/v1/native/lite";
+const TOKEN: &str = "first.credential";
+const SUBJECT: &str = "participant-2";
+const ROOM: &str = "actual_Room";
+const LOCATION: &str = "/resource%2Fopaque%2fhandle?b=%2b&a=1&a=2";
+const SUCCESSOR_LOCATION: &str = "/other-session?alias=%2f";
+const BUDGET: usize = datagram::MAX_CONTROL_BYTES;
+const PROOF: [u8; 5] = [7, 255, 0, 31, 13];
+
+fn association(role: AssociationRole, ufrag: &str) -> UdpAssociation {
+    UdpAssociation::new(
+        role,
+        ufrag.into(),
+        "validlengthpasswordvalue".into(),
+        [83; 32],
+        vec!["192.0.2.1:4567".parse().unwrap()],
+    )
+    .unwrap()
+}
+
+fn create(ufrag: &str) -> Create {
+    let direction = DirectionCapabilities {
+        rtp: Default::default(),
+        extension_forms: Vec::new(),
+        byte_record: None,
+    };
+    Create {
+        room: ROOM.into(),
+        association: association(AssociationRole::Client, ufrag),
+        capabilities: DirectionalCapabilities {
+            client_to_edge: direction.clone(),
+            edge_to_client: direction,
+        },
+        successor_receipt: None,
+    }
+}
+
+fn id(last: u8) -> ConnectionId {
+    let mut bytes = [0; 16];
+    bytes[6] = 0x70;
+    bytes[8] = 0x80;
+    bytes[15] = last;
+    ConnectionId::from_server(identity::ConnectionId::from_bytes(bytes).as_str())
+}
+
+fn answer(instance: u8, location: &str, effective_uri: Option<&str>) -> HttpResponse {
+    let bootstrap = Bootstrap {
+        room_id: ROOM.into(),
+        participant_id: SUBJECT.into(),
+        connection_id: id(instance).as_str().into(),
+        association: association(AssociationRole::Edge, "edge"),
+        control: ControlBinding {
+            client: [1001, 1002],
+            edge: [2001, 2002],
+            payload_type: 120,
+            repair_payload_type: 121,
+            mid_extension_id: 3,
+        },
+        profiles: ProfileTable::new(Vec::new()).unwrap(),
+    };
+    HttpResponse {
+        effective_uri: effective_uri.map(String::from),
+        status: 201,
+        headers: vec![header("location", location)],
+        body: serde_json::to_vec(&bootstrap).unwrap(),
+    }
+}
+
+fn proof() -> SuccessorProof {
+    let mut control = LiteControl::default();
+    let now = std::time::Duration::ZERO;
+    control
+        .connect_shared(1, core::num::NonZeroU64::MIN, BUDGET, None, now)
+        .unwrap();
+    control.request_ownership(1, now).unwrap();
+    let sent = control.poll(now).unwrap().unwrap();
+    let query = datagram::decode_ownership_request(&sent.payload, BUDGET).unwrap();
+    let payload = datagram::encode_ownership_result(
+        &ControlOwnershipResult {
+            request: query.request,
+            successor: Some(SuccessorReceipt {
+                proof: PROOF.to_vec(),
+                expires_at_unix_seconds: 11,
+            }),
+            ..Default::default()
+        },
+        BUDGET,
+    )
+    .unwrap();
+    let Some(Update::Ownership(Some(proof))) = control.receive(1, &payload, now) else {
+        panic!("expected authenticated proof");
+    };
+    proof
+}
 
 fn agent() -> Agent {
     // The only fixed entropy in these traces is the request namespace and the
@@ -146,6 +249,58 @@ fn connect(agent: &mut Agent) -> Generation {
 }
 
 #[test]
+fn invalid_create_never_installs_or_sends_credentials_to_an_unverified_location() {
+    for location in [
+        "https://other.example/opaque",
+        "//edge.example:8443/resource",
+        "http://edge.example:8443/opaque",
+        "/opaque#fragment",
+        "",
+        LOCATION,
+    ] {
+        let mut agent = agent();
+        let (_, post, _) = join(&mut agent);
+        let mut reply = created(1, location, r#""auth-1""#);
+        if location == LOCATION {
+            reply.headers.push(header("LOCATION", location));
+        }
+        response(&mut agent, post, reply);
+        assert!(!effects(&mut agent).iter().any(|effect| matches!(
+            effect,
+            Effect::Lite(LiteEffect::ApplyBootstrap { .. })
+                | Effect::Http(HttpEffect::Request { .. })
+        )));
+    }
+    for (field, substitute) in [
+        ("room_id", "other_room".to_owned()),
+        ("participant_id", "not canonical".to_owned()),
+        ("connection_id", id(33).as_str().to_ascii_lowercase()),
+        (
+            "connection_id",
+            "conn_000000000000000000000000000".to_owned(),
+        ),
+    ] {
+        let mut agent = agent();
+        let (_, post, _) = join(&mut agent);
+        let mut reply = created(33, LOCATION, r#""auth-1""#);
+        let mut value: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        value[field] = substitute.into();
+        reply.body = serde_json::to_vec(&value).unwrap();
+        response(&mut agent, post, reply);
+        let emitted = effects(&mut agent);
+        assert!(
+            !emitted
+                .iter()
+                .any(|effect| matches!(effect, Effect::Lite(LiteEffect::ApplyBootstrap { .. })))
+        );
+        assert_eq!(
+            request(&emitted, HttpMethod::Delete).1.uri,
+            format!("{ENDPOINT}{LOCATION}")
+        );
+    }
+}
+
+#[test]
 fn exact_create_is_not_ready_and_close_waits_for_both_owners() {
     let mut agent = agent();
     agent.command(AgentCommand::Connect).unwrap();
@@ -156,9 +311,9 @@ fn exact_create_is_not_ready_and_close_waits_for_both_owners() {
         post.headers,
         vec![
             header("Authorization", "Bearer first.credential"),
-            admission::idempotency_header([8; 16], generation),
             header("Content-Type", "application/json"),
             header("Accept-Encoding", "identity"),
+            admission::idempotency_header([8; 16], generation),
         ]
     );
     assert_eq!(post.body, serde_json::to_vec(&create("old1")).unwrap());
@@ -349,9 +504,9 @@ fn lost_joined_carrier_without_proof_cannot_make_a_fresh_claim() {
         &mut agent,
         LiteEvent::Successor {
             generation,
-            connection: connection.clone(),
+            connection,
             grant_revision: NonZeroU64::new(1).unwrap(),
-            proof: Some(reply(&connection).proof),
+            proof: Some(proof()),
         },
     );
     assert!(!agent.has_successor());
@@ -430,7 +585,7 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
             generation: predecessor,
             connection: other.clone(),
             grant_revision: NonZeroU64::new(2).unwrap(),
-            proof: Some(reply(&other).proof),
+            proof: Some(proof()),
         },
     );
     let wrong_generation = agent.ids.generation();
@@ -440,7 +595,7 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
             generation: wrong_generation,
             connection: connection.clone(),
             grant_revision: NonZeroU64::new(2).unwrap(),
-            proof: Some(reply(&connection).proof),
+            proof: Some(proof()),
         },
     );
     event(
@@ -449,7 +604,7 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
             generation: predecessor,
             connection: connection.clone(),
             grant_revision: NonZeroU64::new(1).unwrap(),
-            proof: Some(reply(&connection).proof),
+            proof: Some(proof()),
         },
     );
     assert!(!agent.has_successor());
@@ -457,9 +612,9 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
         &mut agent,
         LiteEvent::Successor {
             generation: predecessor,
-            connection: connection.clone(),
+            connection,
             grant_revision: NonZeroU64::new(2).unwrap(),
-            proof: Some(reply(&connection).proof),
+            proof: Some(proof()),
         },
     );
     event(

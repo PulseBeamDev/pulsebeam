@@ -380,7 +380,7 @@ impl Agent {
         if self.active.is_none() {
             self.snapshot.generation = Some(generation);
         }
-        self.submit_legacy_create(HttpRequest {
+        self.submit_create(HttpRequest {
             method: HttpMethod::Post,
             uri: alloc::format!("{}/api/v1/native/quic", self.config.endpoint),
             headers: super::admission_headers(&self.config.token),
@@ -394,7 +394,14 @@ impl Agent {
         credential: Credential,
     ) -> Result<(), String> {
         let invalid = || String::from("invalid QUIC bootstrap response");
-        let resource_uri = super::session_location(&self.config.endpoint, response)?;
+        let endpoint = &self
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.request.as_ref())
+            .ok_or_else(invalid)?
+            .request
+            .uri;
+        let resource_uri = super::session_location(endpoint, response)?;
         let location = crate::http::signaling_url(&resource_uri).ok_or_else(invalid)?;
         let connection_id = location
             .path_segments()
@@ -530,13 +537,16 @@ impl Agent {
         state.enable_quic_catalog(generation.get(), self.data_now)?;
         let join_revision = attempt.join_revision;
         let mut session = LegacySession::new(
-            generation,
-            bootstrap.credential.clone(),
-            SessionIdentity {
-                connection_id,
-                participant_id,
-                room_id: room,
-            },
+            super::SessionScope::new(
+                generation,
+                bootstrap.credential.clone(),
+                SessionIdentity {
+                    connection_id,
+                    participant_id,
+                    room_id: room,
+                },
+                bootstrap.resource_uri.clone(),
+            ),
             state,
             self.ids.channel(),
             crate::BootstrapCapabilities {
@@ -544,7 +554,6 @@ impl Agent {
                 data_delivery: alloc::vec::Vec::new(),
                 web_resources: None,
             },
-            bootstrap.resource_uri.clone(),
         );
         session.create_receipts = attempt
             .request

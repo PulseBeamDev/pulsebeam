@@ -1,12 +1,14 @@
 //! Caller-driven Lite establishment and protected RTP.
 //!
 //! Prepare a [`ClientAttempt`] per generation. Send its UDP facts and offered
-//! capabilities via [`lite_http::CreateAttempt`] or the shared lifecycle.
+//! capabilities via [`LiteEvent::Prepared`] to the shared [`Agent`] lifecycle.
 //! The caller owns authenticated HTTPS, sockets, entropy, and scheduling.
 
 use std::{net::SocketAddr, num::NonZeroU64, time::Instant};
 
-pub use pulsebeam_agent_core::{HttpRequest, HttpResponse, assembly, jitter, lite_http, media};
+pub use pulsebeam_agent_core::{
+    Agent, AgentConfig, HttpRequest, HttpResponse, LiteEffect, LiteEvent, assembly, jitter, media,
+};
 pub use pulsebeam_core::h264;
 pub use pulsebeam_proto::native_lite;
 pub use pulsebeam_rtc::{ConnectionEntropy, ConnectionLimits};

@@ -83,6 +83,16 @@ pub(crate) fn signaling_url(value: &str) -> Option<url::Url> {
     .then_some(parsed)
 }
 
+impl HttpResponse {
+    /// None attests a direct response. A reported URL must identify the
+    /// exact request, not just another resource at the same origin.
+    pub(crate) fn direct(&self, endpoint: &str) -> bool {
+        self.effective_uri.as_deref().is_none_or(|uri| {
+            signaling_url(uri).is_some_and(|url| Some(url) == signaling_url(endpoint))
+        })
+    }
+}
+
 pub(crate) fn secure_quic_origin(value: &str) -> bool {
     signaling_url(value).is_some_and(|url| {
         url.scheme() == "https"

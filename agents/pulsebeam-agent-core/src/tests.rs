@@ -870,12 +870,12 @@ pub(crate) fn create_response(participant: &str, _etag: &str, uri: &str) -> Http
 }
 
 fn update_response(participant: &str) -> HttpResponse {
-    let mut response = create_response(participant, "unused", PARTICIPANT_URI);
+    let mut response = create_response(participant, "unused", "/other-physical-session");
     let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     let mut value = value.as_object().unwrap().clone();
     value.insert(
-        "answer".to_string(),
-        serde_json::Value::String("replacement-answer".to_string()),
+        "connection_id".to_string(),
+        serde_json::Value::String("conn_00000000001R010000000000004".to_string()),
     );
     response.body = serde_json::to_vec(&value).unwrap();
     response
@@ -994,7 +994,11 @@ fn activate_connection(
     } else {
         ConnectionState::ApplyingAnswer
     };
-    let mut response = create_response("p1", "etag-1", PARTICIPANT_URI);
+    let mut response = if agent.snapshot().connection_id.is_some() {
+        update_response("p1")
+    } else {
+        create_response("p1", "etag-1", PARTICIPANT_URI)
+    };
     if agent.snapshot().desired_room.is_none() {
         let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         body.as_object_mut().unwrap().remove("room_id");

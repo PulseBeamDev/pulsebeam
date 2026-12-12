@@ -160,6 +160,7 @@ enum Session {
 }
 
 struct SessionScope {
+    resource_uri: String,
     credential: Credential,
     create_receipts: Option<admission::AcceptedReceipts>,
     generation: Generation,
@@ -226,7 +227,6 @@ impl LegacyFixture for Option<Session> {
 
 struct LegacySession {
     scope: SessionScope,
-    resource_uri: String,
     coordinates: BTreeMap<MediaSlot, Option<SlotBinding>>,
     bootstrap_slots: BTreeMap<MediaSlot, SlotBinding>,
     bootstrap_anchor: Option<String>,
@@ -275,8 +275,14 @@ struct SessionIdentity {
 }
 
 impl SessionScope {
-    fn new(generation: Generation, credential: Credential, identity: SessionIdentity) -> Self {
+    fn new(
+        generation: Generation,
+        credential: Credential,
+        identity: SessionIdentity,
+        resource_uri: String,
+    ) -> Self {
         Self {
+            resource_uri,
             generation,
             credential,
             connection_id: identity.connection_id,
@@ -292,17 +298,13 @@ impl SessionScope {
 
 impl LegacySession {
     fn new(
-        generation: Generation,
-        credential: Credential,
-        identity: SessionIdentity,
+        scope: SessionScope,
         state: NativeState,
         signaling_channel: ChannelId,
         capabilities: crate::BootstrapCapabilities,
-        resource_uri: String,
     ) -> Self {
         Self {
-            scope: SessionScope::new(generation, credential, identity),
-            resource_uri,
+            scope,
             state,
             signaling_channel,
             web_resource_channel: None,
@@ -350,12 +352,8 @@ enum AttemptStage {
 
 struct Candidate {
     catalog_disclosure: Option<pulsebeam_core::disclosure::CatalogDisclosure>,
-    credential: Credential,
-    connection_id: crate::ConnectionId,
-    capabilities: crate::BootstrapCapabilities,
-    resource_uri: String,
-    room_id: Option<String>,
-    participant_id: String,
+    scope: SessionScope,
+    web: Option<crate::BootstrapCapabilities>,
 }
 
 #[derive(Serialize)]
@@ -382,7 +380,6 @@ struct NativeResponse {
 
 struct Attempt {
     quic: Option<quic::Attempt>,
-    lite: Option<Box<lite_lifecycle::Installed>>,
     generation: Generation,
     join_revision: u64,
     room: Option<String>,
@@ -1973,7 +1970,6 @@ impl Agent {
         );
         self.attempt = Some(Attempt {
             quic: None,
-            lite: None,
             generation,
             join_revision: self.snapshot.join_revision,
             room: self.snapshot.desired_room.clone(),
@@ -2047,11 +2043,12 @@ impl Agent {
                         let candidate = attempt
                             .candidate
                             .as_ref()
+                            .and_then(|candidate| candidate.web.as_ref())
                             .ok_or(crate::client_sdp::Error::Observation)?;
                         crate::rtc_preparation::prepare_bootstrap_bindings(
                             bindings,
                             &resources.slots,
-                            &candidate.capabilities.rtp,
+                            &candidate.rtp,
                         )
                     }));
                 }
@@ -2306,26 +2303,23 @@ impl Agent {
             attempt.bootstrap_anchor = crate::effect::bundle_anchor(&offer).map(str::to_owned);
             attempt.resources = Some(resources);
         }
-        self.submit_legacy_create(request);
+        self.submit_create(request);
         Ok(())
     }
 
-    fn submit_legacy_create(&mut self, mut request: HttpRequest) {
-        let Some(attempt) = self.attempt.as_ref() else {
-            return;
-        };
-        request.headers.push(admission::idempotency_header(
-            self.request_namespace,
-            attempt.generation,
-        ));
-        self.submit_create(admission::Request::Legacy(request));
-    }
-
-    fn submit_create(&mut self, request: admission::Request) {
+    fn submit_create(&mut self, mut request: HttpRequest) {
         let Some(attempt) = self.attempt.as_mut() else {
             return;
         };
         let generation = attempt.generation;
+        request.headers.push(admission::idempotency_header(
+            self.request_namespace,
+            generation,
+        ));
+        let predecessor = self
+            .active
+            .as_ref()
+            .map(|session| session.resource_uri.clone());
         let operation = self.ids.operation();
         let credential = Credential {
             token: self.config.token.clone(),
@@ -2335,7 +2329,14 @@ impl Agent {
             u8::try_from(MAX_ORPHANED_CREATES.saturating_sub(self.orphaned_creates.len()))
                 .unwrap_or(u8::MAX),
         );
-        match CreateRequest::capture(operation, credential, generation, request, maximum_attempts) {
+        match CreateRequest::capture(
+            operation,
+            credential,
+            generation,
+            request,
+            predecessor,
+            maximum_attempts,
+        ) {
             Ok((mut request, effect)) => {
                 request.issued_at = self.data_now;
                 self.latest_create = Some(generation);
@@ -2435,7 +2436,7 @@ impl Agent {
             && let Some(request) = attempt.request.as_mut()
             && request.is_latest_receipt(operation, self.latest_create)
         {
-            if attempt.lite.is_some() {
+            if attempt.candidate.is_some() {
                 // The authenticated 201 already settled this receipt family.
                 return true;
             }
@@ -2483,21 +2484,19 @@ impl Agent {
             .as_ref()
             .and_then(|attempt| attempt.request.as_ref())
             && request.is_latest_receipt(operation, self.latest_create)
-            && let admission::Request::Lite(post) = &request.request
-            && !crate::lite_http::direct_response(&post.request().uri, &response)
+            && !response.direct(&request.request.uri)
         {
             return self.handle_http(HttpEvent::Failed {
                 operation,
-                message: "Lite admission response did not come from the requested endpoint".into(),
+                message: "admission response did not come from the requested endpoint".into(),
             });
         }
-        if let Some(Session::Lite(lite)) = self.active.as_ref()
-            && lite
-                .scope
-                .create_receipts
-                .as_ref()
-                .is_some_and(|receipts| receipts.is_latest_receipt(operation, self.latest_create))
-            && !lite.http.direct_create_response(&response)
+        if let Some(receipts) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.create_receipts.as_ref())
+            && receipts.is_latest_receipt(operation, self.latest_create)
+            && !response.direct(&receipts.endpoint)
         {
             return Ok(());
         }
@@ -2538,14 +2537,19 @@ impl Agent {
             return Ok(());
         }
         if let Some(orphan) = self.orphaned_creates.remove(&operation) {
-            if response.status == 201 {
-                let location = match orphan.lite {
-                    Some(attempt) => attempt.accept_location(&response).ok(),
-                    None => session_location(&self.config.endpoint, &response).ok(),
-                };
-                if let Some(uri) = location {
-                    self.emit_untracked_delete(uri, orphan.credential.token);
-                }
+            if let Ok(uri) = session_location(&orphan.endpoint, &response)
+                && orphan.predecessor.as_ref() != Some(&uri)
+                && self
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.resource_uri != uri)
+                && self
+                    .attempt
+                    .as_ref()
+                    .and_then(|a| a.candidate.as_ref())
+                    .is_none_or(|c| c.scope.resource_uri != uri)
+            {
+                self.emit_untracked_delete(uri, orphan.credential.token);
             }
             return Ok(());
         }
@@ -2640,47 +2644,56 @@ impl Agent {
             }
             return Ok(());
         }
-        if self.transport == Transport::Lite {
-            return self.lite_bootstrap_response(&response, credential);
-        }
-        let (candidate, answer) =
-            match parse_create_response(&self.config.endpoint, &response, credential) {
-                Ok(parsed) => parsed,
-                Err(message) => {
-                    self.fail_uncertain_admission(credential_revision, Failure::protocol(message));
-                    return Ok(());
-                }
-            };
-        if self
-            .attempt
-            .as_ref()
-            .is_none_or(|attempt| attempt.room != candidate.room_id)
-        {
-            self.emit_untracked_delete(candidate.resource_uri, candidate.credential.token);
-            self.fail_uncertain_admission(
-                credential_revision,
-                Failure::protocol("native response room does not match requested room"),
-            );
+        let Some(attempt) = &self.attempt else {
             return Ok(());
-        }
-        if !cfg!(test) && candidate.capabilities.web_resources.is_none() {
-            self.emit_untracked_delete(candidate.resource_uri, candidate.credential.token);
-            self.fail_uncertain_admission(
-                credential_revision,
-                Failure::protocol("native resource bootstrap does not match the local channel"),
-            );
+        };
+        let Some(post) = &attempt.request else {
             return Ok(());
-        }
-        let capabilities = candidate.capabilities.clone();
+        };
+        let uri = match session_location(&post.request.uri, &response) {
+            Ok(uri) if post.predecessor.as_ref() != Some(&uri) => uri,
+            result => {
+                let message = result
+                    .err()
+                    .unwrap_or_else(|| "create reused the current resource".into());
+                self.fail_uncertain_admission(credential_revision, Failure::protocol(message));
+                return Ok(());
+            }
+        };
+        let parsed = parse_create_response(
+            self.transport,
+            &response,
+            generation,
+            credential.clone(),
+            uri.clone(),
+        );
+        let (mut candidate, effect) = match parsed {
+            Ok((candidate, effect))
+                if candidate.scope.room_id == attempt.room
+                    && self.active.as_ref().is_none_or(|prior| {
+                        candidate.scope.connection_id != prior.connection_id
+                            && (attempt.mode != AttemptMode::Replace
+                                || candidate.scope.participant_id == prior.participant_id)
+                    }) =>
+            {
+                (candidate, effect)
+            }
+            result => {
+                let message = result.err().unwrap_or_else(|| {
+                    "create response does not match requested physical identity".into()
+                });
+                self.emit_untracked_delete(uri, credential.token);
+                self.fail_uncertain_admission(credential_revision, Failure::protocol(message));
+                return Ok(());
+            }
+        };
+        candidate.scope.create_receipts = Some(post.accepted_receipts());
+        self.clear_lite_successor();
         self.accept_create();
         if let Some(attempt) = self.attempt.as_mut() {
             attempt.candidate = Some(candidate);
         }
-        self.effects.push_back(Effect::Rtc(RtcEffect::ApplyAnswer {
-            generation,
-            answer,
-            capabilities,
-        }));
+        self.effects.push_back(effect);
         self.update_attempt_state();
         Ok(())
     }
@@ -3286,10 +3299,6 @@ impl Agent {
             debug_assert!(false, "ready attempt must have offer resources");
             return Ok(());
         };
-        let Some(admission) = attempt.request.take() else {
-            debug_assert!(false, "ready attempt must have admission receipts");
-            return Ok(());
-        };
         let (reserved, bound): (Vec<_>, _) = resources
             .slots
             .into_iter()
@@ -3302,17 +3311,20 @@ impl Agent {
             .into_iter()
             .map(|binding| (binding.slot.clone(), Some(binding)))
             .collect();
-        let mut state = NativeState::new(
-            native::STATE_MEMORY_BYTES,
-            candidate
-                .room_id
-                .as_ref()
-                .map(|room_id| pulsebeam_proto::state::Participant {
-                    participant_id: candidate.participant_id.clone(),
-                    room_id: room_id.clone(),
+        let mut state =
+            NativeState::new(
+                native::STATE_MEMORY_BYTES,
+                candidate.scope.room_id.as_ref().map(|room_id| {
+                    pulsebeam_proto::state::Participant {
+                        participant_id: candidate.scope.participant_id.clone(),
+                        room_id: room_id.clone(),
+                    }
                 }),
-        )?;
-        if let Some(bootstrap) = &candidate.capabilities.web_resources {
+            )?;
+        let Some(capabilities) = candidate.web else {
+            return Err(AgentError::InvalidOffer("missing WebRTC capabilities"));
+        };
+        if let Some(bootstrap) = &capabilities.web_resources {
             use pulsebeam_proto::native_lite::Direction;
             for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
                 bootstrap.select_byte_record(direction).map_err(|_| {
@@ -3322,31 +3334,16 @@ impl Agent {
             state.enable_web(attempt.generation.get(), bootstrap.clone(), self.data_now)?;
             state.refresh_web_session(self.data_now);
         }
-        let reliable_data_enabled = candidate
-            .capabilities
+        let reliable_data_enabled = capabilities
             .data_delivery
             .contains(&pulsebeam_proto::state::DataDelivery::Ordered);
         let control_channel = resources.signaling_channel;
-        let web_resource_channel = candidate
-            .capabilities
+        let web_resource_channel = capabilities
             .web_resources
             .is_some()
             .then_some(control_channel);
-        let mut session = LegacySession::new(
-            attempt.generation,
-            candidate.credential,
-            SessionIdentity {
-                connection_id: candidate.connection_id,
-                participant_id: candidate.participant_id,
-                room_id: candidate.room_id,
-            },
-            state,
-            control_channel,
-            candidate.capabilities,
-            candidate.resource_uri,
-        );
+        let mut session = LegacySession::new(candidate.scope, state, control_channel, capabilities);
         session.web_resource_channel = web_resource_channel;
-        session.create_receipts = Some(admission.accepted_receipts());
         session.coordinates = coordinates;
         session.bootstrap_slots = bootstrap_slots;
         session.bootstrap_anchor = attempt.bootstrap_anchor;
@@ -3464,11 +3461,11 @@ impl Agent {
         if let Some(request) = attempt.request.take() {
             self.retire_creation(request);
         }
-        if let Some(candidate) = attempt.lite.take() {
-            self.emit_delete(candidate.delete());
-        }
         if let Some(candidate) = attempt.candidate.take() {
-            self.emit_untracked_delete(candidate.resource_uri, candidate.credential.token);
+            self.emit_untracked_delete(
+                candidate.scope.resource_uri,
+                candidate.scope.credential.token,
+            );
         }
         self.pending_signal = None;
         self.intent_dirty = true;
@@ -4118,13 +4115,10 @@ impl Agent {
             if let Some((uri, token)) = Self::take_quic_resource(&mut attempt) {
                 self.track_delete(uri, token, &mut closing);
             }
-            if let Some(candidate) = attempt.lite.take() {
-                self.track_delete_request(candidate.delete(), &mut closing);
-            }
             if let Some(candidate) = attempt.candidate.take() {
                 self.track_delete(
-                    candidate.resource_uri,
-                    candidate.credential.token,
+                    candidate.scope.resource_uri,
+                    candidate.scope.credential.token,
                     &mut closing,
                 );
             }
@@ -4137,14 +4131,11 @@ impl Agent {
             if closing.generations.insert(active.generation) {
                 self.close_transport(active.generation);
             }
-            match active {
-                Session::Lite(lite) => self.track_delete_request(lite.delete(), &mut closing),
-                Session::Legacy(legacy) => self.track_delete(
-                    legacy.resource_uri,
-                    legacy.scope.credential.token,
-                    &mut closing,
-                ),
-            }
+            let scope = match active {
+                Session::Lite(lite) => lite.scope,
+                Session::Legacy(legacy) => legacy.scope,
+            };
+            self.track_delete(scope.resource_uri, scope.credential.token, &mut closing);
         }
         self.retry_attempts = 0;
         if closing.generations.is_empty() && closing.deletes.is_empty() {
@@ -4512,17 +4503,44 @@ fn classify_http_failure(status: u16) -> Option<Failure> {
 }
 
 fn session_location(endpoint: &str, response: &HttpResponse) -> Result<String, String> {
+    if response.status != 201 || !response.direct(endpoint) {
+        return Err("expected a direct 201 create response".into());
+    }
     let resource_uri = unique_header(response, "Location")?
         .ok_or_else(|| "create response is missing Location".to_string())?;
     crate::http::resolve_location(endpoint, response.effective_uri.as_deref(), resource_uri)
 }
 
 fn parse_create_response(
-    endpoint: &str,
+    transport: Transport,
     response: &HttpResponse,
+    generation: Generation,
     credential: Credential,
-) -> Result<(Candidate, String), String> {
-    let resource_uri = session_location(endpoint, response)?;
+    resource_uri: String,
+) -> Result<(Candidate, Effect), String> {
+    let (identity, effect) = match transport {
+        Transport::Lite => lite_lifecycle::parse_bootstrap(response, generation)?,
+        Transport::Sdp => parse_web_answer(response, generation)?,
+        Transport::Quic => return Err("unexpected QUIC admission".into()),
+    };
+    let web = match &effect {
+        Effect::Rtc(RtcEffect::ApplyAnswer { capabilities, .. }) => Some(capabilities.clone()),
+        _ => None,
+    };
+    Ok((
+        Candidate {
+            catalog_disclosure: parse_catalog_disclosure(response, &identity.participant_id),
+            scope: SessionScope::new(generation, credential, identity, resource_uri),
+            web,
+        },
+        effect,
+    ))
+}
+
+fn parse_web_answer(
+    response: &HttpResponse,
+    generation: Generation,
+) -> Result<(SessionIdentity, Effect), String> {
     const MAX_RESPONSE_BYTES: usize = 1_064_960;
     if response.body.is_empty() || response.body.len() > MAX_RESPONSE_BYTES {
         return Err("create response contains invalid JSON".to_string());
@@ -4549,21 +4567,24 @@ fn parse_create_response(
     }
     crate::validate_participant_id(&body.participant_id)
         .map_err(|_| "create response contains invalid participant ID".to_string())?;
+    if !cfg!(test) && body.resources.is_none() {
+        return Err("native resource bootstrap does not match the local channel".into());
+    }
     Ok((
-        Candidate {
-            catalog_disclosure: parse_catalog_disclosure(response, &body.participant_id),
-            credential,
+        SessionIdentity {
             connection_id,
+            room_id: body.room_id,
+            participant_id: body.participant_id,
+        },
+        Effect::Rtc(RtcEffect::ApplyAnswer {
+            generation,
+            answer: body.answer,
             capabilities: crate::BootstrapCapabilities {
                 rtp: body.rtp_capabilities,
                 data_delivery,
                 web_resources: body.resources,
             },
-            resource_uri,
-            room_id: body.room_id,
-            participant_id: body.participant_id,
-        },
-        body.answer,
+        }),
     ))
 }
 
@@ -4839,8 +4860,8 @@ mod response_tests {
         let line = "a=x\r\n";
         let answer =
             prefix.to_string() + &line.repeat((NATIVE_SDP_LIMIT - prefix.len()) / line.len());
-        let (candidate, parsed_answer) = parse_create_response(
-            "https://elsewhere.test",
+        let (candidate, effect) = parse_create_response(
+            Transport::Sdp,
             &response(serde_json::json!({
                 "participant_id": "Stage_Participant",
                 "connection_id": "conn_0065WZSB8G1XN31RDHP9883WVRC",
@@ -4849,18 +4870,21 @@ mod response_tests {
                 "data_delivery": ["LATEST", "LOSSY", "ORDERED"],
                 "answer": answer,
             })),
+            IdGenerator::new().generation(),
             Credential {
                 token: "request-token".into(),
                 revision: 17,
             },
+            "https://elsewhere.test/resource".into(),
         )
         .unwrap();
-        assert_eq!(candidate.capabilities.rtp, capabilities);
-        assert_eq!(parsed_answer, answer);
+        let web = candidate.web.unwrap();
+        assert_eq!(web.rtp, capabilities);
+        assert!(
+            matches!(effect, Effect::Rtc(RtcEffect::ApplyAnswer {answer: parsed, ..}) if parsed == answer)
+        );
         assert_eq!(
-            candidate
-                .capabilities
-                .rtp
+            web.rtp
                 .codecs
                 .iter()
                 .map(|codec| codec.scalability_modes.len())
@@ -4884,28 +4908,32 @@ mod response_tests {
         });
         let parse = |response: &HttpResponse| {
             parse_create_response(
-                "https://elsewhere.test",
+                Transport::Sdp,
                 response,
+                IdGenerator::new().generation(),
                 Credential {
                     token: "request-token".into(),
                     revision: 17,
                 },
+                session_location("https://elsewhere.test", response)?,
             )
         };
         let (candidate, answer) = parse(&response(complete.clone())).unwrap();
-        assert_eq!(candidate.credential.token, "request-token");
-        assert_eq!(candidate.credential.revision, 17);
+        assert_eq!(candidate.scope.credential.token, "request-token");
+        assert_eq!(candidate.scope.credential.revision, 17);
         assert_eq!(
-            candidate.resource_uri,
+            candidate.scope.resource_uri,
             "https://elsewhere.test/exact%2Fopaque?x=a%2Fb"
         );
-        assert_eq!(candidate.room_id.as_deref(), Some("Stage_9"));
-        assert_eq!(candidate.participant_id, "Stage_Participant");
+        assert_eq!(candidate.scope.room_id.as_deref(), Some("Stage_9"));
+        assert_eq!(candidate.scope.participant_id, "Stage_Participant");
         assert_eq!(
-            candidate.connection_id.as_str(),
+            candidate.scope.connection_id.as_str(),
             "conn_0065WZSB8G1XN31RDHP9883WVRC"
         );
-        assert_eq!(answer, "v=0\r\n");
+        assert!(
+            matches!(answer, Effect::Rtc(RtcEffect::ApplyAnswer {answer, ..}) if answer == "v=0\r\n")
+        );
 
         let mut roomless = complete.as_object().unwrap().clone();
         let _ = roomless.remove("room_id");
@@ -4913,6 +4941,7 @@ mod response_tests {
             parse(&response(roomless.into()))
                 .unwrap()
                 .0
+                .scope
                 .room_id
                 .is_none()
         );
@@ -4966,7 +4995,7 @@ mod response_tests {
             let mut future = complete.as_object().unwrap().clone();
             future.insert("data_delivery".to_string(), modes);
             let (candidate, _) = parse(&response(future.into())).unwrap();
-            assert_eq!(candidate.capabilities.data_delivery, supported);
+            assert_eq!(candidate.web.unwrap().data_delivery, supported);
         }
         let mut missing_location = response(complete.clone());
         missing_location.headers.clear();
@@ -4976,7 +5005,7 @@ mod response_tests {
         relative_location.headers[0].value = "/api/v1/native/relative".to_string();
         let (candidate, _) = parse(&relative_location).unwrap();
         assert_eq!(
-            candidate.resource_uri,
+            candidate.scope.resource_uri,
             "https://elsewhere.test/api/v1/native/relative"
         );
         relative_location.headers[0].value = "https://different.test/api/v1/native/relative".into();
