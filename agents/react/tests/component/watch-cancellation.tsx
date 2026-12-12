@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as fc from "fast-check";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { Agent, Catalog, RoomRef, WatchStatus } from "@pulsebeam/web";
+import { Agent, type Catalog, type RoomRef, WatchStatus } from "@pulsebeam/web";
 import { useWatch, type WatchConfig } from "../../src/index.js";
 import { deferred, flush } from "./platform.js";
 
@@ -30,23 +30,29 @@ export async function watchCancellation() {
         const liveCursors = new Set<object>();
         let rendered: Catalog | null = null;
         let closeEntered = false;
-        const watch = RoomRef.prototype.watch;
-        RoomRef.prototype.watch = function (...args) {
-          const handle = watch.call(this, ...args);
-          opened.push(handle);
-          return handle;
-        };
-        const updates = Catalog.prototype.updates;
-        Catalog.prototype.updates = function () {
-          const cursor = updates.call(this);
-          liveCursors.add(cursor);
-          const close = cursor.close.bind(cursor);
-          cursor.close = () => {
-            liveCursors.delete(cursor);
-            close();
+        const observed = new WeakSet<RoomRef>();
+        function observe(room: RoomRef) {
+          if (observed.has(room)) return room;
+          observed.add(room);
+          const watch = room.watch.bind(room);
+          room.watch = (...args) => {
+            const handle = watch(...args);
+            opened.push(handle);
+            const updates = handle.updates.bind(handle);
+            handle.updates = () => {
+              const cursor = updates();
+              liveCursors.add(cursor);
+              const close = cursor.close.bind(cursor);
+              cursor.close = () => {
+                liveCursors.delete(cursor);
+                close();
+              };
+              return cursor;
+            };
+            return handle;
           };
-          return cursor;
-        };
+          return room;
+        }
 
         function Probe({ scope }: { scope: Scope | null }) {
           const config: WatchConfig | undefined =
@@ -56,7 +62,8 @@ export async function watchCancellation() {
                   limit: scope.limit,
                   cursor: new Uint8Array(32).fill(scope.cursor),
                 };
-          const target = scope === null ? null : agent.room(scope.room);
+          const target =
+            scope === null ? null : observe(agent.room(scope.room));
           rendered = useWatch(target, config);
           return <output>{rendered?.state().room ?? "idle"}</output>;
         }
@@ -141,8 +148,6 @@ export async function watchCancellation() {
         } finally {
           gate.resolve();
           await flush(() => root.unmount());
-          RoomRef.prototype.watch = watch;
-          Catalog.prototype.updates = updates;
           await agent.close();
           host.remove();
           assert.equal(liveCursors.size, 0);

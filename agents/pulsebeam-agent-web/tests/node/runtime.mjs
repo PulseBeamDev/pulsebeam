@@ -195,6 +195,7 @@ const videos = room.video({ trackId: "camera" }).subscribe();
 const audio = room.audio().subscribe();
 assert.equal(audio.state().status, CollectionStatus.Waiting);
 assert.deepEqual(audio.state().tracks, []);
+assert.ok(Object.isFrozen(audio.state().tracks));
 const membership = videos.updates();
 assert.deepEqual(await membership.next(), videos.state());
 const nextMembership = membership.next();
@@ -266,7 +267,25 @@ assert.ok(Object.isFrozen(published.configuration));
 assert.deepEqual(await publicationUpdates.next(), published);
 const changing = publicationUpdates.next();
 publication.configure({ enabled: false });
-assert.equal((await changing).configuration.enabled, false);
+const configured = publication.state();
+assert.equal(configured.configuration.enabled, false);
+let changed = await changing;
+if (changed.observationRevision < configured.observationRevision) {
+  // Attaching the input can report demand before the configuration change.
+  assert.equal(changed.forwardingRequested, true);
+  assert.equal(
+    changed.configuration.desiredRevision,
+    published.configuration.desiredRevision,
+  );
+  assert.equal(publication.state(), configured);
+  changed = await publicationUpdates.next();
+}
+assert.ok(Object.isFrozen(changed.configuration));
+assert.equal(
+  changed.configuration.desiredRevision,
+  configured.configuration.desiredRevision,
+);
+assert.equal(changed.configuration.enabled, false);
 assert.equal(
   borrowed.enabled,
   true,
@@ -277,6 +296,7 @@ await publication.close();
 assert.equal((await releasing).closed, true);
 assert.equal(await publicationUpdates.next(), undefined);
 assert.equal(pipe.state().status, PipeStatus.Closed);
+assert.equal(pipe.state(), pipe.state());
 assert.equal(capture.previewTrack(), borrowed);
 const replacement = local.publish();
 assert.notEqual(

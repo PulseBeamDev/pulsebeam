@@ -6,7 +6,8 @@
     "lib": ["ES2022", "DOM", "ESNext.Disposable"],
     "declaration": true,
     "skipLibCheck": true,
-    "rootDir": "node-bindings"
+    "rootDir": ".",
+    "strict": true
   },
-  "include": ["node-bindings/**/*.ts", "ubjs-node.d.ts"]
+  "include": ["index.ts", "node-bindings/**/*.ts", "ubjs-node.d.ts"]
 }

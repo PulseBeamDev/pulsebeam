@@ -50,7 +50,7 @@ typescript.tsc_test(
 
 copy_to_directory(
     name = "format_sources",
-    srcs = glob(["internal/**", "web/**", "tests/**", "*.json", "*.mjs", "*.ts", "ubrn.config.yaml", "pnpm-workspace.yaml"], allow_empty = True),
+    srcs = [":sdk_handles"] + glob(["internal/**", "web/**", "tests/**", "*.json", "*.mjs", "*.ts", "ubrn.config.yaml", "pnpm-workspace.yaml"], allow_empty = True),
 )
 
 py_test(
@@ -195,10 +195,16 @@ js_run_binary(
     outs = ["generated-package-assets/web/wasm-bytes.js"],
 )
 
+copy_file(
+    name = "sdk_handles",
+    src = "//agents/pulsebeam-agent-core:js/handles.ts",
+    out = "handles.ts",
+)
+
 js_run_binary(
     name = "typescript",
     tool = ":tsc",
-    srcs = [":bindings_dir", ":node_modules", "index.ts", "internal/react.ts", "tsconfig.json", "web/media-registry.ts", "web/platform-playback.ts", "web/wasm-bytes.d.ts"],
+    srcs = [":bindings_dir", ":sdk_handles", ":node_modules", "index.ts", "internal/react.ts", "tsconfig.json", "web/media-registry.ts", "web/platform-playback.ts", "web/wasm-bytes.d.ts"],
     args = ["-p", "tsconfig.json", "--outDir", "typescript"],
     chdir = package_name(),
     out_dirs = ["typescript"],

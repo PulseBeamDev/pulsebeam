@@ -1,5 +1,6 @@
+import { publicClass } from "./handles.js";
 import core from "./generated/bindings/pulsebeam_agent_core.js";
-import web from "./generated/bindings/pulsebeam_agent_web.js";
+import web, * as bindings from "./generated/bindings/pulsebeam_agent_web.js";
 import { initSync } from "./generated/bindings/wasm-bindgen/index.js";
 import { wasmModule } from "./web/wasm-bytes.js";
 
@@ -7,8 +8,18 @@ initSync({ module: wasmModule() });
 core.initialize();
 web.initialize();
 
+export type Agent = bindings.Agent;
+export const Agent: typeof bindings.Agent = publicClass(bindings.Agent);
+export type AudioSource = bindings.AudioSource;
+export const AudioSource: typeof bindings.AudioSource = publicClass(
+  bindings.AudioSource,
+);
+export type VideoSource = bindings.VideoSource;
+export const VideoSource: typeof bindings.VideoSource = publicClass(
+  bindings.VideoSource,
+);
+
 export {
-  Agent,
   AgentUpdates,
   AudioCollection,
   AudioCollectionEntry,
@@ -17,7 +28,6 @@ export {
   AudioCollectionUpdates,
   AudioTrack,
   AudioPublication,
-  AudioSource,
   AudioSubscription,
   AudioSubscriptionOptions,
   AudioSubscriptionUpdates,
@@ -48,7 +58,6 @@ export {
   VideoCollectionUpdates,
   VideoTrack,
   VideoPublication,
-  VideoSource,
   VideoSubscription,
   VideoSubscriptionOptions,
   VideoSubscriptionUpdates,

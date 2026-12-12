@@ -47,7 +47,7 @@ export function publishableAudioSource<T extends { readonly kind: "audio" }>(
 export function publicationTrack(
   value: PublishableVideoSource | PublishableAudioSource,
   kind: "video" | "audio",
-) {
+): WebVideoSource | WebAudioSource {
   const track = tracks.get(value);
   if (!track || value.kind !== kind)
     throw new TypeError(`invalid publishable ${kind} source`);
@@ -56,7 +56,7 @@ export function publicationTrack(
 export function playbackTrack(
   value: VideoSource | AudioSource | WebVideoSource | WebAudioSource,
   kind: "video" | "audio",
-) {
+): WebVideoSource | WebAudioSource {
   const track =
     tracks.get(value) ?? ("previewTrack" in value ? value : undefined);
   if (

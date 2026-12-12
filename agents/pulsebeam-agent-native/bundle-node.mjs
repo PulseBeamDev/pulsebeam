@@ -5,7 +5,7 @@ import esbuild from "../react/node_modules/esbuild/lib/main.js";
 
 const generated = resolve("node-bindings");
 await esbuild.build({
-  entryPoints: [resolve(generated, "index.ts")],
+  entryPoints: ["index.ts"],
   bundle: true,
   format: "esm",
   platform: "node",

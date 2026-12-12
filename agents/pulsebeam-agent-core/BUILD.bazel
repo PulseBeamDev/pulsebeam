@@ -7,7 +7,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_
 
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "*.json", "*.yaml", "scripts/*.sh"], allow_empty = True))
-exports_files(["Cargo.toml"])
+exports_files(["Cargo.toml", "js/handles.ts"])
 filegroup(name = "binding_metadata", srcs = ["//:Cargo.toml", "Cargo.toml", "uniffi.toml"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))
 

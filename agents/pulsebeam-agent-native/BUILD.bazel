@@ -246,10 +246,16 @@ run_binary(
     mnemonic = "NativeNodeBindings",
 )
 
+copy_file(
+    name = "sdk_handles",
+    src = "//agents/pulsebeam-agent-core:js/handles.ts",
+    out = "handles.ts",
+)
+
 js_run_binary(
     name = "node_declarations",
     tool = ":tsc",
-    srcs = [":node_bindings", ":node_modules", "tsconfig.node.json", "package.json", "ubjs-node.d.ts"],
+    srcs = [":node_bindings", ":sdk_handles", "index.ts", ":node_modules", "tsconfig.node.json", "package.json", "ubjs-node.d.ts"],
     args = ["-p", "tsconfig.node.json", "--emitDeclarationOnly", "--outDir", "node-declarations"],
     chdir = package_name(),
     out_dirs = ["node-declarations"],
@@ -264,7 +270,7 @@ js_binary(
 js_run_binary(
     name = "node_javascript",
     tool = ":node_bundler",
-    srcs = [":node_bindings", ":node_declarations", "node-runtime.ts"],
+    srcs = [":node_bindings", ":node_declarations", ":sdk_handles", "index.ts", "node-runtime.ts"],
     chdir = package_name(),
     out_dirs = ["node-javascript"],
 )
