@@ -585,32 +585,21 @@ impl Carrier {
                 }
             }
         }
-        enum Observed {
-            Connected,
-            Ownership(Option<SuccessorProof>),
-            Reconcile,
-            Resource(ControlResult, bool),
-            Refused(ResourceRefusal),
-        }
         match udp::drive(
             &mut self.socket,
             &mut self.bindings,
             control,
             now.into_std(),
             origin.into_std(),
-            |bindings, _, event, update| match (event, update) {
-                (Event::Connected, _) if !self.ready => Some(Observed::Connected),
-                (_, Some(Update::Ownership(proof))) => Some(Observed::Ownership(proof)),
-                (_, Some(Update::Catalog { .. })) => Some(Observed::Reconcile),
-                (_, Some(Update::Resource(result))) => {
-                    let ready = bindings.live(result.resource).is_some();
-                    Some(Observed::Resource(result, ready))
+            |_, _, event, update| {
+                if matches!(event, Event::Connected) && !self.ready {
+                    Some(None)
+                } else {
+                    update.map(Some)
                 }
-                (_, Some(Update::ResourceRefused(refusal))) => Some(Observed::Refused(refusal)),
-                _ => None,
             },
         )? {
-            udp::Turn::Observed(Observed::Connected) => {
+            udp::Turn::Observed(None) => {
                 self.bindings.check_control_ready()?;
                 self.ready = true;
                 Ok((
@@ -621,7 +610,7 @@ impl Carrier {
                     true,
                 ))
             }
-            udp::Turn::Observed(Observed::Ownership(proof)) => {
+            udp::Turn::Observed(Some(Update::Ownership(proof))) => {
                 let result = self.ownership.observe(self.grant, proof, now);
                 Ok((
                     result.map(|(grant, proof)| {
@@ -630,17 +619,22 @@ impl Carrier {
                     true,
                 ))
             }
-            udp::Turn::Observed(Observed::Reconcile) => {
+            udp::Turn::Observed(Some(Update::Catalog { .. })) => {
                 Ok((Some(CarrierEvent::Reconcile(self.generation)), true))
             }
-            udp::Turn::Observed(Observed::Resource(result, ready)) => Ok((
-                Some(CarrierEvent::Resource(self.generation, result, ready)),
-                true,
-            )),
-            udp::Turn::Observed(Observed::Refused(refusal)) => {
+            udp::Turn::Observed(Some(Update::Resource(result))) => {
+                let ready = self.bindings.live(result.resource).is_some();
+                Ok((
+                    Some(CarrierEvent::Resource(self.generation, result, ready)),
+                    true,
+                ))
+            }
+            udp::Turn::Observed(Some(Update::ResourceRefused(refusal))) => {
                 Ok((Some(CarrierEvent::Refused(self.generation, refusal)), true))
             }
-            udp::Turn::Yield => Ok((None, true)),
+            udp::Turn::Observed(Some(Update::Session { .. })) | udp::Turn::Yield => {
+                Ok((None, true))
+            }
             udp::Turn::Idle(next) => {
                 self.deadline = next.map(Instant::from_std);
                 Ok((None, false))

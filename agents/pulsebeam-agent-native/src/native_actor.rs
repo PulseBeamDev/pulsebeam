@@ -3107,7 +3107,7 @@ mod tests {
         assert_eq!(remote.source("control".into()).room, "room");
         let (response, mut result) = oneshot::channel();
         actor.command(Command::SendData {
-            spec,
+            spec: spec.clone(),
             data: vec![0, 255],
             response,
         });
@@ -3159,6 +3159,18 @@ mod tests {
             updates.next().unwrap().await.unwrap().send_error,
             Some(error)
         );
+        // Both sends share the same absolute deadline, regardless of timer order.
+        assert!(matches!(
+            result.await.unwrap(),
+            Err(Error::DataSend(agent_core::DataSendFailure::TimedOut))
+        ));
+        assert!(actor.data_sends.is_empty());
+        let (response, result) = oneshot::channel();
+        actor.command(Command::SendData {
+            spec,
+            data: vec![1],
+            response,
+        });
         assert_eq!(actor.data_sends.len(), 1);
 
         actor.core.command(AgentCommand::Disconnect).unwrap();
