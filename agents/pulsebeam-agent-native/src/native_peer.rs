@@ -355,6 +355,12 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                     bootstrap_reservations.push(slot);
                 }
             }
+            // Cold audio needs an applied Opus envelope, not a reserved sender or receiver.
+            let mut audio = rtc::RtpTransceiverInit::default();
+            audio.set_direction(rtc::RtpTransceiverDirectionValue::Inactive);
+            session
+                .add_transceiver(peer, rtc::MediaType::Audio, &audio)
+                .map_err(|failure| error(failure.to_string()))?;
         }
         let operation = session.set_local_description_auto(peer)?;
         let value = Self {
