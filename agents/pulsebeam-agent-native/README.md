@@ -259,7 +259,8 @@ Snapshot, event and producer-feedback observations are bounded and report `Lagge
 Generated `leave` (Rust `leave_room`) accepts intent to disconnect without
 closing logical publications, independent sources or subscriptions. Use
 `join` to request admission again. The Rust-only `disconnect` additionally
-waits for transport retirement. `close` is terminal and idempotent: it immediately rejects further work, lets Core complete disconnection and bounded signaling cleanup, then retires all logical resources and completes pending observations. `is_closed` reports terminal intent; a closed Agent cannot reconnect. Rust-only `abort` immediately disposes the actor without signaling, for controlled failure injection and emergency cancellation. It is not part of the generated common interface. Dropping the final Agent handle also requests immediate disposal; retained media and observation handles do not retain the RTC graph.
+waits for transport retirement and completion or failure of the corresponding
+HTTP DELETE requests. It does not wait for a subsequent join. `close` is terminal and idempotent: it immediately rejects further work, lets Core complete disconnection and bounded signaling cleanup, then retires all logical resources and completes pending observations. `is_closed` reports terminal intent; a closed Agent cannot reconnect. Rust-only `abort` immediately disposes the actor without signaling, for controlled failure injection and emergency cancellation. It is not part of the generated common interface. Dropping the final Agent handle also requests immediate disposal; retained media and observation handles do not retain the RTC graph.
 
 Observation APIs must serve a concrete production consumer and action. Before
 expanding them, show why existing source, remote, snapshot/event or statistics
@@ -304,4 +305,7 @@ Packet arrival, statistics and exhaustive receiver-parameter readback are not
 readiness gates. See [Core's receive flow](../pulsebeam-agent-core/README.md#prepared-reception)
 for policy and completion fences.
 
-Implementation owners are `native_actor` (effects and lifecycle), `native_peer` (one generation), `native_source`/`native_receiver` (native resources), `native_media` (owned values), and `ffi` (thin foreign boundary). `media` retains an application-side Annex-B fixture slicer. The former str0m transport, RTP packetization, jitter and socket-pumping modules are removed.
+Core owns admission, renewal, retry, and session retirement. `native_actor`
+executes HTTP and timer effects and drives one `native_peer` per generation.
+`native_source` and `native_receiver` manage libwebrtc resources. `native_media`
+owns media values passed to Rust and foreign callers.

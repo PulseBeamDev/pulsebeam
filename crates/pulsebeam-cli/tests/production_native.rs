@@ -322,6 +322,26 @@ async fn production_native_i420(receiver_room: &str) -> Result<()> {
         )
     })??;
 
+    let before = publisher.snapshot();
+    let mut updates = publisher.snapshots();
+    publisher.renew(config(&endpoint, "publisher", false)?.session.token)?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        updates.wait_for(|state| {
+            state.accepted_credential_revision == Some(1)
+                || state.connection == ConnectionState::TerminalFailure
+        }),
+    )
+    .await
+    .context("production authorization PATCH deadline")??;
+    let renewed = publisher.snapshot();
+    ensure!(
+        renewed.accepted_credential_revision == Some(1)
+            && renewed.connection == ConnectionState::Connected
+            && renewed.generation == before.generation
+            && renewed.connection_id == before.connection_id,
+        "renewal replaced the live publisher: {renewed:?}"
+    );
     ensure!(
         publisher.snapshot().room_id.as_deref() == Some(ROOM)
             && subscriber.snapshot().room_id.as_deref() == Some(receiver_room),

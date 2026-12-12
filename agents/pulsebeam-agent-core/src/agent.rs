@@ -1382,6 +1382,12 @@ impl Agent {
             .and_then(|resource| state.confirmed(resource))
     }
 
+    /// True until both transport retirement and the physical DELETEs settle.
+    /// A newer join can start in the same turn that clears this barrier.
+    pub fn close_pending(&self) -> bool {
+        self.closing.is_some()
+    }
+
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }

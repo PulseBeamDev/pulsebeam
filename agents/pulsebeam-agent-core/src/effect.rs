@@ -1,4 +1,4 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::time::Duration;
 
 use crate::{
@@ -177,6 +177,26 @@ pub enum HttpEffect {
     Cancel {
         operation: OperationId,
     },
+}
+
+impl TimerEffect {
+    /// Defer immediate work to the next actor turn. Only actual clock timers
+    /// and their cancellations cross the platform boundary.
+    pub fn for_host(self, ready: &mut VecDeque<TimerId>) -> Option<Self> {
+        match self {
+            Self::Schedule { timer, after } if after.is_zero() => {
+                if !ready.contains(&timer) {
+                    ready.push_back(timer);
+                }
+                None
+            }
+            Self::Cancel { timer } if ready.contains(&timer) => {
+                ready.retain(|id| *id != timer);
+                None
+            }
+            _ => Some(self),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

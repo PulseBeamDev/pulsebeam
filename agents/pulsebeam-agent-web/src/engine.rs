@@ -11,7 +11,7 @@ use crate::channel::{self, mpsc, mpsc::TrySendError as MpscTrySendError, watch};
 use agent_core::ffi::{ErrorCode, ErrorInfo};
 use agent_core::{
     Agent, AgentCommand, AgentConfig, AgentError, Effect, Generation, HostEvent, Notification,
-    Snapshot, TimerEffect, TimerEvent, TimerId,
+    Snapshot, TimerEvent, TimerId,
 };
 #[cfg(test)]
 use agent_core::{DesiredState, Failure, TopicSend};
@@ -897,17 +897,9 @@ impl<H: Host> Actor<H> {
                 return;
             }
             match effect {
-                Effect::Timer(TimerEffect::Schedule { timer, after }) if after.is_zero() => {
-                    if !self.core_wakes.contains(&timer) {
-                        self.core_wakes.push_back(timer);
-                    }
-                }
-                Effect::Timer(TimerEffect::Cancel { timer }) => {
-                    if let Some(index) = self.core_wakes.iter().position(|id| *id == timer) {
-                        self.core_wakes.remove(index);
-                    } else {
-                        self.host
-                            .execute_effect(Effect::Timer(TimerEffect::Cancel { timer }));
+                Effect::Timer(timer) => {
+                    if let Some(timer) = timer.for_host(&mut self.core_wakes) {
+                        self.host.execute_effect(Effect::Timer(timer));
                     }
                 }
                 effect => self.host.execute_effect(effect),

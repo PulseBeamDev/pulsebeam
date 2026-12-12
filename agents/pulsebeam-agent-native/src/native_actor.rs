@@ -15,7 +15,6 @@ use agent_core::{
 use pulsebeam_core::net::AsyncHttpClient;
 use pulsebeam_webrtc_sys as rtc;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::native_media::*;
@@ -607,7 +606,6 @@ impl Agent {
         let close = Arc::new(Signal::default());
         let abort = Arc::new(Signal::default());
         let finished = Arc::new(Signal::default());
-        let (http_tx, http_rx) = mpsc::channel(COMMANDS);
         let core = Control::new(core);
         let agent = Self {
             core: core.clone(),
@@ -657,9 +655,7 @@ impl Agent {
             producers: BTreeMap::new(),
             next_producer: 0,
             streams: BTreeMap::new(),
-            http_tasks: BTreeMap::new(),
-            http_tx,
-            http_rx,
+            requests: BTreeMap::new(),
             timers: BTreeMap::new(),
             core_wakes: VecDeque::new(),
             close_waiters: Vec::new(),
@@ -1069,9 +1065,19 @@ struct StreamObservation {
     native_dropped: u64,
     native_decoded_dropped: u64,
 }
-struct HttpCompletion {
-    operation: OperationId,
-    result: Result<agent_core::HttpResponse, String>,
+type Requests = BTreeMap<OperationId, pulsebeam_core::net::BoxFuture<'static, HttpEvent>>;
+
+async fn next_response(requests: &mut Requests) -> HttpEvent {
+    std::future::poll_fn(|cx| {
+        for (&operation, request) in requests.iter_mut() {
+            if let std::task::Poll::Ready(event) = request.as_mut().poll(cx) {
+                requests.remove(&operation);
+                return std::task::Poll::Ready(event);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 struct Actor<R, F, O>
@@ -1115,9 +1121,7 @@ where
     data_sends: BTreeMap<OperationId, oneshot::Sender<Result<(), Error>>>,
     observations: BTreeMap<agent_core::MediaObservationId, ObservationIo>,
     streams: BTreeMap<MediaSlot, StreamObservation>,
-    http_tasks: BTreeMap<OperationId, JoinHandle<()>>,
-    http_tx: mpsc::Sender<HttpCompletion>,
-    http_rx: mpsc::Receiver<HttpCompletion>,
+    requests: Requests,
     timers: BTreeMap<TimerId, Instant>,
     core_wakes: VecDeque<TimerId>,
     close_waiters: Vec<oneshot::Sender<Result<(), Error>>>,
@@ -1164,10 +1168,7 @@ where
             self.drain_effects();
             self.publish().await;
             let woke = self.wake_core();
-            if self.terminal_requested
-                && self.core.snapshot().connection == agent_core::ConnectionState::Disconnected
-                && self.peer.is_none()
-            {
+            if self.terminal_requested && !self.core.close_pending() && self.peer.is_none() {
                 break;
             }
             let timer = self.timers.values().copied().min();
@@ -1200,13 +1201,7 @@ where
                 submission = self.media.recv(), if !self.terminal_requested => if let Some(submission) = submission {
                     self.submit_media(submission);
                 },
-                completion = self.http_rx.recv() => if let Some(completion) = completion {
-                    self.http_tasks.remove(&completion.operation);
-                    self.accept(HostEvent::Http(match completion.result {
-                        Ok(response) => HttpEvent::Response { operation: completion.operation, response },
-                        Err(message) => HttpEvent::Failed { operation: completion.operation, message },
-                    }));
-                },
+                event = next_response(&mut self.requests) => self.accept(HostEvent::Http(event)),
                 _ = deadline(timer) => {
                     let now = Instant::now();
                     let due: Vec<_> = self.timers.iter().filter(|(_, at)| **at <= now).map(|(&id, _)| id).collect();
@@ -1236,19 +1231,16 @@ where
     }
 
     fn timer_effect(&mut self, effect: TimerEffect) {
+        let Some(effect) = effect.for_host(&mut self.core_wakes) else {
+            return;
+        };
         match effect {
-            TimerEffect::Schedule { timer, after } if after.is_zero() => {
-                if !self.core_wakes.contains(&timer) {
-                    self.core_wakes.push_back(timer);
-                }
-            }
             TimerEffect::Schedule { timer, after } => {
                 if let Some(at) = self.later(after) {
                     self.timers.insert(timer, at);
                 }
             }
             TimerEffect::Cancel { timer } => {
-                self.core_wakes.retain(|id| *id != timer);
                 self.timers.remove(&timer);
             }
         }
@@ -1292,8 +1284,10 @@ where
             tracing::debug!(target: "pulsebeam_sim_recovery", ?generation, kind,
                 "native core RTC input");
         }
-        if let Err(error) = self.core.handle_at(event, self.clock_origin.elapsed()) {
-            self.fail(Error::Core(error));
+        match self.core.handle_at(event, self.clock_origin.elapsed()) {
+            Ok(false) => self.finish_disconnects(),
+            Ok(true) => {}
+            Err(error) => self.fail(Error::Core(error)),
         }
     }
     fn fail(&self, error: Error) {
@@ -1482,8 +1476,11 @@ where
                     let _ = response.send(Err(Error::Backpressure));
                     return;
                 }
-                match self.core.command(AgentCommand::Disconnect) {
-                    Ok(()) => self.close_waiters.push(response),
+                match self.core.disconnect() {
+                    Ok(true) => self.close_waiters.push(response),
+                    Ok(false) => {
+                        let _ = response.send(Ok(()));
+                    }
                     Err(error) => {
                         let _ = response.send(Err(Error::Core(error)));
                     }
@@ -2006,13 +2003,6 @@ where
                             self.retire_peer();
                         }
                         self.accept(HostEvent::Rtc(RtcEvent::Closed { generation }));
-                        // Settle old disconnects at retirement, before a newer join's offer.
-                        if self.peer.is_none()
-                            && self.core.snapshot().connection
-                                != agent_core::ConnectionState::Closing
-                        {
-                            self.finish_disconnects();
-                        }
                     }
                 },
                 Effect::DataChannel(effect) => {
@@ -2354,9 +2344,6 @@ where
                 published = 0;
             }
         }
-        if snapshot.connection == agent_core::ConnectionState::Disconnected && self.peer.is_none() {
-            self.finish_disconnects();
-        }
         self.core.flush_logs();
     }
     fn finish_disconnects(&mut self) {
@@ -2370,8 +2357,8 @@ where
                 #[cfg(feature = "sim")]
                 tracing::debug!(target: "pulsebeam_sim_recovery", ?operation,
                     "native signaling HTTP cancellation");
-                if let Some(task) = self.http_tasks.remove(&operation) {
-                    task.abort();
+                if self.requests.remove(&operation).is_some() {
+                    self.accept(HostEvent::Http(HttpEvent::Cancelled { operation }));
                 }
             }
             HttpEffect::Request {
@@ -2402,8 +2389,7 @@ where
                     }
                 };
                 let client = self.http.clone();
-                let completions = self.http_tx.clone();
-                let task = tokio::spawn(async move {
+                let exchange = async move {
                     #[cfg(feature = "sim")]
                     let started = Instant::now();
                     let result = execute_signaling_http(client.as_ref(), request).await;
@@ -2412,11 +2398,16 @@ where
                         elapsed_ms = started.elapsed().as_millis(),
                         status = ?result.as_ref().ok().map(|response| response.status),
                         failed = result.is_err(), "native signaling HTTP completed");
-                    let _ = completions.send(HttpCompletion { operation, result }).await;
-                });
-                if let Some(old) = self.http_tasks.insert(operation, task) {
-                    old.abort();
-                }
+                    match result {
+                        Ok(response) => HttpEvent::Response {
+                            operation,
+                            response,
+                        },
+                        Err(message) => HttpEvent::Failed { operation, message },
+                    }
+                };
+                let previous = self.requests.insert(operation, Box::pin(exchange));
+                debug_assert!(previous.is_none());
             }
         }
     }
@@ -2452,9 +2443,7 @@ where
         }
         self.inputs.clear();
         self.publications.clear();
-        for (_, task) in std::mem::take(&mut self.http_tasks) {
-            task.abort();
-        }
+        self.requests.clear();
         self.timers.clear();
         self.core_wakes.clear();
         #[cfg(all(feature = "transport-conformance", target_os = "linux"))]
@@ -2494,6 +2483,9 @@ async fn execute_signaling_http(
         headers: response
             .headers()
             .iter()
+            .filter(|(name, _)| {
+                agent_core::HttpResponse::SIGNALING_HEADERS.contains(&name.as_str())
+            })
             .filter_map(|(name, value)| {
                 value.to_str().ok().map(|value| HttpHeader {
                     name: name.as_str().to_string(),
@@ -2702,7 +2694,7 @@ mod tests {
         agent.join("room-999".into()).unwrap();
         assert_eq!(agent.snapshot(), newest);
         assert!(!attempted.load(Ordering::SeqCst));
-        assert!(actor.peer.is_none() && actor.http_tasks.is_empty());
+        assert!(actor.peer.is_none() && actor.requests.is_empty());
         assert!(matches!(
             actor.commands.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -2800,83 +2792,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn zero_timer_is_actor_owned_cancelled_and_fired_once() {
-        let mut core = agent_core::Agent::new(config().session).unwrap();
-        core.command(AgentCommand::ReplaceDesired(agent_core::DesiredState {
-            revision: 1,
-            connected: true,
-            ..Default::default()
-        }))
-        .unwrap();
-        core.command(AgentCommand::Join("timer-room".into()))
-            .unwrap();
-        let fail_offer = |core: &mut agent_core::Agent| {
-            let effect = core.next_effect().unwrap();
-            let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = effect else {
-                panic!("expected offer, got {effect:?}");
-            };
-            core.handle(HostEvent::Rtc(RtcEvent::Failed {
-                generation,
-                message: "offline".into(),
-            }))
-            .unwrap();
-            std::iter::from_fn(|| core.next_effect())
-                .find_map(|effect| match effect {
-                    Effect::Timer(TimerEffect::Schedule { timer, .. }) => Some(timer),
-                    _ => None,
-                })
-                .unwrap()
-        };
-        let timer = fail_offer(&mut core);
-        core.handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-            .unwrap();
-        let other = fail_offer(&mut core);
-        assert_ne!(timer, other);
-        let (_agent, mut actor) = Agent::parts(
+    async fn retry_uses_the_actor_clock_and_immediate_wakes_need_no_tick() {
+        let (agent, mut actor) = Agent::parts(
             config(),
             Host::new(Box::new(reqwest::Client::new())),
-            || Ok((rtc::ThreadedRuntime, ())),
+            || Err::<(rtc::ThreadedRuntime, ()), _>(Error::NotReady),
         )
         .unwrap();
         let start = Instant::now();
-        actor.timer_effect(TimerEffect::Schedule {
+        agent.join("timer-room".into()).unwrap();
+        actor.drain_effects();
+        let (&timer, &at) = actor.timers.first_key_value().unwrap();
+        let agent_core::ConnectionState::RetryWaiting { after, .. } = agent.snapshot().connection
+        else {
+            panic!("missing core retry");
+        };
+        assert_eq!(at, start + after);
+        actor.timer_effect(TimerEffect::Cancel { timer });
+        let immediate = TimerEffect::Schedule {
             timer,
             after: Duration::ZERO,
-        });
-        actor.timer_effect(TimerEffect::Schedule {
-            timer: other,
-            after: Duration::ZERO,
-        });
+        };
+        actor.timer_effect(immediate.clone());
+        actor.timer_effect(immediate.clone());
         assert!(actor.timers.is_empty());
-        assert_eq!(
-            actor.core_wakes.iter().copied().collect::<Vec<_>>(),
-            [timer, other]
-        );
-        actor.timer_effect(TimerEffect::Cancel { timer });
-        assert_eq!(actor.core_wakes.front(), Some(&other));
         assert!(actor.wake_core());
         assert!(!actor.wake_core());
-        actor.timer_effect(TimerEffect::Schedule {
-            timer,
-            after: Duration::ZERO,
-        });
-        assert!(actor.wake_core()); // stale for this Core instance
-        assert!(!actor.wake_core());
         assert_eq!(Instant::now(), start);
-        actor.timer_effect(TimerEffect::Schedule {
-            timer,
-            after: Duration::from_secs(1),
-        });
-        assert_eq!(
-            actor.timers.get(&timer),
-            Some(&(start + Duration::from_secs(1)))
-        );
-        actor.timer_effect(TimerEffect::Cancel { timer });
-        assert!(actor.timers.is_empty());
-        actor.timer_effect(TimerEffect::Schedule {
-            timer,
-            after: Duration::ZERO,
-        });
+        assert!(!actor.timers.contains_key(&timer));
+        actor.timer_effect(immediate);
         actor.shutdown();
         assert!(!actor.wake_core());
     }

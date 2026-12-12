@@ -546,12 +546,26 @@ impl Control {
         self.update(|core| core.command(command))
     }
 
+    pub(super) fn close_pending(&self) -> bool {
+        self.with(|core| core.close_pending())
+    }
+
+    pub(super) fn disconnect(&self) -> Result<bool, agent_core::AgentError> {
+        self.update(|core| {
+            core.command(AgentCommand::Disconnect)?;
+            Ok(core.close_pending())
+        })
+    }
+
     pub(super) fn handle_at(
         &self,
         event: HostEvent,
         now: Duration,
-    ) -> Result<(), agent_core::AgentError> {
-        self.update(|core| core.handle_at(event, now))
+    ) -> Result<bool, agent_core::AgentError> {
+        self.update(|core| {
+            core.handle_at(event, now)?;
+            Ok(core.close_pending())
+        })
     }
 
     pub(super) fn resource(
