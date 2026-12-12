@@ -149,7 +149,7 @@ if (
   participant.id() !== "remote" ||
   room !== agent.room("room") || room === agent.room("other-room") ||
   participant !== room.participant("remote") || participant === room.participant("other") ||
-  localVideo !== sameVideo || localAudio !== agent.audio("microphone") ||
+  localVideo !== sameVideo || localVideo === agent.video("Camera") || localAudio !== agent.audio("microphone") ||
   localData !== agent.data("control") || remoteData !== participant.data("control") ||
   remoteVideo !== participant.video("camera") || remoteAudio !== participant.audio("microphone") ||
   agent.state().observationRevision !== revision

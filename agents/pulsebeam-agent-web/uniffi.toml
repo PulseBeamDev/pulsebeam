@@ -2,12 +2,6 @@
 strictTypeChecking = true
 strictObjectTypes = true
 strictByteArrays = true
-stableLookups = [
-  "Agent.room", "Agent.video", "Agent.audio", "Agent.data",
-  "RoomRef.participant",
-  "Participant.video", "Participant.audio", "Participant.data",
-  "CatalogParticipant.video", "CatalogParticipant.audio", "CatalogParticipant.data",
-]
 
 [bindings.typescript.customTypes.WebInputTrack]
 typeName = "MediaStreamTrack"

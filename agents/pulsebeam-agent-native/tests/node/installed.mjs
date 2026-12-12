@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   Agent, AgentStatus, ErrorCode, InputFrame, LogLevel, NativeError,
-  PublicationAdmissionStatus, PublicationDemand, PublicationExecution, PublicationUpdates, ReceiveMode,
+  PublicationAdmissionStatus, PublicationDemand, PublicationExecution, PublicationUpdates, ReceiveMode, WatchStatus,
 } from "@pulsebeam/agent";
 
 const room = process.argv[4];
@@ -47,6 +47,27 @@ try {
     updates.close();
   }
   console.log("installed Node RTC connected");
+  const watch = agent.room(room).watch();
+  const pages = watch.updates();
+  try {
+    let page;
+    do {
+      page = await pages.next();
+      assert(page && !page.error, "catalog ended before the first live view");
+    } while (page.status !== WatchStatus.Live);
+    const snapshot = watch.state();
+    for (const view of [page, snapshot]) {
+      assert.ok(Object.isFrozen(view.participants));
+      const publisher = view.participants.find(p => p.id() === "publisher");
+      assert.ok(publisher && !Object.isFrozen(publisher));
+      const camera = publisher.video("production-camera");
+      assert.equal(publisher.video("production-camera"), camera);
+      assert.notEqual(publisher.video("Production-camera"), camera);
+    }
+  } finally {
+    pages.close();
+    await watch.close();
+  }
   let admittedPublication = publication.state();
   while (admittedPublication.admission.status !== PublicationAdmissionStatus.Admitted) {
     admittedPublication = await publicationUpdates.next();
