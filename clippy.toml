@@ -49,7 +49,7 @@ disallowed-types = [
 # A shard runs on a current-thread runtime and owns every participant on it, so
 # a call that parks the thread stalls all of them — not just the one being
 # served. Under simulation it is worse: real sleeping blocks the simulated world
-# and burns wall time turmoil was about to skip.
+# instead of advancing virtual time.
 #
 # Note what is *not* here: the clock and the RNG.
 #

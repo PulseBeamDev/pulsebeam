@@ -27,25 +27,16 @@ pub fn run_local<Fut>(host_ip: IpAddr, test: Fut)
 where
     Fut: Future<Output = ()> + 'static,
 {
-    #[cfg(feature = "sim-net")]
+    #[cfg(feature = "sim")]
     {
-        use pulsebeam_sim_net::{Config, Driver};
-        let mut sim = Driver::new(Config::default(), [(host_ip, None)]).unwrap();
+        let mut sim = pulsebeam_sim_net::Config::default()
+            .hosts([host_ip])
+            .unwrap();
         sim.start(host_ip, async move {
             test.await;
             Ok(())
         })
         .unwrap();
-        sim.run().unwrap();
-    }
-
-    #[cfg(all(feature = "sim", not(feature = "sim-net")))]
-    {
-        let mut sim = turmoil::Builder::new().build();
-        sim.client(host_ip, async move {
-            test.await;
-            Ok(())
-        });
         sim.run().unwrap();
     }
 

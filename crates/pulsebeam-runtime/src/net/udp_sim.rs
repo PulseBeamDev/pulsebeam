@@ -311,7 +311,7 @@ impl Io for HostIo {
     }
 }
 
-#[cfg(all(test, feature = "sim-net"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use pulsebeam_sim_net::{Config, Driver};

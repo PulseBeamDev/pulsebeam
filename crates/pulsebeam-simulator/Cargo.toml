@@ -58,7 +58,6 @@ tokio-util.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-turmoil.workspace = true
 
 [features]
 default = ["parking_lot"]

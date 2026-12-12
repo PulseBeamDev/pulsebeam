@@ -559,8 +559,7 @@ fn screenshare_and_camera_over_wifi_test() {
 /// is active. This is intentionally an end-to-end anchor: the BWE, loss monitor, allocator, and
 /// packet forwarding path all have to tolerate the same lossy conditions together.
 ///
-/// The simulator uses per-datagram loss here. turmoil's `fail_rate` is a link-partition model
-/// that clears in-flight packets, and is therefore unsuitable for a packet-loss profile.
+/// Exercise per-datagram loss, not a partition that clears every in-flight packet.
 #[test]
 fn screenshare_and_camera_over_cellular_test() {
     conference_plan(LinkProfile::cellular(), 300);

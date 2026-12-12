@@ -2,7 +2,6 @@ use super::*;
 use simulation::{Io, Metadata, Readiness};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
-#[cfg(feature = "sim-net")]
 #[test]
 fn wildcard_reserves_both_destinations_and_drains_fairly() -> pulsebeam_sim_net::Result {
     use pulsebeam_sim_net::{Config, Driver};

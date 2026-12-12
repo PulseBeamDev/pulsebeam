@@ -20,7 +20,7 @@
 //! RNG would let them interleave draws — each plan's byte sequence would then depend on what the
 //! others happened to be doing, which is precisely the nondeterminism this removes.
 //!
-//! `cargo test` gives each test its own thread and turmoil drives that plan's hosts on it, so
+//! The driver runs all hosts for a plan on one test thread, so
 //! thread-local state is exactly one plan's worth. The harness seeds it from the plan's own seed,
 //! making each plan reproducible on its own terms.
 //!

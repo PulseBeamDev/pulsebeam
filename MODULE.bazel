@@ -280,16 +280,5 @@ crate.annotation(
     ],
     patch_args = ["-p1"],
 )
-# Established-stream retry mechanism adapted from upstream turmoil-net ad57de6.
-# Keep legacy Sim integration; SYN and final-close semantics remain upstream 0.7.2.
-crate.annotation(
-    crate = "turmoil",
-    repositories = ["crates"],
-    patches = [
-        "//tools:patches/turmoil-established-tcp-retransmit.patch",
-        "//tools:patches/turmoil-udp-destination.patch",
-    ],
-    patch_args = ["-p1"],
-)
 use_repo(crate, "crates")
 

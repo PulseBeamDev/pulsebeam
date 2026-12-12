@@ -69,7 +69,6 @@ thiserror = "2.0"
 tokio = { version = "1", features = ["full", "test-util", "tracing"] }
 tokio-util = "0.7.18"
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
-turmoil = "0.7.2"
 zstd = "0.13"
 
 pulsebeam-proto = { package = "pulsebeam-proto", version = "0.3.2", path = "crates/pulsebeam-proto" }

@@ -5,14 +5,8 @@
 use super::*;
 use std::{future::Future, pin::Pin};
 
-#[cfg(feature = "sim-net")]
 mod interfaces;
-#[cfg(feature = "sim-net")]
 pub use interfaces::{Interfaces, ReadWatch};
-#[cfg(not(feature = "sim-net"))]
-mod legacy;
-#[cfg(not(feature = "sim-net"))]
-pub use legacy::Interfaces;
 
 pub type Readiness<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + 'a>>;
 

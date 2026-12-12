@@ -1,12 +1,12 @@
 //! Task primitives for the active runtime.
 
-#[cfg(not(feature = "sim-net"))]
+#[cfg(not(feature = "sim"))]
 pub use tokio::task::spawn_blocking;
 pub use tokio::task::{
     AbortHandle, JoinError, JoinHandle, JoinSet, LocalSet, spawn, spawn_local, yield_now,
 };
 
-#[cfg(feature = "sim-net")]
+#[cfg(feature = "sim")]
 pub fn spawn_blocking<F, R>(work: F) -> JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,

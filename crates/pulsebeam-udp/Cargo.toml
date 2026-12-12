@@ -15,15 +15,13 @@ workspace = true
 [dependencies]
 tokio = { workspace = true }
 socket2 = { version = "0.6", features = ["all"] }
-turmoil = { workspace = true, optional = true }
 pulsebeam-sim-net = { path = "../pulsebeam-sim-net", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["socket", "uio", "net"] }
 
 [features]
-sim = ["dep:turmoil"]
-sim-net = ["sim", "dep:pulsebeam-sim-net"]
+sim = ["dep:pulsebeam-sim-net"]
 # Select the non-Linux backend on Linux for portable client conformance.
 portable-scalar = []
 

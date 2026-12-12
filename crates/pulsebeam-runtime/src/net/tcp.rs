@@ -7,7 +7,7 @@ use std::{
     net::{SocketAddr, SocketAddrV6},
 };
 
-#[cfg(feature = "sim-net")]
+#[cfg(feature = "sim")]
 use pulsebeam_sim_net::net as simulated;
 #[cfg(feature = "sim")]
 pub use simulated::{
@@ -19,8 +19,6 @@ pub use tokio::net::{
     TcpListener, TcpStream,
     tcp::{OwnedReadHalf, OwnedWriteHalf},
 };
-#[cfg(all(feature = "sim", not(feature = "sim-net")))]
-use turmoil::net as simulated;
 
 #[cfg(feature = "sim")]
 pub struct TcpListener(simulated::TcpListener);

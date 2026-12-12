@@ -75,9 +75,9 @@ production. The length field is the full 16-bit range; a valid 5,635-byte first
 frame is a regression test. Partial writes retain their unfinished frame so a
 later frame cannot corrupt stream alignment. The suite covers UDP and TCP over
 IPv4 and IPv6, with `.with_ipv6()` running the complete scenario in the IPv6
-network. Turmoil cannot model one dual-stack host with simultaneous IPv4 and
-IPv6 sockets, so simultaneous candidate advertisement still needs a production
-Linux integration test; the simulator runs the same matrix once per family.
+network. Each simulated host has one interface address and loopback. Test
+simultaneous dual-stack candidate advertisement on Linux; the simulator runs
+the same matrix once per family.
 
 ## Signaling contract under test
 

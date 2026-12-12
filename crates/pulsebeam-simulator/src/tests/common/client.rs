@@ -23,9 +23,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
-// The process-wide shimmed clock, not tokio's: turmoil virtualises `tokio::time::Instant` per
-// host, so a timestamp taken here cannot be compared with one taken on the coordinator. See
-// `sim_clock`, which shims `clock_gettime` for the whole process.
+// Compare participant and coordinator timestamps on the driver's shared clock.
 use std::time::Instant;
 
 pub(super) fn planned_external_id(ip: IpAddr, configured: Option<&str>) -> String {

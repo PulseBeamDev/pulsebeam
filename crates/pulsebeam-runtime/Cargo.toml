@@ -40,7 +40,6 @@ tokio = { workspace = true }
 tokio-util = { version = "0.7.18", features = ["time"] }
 tracing = { workspace = true }
 vstd = { workspace = true }
-turmoil = { workspace = true, optional = true }
 pulsebeam-sim-net = { path = "../pulsebeam-sim-net", optional = true }
 zerocopy = { version = "0.8.54", default-features = false, features = [
   "alloc",
@@ -57,5 +56,4 @@ futures-test = "0.3.32"
 default = ["parking_lot"]
 http = ["dep:axum"]
 parking_lot = ["dep:parking_lot", "once_cell/parking_lot"]
-sim = ["pulsebeam-udp/sim", "dep:turmoil", "dep:pulsebeam-steer"]
-sim-net = ["sim", "pulsebeam-udp/sim-net", "dep:pulsebeam-sim-net"]
+sim = ["pulsebeam-udp/sim", "dep:pulsebeam-sim-net", "dep:pulsebeam-steer"]

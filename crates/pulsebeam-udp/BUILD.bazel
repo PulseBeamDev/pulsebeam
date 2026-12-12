@@ -27,21 +27,6 @@ rust_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 rust_library(
-    name = "pulsebeam-udp-sim",
-    crate_name = "pulsebeam_udp",
-    crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"]),
-    compile_data = ["README.md"],
-    edition = crate_edition(),
-    crate_features = ["sim"],
-    rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
-    rustc_env_files = [":cargo_env"],
-    lint_config = ":lints",
-    aliases = aliases(),
-    deps = all_crate_deps(normal = True),
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-)
-rust_library(
     name = "pulsebeam-udp-portable",
     crate_name = "pulsebeam_udp",
     crate_root = "src/lib.rs",
@@ -69,7 +54,7 @@ rust_test(
     lint_config = ":lints",
 )
 rust_library(
-    name = "pulsebeam-udp-net",
+    name = "pulsebeam-udp-sim",
     crate_name = "pulsebeam_udp",
     testonly = True,
     rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
@@ -78,14 +63,14 @@ rust_library(
     compile_data = ["README.md"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
-    crate_features = ["sim", "sim-net"],
+    crate_features = ["sim"],
     deps = _UDP_DEPS + ["//crates/pulsebeam-sim-net"],
     lint_config = ":lints",
 )
 rust_test(
     name = "simulation_tests",
-    crate = ":pulsebeam-udp-net",
-    crate_features = ["sim", "sim-net"],
+    crate = ":pulsebeam-udp-sim",
+    crate_features = ["sim"],
     lint_config = ":lints",
 )
 rust_test(

@@ -67,7 +67,7 @@ rust_library(
     target_compatible_with = ["@platforms//os:linux"],
 ) for suffix, features, core, proto, udp_suffix in [
     ("", [], "//crates/pulsebeam-core:pulsebeam-core-http", "//crates/pulsebeam-proto:pulsebeam-proto-json", ""),
-    ("-sim", ["sim"], "//crates/pulsebeam-core:pulsebeam-core-http", "//crates/pulsebeam-proto:pulsebeam-proto-json", "-net"),
+    ("-sim", ["sim"], "//crates/pulsebeam-core:pulsebeam-core-http", "//crates/pulsebeam-proto:pulsebeam-proto-json", "-sim"),
     ("-portable", ["portable-scalar"], "//crates/pulsebeam-core:pulsebeam-core-http", "//crates/pulsebeam-proto:pulsebeam-proto-json", "-portable"),
     # In-process conformance shares the server's Fabric and wire type identities.
     ("-edge-test", [], "//crates/pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", ""),

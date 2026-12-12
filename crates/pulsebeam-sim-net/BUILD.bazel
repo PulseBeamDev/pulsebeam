@@ -11,6 +11,7 @@ extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Car
 
 rust_library(
     name = "pulsebeam-sim-net",
+    testonly = True,
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
     edition = crate_edition(),

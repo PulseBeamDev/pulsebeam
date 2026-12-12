@@ -67,7 +67,7 @@ must have its I/O driver enabled. The same FD, socket options, queued datagrams,
 capabilities, and counters survive the move. Only bound and detached Linux sockets
 expose their FD.
 
-With `sim-net`, use the same API inside a `pulsebeam_sim_net` host. Wildcard
+With `sim`, use the same API inside a `pulsebeam_sim_net` host. Wildcard
 sockets bind the host interface and loopback on one port. Reads alternate
 between ready interfaces and report the destination of the receiving bind.
 A scalar receive slot holds one extra byte so an oversized datagram cannot

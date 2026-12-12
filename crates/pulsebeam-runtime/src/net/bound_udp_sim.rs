@@ -6,24 +6,15 @@ use pulsebeam_udp::{
 };
 
 const SIM_FLOW_CAPACITY: usize = 4096;
-#[cfg(feature = "sim-net")]
 use pulsebeam_sim_net::current_ip;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
-use std::sync::{
-    Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
 use std::task::{Context, Poll};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
 };
-#[cfg(not(feature = "sim-net"))]
-fn current_ip() -> Option<IpAddr> {
-    Some(turmoil::current_ip())
-}
 
 type ReuseportKey = (IpAddr, SocketAddr);
 
@@ -35,9 +26,9 @@ struct WrongOwnerInjection {
     applied: tokio::sync::oneshot::Sender<()>,
 }
 
-static WRONG_OWNER_ARMED: AtomicBool = AtomicBool::new(false);
-
 thread_local! {
+    static INJECTION: RefCell<Option<WrongOwnerInjection>> = const { RefCell::new(None) };
+
     /// Reuseport groups already bound on this host, so a second bind to the
     /// same address joins one instead of failing.
     ///
@@ -47,34 +38,19 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "one-shot simulator control must cross turmoil host threads; it is not shard state"
-)]
-fn wrong_owner_injection_state() -> &'static Mutex<Option<WrongOwnerInjection>> {
-    static STATE: OnceLock<Mutex<Option<WrongOwnerInjection>>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(None))
-}
-
 fn take_wrong_owner_injection(
     source: IpAddr,
     payload: &[u8],
     shard_count: u16,
 ) -> Option<(u16, tokio::sync::oneshot::Sender<()>)> {
-    if !WRONG_OWNER_ARMED.load(Ordering::Acquire) {
-        return None;
-    }
-    let mut pending = match wrong_owner_injection_state().lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let request = pending
-        .as_ref()
-        .filter(|request| request.source == source)?;
-    let owner = (request.route_owner)(payload, shard_count).filter(|owner| *owner < shard_count)?;
-    let request = pending.take()?;
-    WRONG_OWNER_ARMED.store(false, Ordering::Release);
-    Some((owner, request.applied))
+    INJECTION.with_borrow_mut(|pending| {
+        let request = pending
+            .as_ref()
+            .filter(|request| request.source == source)?;
+        let owner =
+            (request.route_owner)(payload, shard_count).filter(|owner| *owner < shard_count)?;
+        Some((owner, pending.take()?.applied))
+    })
 }
 
 /// One member's queue of datagrams the group has already decided belong to it.
@@ -310,20 +286,18 @@ pub fn set_wrong_owner_injection_with(
     route_owner: RouteOwner,
 ) -> tokio::sync::oneshot::Receiver<()> {
     let (applied, receipt) = tokio::sync::oneshot::channel();
-    let mut pending = match wrong_owner_injection_state().lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    assert!(
-        pending
-            .replace(WrongOwnerInjection {
-                source,
-                route_owner,
-                applied
-            })
-            .is_none()
-    );
-    WRONG_OWNER_ARMED.store(true, Ordering::Release);
+    INJECTION.with_borrow_mut(|pending| {
+        assert!(
+            pending
+                .as_ref()
+                .is_none_or(|request| request.applied.is_closed())
+        );
+        *pending = Some(WrongOwnerInjection {
+            source,
+            route_owner,
+            applied,
+        });
+    });
     receipt
 }
 

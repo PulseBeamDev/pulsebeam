@@ -85,7 +85,7 @@ impl Services {
         }
         let target = self.native_origin + elapsed.saturating_sub(self.sim_origin);
         let world = &self.bridge.world.controlled;
-        // Work posted during the last Turmoil turn runs before advancing past
+        // Work posted during the last network turn runs before advancing past
         // its deadline. Native intermediate deadlines are not skipped either.
         if world
             .next_deadline()
@@ -118,7 +118,7 @@ impl Services {
 }
 
 /// Both existing simulation-loop owners call this wrapper. A bounded native
-/// continuation consumes ready work without advancing Turmoil time. Native
+/// continuation consumes ready work without advancing virtual time. Native
 /// deadlines are visited between its ordinary fixed-duration ticks.
 pub fn step(sim: &mut pulsebeam_sim_net::Driver) -> pulsebeam_sim_net::Result<bool> {
     let services = SERVICES.with(|slot| slot.borrow().upgrade());
@@ -547,8 +547,8 @@ struct Transport {
 fn socket_addr(address: NetworkAddress) -> SocketAddr {
     SocketAddr::new(address.ip(), address.port())
 }
-// Turmoil binds a virtual host interface via its wildcard address. Its UDP
-// implementation supplies the host IP on egress, preserving the native tuple.
+// Bind external UDP to the host interface selected by the driver.
+// Loopback must stay local.
 fn udp_bind_addr(address: NetworkAddress) -> SocketAddr {
     if address.ip().is_loopback() {
         return socket_addr(address);
@@ -706,7 +706,7 @@ impl Transport {
                     self.flows.borrow().tcp.len() < SOCKETS,
                     "native host TCP socket capacity"
                 );
-                // Turmoil allocates the external ephemeral TCP port. This stream
+                // The kernel allocates the external ephemeral TCP port. This stream
                 // remains bound to the original native socket tuple for ingress.
                 let Ok(stream) = TcpStream::connect(socket_addr(destination)).await else {
                     // Dropping the decision reports native connect failure.

@@ -28,9 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
-// Process-wide shimmed clock, not tokio's: turmoil virtualises `tokio::time::Instant` per host,
-// so a stamp taken on the coordinator cannot be compared with one taken inside a participant.
-// That mismatch reported every time-to-first-frame as ~5s regardless of what happened.
+// Compare participant and coordinator timestamps on the driver's shared clock.
 use std::time::Instant;
 
 mod histories;
@@ -6022,28 +6020,10 @@ fn check_property(
 
 /// Characteristics of the simulated link between every pair of hosts.
 ///
-/// **This matters enormously for congestion control.** turmoil's own default is a uniform
-/// random 0-100ms latency applied independently per message. That is not a network: it has no
-/// ordering correlation, so a burst of packets sent 2ms apart arrives smeared over 100ms in
-/// arbitrary order.
-///
-/// Inter-packet arrival spacing is precisely the signal GCC measures. Under turmoil's default,
-/// every probe under-reads its own send rate by 2-4x, the trendline estimator sees pure noise,
-/// and reordering is charged as packet loss - the loss controller settles on an 8-9% inherent
-/// loss estimate on a link that drops nothing. Any BWE conclusion drawn in that environment is
-/// an artifact of the simulator.
-///
-/// These profiles instead use a tight latency band, which is what a real path looks like:
-/// propagation delay is near-constant and jitter is small relative to it.
-///
-/// Note the jitter band must stay narrow even for "bad" networks. turmoil draws each message's
-/// latency *independently*, so a +/-15ms band reorders roughly 30 consecutive packets - far more
-/// than a real link, where packets queue in order behind one another. Measured against a 1% loss
-/// configuration that produced 17-51% apparent loss, because the receiver counts not-yet-arrived
-/// packets as lost. Model a worse network by raising latency and loss, not by widening jitter.
-///
-/// Capacity, buffer depth and the loss model live in `pulsebeam_runtime::net::shaper`; turmoil
-/// itself has no notion of any of them.
+/// Keep the jitter band narrow. Independent UDP delays can reorder a burst
+/// and distort the inter-packet spacing measured by congestion control.
+/// Model difficult links with higher propagation delay and endpoint shaping
+/// rather than widening jitter. The shaper owns serialization, queueing and loss.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkProfile {
     pub min_latency: Duration,
@@ -6066,10 +6046,7 @@ pub struct LinkProfile {
     /// exactly 5,000,000 bps, 0.0% drawdown). That is the right trade for plans about allocation
     /// or signalling, and the wrong one for plans about the estimator.
     ///
-    /// turmoil has no notion of capacity, so without this a simulated path carries any offered
-    /// load: there is no queueing delay, the delay-based estimator never backs off, and a probe
-    /// that under-delivers cannot pull the estimate down. Set it to make congestion real. See
-    /// `pulsebeam_runtime::net::shaper`.
+    /// See `pulsebeam_runtime::net::shaper`.
     pub bandwidth_bps: Option<u64>,
     /// Loss model for the path, replacing `loss` when set. Real wireless loses in bursts, and a
     /// controller tuned against the same average spread evenly is not tested against it.
@@ -6386,7 +6363,7 @@ impl LocalNodeSim {
         self.with_tcp_only()
     }
 
-    /// Run the complete node and client scenario over Turmoil's IPv6 network.
+    /// Run the complete node and client scenario over the simulated IPv6 network.
     /// The default remains IPv4 so existing scenario names stay concise; this
     /// switch changes every bound and advertised address together.
     pub fn with_ipv6(mut self) -> Self {
@@ -6411,7 +6388,7 @@ impl LocalNodeSim {
     /// The entry point randomised scenarios use: a generated plan cannot carry hand-written
     /// thresholds, so it has to hand back measurements for the property to judge. Also the only
     /// way to express a claim *across* runs, since anything asserted inside the simulation is a
-    /// panic on a turmoil host.
+    /// panic on a simulated host.
     pub fn run_collecting(self, plan: Vec<Step>) -> HashMap<&'static str, LinkReport> {
         self.run_inner(plan)
     }

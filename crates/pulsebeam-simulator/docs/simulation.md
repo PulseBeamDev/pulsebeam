@@ -32,7 +32,7 @@ use the retained concrete input for a generated failure. A seed-dependent failur
 is a reproducible behavior difference, not flakiness.
 Advisory sweeps discover inputs to retain; they are not additional merge gates.
 
-For measurements spanning turmoil hosts, use the shared simulated
+For measurements spanning simulated hosts, use the shared simulated
 `std::time::Instant` clock, not independently based host-local Tokio instants.
 Match numerator and denominator scope: cumulative frame counts divided by a
 single window do not measure that window's framerate. Anchor user latency to
@@ -288,9 +288,9 @@ unsubscribed bystander must receive none. These signaling/placement cases use a
 clean fiber profile; the separate reliable-data impairment case retains seeded
 loss and feedback coverage.
 
-Use ordinary case-and-seed replay through `//:replay`. These scenarios use stock
-Turmoil and crypto, not exhaustive runtime-schedule exploration or byte-for-byte
-cryptographic replay. Named internal-fault scenarios remain in `connectivity.rs`.
+Use ordinary case-and-seed replay through `//:replay`. These scenarios use the
+`pulsebeam-sim-net` driver and real crypto. They do not explore every runtime
+schedule or reproduce cryptographic output byte for byte. Named internal-fault scenarios remain in `connectivity.rs`.
 
 ## Keep recovery and fidelity claims honest
 

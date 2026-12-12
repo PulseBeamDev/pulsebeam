@@ -9,11 +9,8 @@
 )] // test / simulation support
 //! A bottleneck link for the simulator: capacity, queueing delay, loss, and tail drop.
 //!
-//! turmoil models latency and loss but has no notion of capacity, so a simulated path will carry
-//! any offered load. That makes a whole class of congestion-control behaviour untestable: with
-//! nothing to saturate there is no queueing delay, the delay-based estimator never backs off, and
-//! a probe that under-delivers cannot drag the estimate down however badly it performs. Every BWE
-//! collapse seen in production is unreachable without this.
+//! The network driver schedules propagation, not serialization. Without a bandwidth
+//! limit, probes cannot saturate the path and measure queueing delay.
 //!
 //! Queueing delay is the point. Dropping excess packets alone would model *loss*, and GCC's
 //! trendline estimator reads inter-packet delay, not loss - so a shaper that only drops would
@@ -441,9 +438,8 @@ impl Drop for DirectedUdpObservation {
     }
 }
 
-/// Observe directed socket sends accepted by Turmoil, after any shaper queue
-/// or loss decision. Acceptance at this boundary does not imply delivery by
-/// Turmoil or admission by the receiving protocol.
+/// Observe socket acceptance after shaping. This does not imply network
+/// delivery or admission by the receiving protocol.
 pub fn observe_directed_udp(
     observe: impl FnMut(SocketAddr, SocketAddr, &[u8]) + 'static,
 ) -> DirectedUdpObservation {
@@ -568,9 +564,7 @@ pub fn clear() {
 
 /// Configure datagram loss for traffic sent to `ip`.
 ///
-/// turmoil's `fail_rate` models a link partition and clears the link's in-flight queue. That is
-/// useful for outage tests, but it is not a packet-loss percentage. The simulator uses this
-/// bounded, deterministic model instead.
+/// Unlike a partition, an independent drop leaves other in-flight packets alone.
 pub fn set_packet_loss(ip: IpAddr, rate: f64) {
     assert!(
         (0.0..=1.0).contains(&rate),
