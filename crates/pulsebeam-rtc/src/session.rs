@@ -295,6 +295,8 @@ impl fmt::Debug for LocalIceCredentials {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectionLimits {
+    /// Allow in-band Data Channel Establishment Protocol OPEN/ACK messages.
+    pub allow_dcep: bool,
     /// Local per-message policy. Together with buffered bytes, the derived
     /// native receive window and send buffer must fit their u32 window fields.
     pub max_inbound_data_message_bytes: usize,
@@ -304,7 +306,9 @@ pub struct ConnectionLimits {
     /// Inbound exhaustion resets the offending stream. Excludes native socket/
     /// reassembly buffers and event/index storage.
     pub max_buffered_data_bytes: usize,
-    /// Local SCTP lifecycle-map key/value payloads, including empty sends, held
+    /// The association first reserves its receive window, one input packet of
+    /// overshoot, fragment and stream slots. Remaining bytes fund local SCTP
+    /// lifecycle-map key/value payloads, including empty sends, held
     /// until native lifecycle completion or map cleanup. Each admitted channel
     /// also prepays its reset-record and ready-set payloads until safe reset
     /// completion or cleanup; unknown-SID resets need independent credit.
@@ -315,8 +319,8 @@ pub struct ConnectionLimits {
     /// capacity: admission prepays Opened, Closed and one reset outcome; received
     /// messages cannot displace those notifications. Buffer credit lasts until
     /// idle with no future notifications, or abort. Independent of payload
-    /// allowances. Excludes allocator/tree/Arc headers and native socket/
-    /// reassembly; not an RSS bound.
+    /// allowances. Excludes allocator/tree/Arc headers and private socket
+    /// implementation overhead; not an RSS bound.
     pub max_data_runtime_bytes: usize,
     /// For ingress, retained RTP Vec capacity, once across shared payload and
     /// extension slices; also the RTP/RTCP input-length maximum. Dequeue, drop
@@ -438,6 +442,7 @@ impl ConnectionLimits {
 impl Default for ConnectionLimits {
     fn default() -> Self {
         Self {
+            allow_dcep: true,
             max_inbound_data_message_bytes: Self::DEFAULT_MAX_INBOUND_DATA_MESSAGE_BYTES,
             max_buffered_data_bytes: Self::DEFAULT_MAX_BUFFERED_DATA_BYTES,
             max_data_runtime_bytes: Self::DEFAULT_MAX_DATA_RUNTIME_BYTES,

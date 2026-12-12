@@ -269,6 +269,12 @@ impl Negotiator {
             ConnectionConfig {
                 local_candidates: self.candidates.clone(),
                 local_ice_credentials: Some(credentials),
+                limits: pulsebeam_rtc::ConnectionLimits {
+                    allow_dcep: false,
+                    max_inbound_data_message_bytes:
+                        pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into(),
+                    ..Default::default()
+                },
                 rtp_capabilities,
                 ..Default::default()
             },

@@ -70,35 +70,53 @@ const SCTP_MTU: usize = 1_191;
 const DCEP_OPEN_HEADER_BYTES: usize = 12;
 const MAX_DCEP_MESSAGE_BYTES: usize = DCEP_OPEN_HEADER_BYTES + 2 * u16::MAX as usize;
 
+// TLSPlaintext limit, independent of the local send MTU.
+const MAX_INBOUND_PACKET: usize = 1 << 14;
+const MIN_RECEIVE_WINDOW: usize = 64 * 1024;
+
 pub(crate) struct BufferLimits {
     receive_window_bytes: usize,
     send_buffer_bytes: usize,
 }
 
-pub(crate) const fn receive_message_bytes(limits: ConnectionLimits) -> usize {
-    if limits.max_inbound_data_message_bytes > MAX_DCEP_MESSAGE_BYTES {
-        limits.max_inbound_data_message_bytes
-    } else {
+const fn dcep_bytes(limits: ConnectionLimits) -> usize {
+    if limits.allow_dcep {
         MAX_DCEP_MESSAGE_BYTES
+    } else {
+        0
+    }
+}
+
+pub(crate) const fn receive_message_bytes(limits: ConnectionLimits) -> usize {
+    let control = dcep_bytes(limits);
+    if limits.max_inbound_data_message_bytes > control {
+        limits.max_inbound_data_message_bytes
+    } else if control != 0 {
+        control
+    } else {
+        // Empty messages still use one byte. Zero would advertise unlimited.
+        1
     }
 }
 
 pub(crate) const fn buffer_limits(limits: ConnectionLimits) -> Option<BufferLimits> {
-    let Some(inbound) = receive_message_bytes(limits).checked_add(SCTP_MTU) else {
+    // dcSCTP 0.1.14 stops accepting DATA at 90% of this window, even for
+    // the final fragment. Leave margin above 10/9 for its f32 conversion.
+    let message = receive_message_bytes(limits);
+    let Some(window) = message.checked_add(message.div_ceil(8)) else {
         return None;
     };
-    let receive_window_bytes = if inbound > limits.max_buffered_data_bytes {
-        inbound
+    let receive_window_bytes = if window < MIN_RECEIVE_WINDOW {
+        MIN_RECEIVE_WINDOW
     } else {
-        limits.max_buffered_data_bytes
+        window
     };
     let Some(send_buffer_bytes) = limits
         .max_buffered_data_bytes
-        .checked_add(MAX_DCEP_MESSAGE_BYTES)
+        .checked_add(dcep_bytes(limits))
     else {
         return None;
     };
-    // dcSCTP narrows both options into u32 window fields during establishment.
     if receive_window_bytes > u32::MAX as usize || send_buffer_bytes > u32::MAX as usize {
         return None;
     }
@@ -108,12 +126,27 @@ pub(crate) const fn buffer_limits(limits: ConnectionLimits) -> Option<BufferLimi
     })
 }
 
+impl BufferLimits {
+    fn receive_reservation(&self) -> Option<usize> {
+        // Every admitted DATA chunk owns at least one byte. Charge a full
+        // message slot plus TSN/MID/FSN per possible fragment and room to
+        // coalesce it. Ordered and unordered stream indexes can outlive data.
+        const FRAGMENT: usize = size_of::<(Message, u32, u32, u32)>() + 2;
+        const STREAMS: usize = 2 * (u16::MAX as usize + 1) * size_of::<(StreamId, Vec<Message>)>();
+        self.receive_window_bytes
+            .checked_add(MAX_INBOUND_PACKET)?
+            .checked_mul(FRAGMENT)?
+            .checked_add(STREAMS)
+    }
+}
+
 pub(crate) struct Association {
     context: [u8; 32],
     socket: Socket,
     origin: Instant,
     now: Instant,
     local_dtls_role: DtlsRole,
+    allow_dcep: bool,
     max_inbound_sctp_message_bytes: usize,
     max_inbound_message_bytes: usize,
     peer_max_message_bytes: usize,
@@ -214,6 +247,10 @@ impl Association {
         context: [u8; 32],
     ) -> Result<Self, AcceptError> {
         let buffers = buffer_limits(limits).ok_or(AcceptError::InvalidConfiguration)?;
+        let max_runtime_bytes = buffers
+            .receive_reservation()
+            .and_then(|bytes| limits.max_data_runtime_bytes.checked_sub(bytes))
+            .ok_or(AcceptError::InvalidConfiguration)?;
         let peer_max_message_bytes = if facts.unlimited_message_size {
             usize::MAX
         } else {
@@ -227,7 +264,7 @@ impl Association {
             remote_port: facts.port,
             mtu: SCTP_MTU,
             max_message_size: peer_max_message_bytes
-                .min(limits.max_buffered_data_bytes.max(MAX_DCEP_MESSAGE_BYTES)),
+                .min(limits.max_buffered_data_bytes.max(dcep_bytes(limits))),
             max_receiver_window_buffer_size: buffers.receive_window_bytes,
             max_send_buffer_size: buffers.send_buffer_bytes,
             per_stream_send_queue_limit: buffers.send_buffer_bytes,
@@ -242,12 +279,13 @@ impl Association {
             origin: accepted_at,
             now: accepted_at,
             local_dtls_role: facts.local_dtls_role,
+            allow_dcep: limits.allow_dcep,
             max_inbound_sctp_message_bytes: receive_message_bytes(limits),
             max_inbound_message_bytes: limits.max_inbound_data_message_bytes,
             peer_max_message_bytes,
             max_outbound_message_bytes,
             max_buffered_bytes: limits.max_buffered_data_bytes,
-            max_runtime_bytes: limits.max_data_runtime_bytes,
+            max_runtime_bytes,
             max_packet_bytes: limits.max_transport_output_bytes,
             outgoing_packet_bytes: 0,
             future_events: 0,
@@ -643,12 +681,14 @@ impl Association {
     }
 
     fn validate_channel_config(&self, config: &DataChannelConfig) -> Result<(), WriteError> {
-        if !ownership::fits_config(
-            config.label.len(),
-            config.protocol.len(),
-            config.negotiated,
-            self.peer_max_message_bytes,
-        ) || matches!(config.reliability, DataReliability::MaxLifetime(lifetime) if lifetime.as_millis() > u128::from(u32::MAX))
+        if (!self.allow_dcep && !config.negotiated)
+            || !ownership::fits_config(
+                config.label.len(),
+                config.protocol.len(),
+                config.negotiated,
+                self.peer_max_message_bytes,
+            )
+            || matches!(config.reliability, DataReliability::MaxLifetime(lifetime) if lifetime.as_millis() > u128::from(u32::MAX))
         {
             return Err(WriteError::InvalidState);
         }
@@ -794,7 +834,7 @@ impl Association {
     }
 
     pub(crate) fn handle_input(&mut self, at: Instant, packet: &[u8]) {
-        if self.stopped {
+        if self.stopped || packet.len() > MAX_INBOUND_PACKET {
             return;
         }
         self.advance_time(at);
@@ -1207,7 +1247,7 @@ impl Association {
         }
         match message.ppid {
             DCEP_PPID => {
-                if message.payload.len() > MAX_DCEP_MESSAGE_BYTES {
+                if !self.allow_dcep || message.payload.len() > MAX_DCEP_MESSAGE_BYTES {
                     self.close_stream(stream);
                 } else {
                     self.handle_dcep(stream, &message.payload);
@@ -2109,7 +2149,8 @@ mod tests {
     fn data_channel_admission_uses_actual_association_stream_capacity() {
         let wire = u32::MAX as usize;
         let left_limits = ConnectionLimits {
-            max_inbound_data_message_bytes: wire - SCTP_MTU,
+            max_inbound_data_message_bytes: wire - wire.div_ceil(9),
+            max_data_runtime_bytes: usize::MAX,
             max_buffered_data_bytes: wire - MAX_DCEP_MESSAGE_BYTES,
             ..ConnectionLimits::default()
         };
@@ -2734,17 +2775,40 @@ mod tests {
 
     #[test]
     fn managed_installation_owns_funded_waiting_cancellation_and_reset_progress() {
-        let limits = ConnectionLimits::default();
+        let limits = ConnectionLimits {
+            allow_dcep: false,
+            max_inbound_data_message_bytes: 1_058,
+            ..ConnectionLimits::default()
+        };
+        let buffers = buffer_limits(limits).unwrap();
+        assert_eq!(buffers.send_buffer_bytes, limits.max_buffered_data_bytes);
+        assert_eq!(receive_message_bytes(limits), 1_058);
+        let reserved = buffers.receive_reservation().unwrap();
         let start = Instant::now();
         let mut now = start;
-        let mut left = Association::new(facts(DtlsRole::Active), limits, start, [1; 32]).unwrap();
+        let funded = |max_data_runtime_bytes| {
+            Association::new(
+                facts(DtlsRole::Active),
+                ConnectionLimits {
+                    max_data_runtime_bytes,
+                    ..limits
+                },
+                start,
+                [1; 32],
+            )
+        };
+        assert_eq!(
+            funded(reserved - 1).err(),
+            Some(AcceptError::InvalidConfiguration)
+        );
+        let mut left = funded(reserved).unwrap();
         let mut right = Association::new(facts(DtlsRole::Passive), limits, start, [2; 32]).unwrap();
         let mut declaration = config(DataReliability::MaxRetransmits(0), false);
         declaration.negotiated = true;
         let id = DataChannelId::from_value(0);
         let stream = StreamId(id.value());
         declaration.id = Some(id);
-        left.max_runtime_bytes = 0;
+        assert_eq!(left.max_runtime_bytes, 0);
         let lifetime = left.next_channel_lifetime;
         assert_eq!(
             left.install(now, declaration.clone()),
@@ -2752,7 +2816,12 @@ mod tests {
         );
         assert_eq!(left.next_channel_lifetime, lifetime);
         assert_eq!(left.test_runtime_bytes(), 0);
-        left.max_runtime_bytes = limits.max_data_runtime_bytes;
+        assert!(left.pending_installations.is_empty());
+        left = funded(limits.max_data_runtime_bytes).unwrap();
+        assert_eq!(
+            left.max_runtime_bytes,
+            limits.max_data_runtime_bytes - reserved
+        );
         let canceled = left.install(now, declaration.clone()).unwrap();
         assert_eq!(
             left.installation_state(canceled),
@@ -2793,6 +2862,11 @@ mod tests {
             panic!("managed channel did not activate")
         };
         assert!(opened_at >= start && opened_at <= now);
+        let dcep = config(DataReliability::Reliable, true);
+        assert_eq!(
+            left.open(now, dcep.clone()),
+            Err((WriteError::InvalidState, dcep))
+        );
         assert!(!left.supports_unordered_data(original, 1_058));
         assert!(!left.supports_unordered_data(original, limits.max_inbound_data_message_bytes + 1));
         assert!(!right.supports_unordered_data(original, 1_058));
@@ -2928,8 +3002,22 @@ mod tests {
         );
         assert!(right.supports_unordered_data(installation, LIMIT));
         let legal = Bytes::from(vec![1; LIMIT]);
-        left.send(now, stream, DataMessage::Binary(legal.clone()))
-            .unwrap();
+        let sibling = Bytes::from(vec![4; LIMIT]);
+        let mut tails = Vec::new();
+        for (id, bytes) in [(stream, &legal), (signal, &sibling)] {
+            left.send(now, id, DataMessage::Binary(bytes.clone()))
+                .unwrap();
+            right.handle_input(now, &left.poll_packet().expect("first fragment"));
+            tails.push(left.poll_packet().expect("last fragment"));
+            assert!(!left.has_packet());
+        }
+        assert_eq!(right.socket.get_metrics().unwrap().rx_messages_count, 0);
+        assert_eq!(right.queued_inbound_payload_bytes, 0);
+        for tail in tails {
+            right.handle_input(now, &tail);
+        }
+        assert_eq!(right.socket.get_metrics().unwrap().rx_messages_count, 2);
+        assert_eq!(right.queued_inbound_payload_bytes, 2 * LIMIT);
         drive(
             &mut left,
             &mut right,
@@ -2939,6 +3027,8 @@ mod tests {
             &mut right_events,
         );
         assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == stream && *bytes == legal)));
+        assert!(right_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes), .. }) if *channel == signal && *bytes == sibling)));
+        assert_eq!(right.queued_inbound_payload_bytes, 0);
         right_events.clear();
 
         left.send(
@@ -3463,7 +3553,7 @@ mod tests {
         assert_eq!(right.max_outbound_message_bytes, 2);
         assert_eq!(
             left.socket.options().max_receiver_window_buffer_size,
-            MAX_DCEP_MESSAGE_BYTES + SCTP_MTU
+            MAX_DCEP_MESSAGE_BYTES + MAX_DCEP_MESSAGE_BYTES.div_ceil(8)
         );
         let before = (
             left.next_channel_lifetime,

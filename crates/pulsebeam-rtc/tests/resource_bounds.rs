@@ -15,6 +15,7 @@ use support::{FixtureDataEvent, PeerFixture, rtp_write};
 #[test]
 fn byte_allowances_exceed_legacy_constants_but_preserve_native_buffer_widths() {
     let hard = ConnectionLimits {
+        allow_dcep: true,
         max_inbound_data_message_bytes: ConnectionLimits::HARD_MAX_INBOUND_DATA_MESSAGE_BYTES,
         max_buffered_data_bytes: ConnectionLimits::HARD_MAX_BUFFERED_DATA_BYTES,
         max_data_runtime_bytes: usize::MAX,

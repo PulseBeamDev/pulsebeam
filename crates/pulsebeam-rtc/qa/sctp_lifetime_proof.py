@@ -17,6 +17,7 @@ WITNESSES = tuple(f"sctp::tests::{name}" for name in (
     "data_channel_open_events_expose_assigned_identity_and_complete_configuration",
     "dcep_open_enforces_dtls_role_for_explicit_ids",
     "managed_installation_owns_funded_waiting_cancellation_and_reset_progress",
+    "bounded_fragment_reassembly_fences_only_the_installed_stream",
     "data_channel_reuse_waits_for_both_resets_and_discards_old_lifetime_events",
     "data_channel_negotiated_stream_preserves_empty_message_boundaries",
 ))

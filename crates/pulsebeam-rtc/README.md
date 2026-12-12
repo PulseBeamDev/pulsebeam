@@ -139,14 +139,14 @@ request or closes the exact installed lifetime. Stale cancellation cannot close 
 replacement; `Closed` still does not permit SID reuse. Terminal pending-request
 reclamation and its retained failure facts also progress in bounded polling turns.
 
-SDP `max-message-size` is directional: our answer advertises our receive ceiling,
-not the offer's value. That ceiling is the larger of the configured application
-message limit and the DCEP format maximum: a 12-byte OPEN header plus two
-independent `u16` byte-length fields, totaling 131,082 bytes.
-Application delivery still enforces its own configured limit. Complete inbound
-messages exceeding the advertised ceiling reset only their stream, even with an
-empty-message PPID. The native receive window includes this control allowance
-even when application limits are zero.
+SDP `max-message-size` advertises our receive ceiling, not the offer's value.
+With `ConnectionLimits::allow_dcep`, the ceiling covers the larger of the
+application limit and a DCEP OPEN (12 header bytes and two independently
+length-prefixed fields, up to 131,082 bytes total). Without DCEP, only
+negotiated channels are allowed and the ceiling is the application limit,
+or one byte for empty messages. The edge uses negotiated channels and
+advertises the packet limit. A completed oversized message resets its stream.
+
 The peer's advertised maximum independently bounds every outbound SCTP user
 message, including DCEP. An omitted peer attribute means 64 KiB; zero means no
 peer-imposed maximum, not unlimited local storage. A non-negotiated OPEN that
@@ -176,24 +176,26 @@ Explicit abort discards queued backing even after the association has stopped.
 Native socket/reassembly buffers and event/index storage are separate, not covered
 by this payload ledger. Channel admission has no additional count ceiling.
 
-The inbound-message and buffered-payload defaults remain 1 MiB and 8 MiB. Their
-former 16 MiB and 64 MiB validation ceilings are removed; the public `HARD_MAX_`
-constants retain those legacy values for source compatibility, not enforcement.
-Instead, one checked native-buffer rule derives the receive window as the larger
-of buffered bytes and the advertised receive ceiling plus one SCTP MTU, and the
-send buffer as buffered bytes plus the DCEP control allowance. Both resulting options must
-fit `u32`, because dcSCTP narrows them into advertised receive/TCB window fields.
-Overflow or unrepresentable options return `InvalidConfiguration` before native
-socket construction, not a silent clamp. The same rule supplies native receive,
-total-send and per-stream-send buffer options. These are wire-width bounds, not
-promises that allocating such large messages is practical; the configured
-per-message, retained-payload and native queue admissions still apply.
+The default inbound-message and buffered-payload limits are 1 MiB and 8 MiB.
+The native send buffer covers the outbound payload allowance plus DCEP when
+enabled. The native receive window covers the advertised message plus one
+eighth, with a 64 KiB floor. This lets a whole message fit before dcSCTP
+stops admitting fragments at its 90% watermark. Both windows must fit `u32`.
 
-`ConnectionLimits::max_data_runtime_bytes` separately funds local SCTP lifecycle-map
-key/value payloads, including records for empty sends. Its default is 64 MiB, with
-no fixed record or validation ceiling. Admission checks prospective record storage
-before copying caller payloads, sending to the socket or advancing the lifecycle
-identity. Insufficient storage returns `WouldBlock` with the caller's message
+`ConnectionLimits::max_data_runtime_bytes` defaults to 64 MiB. Before creating
+a socket, RTC reserves the receive window and one maximum DTLS plaintext
+packet of overshoot. Ready, incomplete and reset-deferred DATA share that
+window. Each payload byte can be a separate fragment, so the reservation
+includes a message record, sequence metadata and coalescing space per byte,
+plus ordered and unordered stream indexes. A stalled stream can exhaust its
+own association's window. This reservation lasts until socket destruction.
+It is independent of the application queue, which charges the actual payload
+capacity once a completed message leaves the socket.
+
+Remaining credit funds local SCTP lifecycle-map records, including empty sends,
+until native lifecycle completion or map cleanup. Admission checks record
+storage before copying caller payloads, sending to the socket or advancing
+the lifecycle identity. Insufficient storage returns `WouldBlock` with the caller's message
 unchanged. Native lifecycle completion or map cleanup releases the record charge;
 channel closure alone does not. This replaces the local 4,096-message ceiling.
 The same allowance prepays one reset-map key/value and ready-set member per
@@ -225,10 +227,9 @@ for empty messages. Prospective growth uses the same fallible, staged buffer
 reservation as ingress: allocation failure or insufficient credit leaves the
 old buffer unchanged. Capacity is reused while notifications remain possible,
 and released when both queued events and future promises are empty, or on abort.
-This replaces SCTP's derived event-count ceiling without changing its per-call
-work quantum. The allowance excludes tree/allocator/Arc headers and native
-socket/reassembly storage; it is not an RSS bound. Local and remote channel
-admission use this funded storage without a separate count ceiling.
+The allowance excludes tree, allocator and Arc headers and private socket
+implementation overhead. It is not an RSS bound. Local and remote channel
+admission use the same credit without a separate count ceiling.
 
 `ConnectionLimits::max_transport_output_bytes` independently funds the SCTP
 plaintext outgoing stage as well as the protected transport queue. These are
