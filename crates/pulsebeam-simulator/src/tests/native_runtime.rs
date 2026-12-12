@@ -398,20 +398,11 @@ struct LatestData {
 }
 
 impl LatestData {
-    fn capture_clock() -> core_ffi::CaptureClock {
-        core_ffi::CaptureClock {
-            id: pulsebeam_proto::state::codec::NATIVE_CAPTURE_CLOCK_ID.into(),
-            epoch: 1,
-        }
-    }
-
     fn new(agent: &Agent, room: &RoomId, remote: &str) -> anyhow::Result<Self> {
         Ok(Self {
             sender: agent.data("latest-state".into())?.publish(Some(
                 core_ffi::DataPublishOptions {
                     delivery: Some(core_ffi::DataDelivery::Latest),
-                    capture_clock: Some(Self::capture_clock()),
-                    record_dd: None,
                 },
             ))?,
             receiver: agent
@@ -442,15 +433,6 @@ impl LatestData {
             .ok_or_else(|| anyhow::anyhow!("native sensor timestamp overflow"))?;
         let mut payload = vec![marker];
         payload.extend_from_slice(&nanos.to_be_bytes());
-        let clock = Self::capture_clock();
-        let send_options = core_ffi::DataSendOptions {
-            captured_at: Some(core_ffi::CaptureTimestamp {
-                clock: clock.clone(),
-                nanos,
-                uncertainty_ns: Some(1_000),
-            }),
-            fragment_descriptors: None,
-        };
         let ready = async {
             loop {
                 let update = self.receiver.next().await?;
@@ -459,7 +441,6 @@ impl LatestData {
                         participant_id,
                         publication_id,
                         data,
-                        captured_at,
                         ..
                     }) => {
                         anyhow::ensure!(participant_id == remote);
@@ -468,13 +449,9 @@ impl LatestData {
                         {
                             let witness = i64::from_be_bytes(witness.try_into()?);
                             anyhow::ensure!(
-                                captured_at
-                                    == Some(core_ffi::CaptureTimestamp {
-                                        clock: clock.clone(),
-                                        nanos: witness,
-                                        uncertainty_ns: Some(1_000),
-                                    }),
-                                "Native DATA capture metadata {captured_at:?} disagrees with sensor witness {witness} ns"
+                                witness % 1_000 == 0
+                                    && witness / 1_000 <= super::common::native::now_us()?,
+                                "application sensor timestamp {witness} ns is not a past native sample"
                             );
                             barrier.wait().await;
                             return Ok(publication_id);
@@ -493,7 +470,7 @@ impl LatestData {
             loop {
                 tokio::select! {
                     result = &mut ready => break result,
-                    _ = tick.tick() => self.sender.send(payload.clone(), Some(send_options.clone())).await?,
+                    _ = tick.tick() => self.sender.send(payload.clone()).await?,
                 }
             }
         })
@@ -538,7 +515,6 @@ impl OwnedData {
                 .data("owned-bytes".into())?
                 .publish(Some(core_ffi::DataPublishOptions {
                     delivery: Some(core_ffi::DataDelivery::Unreliable),
-                    ..Default::default()
                 }))?;
         Self::with_sender(agent, room, remote, sender)
     }
@@ -614,10 +590,10 @@ impl OwnedData {
             loop {
                 tokio::select! {
                     result = &mut ready => { result?; break; },
-                    _ = tick.tick() => self.sender.send(setup.clone(), None).await?,
+                    _ = tick.tick() => self.sender.send(setup.clone()).await?,
                 }
             }
-            self.sender.send(payload.clone(), None).await?;
+            self.sender.send(payload.clone()).await?;
             let room = self.message(&self.room, &payload).await?;
             let participant = self.message(&self.participant, &payload).await?;
             anyhow::ensure!(room == participant, "independent data cursors diverged");
@@ -956,7 +932,6 @@ async fn prove_joined_recovery(
         .data("feed".into())?
         .publish(Some(core_ffi::DataPublishOptions {
             delivery: Some(core_ffi::DataDelivery::Latest),
-            ..Default::default()
         }))?;
     agent.join(room.into())?;
     let first = wait_connected_when(&agent, None, |_| true)
@@ -1003,7 +978,7 @@ async fn prove_joined_recovery(
                 let mut ticks = tokio::time::interval(Duration::from_millis(25));
                 loop {
                     tokio::select! {
-                        _ = ticks.tick() => publisher.send(Vec::from(expected), None).await?,
+                        _ = ticks.tick() => publisher.send(Vec::from(expected)).await?,
                         update = feed.next() => {
                             use pulsebeam_agent_core::DataEvent;
                             match update? {
@@ -1695,7 +1670,6 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
         .data("events".into())?
         .publish(Some(core_ffi::DataPublishOptions {
             delivery: Some(core_ffi::DataDelivery::Latest),
-            ..Default::default()
         }))?;
     publisher.join("stage".into())?;
     let sender_updates = sender.updates()?;
@@ -1724,12 +1698,11 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
     for value in [b"original", b"replaced"] {
         let source = replacement_topic.publish(Some(core_ffi::DataPublishOptions {
             delivery: Some(core_ffi::DataDelivery::Unreliable),
-            ..Default::default()
         }))?;
         let id = await_source(true)
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing installed publication ID"))?;
-        source.send(value.to_vec(), None).await?;
+        source.send(value.to_vec()).await?;
         let mut update =
             tokio::time::timeout(Duration::from_secs(3), replacement_receiver.next()).await??;
         if let Some(previous) = &first_source {
@@ -1852,7 +1825,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
             let mut interval = tokio::time::interval(Duration::from_millis(25));
             loop {
                 tokio::select! {
-                    _ = interval.tick() => sender.send(payload.to_vec(), None).await?,
+                    _ = interval.tick() => sender.send(payload.to_vec()).await?,
                     update = receiver.next() => match update? {
                         Some(pulsebeam_agent_core::DataEvent::Message {
                             participant_id, publication_id, data, ..

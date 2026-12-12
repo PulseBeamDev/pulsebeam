@@ -5,7 +5,6 @@ import {
   DataDelivery,
   DataEvent,
   DataPublishOptions,
-  DataSendOptions,
   ErrorCode,
   LogLevel,
   PipeStatus,
@@ -328,16 +327,7 @@ export async function receiveGenerated(config: {
           "closed generated data subscription did not end pending read",
         );
       try {
-        await publicationData.send(
-          new Uint8Array([0, 255]),
-          DataSendOptions.create({
-            capturedAt: {
-              clock: { id: "pending-data", epoch: 1n },
-              nanos: -(1n << 63n),
-              uncertaintyNs: 0,
-            },
-          }),
-        );
+        await publicationData.send(new Uint8Array([0, 255]));
         throw new Error("closed generated data publication accepted bytes");
       } catch (error) {
         if (
@@ -566,8 +556,7 @@ export async function receiveGenerated(config: {
           "generated exact subscription did not receive a complete message",
         );
       }
-      const { data, participantId, publicationId, sequence, capturedAt } =
-        event.inner;
+      const { data, participantId, publicationId, sequence } = event.inner;
       if (
         data.length !== 11 ||
         data[0] !== 0 ||
@@ -581,20 +570,13 @@ export async function receiveGenerated(config: {
           "generated data lost its payload or source attribution",
         );
       }
-      const sourceSequence = new DataView(
+      const timestamp = new DataView(
         data.buffer,
         data.byteOffset,
         data.byteLength,
-      ).getBigUint64(3, true);
-      if (
-        capturedAt?.clock.id !== "frame-events" ||
-        capturedAt.clock.epoch !== 1n ||
-        capturedAt.nanos !== -9007199254740993n + sourceSequence ||
-        capturedAt.uncertaintyNs !== 0
-      ) {
-        throw new Error(
-          "generated data lost capture timestamp precision or clock attribution",
-        );
+      ).getBigInt64(3, true);
+      if (timestamp !== -9007199254740993n + sequence) {
+        throw new Error("generated message lost the application timestamp");
       }
     } finally {
       await stream.close();

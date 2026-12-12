@@ -13,26 +13,11 @@ async def witness():
     core = importlib.import_module("contract.pulsebeam_agent_core")
     native = importlib.import_module("contract.pulsebeam_agent_native")
     assert core.DataPublishOptions().delivery is None
-    assert core.DataPublishOptions().capture_clock is None
-    assert core.DataPublishOptions().record_dd is None
-    assert core.DataPublishOptions(record_dd=True).record_dd is True
+    assert list(inspect.signature(core.DataPublishOptions).parameters) == ["delivery"]
     assert not hasattr(core, "DataSubscribeOptions")
     for delivery in (core.DataDelivery.UNRELIABLE, core.DataDelivery.LATEST):
         assert core.DataPublishOptions(delivery=delivery).delivery is delivery
-    assert core.DataSendOptions().captured_at is None
-    assert core.DataSendOptions().fragment_descriptors is None
-    assert list(inspect.signature(core.DataSendOptions).parameters) == [
-        "captured_at", "fragment_descriptors",
-    ]
-    descriptor = core.DataFragmentDescriptor(fragment_index=1, bytes=b"\xc0\x00\x01")
-    assert core.DataSendOptions(fragment_descriptors=[descriptor]).fragment_descriptors == [descriptor]
-    capture = core.CaptureTimestamp(
-        clock=core.CaptureClock(id="camera", epoch=(1 << 64) - 1),
-        nanos=-(1 << 63),
-    )
-    assert capture.uncertainty_ns is None
-    assert capture.clock.epoch == (1 << 64) - 1 and capture.nanos == -(1 << 63)
-    assert core.DataSendOptions(captured_at=capture).captured_at == capture
+    assert not hasattr(core, "DataSendOptions")
     for endpoint, token, maximum_attempts in (
         ("relative", "secret-token", 2),
         ("http://pulsebeam.test", "", 2),

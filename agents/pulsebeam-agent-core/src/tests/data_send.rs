@@ -51,14 +51,14 @@ fn only_current_owned_send_timeout_is_projected() {
     ));
     let mut pending = Vec::new();
     for _ in 0..2 {
-        let receipt = agent.begin_owned_data_send(owner, 1, None).unwrap();
-        let (result, changed) = agent.send_owned_data_at(receipt, vec![255], None, Duration::ZERO);
+        let receipt = agent.begin_owned_data_send(owner, 1).unwrap();
+        let (result, changed) = agent.send_owned_data_at(receipt, vec![255], Duration::ZERO);
         assert!(!changed);
         pending.push((receipt, result.unwrap(), deadline(&mut agent)));
     }
     assert!(
         agent
-            .begin_owned_data_send(owner, MAX_TOPIC_PAYLOAD_BYTES + 1, None)
+            .begin_owned_data_send(owner, MAX_TOPIC_PAYLOAD_BYTES + 1)
             .is_err()
     );
     let (_, first, timer) = pending[0];
@@ -116,14 +116,14 @@ fn older_success_cannot_clear_a_newer_owned_queue_failure() {
     let (mut agent, generation, _, _) =
         native_connection::connected_publisher(DataDelivery::Latest);
     let owner = claim(&mut agent, DataDelivery::Latest);
-    let old = agent.begin_owned_data_send(owner, 1, None).unwrap();
-    let newer = agent.begin_owned_data_send(owner, 1, None).unwrap();
+    let old = agent.begin_owned_data_send(owner, 1).unwrap();
+    let newer = agent.begin_owned_data_send(owner, 1).unwrap();
     let full = agent.owned_data_mailbox_full(newer);
     assert_eq!(
         agent.data_publication_state(owner).unwrap().send_error,
         Some(full.clone())
     );
-    let (sent, changed) = agent.send_owned_data_at(old, vec![1], None, Duration::ZERO);
+    let (sent, changed) = agent.send_owned_data_at(old, vec![1], Duration::ZERO);
     assert_eq!(finished(&mut agent), [(sent.unwrap(), None)]);
     assert!(!changed);
     let (operation, channel, _) = next_data_record(&mut agent);
@@ -132,7 +132,7 @@ fn older_success_cannot_clear_a_newer_owned_queue_failure() {
     assert_eq!(state.send_error, Some(full));
     let observer = crate::observer::DataPublicationStateObserver::new(state);
 
-    let retry = agent.begin_owned_data_send(owner, 1, None).unwrap();
+    let retry = agent.begin_owned_data_send(owner, 1).unwrap();
     assert!(
         agent
             .data_publication_state(owner)
@@ -140,7 +140,7 @@ fn older_success_cannot_clear_a_newer_owned_queue_failure() {
             .send_error
             .is_some()
     );
-    let (sent, changed) = agent.send_owned_data_at(retry, vec![2], None, Duration::ZERO);
+    let (sent, changed) = agent.send_owned_data_at(retry, vec![2], Duration::ZERO);
     sent.unwrap();
     assert!(changed);
     let (operation, channel, _) = next_data_record(&mut agent);
@@ -151,8 +151,8 @@ fn older_success_cannot_clear_a_newer_owned_queue_failure() {
         .notify();
     let clean = observer.state();
     assert_eq!(clean.send_error, None);
-    let another = agent.begin_owned_data_send(owner, 1, None).unwrap();
-    let (sent, changed) = agent.send_owned_data_at(another, vec![3], None, Duration::ZERO);
+    let another = agent.begin_owned_data_send(owner, 1).unwrap();
+    let (sent, changed) = agent.send_owned_data_at(another, vec![3], Duration::ZERO);
     sent.unwrap();
     assert!(!changed);
     observer

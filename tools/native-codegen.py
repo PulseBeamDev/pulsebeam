@@ -58,22 +58,18 @@ def main():
         native: (
             "`publish`(`options`: DataPublishOptions? = null)",
             "`subscribe`(): DataSubscription",
-            "`send`(`data`: kotlin.ByteArray, `options`: DataSendOptions? = null)",
+            "`send`(`data`: kotlin.ByteArray)",
         ),
         core: (
-            "`capturedAt`: CaptureTimestamp? = null",
-            "`fragmentDescriptors`: List<DataFragmentDescriptor>? = null",
-            "`nanos`: kotlin.Long",
-            "`uncertaintyNs`: kotlin.UInt? = null",
+            "`delivery`: DataDelivery? = null",
         ),
         output / "PulseBeamAgent.swift": (
             "publish(options: DataPublishOptions? = nil)",
             "subscribe() throws -> DataSubscription",
-            "send(data: Data, options: DataSendOptions? = nil)",
+            "send(data: Data)",
         ),
         output / "pulsebeam_agent_core.swift": (
-            "init(capturedAt: CaptureTimestamp? = nil, fragmentDescriptors: [DataFragmentDescriptor]? = nil)",
-            "init(clock: CaptureClock, nanos: Int64, uncertaintyNs: UInt32? = nil)",
+            "delivery: DataDelivery? = nil)",
         ),
     }
     for source, expected in signatures.items():

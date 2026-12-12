@@ -662,16 +662,9 @@ impl Agent {
         &mut self,
         owner: u64,
         bytes: usize,
-        options: Option<&crate::ffi::DataSendOptions>,
     ) -> Result<DataSendReceipt, AgentError> {
-        let options = if self.transport == Transport::Quic {
-            options
-        } else {
-            native::rtp::reject_metadata(options.is_some_and(native::rtp::has_metadata))?;
-            None
-        };
         let owner = crate::TrackOwner(owner);
-        let ticket = self.resources.begin_data_send(owner, bytes, options)?;
+        let ticket = self.resources.begin_data_send(owner, bytes)?;
         Ok(DataSendReceipt {
             owner,
             join_revision: self.snapshot.join_revision,
@@ -693,7 +686,6 @@ impl Agent {
         &mut self,
         receipt: DataSendReceipt,
         payload: Vec<u8>,
-        options: Option<crate::ffi::DataSendOptions>,
         now: Duration,
     ) -> (Result<OperationId, AgentError>, bool) {
         if receipt.join_revision != self.snapshot.join_revision {
@@ -707,7 +699,7 @@ impl Agent {
             track_id: track_id.into(),
             delivery,
         };
-        let result = self.send_data_inner(spec, payload, options, now, Some(receipt));
+        let result = self.send_data_inner(spec, payload, None, now, Some(receipt));
         let changed = match &result {
             Ok(_) if !pending => self.settle_owned_data_send(receipt, None),
             Err(

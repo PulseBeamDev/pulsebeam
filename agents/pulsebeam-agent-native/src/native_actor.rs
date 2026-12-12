@@ -366,7 +366,6 @@ enum Command {
     SendOwnedData {
         receipt: agent_core::DataSendReceipt,
         data: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
         response: oneshot::Sender<Result<(), Error>>,
     },
     #[cfg(test)]
@@ -1330,12 +1329,11 @@ where
             Command::SendOwnedData {
                 receipt,
                 data,
-                options,
                 response,
             } => {
                 match self
                     .core
-                    .send_owned_data(receipt, data, options, self.clock_origin.elapsed())
+                    .send_owned_data(receipt, data, self.clock_origin.elapsed())
                 {
                     Ok(send) => {
                         self.data_sends.insert(send, response);

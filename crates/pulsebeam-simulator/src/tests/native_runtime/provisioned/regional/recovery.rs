@@ -302,7 +302,7 @@ async fn receive_fresh(
         let mut ticks = tokio::time::interval(Duration::from_millis(75));
         loop {
             ticks.tick().await;
-            source.send(CONTENT.to_vec(), None).await?;
+            source.send(CONTENT.to_vec()).await?;
         }
     };
     let receive = async {
@@ -414,9 +414,7 @@ async fn assert_cutoff(
                 binding.source_track_id.is_none(),
                 "routed subscription has a source after cutoff: {binding:?}"
             );
-            source
-                .send(b"live-source-during-cutoff".to_vec(), None)
-                .await?;
+            source.send(b"live-source-during-cutoff".to_vec()).await?;
             sleep(Duration::from_millis(100)).await;
         }
         anyhow::Ok(())

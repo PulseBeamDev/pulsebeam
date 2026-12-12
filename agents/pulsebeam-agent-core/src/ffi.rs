@@ -147,30 +147,12 @@ pub struct DataPublishOptions {
     /// Omission selects Reliable.
     #[uniffi(default = None)]
     pub delivery: Option<DataDelivery>,
-    #[uniffi(default = None)]
-    pub capture_clock: Option<CaptureClock>,
-    /// Allow fragment dependency descriptors on negotiated native QUIC bindings.
-    #[uniffi(default = None)]
-    pub record_dd: Option<bool>,
 }
 
-impl DataPublishOptions {
-    pub fn delivery_mode(&self) -> pulsebeam_proto::data_endpoint::Delivery {
-        use pulsebeam_proto::data_endpoint::Delivery;
-        match self.delivery.unwrap_or_default() {
-            DataDelivery::Reliable => Delivery::Reliable,
-            DataDelivery::Unreliable => Delivery::Unreliable,
-            DataDelivery::Latest => Delivery::Latest,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DataSendOptions {
-    #[uniffi(default = None)]
     pub captured_at: Option<CaptureTimestamp>,
     /// Optional descriptors in strictly increasing DATA_V1 fragment index order.
-    #[uniffi(default = None)]
     pub fragment_descriptors: Option<Vec<crate::data_v1::DataFragmentDescriptor>>,
 }
 
@@ -1404,17 +1386,6 @@ mod tests {
     use core::fmt::Debug;
 
     use super::*;
-
-    #[test]
-    fn data_publish_options_resolve_to_the_negotiated_delivery_modes() {
-        use pulsebeam_proto::data_endpoint::Delivery;
-        let mut options = DataPublishOptions::default();
-        assert_eq!(options.delivery_mode(), Delivery::Reliable);
-        options.delivery = Some(DataDelivery::Unreliable);
-        assert_eq!(options.delivery_mode(), Delivery::Unreliable);
-        options.delivery = Some(DataDelivery::Latest);
-        assert_eq!(options.delivery_mode(), Delivery::Latest);
-    }
 
     fn config() -> AgentConfig {
         AgentConfig {

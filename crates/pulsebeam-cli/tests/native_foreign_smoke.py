@@ -465,8 +465,7 @@ async def publish_live(endpoint, token, room, package):
     microphone = await agent.create_audio_input()
     audio = agent.audio("microphone").publish()
     _audio_pipe = microphone.pipe_to(audio)
-    capture_clock = core.CaptureClock(id="frame-events", epoch=1)
-    data = agent.data("frame-events").publish(core.DataPublishOptions(capture_clock=capture_clock))
+    data = agent.data("frame-events").publish()
     agent.join(room)
 
     async def installed_data():
@@ -505,12 +504,8 @@ async def publish_live(endpoint, token, room, package):
                 data=bytes([180]) * (160 * 96) + bytes([90]) * (80 * 48)
                 + bytes([180]) * (80 * 48), rotation_degrees=0,
             )))
-            options = core.DataSendOptions(captured_at=core.CaptureTimestamp(
-                clock=capture_clock,
-                nanos=-9_007_199_254_740_993 + sequence,
-                uncertainty_ns=0,
-            ))
-            await data.send(bytes([0, 255, 128]) + sequence.to_bytes(8, "little"), options)
+            timestamp = -9_007_199_254_740_993 + sequence
+            await data.send(bytes([0, 255, 128]) + timestamp.to_bytes(8, "little", signed=True))
             sequence += 1
             # Live source cadence, not a retry of an accepted frame or payload.
             await asyncio.sleep(1 / 30)

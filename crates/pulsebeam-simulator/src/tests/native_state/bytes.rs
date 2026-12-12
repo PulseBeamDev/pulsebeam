@@ -78,7 +78,6 @@ async fn publisher(
                 anyhow::ensure!(publication.is_none());
                 let owner = topic.publish(Some(ffi::DataPublishOptions {
                     delivery: Some(ffi::DataDelivery::Unreliable),
-                    ..Default::default()
                 }))?;
                 let updates = owner.updates()?;
                 loop {
@@ -100,7 +99,7 @@ async fn publisher(
                 publication
                     .as_ref()
                     .context("no current publication")?
-                    .send(value, None)
+                    .send(value)
                     .await?;
             }
             Step::ProbeAfterBurst => {
@@ -109,7 +108,7 @@ async fn publisher(
                     let mut retry = tokio::time::interval(Duration::from_millis(10));
                     loop {
                         retry.tick().await;
-                        match owner.send(vec![47], None).await {
+                        match owner.send(vec![47]).await {
                             Ok(()) => return Ok(()),
                             Err(native::NativeError::Operation { info })
                                 if info.code == ffi::ErrorCode::CapacityExceeded => {}
@@ -123,9 +122,7 @@ async fn publisher(
             Step::Retire => {
                 let owner = publication.take().context("no publication to retire")?;
                 owner.close().await?;
-                anyhow::ensure!(
-                    owner.state().closed && owner.send(vec![0xff], None).await.is_err()
-                );
+                anyhow::ensure!(owner.state().closed && owner.send(vec![0xff]).await.is_err());
             }
         }
         anyhow::ensure!(agent.snapshot().generation == generation);

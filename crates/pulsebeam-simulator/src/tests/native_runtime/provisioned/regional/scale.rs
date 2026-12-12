@@ -96,7 +96,7 @@ async fn exercise(
             })
     };
     let delivery = async |stamp: Vec<u8>| {
-        source.send(stamp.clone(), None).await?;
+        source.send(stamp.clone()).await?;
         let actual = tokio::time::timeout(WAIT, expect(&feed, &stamp))
             .await
             .context("established viewer lost delivery during room churn")??;

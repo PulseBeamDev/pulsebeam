@@ -10,7 +10,6 @@ import {
   WatchStatus,
   type AgentConfig,
   type AudioSubscriptionOptions,
-  type DataSendOptions,
   type VideoCollectionEntry,
   type VideoObservation,
   type VideoSubscriptionOptions,
@@ -92,8 +91,9 @@ if (setEvent && DataEvent.SourceFailed.instanceOf(setEvent)) {
 }
 await dataSet.close();
 const data = agent.data("data").publish({ delivery: DataDelivery.Reliable });
-const sends: DataSendOptions = {};
-await data.send(Uint8Array.of(0, 255), sends);
+await data.send(Uint8Array.of(0, 255));
+// @ts-expect-error Message framing accepts application bytes only.
+await data.send(Uint8Array.of(1), { capturedAt: 1 });
 const messages = remote.data("data").subscribe();
 const event = await messages.next();
 if (event && DataEvent.Message.instanceOf(event)) {

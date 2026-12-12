@@ -1410,7 +1410,6 @@ async fn publish_feed_in(publisher: &Agent, room: &str) -> anyhow::Result<Arc<Da
         .data("feed".into())?
         .publish(Some(core_ffi::DataPublishOptions {
             delivery: Some(core_ffi::DataDelivery::Latest),
-            ..Default::default()
         }))?;
     publisher.join(room.into())?;
     wait_connected(publisher, None).await?;
@@ -1482,7 +1481,7 @@ async fn prove_weighted(
         for sequence in 0u8.. {
             let payload = [b'h', sequence];
             let before = counters();
-            source.send(payload.to_vec(), None).await?;
+            source.send(payload.to_vec()).await?;
             let (_, data) = tokio::time::timeout(Duration::from_millis(250), receiver_a.next())
                 .await
                 .context("viewer lost media during the same-source handoff")??;
@@ -1672,7 +1671,7 @@ async fn warm(
         loop {
             tokio::select! {
                 result = &mut delivered => return result,
-                _ = ticks.tick() => { source.send(payload.to_vec(), None).await?; }
+                _ = ticks.tick() => { source.send(payload.to_vec()).await?; }
             }
         }
     })
@@ -1696,7 +1695,7 @@ async fn probe<const N: usize>(
     expected: [u64; N],
 ) -> anyhow::Result<()> {
     let before = counters();
-    source.send(payload.to_vec(), None).await?;
+    source.send(payload.to_vec()).await?;
     for feed in feeds {
         tokio::time::timeout(Duration::from_secs(2), expect(feed, payload))
             .await

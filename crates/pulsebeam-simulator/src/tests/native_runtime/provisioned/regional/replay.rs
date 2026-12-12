@@ -182,7 +182,7 @@ async fn observe_program(
     let (from, to) = (ips[program.cut.from], ips[program.cut.to]);
     let traffic = || pulsebeam::sim_metrics::wan_live_data(from, to).0;
     let before = traffic();
-    source.send(BEFORE.to_vec(), None).await?;
+    source.send(BEFORE.to_vec()).await?;
     let first = timeout(DEADLINE, async {
         loop {
             let output = next_message(&feed).await?;
@@ -215,7 +215,7 @@ async fn observe_program(
 
     pulsebeam_sim_net::set_path(from, to, pulsebeam_sim_net::Path::Partitioned)?;
     let before_cut_probe = traffic();
-    source.send(CUT.to_vec(), None).await?;
+    source.send(CUT.to_vec()).await?;
     if let Ok(output) = timeout(
         Duration::from_millis(program.observe_cut_ms),
         next_message(&feed),
@@ -239,7 +239,7 @@ async fn observe_program(
         loop {
             tokio::select! {
                 result = &mut receive => return result,
-                _ = ticks.tick() => source.send(REPAIRED.to_vec(), None).await?,
+                _ = ticks.tick() => source.send(REPAIRED.to_vec()).await?,
             }
         }
     })

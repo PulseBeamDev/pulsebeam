@@ -801,7 +801,6 @@ impl TrackResources {
         &mut self,
         owner: TrackOwner,
         bytes: usize,
-        options: Option<&crate::ffi::DataSendOptions>,
     ) -> Result<u64, crate::AgentError> {
         use crate::ffi::{ErrorCode, ErrorInfo};
         let publication = self
@@ -815,22 +814,6 @@ impl TrackResources {
                 maximum: crate::MAX_TOPIC_PAYLOAD_BYTES,
             }
             .into());
-        }
-        if let Some(options) = options {
-            let clock = publication.capture_clock.as_ref().map(|clock| {
-                pulsebeam_proto::data_record::Clock {
-                    id: &clock.id,
-                    epoch: clock.epoch,
-                }
-            });
-            crate::data_v1::validate_unit(bytes, options, clock, publication.record_dd).map_err(
-                |_| {
-                    crate::AgentError::OperationFailed(ErrorInfo::new(
-                        ErrorCode::InvalidArgument,
-                        "Invalid data send options",
-                    ))
-                },
-            )?;
         }
         publication.latest_send = publication.latest_send.checked_add(1).ok_or_else(|| {
             crate::AgentError::OperationFailed(ErrorInfo::new(

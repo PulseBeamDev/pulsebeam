@@ -1897,7 +1897,6 @@ async fn prove_payload(
         .data(TRACK.into())?
         .publish(Some(core_ffi::DataPublishOptions {
             delivery: Some(mode),
-            ..Default::default()
         }))?;
     origin.join(ROOM.into())?;
     wait_connected_when(&origin, None, |_| true).await?;
@@ -1919,7 +1918,7 @@ async fn prove_payload(
             let mut send = tokio::time::interval(Duration::from_millis(50));
             loop {
                 tokio::select! {
-                    _ = send.tick() => match publication.send(expected.to_vec(), None).await {
+                    _ = send.tick() => match publication.send(expected.to_vec()).await {
                         Ok(()) => {},
                         Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
                             if forbidden.is_some() && info.code == core_ffi::ErrorCode::CapacityExceeded => {},
@@ -2042,7 +2041,7 @@ async fn prove_payload(
         .await
         .map_err(|_| anyhow::anyhow!("Ordered WAN senders never became ready: {pub_id}"))?;
         let before = pulsebeam::sim_metrics::wan_live_data(live_sender, viewer_ip).0;
-        publication.send(initial_payload.to_vec(), None).await?;
+        publication.send(initial_payload.to_vec()).await?;
         let received = tokio::time::timeout(Duration::from_secs(3), feed.next())
             .await
             .context("first Ordered record did not assemble over WAN")??;
@@ -2071,7 +2070,7 @@ async fn prove_payload(
         let identity = (TRACK, PUBLISHER, pub_id.as_str());
         // Anchor the second probe position to a single packet, independent of arrival order.
         let live_before_anchor = sim_metrics::wan_live_data(live_sender, viewer_ip).0;
-        publication.send(ANCHOR.to_vec(), None).await?;
+        publication.send(ANCHOR.to_vec()).await?;
         await_ordered_wan_record(&feed, identity, ANCHOR).await?;
         let (live_after_anchor, anchor, _) = sim_metrics::wan_live_data(live_sender, viewer_ip);
         anyhow::ensure!(
@@ -2089,11 +2088,11 @@ async fn prove_payload(
             }
         }
         let outcome = async {
-            publication.send(probe.clone(), None).await?;
+            publication.send(probe.clone()).await?;
             // Offer later sequence evidence without waiting for assembly of the damaged record.
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    match publication.send(LATER.to_vec(), None).await {
+                    match publication.send(LATER.to_vec()).await {
                         Ok(()) => return anyhow::Ok(()),
                         Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
                             if info.code == core_ffi::ErrorCode::CapacityExceeded =>
@@ -2195,7 +2194,7 @@ async fn prove_payload(
         let before = branch_receipts();
         let upstream_before = upstream_receipts();
         const PROBE: &[u8] = b"one publisher unit over both relay paths";
-        publication.send(PROBE.to_vec(), None).await?;
+        publication.send(PROBE.to_vec()).await?;
         let mut delivered = 0;
         if let Ok(result) = tokio::time::timeout(Duration::from_millis(300), async {
             loop {
@@ -2401,7 +2400,7 @@ async fn prove_reliable_subscription_boundary(
 
     let sent_at = tokio::time::Instant::now();
     let before_join = b"record delivered before late branch";
-    publication.send(before_join.to_vec(), None).await?;
+    publication.send(before_join.to_vec()).await?;
     let old_unit =
         await_ordered_wan_record(original, (track, publisher, source), before_join).await?;
     let late_feed = subscribe_reliable(late, room, track, publisher)?;
@@ -2423,7 +2422,7 @@ async fn prove_reliable_subscription_boundary(
         )
     })??;
     let after_join = b"fresh record reaches late branch";
-    publication.send(after_join.to_vec(), None).await?;
+    publication.send(after_join.to_vec()).await?;
     let new_unit =
         await_ordered_wan_record(&late_feed, (track, publisher, source), after_join).await?;
     anyhow::ensure!(
@@ -2724,7 +2723,7 @@ async fn prove_local_ordered_cutoff(
     let events = origin.events();
     let ready = routing_counter("fabric_shard_data_ready");
     arm_shard_data_trace(ShardDataFault::BindingCutoff);
-    publication.send(payload.to_vec(), None).await?;
+    publication.send(payload.to_vec()).await?;
     let (incarnation, retired_unit) = await_ordered_admission(&events, track).await?;
     tokio::time::timeout(Duration::from_secs(1), async {
         while !shard_data_cutoff_held() {
@@ -2833,7 +2832,7 @@ async fn prove_local_ordered_late_join(
     let events = origin.events();
     let ready = routing_counter("fabric_shard_data_ready");
     arm_shard_data_trace(ShardDataFault::LateJoin);
-    publication.send(payload.to_vec(), None).await?;
+    publication.send(payload.to_vec()).await?;
     let (_, old_unit) = await_ordered_admission(&events, track).await?;
     tokio::time::timeout(Duration::from_secs(1), async {
         while !shard_data_cutoff_held() {
@@ -2860,7 +2859,7 @@ async fn prove_local_ordered_late_join(
 
     release_shard_data_cutoff();
     let fresh: Vec<_> = payload.iter().map(|byte| byte ^ 0x10).collect();
-    publication.send(fresh.clone(), None).await?;
+    publication.send(fresh.clone()).await?;
     let ([(older, old_payload), (newer, new_payload)], (late_unit, late_payload)) =
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::try_join!(
@@ -2933,7 +2932,7 @@ async fn prove_reliable_sdk_unit(
     let mut assembled = None;
     let mut source_admitted = None;
     tokio::time::timeout(Duration::from_secs(5), async {
-        publication.send(expected.to_vec(), None).await?;
+        publication.send(expected.to_vec()).await?;
         let receive = async {
             let Some(DataEvent::Message { participant_id, publication_id, sequence, data, .. }) = feed.next().await? else {
                 anyhow::bail!("Reliable DATA did not reach complete assembly");

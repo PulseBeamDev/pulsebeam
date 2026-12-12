@@ -30,27 +30,17 @@ pub struct LocalDataTrack {
 }
 
 impl LocalDataTrack {
-    pub(crate) fn publish_with_options(
+    pub(crate) fn publish_with_delivery(
         &self,
         delivery: DataDelivery,
-        capture_clock: Option<agent_core::ffi::CaptureClock>,
-        record_dd: bool,
     ) -> Result<DataPublication, Error> {
         Self {
             address: self.address.with_delivery(delivery),
         }
-        .publish_configured(capture_clock, record_dd)
+        .publish()
     }
 
     pub fn publish(&self) -> Result<DataPublication, Error> {
-        self.publish_configured(None, false)
-    }
-
-    fn publish_configured(
-        &self,
-        capture_clock: Option<agent_core::ffi::CaptureClock>,
-        record_dd: bool,
-    ) -> Result<DataPublication, Error> {
         if self.address.closed.is_closed() || self.address.finished.is_closed() {
             return Err(Error::Closed);
         }
@@ -59,8 +49,8 @@ impl LocalDataTrack {
                 .core
                 .resource(ResourceCommand::DeclareDataPublication {
                     spec: self.address.spec.clone(),
-                    capture_clock,
-                    record_dd,
+                    capture_clock: None,
+                    record_dd: false,
                 })?
         else {
             return Err(Error::Rtc("Core did not reserve a data publication".into()));
@@ -124,25 +114,17 @@ impl DataPublication {
     }
 
     pub async fn send(&self, data: Vec<u8>) -> Result<(), Error> {
-        self.send_at(data, None).await
-    }
-
-    pub(crate) async fn send_at(
-        &self,
-        data: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
-    ) -> Result<(), Error> {
         if self.inner.closed.is_closed()
             || self.inner.address.closed.is_closed()
             || self.inner.address.finished.is_closed()
         {
             return Err(Error::Closed);
         }
-        let receipt = self.inner.address.core.begin_owned_data_send(
-            self.inner.owner,
-            data.len(),
-            options.as_ref(),
-        )?;
+        let receipt = self
+            .inner
+            .address
+            .core
+            .begin_owned_data_send(self.inner.owner, data.len())?;
         let (response, result) = oneshot::channel();
         self.inner
             .address
@@ -150,7 +132,6 @@ impl DataPublication {
             .send(Command::SendOwnedData {
                 receipt,
                 data,
-                options,
                 response,
             })
             .await

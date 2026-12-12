@@ -46,11 +46,10 @@ impl LocalDataTrack {
         #[cfg(target_arch = "wasm32")]
         {
             let options = options.unwrap_or_default();
-            let (owner, observer) = self.agent.runtime.claim_data_publication(
-                track_spec(self.label.clone(), options.delivery.unwrap_or_default()),
-                options.capture_clock,
-                options.record_dd.unwrap_or(false),
-            )?;
+            let (owner, observer) = self.agent.runtime.claim_data_publication(track_spec(
+                self.label.clone(),
+                options.delivery.unwrap_or_default(),
+            ))?;
             Ok(new_ffi_object(DataPublication {
                 agent: self.agent.clone(),
                 owner,
@@ -154,12 +153,7 @@ impl DataSetRef {
 
 #[uniffi::export]
 impl DataPublication {
-    #[uniffi::method(default(options = None))]
-    pub async fn send(
-        &self,
-        bytes: Vec<u8>,
-        options: Option<ffi::DataSendOptions>,
-    ) -> Result<(), WebAgentError> {
+    pub async fn send(&self, bytes: Vec<u8>) -> Result<(), WebAgentError> {
         #[cfg(target_arch = "wasm32")]
         {
             if self.observer.state().closed {
@@ -167,13 +161,13 @@ impl DataPublication {
             }
             self.agent
                 .runtime
-                .send_exact_data(self.owner, bytes, options)
+                .send_exact_data(self.owner, bytes)
                 .await?;
             Ok(())
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (bytes, options);
+            let _ = bytes;
             Err(super::browser_required())
         }
     }

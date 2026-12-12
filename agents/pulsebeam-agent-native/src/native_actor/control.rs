@@ -728,20 +728,17 @@ impl Control {
         &self,
         owner: u64,
         bytes: usize,
-        options: Option<&agent_core::ffi::DataSendOptions>,
     ) -> Result<agent_core::DataSendReceipt, agent_core::AgentError> {
-        self.with(|core| core.begin_owned_data_send(owner, bytes, options))
+        self.with(|core| core.begin_owned_data_send(owner, bytes))
     }
 
     pub(super) fn send_owned_data(
         &self,
         receipt: agent_core::DataSendReceipt,
         data: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
         now: std::time::Duration,
     ) -> Result<OperationId, agent_core::AgentError> {
-        let (result, changed) =
-            self.with(|core| core.send_owned_data_at(receipt, data, options, now));
+        let (result, changed) = self.with(|core| core.send_owned_data_at(receipt, data, now));
         if changed {
             self.update(|_| ());
         }

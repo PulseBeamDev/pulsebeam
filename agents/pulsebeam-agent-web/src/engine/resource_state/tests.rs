@@ -270,8 +270,8 @@ fn owned_data_mailbox_pressure_projects_the_same_error_as_admission() {
         .observe_resource(owner, ResourceKind::DataPublication)
         .unwrap();
     handle.join("room".into()).unwrap();
-    let _pending = handle.send_owned_data(owner, vec![0], None).unwrap();
-    let info = handle.send_owned_data(owner, vec![1], None).unwrap_err();
+    let _pending = handle.send_owned_data(owner, vec![0]).unwrap();
+    let info = handle.send_owned_data(owner, vec![1]).unwrap_err();
     assert_eq!(info.code, agent_core::ffi::ErrorCode::CapacityExceeded);
     let turn = actor.driver.finish_turn(None);
     let [(_, ResourceState::DataPublication(state), false)] = turn.resources.as_slice() else {
@@ -303,7 +303,7 @@ fn queued_owned_data_send_cannot_outlive_its_owner_or_join() {
         else {
             panic!("expected data publication");
         };
-        let mut pending = handle.send_owned_data(owner, vec![0, 255], None).unwrap();
+        let mut pending = handle.send_owned_data(owner, vec![0, 255]).unwrap();
         if released {
             handle
                 .resource_now(ResourceCommand::Release { owner })

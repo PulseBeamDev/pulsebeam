@@ -1134,16 +1134,6 @@ fn browser_send_rejects_legacy_metadata_at_the_sdk_boundary() {
                 .unwrap_err()
         ));
     }
-    let ResourceResult::Owned { owner } = agent
-        .resource(ResourceCommand::DeclareDataPublication {
-            spec: spec.clone(),
-            capture_clock: None,
-            record_dd: false,
-        })
-        .unwrap()
-    else {
-        panic!("data owner")
-    };
     for options in [
         DataSendOptions {
             captured_at: Some(CaptureTimestamp {
@@ -1158,11 +1148,6 @@ fn browser_send_rejects_legacy_metadata_at_the_sdk_boundary() {
             fragment_descriptors: Some(Vec::new()),
         },
     ] {
-        assert!(unsupported(
-            agent
-                .begin_owned_data_send(owner, 1, Some(&options))
-                .unwrap_err()
-        ));
         assert!(unsupported(
             agent
                 .send_data_with_options_at(spec.clone(), vec![1], Some(options), Duration::ZERO)

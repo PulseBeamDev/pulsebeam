@@ -25,7 +25,6 @@ export type {
   CatalogPublicationInfo,
   CatalogPublicationKind,
   DataPublishOptions,
-  DataSendOptions,
   DataSetRef,
   AudioCollection,
   AudioCollectionEntry,

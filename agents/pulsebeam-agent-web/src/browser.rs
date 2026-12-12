@@ -587,8 +587,6 @@ impl BrowserRuntime {
     pub(crate) fn claim_data_publication(
         &self,
         spec: agent_core::TrackSpec,
-        capture_clock: Option<agent_core::ffi::CaptureClock>,
-        record_dd: bool,
     ) -> Result<
         (u64, Rc<agent_core::observer::DataPublicationStateObserver>),
         agent_core::ffi::ErrorInfo,
@@ -596,8 +594,8 @@ impl BrowserRuntime {
         self.claim_observed_resource(
             agent_core::ResourceCommand::DeclareDataPublication {
                 spec,
-                capture_clock,
-                record_dd,
+                capture_clock: None,
+                record_dd: false,
             },
             |owner| self.data_publication_state_observer(owner),
         )
@@ -2406,7 +2404,6 @@ impl BrowserRuntime {
         &self,
         owner: u64,
         payload: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
     ) -> Result<
         futures_channel::oneshot::Receiver<Result<(), crate::engine::DataSendError>>,
         agent_core::ffi::ErrorInfo,
@@ -2420,7 +2417,7 @@ impl BrowserRuntime {
             .borrow()
             .as_ref()
             .ok_or_else(|| ErrorInfo::new(ErrorCode::NotReady, "Data runtime is not ready"))?
-            .send_owned_data(owner, payload, options)
+            .send_owned_data(owner, payload)
     }
 
     #[cfg(feature = "uniffi")]
@@ -2484,9 +2481,8 @@ impl BrowserRuntime {
         &self,
         owner: u64,
         payload: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
     ) -> Result<(), agent_core::ffi::ErrorInfo> {
-        complete_data_send(self.admit_owned_data(owner, payload, options)?).await
+        complete_data_send(self.admit_owned_data(owner, payload)?).await
     }
 }
 

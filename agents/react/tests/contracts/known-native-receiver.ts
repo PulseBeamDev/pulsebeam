@@ -188,7 +188,7 @@ export async function receiveNative(config: Config): Promise<{
             data.buffer,
             data.byteOffset,
             data.byteLength,
-          ).getBigUint64(3, true);
+          ).getBigInt64(3, true);
           if (previous !== undefined && sequence <= previous) {
             throw new Error("native live data duplicated or moved backwards");
           }

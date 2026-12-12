@@ -180,18 +180,15 @@ impl Driver {
         &mut self,
         target: DataSendTarget,
         payload: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
         now: Duration,
     ) -> (Result<agent_core::OperationId, AgentError>, Turn) {
         let result = {
             let mut agent = self.control.agent.borrow_mut();
             match target {
                 #[cfg(test)]
-                DataSendTarget::Track(spec) => {
-                    agent.send_data_with_options_at(spec, payload, options, now)
-                }
+                DataSendTarget::Track(spec) => agent.send_data_at(spec, payload, now),
                 DataSendTarget::Publication(receipt) => {
-                    agent.send_owned_data_at(receipt, payload, options, now).0
+                    agent.send_owned_data_at(receipt, payload, now).0
                 }
             }
         };
@@ -363,7 +360,6 @@ pub(crate) enum Message {
     DataSend {
         target: DataSendTarget,
         payload: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
         completion: DataSendCompletion,
     },
     Resource {
@@ -598,23 +594,22 @@ impl ActorHandle {
         spec: agent_core::TrackSpec,
         payload: Vec<u8>,
     ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
-        self.queue_data(DataSendTarget::Track(spec), payload, None)
+        self.queue_data(DataSendTarget::Track(spec), payload)
     }
 
     pub(crate) fn send_owned_data(
         &self,
         owner: u64,
         payload: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
     ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
         self.ensure_data_open()?;
         let receipt = self
             .control
             .agent
             .borrow_mut()
-            .begin_owned_data_send(owner, payload.len(), options.as_ref())
+            .begin_owned_data_send(owner, payload.len())
             .map_err(|error| ErrorInfo::from(&error))?;
-        self.queue_data(DataSendTarget::Publication(receipt), payload, options)
+        self.queue_data(DataSendTarget::Publication(receipt), payload)
     }
 
     fn ensure_data_open(&self) -> Result<(), ErrorInfo> {
@@ -628,7 +623,6 @@ impl ActorHandle {
         &self,
         target: DataSendTarget,
         payload: Vec<u8>,
-        options: Option<agent_core::ffi::DataSendOptions>,
     ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
         self.ensure_data_open()?;
         let (completion, receiver) = oneshot::channel();
@@ -636,7 +630,6 @@ impl ActorHandle {
             .try_send(Message::DataSend {
                 target,
                 payload,
-                options,
                 completion,
             })
             .map_err(|error| match error {
@@ -1003,12 +996,11 @@ impl<H: Host> Actor<H> {
             Message::DataSend {
                 target,
                 payload,
-                options,
                 completion,
             } => {
                 let (result, turn) =
                     self.driver
-                        .send_data(target, payload, options, self.host.monotonic_time());
+                        .send_data(target, payload, self.host.monotonic_time());
                 match result {
                     Ok(ticket) => {
                         self.data_sends.insert(ticket, completion);
@@ -2109,7 +2101,6 @@ mod tests {
                 delivery: agent_core::DataDelivery::Unreliable,
             }),
             payload: vec![0, 255],
-            options: None,
             completion,
         });
         assert!(pending.try_recv().unwrap().is_none());

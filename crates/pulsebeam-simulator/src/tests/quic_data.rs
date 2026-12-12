@@ -1450,7 +1450,6 @@ async fn mixed_exchange(
         .data("return".into())?
         .publish(Some(wire::DataPublishOptions {
             delivery: Some(native_mode),
-            ..Default::default()
         }))?;
     sctp.join("stage".into())?;
 
@@ -1602,7 +1601,7 @@ async fn mixed_exchange(
         publisher_loss = trace.dropped.map(|fragment| (fragment.unit_seq, false));
     }
     let data = b"SCTP to QUIC";
-    sender.send(data.to_vec(), None).await?;
+    sender.send(data.to_vec()).await?;
     let sctp_to_quic = loop {
         if let ResourceResult::Event { event: Some(event) } =
             quic.resource(ResourceCommand::ReadData { owner })?
@@ -1705,7 +1704,7 @@ async fn mixed_exchange(
 
         let payload = tail_payload(0xf5, 0x9c);
         arm_shard_data_trace(ShardDataFault::FinalLiveOffer);
-        sender.send(payload.clone(), None).await?;
+        sender.send(payload.clone()).await?;
         loop {
             if let ResourceResult::Event { event: Some(event) } =
                 quic.resource(ResourceCommand::ReadData { owner })?

@@ -161,7 +161,7 @@ impl<'a, const N: usize> World<'a, N> {
             let mut tick = tokio::time::interval(Duration::from_millis(75));
             loop {
                 tick.tick().await;
-                self.source.send(payload.to_vec(), None).await?;
+                self.source.send(payload.to_vec()).await?;
             }
         };
         tokio::time::timeout(Duration::from_secs(9), async {
@@ -259,7 +259,7 @@ impl<'a, const N: usize> World<'a, N> {
         });
         let start = Instant::now();
         let deadline = start + WINDOW;
-        self.source.send(payload.clone(), None).await?;
+        self.source.send(payload.clone()).await?;
         let received = try_join_all(
             receivers
                 .into_iter()

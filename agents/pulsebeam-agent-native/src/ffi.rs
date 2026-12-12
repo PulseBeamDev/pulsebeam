@@ -349,11 +349,9 @@ impl LocalDataTrack {
     ) -> Result<Arc<DataPublication>, NativeError> {
         let options = options.unwrap_or_default();
         Ok(Arc::new(DataPublication {
-            runtime: self.runtime.publish_with_options(
-                options.delivery.unwrap_or_default(),
-                options.capture_clock,
-                options.record_dd.unwrap_or(false),
-            )?,
+            runtime: self
+                .runtime
+                .publish_with_delivery(options.delivery.unwrap_or_default())?,
         }))
     }
 }
@@ -373,16 +371,8 @@ impl DataPublication {
             runtime: self.runtime.updates()?,
         }))
     }
-    #[uniffi::method(default(options = None))]
-    pub async fn send(
-        &self,
-        data: Vec<u8>,
-        options: Option<core_ffi::DataSendOptions>,
-    ) -> Result<(), NativeError> {
-        self.runtime
-            .send_at(data, options)
-            .await
-            .map_err(Into::into)
+    pub async fn send(&self, data: Vec<u8>) -> Result<(), NativeError> {
+        self.runtime.send(data).await.map_err(Into::into)
     }
     pub async fn close(&self) -> Result<(), NativeError> {
         self.runtime.close().map_err(Into::into)

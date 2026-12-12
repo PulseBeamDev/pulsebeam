@@ -111,7 +111,6 @@ async fn peer(ip: IpAddr, server: IpAddr, name: &str, publishes: bool) -> anyhow
         DataResource::Publisher(agent.data(TOPIC.into())?.publish(Some(
             api::DataPublishOptions {
                 delivery: Some(delivery),
-                ..Default::default()
             },
         ))?)
     } else {
@@ -169,7 +168,7 @@ async fn delivery(
     let mut received = vec![false; recipients.len()];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
-        publication.send(payload.clone(), None).await?;
+        publication.send(payload.clone()).await?;
         for (index, recipient) in recipients.iter().enumerate() {
             if received[index] {
                 continue;
