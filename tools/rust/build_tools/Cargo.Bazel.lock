@@ -3,7 +3,7 @@
     "uniffi-bindgen-react-native 0.31.0-5",
     "wasm-bindgen-cli 0.2.127"
   ],
-  "checksum": "2b4458422b8fc5d4f926caee609b072b741bffe93c013219b1866aceb6eb81ad",
+  "checksum": "ee79516c1fb9710b0d2de6306e4ec54177bb6ada8470a99d546646b1cf9e7b9d",
   "conditions": {
     "aarch64-pc-windows-gnullvm": [],
     "aarch64-unknown-linux-gnu": [
@@ -9556,12 +9556,6 @@
           "commitish": {
             "Rev": "f5865e794e4507809f2b2bfea1d9fc00f4882322"
           },
-          "patch_args": [
-            "-p1"
-          ],
-          "patches": [
-            "@@//tools:patches/ubrn-offline-workspace-metadata.patch"
-          ],
           "remote": "https://github.com/jhugman/uniffi-bindgen-react-native.git",
           "strip_prefix": "crates/ubrn_common"
         }

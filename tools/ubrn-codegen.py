@@ -1,7 +1,6 @@
 """Generate UBRN's two SDK namespaces from Bazel-compiled native metadata.
 
-UBRN needs Cargo workspace metadata for UniFFI configuration. Its narrowly
-patched --no-deps queries use a declared offline snapshot, never a Cargo build.
+UBRN resolves UniFFI configuration from the path-only metadata workspace.
 Generated Rust is compiled and processed by wasm-bindgen in separate actions.
 """
 

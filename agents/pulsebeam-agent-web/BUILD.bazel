@@ -60,7 +60,7 @@ py_test(
     args = ["--formatter", "$(rootpath :prettier)", "--source", "$(rootpath :format_sources)", "--", "internal/**/*.ts", "web/**/*.ts", "tests/**/*.{js,mjs,ts}", "*.{json,mjs,ts}", "ubrn.config.yaml", "pnpm-workspace.yaml"],
     data = [":prettier", ":format_sources"],
 )
-filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))
+filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))
 
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")

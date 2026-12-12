@@ -155,10 +155,11 @@ approval before implementation.
   networking features from entering WASM. The generated selector changes only
   those libraries' WASM dependency closures. There is no manually maintained
   second workspace/dependency list.
-- `ubrn-codegen.py` and `native-codegen.py` create declared offline Cargo metadata
-  snapshots because UniFFI/UBRN library-mode namespace discovery still queries
-  Cargo. Cargo is used for metadata only, never application compilation. A narrow
-  UBRN patch limits discovery to workspace metadata.
+- UniFFI and UBRN read binding data from Bazel-built libraries. For namespace
+  discovery, `binding_workspace.py` projects just the core and host manifests,
+  their local dependency and `uniffi.toml` files into an offline workspace
+  with empty Rust roots. Cargo resolves metadata only. Bazel supplies the
+  pinned Wasm runtime and compiles the generated Rust.
 - `browsers.bzl` preserves the existing matrix's checked URLs, hashes, archive
   structure and Firefox ESR contract, which a generic Chrome-only toolchain
   would not cover. It passes matrix values to a separately locked Nixpkgs browser
