@@ -765,10 +765,32 @@ fn web_exact_lookup_never_enters_ordered_state_and_fences_retirement() {
     let fresh = lookup(&mut client, refresh);
     assert_ne!(fresh.request, latest.request);
     assert!(reply(&mut client, latest.request, 9, "peer", refresh).is_empty());
+    let denied = datagram::encode_source_lookup_result(
+        &wire::ControlSourceLookupResult {
+            request: fresh.request,
+            grant_revision: 9,
+            outcome: Some(Outcome::Refused(wire::FailureCode::PermissionDenied.into())),
+        },
+        1024,
+    )
+    .unwrap();
+    client
+        .receive_web(&input.packet(0, 0, &denied).unwrap(), refresh)
+        .unwrap();
+    let refusal = client.evaluation(&resource).unwrap();
+    assert_eq!(
+        refusal.rejection.as_ref().unwrap().code(),
+        wire::FailureCode::PermissionDenied
+    );
+    assert!(client.logical_offer(&resource).is_none());
+    assert!(client.poll_web(refresh).unwrap().is_none());
+    client.accept_subscription_grant(10);
+    let replacement = lookup(&mut client, refresh);
+    assert_ne!(replacement.request, fresh.request);
     client.stage(resource.clone(), None).unwrap();
     assert!(client.next_frame().unwrap().is_none());
     assert!(client.poll_web(refresh).unwrap().is_none());
-    assert!(reply(&mut client, fresh.request, 9, "peer", refresh).is_empty());
+    assert!(reply(&mut client, replacement.request, 9, "peer", refresh).is_empty());
     assert!(client.logical_offer(&resource).is_none());
 }
 

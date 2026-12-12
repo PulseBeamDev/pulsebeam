@@ -67,20 +67,29 @@ impl NativeState {
         else {
             return Ok(None);
         };
-        use wire::logical_subscription_state::Execution;
-        let (source, execution) = match outcome {
-            LookupOutcome::Track(track) => (Some(track), None),
-            LookupOutcome::Absent(_) => (None, None),
-            LookupOutcome::Refused(code) => (
-                None,
-                Some(Execution::Failure(wire::Failure {
-                    code,
-                    diagnostic: String::new(),
-                })),
-            ),
+        let source = match outcome {
+            LookupOutcome::Track(track) => Some(track),
+            LookupOutcome::Absent(_) => None,
+            LookupOutcome::Refused(code) => {
+                let evaluated_revision = owned.sent_revision;
+                self.web_mut()?.control.sources.remove(reference);
+                return self.apply_owned(
+                    reference,
+                    wire::ConfirmedState {
+                        evaluated_revision,
+                        value: Some(wire::confirmed_state::Value::Absent(wire::AbsentState {
+                            reason: wire::AbsenceReason::CreateRejected.into(),
+                        })),
+                        rejection: Some(wire::Failure {
+                            code,
+                            diagnostic: String::new(),
+                        }),
+                    },
+                );
+            }
         };
         let source_revision = match owned.confirmed.as_ref().and_then(logical_state) {
-            Some(old) if old.source == source && old.execution == execution => old.source_revision,
+            Some(old) if old.source == source => old.source_revision,
             Some(old) => old
                 .source_revision
                 .checked_add(1)
@@ -96,7 +105,6 @@ impl NativeState {
                         spec: Some(owned.sent.clone()),
                         source_revision,
                         source,
-                        execution,
                         ..Default::default()
                     },
                 ))),
