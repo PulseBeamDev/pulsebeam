@@ -469,24 +469,28 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
         .unwrap();
     let packet = source.next_payload(NOW).unwrap();
     assert!(!packet.marker);
-    let event = |arrival| Event::Rtp {
-        mid: actual.mid.as_str().into(),
-        rid: None,
-        packet: RtpPacket {
-            arrival,
-            header: RtpHeader {
-                ssrc: actual.primary,
-                payload_type: PT,
-                sequence: 0,
-                timestamp: packet.timestamp,
-                marker: false,
+    let event = |generation, arrival| pump::Event {
+        generation,
+        inner: Event::Rtp {
+            mid: actual.mid.as_str().into(),
+            rid: None,
+            packet: RtpPacket {
+                position: 0,
+                arrival,
+                header: RtpHeader {
+                    ssrc: actual.primary,
+                    payload_type: PT,
+                    sequence: 0,
+                    timestamp: packet.timestamp,
+                    marker: false,
+                },
+                payload: packet.payload.to_vec().into(),
+                extensions: Vec::new(),
             },
-            payload: packet.payload.to_vec().into(),
-            extensions: Vec::new(),
         },
     };
-    let early = event(at);
-    assert_eq!(bindings.push_record_event(GEN, at, &early).unwrap(), None);
+    let early = event(GEN, at);
+    assert_eq!(bindings.push_record_event(at, &early).unwrap(), None);
     assert_eq!(bindings.record_deadline(resource), None);
     let (target, actual) = prepared.into_parts();
     control.binding_prepared(&target, actual, NOW).unwrap();
@@ -494,16 +498,29 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
     let result = live(resource, "pub_bob");
     let at = at + Duration::from_millis(10);
     assert!(observe(&mut bindings, &mut control, &result, at));
-    assert_eq!(bindings.push_record_event(GEN, at, &early).unwrap(), None);
-    let event = event(at);
+    assert_eq!(bindings.push_record_event(at, &early).unwrap(), None);
+    let stale = event(GEN - 1, at);
+    let event = event(GEN, at);
+    assert_eq!(bindings.push_record_event(at, &stale).unwrap(), None);
     assert_eq!(
-        bindings.push_record_event(GEN - 1, at, &event).unwrap(),
-        None
-    );
-    assert_eq!(
-        bindings.push_record_event(GEN, at, &event).unwrap(),
+        bindings.push_record_event(at, &event).unwrap(),
         Some(resource)
     );
+    let primary = bindings.primary(&event).unwrap();
+    let report = pump::Event {
+        generation: GEN,
+        inner: Event::SenderReport(SenderReport {
+            arrival: at,
+            ssrc: primary.packet.header.ssrc,
+            ntp_seconds: 1,
+            ntp_fraction: 0,
+            rtp_timestamp: primary.packet.header.timestamp,
+        }),
+    };
+    assert!(
+        matches!(bindings.feedback(&report), Some(Feedback::Sender(scope, _)) if scope == primary.scope)
+    );
+    assert!(bindings.primary(&stale).is_none());
     assert!(matches!(
         bindings.poll_record_receive(resource, at).unwrap(),
         byte_record::ReceiveStep::Packet(assembly) if assembly.record.is_none()
@@ -532,7 +549,9 @@ fn receiver_drops_pending_input_and_discards_partial_assembly_on_resource_gone()
     assert!(observe(&mut bindings, &mut control, &gone, at));
     assert!(bindings.session().rtc.rtp_receive_binding(601).is_none());
     assert!(bindings.live(resource).is_none());
-    assert_eq!(bindings.push_record_event(GEN, at, &event).unwrap(), None);
+    assert!(bindings.primary(&event).is_none());
+    assert!(bindings.feedback(&report).is_none());
+    assert_eq!(bindings.push_record_event(at, &event).unwrap(), None);
     assert_eq!(bindings.record_deadline(resource), None);
     assert!(matches!(
         bindings.poll_record_receive(resource, at),

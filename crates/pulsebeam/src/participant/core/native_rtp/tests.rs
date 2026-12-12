@@ -663,6 +663,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         for packet in builder.keyframe(2) {
             assert!(packet.ext_vals.rid.is_none());
             let incoming = pulsebeam_rtc::RtpPacket {
+                position: *packet.seq_no,
                 arrival: packet.arrival_ts.into(),
                 header: pulsebeam_rtc::RtpHeader {
                     sequence: u16::try_from(*packet.seq_no).unwrap(),

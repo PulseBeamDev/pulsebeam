@@ -843,11 +843,12 @@ impl IngressOwner {
             self.drop();
             return;
         };
-        let Some(rtp) = QueuedEvent::new(
+        let Some(mut rtp) = QueuedEvent::new(
             Event::Rtp {
                 mid: Arc::from(self.media[&media].mid.as_ref()),
                 rid: event_rid.map(Arc::from),
                 packet: ReceivedRtp {
+                    position: u64::from(sequence),
                     arrival,
                     header: RtpHeader {
                         sequence,
@@ -918,12 +919,16 @@ impl IngressOwner {
             self.drop();
             return;
         };
-        if !state
-            .receiver
-            .accept(sequence, packet.timestamp(), arrival, repair.is_some())
-        {
+        let Some(position) =
+            state
+                .receiver
+                .accept(sequence, packet.timestamp(), arrival, repair.is_some())
+        else {
             self.drop();
             return;
+        };
+        if let Event::Rtp { packet, .. } = &mut rtp.event {
+            packet.position = position;
         }
         let learned_rid = state
             .rid
@@ -1803,8 +1808,10 @@ mod tests {
                 Event::Rtp { packet, rid, .. } => {
                     assert_eq!(rid.as_deref(), Some("q"));
                     assert_eq!((packet.header.ssrc, packet.header.payload_type), (11, 96));
-                    assert_eq!(packet.payload.as_ref(), [0x65]);
-                    Some(packet.header.sequence)
+                    let forwarded = packet.forward_payload();
+                    assert_eq!(forwarded.payload.as_ref(), [0x65]);
+                    assert!(forwarded.extensions.is_empty());
+                    Some(packet.position)
                 }
                 _ => None,
             })

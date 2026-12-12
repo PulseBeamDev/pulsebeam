@@ -106,21 +106,18 @@ impl ReceiveStream {
         timestamp: u32,
         arrival: Instant,
         repair: bool,
-    ) -> bool {
+    ) -> Option<u64> {
         let extended = if self.base.is_some() {
-            let Ok(extended) = extend_u16(sequence, self.highest) else {
-                return false;
-            };
-            extended
+            extend_u16(sequence, self.highest).ok()?
         } else {
             u64::from(sequence)
         };
         if self.highest.saturating_sub(extended) >= REORDER_WINDOW as u64 {
-            return false;
+            return None;
         }
         let index = usize::from(sequence) % REORDER_WINDOW;
         if self.seen.get(index) == Some(&extended) {
-            return false;
+            return None;
         }
         if let Some(slot) = self.seen.get_mut(index) {
             *slot = extended;
@@ -152,7 +149,7 @@ impl ReceiveStream {
         self.received = self.received.saturating_add(1);
         self.next_report
             .get_or_insert_with(|| arrival.checked_add(REPORT_INTERVAL).unwrap_or(arrival));
-        true
+        Some(extended)
     }
 
     pub(crate) fn is_highest(&self, sequence: u16) -> bool {
@@ -248,9 +245,15 @@ mod tests {
     fn reorder_repair_and_wrap_share_one_bounded_primary_history() {
         let now = Instant::now();
         let mut stream = ReceiveStream::new(90_000, true);
-        assert!(stream.accept(65_534, 0, now, false));
-        assert!(stream.accept(1, 3_000, now + Duration::from_millis(33), false));
-        assert!(stream.accept(0, 2_000, now + Duration::from_millis(34), false));
+        assert_eq!(stream.accept(65_534, 0, now, false), Some(65_534));
+        assert_eq!(
+            stream.accept(1, 3_000, now + Duration::from_millis(33), false),
+            Some(65_537)
+        );
+        assert_eq!(
+            stream.accept(0, 2_000, now + Duration::from_millis(34), false),
+            Some(65_536)
+        );
         let nack = stream
             .poll_control(now + Duration::from_millis(50), 9, 7)
             .unwrap();
@@ -264,9 +267,18 @@ mod tests {
             .unwrap();
         assert_eq!(nack.media_ssrc(), 7);
         assert_eq!(nack.pairs().collect::<Vec<_>>(), vec![(65_535, 0)]);
-        assert!(stream.accept(65_535, 1_000, now + Duration::from_millis(51), true));
-        assert!(!stream.accept(65_535, 1_000, now + Duration::from_millis(52), false));
-        assert!(!stream.accept(1, 3_000, now + Duration::from_millis(52), true));
+        assert_eq!(
+            stream.accept(65_535, 1_000, now + Duration::from_millis(51), true),
+            Some(65_535)
+        );
+        assert_eq!(
+            stream.accept(65_535, 1_000, now + Duration::from_millis(52), false),
+            None
+        );
+        assert_eq!(
+            stream.accept(1, 3_000, now + Duration::from_millis(52), true),
+            None
+        );
         assert_eq!(stream.received(), 4);
         assert!(
             stream
@@ -294,14 +306,14 @@ mod tests {
     fn gaps_retries_and_ancient_duplicates_remain_bounded() {
         let now = Instant::now();
         let mut stream = ReceiveStream::new(48_000, true);
-        assert!(stream.accept(1, 0, now, false));
-        assert!(stream.accept(20_000, 0, now, false));
+        assert_eq!(stream.accept(1, 0, now, false), Some(1));
+        assert_eq!(stream.accept(20_000, 0, now, false), Some(20_000));
         let mut plain = ReceiveStream::new(48_000, false);
-        assert!(plain.accept(1, 0, now, false));
-        assert!(plain.accept(20_000, 0, now, false));
+        assert_eq!(plain.accept(1, 0, now, false), Some(1));
+        assert_eq!(plain.accept(20_000, 0, now, false), Some(20_000));
         assert!(plain.missing.is_none());
         assert_eq!(ReceiveStream::missing_bytes(false), Some(0));
-        assert!(!stream.accept(1, 0, now, false));
+        assert_eq!(stream.accept(1, 0, now, false), None);
         for retry in 0..NACK_TIMING.attempts {
             let time = now + NACK_TIMING.reorder + NACK_TIMING.retry * u32::from(retry);
             let mut requested = Vec::new();

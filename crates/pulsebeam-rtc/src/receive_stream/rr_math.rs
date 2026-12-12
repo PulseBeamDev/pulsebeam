@@ -119,11 +119,12 @@ impl Scenario {
         // explicit primary sequence, independent of the receiver's unwrapping and ring.
         assert_eq!(
             accepted,
-            !self
+            (!self
                 .ledger
                 .arrivals
                 .iter()
-                .any(|packet| packet.sequence == sequence),
+                .any(|packet| packet.sequence == sequence))
+            .then_some(sequence),
             "acceptance at {ms} ms for {sequence}"
         );
         self.ledger.arrivals.push(Arrival {
@@ -233,8 +234,8 @@ fn loss_projection_respects_signed_and_scaled_field_limits() {
 fn extended_sequence_projects_to_wire_width_and_checks_internal_bounds() {
     let start = Instant::now();
     let mut stream = ReceiveStream::new(90_000, false);
-    assert!(stream.accept(0, 0, start, false));
-    assert!(!stream.accept(u16::MAX, 0, start, false)); // checked underflow
+    assert_eq!(stream.accept(0, 0, start, false), Some(0));
+    assert_eq!(stream.accept(u16::MAX, 0, start, false), None); // checked underflow
     assert_eq!(stream.received(), 1);
 
     // Start near the counter limits without replaying billions of packets.
@@ -243,7 +244,10 @@ fn extended_sequence_projects_to_wire_width_and_checks_internal_bounds() {
     stream.base = Some(near_wrap);
     stream.highest = near_wrap;
     stream.received = 1;
-    assert!(stream.accept(u16::MAX, 0, start, false));
+    assert_eq!(
+        stream.accept(u16::MAX, 0, start, false),
+        Some(near_wrap + 1)
+    );
     let before = stream.take_report(start + Duration::from_secs(1)).unwrap();
     assert_eq!(before.highest_sequence, u32::MAX);
     assert_eq!(
@@ -253,7 +257,10 @@ fn extended_sequence_projects_to_wire_width_and_checks_internal_bounds() {
             received: 2
         }
     );
-    assert!(stream.accept(0, 0, start + Duration::from_secs(1), false));
+    assert_eq!(
+        stream.accept(0, 0, start + Duration::from_secs(1), false),
+        Some(near_wrap + 2)
+    );
     let after = stream.take_report(start + Duration::from_secs(2)).unwrap();
     assert_eq!(after.highest_sequence, 0);
     assert_eq!(
@@ -267,7 +274,7 @@ fn extended_sequence_projects_to_wire_width_and_checks_internal_bounds() {
     let mut stream = ReceiveStream::new(90_000, false);
     stream.base = Some(u64::MAX - 1);
     stream.highest = u64::MAX - 1;
-    assert!(!stream.accept(0, 0, start, false)); // checked overflow
+    assert_eq!(stream.accept(0, 0, start, false), None); // checked overflow
     assert_eq!(stream.highest, u64::MAX - 1);
     assert_eq!(stream.received(), 0);
 }
@@ -284,7 +291,7 @@ fn sr_delay_rounds_down_in_compact_ntp_units_and_clamps() {
     ] {
         let now = start + age.max(Duration::from_secs(1));
         let mut stream = ReceiveStream::new(90_000, false);
-        assert!(stream.accept(1, 0, start, false));
+        assert_eq!(stream.accept(1, 0, start, false), Some(1));
         stream.sender_report(1, 0, now - age);
         let report = stream.take_report(now).unwrap();
         assert_eq!(report.delay_since_last_sender_report, ticks, "age {age:?}");
@@ -301,7 +308,7 @@ fn jitter_projection_clamps_instead_of_wrapping() {
         (limit + 16, u32::MAX),
     ] {
         let mut stream = ReceiveStream::new(90_000, false);
-        assert!(stream.accept(1, 0, start, false));
+        assert_eq!(stream.accept(1, 0, start, false), Some(1));
         stream.jitter_q4 = q4;
         let report = stream.take_report(start + Duration::from_secs(1)).unwrap();
         assert_eq!(report.jitter, ticks, "Q4 jitter {q4}");

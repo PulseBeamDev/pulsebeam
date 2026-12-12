@@ -323,10 +323,30 @@ impl<'a> AuthenticatedRtp<'a> {
 /// Authenticated primary RTP, including ordinary RTX decapsulation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtpPacket {
+    /// Extended primary sequence assigned by the shared original/RTX window.
+    pub position: u64,
     pub arrival: Instant,
     pub header: RtpHeader,
     pub payload: Bytes,
     pub extensions: Vec<RtpExtension>,
+}
+
+impl RtpPacket {
+    /// Carry sampling facts and shared codec bytes to an independent sender.
+    /// That leg supplies MID, RID, transport timing and sequence.
+    pub fn forward_payload(&self) -> RtpPayload {
+        RtpPayload {
+            timestamp: self.header.timestamp,
+            marker: self.header.marker,
+            payload: self.payload.clone(),
+            extensions: self
+                .extensions
+                .iter()
+                .filter(|extension| crate::negotiation::forward_extension(&extension.uri))
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 /// Wire Sender Report facts. Synchronization and media normalization are caller policy.

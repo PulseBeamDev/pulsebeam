@@ -15,13 +15,13 @@ use pulsebeam_agent_core::{
     lite_http::MAX_ANSWER_BYTES,
 };
 use pulsebeam_agent_lite::{
-    ClientAttempt,
+    ClientAttempt, ConnectionEntropy,
     bindings::{
         AdapterConfig, Bindings, MediaReceiveConfig, MediaReceiveStep, MediaScope, RtpPayload,
         WriteError,
     },
     byte_record,
-    pump::Output,
+    pump::{CloseReason, Event, Output},
     udp,
 };
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
@@ -31,7 +31,6 @@ use pulsebeam_proto::{
     },
     state::{self as wire, control_intent::Action, control_result::Outcome, datagram},
 };
-use pulsebeam_rtc::{CloseReason, ConnectionEntropy, Event};
 use pulsebeam_runtime::{
     rand::RngCore,
     time::{Instant, sleep, timeout},
@@ -469,15 +468,12 @@ impl Peer {
                                 udp::receive(&mut socket, &mut session, Instant::now().into())?;
                             match session.poll_output(at)? {
                                 Output::Send(write) => udp::submit(&mut socket, write)?,
-                                Output::Event(Event::Connected) => {
+                                Output::Event(event) if event.connected() => {
                                     ensure!(
                                         check != JoinCheck::RefuseFingerprint,
                                         "wrong fingerprint established protected Lite control"
                                     );
                                     return Ok::<_, anyhow::Error>(false);
-                                }
-                                Output::Event(Event::DataChannel(_)) => {
-                                    anyhow::bail!("unexpected Lite SCTP startup")
                                 }
                                 Output::Event(_) => (),
                                 Output::Closed(CloseReason::TransportFailure)
@@ -509,7 +505,7 @@ impl Peer {
                         self.command(AgentCommand::Disconnect)?;
                         continue;
                     }
-                    ensure!(session.rtc.data_channel_capacity().is_none());
+                    ensure!(!session.has_sctp());
                     let carrier = Carrier {
                         socket,
                         connection: connection.clone(),
@@ -893,7 +889,7 @@ impl Peer {
                     now.into(),
                     self.clock_origin.into(),
                     |bindings, _, event, _| {
-                        let bytes = bindings.session().control.receive_payload(&event)?;
+                        let bytes = bindings.control_payload(&event)?;
                         let message = datagram::decode_resource_observation(
                             bytes,
                             datagram::MAX_CONTROL_BYTES,
@@ -984,21 +980,20 @@ impl Peer {
         bytes: Vec<u8>,
         mut decode: impl FnMut(&[u8]) -> Option<T>,
     ) -> Result<T> {
-        let bytes = bytes.into();
         timeout(Duration::from_secs(4), async {
             let mut retry = Instant::now();
             loop {
                 let now = Instant::now();
-                let (rtc, control) = self.bindings_mut()?.transport_mut();
                 if now >= retry
-                    && control
-                        .write_payload(rtc, now.into(), &bytes, usize::MAX)
+                    && self
+                        .bindings_mut()?
+                        .submit_control(now.into(), bytes.clone())
                         .is_ok()
                 {
                     retry = now + Duration::from_millis(25);
                 }
                 if let Some(result) = self.drive(now, |bindings, _, event, _| {
-                    decode(bindings.session().control.receive_payload(&event)?)
+                    decode(bindings.control_payload(&event)?)
                 })? {
                     return Ok(result);
                 }
@@ -1077,7 +1072,6 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
     let limit = Duration::from_secs(4);
     tx.bindings_mut()?
         .enqueue_record(source, bytes.clone(), at.into(), (at + limit).into())?;
-    let generation = rx.generation()?;
     timeout(limit, async {
         let mut next_fragment = at;
         let mut sent = 0;
@@ -1100,7 +1094,7 @@ async fn verify_byte_record(tx: &mut Peer, rx: &mut Peer, source: u64, sink: u64
             let mut receiver_clock = now.into();
             if let Some(error) = rx.drive(now, |bindings, at, event, _| {
                 receiver_clock = at;
-                match bindings.push_record_event(generation, at, &event) {
+                match bindings.push_record_event(at, &event) {
                     Ok(resource) => {
                         received += usize::from(resource == Some(sink));
                         None
@@ -1190,38 +1184,71 @@ async fn verify_opus(
     sink: &Installed,
 ) -> Result<()> {
     let payload = bytes::Bytes::from_static(DATA);
-    let generation = rx.generation()?;
     timeout(Duration::from_secs(4), async {
-        let mut sequence = 1_u16;
-        let mut next = Instant::now();
+        const SAMPLE: u32 = 960;
+        let seed = RtpPayload {
+            timestamp: SAMPLE,
+            marker: true,
+            payload: payload.clone(),
+            extensions: Vec::new(),
+        };
+        tx.bindings_mut()?
+            .sender(source.scope)
+            .submit(Instant::now().into(), seed)?;
+        let mut first: Option<(u64, u32)> = None;
+        let mut echoed = false;
+        let mut released = false;
         loop {
             let now = Instant::now();
-            if now >= next {
-                let packet = RtpPayload {
-                    timestamp: u32::from(sequence) * 960,
-                    marker: sequence == 1,
-                    payload: payload.clone(),
-                    extensions: Vec::new(),
-                };
-                let at = now.into();
-                tx.bindings_mut()?.sender(source.scope).submit(at, packet)?;
-                sequence = sequence.checked_add(1).context("Lite witness sequence")?;
-                next = now + Duration::from_millis(20);
-            }
             tx.drive(now, |_, _, _, _| None::<()>)?;
             let mut receiver_clock = now.into();
-            if let Some(error) = rx.drive(now, |bindings, at, event, _| {
+            let output = rx.drive(now, |bindings, at, event, _| {
                 receiver_clock = at;
-                bindings.push_media_event(generation, at, &event).err()
-            })? {
-                return Err(error.into());
+                let primary = bindings.primary(&event)?;
+                if primary.scope != sink.scope {
+                    return None;
+                }
+                let packet = primary.packet;
+                Some(
+                    bindings
+                        .push_media_event(at, &event)
+                        .map(|_| (packet.position, packet.forward_payload())),
+                )
+            })?;
+            if let Some((position, mut projected)) = output.transpose()? {
+                ensure!(projected.payload == payload && projected.extensions.is_empty());
+                if let Some((start, timestamp)) = first {
+                    ensure!(
+                        position == start + 1 && !echoed,
+                        "unexpected echo position {position} after {start}"
+                    );
+                    ensure!(
+                        projected.timestamp.wrapping_sub(timestamp) == SAMPLE,
+                        "unexpected echo timestamp {} after {timestamp}",
+                        projected.timestamp
+                    );
+                    echoed = true;
+                } else {
+                    // The receiving leg has an independent random timestamp origin.
+                    // Echo into the next sample slot of the original publishing clock.
+                    first = Some((position, projected.timestamp));
+                    projected.timestamp = SAMPLE * 2;
+                    tx.bindings_mut()?
+                        .sender(source.scope)
+                        .submit(Instant::now().into(), projected)?;
+                }
             }
-            if let Some(MediaReceiveStep::Packet { input, .. }) = rx
-                .bindings_mut()?
-                .poll_media_receive(sink.resource, receiver_clock)?
+            if !released
+                && let Some(MediaReceiveStep::Packet { input, .. }) = rx
+                    .bindings_mut()?
+                    .poll_media_receive(sink.resource, receiver_clock)?
             {
                 let packet = input.packet;
                 ensure!(packet.header.ssrc == sink.instance.primary && packet.payload == payload);
+                ensure!(first == Some((packet.position, packet.header.timestamp)));
+                released = true;
+            }
+            if released && echoed {
                 return Ok(());
             }
             sleep(Duration::from_millis(1)).await;

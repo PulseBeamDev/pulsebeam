@@ -1416,11 +1416,11 @@ mod tests {
         let mut left = ReceiveStream::new(90_000, true);
         let mut right = ReceiveStream::new(90_000, true);
         for receiver in [&mut left, &mut right] {
-            assert!(receiver.accept(65_534, 0, start, false));
+            assert_eq!(receiver.accept(65_534, 0, start, false), Some(65_534));
         }
-        assert!(right.accept(65_535, 3_000, start, false));
+        assert_eq!(right.accept(65_535, 3_000, start, false), Some(65_535));
         for receiver in [&mut left, &mut right] {
-            assert!(receiver.accept(1, 9_000, start, false));
+            assert_eq!(receiver.accept(1, 9_000, start, false), Some(65_537));
         }
 
         let collect = |receiver: &mut ReceiveStream, now, reporter| {
@@ -1447,15 +1447,15 @@ mod tests {
         );
         assert_eq!(collect(&mut right, at_ms(10), 9), [missing(0)]);
 
-        assert!(left.accept(65_535, 3_000, at_ms(11), true));
-        assert!(left.accept(0, 6_000, at_ms(12), true));
-        assert!(!left.accept(0, 6_000, at_ms(13), false));
+        assert_eq!(left.accept(65_535, 3_000, at_ms(11), true), Some(65_535));
+        assert_eq!(left.accept(0, 6_000, at_ms(12), true), Some(65_536));
+        assert_eq!(left.accept(0, 6_000, at_ms(13), false), None);
         assert!(collect(&mut right, at_ms(59), 9).is_empty());
         assert!(collect(&mut left, at_ms(60), 8).is_empty());
         assert_eq!(collect(&mut right, at_ms(60), 9), [missing(0)]);
         assert_eq!((left.received(), right.received()), (4, 3));
 
-        assert!(right.accept(0, 6_000, at_ms(61), true));
+        assert_eq!(right.accept(0, 6_000, at_ms(61), true), Some(65_536));
         assert!(collect(&mut right, at_ms(110), 9).is_empty());
         assert_eq!(right.received(), 4);
     }

@@ -4,7 +4,7 @@
 use std::{net::SocketAddr, time::Instant};
 
 use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
-pub use pulsebeam_rtc::{CloseReason, EcnCodepoint, Event, ReceiveError};
+pub use pulsebeam_rtc::{CloseReason, EcnCodepoint, ReceiveError};
 use pulsebeam_rtc::{MediaScope, NetworkInput, RtcConnection, Transmit, TransmitTarget};
 
 use crate::ClientSession;
@@ -15,6 +15,20 @@ pub struct Datagram<'a> {
     pub remote: SocketAddr,
     pub ecn: Option<EcnCodepoint>,
     pub payload: &'a [u8],
+}
+
+/// An authenticated RTC observation bound to the originating attempt. Resolve
+/// packets, feedback and control on the live bindings before handing them off.
+#[derive(Debug)]
+pub struct Event {
+    pub(crate) generation: u64,
+    pub(crate) inner: pulsebeam_rtc::Event,
+}
+
+impl Event {
+    pub fn connected(&self) -> bool {
+        matches!(self.inner, pulsebeam_rtc::Event::Connected)
+    }
 }
 
 pub enum Output<'a> {
@@ -126,7 +140,12 @@ impl ClientSession {
                 }
                 (Some(id), transmit)
             }
-            Rtc::Event(event) => return Ok(Output::Event(event)),
+            Rtc::Event(inner) => {
+                return Ok(Output::Event(Event {
+                    generation: self.generation.get(),
+                    inner,
+                }));
+            }
             Rtc::Idle { next_wakeup } => return Ok(Output::Idle(next_wakeup)),
             Rtc::Closed(reason) => return Ok(Output::Closed(reason)),
             _ => return Err(Error::Output),

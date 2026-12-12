@@ -29,13 +29,18 @@ pub use profiles::NegotiatedProfiles;
 /// A connection with the same profile table used to admit packets and create slots.
 pub struct ClientSession {
     generation: NonZeroU64,
-    pub rtc: RtcConnection,
-    pub control: UdpRtpControlStream,
+    rtc: RtcConnection,
+    control: UdpRtpControlStream,
     pub profiles: NegotiatedProfiles,
     pub resource_generation: NonZeroU64,
 }
 
 impl ClientSession {
+    /// Whether RTC created an SCTP association, independent of the compiled engine.
+    pub fn has_sctp(&self) -> bool {
+        self.rtc.data_channel_capacity().is_some()
+    }
+
     /// Host correlation identity, independent of the negotiated control SSRC pair.
     pub fn generation(&self) -> NonZeroU64 {
         self.generation

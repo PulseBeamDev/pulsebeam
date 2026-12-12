@@ -87,7 +87,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     ));
     let mut blocked = false;
     let mut originals = 0;
-    let mut next_sequence = first_sequence;
+    let mut next_position = u64::from(first_sequence);
     let mut held = None;
     let mut records = Vec::new();
     let mut queued_second = false;
@@ -118,11 +118,12 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
             let Event::Rtp { mid, packet, .. } = &event else {
                 return;
             };
-            if next_sequence == first_sequence {
+            if next_position == u64::from(first_sequence) {
                 assert_eq!(packet.payload.len(), CAP - (12 + 4 + 8 + 16 + 2));
             }
-            assert_eq!(packet.header.sequence, next_sequence);
-            next_sequence = next_sequence.wrapping_add(1);
+            assert_eq!(packet.position, next_position);
+            assert_eq!(u64::from(packet.header.sequence), next_position & 0xffff);
+            next_position += 1;
             assert_eq!(packet.header.timestamp, timestamp);
             if held.is_none() {
                 assert!(!receiver.push_event(stale_scope, now, &event).unwrap());

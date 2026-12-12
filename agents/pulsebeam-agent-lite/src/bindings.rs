@@ -24,7 +24,6 @@ use pulsebeam_proto::{
 };
 use pulsebeam_rtc::{
     BoundedRtp, Event, RtcConnection, RtpBinding, RtpConfigurationError, RtpConfigurationPatch,
-    RtpPacket, UdpRtpControlStream,
 };
 use thiserror::Error;
 
@@ -35,7 +34,7 @@ pub struct Bindings {
     closed: bool,
     last_resource: u64,
     slots: BTreeMap<u64, Slot>,
-    inbound: BTreeMap<u32, u64>,
+    by_primary: BTreeMap<u32, u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,7 +141,26 @@ enum Adapter {
     MediaReceiver(Box<jitter::Buffer<MediaScope, RtpPacket, Instant>>),
 }
 
-pub use pulsebeam_rtc::{MediaScope, RejectedRtp, RtpExtension, RtpPayload, WriteError};
+pub use pulsebeam_rtc::{
+    MediaPayloadBitrate, MediaScope, ReceiverReport, RejectedRtp, RtpExtension, RtpPacket,
+    RtpPayload, SenderReport, WriteError,
+};
+
+/// One normalized primary. The immutable bytes can be shared with independent consumers.
+pub struct Primary<'a> {
+    pub scope: MediaScope,
+    pub resource: u64,
+    pub packet: &'a RtpPacket,
+}
+
+#[derive(Debug)]
+pub enum Feedback<'a> {
+    Sender(MediaScope, &'a SenderReport),
+    Receiver(MediaScope, &'a ReceiverReport),
+    Refresh(MediaScope),
+    /// Connection-wide, not a per-encoding allocation.
+    Budget(MediaPayloadBitrate),
+}
 
 fn resource_id(scope: MediaScope) -> Option<u64> {
     u64::try_from(scope.owner().get() & u128::from(u64::MAX)).ok()
@@ -247,7 +265,7 @@ impl Bindings {
             closed: false,
             last_resource: 0,
             slots: BTreeMap::new(),
-            inbound: BTreeMap::new(),
+            by_primary: BTreeMap::new(),
         }
     }
 
@@ -255,11 +273,24 @@ impl Bindings {
         &self.session
     }
 
-    /// Drive network input, connection lifecycle and the fixed control stream.
-    /// Media writes and RTP configuration changes belong to this owner. If
-    /// polling RTC directly, check `authorizes` before a scoped handoff.
-    pub fn transport_mut(&mut self) -> (&mut RtcConnection, &mut UdpRtpControlStream) {
-        (&mut self.session.rtc, &mut self.session.control)
+    pub fn control_payload<'a>(&self, event: &'a pump::Event) -> Option<&'a [u8]> {
+        self.check_generation(event.generation).ok()?;
+        Some(self.session.control.receive_payload(&event.inner)?.as_ref())
+    }
+
+    pub fn submit_control(&mut self, at: Instant, payload: Vec<u8>) -> Result<(), WriteError> {
+        if self.closed {
+            return Err(WriteError::Closed);
+        }
+        if payload.len() > MAX_CONTROL_BYTES {
+            return Err(WriteError::RtpTooLarge);
+        }
+        self.session.control.write_payload(
+            &mut self.session.rtc,
+            at,
+            &payload.into(),
+            MAX_UDP_PAYLOAD_BYTES.into(),
+        )
     }
 
     /// Connect the desired state only after the real protected control envelope is usable.
@@ -316,13 +347,7 @@ impl Bindings {
                 break;
             };
             self.check_generation(message.generation)?;
-            let (rtc, stream) = self.transport_mut();
-            match stream.write_payload(
-                rtc,
-                at,
-                &message.payload.into(),
-                MAX_UDP_PAYLOAD_BYTES.into(),
-            ) {
+            match self.submit_control(at, message.payload) {
                 Ok(()) => (),
                 Err(WriteError::WouldBlock) => break,
                 Err(error) => return Err(Error::ControlWrite(error)),
@@ -336,7 +361,7 @@ impl Bindings {
     pub fn receive_control(
         &mut self,
         control: &mut LiteControl,
-        event: &Event,
+        event: &pump::Event,
         at: Instant,
         elapsed: Duration,
     ) -> Result<Option<Update>, Error> {
@@ -345,9 +370,7 @@ impl Bindings {
             return Ok(None);
         }
         let update = self
-            .session
-            .control
-            .receive_payload(event)
+            .control_payload(event)
             .and_then(|payload| control.receive(generation, payload, elapsed));
         if let Some(Update::Resource(result)) = &update {
             self.observe_result(generation, result, at)?;
@@ -566,9 +589,7 @@ impl Bindings {
                     control: live.clone(),
                     at: now,
                 });
-                if installed.preparation.direction() == Direction::EdgeToClient {
-                    self.inbound.insert(installed.instance.primary, resource);
-                }
+                self.by_primary.insert(installed.instance.primary, resource);
                 Ok(true)
             }
             outcome
@@ -598,24 +619,60 @@ impl Bindings {
             .find(|(_, live)| live.preparation.target() == target)
     }
 
-    /// Correlate a normalized inbound primary, using the generation of the
-    /// original RTC event. Neither pending nor retired instances can match.
-    pub fn incoming(&self, generation: u64, event: &Event) -> Option<(u64, LiveBinding<'_>)> {
-        self.check_generation(generation).ok()?;
+    /// Each pump output carries the original generation. The same event can
+    /// be borrowed by a forwarder and a local stage without a second receive.
+    pub fn primary<'a>(&self, event: &'a pump::Event) -> Option<Primary<'a>> {
+        self.check_generation(event.generation).ok()?;
         let Event::Rtp {
             mid,
             rid: None,
             packet,
-        } = event
+        } = &event.inner
         else {
             return None;
         };
-        let resource = *self.inbound.get(&packet.header.ssrc)?;
+        let (resource, live) =
+            self.report_leg(packet.header.ssrc, Direction::EdgeToClient, packet.arrival)?;
+        (mid.as_ref() == live.rtp.mid && packet.header.payload_type == live.rtp.codec.payload_type)
+            .then_some(Primary {
+                resource,
+                scope: live.scope,
+                packet,
+            })
+    }
+
+    fn report_leg(
+        &self,
+        ssrc: u32,
+        direction: Direction,
+        arrival: Instant,
+    ) -> Option<(u64, LiveBinding<'_>)> {
+        let resource = *self.by_primary.get(&ssrc)?;
         let live = self.live(resource)?;
-        (mid.as_ref() == live.rtp.mid
-            && packet.header.payload_type == live.rtp.codec.payload_type
-            && packet.arrival >= live.admitted_at)
+        (live.preparation.direction() == direction && arrival >= live.admitted_at)
             .then_some((resource, live))
+    }
+
+    pub fn feedback<'a>(&self, event: &'a pump::Event) -> Option<Feedback<'a>> {
+        self.check_generation(event.generation).ok()?;
+        match &event.inner {
+            Event::SenderReport(report) => {
+                let (_, live) =
+                    self.report_leg(report.ssrc, Direction::EdgeToClient, report.arrival)?;
+                Some(Feedback::Sender(live.scope, report))
+            }
+            Event::ReceiverReport(report) => {
+                let (_, live) =
+                    self.report_leg(report.ssrc, Direction::ClientToEdge, report.arrival)?;
+                (report.mid.as_ref() == live.rtp.mid)
+                    .then_some(Feedback::Receiver(live.scope, report))
+            }
+            Event::ScopedKeyframeRequested { scope } if self.authorizes(*scope) => {
+                Some(Feedback::Refresh(*scope))
+            }
+            Event::BandwidthEstimate(rate) => Some(Feedback::Budget(*rate)),
+            _ => None,
+        }
     }
 
     pub fn enqueue_record(
@@ -650,20 +707,23 @@ impl Bindings {
     /// Return the resource whose assembly the host can now poll.
     pub fn push_record_event(
         &mut self,
-        generation: u64,
         now: Instant,
-        event: &Event,
+        event: &pump::Event,
     ) -> Result<Option<u64>, Error> {
-        let Some((resource, live)) = self.incoming(generation, event) else {
+        let Some(Primary {
+            resource, scope, ..
+        }) = self.primary(event)
+        else {
             return Ok(None);
         };
-        let scope = live.scope;
         let Some(Adapter::ByteReceiver(receiver)) =
             self.slots.get_mut(&resource).and_then(Slot::live_adapter)
         else {
             return Ok(None);
         };
-        Ok(receiver.push_event(scope, now, event)?.then_some(resource))
+        Ok(receiver
+            .push_event(scope, now, &event.inner)?
+            .then_some(resource))
     }
 
     pub fn poll_record_receive(
@@ -696,17 +756,17 @@ impl Bindings {
     /// admitted lifetime. Old identities cannot consume the new buffer.
     pub fn push_media_event(
         &mut self,
-        generation: u64,
         now: Instant,
-        event: &Event,
+        event: &pump::Event,
     ) -> Result<Option<u64>, Error> {
-        let Event::Rtp { packet, .. } = event else {
+        let Some(Primary {
+            resource,
+            scope: source,
+            packet,
+        }) = self.primary(event)
+        else {
             return Ok(None);
         };
-        let Some((resource, live)) = self.incoming(generation, event) else {
-            return Ok(None);
-        };
-        let source = live.scope;
         let Some(Adapter::MediaReceiver(buffer)) =
             self.slots.get_mut(&resource).and_then(Slot::live_adapter)
         else {
@@ -805,7 +865,7 @@ impl Bindings {
     /// Even if RTC is closing and rejects removal, no app state is retained.
     pub fn disconnect(&mut self) -> Result<(), Error> {
         self.closed = true;
-        self.inbound.clear();
+        self.by_primary.clear();
         let mut failure = None;
         for (_, slot) in std::mem::take(&mut self.slots) {
             if let Slot::Installed(installed) = slot
@@ -826,7 +886,7 @@ impl Bindings {
 
     fn retire(&mut self, resource: u64) -> Result<(), Error> {
         if let Some(Slot::Installed(installed)) = self.slots.remove(&resource) {
-            self.inbound.remove(&installed.instance.primary);
+            self.by_primary.remove(&installed.instance.primary);
             retire(&mut self.session.rtc, installed.instance.primary)?;
         }
         Ok(())

@@ -25,7 +25,7 @@ use pulsebeam_proto::{
         validation::BYTE_RECORD_CLOCK_RATE,
     },
 };
-use pulsebeam_rtc::{ConnectionEntropy, Event};
+use pulsebeam_rtc::ConnectionEntropy;
 use pulsebeam_runtime::rand::{Rng, RngCore};
 use pulsebeam_udp::UdpSocket;
 
@@ -593,7 +593,7 @@ impl Carrier {
             now.into_std(),
             origin.into_std(),
             |_, _, event, update| {
-                if matches!(event, Event::Connected) && !self.ready {
+                if event.connected() && !self.ready {
                     Some(None)
                 } else {
                     update.map(Some)

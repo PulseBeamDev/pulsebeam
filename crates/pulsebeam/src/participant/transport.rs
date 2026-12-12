@@ -1621,6 +1621,7 @@ mod tests {
         transport.defer_fabric_sender_report(report);
         assert_eq!(transport.claim_fabric_sender_report(0, mid), None);
         let packet = pulsebeam_rtc::RtpPacket {
+            position: 65535,
             arrival: report.arrival,
             header: pulsebeam_rtc::RtpHeader {
                 sequence: 65535,
