@@ -1,7 +1,7 @@
 #[path = "support/destination.rs"]
 mod destination;
-#[path = "support/quic.rs"]
-mod quic;
+#[path = "support/lite.rs"]
+mod lite;
 mod support;
 
 use destination::DestinationServer;
@@ -132,7 +132,7 @@ async fn recovery_slice(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn native_platform_smoke() -> TestResult<()> {
-    let (destination, quic_endpoint, metrics_address) = quic::start_destination().await?;
+    let (destination, lite_endpoint, metrics_address) = lite::start_destination().await?;
     let server = StaticServer::start(root()?).await?;
     let room = RoomId::new("public-web-contract")?;
     let expires_at = authorization_expiry()?;
@@ -218,16 +218,16 @@ async fn native_platform_smoke() -> TestResult<()> {
         )
         .await?;
         assert_eq!(rejections, 0, "connected-media: unhandled completion");
-        quic::wait_for_fabric_rtp_admissions(metrics_address).await?;
+        lite::wait_for_fabric_rtp_admissions(metrics_address).await?;
         navigate(&bidi, &context, fixture.url("tests/uniffi-fixture.html")).await?;
         let _: () = evaluate_json(&bidi, &context, LOAD).await?;
-        quic::witness(
+        lite::witness(
             &bidi,
             &context,
             &destination,
-            &quic_endpoint,
+            &lite_endpoint,
             expires_at,
-            include_str!("contracts/quic-agent-smoke.js"),
+            include_str!("contracts/lite-agent-smoke.js"),
         )
         .await?;
         let source_room = RoomId::new("react-native-source")?;

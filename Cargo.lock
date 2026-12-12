@@ -4053,7 +4053,7 @@ dependencies = [
  "log",
  "pulsebeam",
  "pulsebeam-agent-core",
- "pulsebeam-agent-quic",
+ "pulsebeam-agent-lite",
  "pulsebeam-core",
  "pulsebeam-proto",
  "pulsebeam-runtime",

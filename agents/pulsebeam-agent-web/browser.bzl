@@ -20,7 +20,9 @@ def browser_test(name, source, assets, env, contracts = [], live = False, featur
             "//server/rust:pulsebeam-server",
         ] + ([
             "//agents/pulsebeam-agent-core:pulsebeam-agent-core",
-            "//agents/pulsebeam-agent-quic:executor",
+            "//agents/pulsebeam-agent-lite",
+            "//agents/pulsebeam-agent-lite:packet_client",
+            "//crates/pulsebeam:lite_fixture",
             "//crates/pulsebeam:pulsebeam",
             "//crates/pulsebeam-runtime:pulsebeam-runtime",
             "//crates/pulsebeam-testdata",

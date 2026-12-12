@@ -2,7 +2,7 @@
   const { Agent, AudioSource, DataEvent, PublicationExecution, VideoSource } =
     pulsebeam;
   const { attachMedia } = await import("/sdk/dist/internal/react.js");
-  const room = "quic-browser-smoke";
+  const room = "lite-browser-smoke";
   const peers = new Set();
   const setLocalDescription = RTCPeerConnection.prototype.setLocalDescription;
   RTCPeerConnection.prototype.setLocalDescription = function (...args) {
@@ -47,7 +47,7 @@
   const fail = (lane) => (error) => {
     failure ??= new Error(`${lane}: ${error?.inner?.info?.message ?? error}`);
   };
-  const native = agent.room(room).participant("linux-quic");
+  const native = agent.room(room).participant("linux-lite");
   const videoSubscription = native.video("camera").subscribe({
     visible: true,
     height: 180,
@@ -92,10 +92,10 @@
     const receive = (async () => {
       const event = await incoming.next();
       if (!event || !DataEvent.Message.instanceOf(event)) {
-        throw new Error("browser did not receive QUIC binary DATA");
+        throw new Error("browser did not receive Lite binary DATA");
       }
       const data = Array.from(event.inner.data).join(",");
-      if (data !== "0,255,9") throw new Error(`unexpected QUIC DATA ${data}`);
+      if (data !== "0,255,9") throw new Error(`unexpected Lite DATA ${data}`);
       receivedData = true;
     })().catch(fail("DATA receive"));
     const until = Date.now() + 12000;
@@ -142,7 +142,7 @@
       }
     }
     throw new Error(
-      `QUIC browser proof missing: data=${receivedData} video=${decodedFrame} audio=${heard}; error=${failure}; rtp=${JSON.stringify(rtp)}`,
+      `Lite browser proof missing: data=${receivedData} video=${decodedFrame} audio=${heard}; error=${failure}; rtp=${JSON.stringify(rtp)}`,
     );
   } finally {
     RTCPeerConnection.prototype.setLocalDescription = setLocalDescription;

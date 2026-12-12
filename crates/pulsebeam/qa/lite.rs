@@ -259,14 +259,7 @@ impl Client {
                     self.event(HostEvent::Lite(LiteEvent::Closed { generation }))?;
                 }
                 Effect::Lite(LiteEffect::Reconcile { generation }) => {
-                    for change in self.reconcile(generation)? {
-                        match change {
-                            BindingChange::Prepare(_) => {
-                                self.prepare_change(change)?;
-                            }
-                            BindingChange::Retire { .. } => self.bindings_mut()?.apply(change)?,
-                        }
-                    }
+                    self.install(generation)?;
                 }
                 Effect::Timer(TimerEffect::Schedule { timer, after }) if after.is_zero() => {
                     self.event(HostEvent::Timer(TimerEvent::Fired { timer }))?;
@@ -422,6 +415,38 @@ impl Client {
             .reconcile(&mut self.agent, &mut self.control, generation, elapsed)?)
     }
 
+    fn install(&mut self, generation: Generation) -> Result<()> {
+        for change in self.reconcile(generation)? {
+            match change {
+                BindingChange::Prepare(_) => {
+                    self.prepare_change(change)?;
+                }
+                BindingChange::Retire { .. } => self.bindings_mut()?.apply(change)?,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn observe(&mut self, update: Update) -> Result<()> {
+        let generation = self.active()?;
+        match update {
+            Update::Source | Update::Catalog { .. } => self.install(generation)?,
+            Update::Resource(result) => {
+                let ready = self.bindings()?.live(result.resource).is_some();
+                self.agent
+                    .observe_lite_resource(&self.control, generation, result, ready);
+            }
+            Update::ResourceRefused(refusal) => anyhow::bail!("Lite refusal: {refusal:?}"),
+            Update::Ownership(proof) => {
+                if let Some(event) = self.carrier(generation)?.ownership(proof) {
+                    self.event(HostEvent::Lite(event))?;
+                }
+            }
+            Update::Session { .. } => anyhow::bail!("unexpected session update during exchange"),
+        }
+        Ok(())
+    }
+
     pub fn prepare_change(
         &mut self,
         change: BindingChange,
@@ -451,23 +476,31 @@ impl Client {
         now: Instant,
         observe: impl FnMut(&mut Bindings, std::time::Instant, Event, Option<Update>) -> Option<T>,
     ) -> Result<Option<T>> {
+        match self.turn(now, observe)? {
+            udp::Turn::Observed(result) => Ok(Some(result)),
+            udp::Turn::Yield | udp::Turn::Idle(_) => Ok(None),
+            udp::Turn::Closed(reason) => anyhow::bail!("Lite RTC closed: {reason:?}"),
+        }
+    }
+
+    pub fn turn<T>(
+        &mut self,
+        now: Instant,
+        observe: impl FnMut(&mut Bindings, std::time::Instant, Event, Option<Update>) -> Option<T>,
+    ) -> Result<udp::Turn<T>> {
         let active = self.active()?;
         let carrier = self
             .carriers
             .get_mut(&active)
             .context("missing active Lite carrier")?;
-        match udp::drive(
+        Ok(udp::drive(
             &mut carrier.socket,
             &mut carrier.bindings,
             &mut self.control,
             now.into(),
             self.clock_origin.into(),
             observe,
-        )? {
-            udp::Turn::Observed(result) => Ok(Some(result)),
-            udp::Turn::Yield | udp::Turn::Idle(_) => Ok(None),
-            udp::Turn::Closed(reason) => anyhow::bail!("Lite RTC closed: {reason:?}"),
-        }
+        )?)
     }
 }
 
