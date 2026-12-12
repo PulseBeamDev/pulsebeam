@@ -31,7 +31,7 @@ rust_library(
 )
 
 # Neither the protocol engines nor the SDK wire codec enables optional I/O adapters.
-_PORTABLE_DEPS = crate_deps(["arrayvec", "data-encoding", "ed25519-dalek", "http", "serde", "serde_json", "sha3", "thiserror", "tokio", "uuid"]) + ["//crates/pulsebeam-auth"]
+_PORTABLE_DEPS = crate_deps(["arrayvec", "data-encoding", "ed25519-dalek", "http", "serde", "serde_json", "sha3", "thiserror", "uuid"]) + ["//crates/pulsebeam-auth"]
 
 rust_library(
     name = "pulsebeam-core-portable",
@@ -66,7 +66,6 @@ rust_library(
     deps = WASM_DEPS["crates/pulsebeam-core"] + ["//crates/pulsebeam-auth"],
 )
 
-# Keep the native SDK independent of the workspace simulation feature union.
 _HTTP_DEPS = _PORTABLE_DEPS + crate_deps(["reqwest"])
 
 rust_library(
@@ -81,38 +80,6 @@ rust_library(
     lint_config = ":lints",
     aliases = aliases(),
     deps = _HTTP_DEPS,
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-)
-
-rust_library(
-    name = "pulsebeam-core-http-sim",
-    crate_name = "pulsebeam_core",
-    crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
-    compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) + ["//server/auth:development.json"],
-    edition = crate_edition(),
-    crate_features = ["reqwest", "sim"],
-    rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
-    rustc_env_files = [":cargo_env"],
-    lint_config = ":lints",
-    aliases = aliases(),
-    deps = _HTTP_DEPS + crate_deps(["axum", "turmoil"]),
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-)
-
-rust_library(
-    name = "pulsebeam-core-sim",
-    crate_name = "pulsebeam_core",
-    crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
-    compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) + ["//server/auth:development.json"],
-    edition = crate_edition(),
-    crate_features = ["reqwest", "sim", "test-utils"],
-    rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
-    rustc_env_files = [":cargo_env"],
-    lint_config = ":lints",
-    aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-auth"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -229,4 +196,4 @@ test_suite(
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-core", ":core_wire_values", ":dd_eligibility_histories", ":dd_projection_wire_owner"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":pulsebeam-core-sim", ":pulsebeam-core-http", ":pulsebeam-core-http-sim", ":pulsebeam-core-portable", ":unit_tests", ":core_wire_values", ":dd_eligibility_histories", ":dd_projection_wire_owner"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":pulsebeam-core-http", ":pulsebeam-core-portable", ":unit_tests", ":core_wire_values", ":dd_eligibility_histories", ":dd_projection_wire_owner"])

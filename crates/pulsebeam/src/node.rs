@@ -466,8 +466,8 @@ impl NodeBuilder {
 
     /// Configure the HTTP Signaling API to use a pre-bound listener.
     /// Useful for testing with port 0 (ephemeral ports).
-    pub fn with_http_api_listener(mut self, listener: impl Into<TcpListener>) -> Self {
-        self.http_api = Some(ListenerSource::PreBound(listener.into()));
+    pub fn with_http_api_listener(mut self, listener: TcpListener) -> Self {
+        self.http_api = Some(ListenerSource::PreBound(listener));
         self
     }
 
@@ -478,8 +478,8 @@ impl NodeBuilder {
     }
 
     /// Configure the Internal Metrics server to use a pre-bound listener.
-    pub fn with_internal_metrics_listener(mut self, listener: impl Into<TcpListener>) -> Self {
-        self.internal_metrics = Some(ListenerSource::PreBound(listener.into()));
+    pub fn with_internal_metrics_listener(mut self, listener: TcpListener) -> Self {
+        self.internal_metrics = Some(ListenerSource::PreBound(listener));
         self
     }
 

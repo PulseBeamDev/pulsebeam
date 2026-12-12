@@ -37,7 +37,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-tcp:pulsebeam-tcp", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-core:pulsebeam-core-sim", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-udp:pulsebeam-udp-sim"],
+    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-tcp:pulsebeam-tcp", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-core", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-udp:pulsebeam-udp-sim"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 

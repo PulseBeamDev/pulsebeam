@@ -56,4 +56,4 @@ futures-test = "0.3.32"
 default = ["parking_lot"]
 http = ["dep:axum"]
 parking_lot = ["dep:parking_lot", "once_cell/parking_lot"]
-sim = ["pulsebeam-core/sim", "pulsebeam-udp/sim", "dep:turmoil", "dep:pulsebeam-steer"]
+sim = ["pulsebeam-udp/sim", "dep:turmoil", "dep:pulsebeam-steer"]

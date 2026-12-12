@@ -48,8 +48,7 @@ unchanged through application handoffs. Media TCP is not a UDP batch backend:
 server's private `ice_tcp` integration owns admission and bounded flow policy.
 `role::IdleRole` owns the optional low-priority executor and its joined lifecycle;
 `net::tcp` owns native/simulated listener binding, framing adaptation and optional
-HTTP serving. Core's legacy listener can transfer into the runtime adapter
-without a reverse dependency.
+HTTP serving. Pass pre-bound listeners directly to the node builder.
 
 The simulation adapter supplies UDP device I/O to `pulsebeam-udp`. It owns
 reuseport membership, routing classification, and network shaping. Entries are

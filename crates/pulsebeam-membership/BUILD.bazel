@@ -9,19 +9,18 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.r
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
-[rust_library(
-    name = "pulsebeam-membership" + variant,
+rust_library(
+    name = "pulsebeam-membership",
     crate_name = "pulsebeam_membership",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
     edition = crate_edition(),
-    crate_features = ["sim"] if variant else [],
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-core:pulsebeam-core-sim" if variant else "//crates/pulsebeam-core"],
+    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-core"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
-) for variant in ["", "-sim"]]
+)
 
 rust_test(
     name = "unit_tests",
@@ -34,4 +33,4 @@ rust_test(
 
 test_suite(name = "observation_proof", tests = [":unit_tests"])
 rustfmt_test(name = "format", targets = [":pulsebeam-membership"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-membership", ":pulsebeam-membership-sim", ":unit_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-membership", ":unit_tests"])

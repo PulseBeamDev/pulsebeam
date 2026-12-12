@@ -16,8 +16,3 @@ pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-
-[features]
-sim = ["pulsebeam-core/sim"]
-
-[dev-dependencies]

@@ -4144,12 +4144,10 @@ name = "pulsebeam-core"
 version = "0.3.2"
 dependencies = [
  "arrayvec",
- "axum",
  "bolero",
  "bolero-generator",
  "data-encoding",
  "ed25519-dalek",
- "futures",
  "http",
  "pulsebeam-auth",
  "pulsebeam-core",
@@ -4159,8 +4157,6 @@ dependencies = [
  "sha3",
  "str0m",
  "thiserror 2.0.20",
- "tokio",
- "turmoil",
  "uuid",
 ]
 

@@ -8,7 +8,6 @@ use std::{
 };
 
 use pulsebeam_agent_native::Error;
-use pulsebeam_core::net::UdpSocket;
 use pulsebeam_rtc_simulation::{
     ExternalPacket, ManagedRuntime, NetworkAddress, NetworkEndpoint, NetworkError, OutboundKind,
     PacketBridge, SimulationWorld,
@@ -19,7 +18,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use turmoil::net::{TcpStream, tcp::OwnedWriteHalf};
+use turmoil::net::{TcpStream, UdpSocket, tcp::OwnedWriteHalf};
 
 const PACKETS: usize = 128;
 const TASKS: usize = 512;
