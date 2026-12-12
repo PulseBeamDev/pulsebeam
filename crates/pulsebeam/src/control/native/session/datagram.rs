@@ -61,22 +61,6 @@ impl NativeSession {
         self.resource_wire.as_ref()?.revision(resource)
     }
 
-    pub(super) fn reject_control(
-        &mut self,
-        resource: u64,
-        code: wire::FailureCode,
-    ) -> Result<(), InputError> {
-        let reducer = self
-            .resource_wire
-            .as_mut()
-            .ok_or(OutputError::InvalidObservation)?;
-        let pending = reducer
-            .applying(resource)
-            .ok_or(OutputError::InvalidObservation)?;
-        reducer.refuse(pending, code);
-        Ok(())
-    }
-
     pub(crate) fn apply_control_intent(
         &mut self,
         request: wire::ResourceRequest,
@@ -94,7 +78,6 @@ impl NativeSession {
         if self.reserves_web_resource_keys && !wire::datagram::is_web_resource_key(resource) {
             return Err(InputError::Resource(Refusal::Structure));
         }
-        let revision = intent.revision;
         let key = Key::Owned(resource);
         let owned = self.rows.get(&key).and_then(|row| row.owned.as_ref());
         let has_binding = owned.is_some_and(|owned| !owned.retired);
@@ -107,26 +90,18 @@ impl NativeSession {
         let evaluation = reducer
             .evaluate(request, |request| resolve(request, binding))
             .map_err(InputError::Resource)?;
-        use wire::desired_state::Value;
-        let value = match evaluation {
-            Evaluation::Apply(_, spec) => Some(Value::Present(Box::new(spec))),
-            Evaluation::Cutoff(_) if has_binding => Some(Value::Absent(true)),
-            Evaluation::Cutoff(op) => {
-                reducer.settled(op);
+        let change = match evaluation {
+            Evaluation::Apply(operation, spec) => Some((operation, Some(Box::new(spec)))),
+            Evaluation::Cutoff(operation) if has_binding => Some((operation, None)),
+            Evaluation::Cutoff(operation) => {
+                reducer.settled(operation);
                 None
             }
             Evaluation::Replay => None,
         };
         let mut command = None;
-        if let Some(value) = value {
-            if self.apply_desired(
-                resource,
-                wire::DesiredState {
-                    revision,
-                    value: Some(value),
-                },
-                DesiredInput::Datagram,
-            )? {
+        if let Some((operation, spec)) = change {
+            if self.apply_change(ExecutionChange::Datagram(operation), spec)? {
                 command = Some(self.retirement_command(resource)?);
             }
             if self.source_waits.contains_key(&resource) {
@@ -198,32 +173,16 @@ impl NativeSession {
             return Ok(None);
         };
         if let Some(row) = self.rows.get(&Key::Owned(resource))
-            && !row.owned.as_ref().is_some_and(|owned| owned.retired)
-            && reducer.revision(resource) == Some(row.value.evaluated_revision)
+            && let Some(owned) = row.owned.as_ref().filter(|owned| !owned.retired)
+            && let ExecutionChange::Datagram(operation) = owned.change
+            && operation.revision() == row.value.evaluated_revision
         {
-            if let Some(rejection) = &row.value.rejection {
-                reducer
-                    .observe(
-                        resource,
-                        row.value.evaluated_revision,
-                        Outcome::Failure(rejection.clone()),
-                    )
-                    .map_err(resource_output_error)?;
-            } else if matches!(
-                row.value.value.as_ref(),
-                Some(wire::confirmed_state::Value::SubscriptionSelector(_))
-            ) && authorized
-            {
-                reducer
-                    .observe(
-                        resource,
-                        row.value.evaluated_revision,
-                        Outcome::Selector(wire::control_result::SelectorAccepted {}),
-                    )
-                    .map_err(resource_output_error)?;
-            } else if let Some(wire::confirmed_state::Value::Owned(live)) = row.value.value.as_ref()
-            {
-                let outcome = match live.execution() {
+            let outcome = match (&row.value.rejection, row.value.value.as_ref()) {
+                (Some(failure), _) => Some(Outcome::Failure(failure.clone())),
+                (_, Some(wire::confirmed_state::Value::SubscriptionSelector(_))) if authorized => {
+                    Some(Outcome::Selector(wire::control_result::SelectorAccepted {}))
+                }
+                (_, Some(wire::confirmed_state::Value::Owned(live))) => match live.execution() {
                     wire::ExecutionStatus::Installed | wire::ExecutionStatus::Disabled
                         if authorized =>
                     {
@@ -239,13 +198,14 @@ impl NativeSession {
                     wire::ExecutionStatus::Failed => {
                         live.execution_failure.clone().map(Outcome::Failure)
                     }
-                    _ => return Ok(None),
-                };
-                if let Some(outcome) = outcome {
-                    reducer
-                        .observe(resource, row.value.evaluated_revision, outcome)
-                        .map_err(resource_output_error)?;
-                }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(outcome) = outcome {
+                reducer
+                    .observe(operation, outcome)
+                    .map_err(resource_output_error)?;
             }
         }
         if self.closed {

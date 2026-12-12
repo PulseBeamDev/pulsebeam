@@ -26,7 +26,18 @@ pub enum Refusal {
 pub struct Operation {
     generation: NonZeroU64,
     resource: u64,
-    version: u64,
+    revision: u64,
+    cutoff: bool,
+}
+
+impl Operation {
+    pub fn resource(self) -> u64 {
+        self.resource
+    }
+
+    pub fn revision(self) -> u64 {
+        self.revision
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -46,6 +57,7 @@ struct Entry {
 enum Stage {
     Applying,
     Evaluated(Outcome),
+    Refused(Outcome),
     Cutting(Outcome),
     Terminal(Outcome),
 }
@@ -110,7 +122,8 @@ impl Reducer {
         let operation = Operation {
             generation: self.generation,
             resource,
-            version,
+            revision: intent.revision,
+            cutoff: retiring,
         };
         let (stage, effect) = if retiring {
             let outcome = Outcome::Retired(Retired {});
@@ -129,7 +142,7 @@ impl Reducer {
             match validate(&request) {
                 Ok(prepared) => (Stage::Applying, Evaluation::Apply(operation, prepared)),
                 Err(code) => (
-                    Stage::Evaluated(Outcome::Failure(failure(code))),
+                    Stage::Refused(Outcome::Failure(failure(code))),
                     Evaluation::Replay,
                 ),
             }
@@ -149,21 +162,13 @@ impl Reducer {
         self.entries.get(&resource).map(Entry::revision)
     }
 
-    pub fn applying(&self, resource: u64) -> Option<Operation> {
-        let entry = self.entries.get(&resource)?;
-        matches!(entry.stage, Stage::Applying).then_some(Operation {
-            generation: self.generation,
-            resource,
-            version: entry.version,
-        })
-    }
-
     pub fn cutoff(&self, resource: u64) -> Option<Operation> {
         let entry = self.entries.get(&resource)?;
         matches!(entry.stage, Stage::Cutting(_)).then_some(Operation {
             generation: self.generation,
             resource,
-            version: entry.version,
+            revision: entry.revision(),
+            cutoff: true,
         })
     }
 
@@ -192,24 +197,19 @@ impl Reducer {
         if !matches!(entry.stage, Stage::Applying) {
             return false;
         }
-        entry.stage = Stage::Evaluated(outcome);
+        entry.stage = match outcome {
+            Outcome::Failure(_) => Stage::Refused(outcome),
+            _ => Stage::Evaluated(outcome),
+        };
         true
     }
 
     /// Project an authoritative owner fact after the carrier, grant and match
     /// have been checked. The owner must serialize these facts with cutoff.
-    pub fn observe(
-        &mut self,
-        resource: u64,
-        revision: u64,
-        outcome: Outcome,
-    ) -> Result<(), Refusal> {
-        let Some(entry) = self.entries.get_mut(&resource) else {
+    pub fn observe(&mut self, operation: Operation, outcome: Outcome) -> Result<(), Refusal> {
+        let Some(entry) = self.exact(operation) else {
             return Ok(());
         };
-        if entry.revision() != revision {
-            return Ok(());
-        }
         if !matches!(
             outcome,
             Outcome::Live(_) | Outcome::Failure(_) | Outcome::Selector(_)
@@ -246,7 +246,8 @@ impl Reducer {
         Ok(Some(Operation {
             generation: self.generation,
             resource,
-            version,
+            revision: entry.revision(),
+            cutoff: true,
         }))
     }
 
@@ -264,7 +265,9 @@ impl Reducer {
     pub fn observation(&self, resource: u64) -> Option<ResourceObservation> {
         let entry = self.entries.get(&resource)?;
         let outcome = match &entry.stage {
-            Stage::Evaluated(outcome) | Stage::Terminal(outcome) => outcome.clone(),
+            Stage::Evaluated(outcome) | Stage::Refused(outcome) | Stage::Terminal(outcome) => {
+                outcome.clone()
+            }
             _ => return None,
         };
         Some(ResourceObservation {
@@ -283,7 +286,11 @@ impl Reducer {
             return None;
         }
         let entry = self.entries.get_mut(&operation.resource)?;
-        (entry.version == operation.version).then_some(entry)
+        // A spontaneous cutoff and its preceding apply share a revision.
+        // Observation versions can advance many times within that revision.
+        (entry.revision() == operation.revision
+            && matches!(entry.stage, Stage::Cutting(_)) == operation.cutoff)
+            .then_some(entry)
     }
 }
 

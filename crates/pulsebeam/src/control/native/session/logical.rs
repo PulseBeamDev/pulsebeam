@@ -372,8 +372,8 @@ impl NativeSession {
                 }
                 let active = owned.active.take().is_some();
                 let terminal = owned.retired;
-                let needs_evaluation = row.value.evaluated_revision < owned.target.revision;
-                let revision = owned.target.revision;
+                let revision = owned.change.revision();
+                let needs_evaluation = row.value.evaluated_revision < revision;
                 owned.logical_binding = None;
                 owned.receiver_binding = None;
                 self.logical_bindings.remove(&id);

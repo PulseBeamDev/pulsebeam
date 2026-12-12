@@ -91,11 +91,22 @@ fn out_of_order_requests_and_lost_results_do_not_repeat_effects() {
     );
     assert_eq!(reducer.observation(1).as_ref(), Some(&lost));
 
+    // An observation update advances the version, not the execution identity.
+    let failed = Outcome::Failure(failure(FailureCode::InternalFailure));
+    reducer.observe(op, failed.clone()).unwrap();
+    let updated = reducer.observation(1).unwrap();
+    assert_ne!(updated, lost);
+    reducer.observe(op, failed).unwrap();
+    assert_eq!(reducer.observation(1).as_ref(), Some(&updated));
+    reducer.observe(op, Outcome::Live(live())).unwrap();
+    assert_ne!(reducer.observation(1).as_ref(), Some(&updated));
+
     let cutoff = reducer
         .revoke(1, FailureCode::PermissionDenied)
         .unwrap()
         .unwrap();
     assert!(!reducer.ready(op, live(), READY));
+    assert!(!reducer.settled(op));
     assert!(reducer.observation(1).is_none());
     assert!(reducer.settled(cutoff));
     assert_eq!(

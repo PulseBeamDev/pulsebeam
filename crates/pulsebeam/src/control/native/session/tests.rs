@@ -1268,8 +1268,8 @@ fn proposals_use_one_connection_counter_without_legacy_fallback() {
             .owned
             .as_ref()
             .unwrap()
-            .target
-            .revision,
+            .change
+            .revision(),
         1
     );
     assert_eq!(session.take_preparation().unwrap().unwrap().reference, 1);
@@ -1356,7 +1356,7 @@ fn overlapping_proposals_cannot_replace_queued_or_active_targets() {
                 Err(InputError::Revision)
             ));
             let owned = session.rows[&Key::Owned(1)].owned.as_ref().unwrap();
-            assert_eq!(owned.target.revision, 1);
+            assert_eq!(owned.change.revision(), 1);
             assert_eq!(owned.declaration, publication("topic", true));
             if let Some(work) = work {
                 assert_eq!(owned.active, Some(work.stamp()));
@@ -1388,8 +1388,8 @@ fn overlapping_proposals_cannot_replace_queued_or_active_targets() {
             .owned
             .as_ref()
             .unwrap()
-            .target
-            .revision,
+            .change
+            .revision(),
         2
     );
 }
@@ -1457,8 +1457,8 @@ fn publication_admission_is_bounded_including_pending_and_releases_after_cutoff(
                 .owned
                 .as_ref()
                 .unwrap()
-                .target
-                .revision
+                .change
+                .revision()
         })
         .collect();
     input(
@@ -1499,8 +1499,8 @@ fn publication_admission_is_bounded_including_pending_and_releases_after_cutoff(
                 .owned
                 .as_ref()
                 .unwrap()
-                .target
-                .revision)
+                .change
+                .revision())
             .collect::<Vec<_>>()
     );
     assert!(!session.publications.values().any(|owner| *owner == 66));
@@ -1515,8 +1515,8 @@ fn publication_admission_is_bounded_including_pending_and_releases_after_cutoff(
             .owned
             .as_ref()
             .unwrap()
-            .target
-            .revision,
+            .change
+            .revision(),
         67
     );
     input(&mut session, vec![absent(1, 68)]).unwrap();
