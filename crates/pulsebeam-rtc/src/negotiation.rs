@@ -1388,7 +1388,7 @@ fn parse_codecs(
     let params = line
         .rtp_params()
         .into_iter()
-        .filter(|parameter| line.pts.iter().any(|offered| **offered == *parameter.pt))
+        .filter(|parameter| line.pts.contains(&parameter.pt()))
         .collect::<Vec<_>>();
     if params.is_empty() || params.len() > MAX_PAYLOAD_TYPES {
         return Err(NegotiationError::invalid());
@@ -1397,14 +1397,11 @@ fn parse_codecs(
     let mut payloads = Vec::new();
     let mut repairable = BTreeSet::new();
     for parameter in &params {
-        let clock_rate = u32::from(std::num::NonZeroU32::from(parameter.spec.clock_rate));
+        let pt = *parameter.pt();
+        let spec = parameter.spec();
+        let clock_rate = u32::from(std::num::NonZeroU32::from(spec.clock_rate));
         use str0m::format::Codec;
-        let name = match (
-            kind,
-            parameter.spec.codec,
-            clock_rate,
-            parameter.spec.channels,
-        ) {
+        let name = match (kind, spec.codec, clock_rate, spec.channels) {
             (SectionKind::Audio, Codec::Opus, 48_000, Some(2)) => Some("opus"),
             (SectionKind::Video, Codec::H264, 90_000, None) => Some("h264"),
             (SectionKind::Video, Codec::Av1, 90_000, None) if capabilities.is_some() => Some("av1"),
@@ -1414,12 +1411,12 @@ fn parse_codecs(
         };
         if let Some(name) = name {
             let capability = if let Some(capabilities) = capabilities {
-                let fmtp = codec_fmtp(raw, *parameter.pt)?;
+                let fmtp = codec_fmtp(raw, pt)?;
                 let Some(capability) = capabilities.codecs.iter().find(|capability| {
                     let parameters = &capability.parameters;
                     parameters.name.eq_ignore_ascii_case(name)
                         && parameters.clock_rate == clock_rate
-                        && parameters.channels == parameter.spec.channels.map(u16::from)
+                        && parameters.channels == spec.channels.map(u16::from)
                         && parameters.fmtp == fmtp
                 }) else {
                     continue;
@@ -1432,7 +1429,7 @@ fn parse_codecs(
                 capability.is_none_or(|capability| capability.parameters.feedback.contains(name))
             };
             if capability.is_none_or(|capability| capability.repair) {
-                repairable.insert(*parameter.pt);
+                repairable.insert(pt);
             }
             let profile = if let Some(capability) = capability {
                 capability
@@ -1440,26 +1437,24 @@ fn parse_codecs(
                     .profile()
                     .ok_or_else(NegotiationError::unsupported)?
             } else {
-                parse_codec_profile(raw, *parameter.pt, kind)?
+                parse_codec_profile(raw, pt, kind)?
             };
-            payloads.push(*parameter.pt);
+            payloads.push(pt);
             codecs.push(crate::CodecInfo {
-                payload_type: *parameter.pt,
+                payload_type: pt,
                 profile,
                 clock_rate,
-                channels: parameter.spec.channels,
+                channels: spec.channels,
                 retransmission_payload_type: None,
-                nack: allows_feedback("nack") && codec_feedback(raw, *parameter.pt, "nack"),
-                twcc: allows_feedback("transport-cc")
-                    && codec_feedback(raw, *parameter.pt, "transport-cc"),
-                rfc8888: allows_feedback("ack ccfb")
-                    && codec_feedback(raw, *parameter.pt, "ack ccfb"),
+                nack: allows_feedback("nack") && codec_feedback(raw, pt, "nack"),
+                twcc: allows_feedback("transport-cc") && codec_feedback(raw, pt, "transport-cc"),
+                rfc8888: allows_feedback("ack ccfb") && codec_feedback(raw, pt, "ack ccfb"),
                 pli: kind == SectionKind::Video
                     && allows_feedback("nack pli")
-                    && codec_feedback(raw, *parameter.pt, "nack pli"),
+                    && codec_feedback(raw, pt, "nack pli"),
                 fir: kind == SectionKind::Video
                     && allows_feedback("ccm fir")
-                    && codec_feedback(raw, *parameter.pt, "ccm fir"),
+                    && codec_feedback(raw, pt, "ccm fir"),
             });
         }
     }
