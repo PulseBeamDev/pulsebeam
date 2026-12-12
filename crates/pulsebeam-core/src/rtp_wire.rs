@@ -1,6 +1,6 @@
 //! Bounded RTP serialization using destination wire parameters.
 
-use crate::packet::RtpPacket;
+use crate::packet::{RtpPacket, mux_payload_type};
 
 pub mod resource;
 
@@ -23,10 +23,7 @@ pub enum BareRtpError {
 
 impl BareRtp {
     pub fn new(ssrc: u32, payload_type: u8, wire_bytes: u16) -> Option<Self> {
-        (ssrc != 0
-            && payload_type <= 127
-            && !(64..=95).contains(&payload_type)
-            && usize::from(wire_bytes) >= RTP_HEADER_BYTES)
+        (ssrc != 0 && mux_payload_type(payload_type) && usize::from(wire_bytes) >= RTP_HEADER_BYTES)
             .then_some(Self {
                 ssrc,
                 payload_type,
@@ -196,7 +193,7 @@ impl RtpHeader {
         ) else {
             return false;
         };
-        if packet.capacity() < layout.bytes || self.payload_type > 127 {
+        if packet.capacity() < layout.bytes || !mux_payload_type(self.payload_type) {
             return false;
         }
         packet.clear();

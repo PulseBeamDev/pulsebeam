@@ -268,9 +268,9 @@ impl RtpProfile {
             PayloadFormat::ByteRecord { .. } => false,
         };
         if self.id == 0
-            || !valid_payload_type(self.payload_type)
+            || !validation::mux_payload_type(self.payload_type.into())
             || self.rtx_payload_type.is_some_and(|pt| {
-                !valid_payload_type(pt)
+                !validation::mux_payload_type(pt.into())
                     || (carrier == ResourceCarrier::Lite && pt < 96)
                     || pt == self.payload_type
             })
@@ -640,10 +640,6 @@ fn consistent<K: Ord, V: PartialEq>(
         Entry::Occupied(entry) if entry.get() == &value => Ok(()),
         Entry::Occupied(_) => Err(InvalidProfile),
     }
-}
-
-fn valid_payload_type(pt: u8) -> bool {
-    pt <= 127 && !(64..=95).contains(&pt)
 }
 
 fn bounded_feedback(values: &[String]) -> bool {

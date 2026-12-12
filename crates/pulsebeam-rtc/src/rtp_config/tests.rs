@@ -1502,6 +1502,9 @@ fn malformed_and_unsupported_envelopes_cannot_partially_replace_accepted_media()
     next.outbound[0].codec.repair_payload_type = Some(96);
     cases.push(next);
     let mut next = configured.clone();
+    next.inbound[0].codec.repair_payload_type = Some(95);
+    cases.push(next);
+    let mut next = configured.clone();
     next.outbound[0].encodings[0].repair = None;
     cases.push(next);
     let mut next = configured.clone();

@@ -288,6 +288,47 @@ fn wrong_scope_and_oversize_packets_do_not_establish_an_ordering_origin() {
 }
 
 #[test]
+fn sctp_compound_feedback_never_establishes_a_byte_receive_origin() {
+    let stream = ByteStream::new(15, 103, 128).unwrap();
+    let mut rx = receiver(stream);
+    let rr = [0x80, 201, 0, 1, 0, 0, 0, 15];
+    let sdes = [0x81, 202, 0, 2, 0, 0, 0, 15, 1, 1, b'a', 0];
+    let feedback: [(&str, &[u8]); 5] = [
+        (
+            "TWCC",
+            &[
+                0x8f, 205, 0, 4, 0, 0, 0, 15, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1,
+            ],
+        ),
+        ("CCFB", &[0x8b, 205, 0, 2, 0, 0, 0, 15, 0, 0, 0, 1]),
+        (
+            "TMMBR",
+            &[
+                0x83, 205, 0, 4, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 2, 0,
+            ],
+        ),
+        ("TMMBN", &[0x84, 205, 0, 2, 0, 0, 0, 15, 0, 0, 0, 0]),
+        (
+            "REMB",
+            &[
+                0x8f, 206, 0, 5, 0, 0, 0, 15, 0, 0, 0, 0, b'R', b'E', b'M', b'B', 1, 0, 2, 0, 0, 0,
+                0, 15,
+            ],
+        ),
+    ];
+    for (name, member) in feedback {
+        let compound = [rr.as_slice(), sdes.as_slice(), member].concat();
+        for wire in [compound.as_slice(), member] {
+            assert!(rx.push(NOW, NOW, wire).is_err(), "{name}");
+        }
+    }
+    assert_eq!(rx.deadline(), None);
+    let record = fragments(stream, u16::MAX, 1, b"ok");
+    rx.push(NOW, NOW, &record[0]).unwrap();
+    assert_eq!(decoded(&mut rx, NOW).record.unwrap().bytes, b"ok");
+}
+
+#[test]
 fn typed_sender_and_receiver_expire_a_partial_record_without_a_tail_gap() {
     let stream = ByteStream::from_payload_budget(15, 103, 12).unwrap();
     let mut tx = Sender::new_extended(stream, 0x1_ffff);

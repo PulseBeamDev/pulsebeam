@@ -17,6 +17,11 @@ pub enum PacketError {
     InvalidValue,
 }
 
+/// With RTCP multiplexing, setting the marker must never produce an RTCP type.
+pub const fn mux_payload_type(pt: u8) -> bool {
+    matches!(pt, 0..=63 | 96..=127)
+}
+
 fn read_u8(bytes: &[u8], offset: usize) -> Result<u8, PacketError> {
     bytes.get(offset).copied().ok_or(PacketError::TooShort)
 }
@@ -75,6 +80,11 @@ impl<'a> RtpPacket<'a> {
         let first = read_u8(bytes, 0)?;
         if first >> 6 != 2 {
             return Err(PacketError::InvalidVersion);
+        }
+        let second = read_u8(bytes, 1)?;
+        let payload_type = second & 0x7f;
+        if !mux_payload_type(payload_type) {
+            return Err(PacketError::InvalidValue);
         }
         let has_padding = first & 0x20 != 0;
         let has_extension = first & 0x10 != 0;
@@ -147,8 +157,8 @@ impl<'a> RtpPacket<'a> {
             sequence: read_u16(bytes, 2)?,
             timestamp: read_u32(bytes, 4)?,
             ssrc: read_u32(bytes, 8)?,
-            payload_type: read_u8(bytes, 1)? & 0x7f,
-            marker: read_u8(bytes, 1)? & 0x80 != 0,
+            payload_type,
+            marker: second & 0x80 != 0,
         };
         debug_assert!(result.payload.end <= bytes.len());
         Ok(result)
@@ -242,7 +252,7 @@ impl<'a> RtpPacket<'a> {
             .len()
             .checked_add(prefix.len())?
             .checked_add(payload.len())?;
-        if bytes > wire_budget || payload_type > 127 || (64..=95).contains(&payload_type) {
+        if bytes > wire_budget || !mux_payload_type(payload_type) {
             return None;
         }
         let mut out = Vec::with_capacity(bytes);
@@ -446,6 +456,10 @@ impl<'a> RtcpPacket<'a> {
         if read_u8(bytes, 0)? >> 6 != 2 {
             return Err(PacketError::InvalidVersion);
         }
+        let packet_type = read_u8(bytes, 1)?;
+        if !(192..=223).contains(&packet_type) {
+            return Err(PacketError::InvalidValue);
+        }
         let first = read_u8(bytes, 0)?;
         let has_padding = first & 0x20 != 0;
         let length_words = usize::from(read_u16(bytes, 2)?);
@@ -468,7 +482,7 @@ impl<'a> RtcpPacket<'a> {
         };
         Ok(Self {
             bytes,
-            packet_type: read_u8(bytes, 1)?,
+            packet_type,
             count: first & 0x1f,
             padding,
         })
@@ -636,6 +650,23 @@ mod tests {
     }
 
     #[test]
+    fn multiplexed_packet_types_are_disjoint_with_and_without_marker() {
+        let mut wire = rtp(0, &[], &[]);
+        wire[3] = 2;
+        for second in 0..=u8::MAX {
+            wire[1] = second;
+            assert_eq!(
+                RtpPacket::parse(&wire).is_ok(),
+                !(64..=95).contains(&(second & 0x7f))
+            );
+            assert_eq!(
+                RtcpPacket::parse(&wire).is_ok(),
+                (192..=223).contains(&second)
+            );
+        }
+    }
+
+    #[test]
     fn parses_rtp_structure_and_one_byte_extensions() {
         let packet = rtp(0x10, &[0xbe, 0xde, 0, 1, 0x10, 0xaa, 0, 0], &[1, 2]);
         let parsed = RtpPacket::parse(&packet).unwrap();
@@ -758,7 +789,10 @@ mod tests {
 
     #[test]
     fn compound_rtcp_is_bounded() {
-        let bytes = [0x80, 200, 0, 1, 0, 0, 0, 0, 0x80, 201, 0, 1, 0, 0, 0, 0];
+        let bytes = [
+            0x80, 201, 0, 1, 0, 0, 0, 1, 0x81, 202, 0, 2, 0, 0, 0, 1, 1, 1, b'a', 0,
+        ];
+        assert_eq!(RtpPacket::parse(&bytes), Err(PacketError::InvalidValue));
         assert_eq!(
             RtcpCompound::parse(&bytes)
                 .unwrap()

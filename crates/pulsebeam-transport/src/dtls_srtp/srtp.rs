@@ -109,7 +109,8 @@ impl RtpHeaderFacts {
             return Err(SrtpError::InvalidPacket);
         }
         let first = *packet.first().ok_or(SrtpError::InvalidPacket)?;
-        if first >> 6 != 2 {
+        let second = *packet.get(1).ok_or(SrtpError::InvalidPacket)?;
+        if first >> 6 != 2 || !pulsebeam_core::packet::mux_payload_type(second & 0x7f) {
             return Err(SrtpError::InvalidPacket);
         }
         let csrc_count = usize::from(first & 0x0f);
@@ -172,8 +173,8 @@ impl RtpHeaderFacts {
                 *packet.get(10).ok_or(SrtpError::InvalidPacket)?,
                 *packet.get(11).ok_or(SrtpError::InvalidPacket)?,
             ]),
-            payload_type: *packet.get(1).ok_or(SrtpError::InvalidPacket)? & 0x7f,
-            marker: *packet.get(1).ok_or(SrtpError::InvalidPacket)? & 0x80 != 0,
+            payload_type: second & 0x7f,
+            marker: second & 0x80 != 0,
             has_padding: first & 0x20 != 0,
             has_extension,
             csrc_count,

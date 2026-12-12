@@ -247,7 +247,7 @@ impl TransportConfig {
             max_events: MAX_EVENTS,
             max_output_bytes: DEFAULT_MAX_TRANSPORT_OUTPUT_BYTES,
             inbound_payload_types: (0..=127)
-                .filter(|payload| !(64..=95).contains(payload))
+                .filter(|&pt| pulsebeam_core::packet::mux_payload_type(pt))
                 .collect(),
             outbound_payload_types: Box::new([]),
             replay_limits: srtp::ReplayLimits::default(),
@@ -289,7 +289,7 @@ impl TransportConfig {
         if payload_types.len() > 128
             || payload_types
                 .iter()
-                .any(|payload_type| *payload_type > 127 || (64..=95).contains(payload_type))
+                .any(|&pt| !pulsebeam_core::packet::mux_payload_type(pt))
         {
             return Err(TransportError::Configuration);
         }

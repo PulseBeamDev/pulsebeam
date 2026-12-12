@@ -292,11 +292,7 @@ fn rtp_header(packet: &[u8], trailer: usize) -> Result<RtpHeaderFacts, SrtpError
     if !matches!(body.first(), Some(0x80 | 0x90)) {
         return Err(SrtpError::InvalidPacket);
     }
-    let header = RtpHeaderFacts::parse(body)?;
-    if (64..=95).contains(&header.payload_type) {
-        return Err(SrtpError::InvalidPacket);
-    }
-    Ok(header)
+    RtpHeaderFacts::parse(body)
 }
 
 fn check_wire_len(bytes: usize) -> Result<(), SrtpError> {

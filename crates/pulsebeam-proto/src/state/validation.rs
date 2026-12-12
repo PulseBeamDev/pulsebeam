@@ -780,7 +780,7 @@ impl<'a> QuicRtpBinding<'a> {
         let codec = rtp.codec.as_ref().ok_or(ValidationError::Binding)?;
         let pt = codec
             .payload_type
-            .filter(|pt| payload_type(Some(*pt)))
+            .filter(|&pt| mux_payload_type(pt))
             .and_then(|pt| u8::try_from(pt).ok())
             .ok_or(ValidationError::Binding)?;
         if codec.rtx_payload_type.is_some() || !unique_text(&codec.feedback, 32, 128) {
@@ -894,10 +894,10 @@ pub fn validate_rtp_envelope(rtp: &RtpParameters, kind: TrackKind, publication: 
         return Err(ValidationError::Binding);
     }
     let codec = rtp.codec.as_ref().ok_or(ValidationError::Binding)?;
-    if !payload_type(codec.payload_type)
-        || codec.rtx_payload_type.is_some()
-            && (!payload_type(codec.rtx_payload_type)
-                || codec.rtx_payload_type == codec.payload_type)
+    if !codec.payload_type.is_some_and(mux_payload_type)
+        || codec
+            .rtx_payload_type
+            .is_some_and(|rtx| !mux_payload_type(rtx) || Some(rtx) == codec.payload_type)
         || !unique_text(&codec.feedback, 32, 128)
     {
         return Err(ValidationError::Binding);
@@ -1208,8 +1208,8 @@ fn known<E: TryFrom<i32>>(value: i32) -> bool {
 fn range(value: Option<u32>, min: u32, max: u32) -> bool {
     value.is_none_or(|v| (min..=max).contains(&v))
 }
-fn payload_type(value: Option<u32>) -> bool {
-    value.is_some_and(|v| v <= 127 && !(64..=95).contains(&v))
+pub(crate) const fn mux_payload_type(pt: u32) -> bool {
+    matches!(pt, 0..=63 | 96..=127)
 }
 fn text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max

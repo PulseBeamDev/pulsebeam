@@ -41,7 +41,7 @@ impl Rtx {
             && self.primary_pt != self.repair_pt
             && [self.primary_pt, self.repair_pt]
                 .into_iter()
-                .all(|pt| pt <= 127 && !(64..=95).contains(&pt))
+                .all(pulsebeam_core::packet::mux_payload_type)
     }
 }
 

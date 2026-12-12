@@ -39,7 +39,9 @@ fn main() {
         let Ok(fields) = <[u8; WIDTH]>::try_from(bytes) else {
             return;
         };
-        let decoded = check_header(fields, order);
+        let Some(decoded) = check_header(fields, order) else {
+            return;
+        };
         if bytes == expected.as_slice() {
             fs::write(&witness, decoded).expect("write the reached field witness");
         } else if let Some(path) = novel.take() {
@@ -48,13 +50,18 @@ fn main() {
     });
 }
 
-fn check_header(fields: [u8; WIDTH], order: ExpectedOrder) -> [u8; WIDTH] {
+fn check_header(fields: [u8; WIDTH], order: ExpectedOrder) -> Option<[u8; WIDTH]> {
     let octets = SequenceOctets(fields[0], fields[1]);
     let mut header = octets.header();
     header[1] = fields[6];
     header[4..8].copy_from_slice(&fields[2..6]);
 
-    let packet = RtpPacket::parse(&header).expect("well-formed fixed RTP header");
+    let packet = RtpPacket::parse(&header);
+    if (64..=95).contains(&(fields[6] & 0x7f)) {
+        assert_eq!(packet, Err(PacketError::InvalidValue));
+        return None;
+    }
+    let packet = packet.expect("well-formed multiplexed RTP header");
     assert!(
         truncated_header_rejected(&header),
         "truncated RTP header is rejected"
@@ -75,5 +82,5 @@ fn check_header(fields: [u8; WIDTH], order: ExpectedOrder) -> [u8; WIDTH] {
     decoded[..2].copy_from_slice(&packet.sequence().to_be_bytes());
     decoded[2..6].copy_from_slice(&packet.timestamp().to_be_bytes());
     decoded[6] = packet.payload_type() | (u8::from(packet.marker()) << 7);
-    decoded
+    Some(decoded)
 }

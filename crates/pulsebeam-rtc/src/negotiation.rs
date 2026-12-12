@@ -572,6 +572,15 @@ impl ValidatedOffer {
                     MediaType::Application => SectionKind::Application,
                     MediaType::Unknown(_) => return Err(NegotiationError::unsupported()),
                 };
+                if kind != SectionKind::Application
+                    && !disabled
+                    && line
+                        .pts
+                        .iter()
+                        .any(|pt| !crate::packet::mux_payload_type(**pt))
+                {
+                    return Err(NegotiationError::invalid());
+                }
                 let direction = if disabled {
                     Direction::Inactive
                 } else if kind == SectionKind::Application {
@@ -2404,6 +2413,15 @@ mod tests {
             )
             .expect("ICE-lite accepts candidate-free browser offers");
             assert_eq!(result.session.offered_media.len(), 3);
+        }
+    }
+
+    #[test]
+    fn mux_rejects_conflicting_primary_and_repair_types_before_negotiation() {
+        let offer = fixture("chrome");
+        for (original, reserved) in [("102", "64"), ("121", "95")] {
+            let invalid = SdpOffer::new(offer.as_str().replace(original, reserved));
+            assert!(ValidatedOffer::parse(invalid).is_err());
         }
     }
 

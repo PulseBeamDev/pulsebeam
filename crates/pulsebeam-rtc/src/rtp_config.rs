@@ -1215,17 +1215,14 @@ fn validate_binding(
     }) {
         return Err(Error::Unsupported);
     }
-    for (payload, repair) in [
-        (Some(binding.codec.payload_type), false),
-        (binding.codec.repair_payload_type, true),
-    ] {
-        if let Some(payload) = payload
-            && (payload > 127
-                || (64..=95).contains(&payload)
-                || repair && payload == binding.codec.payload_type)
-        {
-            return Err(Error::Invalid);
-        }
+    let primary = binding.codec.payload_type;
+    if !crate::packet::mux_payload_type(primary)
+        || binding
+            .codec
+            .repair_payload_type
+            .is_some_and(|repair| repair == primary || !crate::packet::mux_payload_type(repair))
+    {
+        return Err(Error::Invalid);
     }
     let mut uris = BTreeSet::new();
     let mut ids = BTreeSet::new();
