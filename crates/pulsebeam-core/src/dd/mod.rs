@@ -19,6 +19,9 @@ use arrayvec::ArrayVec;
 
 pub const URI: &str =
     "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension";
+pub const WEBRTC_URI: &str =
+    "http://www.webrtc.org/experiments/rtp-hdrext/video-dependency-descriptor";
+pub const URIS: [&str; 2] = [URI, WEBRTC_URI];
 
 /// The descriptor exactly as it arrived. Parsing needs the sending stream's
 /// template structure, which a stateless serializer has no way to reach, so the

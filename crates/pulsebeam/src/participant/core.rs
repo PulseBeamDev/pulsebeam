@@ -1222,17 +1222,16 @@ impl Connection {
             });
         }
         if emission.includes(ExtensionKind::DependencyDescriptor)
-            && let Some(id) =
-                self.transport
-                    .fabric_rtp_extension_id(mid, primary, pulsebeam_core::dd::URI)
+            && let Some(mapping) = pulsebeam_core::dd::URIS.into_iter().find_map(|uri| {
+                Some(Mapping {
+                    id: self.transport.fabric_rtp_extension_id(mid, primary, uri)?,
+                    uri,
+                    attributes: None,
+                })
+            })
         {
-            mappings.push(Mapping {
-                id,
-                uri: pulsebeam_core::dd::URI,
-                attributes: None,
-            });
-        }
-        if requires_dd && mappings.is_empty() {
+            mappings.push(mapping);
+        } else if requires_dd {
             return false;
         }
         let Ok(hints) = EndpointHints::new(profile, form, &mappings) else {
@@ -1332,9 +1331,9 @@ impl Connection {
                 selected: selected_encoding.map(Selector::new),
                 dependency_descriptors: emission.carries_video_dd()
                     && self
-                        .transport
-                        .fabric_rtp_extension_id(mid, primary, pulsebeam_core::dd::URI)
-                        .is_some(),
+                        .media_egress
+                        .get(&mid)
+                        .is_some_and(|output| output.leg.has_dependency_descriptors()),
             }
         };
         if let Some(authority) = self

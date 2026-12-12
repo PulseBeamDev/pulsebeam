@@ -421,11 +421,7 @@ impl PhysicalBinding {
             twcc_extension_id: crate::negotiation::TWCC_URIS
                 .iter()
                 .find_map(|uri| self.extension_id(uri)),
-            playout_extension_id: self
-                .extension_id("http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"),
-            dependency_extension_id: crate::negotiation::DEPENDENCY_URIS
-                .iter()
-                .find_map(|uri| self.extension_id(uri)),
+
             allow_mixed_extensions: self.binding.extmap_allow_mixed.unwrap_or(false),
             forwarded_extensions: self
                 .binding
@@ -451,8 +447,8 @@ pub(crate) struct RtpConfigurationState {
     next_record: Option<u64>,
     payloads: BTreeMap<(bool, u8), Usage<PayloadFormat>>,
     active_payloads: BTreeMap<(bool, u8), Usage<()>>,
-    extension_ids: BTreeMap<u8, Usage<String>>,
-    extension_uris: BTreeMap<String, Usage<u8>>,
+    extension_ids: BTreeMap<(bool, u8), Usage<String>>,
+    extension_uris: BTreeMap<(bool, String), Usage<u8>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -488,8 +484,8 @@ pub(crate) struct RtpConfigurationUpdate {
     live_metadata_bytes: usize,
     payloads: UsageChanges<(bool, u8), PayloadFormat>,
     active_payloads: UsageChanges<(bool, u8), ()>,
-    extension_ids: UsageChanges<u8, String>,
-    extension_uris: UsageChanges<String, u8>,
+    extension_ids: UsageChanges<(bool, u8), String>,
+    extension_uris: UsageChanges<(bool, String), u8>,
 }
 
 pub(crate) struct RtpActivityUpdate {
@@ -809,10 +805,10 @@ impl RtpConfigurationState {
             for extension in &old.binding.extensions {
                 update
                     .extension_ids
-                    .release(&self.extension_ids, &extension.id)?;
+                    .release(&self.extension_ids, &(old.outbound, extension.id))?;
                 update
                     .extension_uris
-                    .release(&self.extension_uris, &extension.uri)?;
+                    .release(&self.extension_uris, &(old.outbound, extension.uri.clone()))?;
             }
         }
         let mut mids = BTreeMap::new();
@@ -860,12 +856,12 @@ impl RtpConfigurationState {
             for extension in &record.binding.extensions {
                 update.extension_ids.claim(
                     &self.extension_ids,
-                    extension.id,
+                    (record.outbound, extension.id),
                     extension.uri.clone(),
                 )?;
                 update.extension_uris.claim(
                     &self.extension_uris,
-                    extension.uri.clone(),
+                    (record.outbound, extension.uri.clone()),
                     extension.id,
                 )?;
             }

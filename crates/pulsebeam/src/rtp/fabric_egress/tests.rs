@@ -48,7 +48,9 @@ fn output_vad_default_and_asymmetric_omission() {
             }],
         )
         .unwrap();
-        let projection = endpoint.project(policy(source, CaptureClock::Unmapped, true), &packet);
+        let projection = endpoint
+            .project(policy(source, CaptureClock::Unmapped, true), &packet)
+            .unwrap();
         assert_eq!(
             projection.iter().next(),
             emitted.then_some((12, &[0x95][..]))
@@ -94,8 +96,12 @@ fn capture_clock_offset_is_signed_and_missing_is_not_zero() {
         (&long, CaptureClock::SenderDelta(i64::MIN), None),
         (&long, CaptureClock::Unmapped, None),
         (&short, CaptureClock::SenderDelta(3_i64 << 32), None),
+        (&short, CaptureClock::SameSender, Some(&original[..8])),
+        (&short, CaptureClock::Unmapped, None),
     ] {
-        let projection = endpoint.project(policy(Vad::On, clock, true), packet);
+        let projection = endpoint
+            .project(policy(Vad::On, clock, true), packet)
+            .unwrap();
         assert_eq!(projection.iter().next(), expected.map(|bytes| (42, bytes)));
     }
 }
@@ -104,7 +110,7 @@ fn capture_clock_offset_is_signed_and_missing_is_not_zero() {
 fn rewritten_dependency_descriptor_must_fit_the_negotiated_form() {
     let mappings = [Mapping {
         id: 14,
-        uri: pulsebeam_core::dd::URI,
+        uri: pulsebeam_core::dd::WEBRTC_URI,
         attributes: None,
     }];
     for (form, max) in [
@@ -161,23 +167,30 @@ fn whole_source_hints_respect_topology_form_and_presence() {
     );
     let absent = packet(Profile::H264, &[]);
     for (form, same, expected) in [
-        (ExtensionForm::OneByte, true, vec![(4, &[0][..])]),
+        (ExtensionForm::OneByte, true, None),
         (
             ExtensionForm::TwoByte,
             true,
-            vec![(4, &[0][..]), (5, hdr.as_slice())],
+            Some(vec![(4, &[0][..]), (5, hdr.as_slice())]),
         ),
-        (ExtensionForm::Mixed, false, vec![(5, hdr.as_slice())]),
+        (ExtensionForm::Mixed, false, Some(vec![(5, hdr.as_slice())])),
     ] {
         let endpoint = EndpointHints::new(Profile::H264, form, &mappings).unwrap();
         let policy = policy(Vad::On, CaptureClock::Unmapped, same);
-        assert_eq!(
-            endpoint
-                .project(policy, &present)
-                .iter()
-                .collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(endpoint.project(policy, &absent).iter().count(), 0);
+        match expected {
+            Some(expected) => assert_eq!(
+                endpoint
+                    .project(policy, &present)
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected
+            ),
+            None => assert!(matches!(
+                endpoint.project(policy, &present),
+                Err(pulsebeam_rtc::WriteError::InvalidRtp)
+            )),
+        }
+        assert_eq!(endpoint.project(policy, &absent).unwrap().iter().count(), 0);
     }
 }

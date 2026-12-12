@@ -615,27 +615,6 @@ impl MediaEgress {
             return Err(WriteError::IndexExhausted);
         }
         let state = self.senders.get(&index).ok_or(WriteError::UnknownStream)?;
-        if media.extensions.iter().enumerate().any(|(i, value)| {
-            value.value.len() > usize::from(u8::MAX)
-                || media
-                    .extensions
-                    .iter()
-                    .take(i)
-                    .any(|other| other.uri == value.uri)
-                || !state
-                    .facts
-                    .forwarded_extensions
-                    .iter()
-                    .any(|(_, uri)| uri.as_ref() == value.uri.as_ref())
-                    && !(state.facts.dependency_extension_id.is_some()
-                        && crate::negotiation::DEPENDENCY_URIS.contains(&value.uri.as_ref()))
-                    && !(state.facts.playout_extension_id.is_some()
-                        && value.uri.as_ref()
-                            == "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
-                        && value.value.len() == 3)
-        }) {
-            return Err(WriteError::InvalidRtp);
-        }
         let layout =
             layout::original(state, media, media_layout.emit_mid).ok_or(WriteError::InvalidRtp)?;
         let payload = media.payload.len();
@@ -2656,15 +2635,6 @@ fn media_extension_id(sender: &Sender, uri: &str) -> Option<u8> {
         .iter()
         .find(|(_, supported)| supported.as_ref() == uri)
         .map(|(id, _)| *id)
-        .or_else(|| match uri {
-            uri if crate::negotiation::DEPENDENCY_URIS.contains(&uri) => {
-                sender.facts.dependency_extension_id
-            }
-            "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay" => {
-                sender.facts.playout_extension_id
-            }
-            _ => None,
-        })
 }
 
 fn write_media_extensions(sender: &Sender, media: &RtpWrite) -> Vec<(u8, Vec<u8>)> {
@@ -2704,12 +2674,11 @@ fn encode_repair(
 }
 
 fn retains_repair_extension(sender: &Sender, id: u8) -> bool {
-    sender.facts.dependency_extension_id == Some(id)
-        || sender
-            .facts
-            .forwarded_extensions
-            .iter()
-            .any(|(forwarded, _)| *forwarded == id)
+    sender
+        .facts
+        .forwarded_extensions
+        .iter()
+        .any(|(forwarded, _)| *forwarded == id)
 }
 
 fn repair_extensions(sender: &Sender, original: &RtpPacket<'_>) -> Vec<(u8, Vec<u8>)> {
@@ -2840,39 +2809,22 @@ fn encode_rtp(
 }
 
 fn sender_extension_form(sender: &Sender) -> crate::RtpExtensionForm {
-    use crate::RtpExtensionForm;
-    if sender.facts.allow_mixed_extensions {
-        return RtpExtensionForm::Mixed;
-    }
-    if sender.facts.dependency_extension_id.is_none()
-        && sender.rid.as_ref().is_none_or(|rid| rid.len() <= 16)
-        && [sender.rid_extension_id, sender.repaired_rid_extension_id]
-            .into_iter()
-            .flatten()
-            .all(|id| (1..=14).contains(&id))
-        && sender.facts.mid.len() <= 16
-        && [
-            sender.facts.mid_extension_id,
-            sender.facts.twcc_extension_id,
-            sender.facts.playout_extension_id,
-        ]
-        .into_iter()
-        .flatten()
-        .all(|id| (1..=14).contains(&id))
-        && sender.facts.forwarded_extensions.iter().all(|(id, uri)| {
-            (1..=14).contains(id)
-                && matches!(
-                    &**uri,
-                    "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
-                        | "urn:3gpp:video-orientation"
-                        | "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time"
-                )
-        })
-    {
-        RtpExtensionForm::OneByte
-    } else {
-        RtpExtensionForm::TwoByte
-    }
+    let facts = &sender.facts;
+    let ids = [
+        facts.mid_extension_id,
+        facts.twcc_extension_id,
+        sender.rid_extension_id,
+        sender.repaired_rid_extension_id,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(facts.forwarded_extensions.iter().map(|(id, _)| *id));
+    crate::RtpExtensionForm::negotiated(
+        facts.allow_mixed_extensions,
+        &facts.mid,
+        sender.rid.as_deref(),
+        ids,
+    )
 }
 
 fn canonical_report(sender: &Sender, time: crate::SenderReportTime) -> Option<(u64, Vec<u8>)> {
@@ -2957,8 +2909,6 @@ mod tests {
             clock_rate: 48_000,
             mid_extension_id: Some(1),
             twcc_extension_id: Some(2),
-            playout_extension_id: None,
-            dependency_extension_id: None,
             allow_mixed_extensions: false,
             forwarded_extensions: Box::new([]),
         };

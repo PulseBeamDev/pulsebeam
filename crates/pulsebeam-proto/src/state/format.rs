@@ -268,6 +268,8 @@ features!(RtpHeaderExtensionType {
     RtpHeaderExtensionRepairedRid => "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id",
     RtpHeaderExtensionTransportCcDraft01 => "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
     RtpHeaderExtensionDependencyDescriptor => "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension",
+    RtpHeaderExtensionWebRtcDependencyDescriptor => "http://www.webrtc.org/experiments/rtp-hdrext/video-dependency-descriptor",
+    RtpHeaderExtensionAbsoluteCaptureTime => "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time",
     RtpHeaderExtensionAudioLevel => "urn:ietf:params:rtp-hdrext:ssrc-audio-level",
     RtpHeaderExtensionVideoLayersAllocation => "http://www.webrtc.org/experiments/rtp-hdrext/video-layers-allocation00",
 });

@@ -144,6 +144,8 @@ pub(crate) fn capabilities() -> wire::RtpCapabilities {
             wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor
                 .as_str()
                 .into(),
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor.into(),
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime.into(),
             wire::RtpHeaderExtensionType::RtpHeaderExtensionVideoLayersAllocation
                 .as_str()
                 .into(),
@@ -205,6 +207,8 @@ fn av1_rfc8888_capabilities() -> wire::RtpCapabilities {
         header_extensions: vec![
             wire::RtpHeaderExtensionType::RtpHeaderExtensionMid.into(),
             wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor.into(),
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor.into(),
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime.into(),
         ],
         rtcp_modes: capabilities().rtcp_modes,
     }

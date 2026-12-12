@@ -175,7 +175,31 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
     let b = prepare("192.0.2.2:41000", 2);
     let a_params = a.parameters().clone();
     let b_params = b.parameters().clone();
-    let capabilities = byte_record_capabilities();
+    use pulsebeam_core::dd::WEBRTC_URI as DD;
+    use pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI;
+    let mut capabilities = byte_record_capabilities();
+    let mut video = binding("video", 200);
+    video.codec.payload_type = 98;
+    video.codec.repair_payload_type = Some(99);
+    video.codec.parameters = ccfb_capabilities().codecs.remove(0).parameters;
+    video
+        .extensions
+        .retain(|extension| extension.uri == MID_EXTENSION);
+    video
+        .extensions
+        .extend(
+            [(36, DD), (42, ABS_CAPTURE_TIME_URI)].map(|(id, uri)| RtpExtensionMapping {
+                id,
+                uri: uri.into(),
+            }),
+        );
+    capabilities
+        .extensions
+        .extend([DD.into(), ABS_CAPTURE_TIME_URI.into()]);
+    capabilities.codecs.push(RtpCodecCapability {
+        parameters: video.codec.parameters.clone(),
+        repair: true,
+    });
     let mut now = Instant::now();
     let control = UdpRtpControl {
         client: [10, 11],
@@ -272,7 +296,8 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
     let mut sealed = None;
     let mut revoked = false;
     let after_revoke = b"still control".as_slice().into();
-    for _ in 0..1_000 {
+    let mut control_after_revoke = false;
+    'data: for _ in 0..1_000 {
         now += tick;
         for (direction, from_client) in [true, false].into_iter().enumerate() {
             let (from, to, control_reader) = if from_client {
@@ -341,7 +366,8 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
                                 "the client received CCFB"
                             );
                             assert_eq!(payload, &after_revoke);
-                            return;
+                            control_after_revoke = true;
+                            break 'data;
                         }
                         assert_eq!(payload, &control_payloads[direction]);
                         control_received[direction] = true;
@@ -452,7 +478,162 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
             }
         }
     }
-    panic!("typed UDP failed: repaired={repaired}, received={received:?}, revoked={revoked}");
+    assert!(
+        control_after_revoke,
+        "typed UDP failed: repaired={repaired}, received={received:?}, revoked={revoked}"
+    );
+    verify_protected_metadata(&mut client, &mut edge, now, video);
+}
+
+fn verify_protected_metadata(
+    client: &mut RtcConnection,
+    edge: &mut RtcConnection,
+    mut now: Instant,
+    binding: RtpBinding,
+) {
+    use crate::{
+        BoundedRtp, Event, NetworkInput, Output, RtpExtension, RtpWrite, TransmitKind,
+        TransmitTarget, WriteError,
+    };
+    use pulsebeam_core::{fabric::MAX_UDP_PAYLOAD_BYTES, rtp_wire::ABS_CAPTURE_TIME_URI};
+    use std::time::Duration;
+
+    let mid = binding.mid.clone();
+    let primary = binding.encodings[0].primary;
+    let repair = binding.encodings[0].repair.unwrap();
+    let dd = binding.extensions[1].uri.clone();
+    client
+        .update_rtp(RtpConfigurationPatch {
+            outbound: vec![binding.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    edge.update_rtp(RtpConfigurationPatch {
+        inbound: vec![binding],
+        ..Default::default()
+    })
+    .unwrap();
+    const CAP: usize = MAX_UDP_PAYLOAD_BYTES as usize;
+    // RTP, aligned two-byte MID/DD/ACT block, AEAD tag and RTX original sequence.
+    const OVERHEAD: usize = 12 + 4 + 32 + 16 + 2;
+    let sample = |sequence| RtpWrite {
+        sequence,
+        timestamp: 90_000,
+        marker: true,
+        payload: vec![0x71; if sequence == 101 { CAP - OVERHEAD } else { 8 }].into(),
+        extensions: vec![
+            RtpExtension {
+                uri: dd.as_str().into(),
+                value: b"\xc0\0\x01".as_slice().into(),
+            },
+            RtpExtension {
+                uri: ABS_CAPTURE_TIME_URI.into(),
+                value: [8; 16].as_slice().into(),
+            },
+        ],
+    };
+    let mut policy = BoundedRtp {
+        max_wire_bytes: CAP - 1,
+        max_primary_wire_bytes: None,
+        clock: None,
+        scope: None,
+        replace_queued: false,
+    };
+    for uri in [pulsebeam_core::dd::URI, ABS_CAPTURE_TIME_URI] {
+        let mut invalid = sample(100);
+        invalid.extensions[0].uri = uri.into();
+        invalid.extensions.truncate(1);
+        let refused = client
+            .write_rtp_bounded(now, &mid, Some(primary), invalid, policy)
+            .unwrap_err();
+        assert_eq!(refused.reason, WriteError::InvalidRtp);
+        assert_eq!(refused.packet.extensions[0].uri.as_ref(), uri);
+    }
+    let refused = client
+        .write_rtp_bounded(now, &mid, Some(primary), sample(101), policy)
+        .unwrap_err();
+    assert_eq!(refused.reason, WriteError::RtpTooLarge);
+    policy.max_wire_bytes = CAP;
+    for sequence in 100..=102 {
+        client
+            .write_rtp_bounded(now, &mid, Some(primary), sample(sequence), policy)
+            .unwrap();
+    }
+    assert_eq!(
+        client.stats().connection.feedback,
+        Some(PacketFeedbackKind::Rfc8888)
+    );
+    let acknowledged = client.test_feedback_received_packets();
+    let mut sent = 0_u8;
+    let mut received = Vec::new();
+    let mut protected_repair = false;
+    for _ in 0..20 {
+        now = now.checked_add(Duration::from_millis(10)).unwrap();
+        for from_client in [true, false] {
+            let (from, to) = if from_client {
+                (&mut *client, &mut *edge)
+            } else {
+                (&mut *edge, &mut *client)
+            };
+            for _ in 0..32 {
+                match from.poll(now) {
+                    Output::Transmit(tx) => {
+                        match tx.kind {
+                            TransmitKind::Original { ssrc } if ssrc == primary => {
+                                sent = sent.checked_add(1).unwrap();
+                                if sent == 2 {
+                                    assert_eq!(tx.payload.len(), CAP - 2);
+                                    continue;
+                                }
+                            }
+                            TransmitKind::Repair { ssrc } if ssrc == repair => {
+                                assert_eq!(tx.payload.len(), CAP);
+                                protected_repair = true;
+                            }
+                            _ => (),
+                        }
+                        let TransmitTarget::Udp { local, remote, ecn } = tx.target else {
+                            panic!("not a UDP path")
+                        };
+                        to.receive(
+                            now,
+                            now,
+                            NetworkInput::Udp {
+                                local: remote,
+                                remote: local,
+                                ecn,
+                                payload: tx.payload,
+                            },
+                        )
+                        .unwrap();
+                    }
+                    Output::Event(Event::Rtp { packet, .. }) if packet.header.ssrc == primary => {
+                        let expected = sample(u64::from(packet.header.sequence));
+                        assert_eq!(packet.payload, expected.payload);
+                        assert_eq!(packet.extensions.len(), 3);
+                        for extension in expected.extensions {
+                            assert!(packet.extensions.contains(&extension));
+                        }
+                        received.push(packet.header.sequence);
+                    }
+                    Output::Event(_) => (),
+                    Output::Idle { .. } => break,
+                    output => panic!("unexpected media output: {output:?}"),
+                }
+            }
+        }
+        if received.len() == 3
+            && client
+                .test_feedback_received_packets()
+                .saturating_sub(acknowledged)
+                >= 3
+        {
+            assert_eq!(received, [100, 102, 101]);
+            assert!(protected_repair);
+            return;
+        }
+    }
+    panic!("protected video or its CCFB did not arrive: {received:?}");
 }
 
 fn beyond_encoding_count() -> RtpConfiguration {
@@ -1089,6 +1270,7 @@ fn identity_storage_is_bounded_and_failed_updates_do_not_consume_it() {
     // APT and primary formats are scoped to one direction. Unchanged siblings
     // in that direction retain their assignments even when a sender pauses.
     let mut remapped = binding("new", 30);
+    remapped.extensions[1].id = 5;
     remapped.codec.payload_type = 97;
     remapped.codec.repair_payload_type = Some(96);
     let mut duplex = accepted.clone();
@@ -1116,10 +1298,13 @@ fn identity_storage_is_bounded_and_failed_updates_do_not_consume_it() {
         ),
         Err(RtpConfigurationError::Invalid)
     ));
-    let mut changed = paused;
+    let mut changed = registry.records[&inbound_key].clone();
     changed.binding.extensions[1].id = 5;
     assert!(matches!(
-        registry.stage_changes(BTreeMap::from([(key, Some(changed))]), registry.next_record),
+        registry.stage_changes(
+            BTreeMap::from([(inbound_key, Some(changed))]),
+            registry.next_record
+        ),
         Err(RtpConfigurationError::Invalid)
     ));
     let mut opposite = binding("out", 30);

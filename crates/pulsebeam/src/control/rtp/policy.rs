@@ -36,10 +36,10 @@ pub(crate) fn publication(
     let track_id = TrackId::new(label).map_err(|_| wire::FailureCode::InvalidConfiguration)?;
     let binding = publication_binding(parameters, kind, rtp.capabilities)?;
     // Layered RTC publication requires negotiated dependency metadata.
-    let dependency_descriptor = parameters.header_extensions.iter().any(|extension| {
-        extension.uri
-            == wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor.as_str()
-    });
+    let dependency_descriptor = parameters
+        .header_extensions
+        .iter()
+        .any(|extension| pulsebeam_core::dd::URIS.contains(&extension.uri.as_str()));
     use pulsebeam_core::fabric::Profile;
     let profile =
         fabric_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
@@ -132,7 +132,7 @@ pub(crate) fn receiver(
             || !binding
                 .extensions
                 .iter()
-                .any(|extension| extension.uri == pulsebeam_core::dd::URI))
+                .any(|extension| pulsebeam_core::dd::URIS.contains(&extension.uri.as_str())))
     {
         return Err(wire::FailureCode::Incompatible);
     }

@@ -6,6 +6,21 @@ use crate::RtpWrite;
 pub(super) use pulsebeam_core::rtp_wire::PacketLayout;
 
 pub(super) fn original(sender: &Sender, media: &RtpWrite, emit_mid: bool) -> Option<PacketLayout> {
+    use pulsebeam_core::rtp_wire::{ABS_CAPTURE_TIME_URI, valid_absolute_capture_time};
+    for (index, value) in media.extensions.iter().enumerate() {
+        if media_extension_id(sender, &value.uri).is_none()
+            || media
+                .extensions
+                .iter()
+                .take(index)
+                .any(|other| other.uri == value.uri)
+            || value.uri.as_ref() == ABS_CAPTURE_TIME_URI
+                && !valid_absolute_capture_time(&value.value)
+            || value.uri.as_ref() == crate::negotiation::PLAYOUT_DELAY_URI && value.value.len() != 3
+        {
+            return None;
+        }
+    }
     let forwarded = media.extensions.iter().filter_map(|value| {
         media_extension_id(sender, &value.uri).map(|id| (id, value.value.len()))
     });

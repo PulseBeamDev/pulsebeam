@@ -137,8 +137,7 @@ impl RtpPacket {
         let mut opaque = Vec::new();
         for extension in rtp.extensions {
             match extension.uri.as_ref() {
-                pulsebeam_core::dd::URI
-                | "http://www.webrtc.org/experiments/rtp-hdrext/video-dependency-descriptor" => {
+                pulsebeam_core::dd::URI | pulsebeam_core::dd::WEBRTC_URI => {
                     if extension.value.len() > pulsebeam_core::dd::MAX_DD_LEN {
                         return None;
                     }

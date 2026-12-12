@@ -163,6 +163,17 @@ pub struct RtpReceiveBinding<'a> {
     pub allow_mixed_extensions: bool,
 }
 
+impl RtpReceiveBinding<'_> {
+    pub fn extension_form(&self) -> RtpExtensionForm {
+        RtpExtensionForm::negotiated(
+            self.allow_mixed_extensions,
+            self.mid,
+            self.rid,
+            self.receive_extensions.iter().map(|ext| ext.id),
+        )
+    }
+}
+
 /// Borrowed RTP wire facts after SRTP authentication and RTC media/RTX resolution.
 /// This does not grant publication or forwarding authority. The wire header is
 /// not normalized, and the payload excludes validated RTP padding but includes

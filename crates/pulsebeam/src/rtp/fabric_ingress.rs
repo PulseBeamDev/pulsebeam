@@ -24,23 +24,7 @@ use pulsebeam_rtc::{
     AuthenticatedRtp, CodecProfile, RtpHeader, RtpReceiveCodec, RtpReceiveExtension,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExtensionForm {
-    OneByte,
-    TwoByte,
-    Mixed,
-}
-
-impl ExtensionForm {
-    fn accepts(self, profile: Option<u16>) -> bool {
-        match profile {
-            None => true,
-            Some(0xbede) => self != Self::TwoByte,
-            Some(0x1000..=0x100f) => self != Self::OneByte,
-            _ => false,
-        }
-    }
-}
+pub use pulsebeam_rtc::RtpExtensionForm as ExtensionForm;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairBinding {
@@ -126,11 +110,7 @@ impl RtpIngressShadow {
         Self::bind_whole(
             profile,
             binding,
-            if binding.allow_mixed_extensions {
-                ExtensionForm::Mixed
-            } else {
-                ExtensionForm::OneByte
-            },
+            binding.extension_form(),
             if profile == Profile::Opus
                 && binding.receive_extensions.iter().any(|mapping| {
                     mapping.uri.as_ref() == AUDIO_LEVEL_URI
@@ -140,7 +120,8 @@ impl RtpIngressShadow {
                 &[ExtensionKind::AudioLevel]
             } else if matches!(profile, Profile::H264 | Profile::Av1)
                 && binding.receive_extensions.iter().any(|mapping| {
-                    mapping.uri.as_ref() == pulsebeam_core::dd::URI && mapping.attributes.is_none()
+                    pulsebeam_core::dd::URIS.contains(&mapping.uri.as_ref())
+                        && mapping.attributes.is_none()
                 })
             {
                 &[ExtensionKind::DependencyDescriptor]
@@ -159,11 +140,7 @@ impl RtpIngressShadow {
 
     /// Bind an encoding that must not deliver media without negotiated DD.
     pub(crate) fn bind_dd_encoding(binding: pulsebeam_rtc::RtpReceiveBinding<'_>) -> Option<Self> {
-        let form = if binding.allow_mixed_extensions {
-            ExtensionForm::Mixed
-        } else {
-            ExtensionForm::OneByte
-        };
+        let form = binding.extension_form();
         let profile = match binding.primary_codec.name.as_ref() {
             "h264" => Profile::H264,
             "vp9" => Profile::Vp9,
@@ -794,14 +771,14 @@ fn normalize<'a>(
 pub(crate) const AUDIO_LEVEL_URI: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 
 pub(super) fn extension_kind(uri: &str) -> Option<ExtensionKind> {
-    if uri == pulsebeam_core::dd::URI {
+    if pulsebeam_core::dd::URIS.contains(&uri) {
         return Some(ExtensionKind::DependencyDescriptor);
     }
     match uri {
         AUDIO_LEVEL_URI => Some(ExtensionKind::AudioLevel),
+        pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI => Some(ExtensionKind::AbsoluteCaptureTime),
         "urn:3gpp:video-orientation" => Some(ExtensionKind::VideoOrientation),
         _ => match uri.strip_prefix("http://www.webrtc.org/experiments/rtp-hdrext/")? {
-            "abs-capture-time" => Some(ExtensionKind::AbsoluteCaptureTime),
             "video-layers-allocation00" => Some(ExtensionKind::VideoLayersAllocation),
             "video-content-type" => Some(ExtensionKind::VideoContentType),
             "color-space" => Some(ExtensionKind::ColorSpace),

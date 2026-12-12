@@ -20,8 +20,7 @@ use bytes::Bytes;
 
 use crate::{
     AuthenticatedRtp, EcnCodepoint, EncodingInfo, EncodingRetireReason, EncodingStats, Event,
-    PacketFeedbackKind, RtpHeader, RtpPacket as ReceivedRtp, RtpReceiveCodec, RtpReceiveExtension,
-    SenderReport,
+    PacketFeedbackKind, RtpHeader, RtpPacket as ReceivedRtp, RtpReceiveCodec, SenderReport,
     negotiation::IngressMediaFacts,
     packet::RtpPacket,
     receive_feedback::ReceiveFeedback,
@@ -752,6 +751,17 @@ impl IngressOwner {
             self.drop();
             return;
         }
+        let event_rid = state.and_then(|state| state.rid.as_deref()).or(rid);
+        let form = crate::RtpExtensionForm::negotiated(
+            facts.allow_mixed_extensions,
+            &facts.mid,
+            event_rid,
+            facts.extensions.iter().map(|ext| ext.id),
+        );
+        if bytes.len() > self.max_bytes || !form.accepts(packet.extension_profile()) {
+            self.drop();
+            return;
+        }
         if facts.feedback_payloads.contains(&primary_type) {
             let twcc = facts
                 .extensions
@@ -763,11 +773,7 @@ impl IngressOwner {
             self.receive_feedback
                 .observe(arrival, packet.ssrc(), packet.sequence(), twcc, ecn);
         }
-        if bytes.len() > self.max_bytes {
-            self.drop();
-            return;
-        }
-        let event_rid = state.and_then(|state| state.rid.as_deref()).or(rid);
+
         if let Some(observe) = observer {
             let repair_payload_type = facts
                 .repairs
@@ -1439,15 +1445,30 @@ impl IngressOwner {
             .repairs
             .iter()
             .any(|(pt, _)| *pt == packet.payload_type());
-        let rid = extension_value(
-            packet,
-            &facts.extensions,
-            if repair {
-                crate::REPAIRED_RID_EXTENSION
-            } else {
-                crate::RID_EXTENSION
-            },
-        );
+        let mut seen = [false; 256];
+        let mut rid = None;
+        for item in packet.extensions().ok()? {
+            let mapping = facts.extensions.iter().find(|ext| ext.id == item.id())?;
+            if std::mem::replace(seen.get_mut(usize::from(item.id()))?, true) {
+                return None;
+            }
+            match mapping.uri.as_ref() {
+                crate::RID_EXTENSION | crate::REPAIRED_RID_EXTENSION => {
+                    if repair != (mapping.uri.as_ref() == crate::REPAIRED_RID_EXTENSION)
+                        || item.value().is_empty()
+                    {
+                        return None;
+                    }
+                    rid = Some(std::str::from_utf8(item.value()).ok()?);
+                }
+                pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI
+                    if !pulsebeam_core::rtp_wire::valid_absolute_capture_time(item.value()) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
         if self.strict
             && rid.is_some_and(|rid| !facts.rids.iter().any(|known| known.as_ref() == rid))
         {
@@ -1556,25 +1577,10 @@ fn queued_backing_bytes(
     if retained { capacity } else { 0 }
 }
 
-fn extension_value<'a>(
-    packet: &'a RtpPacket<'a>,
-    extensions: &[RtpReceiveExtension],
-    uri: &str,
-) -> Option<&'a str> {
-    let id = extensions.iter().find(|ext| ext.uri.as_ref() == uri)?.id;
-    let value = packet
-        .extensions()
-        .ok()?
-        .find(|value| value.id() == id)?
-        .value();
-    std::str::from_utf8(value)
-        .ok()
-        .filter(|value| !value.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RtpReceiveExtension;
     use crate::rtcp::RtcpPacketExt;
 
     fn rid_ingress(now: Instant) -> IngressOwner {
@@ -1669,6 +1675,74 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn negotiated_absolute_capture_time_requires_an_eight_or_sixteen_byte_value() {
+        use pulsebeam_core::rtp_wire::{ABS_CAPTURE_TIME_URI, RtpExtensionForm, RtpHeader};
+
+        let now = Instant::now();
+        let mut ingress = rid_ingress(now);
+        let media = ingress.media.values_mut().next().unwrap();
+        let mut extensions = media.extensions.to_vec();
+        extensions.push(RtpReceiveExtension::without_attributes(
+            42,
+            ABS_CAPTURE_TIME_URI,
+        ));
+        media.extensions = extensions.into_boxed_slice();
+        let wire = |sequence, id, capture: &[u8]| {
+            let mut bytes = Vec::with_capacity(64);
+            assert!(
+                RtpHeader {
+                    sequence,
+                    timestamp: u32::from(sequence),
+                    ssrc: 71,
+                    payload_type: 96,
+                    marker: true,
+                }
+                .write_packet(
+                    RtpExtensionForm::TwoByte,
+                    [(1, &b"v"[..]), (2, &b"q"[..]), (id, capture)].into_iter(),
+                    &[0x65],
+                    false,
+                    &mut bytes,
+                )
+            );
+            bytes
+        };
+
+        for invalid in [
+            wire(1, 42, &[0; 9]),
+            wire(1, 43, &[0; 8]),
+            wire(1, 1, b"v"),
+            rid_packet(71, 1, Some(b'q')),
+        ] {
+            ingress.accept_rtp_observed(
+                now,
+                invalid,
+                None,
+                None,
+                Some(&mut |_| panic!("invalid extension reached the wire observer")),
+            );
+            assert!(ingress.poll_event().is_none());
+        }
+        for (sequence, capture) in [(1, &[7; 8][..]), (2, &[8; 16][..])] {
+            ingress.accept_rtp(now, wire(sequence, 42, capture), None);
+            let packet = std::iter::from_fn(|| ingress.poll_event())
+                .find_map(|event| {
+                    if let Event::Rtp { packet, .. } = event {
+                        Some(packet)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert_eq!(packet.header.sequence, sequence);
+            assert!(packet.extensions.iter().any(|extension| {
+                extension.uri.as_ref() == ABS_CAPTURE_TIME_URI
+                    && extension.value.as_ref() == capture
+            }));
+        }
     }
 
     #[test]

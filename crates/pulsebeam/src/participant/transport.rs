@@ -129,19 +129,16 @@ fn egress_extensions(
                     | "urn:ietf:params:rtp-hdrext:transport-wide-cc-02"
                     | pulsebeam_core::vla::URI
                     | pulsebeam_core::dd::URI
-                    | "http://www.webrtc.org/experiments/rtp-hdrext/video-dependency-descriptor"
+                    | pulsebeam_core::dd::WEBRTC_URI
                     | crate::rtp::PLAYOUT_DELAY_URI
             )
         })
         .cloned()
         .collect::<Vec<_>>();
-    if let Some(mapping) = mappings.iter().find(|mapping| {
-        matches!(
-            mapping.uri.as_ref(),
-            pulsebeam_core::dd::URI
-                | "http://www.webrtc.org/experiments/rtp-hdrext/video-dependency-descriptor"
-        )
-    }) {
+    if let Some(mapping) = mappings
+        .iter()
+        .find(|mapping| pulsebeam_core::dd::URIS.contains(&mapping.uri.as_ref()))
+    {
         let mut descriptor = [0; pulsebeam_core::dd::MAX_DD_LEN];
         let bytes = values
             .write_dependency_descriptor(writer, &mut descriptor)
@@ -1093,18 +1090,8 @@ impl RtcDriver {
         mid: Mid,
         primary: u32,
     ) -> Option<crate::rtp::fabric_ingress::ExtensionForm> {
-        use crate::rtp::fabric_ingress::ExtensionForm;
-        use pulsebeam_rtc::RtpExtensionForm;
-        Some(
-            match self
-                .rtc
-                .rtp_egress_extension_form(mid.as_str(), Some(primary))?
-            {
-                RtpExtensionForm::OneByte => ExtensionForm::OneByte,
-                RtpExtensionForm::TwoByte => ExtensionForm::TwoByte,
-                RtpExtensionForm::Mixed => ExtensionForm::Mixed,
-            },
-        )
+        self.rtc
+            .rtp_egress_extension_form(mid.as_str(), Some(primary))
     }
 
     pub(super) fn fabric_rtp_answer_fid(&self, mid: Mid, primary: u32) -> Option<[u32; 2]> {

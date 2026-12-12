@@ -159,6 +159,10 @@ impl SenderLeg {
         self.output
     }
 
+    pub(crate) fn has_dependency_descriptors(&self) -> bool {
+        self.dd.is_some()
+    }
+
     pub fn with_dependency_descriptors(mut self, initial_frame: u16) -> Self {
         if self.hints.dependency.is_some() {
             self.dd
@@ -185,7 +189,7 @@ impl SenderLeg {
                 && write
                     .extensions
                     .iter()
-                    .any(|ext| ext.uri.as_ref() == pulsebeam_core::dd::URI);
+                    .any(|ext| pulsebeam_core::dd::URIS.contains(&ext.uri.as_ref()));
             match answer_fid {
                 Some(pair) => {
                     rtc.write_fabric_rtp_bounded(at, mid.as_str(), primary, write, policy, pair)
@@ -427,7 +431,7 @@ impl SenderLeg {
     }
 }
 
-pub struct ProjectedHints<'a> {
+struct ProjectedHints<'a> {
     values: ArrayVec<(u8, Value<'a>), 7>,
 }
 
@@ -541,23 +545,15 @@ impl EndpointHints {
         packet: &FabricPacket<P, E>,
     ) -> Result<(pulsebeam_rtc::RtpWrite, pulsebeam_rtc::BoundedRtp), pulsebeam_rtc::WriteError>
     {
-        use pulsebeam_rtc::{
-            BoundedRtp, RtpClockAnchor, RtpExtension, RtpExtensionForm, RtpWrite, WriteError,
-        };
-
-        let form = match self.form {
-            ExtensionForm::OneByte => RtpExtensionForm::OneByte,
-            ExtensionForm::TwoByte => RtpExtensionForm::TwoByte,
-            ExtensionForm::Mixed => RtpExtensionForm::Mixed,
-        };
+        use pulsebeam_rtc::{BoundedRtp, RtpClockAnchor, RtpExtension, RtpWrite, WriteError};
         let mid = leg.mid.as_str();
         if packet.header().profile != self.profile
             || self.profile == Profile::Data
-            || rtc.rtp_egress_extension_form(mid, leg.primary) != Some(form)
+            || rtc.rtp_egress_extension_form(mid, leg.primary) != Some(self.form)
         {
             return Err(WriteError::InvalidRtp);
         }
-        let projected = self.project(source, packet);
+        let projected = self.project(source, packet)?;
         let mut extensions = Vec::with_capacity(
             projected
                 .values
@@ -613,11 +609,11 @@ impl EndpointHints {
 
     /// Compute only per-leg optional values. Output forms and appbits are
     /// selected by the transport writer, not copied from the canonical image.
-    pub fn project<'a, P: AsRef<[u8]>, E: AsRef<[u8]>>(
+    fn project<'a, P: AsRef<[u8]>, E: AsRef<[u8]>>(
         &'a self,
         source: SourceMetadata,
         packet: &'a FabricPacket<P, E>,
-    ) -> ProjectedHints<'a> {
+    ) -> Result<ProjectedHints<'a>, pulsebeam_rtc::WriteError> {
         let mut values = ArrayVec::new();
         for ext in packet.extensions() {
             let Some(hint) = self.hints.iter().find(|hint| hint.kind == ext.kind) else {
@@ -634,12 +630,15 @@ impl EndpointHints {
                     Value::Borrowed(bytes) => bytes.len(),
                     Value::Capture(bytes) => bytes.len(),
                 };
-                if self.form != ExtensionForm::OneByte || len <= 16 {
-                    let _ = values.try_push((hint.id, value));
+                if self.form == ExtensionForm::OneByte && !(1..=16).contains(&len) {
+                    return Err(pulsebeam_rtc::WriteError::InvalidRtp);
                 }
+                values
+                    .try_push((hint.id, value))
+                    .map_err(|_| pulsebeam_rtc::WriteError::InvalidRtp)?;
             }
         }
-        ProjectedHints { values }
+        Ok(ProjectedHints { values })
     }
 }
 

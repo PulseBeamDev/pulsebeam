@@ -5,6 +5,12 @@ use crate::packet::{RtpPacket, mux_payload_type};
 pub mod resource;
 
 pub const RTP_HEADER_BYTES: usize = 12;
+pub const ABS_CAPTURE_TIME_URI: &str =
+    "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time";
+
+pub fn valid_absolute_capture_time(value: &[u8]) -> bool {
+    matches!(value.len(), 8 | 16)
+}
 
 /// Primary RTP for an installed profile without extensions or mixer sources.
 /// The carrier supplies the plaintext datagram budget and owns authentication.
@@ -89,6 +95,32 @@ pub enum RtpExtensionForm {
     OneByte,
     TwoByte,
     Mixed,
+}
+
+impl RtpExtensionForm {
+    pub fn negotiated(
+        mixed: bool,
+        mid: &str,
+        rid: Option<&str>,
+        mut ids: impl Iterator<Item = u8>,
+    ) -> Self {
+        if mixed {
+            Self::Mixed
+        } else if mid.len() > 16 || rid.is_some_and(|rid| rid.len() > 16) || ids.any(|id| id > 14) {
+            Self::TwoByte
+        } else {
+            Self::OneByte
+        }
+    }
+
+    pub fn accepts(self, profile: Option<u16>) -> bool {
+        match profile {
+            None => true,
+            Some(0xbede) => self != Self::TwoByte,
+            Some(0x1000..=0x100f) => self != Self::OneByte,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

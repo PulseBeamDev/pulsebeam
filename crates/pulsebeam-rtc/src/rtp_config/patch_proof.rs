@@ -40,11 +40,11 @@ impl Case {
     }
 
     fn accepts(self) -> bool {
-        // Only surviving inbound owners pin the repair PT to its old primary.
+        // Only surviving inbound owners pin APT and RID assignments.
         let replaces_namespace = self.same_mid && self.remove_victim;
-        let compatible_namespace = (self.pt != (98, 97) || replaces_namespace) && !self.remap;
+        let compatible_namespace = replaces_namespace || (self.pt != (98, 97) && !self.remap);
         let retains_identity =
-            self.ids == OLD && self.same_mid && self.same_rid && self.pt == (96, 97);
+            self.ids == OLD && self.same_mid && self.same_rid && self.pt == (96, 97) && !self.remap;
         compatible_namespace && (self.ids == FRESH || retains_identity)
     }
 }
@@ -177,7 +177,7 @@ fn bounded_scoped_transition_matches_ownership_relation() {
             }
         }
     }
-    assert_eq!((checked, admitted), (1_536, 40));
+    assert_eq!((checked, admitted), (1_536, 52));
 }
 
 #[test]

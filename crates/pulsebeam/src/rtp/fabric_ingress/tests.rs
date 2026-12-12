@@ -174,7 +174,8 @@ fn quic_ingress_uses_the_negotiated_profile_not_the_session_payload_type() {
 
 #[test]
 fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
-    let endpoint = h264();
+    let mut endpoint = h264();
+    endpoint.receive_extensions[0].uri = pulsebeam_core::dd::WEBRTC_URI.into();
     let binding = pulsebeam_rtc::RtpReceiveBinding {
         mid: &endpoint.mid,
         rid: endpoint.rid.as_deref(),

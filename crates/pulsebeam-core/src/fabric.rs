@@ -113,7 +113,7 @@ impl ExtensionKind {
                 (3..=96).contains(&value.len())
             }
             Self::DependencyDescriptor => (3..=255).contains(&value.len()),
-            Self::AbsoluteCaptureTime => matches!(value.len(), 8 | 16),
+            Self::AbsoluteCaptureTime => crate::rtp_wire::valid_absolute_capture_time(value),
             Self::AudioLevel => value.len() == 1,
             Self::VideoOrientation => matches!(value, [bits] if *bits <= 0x0f),
             Self::VideoLayersAllocation => crate::vla::validate(value).is_ok(),

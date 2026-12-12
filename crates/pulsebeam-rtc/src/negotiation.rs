@@ -40,11 +40,9 @@ pub(crate) const TWCC_URIS: [&str; 2] = [
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
     "http://www.webrtc.org/experiments/rtp-hdrext/transport-wide-cc-01",
 ];
-pub(crate) const DEPENDENCY_URIS: [&str; 2] = [
-    pulsebeam_core::dd::URI,
-    "http://www.webrtc.org/experiments/rtp-hdrext/video-dependency-descriptor",
-];
-const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+pub(crate) use pulsebeam_core::dd::URIS as DEPENDENCY_URIS;
+pub(crate) const PLAYOUT_DELAY_URI: &str =
+    "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
 const MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 
 pub(crate) struct NegotiationResult {
@@ -115,8 +113,7 @@ pub(crate) struct EgressSenderFacts {
     pub(crate) clock_rate: u32,
     pub(crate) mid_extension_id: Option<u8>,
     pub(crate) twcc_extension_id: Option<u8>,
-    pub(crate) playout_extension_id: Option<u8>,
-    pub(crate) dependency_extension_id: Option<u8>,
+
     pub(crate) allow_mixed_extensions: bool,
     pub(crate) forwarded_extensions: Box<[(u8, Box<str>)]>,
 }
@@ -286,10 +283,7 @@ impl NegotiatedSessionFacts {
                     clock_rate: codec.clock_rate,
                     mid_extension_id: extension_id(MID_URI),
                     twcc_extension_id: TWCC_URIS.iter().find_map(|uri| extension_id(uri)),
-                    playout_extension_id: extension_id(PLAYOUT_DELAY_URI),
-                    dependency_extension_id: DEPENDENCY_URIS
-                        .iter()
-                        .find_map(|uri| extension_id(uri)),
+
                     allow_mixed_extensions: section.allow_mixed_extensions,
                     forwarded_extensions: section
                         .extensions
@@ -1333,6 +1327,7 @@ fn parse_section(
     {
         return Err(NegotiationError::invalid());
     }
+    let allow_mixed = allow_mixed || raw.iter().any(|line| line == "a=extmap-allow-mixed");
     let (codecs, accepted_payloads) = if disabled || kind == SectionKind::Application {
         (Vec::new(), Vec::new())
     } else {
@@ -1341,7 +1336,7 @@ fn parse_section(
     let extensions = if disabled || kind == SectionKind::Application {
         Vec::new()
     } else {
-        parse_extensions(raw, allow_mixed, direction)?
+        parse_extensions(raw, direction)?
     };
     if kind != SectionKind::Application
         && !disabled
@@ -1621,7 +1616,6 @@ fn fmtp_parameter<'a>(
 
 fn parse_extensions(
     raw: &[String],
-    allow_mixed: bool,
     media_direction: Direction,
 ) -> Result<Vec<HeaderExtensionFacts>, NegotiationError> {
     let mut ids = HashSet::new();
@@ -1646,7 +1640,7 @@ fn parse_extensions(
         let id = parts
             .next()
             .and_then(|value| value.parse::<u8>().ok())
-            .filter(|id| *id != 0 && (*id <= 14 || allow_mixed))
+            .filter(|id| *id != 0)
             .ok_or_else(NegotiationError::invalid)?;
         let direction = match parts.next() {
             None => inherited_extension_direction(media_direction),
@@ -1685,7 +1679,7 @@ fn supported_extension(uri: &str) -> bool {
         || uri == "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id"
         || uri == "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
         || uri == "urn:3gpp:video-orientation"
-        || uri == "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time"
+        || uri == pulsebeam_core::rtp_wire::ABS_CAPTURE_TIME_URI
         || TWCC_URIS.contains(&uri)
         || DEPENDENCY_URIS.contains(&uri)
         || uri.contains("video-layers-allocation")
@@ -2222,6 +2216,7 @@ fn format_answer_section(
         let keep = line.starts_with("a=mid:")
             || line == "a=rtcp-mux"
             || line == "a=rtcp-mux-only"
+            || line == "a=extmap-allow-mixed"
             || line == "a=rtcp-rsize"
             || line.starts_with("a=rid:")
             || line.starts_with("a=simulcast:")
@@ -3081,7 +3076,7 @@ mod tests {
     fn incompatible_optional_extensions_are_omitted_without_weakening_structure() {
         let optional = format!("a=extmap:6/recvonly {PLAYOUT_DELAY_URI}");
         let raw = vec![optional.clone(), format!("a=extmap:1 {MID_URI}")];
-        let extensions = parse_extensions(&raw, false, Direction::ReceiveOnly).unwrap();
+        let extensions = parse_extensions(&raw, Direction::ReceiveOnly).unwrap();
         assert_eq!(extensions.len(), 1);
         assert_eq!(extensions[0].uri, MID_URI);
         for invalid in [
@@ -3092,12 +3087,8 @@ mod tests {
             format!("a=extmap:0/recvonly {PLAYOUT_DELAY_URI}"),
         ] {
             assert!(
-                parse_extensions(
-                    &[optional.clone(), invalid.clone()],
-                    false,
-                    Direction::ReceiveOnly
-                )
-                .is_err(),
+                parse_extensions(&[optional.clone(), invalid.clone()], Direction::ReceiveOnly)
+                    .is_err(),
                 "{invalid}"
             );
         }
@@ -3105,7 +3096,6 @@ mod tests {
             assert!(
                 parse_extensions(
                     &[format!("a=extmap:6/recvonly {uri}")],
-                    false,
                     Direction::ReceiveOnly,
                 )
                 .is_err(),
