@@ -212,10 +212,6 @@ std::unique_ptr<NativeRtpTransceiverInit> rtp_transceiver_init_clone(const Nativ
 void rtp_transceiver_init_assign(NativeRtpTransceiverInit& target, const NativeRtpTransceiverInit& source) noexcept;
 std::int32_t rtp_transceiver_init_direction(const NativeRtpTransceiverInit& value) noexcept;
 void rtp_transceiver_init_set_direction(NativeRtpTransceiverInit& value, std::int32_t direction) noexcept;
-std::size_t rtp_transceiver_init_stream_ids_len(const NativeRtpTransceiverInit& value) noexcept;
-rust::Vec<std::uint8_t> rtp_transceiver_init_stream_id_get(const NativeRtpTransceiverInit& value, std::size_t index) noexcept;
-void rtp_transceiver_init_stream_ids_clear(NativeRtpTransceiverInit& value) noexcept;
-void rtp_transceiver_init_stream_id_add(NativeRtpTransceiverInit& value, rust::Slice<const std::uint8_t> id) noexcept;
 std::size_t rtp_transceiver_init_encodings_len(const NativeRtpTransceiverInit& value) noexcept;
 std::unique_ptr<NativeRtpEncoding> rtp_transceiver_init_encoding_get(const NativeRtpTransceiverInit& value, std::size_t index) noexcept;
 void rtp_transceiver_init_encodings_clear(NativeRtpTransceiverInit& value) noexcept;

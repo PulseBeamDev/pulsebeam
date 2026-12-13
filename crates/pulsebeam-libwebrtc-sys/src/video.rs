@@ -1992,38 +1992,6 @@ impl RtpSender {
         MediaType::from_native(ffi::rtp_sender_media_type(self.native()))
     }
 
-    /// UTF-8 convenience view. Use `stream_id_bytes` for the complete native
-    /// string domain, including IDs installed with arbitrary bytes.
-    pub fn stream_ids(&self) -> Vec<String> {
-        ffi::rtp_sender_stream_ids(self.native())
-    }
-
-    /// One actual SDK snapshot, preserving byte strings and native ordering.
-    pub fn stream_id_bytes(&self) -> Vec<Vec<u8>> {
-        ffi::rtp_sender_stream_id_bytes(self.native())
-            .into_iter()
-            .map(|id| id.bytes)
-            .collect()
-    }
-
-    /// Invoke native SetStreams with the supplied IDs/order/duplicates unchanged.
-    /// Native de-duplicates by first occurrence, including empty IDs. Read back
-    /// native state through `stream_ids`; this void call is not an SDP or
-    /// renegotiation acknowledgement.
-    /// The native void identity update, preserving opaque bytes without UTF-8 conversion.
-    pub fn set_stream_id_bytes(&self, ids: &[Vec<u8>]) {
-        let ids: Vec<_> = ids
-            .iter()
-            .map(|bytes| ffi::FfiRtpByteString {
-                bytes: bytes.clone(),
-            })
-            .collect();
-        ffi::rtp_sender_set_stream_id_bytes(self.native(), &ids);
-    }
-    pub fn set_streams(&self, ids: &[String]) {
-        ffi::rtp_sender_set_streams(self.native(), ids);
-    }
-
     /// Shared owning SDK first-packet-sent observer slot with a bounded queue.
     pub fn packet_observer(&self) -> crate::RtpSenderObserver {
         crate::RtpSenderObserver::from_native(
@@ -2655,15 +2623,6 @@ impl RtpReceiver {
         MediaType::from_native(ffi::rtp_receiver_media_type(self.native()))
     }
 
-    pub fn stream_ids(&self) -> Vec<String> {
-        ffi::rtp_receiver_stream_ids(self.native())
-    }
-    pub fn stream_id_bytes(&self) -> Vec<Vec<u8>> {
-        ffi::rtp_receiver_stream_id_bytes(self.native())
-            .into_iter()
-            .map(|id| id.bytes)
-            .collect()
-    }
     pub fn track(&self) -> Option<VideoTrack> {
         let native = ffi::rtp_receiver_track(self.native());
         (!native.is_null()).then(|| VideoTrack::remote(native, self.peer.clone()))

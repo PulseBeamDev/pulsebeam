@@ -43,26 +43,14 @@ pub struct SessionDescription {
     pub sdp: String,
 }
 
-/// Exact native SDP serialization, including non-UTF-8 protocol bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SessionDescriptionBytes {
-    pub kind: SessionDescriptionType,
-    pub sdp: Vec<u8>,
-}
-impl From<SessionDescription> for SessionDescriptionBytes {
-    fn from(value: SessionDescription) -> Self {
-        Self {
-            kind: value.kind,
-            sdp: value.sdp.into_bytes(),
-        }
-    }
-}
-impl TryFrom<SessionDescriptionBytes> for SessionDescription {
-    type Error = std::string::FromUtf8Error;
-    fn try_from(value: SessionDescriptionBytes) -> Result<Self, Self::Error> {
+impl SessionDescription {
+    fn from_native(kind: u8, sdp: Vec<u8>) -> Result<Self, PeerError> {
         Ok(Self {
-            kind: value.kind,
-            sdp: String::from_utf8(value.sdp)?,
+            kind: sdp_type(kind),
+            sdp: String::from_utf8(sdp).map_err(|_| PeerError {
+                kind: PeerErrorKind::DescriptionNotUtf8,
+                message: "native SDP is not UTF-8".into(),
+            })?,
         })
     }
 }
@@ -107,21 +95,6 @@ impl PeerIceConnectionState {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PeerIceSnapshot {
-    pub legacy_state: PeerIceConnectionState,
-    pub standardized_state: PeerIceConnectionState,
-    pub can_trickle_ice_candidates: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PeerDescriptionBytes {
-    pub current_local: Option<SessionDescriptionBytes>,
-    pub current_remote: Option<SessionDescriptionBytes>,
-    pub pending_local: Option<SessionDescriptionBytes>,
-    pub pending_remote: Option<SessionDescriptionBytes>,
-}
-
 /// An atomic snapshot of negotiated and in-progress local/remote SDP.
 /// Descriptions are copied on the signaling thread and owned by the caller.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -145,15 +118,6 @@ impl PeerDescriptions {
             .as_ref()
             .or(self.current_remote.as_ref())
     }
-}
-
-/// Result of the native synchronous candidate operation. Rejection has no
-/// native error detail. Acceptance is an acknowledgment, not a promise that
-/// a candidate pair is selected or that a matching candidate previously existed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IceCandidateDisposition {
-    Accepted,
-    Rejected,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -231,9 +195,7 @@ pub enum PeerErrorKind {
     Operation,
     Closed,
     NativeConstruction,
-    /// Text-only convenience projection failed; native bytes remain available.
     DescriptionNotUtf8,
-    MessageNotUtf8,
     UnrepresentableCodecCapability,
     /// Binding admission/qualification failure, not a native unsupported backend.
     AudioProcessingAdmission,
@@ -455,16 +417,6 @@ pub enum PeerConnectionEvent {
     IceSelectedCandidatePairChanged(crate::IceCandidatePairChange),
     Stats(PeerStatsSnapshot),
     OperationComplete(OperationCompletion),
-    /// One successful native SDP completion whose bytes are not UTF-8. This is
-    /// the same terminal operation, not an additional event or native failure.
-    OperationCompleteBytes {
-        operation_id: OperationId,
-        description: SessionDescriptionBytes,
-    },
-    OperationFailedBytes {
-        operation_id: OperationId,
-        error: PeerErrorBytes,
-    },
     IceCandidate(IceCandidate),
     IceCandidateBytes(IceCandidateBytes),
     IceCandidateRemoved(IceCandidate),
@@ -2958,27 +2910,6 @@ impl PeerConnection {
         }
     }
 
-    /// One actual signaling-thread snapshot. No native state is reconstructed
-    /// from callback history, SDP text or another state enum. Closed peers retain
-    /// their native state observations while the owning handle is alive.
-    pub fn ice_snapshot(&self) -> PeerIceSnapshot {
-        let value = ffi::peer_ice_snapshot(self.native());
-        PeerIceSnapshot {
-            legacy_state: PeerIceConnectionState::from_raw(value.legacy_state),
-            standardized_state: PeerIceConnectionState::from_raw(value.standardized_state),
-            can_trickle_ice_candidates: value.has_can_trickle.then_some(value.can_trickle),
-        }
-    }
-    pub fn ice_connection_state(&self) -> PeerIceConnectionState {
-        self.ice_snapshot().legacy_state
-    }
-    pub fn standardized_ice_connection_state(&self) -> PeerIceConnectionState {
-        self.ice_snapshot().standardized_state
-    }
-    pub fn can_trickle_ice_candidates(&self) -> Option<bool> {
-        self.ice_snapshot().can_trickle_ice_candidates
-    }
-
     /// Current native signaling state sampled on its signaling role, not a
     /// reconstruction from queued observations or description text.
     pub fn signaling_state(&self) -> SignalingState {
@@ -2996,33 +2927,12 @@ impl PeerConnection {
     }
 
     pub fn descriptions(&self) -> Result<PeerDescriptions, PeerError> {
-        let bytes = self.descriptions_bytes()?;
-        let project = |value: Option<SessionDescriptionBytes>| {
-            value
-                .map(SessionDescription::try_from)
-                .transpose()
-                .map_err(|_| PeerError {
-                    kind: PeerErrorKind::DescriptionNotUtf8,
-                    message: "native SDP is not UTF-8; use descriptions_bytes".into(),
-                })
-        };
-        Ok(PeerDescriptions {
-            current_local: project(bytes.current_local)?,
-            current_remote: project(bytes.current_remote)?,
-            pending_local: project(bytes.pending_local)?,
-            pending_remote: project(bytes.pending_remote)?,
-        })
-    }
-    pub fn descriptions_bytes(&self) -> Result<PeerDescriptionBytes, PeerError> {
         let mut native = Vec::new();
         match ffi::peer_descriptions(self.native(), &mut native) {
             0 => {
-                let mut result = PeerDescriptionBytes::default();
+                let mut result = PeerDescriptions::default();
                 for entry in native {
-                    let description = Some(SessionDescriptionBytes {
-                        kind: sdp_type(entry.kind),
-                        sdp: entry.sdp,
-                    });
+                    let description = Some(SessionDescription::from_native(entry.kind, entry.sdp)?);
                     match entry.slot {
                         0 => result.current_local = description,
                         1 => result.current_remote = description,
@@ -3060,18 +2970,12 @@ impl PeerConnection {
         &self,
         description: SessionDescription,
     ) -> Result<OperationId, PeerError> {
-        self.set_local_description_bytes(description.into())
-    }
-    pub fn set_local_description_bytes(
-        &self,
-        description: SessionDescriptionBytes,
-    ) -> Result<OperationId, PeerError> {
         let id = self.next_operation();
         let status = ffi::peer_set_local_description(
             self.native(),
             id.0,
             description.kind as u8,
-            &description.sdp,
+            description.sdp.as_bytes(),
         );
         Self::operation_admission(id, status)
     }
@@ -3080,97 +2984,15 @@ impl PeerConnection {
         &self,
         description: SessionDescription,
     ) -> Result<OperationId, PeerError> {
-        self.set_remote_description_bytes(description.into())
-    }
-    pub fn set_remote_description_bytes(
-        &self,
-        description: SessionDescriptionBytes,
-    ) -> Result<OperationId, PeerError> {
         let id = self.next_operation();
         let status = ffi::peer_set_remote_description(
             self.native(),
             id.0,
             description.kind as u8,
-            &description.sdp,
+            description.sdp.as_bytes(),
         );
         Self::operation_admission(id, status)
     }
-
-    /// Native synchronous admission returns a rejection separately from parse errors.
-    pub fn add_ice_candidate_sync(
-        &self,
-        candidate: IceCandidate,
-    ) -> Result<IceCandidateDisposition, PeerError> {
-        self.modify_ice_candidate(candidate, false)
-    }
-
-    /// Remove a remote candidate using the native synchronous API. Acceptance
-    /// does not establish whether that candidate was previously present.
-    pub fn remove_ice_candidate(
-        &self,
-        candidate: IceCandidate,
-    ) -> Result<IceCandidateDisposition, PeerError> {
-        self.modify_ice_candidate(candidate, true)
-    }
-
-    pub fn add_ice_candidate_sync_bytes(
-        &self,
-        candidate: IceCandidateBytes,
-    ) -> Result<IceCandidateDisposition, PeerErrorBytes> {
-        self.modify_ice_candidate_bytes(candidate, false)
-    }
-    pub fn remove_ice_candidate_bytes(
-        &self,
-        candidate: IceCandidateBytes,
-    ) -> Result<IceCandidateDisposition, PeerErrorBytes> {
-        self.modify_ice_candidate_bytes(candidate, true)
-    }
-    fn modify_ice_candidate(
-        &self,
-        candidate: IceCandidate,
-        remove: bool,
-    ) -> Result<IceCandidateDisposition, PeerError> {
-        self.modify_ice_candidate_bytes(candidate.into(), remove)
-            .map_err(|error| match String::from_utf8(error.message) {
-                Ok(message) => PeerError {
-                    kind: error.kind,
-                    message,
-                },
-                Err(_) => PeerError {
-                    kind: PeerErrorKind::MessageNotUtf8,
-                    message: "native candidate error is not UTF-8; use byte candidate methods"
-                        .into(),
-                },
-            })
-    }
-    fn modify_ice_candidate_bytes(
-        &self,
-        candidate: IceCandidateBytes,
-        remove: bool,
-    ) -> Result<IceCandidateDisposition, PeerErrorBytes> {
-        let mut message = Vec::new();
-        match ffi::peer_modify_ice_candidate(
-            self.native(),
-            remove,
-            &candidate.sdp_mid,
-            candidate.sdp_mline_index,
-            &candidate.candidate,
-            &mut message,
-        ) {
-            0 => Ok(IceCandidateDisposition::Accepted),
-            1 => Err(PeerErrorBytes {
-                kind: PeerErrorKind::Closed,
-                message: b"peer connection is closed".to_vec(),
-            }),
-            2 => Err(PeerErrorBytes {
-                kind: PeerErrorKind::Syntax,
-                message,
-            }),
-            3 => Ok(IceCandidateDisposition::Rejected),
-            _ => unreachable!("invalid native candidate outcome"),
-        }
-    }
-
     /// Request one typed stats snapshot. Only one request may be outstanding
     /// until its event is taken, keeping queued snapshots bounded. A request
     /// rejected here has no asynchronous completion.
@@ -3515,51 +3337,23 @@ fn event_from_ffi(event: ffi::FfiPeerEvent, peer: &Rc<PeerInner>) -> Option<Peer
             operation_id: OperationId(event.operation_id),
             timestamp_us: event.stats_timestamp_us,
         })),
-        1 => {
-            let operation_id = OperationId(event.operation_id);
-            if event.error_type != 0 {
-                let kind = error_kind(event.error_type);
-                return match String::from_utf8(event.message) {
-                    Ok(message) => Some(PeerConnectionEvent::OperationComplete(
-                        OperationCompletion {
-                            operation_id,
-                            result: Err(PeerError { kind, message }),
-                        },
-                    )),
-                    Err(error) => Some(PeerConnectionEvent::OperationFailedBytes {
-                        operation_id,
-                        error: PeerErrorBytes {
-                            kind,
-                            message: error.into_bytes(),
-                        },
-                    }),
-                };
-            }
-            if !event.has_description {
-                return Some(PeerConnectionEvent::OperationComplete(
-                    OperationCompletion {
-                        operation_id,
-                        result: Ok(None),
-                    },
-                ));
-            }
-            let kind = sdp_type(event.sdp_type);
-            match String::from_utf8(event.sdp) {
-                Ok(sdp) => Some(PeerConnectionEvent::OperationComplete(
-                    OperationCompletion {
-                        operation_id,
-                        result: Ok(Some(SessionDescription { kind, sdp })),
-                    },
-                )),
-                Err(error) => Some(PeerConnectionEvent::OperationCompleteBytes {
-                    operation_id,
-                    description: SessionDescriptionBytes {
-                        kind,
-                        sdp: error.into_bytes(),
-                    },
-                }),
-            }
-        }
+        1 => Some(PeerConnectionEvent::OperationComplete(
+            OperationCompletion {
+                operation_id: OperationId(event.operation_id),
+                result: if event.error_type != 0 {
+                    Err(PeerError {
+                        kind: error_kind(event.error_type),
+                        message: String::from_utf8(event.message).unwrap_or_else(|_| {
+                            "native operation failed with a non-UTF-8 diagnostic".into()
+                        }),
+                    })
+                } else if event.has_description {
+                    SessionDescription::from_native(event.sdp_type, event.sdp).map(Some)
+                } else {
+                    Ok(None)
+                },
+            },
+        )),
         2 | 15 => {
             let removed = event.kind == 15;
             let bytes = IceCandidateBytes {
@@ -3777,7 +3571,7 @@ mod retention_tests {
         let observation = peer.event_observation();
         assert_eq!(observation.retained_control_events, 128);
         assert_eq!(observation.dropped_control_events, 272);
-        assert_eq!(peer.ice_connection_state(), PeerIceConnectionState::New);
+        assert_eq!(peer.peer_connection_state(), ConnectionState::New);
         for _ in 0..64 {
             assert!(matches!(
                 peer.try_next_event(),

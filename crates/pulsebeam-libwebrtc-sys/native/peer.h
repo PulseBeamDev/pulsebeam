@@ -53,7 +53,6 @@ struct FfiNativeAudioDeviceCreation;
 struct FfiAudioProcessingConfig;
 class NativeAudioEncoderFailureObserver;
 struct FfiDescriptionSnapshot;
-struct FfiPeerIceSnapshot;
 struct FfiPeerEvent;
 struct FfiPeerEventObservation;
 class NativeAudioMixer;
@@ -272,11 +271,6 @@ bool peer_should_fire_negotiation_needed(const NativePeerConnection &peer,
                                          std::uint32_t event_id) noexcept;
 std::uint8_t peer_set_local_description_auto(const NativePeerConnection &peer,
                                              std::uint64_t operation_id) noexcept;
-std::uint8_t peer_modify_ice_candidate(const NativePeerConnection &peer,
-                                       bool remove, rust::Slice<const std::uint8_t> sdp_mid,
-                                       std::int32_t sdp_mline_index,
-                                       rust::Slice<const std::uint8_t> candidate,
-                                       rust::Vec<std::uint8_t> &message) noexcept;
 std::uint8_t peer_request_stats(const NativePeerConnection &peer,
                                 std::uint64_t operation_id) noexcept;
 bool peer_set_bitrate(const NativePeerConnection &peer, std::int32_t minimum,
@@ -284,7 +278,6 @@ bool peer_set_bitrate(const NativePeerConnection &peer, std::int32_t minimum,
                       std::uint8_t &error_type, rust::String &message) noexcept;
 std::uint8_t peer_native_state(const NativePeerConnection& peer,
                                std::uint8_t field) noexcept;
-FfiPeerIceSnapshot peer_ice_snapshot(const NativePeerConnection &peer) noexcept;
 std::uint8_t
 peer_descriptions(const NativePeerConnection &peer,
                   rust::Vec<FfiDescriptionSnapshot> &descriptions) noexcept;

@@ -22,8 +22,6 @@ fn trackless_creation_installs_full_init_and_preserves_native_normalization() {
     for kind in [MediaType::Audio, MediaType::Video] {
         let mut init = RtpTransceiverInit::default();
         init.set_direction(RtpTransceiverDirectionValue::ReceiveOnly);
-        let ids = vec![b"stream-a".to_vec(), b"opaque\0\xff".to_vec()];
-        init.set_stream_ids(&ids);
         let mut first = RtpEncodingParameters::default();
         first.set_rid(b"first");
         first.set_max_bitrate_bps(Some(64_000));
@@ -36,7 +34,6 @@ fn trackless_creation_installs_full_init_and_preserves_native_normalization() {
         assert_eq!(transceiver.direction_value(), init.direction());
         let sender = transceiver.sender();
         assert!(sender.audio_track().is_none() && sender.track().is_none());
-        assert_eq!(sender.stream_id_bytes(), ids);
         let installed = sender.init_send_encodings();
         // Native audio drops all but the first encoding, then removes its RID.
         assert_eq!(
@@ -54,7 +51,6 @@ fn trackless_creation_installs_full_init_and_preserves_native_normalization() {
         assert_eq!(installed[0].max_bitrate_bps(), Some(64_000));
         assert!(!installed[0].active());
         // Installation never mutates the supplied value or its owned children.
-        assert_eq!(init.stream_ids(), ids);
         assert_eq!(init.send_encodings().len(), 2);
         assert_eq!(init.send_encodings()[0].rid_bytes(), b"first");
         assert!(
@@ -120,7 +116,6 @@ fn audio_track_init_retains_track_and_forwards_complete_native_fields() {
     let source = factory.create_audio_source().unwrap();
     let track = factory.create_audio_track("pcm", &source).unwrap();
     let mut init = RtpTransceiverInit::default();
-    init.set_stream_ids(&[b"first-stream".to_vec(), b"second-stream".to_vec()]);
     init.set_direction(RtpTransceiverDirectionValue::SendOnly);
     let mut encoding = RtpEncodingParameters::default();
     encoding.set_max_bitrate_bps(Some(48_000));
@@ -138,7 +133,6 @@ fn audio_track_init_retains_track_and_forwards_complete_native_fields() {
     assert_eq!(rejected_init.send_encodings()[0].ssrc(), Some(123));
     let transceiver = peer.add_audio_transceiver_with_init(&track, &init).unwrap();
     let sender = transceiver.sender();
-    assert_eq!(sender.stream_id_bytes(), init.stream_ids());
     assert_eq!(
         sender.init_send_encodings()[0].max_bitrate_bps(),
         Some(48_000)
@@ -165,7 +159,6 @@ fn video_track_init_preserves_native_error_and_retains_the_successful_product() 
     let track = factory.create_video_track("camera", &source).unwrap();
     let mut init = RtpTransceiverInit::default();
     init.set_direction(RtpTransceiverDirectionValue::SendOnly);
-    init.set_stream_ids(&[b"camera-stream".to_vec()]);
     let mut encoding = RtpEncodingParameters::default();
     encoding.set_ssrc(Some(123));
     init.set_send_encodings(&[encoding.clone()]);
@@ -189,7 +182,6 @@ fn video_track_init_preserves_native_error_and_retains_the_successful_product() 
     let sender = transceiver.sender();
     assert_eq!(transceiver.media_type(), MediaType::Video);
     assert_eq!(transceiver.direction_value(), init.direction());
-    assert_eq!(sender.stream_id_bytes(), init.stream_ids());
     let installed = sender.init_send_encodings();
     assert_eq!(installed.len(), 2);
     assert_eq!(installed[0].rid_bytes(), b"main");

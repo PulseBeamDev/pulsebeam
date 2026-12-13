@@ -99,9 +99,9 @@ impl Call {
             self.drain(actor, peers);
             assert!(
                 Instant::now() < deadline,
-                "real native video peers did not connect: connected={:?}, ice={:?}, offer_candidates={offer_candidates:?}, answer_candidates={answer_candidates:?}",
+                "real native video peers did not connect: connected={:?}, peer_states={:?}, offer_candidates={offer_candidates:?}, answer_candidates={answer_candidates:?}",
                 self.connected,
-                peers.map(|peer| actor.peer_ice_connection_state(peer))
+                peers.map(|peer| actor.peer_connection_state(peer))
             );
             std::thread::yield_now();
         }

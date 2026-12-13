@@ -2106,12 +2106,6 @@ pub(super) mod ffi {
         options: FfiPeerConnectionOptions,
     }
 
-    struct FfiPeerIceSnapshot {
-        legacy_state: i32,
-        standardized_state: i32,
-        has_can_trickle: bool,
-        can_trickle: bool,
-    }
     struct FfiDescriptionSnapshot {
         slot: u8,
         kind: u8,
@@ -6596,13 +6590,6 @@ pub(super) mod ffi {
             value: Pin<&mut NativeRtpTransceiverInit>,
             direction: i32,
         );
-        fn rtp_transceiver_init_stream_ids_len(value: &NativeRtpTransceiverInit) -> usize;
-        fn rtp_transceiver_init_stream_id_get(
-            value: &NativeRtpTransceiverInit,
-            index: usize,
-        ) -> Vec<u8>;
-        fn rtp_transceiver_init_stream_ids_clear(value: Pin<&mut NativeRtpTransceiverInit>);
-        fn rtp_transceiver_init_stream_id_add(value: Pin<&mut NativeRtpTransceiverInit>, id: &[u8]);
         fn rtp_transceiver_init_encodings_len(value: &NativeRtpTransceiverInit) -> usize;
         fn rtp_transceiver_init_encoding_get(
             value: &NativeRtpTransceiverInit,
@@ -7985,14 +7972,6 @@ pub(super) mod ffi {
         fn peer_restart_ice(peer: &NativePeerConnection) -> bool;
         fn peer_should_fire_negotiation_needed(peer: &NativePeerConnection, event_id: u32) -> bool;
         fn peer_set_local_description_auto(peer: &NativePeerConnection, operation_id: u64) -> u8;
-        fn peer_modify_ice_candidate(
-            peer: &NativePeerConnection,
-            remove: bool,
-            sdp_mid: &[u8],
-            sdp_mline_index: i32,
-            candidate: &[u8],
-            message: &mut Vec<u8>,
-        ) -> u8;
         fn peer_request_stats(peer: &NativePeerConnection, operation_id: u64) -> u8;
         fn peer_request_sender_stats(
             peer: &NativePeerConnection,
@@ -8008,7 +7987,6 @@ pub(super) mod ffi {
             message: &mut String,
         ) -> bool;
         fn peer_native_state(peer: &NativePeerConnection, field: u8) -> u8;
-        fn peer_ice_snapshot(peer: &NativePeerConnection) -> FfiPeerIceSnapshot;
         fn peer_descriptions(
             peer: &NativePeerConnection,
             descriptions: &mut Vec<FfiDescriptionSnapshot>,
@@ -8636,15 +8614,11 @@ pub(super) mod ffi {
         ) -> UniquePtr<NativeDtlsTransport>;
         fn rtp_sender_ssrc(sender: &NativeRtpSender) -> u32;
         fn rtp_sender_media_type(sender: &NativeRtpSender) -> i32;
-        fn rtp_sender_stream_ids(sender: &NativeRtpSender) -> Vec<String>;
-        fn rtp_sender_stream_id_bytes(sender: &NativeRtpSender) -> Vec<FfiRtpByteString>;
         fn rtp_sender_generate_keyframe(
             sender: &NativeRtpSender,
             peer: &NativePeerConnection,
             rids: &[FfiRtpByteString],
         ) -> UniquePtr<NativeRtcError>;
-        fn rtp_sender_set_streams(sender: &NativeRtpSender, ids: &[String]);
-        fn rtp_sender_set_stream_id_bytes(sender: &NativeRtpSender, ids: &[FfiRtpByteString]);
         fn rtp_sender_id(sender: &NativeRtpSender) -> String;
         fn rtp_sender_request_keyframe(
             sender: &NativeRtpSender,
@@ -8847,8 +8821,6 @@ pub(super) mod ffi {
         ) -> UniquePtr<NativeFrameDecryptor>;
         fn rtp_sender_clear_track(sender: &NativeRtpSender) -> bool;
         fn rtp_receiver_media_type(receiver: &NativeRtpReceiver) -> i32;
-        fn rtp_receiver_stream_ids(receiver: &NativeRtpReceiver) -> Vec<String>;
-        fn rtp_receiver_stream_id_bytes(receiver: &NativeRtpReceiver) -> Vec<FfiRtpByteString>;
         fn rtp_receiver_id_bytes(receiver: &NativeRtpReceiver) -> Vec<u8>;
         fn rtp_sender_id_bytes(sender: &NativeRtpSender) -> Vec<u8>;
         fn rtp_receiver_id(receiver: &NativeRtpReceiver) -> String;

@@ -2273,19 +2273,6 @@ std::uint8_t peer_native_state(const NativePeerConnection& peer,
   });
 }
 
-FfiPeerIceSnapshot peer_ice_snapshot(const NativePeerConnection &peer) noexcept {
-  const auto &state = peer.state();
-  FfiPeerIceSnapshot result{};
-  state->signaling_thread->BlockingCall([&] {
-    result.legacy_state = static_cast<std::int32_t>(state->peer->ice_connection_state());
-    result.standardized_state = static_cast<std::int32_t>(state->peer->standardized_ice_connection_state());
-    const auto trickle = state->peer->can_trickle_ice_candidates();
-    result.has_can_trickle = trickle.has_value();
-    result.can_trickle = trickle.value_or(false);
-  });
-  return result;
-}
-
 std::uint8_t peer_descriptions(
     const NativePeerConnection& peer,
     rust::Vec<FfiDescriptionSnapshot>& descriptions) noexcept {
@@ -2435,26 +2422,6 @@ std::uint8_t peer_set_local_description_auto(const NativePeerConnection& peer,
         webrtc::make_ref_counted<SetLocalObserver>(state->events, operation_id));
   });
   return 0;
-}
-
-std::uint8_t peer_modify_ice_candidate(const NativePeerConnection& peer,
-    bool remove, rust::Slice<const std::uint8_t> sdp_mid, std::int32_t sdp_mline_index,
-    rust::Slice<const std::uint8_t> candidate_sdp, rust::Vec<std::uint8_t>& message) noexcept {
-  const auto& state = peer.state();
-  return state->signaling_thread->BlockingCall([&]() -> std::uint8_t {
-    if (state->closed) return 1;
-    webrtc::SdpParseError parse_error;
-    auto candidate = webrtc::IceCandidate::Create(
-        std::string_view(reinterpret_cast<const char *>(sdp_mid.data()), sdp_mid.size()), sdp_mline_index,
-        std::string_view(reinterpret_cast<const char *>(candidate_sdp.data()), candidate_sdp.size()), &parse_error);
-    if (!candidate) {
-      message = PeerTextBytes(parse_error.description);
-      return 2;
-    }
-    const bool accepted = remove ? state->peer->RemoveIceCandidate(candidate.get())
-                                 : state->peer->AddIceCandidate(candidate.get());
-    return accepted ? 0 : 3;
-  });
 }
 
 std::uint8_t peer_set_local_description(const NativePeerConnection& peer,

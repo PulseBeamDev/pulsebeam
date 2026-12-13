@@ -45,19 +45,6 @@ impl RtpTransceiverInit {
     pub fn set_direction(&mut self, direction: RtpTransceiverDirectionValue) {
         ffi::rtp_transceiver_init_set_direction(self.native.pin_mut(), direction.raw());
     }
-    pub fn stream_ids(&self) -> Vec<Vec<u8>> {
-        (0..ffi::rtp_transceiver_init_stream_ids_len(self.native()))
-            .map(|index| ffi::rtp_transceiver_init_stream_id_get(self.native(), index))
-            .collect()
-    }
-    /// Replace all IDs, preserving empty strings, arbitrary bytes, duplicates
-    /// and order. Strings are not narrowed through UTF-8 or C-string decoding.
-    pub fn set_stream_ids(&mut self, ids: &[Vec<u8>]) {
-        ffi::rtp_transceiver_init_stream_ids_clear(self.native.pin_mut());
-        for id in ids {
-            ffi::rtp_transceiver_init_stream_id_add(self.native.pin_mut(), id);
-        }
-    }
     pub fn send_encodings(&self) -> Vec<RtpEncodingParameters> {
         (0..ffi::rtp_transceiver_init_encodings_len(self.native()))
             .map(|index| {
@@ -82,7 +69,6 @@ impl std::fmt::Debug for RtpTransceiverInit {
         // Rust metadata diagnostics only, not a claimed native stringify contract.
         f.debug_struct("RtpTransceiverInit")
             .field("direction", &self.direction())
-            .field("stream_ids", &self.stream_ids())
             .field("send_encodings", &self.send_encodings())
             .finish()
     }

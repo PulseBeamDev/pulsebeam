@@ -275,10 +275,6 @@ std::unique_ptr<NativeRtpTransceiverInit> rtp_transceiver_init_clone(const Nativ
 void rtp_transceiver_init_assign(NativeRtpTransceiverInit& target, const NativeRtpTransceiverInit& source) noexcept { target.value() = source.value(); }
 std::int32_t rtp_transceiver_init_direction(const NativeRtpTransceiverInit& value) noexcept { return static_cast<std::int32_t>(value.value().direction); }
 void rtp_transceiver_init_set_direction(NativeRtpTransceiverInit& value, std::int32_t direction) noexcept { value.value().direction = static_cast<webrtc::RtpTransceiverDirection>(direction); }
-std::size_t rtp_transceiver_init_stream_ids_len(const NativeRtpTransceiverInit& value) noexcept { return value.value().stream_ids.size(); }
-rust::Vec<std::uint8_t> rtp_transceiver_init_stream_id_get(const NativeRtpTransceiverInit& value, std::size_t index) noexcept { if (index >= value.value().stream_ids.size()) return {}; return RtpBytes(value.value().stream_ids[index]); }
-void rtp_transceiver_init_stream_ids_clear(NativeRtpTransceiverInit& value) noexcept { value.value().stream_ids.clear(); }
-void rtp_transceiver_init_stream_id_add(NativeRtpTransceiverInit& value, rust::Slice<const std::uint8_t> id) noexcept { const auto view = RtpView(id); value.value().stream_ids.emplace_back(view.data(), view.size()); }
 std::size_t rtp_transceiver_init_encodings_len(const NativeRtpTransceiverInit& value) noexcept { return value.value().send_encodings.size(); }
 std::unique_ptr<NativeRtpEncoding> rtp_transceiver_init_encoding_get(const NativeRtpTransceiverInit& value, std::size_t index) noexcept { if (index >= value.value().send_encodings.size()) return nullptr; return std::make_unique<NativeRtpEncoding>(value.value().send_encodings[index]); }
 void rtp_transceiver_init_encodings_clear(NativeRtpTransceiverInit& value) noexcept { value.value().send_encodings.clear(); }

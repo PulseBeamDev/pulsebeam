@@ -254,13 +254,10 @@ fn run_native_dns(drop_point: DropPoint) {
     let remote_channel = remote
         .create_data_channel("async-dns", DataChannelConfiguration::default())
         .unwrap();
-    let remote_offer = completed(&world, &remote, remote.create_offer().unwrap()).unwrap();
-    let mid = remote_offer
+    let mut remote_offer = completed(&world, &remote, remote.create_offer().unwrap()).unwrap();
+    remote_offer
         .sdp
-        .lines()
-        .find_map(|line| line.strip_prefix("a=mid:"))
-        .unwrap()
-        .to_owned();
+        .push_str("a=candidate:1 1 UDP 2122260223 async-dns.example.invalid 3478 typ host\r\n");
     for retire_before_delivery in [false, true] {
         let observed = Shared::new(Observed {
             drop_point,
@@ -278,16 +275,7 @@ fn run_native_dns(drop_point: DropPoint) {
             &peer,
             peer.set_remote_description(remote_offer.clone()).unwrap(),
         );
-        assert_eq!(
-            peer.add_ice_candidate_sync(IceCandidate {
-                sdp_mid: mid.clone(),
-                sdp_mline_index: 0,
-                candidate: "candidate:1 1 UDP 2122260223 async-dns.example.invalid 3478 typ host"
-                    .into(),
-            })
-            .unwrap(),
-            IceCandidateDisposition::Accepted
-        );
+        completed(&world, &peer, peer.set_local_description_auto().unwrap());
         for _ in 0..16 {
             world.pump(256);
             if !observed.pending.read(Vec::is_empty) {

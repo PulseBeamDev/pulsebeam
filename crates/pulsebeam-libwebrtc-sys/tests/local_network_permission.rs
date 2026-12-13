@@ -141,13 +141,10 @@ fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Shared<Obs
             .create_channel(remote, "permission", DataChannelConfiguration::default())
             .unwrap();
         let operation = session.create_offer(remote).unwrap();
-        let offer = finish(&mut session, remote, operation, &observed_actor).unwrap();
-        let mid = offer
-            .sdp
-            .lines()
-            .find_map(|line| line.strip_prefix("a=mid:"))
-            .unwrap()
-            .to_owned();
+        let mut offer = finish(&mut session, remote, operation, &observed_actor).unwrap();
+        offer.sdp.push_str(&format!(
+            "a=candidate:1 1 UDP 2122260223 127.0.0.1 {port} typ host\r\n"
+        ));
         let dependencies = PeerConnectionDependencies::default()
             .local_network_permission_factory(Factory(observed_actor.clone()));
         let peer = session
@@ -159,21 +156,6 @@ fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Shared<Obs
         let answer = finish(&mut session, peer, operation, &observed_actor).unwrap();
         let operation = session.set_local_description(peer, answer).unwrap();
         finish(&mut session, peer, operation, &observed_actor);
-        assert_eq!(
-            session
-                .add_ice_candidate_sync(
-                    peer,
-                    IceCandidate {
-                        sdp_mid: mid,
-                        sdp_mline_index: 0,
-                        candidate: format!(
-                            "candidate:1 1 UDP 2122260223 127.0.0.1 {port} typ host"
-                        ),
-                    }
-                )
-                .unwrap(),
-            IceCandidateDisposition::Accepted
-        );
         let deadline = Instant::now() + Duration::from_secs(15);
         while observed_actor.created.get(Ordering::SeqCst) == 0 {
             assert!(

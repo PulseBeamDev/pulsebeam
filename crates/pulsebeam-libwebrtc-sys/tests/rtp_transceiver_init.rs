@@ -10,11 +10,8 @@ fn init_defaults_copy_assignment_and_complete_owned_children() {
     send_sync::<RtpTransceiverInit>();
     let mut init = RtpTransceiverInit::default();
     assert_eq!(init.direction(), RtpTransceiverDirectionValue::SendReceive);
-    assert!(init.stream_ids().is_empty());
     assert!(init.send_encodings().is_empty());
     init.set_direction(RtpTransceiverDirectionValue::Other(i32::MIN));
-    let ids = vec![vec![], b"stream\0\xff".to_vec(), b"stream\0\xff".to_vec()];
-    init.set_stream_ids(&ids);
     let mut encoding = RtpEncodingParameters::default();
     encoding.set_rid(b"rid\0\xff");
     encoding.set_scalability_mode(Some(b"unknown\0\xfe"));
@@ -33,13 +30,11 @@ fn init_defaults_copy_assignment_and_complete_owned_children() {
     let mut assigned = RtpTransceiverInit::default();
     assigned.clone_from(&copy);
     init.set_direction(RtpTransceiverDirectionValue::Stopped);
-    init.set_stream_ids(&[]);
     init.set_send_encodings(&[]);
     drop(init);
     drop(encoding);
     drop(copy);
     assert_eq!(assigned.direction().raw(), i32::MIN);
-    assert_eq!(assigned.stream_ids(), ids);
     let mut children = assigned.send_encodings();
     assert_eq!(children.len(), 2);
     for child in &children {
@@ -61,7 +56,6 @@ fn init_defaults_copy_assignment_and_complete_owned_children() {
             other.send_encodings()[1].bitrate_priority().to_bits(),
             0x7ff8_0000_0000_1234
         );
-        assert_eq!(other.stream_ids()[1], b"stream\0\xff");
     })
     .join()
     .unwrap();

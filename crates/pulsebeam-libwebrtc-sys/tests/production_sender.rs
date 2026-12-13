@@ -1,7 +1,7 @@
 use pulsebeam_webrtc_sys::*;
 
 #[test]
-fn migrated_sender_observations_and_stream_updates_use_native_state() {
+fn migrated_sender_observations_use_native_state() {
     let mut session = ProductionSession::builder(ProductionSessionConfig::default())
         .encoded_audio()
         .build()
@@ -34,18 +34,6 @@ fn migrated_sender_observations_and_stream_updates_use_native_state() {
         assert!(!error.message_bytes().is_empty());
         let initial = session.sender_initial_encodings(sender).unwrap();
         assert_eq!(initial, vec![RtpEncodingParameters::default()]);
-        // Native SetStreams de-duplicates by first occurrence, including empty
-        // IDs. Embedded NUL and non-ASCII UTF-8 survive as exact bytes.
-        session
-            .set_sender_streams(
-                sender,
-                &["α\0one".into(), "".into(), "α\0one".into(), "two".into()],
-            )
-            .unwrap();
-        assert_eq!(
-            session.sender_stream_ids(sender).unwrap(),
-            vec!["α\0one".as_bytes().to_vec(), vec![], b"two".to_vec()]
-        );
         (session, initial)
     })
     .join()
@@ -57,8 +45,6 @@ fn migrated_sender_observations_and_stream_updates_use_native_state() {
         None
     );
     std::thread::spawn(move || {
-        session.set_sender_streams(sender, &[]).unwrap();
-        assert!(session.sender_stream_ids(sender).unwrap().is_empty());
         session.shutdown().unwrap();
         assert_eq!(
             session.sender_ssrc(sender).unwrap_err().kind,

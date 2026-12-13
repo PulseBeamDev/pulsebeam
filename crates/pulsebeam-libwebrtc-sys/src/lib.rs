@@ -884,13 +884,12 @@ pub use network::{
 pub use peer::{
     BandwidthEstimationSettings, CallAdmissionStats, CandidatePairStats, ConnectionState,
     DataChannelMessageDirection, DataChannelStats, IceCandidate, IceCandidateBytes,
-    IceCandidateDisposition, IceGatheringState, IceServer, IceTransportPolicy, InboundRtpStats,
-    OperationCompletion, OperationId, OutboundRtpStats, PeerConfiguration, PeerConnection,
-    PeerConnectionEvent, PeerConnectionFactory, PeerConnectionFactoryBuilder,
-    PeerDataChannelMessage, PeerDescriptionBytes, PeerDescriptions, PeerError, PeerErrorBytes,
-    PeerErrorKind, PeerEventObservation, PeerIceConnectionState, PeerIceSnapshot, PeerStatsRecord,
-    PeerStatsSnapshot, SessionDescription, SessionDescriptionBytes, SessionDescriptionType,
-    SignalingState, TransportStats,
+    IceGatheringState, IceServer, IceTransportPolicy, InboundRtpStats, OperationCompletion,
+    OperationId, OutboundRtpStats, PeerConfiguration, PeerConnection, PeerConnectionEvent,
+    PeerConnectionFactory, PeerConnectionFactoryBuilder, PeerDataChannelMessage, PeerDescriptions,
+    PeerError, PeerErrorBytes, PeerErrorKind, PeerEventObservation, PeerIceConnectionState,
+    PeerStatsRecord, PeerStatsSnapshot, SessionDescription, SessionDescriptionType, SignalingState,
+    TransportStats,
 };
 pub use peer_configuration::{
     BundlePolicy, CandidateNetworkPolicy, ContinualGatheringPolicy, NativeTimeDelta, NetworkMask,

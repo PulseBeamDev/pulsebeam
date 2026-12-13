@@ -29,11 +29,11 @@ use crate::{
     DataChannelError, DataChannelEvent, DataChannelMessage, DataChannelSendResult,
     EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource, EncodedReceivedVideoFrame,
     EncodedVideoAccessUnit, EncodedVideoInput, EncodedVideoSink, EncodedVideoSource, IceCandidate,
-    IceCandidateDisposition, OperationCompletion, OperationId, PeerConnection, PeerConnectionEvent,
-    PeerConnectionFactory, PeerDescriptions, PeerError, PeerErrorKind, PeerStatsSnapshot,
-    RtcConfiguration, RtpHeaderExtensionCapability, RtpReceiver, RtpSender, RtpSenderParameters,
-    RtpTransceiver, RtpTransceiverDirection, SessionDescription, VideoCodecFormat,
-    VideoRateControl, readiness::Readiness,
+    OperationCompletion, OperationId, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
+    PeerDescriptions, PeerError, PeerErrorKind, PeerStatsSnapshot, RtcConfiguration,
+    RtpHeaderExtensionCapability, RtpReceiver, RtpSender, RtpSenderParameters, RtpTransceiver,
+    RtpTransceiverDirection, SessionDescription, VideoCodecFormat, VideoRateControl,
+    readiness::Readiness,
 };
 
 #[path = "production_cleanup.rs"]
@@ -315,14 +315,6 @@ pub enum SessionEvent {
     IceSelectedCandidatePairChanged(crate::IceCandidatePairChange),
     Stats(PeerStatsSnapshot),
     OperationComplete(OperationCompletion),
-    OperationCompleteBytes {
-        operation_id: OperationId,
-        description: crate::SessionDescriptionBytes,
-    },
-    OperationFailedBytes {
-        operation_id: OperationId,
-        error: crate::PeerErrorBytes,
-    },
     IceCandidate(IceCandidate),
     IceCandidateBytes(crate::IceCandidateBytes),
     IceCandidateRemoved(IceCandidate),
@@ -1396,56 +1388,6 @@ impl<R: SessionRuntime> Session<R> {
         self.peer(peer)?
             .set_data_channel_message_observation(enabled)
     }
-    pub fn add_ice_candidate_sync(
-        &mut self,
-        peer: SessionPeerId,
-        candidate: IceCandidate,
-    ) -> Result<IceCandidateDisposition, PeerError> {
-        self.check_open()?;
-        self.peer(peer)?.add_ice_candidate_sync(candidate)
-    }
-    pub fn add_ice_candidate_sync_bytes(
-        &mut self,
-        peer: SessionPeerId,
-        candidate: crate::IceCandidateBytes,
-    ) -> Result<IceCandidateDisposition, crate::PeerErrorBytes> {
-        self.check_open().map_err(|error| crate::PeerErrorBytes {
-            kind: error.kind,
-            message: error.message.into_bytes(),
-        })?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(|| crate::PeerErrorBytes {
-                kind: PeerErrorKind::InvalidParameter,
-                message: b"resource does not belong to this session".to_vec(),
-            })?
-            .add_ice_candidate_sync_bytes(candidate)
-    }
-    pub fn remove_ice_candidate_bytes(
-        &mut self,
-        peer: SessionPeerId,
-        candidate: crate::IceCandidateBytes,
-    ) -> Result<IceCandidateDisposition, crate::PeerErrorBytes> {
-        self.check_open().map_err(|error| crate::PeerErrorBytes {
-            kind: error.kind,
-            message: error.message.into_bytes(),
-        })?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(|| crate::PeerErrorBytes {
-                kind: PeerErrorKind::InvalidParameter,
-                message: b"resource does not belong to this session".to_vec(),
-            })?
-            .remove_ice_candidate_bytes(candidate)
-    }
-    pub fn remove_ice_candidate(
-        &mut self,
-        peer: SessionPeerId,
-        candidate: IceCandidate,
-    ) -> Result<IceCandidateDisposition, PeerError> {
-        self.check_open()?;
-        self.peer(peer)?.remove_ice_candidate(candidate)
-    }
     pub fn create_answer(&mut self, peer: SessionPeerId) -> Result<OperationId, PeerError> {
         self.operation(peer, PeerConnection::create_answer)
     }
@@ -1463,22 +1405,6 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<OperationId, PeerError> {
         self.operation(peer, |p| p.set_remote_description(description))
     }
-    pub fn set_local_description_bytes(
-        &mut self,
-        peer: SessionPeerId,
-        description: crate::SessionDescriptionBytes,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |value| value.set_local_description_bytes(description))
-    }
-    pub fn set_remote_description_bytes(
-        &mut self,
-        peer: SessionPeerId,
-        description: crate::SessionDescriptionBytes,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |value| {
-            value.set_remote_description_bytes(description)
-        })
-    }
     pub fn request_stats(&mut self, peer: SessionPeerId) -> Result<OperationId, PeerError> {
         self.operation(peer, PeerConnection::request_stats)
     }
@@ -1493,32 +1419,6 @@ impl<R: SessionRuntime> Session<R> {
     }
     pub fn descriptions(&self, peer: SessionPeerId) -> Result<PeerDescriptions, PeerError> {
         self.peer(peer)?.descriptions()
-    }
-
-    pub fn peer_ice_snapshot(
-        &mut self,
-        peer: SessionPeerId,
-    ) -> Result<crate::PeerIceSnapshot, PeerError> {
-        self.check_open()?;
-        Ok(self.peer(peer)?.ice_snapshot())
-    }
-    pub fn peer_ice_connection_state(
-        &mut self,
-        peer: SessionPeerId,
-    ) -> Result<crate::PeerIceConnectionState, PeerError> {
-        Ok(self.peer_ice_snapshot(peer)?.legacy_state)
-    }
-    pub fn peer_standardized_ice_connection_state(
-        &mut self,
-        peer: SessionPeerId,
-    ) -> Result<crate::PeerIceConnectionState, PeerError> {
-        Ok(self.peer_ice_snapshot(peer)?.standardized_state)
-    }
-    pub fn peer_can_trickle_ice_candidates(
-        &mut self,
-        peer: SessionPeerId,
-    ) -> Result<Option<bool>, PeerError> {
-        Ok(self.peer_ice_snapshot(peer)?.can_trickle_ice_candidates)
     }
 
     /// Read actual native state without draining or interpreting peer events.
@@ -1542,13 +1442,6 @@ impl<R: SessionRuntime> Session<R> {
         peer: SessionPeerId,
     ) -> Result<crate::IceGatheringState, PeerError> {
         Ok(self.peer(peer)?.ice_gathering_state())
-    }
-
-    pub fn descriptions_bytes(
-        &mut self,
-        peer: SessionPeerId,
-    ) -> Result<crate::PeerDescriptionBytes, PeerError> {
-        self.peer(peer)?.descriptions_bytes()
     }
 
     /// Activity notification only, not proof of a particular queued event.
@@ -1575,20 +1468,6 @@ impl<R: SessionRuntime> Session<R> {
         let event = match event {
             PeerConnectionEvent::Stats(stats) => SessionEvent::Stats(stats),
             PeerConnectionEvent::OperationComplete(done) => SessionEvent::OperationComplete(done),
-            PeerConnectionEvent::OperationCompleteBytes {
-                operation_id,
-                description,
-            } => SessionEvent::OperationCompleteBytes {
-                operation_id,
-                description,
-            },
-            PeerConnectionEvent::OperationFailedBytes {
-                operation_id,
-                error,
-            } => SessionEvent::OperationFailedBytes {
-                operation_id,
-                error,
-            },
             PeerConnectionEvent::IceSelectedCandidatePairChanged(value) => {
                 SessionEvent::IceSelectedCandidatePairChanged(value)
             }
@@ -4790,36 +4669,6 @@ impl<R: SessionRuntime> Session<R> {
             .ok_or_else(missing)?
             .value
             .media_type())
-    }
-
-    /// A single native snapshot of stream IDs with their full byte domain.
-    pub fn sender_stream_ids(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<Vec<Vec<u8>>, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .stream_id_bytes())
-    }
-
-    /// UTF-8 convenience installation through SDK SetStreams. Native
-    /// de-duplication applies. This void operation is not a negotiation ack.
-    pub fn set_sender_streams(
-        &mut self,
-        sender: SessionSenderId,
-        ids: &[String],
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .set_streams(ids);
-        Ok(())
     }
 
     /// Initial encodings are independent complete SDK value copies, not a

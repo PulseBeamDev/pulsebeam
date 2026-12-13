@@ -78,16 +78,10 @@ fn migrated_actor_negotiates_trackless_receivers_and_full_audio_init() {
         .collect();
     let mut send_init = RtpTransceiverInit::default();
     send_init.set_direction(RtpTransceiverDirectionValue::SendOnly);
-    send_init.set_stream_ids(&[b"pcm-stream".to_vec()]);
     let source = session.create_pcm_source().unwrap();
     let audio = session
         .publish_audio_with_init(sender, source, "pcm-track", &send_init)
         .unwrap();
-    let audio_sender = session.sender(audio).unwrap();
-    assert_eq!(
-        session.sender_stream_ids(audio_sender).unwrap(),
-        send_init.stream_ids()
-    );
     drop(receive_init);
     drop(send_init);
     thread::spawn(move || {
@@ -137,10 +131,6 @@ fn migrated_actor_negotiates_trackless_receivers_and_full_audio_init() {
                 Some(RtpTransceiverDirectionValue::ReceiveOnly)
             );
         }
-        assert_eq!(
-            session.sender_stream_ids(audio_sender).unwrap(),
-            [b"pcm-stream".to_vec()]
-        );
         session.shutdown().unwrap();
     })
     .join()
@@ -1391,6 +1381,8 @@ fn migrated_actor_preserves_native_signaling_choices() {
             .unwrap()
             .clone();
         assert_eq!(offer.kind, SessionDescriptionType::Offer);
+        assert!(offer.sdp.contains("UDP/DTLS/SCTP webrtc-datachannel"));
+        assert!(offer.sdp.contains("a=group:BUNDLE"));
         assert_eq!(
             session.peer_signaling_state(alice).unwrap(),
             SignalingState::HaveLocalOffer
@@ -1401,32 +1393,15 @@ fn migrated_actor_preserves_native_signaling_choices() {
             session.peer_signaling_state(bob).unwrap(),
             SignalingState::HaveRemoteOffer
         );
-        let candidate = IceCandidate {
-            sdp_mid: offer
-                .sdp
-                .lines()
-                .find_map(|line| line.strip_prefix("a=mid:"))
-                .unwrap()
-                .into(),
-            sdp_mline_index: 0,
-            candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host".into(),
-        };
-        assert_eq!(
-            session
-                .add_ice_candidate_sync(bob, candidate.clone())
-                .unwrap(),
-            IceCandidateDisposition::Accepted
-        );
-        assert_eq!(
-            session.remove_ice_candidate(bob, candidate).unwrap(),
-            IceCandidateDisposition::Accepted
-        );
         let operation = session.set_local_description_auto(bob).unwrap();
         assert_eq!(finish(&mut session, bob, operation), None);
         let answer = session.descriptions(bob).unwrap().local().unwrap().clone();
         assert_eq!(answer.kind, SessionDescriptionType::Answer);
         let operation = session.set_remote_description(alice, answer).unwrap();
         finish(&mut session, alice, operation);
+        let stable = session.descriptions(alice).unwrap();
+        assert!(stable.pending_local.is_none());
+        assert_eq!(stable.local(), stable.current_local.as_ref());
         (session, offer)
     })
     .join()
@@ -1459,6 +1434,10 @@ fn migrated_actor_preserves_native_signaling_choices() {
         );
         assert_eq!(
             session.restart_ice(alice).unwrap_err().kind,
+            PeerErrorKind::Closed
+        );
+        assert_eq!(
+            session.set_local_description_auto(alice).unwrap_err().kind,
             PeerErrorKind::Closed
         );
     })
@@ -1818,11 +1797,20 @@ fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close
     );
     let session = thread::spawn(move || {
         let mut session = session;
+        assert_eq!(
+            session.descriptions(peer).unwrap(),
+            PeerDescriptions::default()
+        );
         session.close_peer(peer).unwrap();
         let mut observed = HashSet::new();
         while let Some(event) = session.try_peer_event(peer).unwrap() {
             if let SessionEvent::OperationComplete(done) = event {
-                assert!(done.result.is_err());
+                let error = done.result.unwrap_err();
+                assert!(matches!(
+                    error.kind,
+                    PeerErrorKind::Syntax | PeerErrorKind::Closed
+                ));
+                assert!(!error.message.is_empty());
                 assert!(
                     observed.insert(done.operation_id),
                     "duplicate terminal outcome"

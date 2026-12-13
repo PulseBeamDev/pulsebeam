@@ -192,14 +192,6 @@ fn caller_fed_audio_track_rejects_foreign_sources_and_survives_source_owner_drop
     assert_eq!(next.encodings().len(), 1);
     assert!(sender.dtls_transport().is_none());
     assert!(peer.sctp_transport().is_none());
-    sender.set_streams(&["first".into(), "".into(), "first".into(), "second".into()]);
-    assert_eq!(sender.stream_ids(), vec!["first", "", "second"]);
-    assert_eq!(
-        sender.stream_id_bytes(),
-        vec![b"first".to_vec(), vec![], b"second".to_vec()]
-    );
-    sender.set_streams(&[]);
-    assert!(sender.stream_ids().is_empty());
     let dtmf = transceiver
         .sender()
         .dtmf_sender()
@@ -277,8 +269,6 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
         .add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)
         .unwrap()
         .sender();
-    sender.set_streams(&["voice-stream".into()]);
-    assert_eq!(sender.stream_ids(), vec!["voice-stream"]);
     assert_eq!(alice.audio_transceivers().unwrap().len(), 1);
     let mut alice_events = Vec::new();
     let mut bob_events = Vec::new();
@@ -314,7 +304,6 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
         receivers[0].media_type(),
         pulsebeam_webrtc_sys::MediaType::Audio
     );
-    assert_eq!(receivers[0].stream_ids(), vec!["voice-stream"]);
     let remote_track = receivers[0].audio_track().unwrap();
     let remote_source = remote_track.source().unwrap();
     let remote_alias = receivers[0].audio_track().unwrap().source().unwrap();
