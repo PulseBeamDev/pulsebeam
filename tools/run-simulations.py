@@ -20,7 +20,7 @@ import time
 
 # Only replay-affecting settings, never an environment dump. Seed and corpus
 # are captured separately. Keep unset values absent on replay as well.
-SETTINGS = ("RUST_LOG", "PULSEBEAM_AUTHOR_DATA_V1", "PULSEBEAM_QUIC_PROFILE",
+SETTINGS = ("RUST_LOG", "PULSEBEAM_QUIC_PROFILE",
             "PULSEBEAM_REGIONAL_SCALE_ROOMS")
 PROPERTY_INPUT = "PULSEBEAM_SIM_PROPERTY_INCIDENT"
 PROPERTY_FILE = "property-incident.scenario.json"

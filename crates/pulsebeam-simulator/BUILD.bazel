@@ -89,7 +89,6 @@ platform(
     srcs = [":" + target],
     target_platform = ":sim_platform",
     tags = ["manual"],
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"] if variant == "control" else None,
 ) for variant, target in MEDIA_TEST_BINARIES.items()]
 
 # Reserve one CPU per isolated child, from the same budget used by the runner.
@@ -150,7 +149,7 @@ test_suite(
 WORKSPACE_STATUS = "//tools:simulation-status.sh"
 WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STATUS]
 
-config_setting(name = "native_data_host", constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"])
+MIXED_TOPIC_CASE = "tests::lite::topics::mixed_topic_lifetimes"
 
 rust_test(
     name = "tcp_binary",
@@ -185,10 +184,8 @@ py_test(
         "--exclude-prefix", REGIONAL_SIBLING_CASE,
         "--exclude-prefix", REGIONAL_WEIGHTED_CASE,
         "--exclude-prefix", ROUTED_RECOVERY_CASE,
-    ] + [arg for case in ENDPOINT_MEDIA_CASES.values() + PUBLIC_RTC_CASES.values() for arg in ["--skip", case]] + INCIDENT_ARGS + select({
-        ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
-        "//conditions:default": [],
-    }),
+        "--skip", MIXED_TOPIC_CASE,
+    ] + [arg for case in ENDPOINT_MEDIA_CASES.values() + PUBLIC_RTC_CASES.values() for arg in ["--skip", case]] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "large",
     tags = ["cpu:%s" % SIMULATION_JOBS],
@@ -369,9 +366,18 @@ py_test(
     size = "small",
 )
 
+py_test(
+    name = "mixed_topics",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--filter", MIXED_TOPIC_CASE, "--exact"] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+)
+
 test_suite(
     name = "regional_receipt_history",
-    tests = [":routed_media_recovery", "//agents/pulsebeam-agent-quic:data_receipt_contract"],
+    tests = [":routed_media_recovery", ":mixed_topics"],
 )
 
 test_suite(
@@ -452,20 +458,6 @@ py_binary(
     main = "//tools:run-simulations.py",
     args = REPLAY_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
-)
-
-py_binary(
-    name = "author_data_v1",
-    testonly = True,
-    srcs = ["scripts/author_data_v1.py"],
-    main = "scripts/author_data_v1.py",
-    args = [
-        "--runner", "$(rootpath //tools:run-simulations.py)",
-        "--sim-binary", "$(rootpath :sim_binary)",
-    ] + INCIDENT_ARGS,
-    data = [":sim_binary", "//tools:run-simulations.py"] + INCIDENT_DATA,
-    tags = ["manual"],
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
 )
 
 py_binary(

@@ -2969,7 +2969,7 @@ async fn prove_reliable_sdk_unit(
     })?
 }
 
-pub(in crate::tests) async fn next_reliable_sdk_event(
+async fn next_reliable_sdk_event(
     events: &pulsebeam_agent_native::ffi::EventStream,
     track: &str,
 ) -> anyhow::Result<(u64, core_ffi::ReliablePublishEvent)> {

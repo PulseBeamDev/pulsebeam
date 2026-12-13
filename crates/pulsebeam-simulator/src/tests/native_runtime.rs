@@ -1,8 +1,6 @@
 mod application_profile;
 mod provisioned;
 
-pub(super) use provisioned::next_reliable_sdk_event;
-
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::IpAddr;

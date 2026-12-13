@@ -9,7 +9,7 @@ from pathlib import Path
 PATHS = ("same-shard", "cross-shard", "direct-lan", "direct-wan", "regional")
 PROTECTION = "protected-base"
 KEY = ("endpoint", "direction", "codec", "structure", "capability")
-ENDPOINTS = {"native-rtc", "native-rtc-encoded-h264", "web-rtc", "linux-quic", "rtc-wire", "whip", "whep"}
+ENDPOINTS = {"native-rtc", "native-rtc-encoded-h264", "web-rtc", "linux-quic", "lite", "rtc-wire", "whip", "whep"}
 VIDEO = {"AV1", "H264", "VP8", "VP9"}
 CORPUS_SELECTORS = {"other-corpus", "other-corpus+DD"}
 QUALIFIED = {"qualified-encoded", "qualified-decoded", "qualified-displayed"}
@@ -47,7 +47,7 @@ PROOFS = {
     "mixed-h264": f"{SIM} filters=lite_h264,quic_descriptor_h264",
     "h264-whole": f"{SIM} filters=provisioned_wan_h264_whole_preserves_encoded_units,lite_h264,quic_descriptor_h264",
     "opus": f"{SIM} filters=lite_opus,lite_mixed,provisioned_wan_opus_repairs_exact_position; browser native_platform_smoke",
-    "data": f"{SIM} filters=sctp_and_quic_exchange_,local_ordered_,provisioned_wan_,sibling_regions_share_a_wan_branch; browser native_platform_smoke",
+    "data": f"//crates/pulsebeam-simulator:mixed_topics; {SIM} filters=local_ordered_,provisioned_wan_,sibling_regions_share_a_wan_branch; browser native_platform_smoke",
     "rtc-admission": "//crates/pulsebeam:unit_tests control::rtp::policy (applied binding and publication check)",
     "rtc-deferred-modes": "//crates/pulsebeam:unit_tests native_publication_rejects_deferred_modes_without_redefining_negotiation (publication binding only)",
     "native-admission": "//agents/pulsebeam-agent-native:unit_tests native_source (source shape and codec validation)",
@@ -197,7 +197,7 @@ def matrix(contract, corpus):
         pair = row["codec"], row["mode"]
         require(pair not in fixtures, f"duplicate fixture: {pair}")
         fixtures[pair] = row
-    require({codec for codec, _ in fixtures} == VIDEO | {"OPUS", "DATA_V1"}, "unmapped corpus codec")
+    require({codec for codec, _ in fixtures} == VIDEO | {"OPUS"}, "unmapped corpus codec")
     contract_rows = list(rows(contract))
     for row in contract_rows:
         require(set(row) == {*KEY, *PATHS, PROTECTION, "evidence"} and None not in row.values(), "invalid contract row")
@@ -213,7 +213,7 @@ def matrix(contract, corpus):
         for endpoint in row["endpoint"].split(","):
             require(endpoint in ENDPOINTS, f"unknown endpoint: {endpoint}")
             for codec in row["codec"].split(","):
-                require(codec in VIDEO | {"OPUS", "DATA_V1"}, f"unknown codec: {codec}")
+                require(codec in VIDEO | {"OPUS", "TOPIC"}, f"unknown codec: {codec}")
                 capability = row["capability"]
                 allowed = {"whole", "selectable"} if codec in VIDEO else {"audio" if codec == "OPUS" else "data"}
                 require(capability in allowed, f"inapplicable capability: {codec} {capability}")

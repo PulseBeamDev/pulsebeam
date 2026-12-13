@@ -405,7 +405,7 @@ WITNESSES = {
     "//crates/pulsebeam-simulator:admission_refinement": ("simulation/tlc", (
         r"owner-witness\.json", r"model-trace\.json", r"rtc-install-witness\.json", r"quic-install-witness\.json",
     )),
-    "//agents/pulsebeam-agent-quic:data_receipt_contract": ("simulation", (r"data-receipts\.json",)),
+    "//crates/pulsebeam-simulator:mixed_topics": ("simulation", (SIM_MANIFEST,)),
     "//apps/meet:bombadil_contract": ("bombadil", (r"lobby\.json", r"inverted\.json", r"missing-premise\.json")),
     "//agents/pulsebeam-agent-web:web_runtime_browser": ("browser", ()),
     "//agents/pulsebeam-agent-web:meet_product_browser": ("browser", ()),
@@ -420,7 +420,6 @@ REGIONAL_PACKAGE = "//crates/pulsebeam-simulator:"
 REGIONAL_SUITE = REGIONAL_PACKAGE + "regional_contract_histories"
 REGIONAL_CASE = "tests::native_runtime::provisioned::regional::"
 CATALOG_OWNER = "//crates/pulsebeam:catalog_watch_contract"
-RECEIPTS_OWNER = "//agents/pulsebeam-agent-quic:data_receipt_contract"
 DIRECTED_REPLAY_OWNER = REGIONAL_PACKAGE + "regional_replay_contract"
 MISSING_CLAIM_OWNER = REGIONAL_PACKAGE + "weighted_fanout_replay"
 MISSING_CLAIM_TOKEN = "control-loss-media-lease-drain"
@@ -435,6 +434,9 @@ class RegionalSimulation:
 
 
 REGIONAL_SIMULATIONS = {
+    REGIONAL_PACKAGE + "mixed_topics": RegionalSimulation(
+        "tests::lite::topics::mixed_topic_lifetimes",
+        ("mixed-topic-ordered", "mixed-topic-lossy", "mixed-topic-latest")),
     REGIONAL_PACKAGE + "branch_lifetime_replay": RegionalSimulation(
         REGIONAL_CASE + "sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source",
         ("cost-flip-gateway-loss-withdraw",)),
@@ -453,7 +455,7 @@ REGIONAL_SIMULATIONS = {
     DIRECTED_REPLAY_OWNER: RegionalSimulation(REGIONAL_CASE + "replay::directed_cut_and_repair",
                                               member=REGIONAL_MANIFEST),
 }
-REGIONAL_OWNERS = REGIONAL_SIMULATIONS.keys() | {CATALOG_OWNER, RECEIPTS_OWNER}
+REGIONAL_OWNERS = REGIONAL_SIMULATIONS.keys() | {CATALOG_OWNER}
 CATALOG_WIRE = ("open.frame", "initial_page_2.frame", "query_page_2.frame")
 
 
@@ -845,20 +847,15 @@ def check_regional(path, workspace, *, exercise_missing_claim_control=False):
         with ZipFile(local) as archive:
             require_archive_members(archive, label)
             simulation = REGIONAL_SIMULATIONS.get(label)
-            pattern = (simulation.member if simulation else r"catalog_watch_replay\.json" if label == CATALOG_OWNER
-                       else r"data-receipts\.json")
+            pattern = simulation.member if simulation else r"catalog_watch_replay\.json"
             name, raw = read_member(archive, pattern)
             witness = json.loads(raw, object_pairs_hook=unique_object)
             if simulation:
                 detail = check_regional_manifest(label, witness, workspace, name)
                 if label == MISSING_CLAIM_OWNER and exercise_missing_claim_control:
                     control = missing_claim_control(witness, workspace, name)
-            elif label == CATALOG_OWNER:
-                detail = {"projection": catalog_projection(archive, witness)}
             else:
-                require(type(witness["version"]) is int and witness["version"] == 1
-                        and isinstance(witness["cases"], list) and witness["cases"], "missing data receipt cases")
-                detail = {}
+                detail = {"projection": catalog_projection(archive, witness)}
         entry["evidence"] = {"uri": uri, "artifact_path": relative.as_posix(), "sha256": sha256(local),
                              "member": name, "member_sha256": hashlib.sha256(raw).hexdigest(), **detail}
         tests.append(entry)

@@ -13,13 +13,13 @@ Consumers use committed assets, declared as Bazel compilation inputs.
 hashes, and frame metadata. Corpus authoring scripts are not required for
 normal development or acceptance; never regenerate fixtures as package preparation.
 
-## Offline decoder and live DATA checks
+## Offline decoder and live topic checks
 
 On Linux x86_64, run the two checks separately:
 
 ```sh
 ./bazel test //crates/pulsebeam-testdata:codec_interop
-./bazel test //agents/pulsebeam-agent-quic:data_receipt_contract
+./bazel test //crates/pulsebeam-simulator:mixed_topics
 ```
 
 The offline suite gives each retained video capture its own test, with a
@@ -28,10 +28,10 @@ and decoders, including directed switching and loss recovery. To rerun just one
 video capture, select its target in this package, for example
 `//crates/pulsebeam-testdata:codec_interop_av1_l2t1`.
 
-The DATA check runs the mixed SCTP/QUIC simulator and compares actual payload
-and loss receipts for all three delivery modes against the reviewed reference.
-It does not run the offline decoder suite. Look for `data-receipts.json` in its
-Bazel test outputs.
+The topic check exchanges bytes in both directions between Lite and Native
+WebRTC. It cancels a fragmented message and checks that Reliable reports
+failure, Unreliable reports a gap and continues, and Latest delivers the
+replacement. The reverse direction stays live in each case.
 
 ## VP9 layered captures
 

@@ -36,7 +36,7 @@ linux-quic	receive	AV1	other-corpus	whole	gap	gap	gap	gap	gap	gap	codecs
 linux-quic	receive	VP8	other-corpus	whole	gap	gap	gap	gap	gap	gap	codecs
 linux-quic	receive	VP9	other-corpus	whole	gap	gap	gap	gap	gap	gap	codecs
 linux-quic	receive	H264	other-corpus	whole	gap	gap	gap	gap	gap	gap	codecs
-native-rtc,web-rtc,linux-quic	both	OPUS	-	audio	encoded	gap	gap	partial	gap	-	opus
+native-rtc,web-rtc,lite	both	OPUS	-	audio	encoded	gap	gap	partial	gap	-	opus
 native-rtc	publish	OPUS	stereo	audio	-	-	-	qualified-encoded	-	-	wan-opus-exact-repair
 native-rtc	receive	OPUS	stereo	audio	-	-	-	qualified-encoded	-	-	wan-opus-exact-repair
 rtc-wire	publish	OPUS	mono	audio	qualified-decoded	qualified-decoded	-	-	-	-	whep-opus-identified-pcm
@@ -44,7 +44,7 @@ whip	publish	H264	L1T1	whole	qualified-decoded	qualified-decoded	gap	gap	qualifi
 whep	receive	H264	L1T1	whole	qualified-decoded	qualified-decoded	gap	gap	gap	gap	whep-h264
 whip	publish	OPUS	mono	audio	qualified-encoded	qualified-encoded	-	-	-	-	whip-opus-encoded
 whep	receive	OPUS	mono	audio	qualified-decoded	qualified-decoded	-	-	-	-	whep-opus-identified-pcm
-native-rtc,web-rtc,linux-quic	both	DATA_V1	latest,reliable,unreliable	data	partial	partial	gap	partial	partial	-	data
+native-rtc,web-rtc,lite	both	TOPIC	latest,reliable,unreliable	data	partial	partial	gap	partial	partial	-	data
 native-rtc,web-rtc	publish	VP9	-	whole	rejected	rejected	rejected	rejected	rejected	-	rtc-admission
 native-rtc,web-rtc,linux-quic	publish	H264,VP8,VP9,AV1	multiple-encodings	whole	-	-	-	-	-	-	one-encoding
 rtc-wire	publish	H264	multiple-encodings	whole	rejected	rejected	rejected	rejected	rejected	-	rtc-admission

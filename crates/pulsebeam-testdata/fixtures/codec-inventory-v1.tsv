@@ -78,4 +78,3 @@ VP9	L3T2_KEY_SHIFT	missing	missing	missing	missing	missing	pinned libwebrtc has 
 VP9	L3T3_KEY	vp9-v1/L3T3_KEY/encoded.tsv	vp9-v1/L3T3_KEY/wire.bin	vp9-v1/L3T3_KEY/observations.json	vp9-v1/L3T3_KEY/faults.json	vp9-v1/L3T3_KEY/faults.json	
 VP9	L3T3_KEY_SHIFT	missing	missing	missing	missing	missing	pinned libwebrtc has no matching mode or controller
 OPUS	-	opus-v1/observations.json	opus-v1/rtp.json	opus-v1/observations.json	n/a	opus-v1/rtp.json	
-DATA_V1	-	data-v1/receipts.json	data-v1/receipts.json	n/a	n/a	data-v1/receipts.json	

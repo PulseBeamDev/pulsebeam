@@ -114,26 +114,6 @@ py_test(
     target_compatible_with = ["@platforms//os:linux"],
 )
 
-DATA_RECEIPT_INPUTS = [
-    ("author", "//crates/pulsebeam-simulator:author_data_v1"),
-    ("runner", "//tools:run-simulations.py"),
-    ("sim-binary", "//crates/pulsebeam-simulator:sim_binary"),
-    ("incident-cli", "//crates/pulsebeam-cli:pulsebeam-cli"),
-    ("reference", "//crates/pulsebeam-testdata:fixtures/data-v1/receipts.json"),
-]
-
-py_test(
-    name = "data_receipt_contract",
-    size = "medium",
-    srcs = ["//crates/pulsebeam-testdata:scripts/data_receipt_contract.py"],
-    main = "//crates/pulsebeam-testdata:scripts/data_receipt_contract.py",
-    args = [arg for name, label in DATA_RECEIPT_INPUTS for arg in ["--" + name, "$(rootpath %s)" % label]],
-    data = [label for _, label in DATA_RECEIPT_INPUTS],
-    deps = ["//crates/pulsebeam-testdata:data_receipts"],
-    tags = ["no-remote-exec"],
-    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
-)
-
 rust_test(
     name = "portable_conformance",
     crate = ":executor-portable",

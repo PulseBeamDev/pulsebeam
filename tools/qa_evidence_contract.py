@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 from proof_receipt import ReceiptError, candidate_sha256, proof_identity
 from qa_evidence import (CATALOG_OWNER, CATALOG_WIRE, CONFIG, DIRECTED_REPLAY_OWNER, MISSING_CLAIM_OWNER,
-                         MISSING_CLAIM_TOKEN, NATIVELINK_ENDPOINT, PROOF_OUTPUT, RECEIPTS_OWNER, REGIONAL_OWNERS,
+                         MISSING_CLAIM_TOKEN, NATIVELINK_ENDPOINT, PROOF_OUTPUT, REGIONAL_OWNERS,
                          REGIONAL_PACKAGE, REGIONAL_SIMULATIONS, REGIONAL_SUITE, SIM_MANIFEST, SIM_REPLAY_TARGETS,
                          SUITE, ZIP_OUTPUT, MissingMediaClaim, Proof, check, check_regional, main,
                          media_matches, media_missing_claim_control, read_proof, read_witness, sha256)
@@ -336,7 +336,6 @@ class RegionalEvidenceContract(EvidenceFixture):
                                               ("query_page_1", []), ("query_page_2", ["publisher"])]],
         }
         self.save_catalog()
-        self.archive(RECEIPTS_OWNER, [("data-receipts.json", '{"version": 1, "cases": [{"delivery": "Latest"}]}')])
 
     def save_manifest(self, label, member=None):
         if member is None:
@@ -354,9 +353,9 @@ class RegionalEvidenceContract(EvidenceFixture):
     def test_exact_owners_and_claim_control_cli_does_not_modify_archive(self):
         report = self.check()
         checked = {item["label"]: item for item in report["tests"]}
-        self.assertEqual(set(checked), {CATALOG_OWNER, RECEIPTS_OWNER, *[REGIONAL_PACKAGE + name for name in (
+        self.assertEqual(set(checked), {CATALOG_OWNER, *[REGIONAL_PACKAGE + name for name in (
             "branch_lifetime_replay", "weighted_fanout_replay", "production_soak", "regional_discovery_reconnect",
-            "routed_media_recovery", "regional_replay_contract",
+            "routed_media_recovery", "regional_replay_contract", "mixed_topics",
         )]})
         self.assertTrue(all(item["mode"] == "executed" for item in checked.values()))
         self.assertEqual(checked[CATALOG_OWNER]["evidence"]["projection"]["publication_id"], "first-publication")
@@ -374,11 +373,12 @@ class RegionalEvidenceContract(EvidenceFixture):
     def test_missing_and_extra_owners(self):
         pattern = self.find("pattern")
         labels = pattern["expanded"]["testSuiteExpansions"][0]["testLabels"]
-        labels.remove(RECEIPTS_OWNER)
-        pattern["children"].remove({"targetConfigured": {"label": RECEIPTS_OWNER}})
-        self.reject("regional_contract_histories evidence owners: missing.*data_receipt_contract")
-        labels.extend([RECEIPTS_OWNER, ORDINARY])
-        pattern["children"].extend({"targetConfigured": {"label": label}} for label in (RECEIPTS_OWNER, ORDINARY))
+        topics = REGIONAL_PACKAGE + "mixed_topics"
+        labels.remove(topics)
+        pattern["children"].remove({"targetConfigured": {"label": topics}})
+        self.reject("regional_contract_histories evidence owners: missing.*mixed_topics")
+        labels.extend([topics, ORDINARY])
+        pattern["children"].extend({"targetConfigured": {"label": label}} for label in (topics, ORDINARY))
         self.reject("regional_contract_histories evidence owners: missing \\[\\]; excluded/unexpected.*ordinary")
 
     def test_stale_cached_remote_and_filtered_invocations_are_rejected(self):

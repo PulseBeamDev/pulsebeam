@@ -14,6 +14,8 @@ use pulsebeam_agent_lite::{
 };
 use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 
+mod topics;
+pub(super) use topics::exchange as topic_exchange;
 mod video;
 pub(super) use video::{h264_exchange, video_samples};
 
@@ -175,8 +177,12 @@ async fn replace(client: &mut Client, intent: &mut DesiredState) -> Result<()> {
         .await
 }
 
-async fn send_message(client: &mut Client, scope: MediaScope, payload: Vec<u8>) -> Result<()> {
-    let mut sender = message::Sender::default();
+async fn send_message(
+    client: &mut Client,
+    scope: MediaScope,
+    sender: &mut message::Sender,
+    payload: Vec<u8>,
+) -> Result<()> {
     let sampled = client.control_time(Instant::now());
     sender
         .enqueue(
@@ -191,7 +197,7 @@ async fn send_message(client: &mut Client, scope: MediaScope, payload: Vec<u8>) 
         match client
             .bindings_mut()?
             .sender(scope)
-            .submit_message(now.into(), elapsed, &mut sender)
+            .submit_message(now.into(), elapsed, sender)
         {
             Ok(message::SendStep::Admitted { marker: true }) => return Ok(()),
             Ok(message::SendStep::Admitted { marker: false }) | Err(WriteError::WouldBlock) => (),
@@ -300,7 +306,13 @@ pub(super) async fn mixed_opus_exchange(
         if let Some(scope) = bulk {
             intent.publications.push(audio("control"));
             replace(&mut client, &mut intent).await?;
-            send_message(&mut client, scope, vec![0xa5; message::MAX_BYTES]).await?;
+            send_message(
+                &mut client,
+                scope,
+                &mut message::Sender::default(),
+                vec![0xa5; message::MAX_BYTES],
+            )
+            .await?;
         }
         drive(&mut client).await
     };

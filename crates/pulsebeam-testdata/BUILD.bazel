@@ -1,16 +1,12 @@
 load(":codec-interop.bzl", "codec_interop")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
-load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test")
 
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "scripts/*.sh"], allow_empty = True))
 exports_files(["Cargo.toml", "scripts/codec-tools.nix"])
-exports_files(
-    ["fixtures/data-v1/receipts.json", "scripts/data_receipt_contract.py"],
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
-)
 exports_files(
     ["fixtures/codec-inventory-v1.tsv"],
     visibility = ["//crates/pulsebeam-simulator:__pkg__"],
@@ -257,19 +253,10 @@ genrule(
     tools = ["@codec_authoring_tools//:bin/python3", "@codec_authoring_tools//:bin/zstd"],
 )
 
-py_library(
-    name = "data_receipts",
-    testonly = True,
-    srcs = ["scripts/data_receipts.py"],
-    imports = ["scripts"],
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
-)
-
 py_test(
     name = "corpus_inventory",
     size = "small",
     srcs = ["scripts/corpus_inventory_test.py"],
-    deps = [":data_receipts"],
     args = [
         "$(rootpath fixtures/codec-inventory-v1.tsv)",
         "crates/pulsebeam-testdata/src",

@@ -7,8 +7,6 @@ import hashlib
 import json
 from pathlib import Path
 
-from data_receipts import inspect_data_receipts
-
 
 EVIDENCE = ("sender", "wire", "fixed_target", "switch", "loss")
 TEMPORAL = {f"L1T{t}" for t in (1, 2, 3)}
@@ -22,9 +20,9 @@ LAYERED = TEMPORAL | {
 }
 VIDEO = {"AV1": LAYERED, "VP9": LAYERED, "H264": TEMPORAL, "VP8": TEMPORAL}
 EXPECTED = {(codec, mode) for codec, modes in VIDEO.items() for mode in modes} | {
-    ("OPUS", "-"), ("DATA_V1", "-"),
+    ("OPUS", "-"),
 }
-NOT_APPLICABLE = {"OPUS": {"switch"}, "DATA_V1": {"fixed_target", "switch"}}
+NOT_APPLICABLE = {"OPUS": {"switch"}}
 DEFERRED_VIDEO = {
     ("AV1", "S3T1"), ("AV1", "S3T1h"), ("AV1", "S3T2"),
     ("AV1", "S3T2h"), ("AV1", "S3T3"), ("AV1", "S3T3h"),
@@ -44,7 +42,7 @@ def require(condition, message):
 def case_directory(codec, mode):
     if (codec, mode) in (("VP9", "L2T1"), ("VP9", "S2T1")):
         return Path("vp9-pilot", mode)
-    root = Path("data-v1" if codec == "DATA_V1" else f"{codec.lower()}-v1")
+    root = Path(f"{codec.lower()}-v1")
     return root / mode if codec in VIDEO else root
 
 
@@ -109,11 +107,6 @@ def inspect(inventory, source_dir):
             require(item["time_base"] == "1/48000" and item["samples"] == 288000
                     and item["max_sample_error"] <= 1 and len(item["packets"]) >= 300,
                     f"incomplete Opus packet/decode evidence: {item['file']}")
-    data = indexed["DATA_V1", "-"]
-    if data["wire"] != "missing":
-        require(data["sender"] == data["wire"] == data["loss"] == "data-v1/receipts.json",
-                "DATA_V1 observations must point to the reviewed mixed-carrier receipts")
-        inspect_data_receipts(json.loads((inventory.parent / data["wire"]).read_text()))
     return deferred, gaps, len(wire_digests)
 
 
