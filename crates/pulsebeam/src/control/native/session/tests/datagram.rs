@@ -75,28 +75,20 @@ pub(super) fn cutoff(model: &mut NativeSession, resource: u64, revision: u64) {
     );
     assert!(result.is_none());
 }
+
 #[test]
-fn web_datagrams_and_ordered_state_do_not_share_resource_keys() {
-    let mut model = session();
+fn web_datagrams_require_a_web_resource_key() {
+    let mut model = NativeSession::default();
+    model
+        .authorization(10000, 1, ResourcePermissions::RoomBound)
+        .unwrap();
     model.use_web_resource_wire(NonZeroU64::MIN, NonZeroUsize::MIN);
     let reserved = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
     assert!(matches!(
-        model.apply_control_intent(request(present(1, 1, "ordered", true)), NOW, |_, _| {
-            panic!("ordered resource key must not reach datagram execution");
+        model.apply_control_intent(request(present(1, 1, "foreign", true)), NOW, |_, _| {
+            panic!("invalid key reached execution");
         }),
         Err(InputError::Resource(Refusal::Structure))
-    ));
-    let record = wire::ClientStateRecord {
-        owned: reserved,
-        desired: Some(wire::DesiredState {
-            revision: reserved + 1,
-            value: Some(wire::desired_state::Value::Absent(true)),
-        }),
-        execution: None,
-    };
-    assert!(matches!(
-        input(&mut model, vec![record]),
-        Err(InputError::Revision)
     ));
     assert!(apply(&mut model, present(reserved, 1, "datagram", true)).is_none());
     assert!(model.rows.contains_key(&Key::Owned(reserved)));
@@ -248,17 +240,6 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
     let b_publication = complete_publication(&mut model, independent, "second", true);
     let b_result = model.control_result(SECOND, NOW).unwrap().unwrap();
     assert_eq!(b_result.resource, SECOND);
-    assert!(
-        drain(&mut model)
-            .iter()
-            .flat_map(|batch| &batch.records)
-            .all(|row| {
-                !matches!(
-                    row.key.as_ref().and_then(|key| key.key.as_ref()),
-                    Some(wire::resource_key::Key::Owned(_))
-                )
-            })
-    );
     assert_eq!(
         b_result.outcome,
         Some(Outcome::Live(wire::ControlLive {

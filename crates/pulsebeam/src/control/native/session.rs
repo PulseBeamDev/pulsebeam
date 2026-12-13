@@ -2270,26 +2270,6 @@ impl NativeSession {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn needs_poll(&self) -> bool {
-        self.cid.is_some()
-            && self.grant_revision != 0
-            && self.pending.as_ref().map_or_else(
-                || !self.dirty.is_empty() || !self.initial_complete,
-                |pending| {
-                    pending.output.is_some()
-                        || self.deadline().is_some_and(|deadline| {
-                            pulsebeam_runtime::time::Instant::now() >= deadline
-                        })
-                },
-            )
-    }
-
-    #[cfg(test)]
-    fn enumeration_progress(&self) -> u64 {
-        self.initial_cursor
-    }
-
     pub(crate) fn deadline(&self) -> Option<pulsebeam_runtime::time::Instant> {
         self.progress_deadline()
             .into_iter()
