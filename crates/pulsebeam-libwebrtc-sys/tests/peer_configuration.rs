@@ -208,7 +208,7 @@ fn certificate_resources_survive_native_readback_and_actor_migration() {
             .kind,
         PeerErrorKind::InvalidModification
     );
-    let operation = actor.create_offer(peer, false).unwrap();
+    let operation = actor.create_offer(peer).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         assert!(

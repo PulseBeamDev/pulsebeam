@@ -79,7 +79,7 @@ fn migrated_actor_owns_native_stream_source_and_bounded_notifier_references() {
             .is_some()
     );
     let mut received = None;
-    let op = session.create_offer(left, false).unwrap();
+    let op = session.create_offer(left).unwrap();
     let offer = finish(&mut session, left, op, &mut received).unwrap();
     let op = session
         .set_local_description_bytes(left, offer.clone())

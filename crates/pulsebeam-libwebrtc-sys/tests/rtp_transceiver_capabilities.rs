@@ -201,7 +201,7 @@ fn full_capability_preferences_preserve_metadata_errors_and_migrated_ownership()
             RtpTransceiverDirectionValue::SendOnly
         );
         assert_eq!(session.current_direction_value(transceiver).unwrap(), None);
-        let operation = session.create_offer(peer, false).unwrap();
+        let operation = session.create_offer(peer).unwrap();
         let offer = finish_offer(&mut session, peer, operation);
         assert!(offer.sdp.to_ascii_lowercase().contains("opus/48000"));
         assert_eq!(session.rtp_codec_preferences(transceiver).unwrap(), stored);

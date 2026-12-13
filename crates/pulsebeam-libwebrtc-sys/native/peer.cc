@@ -169,19 +169,6 @@ class HeadlessAudioDevice
   std::atomic<bool> playing_{false};
 };
 
-webrtc::PeerConnectionInterface::RTCOfferAnswerOptions OfferAnswerOptions(
-    const FfiOfferAnswerOptions& input) {
-  webrtc::PeerConnectionInterface::RTCOfferAnswerOptions result;
-  result.offer_to_receive_video = input.receive_video;
-  result.offer_to_receive_audio = input.receive_audio;
-  result.voice_activity_detection = input.voice_activity_detection;
-  result.ice_restart = input.ice_restart;
-  result.use_rtp_mux = input.use_rtp_mux;
-  result.raw_packetization_for_video = input.raw_packetization_for_video;
-  result.use_obsolete_sctp_sdp = input.use_obsolete_sctp_sdp;
-  return result;
-}
-
 rust::Vec<std::uint8_t> PeerTextBytes(std::string_view text) {
   rust::Vec<std::uint8_t> bytes; bytes.reserve(text.size());
   for (unsigned char byte : text) bytes.push_back(byte);
@@ -2369,15 +2356,14 @@ bool pump_headless_audio(const NativePeerConnection& peer) noexcept {
 }
 
 std::uint8_t peer_create_offer(const NativePeerConnection& peer,
-                       std::uint64_t operation_id,
-                       const FfiOfferAnswerOptions& options) noexcept {
+                                std::uint64_t operation_id) noexcept {
   const auto& state = peer.state();
   const auto status = state->events->Begin(operation_id, true);
   if (status != 0) return status;
   auto observer =
       webrtc::make_ref_counted<CreateDescriptionObserver>(state->events,
                                                           operation_id);
-  state->peer->CreateOffer(observer.get(), OfferAnswerOptions(options));
+  state->peer->CreateOffer(observer.get(), {});
   return 0;
 }
 
@@ -2512,15 +2498,14 @@ std::uint8_t peer_descriptions(
 }
 
 std::uint8_t peer_create_answer(const NativePeerConnection& peer,
-                        std::uint64_t operation_id,
-                        const FfiOfferAnswerOptions& options) noexcept {
+                                std::uint64_t operation_id) noexcept {
   const auto& state = peer.state();
   const auto status = state->events->Begin(operation_id, true);
   if (status != 0) return status;
   auto observer =
       webrtc::make_ref_counted<CreateDescriptionObserver>(state->events,
                                                           operation_id);
-  state->peer->CreateAnswer(observer.get(), OfferAnswerOptions(options));
+  state->peer->CreateAnswer(observer.get(), {});
   return 0;
 }
 

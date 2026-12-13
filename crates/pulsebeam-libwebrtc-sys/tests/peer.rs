@@ -216,7 +216,8 @@ fn two_peers_negotiate_gathered_sdp_without_trickled_candidates() {
         .find_map(|line| line.strip_prefix("a=ice-ufrag:"))
         .unwrap()
         .to_owned();
-    let restart = alice.create_ice_restart_offer().unwrap();
+    alice.restart_ice().unwrap();
+    let restart = alice.create_offer().unwrap();
     let offer = require_success(&alice, restart, &mut alice_events).unwrap();
     let new_ufrag = offer
         .sdp
@@ -542,8 +543,8 @@ fn ice_server_policy_and_restart_offer_are_explicit() {
         peer.set_local_description(first).unwrap(),
         &mut events,
     );
-    let restart =
-        require_success(&peer, peer.create_ice_restart_offer().unwrap(), &mut events).unwrap();
+    peer.restart_ice().unwrap();
+    let restart = require_success(&peer, peer.create_offer().unwrap(), &mut events).unwrap();
     assert!(restart.sdp.contains("a=ice-ufrag:"));
 }
 

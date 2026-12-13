@@ -91,7 +91,7 @@ fn migrated_actor_negotiates_trackless_receivers_and_full_audio_init() {
     drop(receive_init);
     drop(send_init);
     thread::spawn(move || {
-        let operation = session.create_offer(receiver, false).unwrap();
+        let operation = session.create_offer(receiver).unwrap();
         let offer = finish(&mut session, receiver, operation).unwrap();
         assert!(offer.sdp.contains("m=audio"));
         assert!(offer.sdp.contains("m=video"));
@@ -285,7 +285,7 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
     let (session, receivers) = thread::spawn(move || {
         let mut session = session;
         let mut observed = Observations::default();
-        let op = session.create_offer(peers[0], false).unwrap();
+        let op = session.create_offer(peers[0]).unwrap();
         let offer = observed.finish(&mut session, peers, peers[0], op).unwrap();
         let offer = observed.gather(&mut session, peers, 0, offer);
         let op = session.set_remote_description(peers[1], offer).unwrap();
@@ -620,7 +620,7 @@ fn session_owns_live_media_graph_across_caller_migration_and_final_drop() {
                 .unwrap(),
             0
         );
-        let offer_id = session.create_offer(peer, false).unwrap();
+        let offer_id = session.create_offer(peer).unwrap();
         let offer = finish(&mut session, peer, offer_id).unwrap();
         assert!(offer.sdp.contains("H264/90000"));
         assert!(offer.sdp.contains("opus/48000"));
@@ -768,7 +768,7 @@ fn temporal_actor_keeps_native_extension_control_owned_across_migration() {
         assert!(session.set_sender_parameters(sender, parameters).is_err());
         assert_eq!(session.take_video_encoder_error(source).unwrap(), None);
         assert_eq!(session.video_feedback(source).unwrap(), (false, None));
-        let operation = session.create_offer(peer, false).unwrap();
+        let operation = session.create_offer(peer).unwrap();
         let offer = finish(&mut session, peer, operation).unwrap();
         assert!(offer.sdp.contains("H264/90000"));
         assert!(offer.sdp.contains(DD));
@@ -976,7 +976,7 @@ fn migrated_temporal_actor_receives_native_dd_and_wakes_for_rejection() {
                 let operation = session.set_local_description_auto(peers[0]).unwrap();
                 gather_local(&mut session, peers[0], operation)
             } else {
-                let operation = session.create_offer(peers[0], false).unwrap();
+                let operation = session.create_offer(peers[0]).unwrap();
                 let offer = finish(&mut session, peers[0], operation).unwrap();
                 set_local_and_gather(&mut session, peers[0], offer)
             };
@@ -1421,24 +1421,6 @@ fn migrated_actor_preserves_native_signaling_choices() {
             session.remove_ice_candidate(bob, candidate).unwrap(),
             IceCandidateDisposition::Accepted
         );
-        let operation = session
-            .create_answer_with_options(
-                bob,
-                OfferAnswerOptions {
-                    use_rtp_mux: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let unbundled = finish(&mut session, bob, operation).unwrap();
-        // Native answers preserve an offered BUNDLE group even when the
-        // option excludes all MIDs, as required by RFC 5888.
-        let bundle_groups: Vec<_> = unbundled
-            .sdp
-            .lines()
-            .filter(|line| line.starts_with("a=group:BUNDLE"))
-            .collect();
-        assert_eq!(bundle_groups, ["a=group:BUNDLE"]);
         let operation = session.set_local_description_auto(bob).unwrap();
         assert_eq!(finish(&mut session, bob, operation), None);
         let answer = session.descriptions(bob).unwrap().local().unwrap().clone();
@@ -1457,9 +1439,7 @@ fn migrated_actor_preserves_native_signaling_choices() {
                 .unwrap()
         );
         session.restart_ice(alice).unwrap();
-        let operation = session
-            .create_offer_with_options(alice, OfferAnswerOptions::default())
-            .unwrap();
+        let operation = session.create_offer(alice).unwrap();
         let restart = finish(&mut session, alice, operation).unwrap();
         let ufrag = |sdp: &str| {
             sdp.lines()
@@ -1508,7 +1488,7 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
     let incoming = session.create_channel(bob, "actor", config).unwrap();
     let session = thread::spawn(move || {
         let mut session = session;
-        let operation = session.create_offer(alice, false).unwrap();
+        let operation = session.create_offer(alice).unwrap();
         let offer = finish(&mut session, alice, operation).unwrap();
         let offer = set_local_and_gather(&mut session, alice, offer);
         let operation = session.set_remote_description(bob, offer).unwrap();
@@ -1834,7 +1814,7 @@ fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close
         );
     }
     assert_eq!(
-        session.create_offer(peer, false).unwrap_err().kind,
+        session.create_offer(peer).unwrap_err().kind,
         PeerErrorKind::ResourceExhausted
     );
     let session = thread::spawn(move || {
@@ -1852,7 +1832,7 @@ fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close
         }
         assert_eq!(observed, accepted);
         assert_eq!(
-            session.create_offer(peer, false).unwrap_err().kind,
+            session.create_offer(peer).unwrap_err().kind,
             PeerErrorKind::Closed
         );
         session
@@ -1882,7 +1862,7 @@ fn sframe_after_negotiated_disabled_preserves_native_invalid_modification() {
     let sender = session.sender(transceiver).unwrap();
     let receiver = session.receiver(transceiver).unwrap();
     assert_eq!(session.sframe_enabled(transceiver).unwrap(), None);
-    let operation = session.create_offer(alice, false).unwrap();
+    let operation = session.create_offer(alice).unwrap();
     let offer = finish(&mut session, alice, operation).unwrap();
     let operation = session.set_local_description(alice, offer.clone()).unwrap();
     finish(&mut session, alice, operation);
@@ -1937,7 +1917,7 @@ fn foreign_ids_cannot_import_local_ownership_and_controlled_acquisition_is_exclu
         PeerErrorKind::InvalidParameter
     );
     assert_eq!(
-        second.create_offer(peer, false).unwrap_err().kind,
+        second.create_offer(peer).unwrap_err().kind,
         PeerErrorKind::InvalidParameter
     );
     drop(second);

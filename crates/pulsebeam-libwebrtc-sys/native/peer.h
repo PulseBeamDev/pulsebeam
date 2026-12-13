@@ -48,7 +48,6 @@ class NativeRtpSender;
 class NativeRtpReceiver;
 struct FfiFactoryOptions;
 struct FfiCryptoOptions;
-struct FfiOfferAnswerOptions;
 struct FfiAudioDevice;
 struct FfiNativeAudioDeviceCreation;
 struct FfiAudioProcessingConfig;
@@ -260,11 +259,9 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
     std::uint8_t &error_kind, rust::String &error) noexcept;
 
 std::uint8_t peer_create_offer(const NativePeerConnection &peer,
-                               std::uint64_t operation_id,
-                               const FfiOfferAnswerOptions &options) noexcept;
+                                std::uint64_t operation_id) noexcept;
 std::uint8_t peer_create_answer(const NativePeerConnection &peer,
-                                std::uint64_t operation_id,
-                                const FfiOfferAnswerOptions &options) noexcept;
+                                std::uint64_t operation_id) noexcept;
 std::uint8_t peer_start_event_log(const NativePeerConnection &peer,
                                   std::unique_ptr<NativeEventLogOutput> output,
                                   bool has_period,

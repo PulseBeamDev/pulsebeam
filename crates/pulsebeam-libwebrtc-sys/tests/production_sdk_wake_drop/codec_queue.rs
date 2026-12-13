@@ -72,7 +72,7 @@ impl Call {
             .unwrap()
     }
     fn negotiate(&mut self, actor: &mut ProductionSession, peers: [SessionPeerId; 2]) {
-        let operation = actor.create_offer(peers[0], false).unwrap();
+        let operation = actor.create_offer(peers[0]).unwrap();
         let offer = self.finish(actor, peers, peers[0], operation).unwrap();
         let offer = self.gather(actor, peers, 0, offer);
         let offer_candidates: Vec<_> = offer

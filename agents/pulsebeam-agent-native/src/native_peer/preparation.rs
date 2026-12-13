@@ -360,7 +360,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         if let Err(error) = self.stop_media(&mids).and_then(|()| self.create_media()) {
             return self.repair_media(operation, error, events);
         }
-        match self.session.create_offer(self.peer, false) {
+        match self.session.create_offer(self.peer) {
             Ok(native) => self.stage = Stage::MediaCreatingOffer(native),
             Err(_) => self.repair_media(operation, Error::Observation, events)?,
         }

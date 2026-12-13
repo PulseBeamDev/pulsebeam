@@ -117,7 +117,7 @@ impl<R: SessionRuntime> Call<R> {
         panic!("native gathering stalled: peer {index}");
     }
     fn negotiate(&mut self, codec_name: &str, progress: &mut impl FnMut()) {
-        let operation = self.sessions[0].create_offer(self.peers[0], false).unwrap();
+        let operation = self.sessions[0].create_offer(self.peers[0]).unwrap();
         let offer = self.finish(0, operation, progress).unwrap();
         assert!(offer.sdp.contains(&format!("{codec_name}/90000")));
         for other in ["VP8", "VP9", "H264", "AV1"] {

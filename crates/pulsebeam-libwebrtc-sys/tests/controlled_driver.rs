@@ -308,15 +308,11 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
     factory.set_options(FactoryOptions::default());
     assert!(!peer.should_fire_negotiation_needed(negotiation).unwrap());
     peer.restart_ice().unwrap();
-    // Offer generation can create native receive transceivers. Both explicit
-    // and automatic description setters must enter the SDK, without a profile
-    // gate or a synthetic controlled-mode completion.
-    let media_offer = peer
-        .create_offer_with_options(pulsebeam_webrtc_sys::OfferAnswerOptions {
-            receive_video: Some(1),
-            ..Default::default()
-        })
+    let mut init = pulsebeam_webrtc_sys::RtpTransceiverInit::default();
+    init.set_direction(pulsebeam_webrtc_sys::RtpTransceiverDirectionValue::ReceiveOnly);
+    peer.add_transceiver(pulsebeam_webrtc_sys::MediaType::Video, &init)
         .unwrap();
+    let media_offer = peer.create_offer().unwrap();
     assert!(
         completed(
             &peer,

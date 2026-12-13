@@ -56,7 +56,7 @@ fn migrated_actor_selects_actual_foreign_same_id_track_and_retires_pending_work(
         session.media_track_kind(received).unwrap(),
         MediaTrackKind::Audio
     );
-    let id = session.create_offer(target, false).unwrap();
+    let id = session.create_offer(target).unwrap();
     let offer = finish(&mut session, target, id).unwrap();
     let id = session.set_local_description(target, offer).unwrap();
     finish(&mut session, target, id);

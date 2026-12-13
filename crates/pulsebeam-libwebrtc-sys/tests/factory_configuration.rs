@@ -6,12 +6,10 @@ use std::{
 use pulsebeam_webrtc_sys::*;
 
 fn audio_offer(peer: &PeerConnection) -> SessionDescription {
-    let operation = peer
-        .create_offer_with_options(OfferAnswerOptions {
-            receive_audio: Some(1),
-            ..Default::default()
-        })
-        .unwrap();
+    let mut init = RtpTransceiverInit::default();
+    init.set_direction(RtpTransceiverDirectionValue::ReceiveOnly);
+    peer.add_transceiver(MediaType::Audio, &init).unwrap();
+    let operation = peer.create_offer().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         while let Some(event) = peer.try_next_event() {
@@ -97,15 +95,12 @@ fn signed_and_legacy_protocol_selectors_are_accepted_without_narrowing() {
 }
 
 fn actor_audio_offer(session: &mut ProductionSession, peer: SessionPeerId) -> SessionDescription {
-    let operation = session
-        .create_offer_with_options(
-            peer,
-            OfferAnswerOptions {
-                receive_audio: Some(1),
-                ..Default::default()
-            },
-        )
+    let mut init = RtpTransceiverInit::default();
+    init.set_direction(RtpTransceiverDirectionValue::ReceiveOnly);
+    session
+        .add_transceiver(peer, MediaType::Audio, &init)
         .unwrap();
+    let operation = session.create_offer(peer).unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         while let Some(event) = session.try_peer_event(peer).unwrap() {

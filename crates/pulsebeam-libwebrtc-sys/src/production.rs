@@ -29,11 +29,11 @@ use crate::{
     DataChannelError, DataChannelEvent, DataChannelMessage, DataChannelSendResult,
     EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource, EncodedReceivedVideoFrame,
     EncodedVideoAccessUnit, EncodedVideoInput, EncodedVideoSink, EncodedVideoSource, IceCandidate,
-    IceCandidateDisposition, OfferAnswerOptions, OperationCompletion, OperationId, PeerConnection,
-    PeerConnectionEvent, PeerConnectionFactory, PeerDescriptions, PeerError, PeerErrorKind,
-    PeerStatsSnapshot, RtcConfiguration, RtpHeaderExtensionCapability, RtpReceiver, RtpSender,
-    RtpSenderParameters, RtpTransceiver, RtpTransceiverDirection, SessionDescription,
-    VideoCodecFormat, VideoRateControl, readiness::Readiness,
+    IceCandidateDisposition, OperationCompletion, OperationId, PeerConnection, PeerConnectionEvent,
+    PeerConnectionFactory, PeerDescriptions, PeerError, PeerErrorKind, PeerStatsSnapshot,
+    RtcConfiguration, RtpHeaderExtensionCapability, RtpReceiver, RtpSender, RtpSenderParameters,
+    RtpTransceiver, RtpTransceiverDirection, SessionDescription, VideoCodecFormat,
+    VideoRateControl, readiness::Readiness,
 };
 
 #[path = "production_cleanup.rs"]
@@ -1412,32 +1412,8 @@ impl<R: SessionRuntime> Session<R> {
         Ok(id)
     }
 
-    pub fn create_offer(
-        &mut self,
-        peer: SessionPeerId,
-        ice_restart: bool,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |p| {
-            if ice_restart {
-                p.create_ice_restart_offer()
-            } else {
-                p.create_offer()
-            }
-        })
-    }
-    pub fn create_offer_with_options(
-        &mut self,
-        peer: SessionPeerId,
-        options: OfferAnswerOptions,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |p| p.create_offer_with_options(options))
-    }
-    pub fn create_answer_with_options(
-        &mut self,
-        peer: SessionPeerId,
-        options: OfferAnswerOptions,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |p| p.create_answer_with_options(options))
+    pub fn create_offer(&mut self, peer: SessionPeerId) -> Result<OperationId, PeerError> {
+        self.operation(peer, PeerConnection::create_offer)
     }
     pub fn restart_ice(&mut self, peer: SessionPeerId) -> Result<(), PeerError> {
         self.check_open()?;

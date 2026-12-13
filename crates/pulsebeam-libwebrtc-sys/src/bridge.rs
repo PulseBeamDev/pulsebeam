@@ -1895,16 +1895,6 @@ pub(super) mod ffi {
         ssl_max_version: i32,
     }
 
-    struct FfiOfferAnswerOptions {
-        receive_video: i32,
-        receive_audio: i32,
-        voice_activity_detection: bool,
-        ice_restart: bool,
-        use_rtp_mux: bool,
-        raw_packetization_for_video: bool,
-        use_obsolete_sctp_sdp: bool,
-    }
-
     struct FfiNetworkHandle {
         network: SharedPtr<NativeNetwork>,
     }
@@ -8248,16 +8238,8 @@ pub(super) mod ffi {
             error_kind: &mut u8,
             error: &mut String,
         ) -> UniquePtr<NativePeerConnection>;
-        fn peer_create_offer(
-            peer: &NativePeerConnection,
-            operation_id: u64,
-            options: &FfiOfferAnswerOptions,
-        ) -> u8;
-        fn peer_create_answer(
-            peer: &NativePeerConnection,
-            operation_id: u64,
-            options: &FfiOfferAnswerOptions,
-        ) -> u8;
+        fn peer_create_offer(peer: &NativePeerConnection, operation_id: u64) -> u8;
+        fn peer_create_answer(peer: &NativePeerConnection, operation_id: u64) -> u8;
         fn peer_start_event_log(
             peer: &NativePeerConnection,
             output: UniquePtr<NativeEventLogOutput>,

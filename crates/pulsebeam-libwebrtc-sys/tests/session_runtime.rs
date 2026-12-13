@@ -88,7 +88,7 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Ses
     for &transceiver in &transceivers {
         assert_eq!(session.transceiver_mid(transceiver).unwrap(), None);
     }
-    let operation = session.create_offer(peer, false).unwrap();
+    let operation = session.create_offer(peer).unwrap();
     let offer = loop {
         if let Some(SessionEvent::OperationComplete(done)) = session.try_peer_event(peer).unwrap()
             && done.operation_id == operation

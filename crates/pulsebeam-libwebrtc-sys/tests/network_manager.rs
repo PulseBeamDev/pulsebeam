@@ -182,7 +182,7 @@ fn actor_installs_manager_and_cancels_retained_cross_thread_sources_on_shutdown(
         .build()
         .unwrap();
     let peer = session.create_peer(PeerConfiguration::default()).unwrap();
-    let operation = session.create_offer(peer, false).unwrap();
+    let operation = session.create_offer(peer).unwrap();
     let offer = finish(&mut session, peer, operation).unwrap();
     let operation = session.set_local_description(peer, offer).unwrap();
     finish(&mut session, peer, operation);

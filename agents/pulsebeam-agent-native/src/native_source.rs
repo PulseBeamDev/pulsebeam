@@ -784,7 +784,7 @@ mod tests {
                     .is_err()
             );
         }
-        let operation = session.create_offer(peer, false).unwrap();
+        let operation = session.create_offer(peer).unwrap();
         let mut offer = None;
         loop {
             while let Some(event) = session.try_peer_event(peer).unwrap() {

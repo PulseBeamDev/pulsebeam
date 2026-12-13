@@ -228,7 +228,7 @@ impl<R: SessionRuntime> Call<R> {
         answer_source: SessionSourceId,
         progress: &mut impl FnMut(Duration),
     ) -> (u8, String) {
-        let operation = self.sessions[0].create_offer(self.peers[0], false).unwrap();
+        let operation = self.sessions[0].create_offer(self.peers[0]).unwrap();
         let offer = self.finish(0, operation, progress).unwrap();
         let (payload_type, codec_rtpmap) = offer
             .sdp

@@ -364,9 +364,7 @@ pub fn explicit_offer(
     session: &mut Session<ManagedRuntime>,
     peer: SessionPeerId,
 ) -> SessionDescription {
-    let operation = session
-        .create_offer(peer, false)
-        .expect("create native offer");
+    let operation = session.create_offer(peer).expect("create native offer");
     let offer = complete(world, session, peer, operation).expect("generated offer");
     let setting = session
         .set_local_description(peer, offer)

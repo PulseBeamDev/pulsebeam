@@ -277,7 +277,7 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
     let (session, receiver, timestamp) = thread::spawn(move || {
         let mut session = session;
         let mut events = Events::default();
-        let operation = session.create_offer(peers[0], false).unwrap();
+        let operation = session.create_offer(peers[0]).unwrap();
         let offer = events
             .finish(&mut session, peers, peers[0], operation)
             .unwrap();

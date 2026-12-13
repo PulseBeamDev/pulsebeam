@@ -41,7 +41,7 @@ fn candidate(description: &SessionDescription) -> IceCandidate {
 }
 
 #[test]
-fn native_offer_options_are_effective_and_failures_remain_typed() {
+fn bundled_sctp_offer_and_closed_peer_errors() {
     let factory = PeerConnectionFactory::builder().build().unwrap();
     let mut peer = factory
         .create_peer_connection(PeerConfiguration::default())
@@ -58,44 +58,6 @@ fn native_offer_options_are_effective_and_failures_remain_typed() {
         default.sdp
     );
     assert!(default.sdp.contains("a=group:BUNDLE"));
-    let legacy = complete(
-        &peer,
-        peer.create_offer_with_options(OfferAnswerOptions {
-            use_rtp_mux: false,
-            use_obsolete_sctp_sdp: true,
-            ..Default::default()
-        })
-        .unwrap(),
-    )
-    .unwrap()
-    .unwrap();
-    assert!(legacy.sdp.contains("DTLS/SCTP 5000"), "{}", legacy.sdp);
-    assert!(!legacy.sdp.contains("a=group:BUNDLE"));
-    let invalid = peer
-        .create_offer_with_options(OfferAnswerOptions {
-            receive_audio: Some(2),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(
-        complete(&peer, invalid).unwrap_err().kind,
-        PeerErrorKind::InvalidParameter
-    );
-    assert_eq!(
-        peer.create_offer_with_options(OfferAnswerOptions {
-            receive_audio: Some(u32::MAX),
-            ..Default::default()
-        })
-        .unwrap_err()
-        .kind,
-        PeerErrorKind::InvalidRange
-    );
-    // A rejected option does not poison subsequent native generation.
-    assert!(
-        complete(&peer, peer.create_offer().unwrap())
-            .unwrap()
-            .is_some()
-    );
     peer.close().unwrap();
     assert_eq!(peer.restart_ice().unwrap_err().kind, PeerErrorKind::Closed);
     assert_eq!(

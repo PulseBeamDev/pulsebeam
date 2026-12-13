@@ -102,7 +102,7 @@ impl Call {
         peers: [SessionPeerId; 2],
         answer_source: Option<SessionSourceId>,
     ) -> Option<SessionSenderId> {
-        let operation = session.create_offer(peers[0], false).unwrap();
+        let operation = session.create_offer(peers[0]).unwrap();
         let offer = self.finish(session, peers, peers[0], operation).unwrap();
         let offer = self.gather(session, peers, 0, offer);
         let operation = session.set_remote_description(peers[1], offer).unwrap();
@@ -1317,13 +1317,19 @@ fn raw_media_crosses_native_call_and_retains_owned_output_after_replacement_and_
                 Some(VideoObserverEvent::Changed)
             );
         }
-        assert_eq!(session.try_video_observer_event(track_events).unwrap(), None);
+        assert_eq!(
+            session.try_video_observer_event(track_events).unwrap(),
+            None
+        );
         session.release_video_observer(track_events);
         assert_eq!(
             session.try_video_observer_event(receive_events).unwrap(),
             Some(VideoObserverEvent::Changed)
         );
-        assert_eq!(session.try_video_observer_event(receive_events).unwrap(), None);
+        assert_eq!(
+            session.try_video_observer_event(receive_events).unwrap(),
+            None
+        );
         session.release_video_observer(receive_events);
         session.shutdown().unwrap();
         session.shutdown().unwrap();

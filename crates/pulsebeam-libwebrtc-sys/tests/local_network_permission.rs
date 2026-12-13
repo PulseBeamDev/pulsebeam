@@ -140,7 +140,7 @@ fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Shared<Obs
         session
             .create_channel(remote, "permission", DataChannelConfiguration::default())
             .unwrap();
-        let operation = session.create_offer(remote, false).unwrap();
+        let operation = session.create_offer(remote).unwrap();
         let offer = finish(&mut session, remote, operation, &observed_actor).unwrap();
         let mid = offer
             .sdp

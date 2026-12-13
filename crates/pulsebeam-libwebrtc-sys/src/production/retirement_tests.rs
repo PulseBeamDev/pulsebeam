@@ -77,7 +77,7 @@ fn actual_owned_network_worker_and_signaling_tasks_cannot_self_join_or_release_l
             if with_peer {
                 let peer = actor.create_peer(Default::default()).unwrap();
                 // Leave an actual SDP operation pending for shutdown fencing.
-                actor.create_offer(peer, false).unwrap();
+                actor.create_offer(peer).unwrap();
             }
             let owner = Arc::new(Mutex::new(Some(actor)));
             let callback_owner = owner.clone();

@@ -16,7 +16,7 @@ fn construct_and_retire() -> Result<(), PeerError> {
         None,
     )?;
     session.publish_video(peer, video, "video", RtpTransceiverDirection::SendOnly, &[])?;
-    session.create_offer(peer, false)?;
+    session.create_offer(peer)?;
     session.shutdown()
 }
 

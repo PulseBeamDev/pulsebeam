@@ -208,7 +208,7 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
     assert_eq!(rejected.kind, PeerErrorKind::InvalidParameter);
     assert!(!rejected.message.is_empty());
     let mut events = Events::default();
-    let id = session.create_offer(peers[0], false).unwrap();
+    let id = session.create_offer(peers[0]).unwrap();
     let offer = events.finish(&mut session, peers, peers[0], id).unwrap();
     let offer = events.gather(&mut session, peers, peers[0], offer);
     let (report, legacy) = thread::spawn(move || {
@@ -410,7 +410,7 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
 #[test]
 fn migrated_actor_keeps_reused_native_sender_ids_as_distinct_resources() {
     fn negotiate(session: &mut ProductionSession, peers: [SessionPeerId; 2], events: &mut Events) {
-        let id = session.create_offer(peers[0], false).unwrap();
+        let id = session.create_offer(peers[0]).unwrap();
         let offer = events.finish(session, peers, peers[0], id).unwrap();
         let id = session
             .set_local_description(peers[0], offer.clone())
@@ -558,7 +558,7 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
             .unwrap(),
     ];
     let mut events = Events::default();
-    let id = session.create_offer(peers[0], false).unwrap();
+    let id = session.create_offer(peers[0]).unwrap();
     let offer = events.finish(&mut session, peers, peers[0], id).unwrap();
     let offer = events.gather(&mut session, peers, peers[0], offer);
     assert!(offer.sdp.contains("telephone-event/48000"));
@@ -1239,7 +1239,7 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
         .reconfigure_bandwidth_estimation(peers[0], Default::default())
         .unwrap();
     let mut events = Events::default();
-    let id = session.create_offer(peers[0], false).unwrap();
+    let id = session.create_offer(peers[0]).unwrap();
     let offer = events.finish(&mut session, peers, peers[0], id).unwrap();
     let rtx: HashSet<u8> = offer
         .sdp
