@@ -14,7 +14,6 @@ pub(crate) mod operator;
 pub(crate) mod ownership;
 pub mod peer_ownership;
 mod publisher_handoffs;
-pub(crate) mod quic_redeem;
 mod regional_routing;
 mod standby_egress;
 #[cfg(feature = "sim")]
@@ -285,17 +284,7 @@ pub enum ControllerCommand {
     ),
 }
 
-pub struct AdmissionCommand(AdmissionAction);
-
-enum AdmissionAction {
-    CheckQuicInitial(
-        ownership::InitialCid,
-        oneshot::Sender<Option<std::time::Instant>>,
-    ),
-    RedeemQuic(Box<quic_redeem::Command>),
-    BootstrapQuic(Box<quic_redeem::Create>),
-    Create(Box<OwnedCreateCommand>),
-}
+pub struct AdmissionCommand(Box<OwnedCreateCommand>);
 
 pub(crate) enum OwnedRtcCreate {
     Sdp(CreateParticipant),
@@ -321,21 +310,6 @@ impl std::fmt::Debug for AdmissionCommand {
 }
 
 impl AdmissionCommand {
-    pub(crate) fn check_quic_initial(
-        cid: ownership::InitialCid,
-        reply: oneshot::Sender<Option<std::time::Instant>>,
-    ) -> Self {
-        Self(AdmissionAction::CheckQuicInitial(cid, reply))
-    }
-
-    pub(crate) fn redeem_quic(command: quic_redeem::Command) -> Self {
-        Self(AdmissionAction::RedeemQuic(Box::new(command)))
-    }
-
-    pub(crate) fn bootstrap_quic(command: quic_redeem::Create) -> Self {
-        Self(AdmissionAction::BootstrapQuic(Box::new(command)))
-    }
-
     pub(crate) fn create_http(
         message: impl Into<OwnedRtcCreate>,
         key: uuid::Uuid,
@@ -364,7 +338,7 @@ impl AdmissionCommand {
         successor_receipt: Option<Vec<u8>>,
         reply: OwnedReply,
     ) -> Self {
-        Self(AdmissionAction::Create(Box::new(OwnedCreateCommand {
+        Self(Box::new(OwnedCreateCommand {
             message: message.into(),
             attempt: OwnershipAttempt {
                 proof,
@@ -374,7 +348,7 @@ impl AdmissionCommand {
                 successor_receipt,
             },
             reply,
-        })))
+        }))
     }
 }
 
@@ -527,7 +501,6 @@ struct PendingMaterialization {
     answer: StagedAnswer,
     whep_bindings: super::sdp::MediaTracks<(ProjectRoomKey, crate::entity::PublicationKey)>,
     owned: Option<OwnedMaterialization>,
-    bootstrap_deadline: Option<Instant>,
 }
 
 enum StagedAnswer {
@@ -537,7 +510,6 @@ enum StagedAnswer {
         resources: Box<pulsebeam_proto::native_lite::WebResourceBootstrap>,
     },
     Lite(Box<pulsebeam_proto::native_lite::Bootstrap>),
-    Quic,
 }
 
 struct OwnedMaterialization {
@@ -608,7 +580,6 @@ impl RtcAdmissionProjection<'_> {
                 .validate()
                 .map_err(OwnedAdmissionError::Image);
             }
-            StagedAnswer::Quic => return Err(ControllerError::ServiceUnavailable.into()),
         };
         let response = if pending.profile == SignalingProtocol::State {
             let Some(capabilities) = self.capabilities else {
@@ -629,47 +600,6 @@ impl RtcAdmissionProjection<'_> {
             creation::CreationResponse::sdp(self.location, answer)
         };
         response.validate().map_err(OwnedAdmissionError::Image)
-    }
-}
-
-enum AdmissionProjection<'a> {
-    Rtc(RtcAdmissionProjection<'a>),
-    Quic(pulsebeam_agent_quic::data_bindings::FabricOffer),
-}
-
-enum PreparedAdmission<'a> {
-    Rtc(creation::PreparedCreation<'a>),
-    Quic(Vec<u8>),
-}
-
-impl AdmissionProjection<'_> {
-    fn validate<'a>(
-        &'a self,
-        pending: &'a PendingMaterialization,
-    ) -> Result<PreparedAdmission<'a>, OwnedAdmissionError> {
-        match self {
-            Self::Rtc(projection) => projection.validate(pending).map(PreparedAdmission::Rtc),
-            Self::Quic(fabric) => {
-                use pulsebeam_agent_quic::records::{Accepted, encode_admit_result};
-                use pulsebeam_proto::prelude::Message;
-                let capabilities = pending
-                    .native
-                    .as_ref()
-                    .and_then(StateProtocolHandler::rtp_capabilities)
-                    .map(Message::encode_to_vec)
-                    .unwrap_or_default();
-                let result = Accepted {
-                    fabric: *fabric,
-                    connection: *pending.connection_id().as_bytes(),
-                    participant: pending.participant.as_str(),
-                    room: pending.scope.room.as_ref().map(RoomId::as_str),
-                    capabilities: &capabilities,
-                };
-                encode_admit_result(Ok(result))
-                    .map(PreparedAdmission::Quic)
-                    .map_err(|_| ControllerError::ServiceUnavailable.into())
-            }
-        }
     }
 }
 
@@ -771,10 +701,6 @@ enum MaterializationReply {
     Create(oneshot::Sender<Result<CreateParticipantReply, ControllerError>>),
     Patch(oneshot::Sender<Result<PatchParticipantReply, ControllerError>>),
     Owned(Box<OwnedReplies>),
-    Quic(
-        quic_redeem::Reply,
-        pulsebeam_runtime::sync::OwnedSemaphorePermit,
-    ),
 }
 
 impl MaterializationReply {
@@ -788,11 +714,6 @@ impl MaterializationReply {
 struct NativeService {
     handler: StateProtocolHandler,
     deadline: Option<pulsebeam_runtime::time::Instant>,
-}
-
-pub(crate) struct QuicAdvertisement {
-    pub endpoints: Vec<std::net::SocketAddr>,
-    pub leaf_sha256: [u8; 32],
 }
 
 pub struct ControllerActor {
@@ -818,7 +739,6 @@ pub struct ControllerActor {
     deletion_rx: pulsebeam_runtime::sync::mpsc::Receiver<NativeDeletionCompletion>,
     deletion_bytes: usize,
     ownership: ownership::Authority,
-    quic_advertisement: Option<QuicAdvertisement>,
     peer_ownership: ownership::observations::Observations,
     peer_selections: peer_ownership::Selections,
     provisioned_peers: Vec<peer_ownership::provisioned::Peer>,
@@ -908,7 +828,6 @@ impl ControllerActor {
             deletion_rx,
             deletion_bytes: 0,
             ownership: ownership::Authority::default(),
-            quic_advertisement: None,
             peer_ownership: peer_ownership::new_observations(),
             peer_selections: peer_ownership::Selections::default(),
             provisioned_peers: Vec::new(),
@@ -935,10 +854,6 @@ impl ControllerActor {
     #[cfg(feature = "sim")]
     pub(crate) fn set_sim_ownership_peer(&mut self, peer: ownership::sim::SimOwnershipPeer) {
         self.receipt_trust = Some(ownership::receipt::Authority::Local(peer.trust()));
-    }
-
-    pub(crate) fn set_quic_advertisement(&mut self, advertisement: QuicAdvertisement) {
-        self.quic_advertisement = Some(advertisement);
     }
 
     pub(crate) fn set_publisher_handoff_store(
@@ -1440,31 +1355,15 @@ impl ControllerActor {
     }
 
     fn process_admission(&mut self, command: AdmissionCommand, wall_now: SystemTime) {
-        match command.0 {
-            AdmissionAction::CheckQuicInitial(cid, reply) => {
-                let deadline = self
-                    .ownership
-                    .bootstrap_deadline(cid, Instant::now())
-                    .map(Instant::into_std);
-                let _ = reply.send(deadline);
-            }
-            AdmissionAction::RedeemQuic(command) => self.submit_quic_redeem(*command, wall_now),
-            AdmissionAction::BootstrapQuic(command) => {
-                self.submit_quic_bootstrap(*command, wall_now);
-            }
-            AdmissionAction::Create(command) => {
-                let OwnedCreateCommand {
-                    message,
-                    attempt,
-                    reply,
-                } = *command;
-                if !reply.is_closed()
-                    && let Err((reply, error)) =
-                        self.submit_owned_create(message, attempt, reply, wall_now)
-                {
-                    let _ = reply.send(Err(error.into()));
-                }
-            }
+        let OwnedCreateCommand {
+            message,
+            attempt,
+            reply,
+        } = *command.0;
+        if !reply.is_closed()
+            && let Err((reply, error)) = self.submit_owned_create(message, attempt, reply, wall_now)
+        {
+            let _ = reply.send(Err(error.into()));
         }
     }
 
@@ -1474,17 +1373,6 @@ impl ControllerActor {
         principal: &VerifiedPrincipal,
         room: Option<RoomId>,
         wall_now: SystemTime,
-    ) -> Result<ownership::Proof, ControllerError> {
-        self.issue_ownership_for(principal, room, wall_now, ownership::Carrier::Rtc)
-    }
-
-    #[cfg(test)]
-    fn issue_ownership_for(
-        &mut self,
-        principal: &VerifiedPrincipal,
-        room: Option<RoomId>,
-        wall_now: SystemTime,
-        carrier: ownership::Carrier,
     ) -> Result<ownership::Proof, ControllerError> {
         if !self
             .receipt_trust
@@ -1501,18 +1389,11 @@ impl ControllerActor {
         }
         let key = ownership::PrincipalKey::from_principal(principal, room);
         let now = pulsebeam_runtime::time::Instant::now();
-        match (room, carrier) {
-            (None, _) => {
-                self.ownership
-                    .issue_roomless(key, carrier, now, &mut self.ownership_entropy)
-            }
-            (Some(_), ownership::Carrier::Rtc) => {
-                self.ownership.issue(key, now, &mut self.ownership_entropy)
-            }
-            (Some(_), ownership::Carrier::Quic) => {
-                self.ownership
-                    .issue_for(key, carrier, now, &mut self.ownership_entropy)
-            }
+        match room {
+            None => self
+                .ownership
+                .issue_roomless(key, now, &mut self.ownership_entropy),
+            Some(_) => self.ownership.issue(key, now, &mut self.ownership_entropy),
         }
         .map_err(|_| ControllerError::ServiceUnavailable)
     }
@@ -1614,10 +1495,10 @@ impl ControllerActor {
             None => location,
         };
         let capabilities = state.rtp_capabilities.clone();
-        let project = AdmissionProjection::Rtc(RtcAdmissionProjection {
+        let project = RtcAdmissionProjection {
             location: &location,
             capabilities: capabilities.as_ref(),
-        });
+        };
         let attempt = AttemptKey {
             proof,
             sequence,
@@ -1645,7 +1526,7 @@ impl ControllerActor {
             &mut Self,
             ParticipantState,
         ) -> Result<PendingMaterialization, ControllerError>,
-        project: &AdmissionProjection<'_>,
+        project: &RtcAdmissionProjection<'_>,
     ) -> Result<OwnedPreparation, OwnedAdmissionError> {
         if !self
             .receipt_trust
@@ -1789,10 +1670,7 @@ impl ControllerActor {
                 pulsebeam_runtime::fatal!("prepared ownership claim changed without a transition")
             }
         };
-        let image = match prepared {
-            PreparedAdmission::Rtc(image) => image.encode(),
-            PreparedAdmission::Quic(image) => image,
-        };
+        let image = prepared.encode();
         let live = self.ownership.live_predecessor(&ticket);
         self.fence_predecessors(&ticket, claim, live);
         self.advance_materializations();
@@ -1963,12 +1841,6 @@ impl ControllerActor {
         {
             return Err(ControllerError::ServiceUnavailable);
         }
-        if pending
-            .bootstrap_deadline
-            .is_some_and(|deadline| deadline <= Instant::now())
-        {
-            return Err(ControllerError::RecoveryUnavailable);
-        }
         let Some(proof) = owned.and_then(|owned| owned.successor_receipt.as_deref()) else {
             return Ok(());
         };
@@ -2049,28 +1921,10 @@ impl ControllerActor {
                     && config.scope == pending.scope
                     && config.profile == pending.profile
             }
-            Some(ShardCommand::MaterializeQuic {
-                connection,
-                participant,
-                transport,
-                scope,
-                ..
-            }) => {
-                *transport == pending.transport
-                    && *connection == pending.connection_id()
-                    && *participant == pending.participant
-                    && *scope == pending.scope
-            }
             _ => false,
         };
         if !matches_identity || pending.shard != pending.transport.shard() {
             return Err(ControllerError::ServiceUnavailable);
-        }
-        if pending
-            .bootstrap_deadline
-            .is_some_and(|deadline| deadline <= Instant::now())
-        {
-            return Err(ControllerError::RecoveryUnavailable);
         }
         if pending.owned.is_some()
             && pending
@@ -2131,26 +1985,18 @@ impl ControllerActor {
         let Some(mut command) = pending.command.take() else {
             pulsebeam_runtime::fatal!("materialization must retain its shard command");
         };
-        let association = match &command {
-            ShardCommand::MaterializeQuic { association, .. } => Some(association.get()),
-            _ => None,
-        };
         tracing::trace!(target: log::ADMISSION_REFINEMENT,
-            event = "submitted", candidate = %pending.connection_id(), association,
+            event = "submitted", candidate = %pending.connection_id(),
             shard = pending.shard.index(), transport = %pending.transport,
             sequence = pending.owned.as_ref().map(|owned| owned.ticket.sequence().get()));
-        let rtc_install = if pending.owned.is_some() {
-            if let ShardCommand::MaterializeParticipant { installed, .. } = &mut command {
-                let (applied, received) = oneshot::channel();
-                *installed = Some(applied);
-                Some(received)
-            } else {
-                // The QUIC acknowledgement is sent only after the association is installed.
-                None
-            }
-        } else {
-            None
-        };
+        let rtc_install = pending.owned.is_some().then(|| {
+            let ShardCommand::MaterializeParticipant { installed, .. } = &mut command else {
+                pulsebeam_runtime::fatal!("invalid participant installation command");
+            };
+            let (applied, received) = oneshot::channel();
+            *installed = Some(applied);
+            received
+        });
         self.command_backlog.push_back((pending.shard, command));
         rtc_install
     }
@@ -2330,7 +2176,7 @@ impl ControllerActor {
                     }
                 }),
             },
-            None => InstallObservation::Command(prepared),
+            None => InstallObservation::Command(prepared && pending.owned.is_none()),
         };
         let (shard, transport) = (pending.shard, pending.transport);
         let (scope, slot) = (pending.scope, pending.partition_index);
@@ -2345,7 +2191,6 @@ impl ControllerActor {
             (receipt, _) => Ok(receipt),
         };
         let validation = if superseded
-            || matches!(&reply, MaterializationReply::Quic(waiter, _) if waiter.is_closed())
             || !cutoffs.is_empty()
             || selected.is_err()
             || pending
@@ -2500,19 +2345,6 @@ impl ControllerActor {
                     PatchParticipantReply { answer }
                 }));
             }
-            MaterializationReply::Quic(reply, permit) => {
-                let result = result
-                    .and_then(|success| match success {
-                        MaterializationSuccess::Owned(bytes) => {
-                            Ok(creation::Delivery::new(bytes, permit))
-                        }
-                        MaterializationSuccess::Answer(_) => {
-                            Err(ControllerError::ServiceUnavailable)
-                        }
-                    })
-                    .map_err(|error| quic_redeem::denial(&OwnedAdmissionError::Request(error)));
-                let _ = reply.send(result);
-            }
             MaterializationReply::Owned(replies) => {
                 let result = result
                     .map(|success| {
@@ -2594,49 +2426,6 @@ impl ControllerActor {
                     }
                 }
             }
-            ShardEvent::NetworkDataRepair(event) => {
-                use crate::route::fabric::network_repair::InterestEvent;
-                let network = match &*event {
-                    InterestEvent::Request(interest) | InterestEvent::Cancel(interest) => {
-                        interest.parent.ingress.association
-                    }
-                };
-                let Some(peer) = self
-                    .provisioned_peers
-                    .iter_mut()
-                    .find(|peer| peer.matches_network(network))
-                else {
-                    return;
-                };
-                let now = pulsebeam_runtime::time::Instant::now();
-                match *event {
-                    InterestEvent::Request(interest)
-                        if interest.parent.destination.shard() == shard
-                            && self.links.as_ref().is_some_and(|links| {
-                                links.allows_wan_repair_interest(interest, now)
-                            }) =>
-                    {
-                        peer.request_repair(interest, now);
-                    }
-                    InterestEvent::Cancel(interest)
-                        if interest.parent.destination.shard() == shard =>
-                    {
-                        peer.cancel_repair(interest, now);
-                    }
-                    _ => {}
-                }
-            }
-            ShardEvent::PublisherDataExpectation(expectation) => {
-                let now = pulsebeam_runtime::time::Instant::now();
-                if let Some(peer) = self
-                    .provisioned_peers
-                    .iter()
-                    .find(|peer| peer.matches_network(expectation.route.next.peer))
-                    && peer.allows_wan_data_expectation(&expectation, now)
-                {
-                    peer.send_publisher_data_expectation(expectation, now);
-                }
-            }
             ShardEvent::DirectRtpMatchSettled(report) => {
                 let grant = report.authority.grant();
                 if self.lifecycle.is_current_fabric_grant(grant)
@@ -2686,32 +2475,6 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::ShardDataReceiverReady(ready) => {
-                if ready.reference == 0
-                    || ready.binding.destination.shard() != shard
-                    || ready.binding.origin == shard
-                    || !self
-                        .core
-                        .registry
-                        .get_connection(ready.receiver.connection)
-                        .is_some_and(|(_, owner)| owner.shard_id == shard && owner.materialized)
-                    || !self
-                        .native_connections
-                        .contains_key(&ready.receiver.connection)
-                {
-                    return;
-                }
-                let previous = self.lifecycle.record_ordered_receiver(ready);
-                if previous == Some(ready) {
-                    return;
-                }
-                let generation = self.lifecycle.next_generation();
-                if let Some(previous) = previous {
-                    self.stage_ordered_receiver(generation, previous, false);
-                }
-                self.stage_ordered_receiver(generation, ready, true);
-                self.publish_staged();
-            }
             ShardEvent::TrackPublished(track) => {
                 if !self.owns_local_publication(shard, track.meta()) {
                     return;
@@ -2760,15 +2523,6 @@ impl ControllerActor {
                         .is_some_and(|_| self.native_connections.contains_key(&connection_id))
                 {
                     return;
-                }
-                if !request.enabled
-                    && let Some(ready) = self
-                        .lifecycle
-                        .withdraw_ordered_receiver(connection_id, request.reference)
-                {
-                    let generation = self.lifecycle.next_generation();
-                    self.stage_ordered_receiver(generation, ready, false);
-                    self.publish_staged();
                 }
                 let outcomes = self.lifecycle.set_owned_subscription(
                     connection_id,
@@ -2984,12 +2738,6 @@ impl ControllerActor {
         }
         self.publish_staged();
         let receiver_cutoff = publication.is_none();
-        let ordered = receiver_cutoff
-            .then(|| {
-                self.lifecycle
-                    .withdraw_ordered_receiver(connection_id, reference)
-            })
-            .flatten();
         let outcomes = if let Some(meta) = publication {
             let outcome = self.lifecycle.unpublish(
                 EndpointKey {
@@ -3019,7 +2767,7 @@ impl ControllerActor {
             .unwrap_or_else(|| self.lifecycle.next_generation());
         // On a repeat, topology can already be absent while a receiver still
         // owns the exact writer. Ask for that resource's fence, not a fresh revoke.
-        let repeat = outcomes.is_empty() && ordered.is_none();
+        let repeat = outcomes.is_empty();
         if repeat {
             affected.fill(Fence::Packet);
         } else if receiver_cutoff
@@ -3053,14 +2801,6 @@ impl ControllerActor {
                 }
             }
             self.apply_track_lifecycle(outcome);
-        }
-        if let Some(ready) = ordered {
-            if let Some(touched) = affected.get_mut(ready.binding.origin.index())
-                && matches!(touched, Fence::None)
-            {
-                *touched = Fence::Applied;
-            }
-            self.stage_ordered_receiver(generation, ready, false);
         }
         if !admitted {
             // Local execution is fenced; withdraw topology even if receipt credit is unavailable.
@@ -3174,12 +2914,6 @@ impl ControllerActor {
                 .as_secs(),
         ) {
             return Err(ControllerError::AuthorizationExpired);
-        }
-        if self
-            .ownership
-            .cancel_bootstrap(request.connection_id, Instant::now())
-        {
-            return Ok((0, Vec::new()));
         }
         let pending = self
             .materializations
@@ -3416,20 +3150,6 @@ impl ControllerActor {
         self.publish_staged();
     }
 
-    fn stage_ordered_receiver(
-        &mut self,
-        generation: u64,
-        ready: crate::route::fabric::ShardDataReady,
-        enabled: bool,
-    ) {
-        self.stage_update_at(
-            ready.binding.origin,
-            generation,
-            crate::shard_update::ShardUpdateOp::SetShardDataReceiver { ready, enabled },
-            None,
-        );
-    }
-
     fn stage_update_at(
         &mut self,
         shard: ShardId,
@@ -3511,28 +3231,6 @@ impl ControllerActor {
             (self.updates.get_mut(shard.index()), self.links.as_mut())
         {
             links.retire_bindings_after(vec![binding], update.stage_cutoff(generation));
-        }
-        self.publish_staged();
-    }
-
-    fn stage_publisher_data_observations(
-        &mut self,
-        publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
-    ) {
-        if publisher_observations.is_empty() {
-            return;
-        }
-        let generation = self.lifecycle.next_generation();
-        for observation in publisher_observations {
-            let shard = observation.route.shard;
-            if let Some(writer) = self
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                writer.stage_publisher_data_observation(generation, observation);
-                self.mark_update_touched(shard);
-            }
         }
         self.publish_staged();
     }
@@ -3769,53 +3467,6 @@ impl ControllerActor {
         receipts
     }
 
-    fn stage_unavailable_network_repair(
-        &mut self,
-        interest: crate::route::fabric::network_repair::Interest,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        if !self
-            .links
-            .as_ref()
-            .is_some_and(|links| links.allows_wan_repair_interest(interest, now))
-        {
-            return;
-        }
-        let shard = interest.parent.destination.shard();
-        let Some(writer) = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())
-        else {
-            return;
-        };
-        let generation = self.lifecycle.next_generation();
-        writer.stage_unavailable_network_repair(generation, interest);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-    }
-
-    fn stage_wan_repair_receive(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        interest: crate::route::fabric::network_repair::Interest,
-        sequence: u64,
-    ) -> Option<crate::route::fabric::network_repair::RepairChild> {
-        let shard = interest.parent.destination.shard();
-        let links = self.links.as_mut()?;
-        let writer = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())?;
-        let generation = self.lifecycle.next_generation();
-        let receipt = links.stage_wan_repair_receive(now, interest, sequence, |child, lifetime| {
-            writer.stage_repair_network_child(generation, child, lifetime)
-        });
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        receipt.ok()
-    }
-
     fn stage_wan_media_repair_receive(
         &mut self,
         now: pulsebeam_runtime::time::Instant,
@@ -3840,15 +3491,6 @@ impl ControllerActor {
         self.mark_update_touched(shard);
         self.publish_staged();
         receipt.ok()
-    }
-
-    fn cancel_peer_repair_receive(
-        &mut self,
-        interest: crate::route::fabric::network_repair::Interest,
-    ) {
-        if let Some(links) = &mut self.links {
-            links.cancel_wan_repair(interest);
-        }
     }
 
     fn stage_wan_repair_handoff(
@@ -3892,37 +3534,6 @@ impl ControllerActor {
         }
         self.publish_staged();
         receipts
-    }
-
-    fn stage_peer_data_expectation(
-        &mut self,
-        peer: pulsebeam_link::NetworkId,
-        frame: peer_ownership::fabric_data::Frame,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<Vec<pulsebeam_runtime::sync::oneshot::Receiver<bool>>> {
-        let notices = self
-            .links
-            .as_ref()?
-            .wan_data_expectations(peer, frame, now)?;
-        if notices.is_empty()
-            || notices.iter().any(|notice| {
-                self.updates
-                    .get(notice.parent.destination.shard().index())
-                    .is_none_or(crate::shard_update::ShardUpdateWriter::is_closed)
-            })
-        {
-            return None;
-        }
-        let generation = self.lifecycle.next_generation();
-        let mut receipts = Vec::with_capacity(notices.len());
-        for notice in notices {
-            let shard = notice.parent.destination.shard();
-            let writer = self.updates.get_mut(shard.index())?;
-            receipts.push(writer.stage_network_data_expectation(generation, notice));
-            self.mark_update_touched(shard);
-        }
-        self.publish_staged();
-        Some(receipts)
     }
 
     fn stage_publisher_send(
@@ -4517,7 +4128,6 @@ impl ControllerActor {
             answer,
             whep_bindings,
             owned: None,
-            bootstrap_deadline: None,
         })
     }
 
@@ -4621,9 +4231,7 @@ impl ControllerActor {
             );
         }
         if let Some(mut native) = pending.native.take() {
-            if native.model.uses_rtc() {
-                self.core.registry.mark_native_rtc(pending.connection_id());
-            }
+            self.core.registry.mark_native_rtc(pending.connection_id());
             native
                 .model
                 .identify(pending.scope.project, pending.connection_id());
@@ -4660,7 +4268,7 @@ impl ControllerActor {
         }
         Ok(match pending.answer {
             StagedAnswer::Sdp(answer) | StagedAnswer::Web { answer, .. } => answer,
-            StagedAnswer::Lite(_) | StagedAnswer::Quic => String::new(),
+            StagedAnswer::Lite(_) => String::new(),
         })
     }
 
@@ -4907,17 +4515,6 @@ impl ControllerActor {
                 },
                 meta.endpoint().zip(meta.claim),
             );
-        }
-        let ordered = self
-            .lifecycle
-            .withdraw_ordered_connection(meta.connection_id);
-        if !ordered.is_empty() {
-            self.publish_staged();
-            let generation = self.lifecycle.next_generation();
-            for ready in ordered {
-                self.stage_ordered_receiver(generation, ready, false);
-            }
-            self.publish_staged();
         }
         let native = self.retire_native_connection(meta.connection_id);
         if let Some(lease) = meta.authorization.as_ref() {
@@ -5272,336 +4869,6 @@ mod replacement_tests {
         (actor, scope, publisher)
     }
 
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn quic_bootstrap_replays_attaches_once_and_waits_for_predecessor_cutoff() {
-        use pulsebeam_agent_quic::{
-            data_bindings::FabricOffer, records::Denial, transport::server::Bootstrap,
-        };
-        use pulsebeam_proto::native_quic;
-
-        let (mut actor, mut shards) = actor_with_receivers(2);
-        let mut updates = [ShardId::new(0), ShardId::new(1)].map(|shard| {
-            let (writer, updates) = new_shard_update(shard);
-            actor.updates[shard.index()] = writer;
-            updates
-        });
-        actor.set_ownership_mode(OwnershipMode::Standalone);
-        actor.set_quic_advertisement(QuicAdvertisement {
-            endpoints: vec!["127.0.0.1:9443".parse().unwrap()],
-            leaf_sha256: [17; 32],
-        });
-        let wall = SystemTime::now();
-        let unix = wall.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let room = RoomId::new("stage").unwrap();
-        let key = uuid::Uuid::from_u128(1);
-        let scope = ProjectRoomKey::fixture(room);
-        let registry = KeyRegistry::new(
-            scope.project,
-            vec![pulsebeam_core::auth::KeyRegistryEntry {
-                key_id: *pulsebeam_core::auth::DEVELOPMENT_API_KEY_ID,
-                public_key: *pulsebeam_core::auth::DEVELOPMENT_API_PUBLIC_KEY,
-            }],
-        )
-        .unwrap();
-        let issue = |name| {
-            pulsebeam_server::sign_participant_token(
-                &pulsebeam_server::insecure_dev_api_key().unwrap(),
-                &full_grants("stage"),
-                name,
-                unix + 60,
-            )
-            .unwrap()
-            .token
-        };
-        let alice = issue("alice");
-        let bob = issue("bob");
-        let auth = |token: &str| {
-            authenticate_participant_token(&registry, token, unix)
-                .unwrap()
-                .authorize_presence(Some(room))
-                .unwrap()
-        };
-        let create =
-            |actor: &mut ControllerActor, token: &str, key, request: native_quic::Create| {
-                let bytes = serde_json::to_vec(&request).unwrap();
-                let binding = ownership::RequestBinding::for_quic_http(&bytes, token).unwrap();
-                let (reply, mut received) = oneshot::channel();
-                actor.submit_quic_bootstrap(
-                    quic_redeem::Create {
-                        authorization: auth(token),
-                        key,
-                        binding,
-                        base_path: "/api/v1".into(),
-                        request,
-                        reply,
-                    },
-                    wall,
-                );
-                received
-                    .try_recv()
-                    .unwrap()
-                    .map_err(|problem| problem.status())
-            };
-        let request = || native_quic::Create {
-            profile: native_quic::PROFILE.into(),
-            room: Some("stage".into()),
-            fabric: FabricOffer::CURRENT.encode(),
-            successor_receipt: None,
-        };
-        let first = create(&mut actor, &alice, key, request()).unwrap();
-        let lost = first.as_ref().to_vec();
-        drop(first);
-        let replay = create(&mut actor, &alice, key, request()).unwrap();
-        assert_eq!(replay.as_ref(), lost);
-        let mut changed = request();
-        changed.fabric = FabricOffer::CURRENT.with_data_record_dd().encode();
-        assert_eq!(
-            create(&mut actor, &alice, key, changed).unwrap_err(),
-            axum::http::StatusCode::CONFLICT
-        );
-        let decode = |delivery| async {
-            let response = creation::into_response(delivery).unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::CREATED);
-            let location = response.headers()["location"].to_str().unwrap();
-            let connection = location
-                .strip_prefix("/api/v1/native/")
-                .unwrap()
-                .parse::<ConnectionId>()
-                .unwrap();
-            let body = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            (
-                connection,
-                serde_json::from_slice::<native_quic::Bootstrap>(&body).unwrap(),
-            )
-        };
-        let (connection, bootstrap) = decode(replay).await;
-        let (cancelled, unused) = decode(create(&mut actor, &bob, key, request()).unwrap()).await;
-        assert_eq!(bootstrap.leaf_sha256, [17; 32]);
-        let check_initial = |actor: &mut ControllerActor, cid| {
-            let (reply, mut received) = oneshot::channel();
-            actor.process_admission(AdmissionCommand::check_quic_initial(cid, reply), wall);
-            received.try_recv().unwrap()
-        };
-        let deadline = check_initial(&mut actor, bootstrap.initial_dcid).unwrap();
-        assert!(check_initial(&mut actor, [0; 20]).is_none());
-        let (mut restarted, _) = actor_with_receivers(2);
-        assert!(check_initial(&mut restarted, bootstrap.initial_dcid).is_none());
-        assert!(
-            actor
-                .ownership
-                .bootstrap_deadline(bootstrap.initial_dcid, Instant::from_std(deadline))
-                .is_none()
-        );
-        assert_eq!(
-            bootstrap.fabric,
-            FabricOffer::CURRENT
-                .select(FabricOffer::CURRENT)
-                .unwrap()
-                .encode()
-        );
-        assert!(actor.core.registry.get_room_shard(&scope).is_none());
-        assert!(actor.native_resource_lease(cancelled).is_some());
-        actor
-            .begin_native_delete(
-                DeleteNative {
-                    authorization: auth(&bob),
-                    connection_id: cancelled,
-                },
-                wall,
-            )
-            .unwrap();
-        assert!(actor.native_resource_lease(cancelled).is_none());
-        assert!(check_initial(&mut actor, unused.initial_dcid).is_none());
-        let shard = actor
-            .select_placement(scope.into(), auth(&alice).participant_id)
-            .unwrap()
-            .1;
-        let redeem = |actor: &mut ControllerActor, shard, serial, initial, ticket| {
-            let (reply, received) = oneshot::channel();
-            actor.submit_quic_redeem(
-                quic_redeem::Command {
-                    shard,
-                    association: std::num::NonZeroU64::new(serial).unwrap(),
-                    bootstrap: Bootstrap { initial, ticket },
-                    reply,
-                },
-                wall,
-            );
-            received
-        };
-        let mut wrong = bootstrap.attach_ticket;
-        wrong[0] ^= 1;
-        for (initial, secret) in [
-            (bootstrap.initial_dcid, wrong),
-            (unused.initial_dcid, unused.attach_ticket),
-        ] {
-            assert!(matches!(
-                redeem(&mut actor, shard, 1, initial, secret)
-                    .try_recv()
-                    .unwrap(),
-                Err(Denial::AttemptUnavailable)
-            ));
-        }
-        assert!(
-            actor
-                .preflight_quic_bootstrap(
-                    shard,
-                    bootstrap.initial_dcid,
-                    &bootstrap.attach_ticket,
-                    Instant::now() + Duration::from_secs(11)
-                )
-                .is_err()
-        );
-        assert_eq!(actor.core.registry.connections().count(), 0);
-        let mut accepted = redeem(
-            &mut actor,
-            shard,
-            2,
-            bootstrap.initial_dcid,
-            bootstrap.attach_ticket,
-        );
-        assert!(matches!(
-            redeem(
-                &mut actor,
-                shard,
-                3,
-                bootstrap.initial_dcid,
-                bootstrap.attach_ticket
-            )
-            .try_recv()
-            .unwrap(),
-            Err(Denial::AttemptUnavailable)
-        ));
-        actor.flush_command_backlog();
-        let ShardCommand::MaterializeQuic {
-            connection: installed,
-            ack,
-            ..
-        } = shards[shard.index()].try_recv().unwrap()
-        else {
-            panic!("expected a QUIC install");
-        };
-        assert_eq!(installed, connection);
-        assert_eq!(actor.core.registry.connections().count(), 0);
-        ack.send(true).unwrap();
-        actor.advance_materializations();
-        let accepted = accepted.try_recv().unwrap().unwrap();
-        let accepted = pulsebeam_agent_quic::records::decode_admit_result(accepted.as_ref())
-            .unwrap()
-            .unwrap();
-        assert_eq!(accepted.connection, *connection.as_bytes());
-        assert_eq!(accepted.fabric.encode(), bootstrap.fabric);
-        assert_eq!(actor.core.registry.connections().count(), 1);
-        assert!(check_initial(&mut actor, bootstrap.initial_dcid).is_none());
-        assert_eq!(
-            create(&mut actor, &alice, key, request()).unwrap().as_ref(),
-            lost
-        );
-        assert_eq!(
-            create(&mut actor, &alice, uuid::Uuid::from_u128(2), request()).unwrap_err(),
-            axum::http::StatusCode::CONFLICT
-        );
-
-        let participant = auth(&alice).participant_id;
-        let endpoint = EndpointKey {
-            room: scope,
-            participant,
-        };
-        let incumbent = actor
-            .core
-            .registry
-            .get_endpoint(endpoint)
-            .unwrap()
-            .claim
-            .unwrap();
-        let receipt = ownership::receipt::issue_accepted(
-            actor.receipt_trust.as_deref_mut().unwrap(),
-            endpoint,
-            incumbent,
-            unix,
-        )
-        .unwrap();
-        let mut replacement = request();
-        replacement.successor_receipt = Some(receipt.proof);
-        let (next, replacement) =
-            decode(create(&mut actor, &alice, uuid::Uuid::from_u128(3), replacement).unwrap())
-                .await;
-        let destination = actor.select_placement(scope.into(), participant).unwrap().1;
-        let mut attaching = redeem(
-            &mut actor,
-            destination,
-            4,
-            replacement.initial_dcid,
-            replacement.attach_ticket,
-        );
-        actor.flush_command_backlog();
-        let ShardCommand::MaterializeQuic {
-            connection: installed,
-            ack,
-            ..
-        } = shards[destination.index()].try_recv().unwrap()
-        else {
-            panic!("expected QUIC successor install");
-        };
-        assert_eq!(installed, next);
-        assert!(actor.current_incarnation(participant, connection));
-        ack.send(true).unwrap();
-        actor.advance_materializations();
-        if let Some(&(deadline, _)) = actor.native_deadlines.first() {
-            pulsebeam_runtime::time::sleep_until(deadline).await;
-        }
-        actor.service_native_connections();
-        actor.advance_incarnation_cutoffs();
-        assert!(!actor.current_incarnation(participant, next));
-        assert!(matches!(
-            attaching.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-
-        // Advance the remote writer while leaving the predecessor's physical cutoff outstanding.
-        let other = 1 - shard.index();
-        let mut applied = false;
-        while let Ok(delta) = updates[other].try_recv() {
-            for ack in delta.cutoff_acks {
-                ack.send(()).unwrap();
-                applied = true;
-            }
-        }
-        assert!(applied);
-        pulsebeam_runtime::task::yield_now().await;
-        actor.advance_materializations();
-        assert!(!actor.current_incarnation(participant, next));
-        assert!(matches!(
-            attaching.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-
-        let mut applied = false;
-        while let Ok(delta) = updates[shard.index()].try_recv() {
-            for (target, ack) in delta.endpoint_cutoffs {
-                assert_eq!(target, connection);
-                ack.send(()).unwrap();
-                applied = true;
-            }
-        }
-        assert!(applied);
-        let completed = actor.deletion_rx.recv().await.unwrap();
-        actor.release_deletion(completed);
-        actor.advance_materializations();
-        let accepted = attaching.try_recv().unwrap().unwrap();
-        assert_eq!(
-            pulsebeam_agent_quic::records::decode_admit_result(accepted.as_ref())
-                .unwrap()
-                .unwrap()
-                .connection,
-            *next.as_bytes()
-        );
-        assert!(actor.current_incarnation(participant, next));
-        assert!(!actor.current_incarnation(participant, connection));
-    }
-
     fn actor_with_shards(shard_count: usize) -> ControllerActor {
         actor_with_receivers(shard_count).0
     }
@@ -5654,7 +4921,6 @@ mod replacement_tests {
                 deletion_rx,
                 deletion_bytes: 0,
                 ownership: ownership::Authority::default(),
-                quic_advertisement: None,
                 peer_ownership: peer_ownership::new_observations(),
                 peer_selections: peer_ownership::Selections::default(),
                 provisioned_peers: Vec::new(),
@@ -6499,7 +5765,6 @@ mod replacement_tests {
                     answer: StagedAnswer::Sdp("answer".to_owned()),
                     whep_bindings: Default::default(),
                     owned: None,
-                    bootstrap_deadline: None,
                 },
                 reply: MaterializationReply::Create(reply),
                 ack: receiver,
@@ -6981,7 +6246,6 @@ mod replacement_tests {
                 .into(),
                 answer: StagedAnswer::Sdp("late answer".to_owned()),
                 whep_bindings: Default::default(),
-                bootstrap_deadline: None,
                 owned: Some(OwnedMaterialization {
                     ticket: old_ticket.clone(),
                     image: Vec::new(),
@@ -9401,7 +8665,6 @@ mod replacement_tests {
             answer: StagedAnswer::Sdp("native-answer".to_owned()),
             whep_bindings: Default::default(),
             owned: None,
-            bootstrap_deadline: None,
         };
         let pending_transport = actor
             .core

@@ -25,14 +25,6 @@ use pulsebeam_runtime::{
 use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
 use crate::{keys::ParticipantHandle, rtp::fabric_egress::OutputEvidence};
 
-mod reliable;
-mod repair;
-pub(crate) use reliable::{
-    DataExpectation, DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationWrite,
-    Expectations, PropagationOutcome, PropagationStep, ReceiptAcceptance, ShardDataCohort,
-};
-pub(crate) use repair::{RepairAdmission, RepairFragment, RepairRequest};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FabricBranchHandle(NonZeroU64);
 
@@ -46,35 +38,6 @@ impl FabricBranchHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RepairTarget {
-    pub(crate) branch: FabricBranchHandle,
-    pub(crate) destination: ParticipantHandle,
-    pub(crate) incarnation: NonZeroU64,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct RepairWork {
-    pub(crate) due: Instant,
-    pub(crate) expires: Instant,
-    pub(crate) target: RepairTarget,
-    pub(crate) request: RepairRequest,
-    pub(crate) queued: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RepairQueue {
-    Queued,
-    Backpressured,
-    Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DataHandoff {
-    pub(crate) written: bool,
-    pub(crate) completed: Option<RepairRequest>,
-}
-
 pub type OwnedPacket = FabricPacket<Box<[u8]>>;
 
 #[allow(
@@ -82,22 +45,6 @@ pub type OwnedPacket = FabricPacket<Box<[u8]>>;
     reason = "immutable RTP images are shared by Fabric turns without copying the packet body"
 )]
 pub(crate) type SharedImage = std::sync::Arc<OwnedPacket>;
-pub(crate) enum DataWrite {
-    Written,
-    Rejected,
-    Deferred,
-}
-
-impl From<bool> for DataWrite {
-    fn from(written: bool) -> Self {
-        if written {
-            Self::Written
-        } else {
-            Self::Rejected
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct FrameReservation {
     number: u64,
@@ -377,7 +324,6 @@ pub struct SourceFanout {
     emission: Emission,
     high: Option<u64>,
     fates: BTreeMap<u64, Frozen>,
-    retired_before: u64,
     branches: IndexMap<FabricBranchHandle, Branch>,
     last_branch: u64,
     publisher_interests_through: u64,
@@ -596,22 +542,18 @@ enum LiveIngress {
 struct Frozen {
     packet: SharedImage,
     capture: Option<pulsebeam_clock::deadline::Timing>,
-    sender_ntp: Option<u64>,
-    live_arrival: Option<Instant>,
+    live_arrival: Instant,
     ready_at: Option<std::time::Instant>,
     live_ingress: Option<NonZeroU64>,
     interests_through: Option<u64>,
     omitted: Option<OmissionRun>,
     projection: Option<ProjectionEvidence>,
     h264_base: BasePacket,
-    endpoint_original: bool,
 }
 
 impl Frozen {
     fn live(&self, now: Instant) -> bool {
-        self.live_arrival.is_some_and(|arrival| {
-            now >= arrival && now.saturating_duration_since(arrival) < MAX_AGE
-        })
+        now >= self.live_arrival && now.saturating_duration_since(self.live_arrival) < MAX_AGE
     }
 }
 
@@ -662,7 +604,6 @@ impl LiveWork {
 
 pub(crate) struct Transit<'a> {
     pub(crate) interests_through: Option<u64>,
-    pub(crate) sender_ntp: Option<u64>,
     pub work: LiveWork,
     pub packet: PacketView<'a>,
     pub(crate) projection: Option<ProjectionEvidence>,
@@ -675,7 +616,6 @@ struct Branch {
     subscriber: Option<super::subscriber::Subscriber>,
     interest_start: u64,
     admissions: LiveAdmissions,
-    repairs: Option<Box<repair::Repairs>>,
     inbox: EndpointInbox<Queued>,
     filter: Option<Box<FilteredBranch>>,
     qualified_whole: bool,
@@ -696,7 +636,6 @@ struct Queued {
     sequence: u64,
     output_position: u64,
     queued_at: Instant,
-    repair_only: Option<RepairRequest>,
     ingress: Option<NonZeroU64>,
     selection: pulsebeam_core::dd::output::Mode,
     entry: bool,
@@ -708,16 +647,11 @@ impl SourceFanout {
         self.emission
     }
 
-    pub(crate) fn accepts_data(&self) -> bool {
-        !self.fenced && self.emission.profile() == Profile::Data
-    }
-
     pub fn new(emission: Emission) -> Self {
         Self {
             emission,
             high: None,
             fates: BTreeMap::new(),
-            retired_before: 0,
             media_identity: None,
             branches: IndexMap::new(),
             last_branch: 0,
@@ -808,7 +742,6 @@ impl SourceFanout {
                 subscriber,
                 interest_start: 0,
                 admissions: LiveAdmissions::default(),
-                repairs: None,
                 inbox: EndpointInbox::preallocated(QUEUE_PACKETS),
                 qualified_whole,
                 filter,
@@ -906,31 +839,10 @@ impl SourceFanout {
             .map(|(&handle, branch)| (handle, branch.destination))
     }
 
-    pub(crate) fn repair_until(
-        &self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> Option<Instant> {
-        if !self.authorizes(target.branch, target.destination) {
-            return None;
-        }
-        expectations.repair_until(
-            now,
-            request.fragment,
-            (target.branch, target.destination),
-            target.incarnation,
-        )
-    }
-
     pub(crate) fn has_media_position(&self, sequence: u64) -> bool {
         !self.fenced
             && self.emission.profile() != Profile::Data
-            && self
-                .fates
-                .get(&sequence)
-                .is_some_and(|frozen| frozen.live_arrival.is_some())
+            && self.fates.contains_key(&sequence)
     }
 
     pub(crate) fn cached_peer_base(
@@ -967,539 +879,10 @@ impl SourceFanout {
             return None;
         }
         let frozen = self.fates.get(&sequence)?;
-        let arrival = frozen.live_arrival?;
+        let arrival = frozen.live_arrival;
         let expires = arrival.checked_add(super::network_repair::MAX_REPAIR_LIFETIME)?;
         (now >= arrival && now < expires && frozen.live_ingress == ingress)
             .then_some((frozen.packet.as_ref(), expires))
-    }
-
-    pub(crate) fn cached_data_position(
-        &self,
-        fragment: RepairFragment,
-        fragment_count: u16,
-        ingress: Option<NonZeroU64>,
-        now: Instant,
-    ) -> Option<u64> {
-        use pulsebeam_proto::data_record::wire_identity;
-        if self.fenced || self.emission.profile() != Profile::Data {
-            return None;
-        }
-        let mut matches = self.fates.iter().filter_map(|(&sequence, frozen)| {
-            let arrival = frozen.live_arrival?;
-            if now < arrival || now.saturating_duration_since(arrival) >= reliable::LIFETIME {
-                return None;
-            }
-            if frozen.live_ingress != ingress {
-                return None;
-            }
-            let identity = wire_identity(frozen.packet.payload()).ok()?;
-            let header = frozen.packet.header();
-            (identity.unit_seq == fragment.unit_seq
-                && identity.index == fragment.index
-                && identity.count == fragment_count
-                && header.marker == identity.final_fragment())
-            .then_some(sequence)
-        });
-        let sequence = matches.next()?;
-        matches.next().is_none().then_some(sequence)
-    }
-
-    pub(crate) fn cached_peer_data(
-        &self,
-        sequence: u64,
-        fragment: RepairFragment,
-        count: u16,
-        ingress: Option<NonZeroU64>,
-        now: Instant,
-    ) -> Option<(&OwnedPacket, Instant)> {
-        if self.cached_data_position(fragment, count, ingress, now)? != sequence {
-            return None;
-        }
-        let frozen = self.fates.get(&sequence)?;
-        Some((
-            frozen.packet.as_ref(),
-            frozen.live_arrival?.checked_add(reliable::LIFETIME)?,
-        ))
-    }
-
-    pub(crate) fn pending_repair_until(
-        &self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> Option<Instant> {
-        let expectation = self.repair_until(expectations, now, target, request)?;
-        let repairs = self.branches.get(&target.branch)?.repairs.as_ref()?;
-        if repairs.incarnation != target.incarnation {
-            return None;
-        }
-        let deadline = expectation.min(repairs.pending_until(request)?);
-        (now < deadline).then_some(deadline)
-    }
-
-    pub(crate) fn arm_network_repair(
-        &mut self,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> bool {
-        self.data_repairs(target)
-            .is_some_and(|repairs| repairs.arm_network_repair(request))
-    }
-
-    pub(crate) fn request_data_repair(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> RepairAdmission {
-        let Some(until) = self.repair_until(expectations, now, target, request) else {
-            return RepairAdmission::Ineligible;
-        };
-        self.branches
-            .get_mut(&target.branch)
-            .map_or(RepairAdmission::Ineligible, |branch| {
-                let repairs = branch
-                    .repairs
-                    .get_or_insert_with(|| Box::new(repair::Repairs::new(target.incarnation)));
-                if repairs.incarnation != target.incarnation {
-                    return RepairAdmission::Ineligible;
-                }
-                repairs.request(now, request, until)
-            })
-    }
-
-    fn data_repairs(&mut self, target: RepairTarget) -> Option<&mut repair::Repairs> {
-        let branch = self.branches.get_mut(&target.branch)?;
-        if branch.destination != target.destination {
-            return None;
-        }
-        branch
-            .repairs
-            .as_deref_mut()
-            .filter(|repairs| repairs.incarnation == target.incarnation)
-    }
-
-    pub(crate) fn cancel_data_repair(
-        &mut self,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> bool {
-        self.data_repairs(target)
-            .is_some_and(|repairs| repairs.cancel(request))
-    }
-
-    #[cfg(test)]
-    fn expire_data_repair(&mut self, now: Instant, target: RepairTarget) -> Option<RepairRequest> {
-        self.data_repairs(target)?.expire(now)
-    }
-
-    #[cfg(test)]
-    fn claim_data_repair(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        request: RepairRequest,
-        sequence: u64,
-    ) -> bool {
-        self.repair_until(expectations, now, target, request)
-            .is_some()
-            && self
-                .data_repairs(target)
-                .is_some_and(|repairs| repairs.claim(now, request, sequence))
-    }
-
-    #[cfg(test)]
-    fn handoff_data_repair(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        request: RepairRequest,
-        sequence: u64,
-        write_authorized: impl FnOnce() -> bool,
-    ) -> bool {
-        self.repair_until(expectations, now, target, request)
-            .is_some()
-            && self
-                .data_repairs(target)
-                .is_some_and(|repairs| repairs.handoff(now, request, sequence, write_authorized))
-    }
-
-    pub(crate) fn next_data_repair_expiry(&self) -> Option<(Instant, RepairTarget, RepairRequest)> {
-        self.branches
-            .iter()
-            .filter_map(|(&branch, bound)| {
-                let repairs = bound.repairs.as_ref()?;
-                let (expires, request) = repairs.next_expiry()?;
-                let target = RepairTarget {
-                    branch,
-                    destination: bound.destination,
-                    incarnation: repairs.incarnation,
-                };
-                Some((expires, target, request))
-            })
-            .min_by_key(|(expires, _, request)| (*expires, request.id))
-    }
-
-    pub(crate) fn next_data_repair(&self) -> Option<RepairWork> {
-        self.branches
-            .iter()
-            .filter_map(|(&branch, bound)| {
-                let repairs = bound.repairs.as_ref()?;
-                let (due, expires, request, queued) = repairs.next()?;
-                Some(RepairWork {
-                    due,
-                    expires,
-                    request,
-                    queued,
-                    target: RepairTarget {
-                        branch,
-                        destination: bound.destination,
-                        incarnation: repairs.incarnation,
-                    },
-                })
-            })
-            .min_by_key(|work| (work.due, work.request.id))
-    }
-
-    pub(crate) fn defer_data_repair(&mut self, now: Instant, work: RepairWork) {
-        if let Some(repairs) = self.data_repairs(work.target) {
-            repairs.defer(now, work.request);
-        }
-    }
-
-    pub(crate) fn claim_live_data(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        fragment: RepairFragment,
-        sequence: u64,
-    ) {
-        for (&handle, branch) in &mut self.branches {
-            if let Some(repairs) = &mut branch.repairs
-                && let Some(request) = repairs.for_fragment(fragment)
-                && branch
-                    .inbox
-                    .iter()
-                    .any(|queued| queued.sequence == sequence && queued.repair_only.is_none())
-                && expectations
-                    .repair_until(
-                        now,
-                        fragment,
-                        (handle, branch.destination),
-                        repairs.incarnation,
-                    )
-                    .is_some()
-            {
-                repairs.claim(now, request, sequence);
-            }
-        }
-    }
-
-    pub(crate) fn claim_live_repair(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        request: RepairRequest,
-        sequence: u64,
-    ) {
-        if self
-            .repair_until(expectations, now, target, request)
-            .is_none()
-        {
-            return;
-        }
-        if let Some(branch) = self.branches.get_mut(&target.branch)
-            && branch
-                .inbox
-                .iter()
-                .any(|queued| queued.sequence == sequence && queued.repair_only.is_none())
-            && let Some(repairs) = &mut branch.repairs
-        {
-            repairs.claim(now, request, sequence);
-        }
-    }
-
-    pub(crate) fn enqueue_data_repair(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        request: RepairRequest,
-        sequence: u64,
-    ) -> RepairQueue {
-        let Some(frozen) = self
-            .fates
-            .get(&sequence)
-            .filter(|frozen| frozen.live_arrival.is_some())
-        else {
-            return RepairQueue::Unavailable;
-        };
-        if !pulsebeam_proto::data_record::wire_identity(frozen.packet.payload()).is_ok_and(
-            |identity| {
-                identity.unit_seq == request.fragment.unit_seq
-                    && identity.index == request.fragment.index
-            },
-        ) {
-            return RepairQueue::Unavailable;
-        }
-        if self
-            .repair_until(expectations, now, target, request)
-            .is_none()
-        {
-            return RepairQueue::Unavailable;
-        }
-        self.enqueue_known_repair(now, target, request, sequence, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enqueue_network_repair(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        demand: super::network_repair::Demand,
-        packet: OwnedPacket,
-        parent: NonZeroU64,
-    ) -> RepairQueue {
-        self.enqueue_repair_image(
-            expectations,
-            now,
-            target,
-            (demand.request, demand.sequence),
-            packet,
-            Some(parent),
-        )
-    }
-
-    pub(crate) fn enqueue_shard_repair(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        image: super::ShardDataRepairImage,
-    ) -> RepairQueue {
-        if image.repair.receiver.branch != target.incarnation {
-            return RepairQueue::Unavailable;
-        }
-        self.enqueue_repair_image(
-            expectations,
-            now,
-            target,
-            (image.repair.request, image.sequence),
-            image.packet,
-            None,
-        )
-    }
-
-    fn enqueue_repair_image(
-        &mut self,
-        expectations: &Expectations,
-        now: Instant,
-        target: RepairTarget,
-        (request, sequence): (RepairRequest, u64),
-        packet: OwnedPacket,
-        ingress: Option<NonZeroU64>,
-    ) -> RepairQueue {
-        let [a, b, c, d, ..] = sequence.to_le_bytes();
-        if self
-            .pending_repair_until(expectations, now, target, request)
-            .is_none()
-            || !self.emission.accepts(&packet)
-            || packet.header().sequence != u32::from_le_bytes([a, b, c, d])
-        {
-            return RepairQueue::Unavailable;
-        }
-        let valid_fragment = pulsebeam_proto::data_record::wire_identity(packet.payload())
-            .is_ok_and(|identity| {
-                identity.unit_seq == request.fragment.unit_seq
-                    && identity.index == request.fragment.index
-                    && packet.header().marker == identity.final_fragment()
-                    && expectations
-                        .for_child(now, identity.unit_seq, (target.branch, target.destination))
-                        .is_some_and(|(unit, _)| unit.fragment_count == identity.count)
-            });
-        if !valid_fragment
-            || !self
-                .branches
-                .get(&target.branch)
-                .and_then(|branch| branch.repairs.as_ref())
-                .is_some_and(|repairs| repairs.can_claim(now, request, sequence))
-        {
-            return RepairQueue::Unavailable;
-        }
-        let high = self.high.map_or(sequence, |old| old.max(sequence));
-        let oldest = high.saturating_sub(POSITIONS - 1);
-        if sequence < oldest {
-            return RepairQueue::Unavailable;
-        }
-        if let Some(original) = self.fates.get(&sequence) {
-            if !original.packet.same_content(&packet) {
-                return RepairQueue::Unavailable;
-            }
-        } else {
-            self.retire_before(oldest);
-            self.fates.insert(
-                sequence,
-                Frozen {
-                    packet: packet.into(),
-                    capture: None,
-                    sender_ntp: None,
-                    live_arrival: None,
-                    ready_at: None,
-                    live_ingress: None,
-                    interests_through: None,
-                    omitted: None,
-                    projection: None,
-                    h264_base: BasePacket::Unknown,
-                    endpoint_original: false,
-                },
-            );
-        }
-        self.high = Some(high);
-        self.enqueue_known_repair(now, target, request, sequence, ingress)
-    }
-
-    fn enqueue_known_repair(
-        &mut self,
-        now: Instant,
-        target: RepairTarget,
-        request: RepairRequest,
-        sequence: u64,
-        ingress: Option<NonZeroU64>,
-    ) -> RepairQueue {
-        let Some(high) = self.high else {
-            return RepairQueue::Unavailable;
-        };
-        let Some(branch) = self.branches.get_mut(&target.branch) else {
-            return RepairQueue::Unavailable;
-        };
-        branch.discard_stale(now, &self.fates, |_| true);
-        let Some(repairs) = &mut branch.repairs else {
-            return RepairQueue::Unavailable;
-        };
-        if repairs.incarnation != target.incarnation || !repairs.can_claim(now, request, sequence) {
-            return RepairQueue::Unavailable;
-        }
-        if let Some(queued) = branch
-            .inbox
-            .iter_mut()
-            .find(|queued| queued.sequence == sequence)
-        {
-            if queued.repair_only.is_some() {
-                queued.repair_only = Some(request);
-                queued.ingress = ingress;
-            }
-        } else {
-            let mut enqueue = || {
-                branch.inbox.offer_with(|| Queued {
-                    sequence,
-                    output_position: sequence,
-                    queued_at: now,
-                    repair_only: Some(request),
-                    ingress,
-                    selection: pulsebeam_core::dd::output::Mode::Whole,
-                    entry: false,
-                    frame: None,
-                })
-            };
-            match branch.admissions.offer(high, sequence, &mut enqueue) {
-                LiveOffer::Enqueued => {}
-                LiveOffer::Duplicate => {
-                    if !enqueue() {
-                        return RepairQueue::Backpressured;
-                    }
-                }
-                LiveOffer::Refused => return RepairQueue::Backpressured,
-                LiveOffer::Stale | LiveOffer::AheadOfSource => return RepairQueue::Unavailable,
-            }
-        }
-        if repairs.claim(now, request, sequence) {
-            RepairQueue::Queued
-        } else {
-            RepairQueue::Unavailable
-        }
-    }
-
-    pub(crate) fn admit_data<W: Into<DataWrite>>(
-        &mut self,
-        expectations: Option<&Expectations>,
-        now: Instant,
-        (handle, destination): (FabricBranchHandle, ParticipantHandle),
-        current_incarnation: Option<NonZeroU64>,
-        permits: impl Fn(Option<NonZeroU64>) -> bool,
-        write: impl FnOnce(u64, PacketView<'_>, Option<RepairRequest>, Option<NonZeroU64>) -> W,
-    ) -> Option<DataHandoff> {
-        if self.emission.profile() != Profile::Data || !self.authorizes(handle, destination) {
-            return None;
-        }
-        loop {
-            let branch = self.branches.get_mut(&handle)?;
-            branch.discard_stale(now, &self.fates, &permits);
-            let front = branch.inbox.front()?;
-            let (sequence, repair_only, ingress) =
-                (front.sequence, front.repair_only, front.ingress);
-            let claim = branch.repairs.as_ref().and_then(|repairs| {
-                let request = repairs.queued(now, sequence)?;
-                Some((
-                    RepairTarget {
-                        branch: handle,
-                        destination,
-                        incarnation: repairs.incarnation,
-                    },
-                    request,
-                ))
-            });
-            let request = claim.and_then(|(target, request)| {
-                self.repair_until(expectations?, now, target, request)
-                    .map(|_| request)
-            });
-            let branch = self.branches.get_mut(&handle)?;
-            if repair_only.is_some() && repair_only != request {
-                branch.discard_front();
-                continue;
-            }
-            let packet = self.fates.get(&sequence)?.packet.as_view();
-            if let Some(current) = current_incarnation
-                && !pulsebeam_proto::data_record::wire_identity(packet.payload()).is_ok_and(
-                    |identity| {
-                        expectations
-                            .and_then(|expected| {
-                                expected.for_child(now, identity.unit_seq, (handle, destination))
-                            })
-                            .is_some_and(|(unit, incarnation)| {
-                                current == incarnation && unit.fragment_count == identity.count
-                            })
-                    },
-                )
-            {
-                branch.discard_front();
-                continue;
-            }
-            let written = match write(sequence, packet, request, ingress).into() {
-                DataWrite::Written => true,
-                DataWrite::Rejected => false,
-                DataWrite::Deferred => return None,
-            };
-            if !written && request.is_some() {
-                return Some(DataHandoff {
-                    written,
-                    completed: None,
-                });
-            }
-            let completed = request.filter(|&request| {
-                branch
-                    .repairs
-                    .as_mut()
-                    .is_some_and(|repairs| repairs.handoff(now, request, sequence, || true))
-            });
-            branch.discard_front();
-            return Some(DataHandoff { written, completed });
-        }
     }
 
     pub(crate) fn branch_for(&self, destination: ParticipantHandle) -> Option<FabricBranchHandle> {
@@ -1615,7 +998,7 @@ impl SourceFanout {
         now: Instant,
         offer: ShardOffer,
     ) -> Result<Offers, Rejection> {
-        let outcome = self.offer_from(
+        self.offer_from(
             now,
             offer.arrival,
             offer.sequence,
@@ -1624,11 +1007,7 @@ impl SourceFanout {
                 interests_through: offer.interests_through,
             },
             offer.ready_at,
-        )?;
-        if let Some(ntp) = offer.sender_ntp {
-            self.attach_sender_ntp(offer.sequence, offer.arrival, ntp);
-        }
-        Ok(outcome)
+        )
     }
 
     pub(crate) fn bind_media_identity(&mut self, identity: MediaIdentity) -> bool {
@@ -1726,73 +1105,14 @@ impl SourceFanout {
         self.branches.clear();
     }
 
-    pub(crate) fn retain_endpoint_data(&mut self, sequence: u64, packet: OwnedPacket) {
-        debug_assert!(self.emission.accepts(&packet));
-        debug_assert!(!self.fates.contains_key(&sequence));
-        self.fates.insert(
-            sequence,
-            Frozen {
-                packet: packet.into(),
-                capture: None,
-                sender_ntp: None,
-                live_arrival: None,
-                ready_at: None,
-                live_ingress: None,
-                interests_through: None,
-                omitted: None,
-                projection: None,
-                h264_base: BasePacket::Unknown,
-                endpoint_original: true,
-            },
-        );
-    }
-
-    pub(crate) fn endpoint_data(&self, sequence: u64) -> Option<&OwnedPacket> {
-        self.fates
-            .get(&sequence)
-            .filter(|frozen| frozen.endpoint_original)
-            .map(|frozen| frozen.packet.as_ref())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn endpoint_data_count(&self) -> usize {
-        self.fates
-            .values()
-            .filter(|entry| entry.endpoint_original)
-            .count()
-    }
-
-    pub(crate) fn release_endpoint_data(&mut self, sequence: u64) {
-        if let Some(frozen) = self.fates.get_mut(&sequence) {
-            // Endpoint unit closure revokes live and repair work for this original.
-            if frozen.endpoint_original {
-                self.fates.remove(&sequence);
-            }
-        }
-    }
-
     fn retire_before(&mut self, oldest: u64) {
-        while self.retired_before < oldest {
-            let Some((&sequence, frozen)) = self.fates.range(self.retired_before..oldest).next()
-            else {
-                break;
-            };
-            self.retired_before = sequence.saturating_add(1);
-            if !frozen.endpoint_original {
-                self.fates.remove(&sequence);
-            }
+        while self
+            .fates
+            .first_key_value()
+            .is_some_and(|(&position, _)| position < oldest)
+        {
+            self.fates.pop_first();
         }
-        self.retired_before = self.retired_before.max(oldest);
-    }
-
-    pub(crate) fn offer_retained_data(
-        &mut self,
-        now: Instant,
-        arrival: Instant,
-        sequence: u64,
-    ) -> Result<Offers, Rejection> {
-        self.endpoint_data(sequence).ok_or(Rejection::Stale)?;
-        self.offer_from(now, arrival, sequence, None, LiveIngress::Publisher, None)
     }
 
     fn offer_from(
@@ -1832,7 +1152,7 @@ impl SourceFanout {
         }
         let original = self.fates.get(&sequence);
         if let Some(original) = original {
-            if original.live_arrival.is_some() && !original.live(now) {
+            if !original.live(now) {
                 return Err(Rejection::Stale);
             }
             if packet
@@ -1847,9 +1167,7 @@ impl SourceFanout {
             .as_ref()
             .or_else(|| original.map(|frozen| frozen.packet.as_ref()))
             .ok_or(Rejection::Stale)?;
-        let arrival = original
-            .and_then(|frozen| frozen.live_arrival)
-            .unwrap_or(arrival);
+        let arrival = original.map_or(arrival, |frozen| frozen.live_arrival);
         let work = LiveWork::new(high, sequence, arrival).ok_or(Rejection::Stale)?;
         // Stock AV1 needs ordered DD even on whole-stream branches. A protected
         // H264 branch also needs ordered output to compact authenticated gaps
@@ -1880,7 +1198,7 @@ impl SourceFanout {
                     .and_then(|dd| dd_structure(self.emission, dd))
             })
             .flatten();
-        let new_live = original.is_none_or(|frozen| frozen.live_arrival.is_none());
+        let new_live = original.is_none();
         let interests_through = if new_live {
             interests_through
         } else {
@@ -1901,37 +1219,20 @@ impl SourceFanout {
             let h264_base =
                 qualify_h264_base(self.emission, self.evidence.as_deref(), qualified.as_ref());
             self.retire_before(oldest);
-            if let Some(frozen) = self.fates.get_mut(&sequence) {
-                frozen.live_arrival = Some(arrival);
-                frozen.ready_at = ready_at;
-                frozen.live_ingress = ingress;
-                frozen.interests_through = interests_through;
-                frozen.omitted = omitted;
-                frozen.projection = projection;
-                frozen.h264_base = h264_base;
-                if !frozen.endpoint_original
-                    && let Some(packet) = packet
-                {
-                    frozen.packet = packet.into();
-                }
-            } else {
-                self.fates.insert(
-                    sequence,
-                    Frozen {
-                        packet: packet.ok_or(Rejection::Stale)?.into(),
-                        capture: None,
-                        sender_ntp: None,
-                        live_arrival: Some(arrival),
-                        ready_at,
-                        live_ingress: ingress,
-                        interests_through,
-                        omitted,
-                        projection,
-                        h264_base,
-                        endpoint_original: false,
-                    },
-                );
-            }
+            self.fates.insert(
+                sequence,
+                Frozen {
+                    packet: packet.ok_or(Rejection::Stale)?.into(),
+                    capture: None,
+                    live_arrival: arrival,
+                    ready_at,
+                    live_ingress: ingress,
+                    interests_through,
+                    omitted,
+                    projection,
+                    h264_base,
+                },
+            );
         } else if protected_omissions
             && self.evidence.as_ref().is_some_and(|evidence| {
                 evidence
@@ -2012,16 +1313,10 @@ impl SourceFanout {
                 },
                 None => high,
             };
-            let Some((&position, frozen)) = self
-                .fates
-                .range(next..)
-                .find(|(_, frozen)| frozen.live_arrival.is_some())
-            else {
+            let Some((&position, frozen)) = self.fates.range(next..).next() else {
                 break;
             };
-            let Some(arrival) = frozen.live_arrival else {
-                break;
-            };
+            let arrival = frozen.live_arrival;
             let skipped = frozen
                 .omitted
                 .and_then(|run| run.positions(position))
@@ -2126,16 +1421,6 @@ impl SourceFanout {
         .map(|offers| (sequence, offers))
     }
 
-    pub(crate) fn attach_sender_ntp(&mut self, sequence: u64, arrival: Instant, ntp: u64) {
-        if let Some(frozen) = self.fates.get_mut(&sequence)
-            && frozen.live_arrival == Some(arrival)
-            && frozen.live_ingress.is_none()
-            && frozen.sender_ntp.is_none()
-        {
-            frozen.sender_ntp = Some(ntp);
-        }
-    }
-
     pub(crate) fn attach_network_capture(
         &mut self,
         sequence: u64,
@@ -2145,7 +1430,7 @@ impl SourceFanout {
     ) {
         if let Some(frozen) = self.fates.get_mut(&sequence)
             && frozen.live_ingress == Some(ingress)
-            && frozen.live_arrival == Some(arrival)
+            && frozen.live_arrival == arrival
             && frozen.capture.is_none()
         {
             frozen.capture = Some(capture);
@@ -2188,12 +1473,9 @@ impl SourceFanout {
             .then_some(high)
     }
 
-    pub(crate) fn delivery_image(
-        &self,
-        sequence: u64,
-    ) -> Option<(SharedImage, Instant, Option<u64>)> {
+    pub(crate) fn delivery_image(&self, sequence: u64) -> Option<(SharedImage, Instant)> {
         let image = self.fates.get(&sequence)?;
-        Some((image.packet.clone(), image.live_arrival?, image.sender_ntp))
+        Some((image.packet.clone(), image.live_arrival))
     }
 
     pub(crate) fn transit(&self, sequence: u64) -> Option<Transit<'_>> {
@@ -2215,8 +1497,7 @@ impl SourceFanout {
     fn transit_image<'a>(&self, sequence: u64, frozen: &'a Frozen) -> Option<Transit<'a>> {
         Some(Transit {
             interests_through: frozen.interests_through,
-            sender_ntp: frozen.sender_ntp,
-            work: LiveWork::new(self.high?, sequence, frozen.live_arrival?)?,
+            work: LiveWork::new(self.high?, sequence, frozen.live_arrival)?,
             packet: frozen.packet.as_view(),
             projection: frozen.projection,
             h264_base: frozen.h264_base,
@@ -2258,11 +1539,7 @@ impl SourceFanout {
             return Ok(None);
         }
         branch.discard_stale(now, &self.fates, &permits);
-        let Some(queued) = branch
-            .inbox
-            .front()
-            .filter(|queued| queued.repair_only.is_none())
-        else {
+        let Some(queued) = branch.inbox.front() else {
             return Ok(None);
         };
         let Some(frozen) = self.fates.get(&queued.sequence) else {
@@ -2315,7 +1592,6 @@ impl SourceFanout {
                         let packet = frozen.packet.as_view();
                         if !permits(next.ingress)
                             || !frozen.live(now)
-                            || next.repair_only.is_some()
                             || next.selection != queued.selection
                             || packet.header().timestamp != header.timestamp
                         {
@@ -2358,12 +1634,10 @@ impl SourceFanout {
             output_position: queued.output_position,
             ingress: queued.ingress,
             capture,
-            sender_ntp: frozen.sender_ntp,
         };
         let result = write(queued.sequence, packet, projected)?;
-        if capture.is_some()
-            && let Some(arrival) = frozen.live_arrival
-        {
+        if capture.is_some() {
+            let arrival = frozen.live_arrival;
             let residence = now.saturating_duration_since(queued.queued_at);
             let remaining = MAX_AGE.saturating_sub(now.saturating_duration_since(arrival));
             metrics::histogram!("fabric_rtp_branch_queue_residence_seconds")
@@ -2524,7 +1798,6 @@ impl Branch {
                     sequence,
                     output_position,
                     queued_at: Instant::now(),
-                    repair_only: None,
                     ingress,
                     selection: pulsebeam_core::dd::output::Mode::Whole,
                     entry: kind == Enqueue::Enter,
@@ -2662,16 +1935,9 @@ impl Branch {
     ) {
         while self.inbox.front().is_some_and(|queued| {
             !permits(queued.ingress)
-                || fates.get(&queued.sequence).is_none_or(|frozen| {
-                    if let Some(request) = queued.repair_only {
-                        self.repairs
-                            .as_ref()
-                            .and_then(|repairs| repairs.queued(now, queued.sequence))
-                            != Some(request)
-                    } else {
-                        !frozen.live(now)
-                    }
-                })
+                || fates
+                    .get(&queued.sequence)
+                    .is_none_or(|frozen| !frozen.live(now))
         }) {
             metrics::counter!("fabric_branch_dropped_packets", "reason" => "stale_or_revoked")
                 .increment(1);
@@ -2685,11 +1951,7 @@ impl Branch {
     }
 
     fn discard_front(&mut self) {
-        if let Some(queued) = self.inbox.pop()
-            && let Some(repairs) = &mut self.repairs
-        {
-            repairs.release(queued.sequence);
-        }
+        self.inbox.pop();
     }
 }
 

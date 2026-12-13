@@ -533,29 +533,6 @@ async fn create_native_lite(
     admission::create(state, request, admission::RtcBootstrapKind::Lite).await
 }
 
-#[utoipa::path(
-    post,
-    path = "/native/quic",
-    request_body(content = serde_json::Value, content_type = "application/json"),
-    responses(
-        (status = 201, description = "QUIC bootstrap created", body = serde_json::Value,
-            headers(("Location" = String, description = "Root-relative Native session URL"))),
-        (status = 202, description = "Creation pending", headers(("Retry-After" = u32))),
-        (status = 400, description = "Invalid bootstrap", body = Problem),
-        (status = 401, description = "Invalid bearer authorization", body = Problem),
-        (status = 409, description = "Conflicting attempt or incumbent", body = Problem),
-        (status = 503, description = "Service unavailable", body = Problem)
-    ),
-    security(("bearer_auth" = [])),
-    tag = "native"
-)]
-async fn create_native_quic(
-    state: State<AppState>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    admission::create_quic(state, request).await
-}
-
 fn native_message(
     authorization: &VerifiedAuthorization,
     offer: String,
@@ -1129,7 +1106,6 @@ fn build_openapi(base_path: &str) -> utoipa::openapi::OpenApi {
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        create_native_quic,
         create_native_webrtc,
         create_native_lite,
         patch_native,
@@ -1197,7 +1173,6 @@ pub fn router(controller: ControllerSender, cfg: ApiConfig, key_registry: KeyReg
     let api = Router::new()
         .route("/native/webrtc", post(create_native_webrtc))
         .route("/native/lite", post(create_native_lite))
-        .route("/native/quic", post(create_native_quic))
         .route(
             "/native/{connection_id}",
             axum::routing::delete(delete_native).patch(patch_native),
@@ -2381,7 +2356,6 @@ mod tests {
             paths,
             [
                 "/native/lite",
-                "/native/quic",
                 "/native/webrtc",
                 "/native/{connection_id}",
                 "/whep",

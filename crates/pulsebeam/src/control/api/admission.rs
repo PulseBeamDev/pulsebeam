@@ -16,8 +16,6 @@ use super::{
 };
 use crate::control::controller;
 
-const MAX_QUIC_BODY_BYTES: usize = 4_096;
-
 fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<VerifiedPrincipal, ApiError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -34,72 +32,6 @@ fn enqueue(state: &AppState, command: controller::AdmissionCommand) -> Result<()
             TrySendError::Full(_) => ApiError::RateLimited,
             TrySendError::Closed(_) => ApiError::ServiceUnavailable,
         })
-}
-
-pub(super) async fn create_quic(
-    State(state): State<AppState>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    let headers = request.headers().clone();
-    let principal = authenticate(&state, &headers)?;
-    ensure_json_content_type(&headers)?;
-    let key = creation::idempotency_key(&headers)?;
-    creation::require_identity(&headers)?;
-    let body = to_bytes(request.into_body(), MAX_QUIC_BODY_BYTES)
-        .await
-        .map_err(|_| ApiError::PayloadTooLarge)?;
-    let invalid = || ApiError::BadRequest("invalid Native QUIC bootstrap request".into());
-    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(invalid());
-    }
-    let request: pulsebeam_proto::native_quic::Create =
-        serde_json::from_slice(&body).map_err(|_| invalid())?;
-    if request.profile != pulsebeam_proto::native_quic::PROFILE
-        || request.successor_receipt.as_ref().is_some_and(|receipt| {
-            receipt.is_empty()
-                || receipt.len() > pulsebeam_proto::state::MAX_SUCCESSOR_RECEIPT_BYTES
-        })
-    {
-        return Err(invalid());
-    }
-    let room = request
-        .room
-        .as_deref()
-        .map(RoomId::new)
-        .transpose()
-        .map_err(|_| invalid())?;
-    let authorization = principal
-        .authorize_presence(room)
-        .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
-    let binding = match controller::ownership::RequestBinding::for_quic_http(
-        &body,
-        bearer_token(&headers)?,
-    ) {
-        Ok(binding) => binding,
-        Err(error) => {
-            return Ok(
-                ProblemResponse::from(controller::OwnedAdmissionError::from(error)).into_response(),
-            );
-        }
-    };
-    let (reply, received) = pulsebeam_runtime::sync::oneshot::channel();
-    enqueue(
-        &state,
-        controller::AdmissionCommand::bootstrap_quic(controller::quic_redeem::Create {
-            authorization,
-            key,
-            binding,
-            base_path: state.api_config.base_path.clone(),
-            request,
-            reply,
-        }),
-    )?;
-    let delivery = match received.await.map_err(|_| ApiError::ServiceUnavailable)? {
-        Ok(delivery) => delivery,
-        Err(problem) => return Ok(problem.into_response()),
-    };
-    creation::into_response(delivery)
-        .map_err(|_| ApiError::Unknown("invalid owned creation response".into()))
 }
 
 pub(super) enum RtcBootstrapKind {

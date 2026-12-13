@@ -1401,7 +1401,7 @@ async fn decode_picture_within(
 }
 
 #[test]
-fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
+fn local_reliable_topic_replacement_and_late_join() -> anyhow::Result<()> {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
@@ -1434,7 +1434,7 @@ fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
         .map_err(Into::into)
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
-        .map_err(|error| anyhow::anyhow!("two-shard Ordered simulation failed: {error:#}"))
+        .map_err(|error| anyhow::anyhow!("two-worker reliable topic failed: {error:#}"))
 }
 
 pub(super) fn install_provisioned_nodes(
@@ -1942,62 +1942,42 @@ async fn prove_payload(
         })??;
     }
     if mode == core_ffi::DataDelivery::Reliable && local {
-        prove_local_ordered_payload(
-            &origin,
-            &publication,
-            &feed,
-            (TRACK, PUBLISHER, &pub_id),
-            initial_payload,
-        )
-        .await?;
-        prove_local_ordered_expiry(
-            &origin,
-            &publication,
-            &feed,
-            (TRACK, PUBLISHER, &pub_id),
-            initial_payload,
-        )
-        .await?;
-        let replacement = prove_local_ordered_cutoff(
-            &origin,
-            &viewer,
-            &publication,
-            &feed,
-            (ROOM, TRACK, PUBLISHER, &pub_id),
-            initial_payload,
-        )
-        .await?;
+        let identity = (TRACK, PUBLISHER, pub_id.as_str());
+        publication.send(initial_payload.to_vec()).await?;
+        let first = await_reliable_record(&feed, identity, initial_payload).await?;
+        feed.close().await?;
+        let retired = initial_payload.iter().map(|byte| byte ^ 0x40).collect();
+        publication.send(retired).await?;
+        let replacement = subscribe_reliable(&viewer, ROOM, TRACK, PUBLISHER)?;
+        let updates = replacement.updates()?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(state) = updates.next().await? {
+                if state.execution == core_ffi::PublicationExecution::Installed {
+                    anyhow::ensure!(state.source_track_id.as_deref() == Some(pub_id.as_str()));
+                    return anyhow::Ok(());
+                }
+            }
+            anyhow::bail!("replacement closed before installation")
+        })
+        .await??;
+        let fresh = b"first complete record on the replacement";
+        publication.send(fresh.to_vec()).await?;
+        anyhow::ensure!(await_reliable_record(&replacement, identity, fresh).await? > first);
         let (late, _) = agent_for(
             viewer_ip,
             token("late-local-viewer", &["join", "subscribe"], 3600_u64)?.token,
         )?;
-        prove_local_ordered_late_join(
-            &origin,
-            &late,
-            &publication,
-            &replacement,
-            (ROOM, TRACK, PUBLISHER, &pub_id),
-            initial_payload,
-        )
-        .await?;
         let (denied, _) = agent_for(
             viewer_ip,
             token("denied-local-viewer", &["join"], 3600_u64)?.token,
         )?;
-        let refused = prove_reliable_subscription_denied(&denied, ROOM, TRACK, PUBLISHER).await?;
-        let events = origin.events();
-        prove_reliable_sdk_unit(
-            &events,
+        prove_reliable_subscription_boundary(
             &publication,
             &replacement,
-            (TRACK, PUBLISHER, &pub_id),
-            b"authorized delivery after a default-profile denial",
+            (&late, &denied),
+            (ROOM, TRACK, PUBLISHER, &pub_id),
         )
         .await?;
-        assert_denied_data_stays_uninstalled(&refused).await?;
-        events.close().await;
-        denied.close().await?;
-        late.close().await?;
         viewer.close().await?;
         origin.close().await?;
         return Ok(Value::Null);
@@ -2049,7 +2029,7 @@ async fn prove_payload(
         // Anchor the second probe position to a single packet, independent of arrival order.
         let live_before_anchor = sim_metrics::wan_live_data(live_sender, viewer_ip).0;
         publication.send(ANCHOR.to_vec()).await?;
-        await_ordered_wan_record(&feed, identity, ANCHOR).await?;
+        await_reliable_record(&feed, identity, ANCHOR).await?;
         let (live_after_anchor, anchor, _) = sim_metrics::wan_live_data(live_sender, viewer_ip);
         anyhow::ensure!(
             live_after_anchor == live_before_anchor + 1,
@@ -2083,8 +2063,8 @@ async fn prove_payload(
             })
             .await
             .context("later Ordered WAN record could not be sent")??;
-            let repaired = await_ordered_wan_record(&feed, identity, &probe).await?;
-            let later = await_ordered_wan_record(&feed, identity, LATER).await?;
+            let repaired = await_reliable_record(&feed, identity, &probe).await?;
+            let later = await_reliable_record(&feed, identity, LATER).await?;
             anyhow::ensure!(
                 later > repaired,
                 "Ordered WAN record sequence did not advance"
@@ -2331,7 +2311,7 @@ async fn prove_payload(
     )
 }
 
-async fn await_ordered_wan_record(
+async fn await_reliable_record(
     feed: &pulsebeam_agent_native::ffi::DataSubscription,
     (track, publisher, source): (&str, &str, &str),
     expected: &[u8],
@@ -2379,8 +2359,7 @@ async fn prove_reliable_subscription_boundary(
     let sent_at = tokio::time::Instant::now();
     let before_join = b"record delivered before late branch";
     publication.send(before_join.to_vec()).await?;
-    let old_unit =
-        await_ordered_wan_record(original, (track, publisher, source), before_join).await?;
+    let old_unit = await_reliable_record(original, (track, publisher, source), before_join).await?;
     let late_feed = subscribe_reliable(late, room, track, publisher)?;
     let updates = late_feed.updates()?;
     tokio::time::timeout_at(sent_at + Duration::from_millis(1500), async {
@@ -2401,10 +2380,13 @@ async fn prove_reliable_subscription_boundary(
     })??;
     let after_join = b"fresh record reaches late branch";
     publication.send(after_join.to_vec()).await?;
-    let new_unit =
-        await_ordered_wan_record(&late_feed, (track, publisher, source), after_join).await?;
+    let identity = (track, publisher, source);
+    let (new_unit, joined_unit) = tokio::try_join!(
+        await_reliable_record(original, identity, after_join),
+        await_reliable_record(&late_feed, identity, after_join),
+    )?;
     anyhow::ensure!(
-        new_unit > old_unit,
+        new_unit == joined_unit && new_unit > old_unit,
         "late branch did not advance past the prior Reliable unit"
     );
     assert_denied_data_stays_uninstalled(&refused).await?;
@@ -2473,505 +2455,6 @@ async fn assert_denied_data_stays_uninstalled(
         anyhow::bail!("denied subscription received a DATA event");
     }
     Ok(())
-}
-
-async fn prove_local_ordered_payload(
-    origin: &Agent,
-    publication: &pulsebeam_agent_native::ffi::DataPublication,
-    feed: &pulsebeam_agent_native::ffi::DataSubscription,
-    (track, publisher, source): (&str, &str, &str),
-    initial_payload: &[u8],
-) -> anyhow::Result<()> {
-    use core_ffi::{ReliableDelivery, ReliablePublishEvent};
-    use pulsebeam::sim_metrics::{
-        ShardDataFault, arm_shard_data_trace, routing_counter, take_shard_data_trace,
-    };
-
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while routing_counter("fabric_shard_data_ready") == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("Ordered receiver never became ready on the source shard"))?;
-
-    let events = origin.events();
-    let lost: Vec<_> = initial_payload.iter().map(|&byte| byte ^ 0x80).collect();
-    let fragment_count = pulsebeam_proto::data_record::fragment_count(initial_payload.len())
-        .map_err(|error| anyhow::anyhow!("fixture fragment count: {error:?}"))?;
-    for (fault, payload) in [
-        (ShardDataFault::None, initial_payload),
-        (ShardDataFault::FirstLiveOffer, lost.as_slice()),
-        (ShardDataFault::FirstReceipt, initial_payload),
-    ] {
-        arm_shard_data_trace(fault);
-        let (incarnation, unit) = prove_reliable_sdk_unit(
-            &events,
-            publication,
-            feed,
-            (track, publisher, source),
-            payload,
-        )
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "{error:#}; local mailbox trace: {:?}",
-                take_shard_data_trace()
-            )
-        })?;
-        let (branch, mut trace) = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let (observed_source, event) = next_reliable_sdk_event(&events, track).await?;
-                if let ReliablePublishEvent::Delivery {
-                    unit_seq,
-                    outcome,
-                    branch,
-                } = event
-                {
-                    anyhow::ensure!(observed_source == incarnation && unit_seq == unit);
-                    anyhow::ensure!(
-                        outcome == ReliableDelivery::Confirmed,
-                        "Ordered delivery: {outcome:?}"
-                    );
-                    let trace = take_shard_data_trace()
-                        .ok_or_else(|| anyhow::anyhow!("missing local mailbox trace"))?;
-                    return Ok((branch, trace));
-                }
-            }
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("Ordered publisher never confirmed unit {unit}"))??;
-        anyhow::ensure!(
-            trace.accepted_receipt == Some((incarnation, unit, branch)),
-            "publisher confirmed before the source accepted an exact receipt: {trace:?}"
-        );
-        if fault == ShardDataFault::FirstReceipt {
-            anyhow::ensure!(
-                trace.receipt_retried_within_deadline,
-                "expected the lost exact receipt to retry before the original deadline: {trace:?}"
-            );
-        }
-        trace.live.sort_unstable_by_key(|fragment| fragment.index);
-        anyhow::ensure!(
-            trace.live.len() == usize::from(fragment_count)
-                && trace
-                    .live
-                    .iter()
-                    .zip(0..fragment_count)
-                    .all(|(fragment, index)| {
-                        fragment.unit_seq == unit
-                            && fragment.index == index
-                            && fragment.count == fragment_count
-                    }),
-            "expected all live fragments across distinct shards, with no replay: {trace:?}"
-        );
-        if fault == ShardDataFault::FirstLiveOffer {
-            anyhow::ensure!(
-                trace
-                    .dropped
-                    .is_some_and(|dropped| trace.live.contains(&dropped))
-                    && trace.dropped.as_slice() == trace.repaired,
-                "expected only the dropped fragment as a targeted repair: {trace:?}"
-            );
-        } else {
-            anyhow::ensure!(
-                trace.dropped.is_none() && trace.repaired.is_empty(),
-                "clean delivery should not need repair: {trace:?}"
-            );
-        }
-    }
-
-    // Keep both streams open past the original reliability window to catch duplicate outcomes.
-    use pulsebeam_agent_core::DataEvent;
-    let quiet = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::select! {
-            extra = async {
-                loop {
-                    let extra = feed.next().await?;
-                    if matches!(extra, Some(DataEvent::Message { .. }) | None) {
-                        return anyhow::Ok(extra);
-                    }
-                }
-            } => anyhow::bail!("unexpected extra Ordered payload or stream closure: {:?}", extra?),
-            extra = next_reliable_sdk_event(&events, track) => {
-                anyhow::bail!("unexpected extra Ordered publisher event: {:?}", extra?);
-            }
-        }
-    })
-    .await;
-    if let Ok(result) = quiet {
-        return result;
-    }
-    events.close().await;
-    Ok(())
-}
-
-async fn prove_local_ordered_expiry(
-    origin: &Agent,
-    publication: &pulsebeam_agent_native::ffi::DataPublication,
-    feed: &pulsebeam_agent_native::ffi::DataSubscription,
-    (track, publisher, source): (&str, &str, &str),
-    payload: &[u8],
-) -> anyhow::Result<()> {
-    use core_ffi::{ReliableDelivery, ReliablePublishEvent};
-    use pulsebeam::sim_metrics::{
-        ShardDataFault, arm_shard_data_trace, shard_data_expired, take_shard_data_trace,
-    };
-
-    let events = origin.events();
-    arm_shard_data_trace(ShardDataFault::ReceiptExpiry);
-    let (incarnation, expired_unit) = prove_reliable_sdk_unit(
-        &events,
-        publication,
-        feed,
-        (track, publisher, source),
-        payload,
-    )
-    .await?;
-    let unknown = tokio::time::timeout(
-        Duration::from_secs(3),
-        next_reliable_sdk_event(&events, track),
-    )
-    .await??;
-    anyhow::ensure!(
-        matches!(unknown, (source, ReliablePublishEvent::Delivery {
-            unit_seq, outcome: ReliableDelivery::Unknown, ..
-        }) if source == incarnation && unit_seq == expired_unit)
-            && shard_data_expired(),
-        "expected Unknown after the original deadline with an exact receipt withheld: {unknown:?}"
-    );
-
-    let later: Vec<_> = payload.iter().map(|byte| byte ^ 0x20).collect();
-    let (later_incarnation, later_unit) = prove_reliable_sdk_unit(
-        &events,
-        publication,
-        feed,
-        (track, publisher, source),
-        &later,
-    )
-    .await?;
-    anyhow::ensure!(later_incarnation == incarnation && later_unit > expired_unit);
-    let confirmed = tokio::time::timeout(
-        Duration::from_secs(2),
-        next_reliable_sdk_event(&events, track),
-    )
-    .await??;
-    let trace =
-        take_shard_data_trace().ok_or_else(|| anyhow::anyhow!("missing receipt expiry trace"))?;
-    anyhow::ensure!(
-        matches!(confirmed, (source, ReliablePublishEvent::Delivery {
-            unit_seq, branch, outcome: ReliableDelivery::Confirmed,
-        }) if (source, unit_seq) == (incarnation, later_unit)
-            && trace.accepted_receipt == Some((source, unit_seq, branch))),
-        "expected only the later unit to confirm: {confirmed:?}; {trace:?}"
-    );
-    anyhow::ensure!(
-        trace.late_receipt_rejected && trace.expired_unit_reclaimed,
-        "missing late receipt rejection or expired source state reclamation: {trace:?}"
-    );
-    if let Ok(extra) = tokio::time::timeout(
-        Duration::from_millis(250),
-        next_reliable_sdk_event(&events, track),
-    )
-    .await
-    {
-        anyhow::bail!(
-            "unexpected publisher outcome after late receipt: {:?}",
-            extra?
-        );
-    }
-    events.close().await;
-    Ok(())
-}
-
-async fn prove_local_ordered_cutoff(
-    origin: &Agent,
-    viewer: &Agent,
-    publication: &pulsebeam_agent_native::ffi::DataPublication,
-    old_feed: &pulsebeam_agent_native::ffi::DataSubscription,
-    (room, track, publisher, source): (&str, &str, &str, &str),
-    payload: &[u8],
-) -> anyhow::Result<Arc<pulsebeam_agent_native::ffi::DataSubscription>> {
-    use pulsebeam::sim_metrics::{
-        ShardDataFault, arm_shard_data_trace, release_shard_data_cutoff, routing_counter,
-        shard_data_cutoff_held, take_shard_data_trace,
-    };
-    use pulsebeam_agent_core::DataEvent;
-
-    let events = origin.events();
-    let ready = routing_counter("fabric_shard_data_ready");
-    arm_shard_data_trace(ShardDataFault::BindingCutoff);
-    publication.send(payload.to_vec()).await?;
-    let (incarnation, retired_unit) = await_ordered_admission(&events, track).await?;
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !shard_data_cutoff_held() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!("did not capture a real stale notice and repair for {retired_unit}")
-    })?;
-
-    old_feed.close().await?;
-    let replacement = viewer
-        .room(room.into())?
-        .participant(publisher.into())?
-        .data(track.into())?
-        .subscribe()?;
-    let updates = replacement.updates()?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(state) = updates.next().await? {
-            if state.execution == core_ffi::PublicationExecution::Installed {
-                return anyhow::Ok(());
-            }
-        }
-        anyhow::bail!("replacement Ordered binding closed before installation")
-    })
-    .await??;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while routing_counter("fabric_shard_data_ready") <= ready {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("replacement Ordered binding never became ready at the source"))?;
-
-    release_shard_data_cutoff();
-    let fresh: Vec<_> = payload.iter().map(|byte| byte ^ 0x40).collect();
-    let (fresh_incarnation, fresh_unit) = prove_reliable_sdk_unit(
-        &events,
-        publication,
-        &replacement,
-        (track, publisher, source),
-        &fresh,
-    )
-    .await?;
-    anyhow::ensure!(fresh_incarnation == incarnation && fresh_unit > retired_unit);
-
-    let quiet: Result<anyhow::Result<()>, _> =
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let update = replacement.next().await?;
-                if matches!(update, Some(DataEvent::Message { .. }) | None) {
-                    anyhow::bail!("unexpected Ordered update after fresh delivery: {update:?}");
-                }
-            }
-        })
-        .await;
-    if let Ok(result) = quiet {
-        result?;
-    }
-    let trace =
-        take_shard_data_trace().ok_or_else(|| anyhow::anyhow!("missing binding cutoff trace"))?;
-    anyhow::ensure!(
-        trace.replayed_before_cutoff_deadline && trace.stale_writes == 0,
-        "expected stale mailbox work replayed before expiry against a different receiver, with no old writes: {trace:?}"
-    );
-    events.close().await;
-    Ok(replacement)
-}
-
-async fn await_ordered_admission(
-    events: &pulsebeam_agent_native::ffi::EventStream,
-    track: &str,
-) -> anyhow::Result<(u64, u64)> {
-    use core_ffi::ReliablePublishEvent;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let (incarnation, event) = next_reliable_sdk_event(events, track).await?;
-            match event {
-                ReliablePublishEvent::SourceAdmitted { unit_seq } => {
-                    return Ok((incarnation, unit_seq));
-                }
-                ReliablePublishEvent::LocallyAdmitted { .. } => {}
-                event => {
-                    anyhow::bail!("expected source admission before changing the cohort: {event:?}")
-                }
-            }
-        }
-    })
-    .await?
-}
-
-async fn prove_local_ordered_late_join(
-    origin: &Agent,
-    late: &Agent,
-    publication: &pulsebeam_agent_native::ffi::DataPublication,
-    original: &pulsebeam_agent_native::ffi::DataSubscription,
-    (room, track, publisher, source): (&str, &str, &str, &str),
-    payload: &[u8],
-) -> anyhow::Result<()> {
-    use pulsebeam::sim_metrics::{
-        ShardDataFault, arm_shard_data_trace, release_shard_data_cutoff, routing_counter,
-        shard_data_cutoff_held, take_shard_data_trace,
-    };
-
-    let events = origin.events();
-    let ready = routing_counter("fabric_shard_data_ready");
-    arm_shard_data_trace(ShardDataFault::LateJoin);
-    publication.send(payload.to_vec()).await?;
-    let (_, old_unit) = await_ordered_admission(&events, track).await?;
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !shard_data_cutoff_held() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("no pending mailbox repair for unit {old_unit}"))?;
-
-    let joined = late
-        .room(room.into())?
-        .participant(publisher.into())?
-        .data(track.into())?
-        .subscribe()?;
-    late.join(room.into())?;
-    wait_connected_when(late, None, |_| true).await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while routing_counter("fabric_shard_data_ready") <= ready {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("late Ordered receiver never became ready at the source"))?;
-
-    release_shard_data_cutoff();
-    let fresh: Vec<_> = payload.iter().map(|byte| byte ^ 0x10).collect();
-    publication.send(fresh.clone()).await?;
-    let ([(older, old_payload), (newer, new_payload)], (late_unit, late_payload)) =
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::try_join!(
-                async {
-                    let a = next_ordered_payload(original, (publisher, source)).await?;
-                    let b = next_ordered_payload(original, (publisher, source)).await?;
-                    Ok(if a.0 < b.0 { [a, b] } else { [b, a] })
-                },
-                next_ordered_payload(&joined, (publisher, source)),
-            )
-        })
-        .await??;
-    anyhow::ensure!(older == old_unit && old_payload == payload);
-    anyhow::ensure!(newer > old_unit && newer == late_unit);
-    anyhow::ensure!(new_payload == fresh && late_payload == fresh);
-    let quiet = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::select! {
-            extra = next_ordered_payload(original, (publisher, source)) => extra,
-            extra = next_ordered_payload(&joined, (publisher, source)) => extra,
-        }
-    })
-    .await;
-    if let Ok(extra) = quiet {
-        anyhow::bail!("subscriber saw an extra Ordered update: {extra:?}");
-    }
-    let trace =
-        take_shard_data_trace().ok_or_else(|| anyhow::anyhow!("missing late join trace"))?;
-    anyhow::ensure!(
-        trace.replayed_before_cutoff_deadline && trace.stale_writes == 0,
-        "expected the same shard route with one additional ready receiver, and no old fragment writes to it: {trace:?}"
-    );
-    events.close().await;
-    late.close().await?;
-    Ok(())
-}
-
-async fn next_ordered_payload(
-    feed: &pulsebeam_agent_native::ffi::DataSubscription,
-    (publisher, source): (&str, &str),
-) -> anyhow::Result<(u64, Vec<u8>)> {
-    use pulsebeam_agent_core::DataEvent;
-    loop {
-        match feed.next().await? {
-            Some(DataEvent::Message {
-                participant_id,
-                publication_id,
-                sequence,
-                data,
-                ..
-            }) => {
-                anyhow::ensure!(participant_id == publisher && publication_id == source);
-                return Ok((sequence, data));
-            }
-            None => anyhow::bail!("Ordered subscriber closed before delivery"),
-            _ => {}
-        }
-    }
-}
-
-async fn prove_reliable_sdk_unit(
-    events: &pulsebeam_agent_native::ffi::EventStream,
-    publication: &pulsebeam_agent_native::ffi::DataPublication,
-    feed: &pulsebeam_agent_native::ffi::DataSubscription,
-    (track, publisher, source): (&str, &str, &str),
-    expected: &[u8],
-) -> anyhow::Result<(u64, u64)> {
-    use core_ffi::ReliablePublishEvent;
-    use pulsebeam_agent_core::DataEvent;
-
-    let mut assembled = None;
-    let mut source_admitted = None;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        publication.send(expected.to_vec()).await?;
-        let receive = async {
-            let Some(DataEvent::Message { participant_id, publication_id, sequence, data, .. }) = feed.next().await? else {
-                anyhow::bail!("Reliable DATA did not reach complete assembly");
-            };
-            anyhow::ensure!(participant_id == publisher && publication_id == source);
-            anyhow::ensure!(data == expected, "Reliable DATA changed the application payload");
-            assembled = Some(sequence);
-            Ok(sequence)
-        };
-        let admit = async {
-            loop {
-                match next_reliable_sdk_event(events, track).await? {
-                    (source, ReliablePublishEvent::SourceAdmitted { unit_seq }) => {
-                        source_admitted = Some(unit_seq);
-                        return anyhow::Ok((source, unit_seq));
-                    }
-                    (_, ReliablePublishEvent::AdmissionUnknown { unit_seq }) => anyhow::bail!(
-                        "source admission unknown for Reliable DATA unit {unit_seq}"
-                    ),
-                    _ => {}
-                }
-            }
-        };
-        let (received, (source, admitted)) = tokio::try_join!(receive, admit)?;
-        anyhow::ensure!(received == admitted, "sender admitted a different unit: {admitted} != {received}");
-        Ok((source, received))
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "Reliable unit stalled: source_admitted={source_admitted:?}, assembled={assembled:?}; publisher={:?}; subscriber={:?}",
-            publication.state(), feed.state(),
-        )
-    })?
-}
-
-async fn next_reliable_sdk_event(
-    events: &pulsebeam_agent_native::ffi::EventStream,
-    track: &str,
-) -> anyhow::Result<(u64, core_ffi::ReliablePublishEvent)> {
-    use pulsebeam_agent_native::ffi::{EventUpdate, NativeEvent};
-    loop {
-        match events.next().await {
-            EventUpdate::Event {
-                event:
-                    NativeEvent::Core {
-                        notification:
-                            core_ffi::Notification::ReliableData {
-                                track_id,
-                                source,
-                                event,
-                                ..
-                            },
-                    },
-            } if track_id == track => return Ok((source, event)),
-            EventUpdate::Lagged { .. } | EventUpdate::Closed => {
-                anyhow::bail!("publisher outcome stream unavailable")
-            }
-            _ => {}
-        }
-    }
 }
 
 async fn prove_wan_opus_repair(

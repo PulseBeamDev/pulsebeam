@@ -25,7 +25,7 @@ use crate::{
     route::fabric::{
         LiveNetworkChild,
         local::{MAX_BRANCHES, OwnedPacket},
-        network_repair::{MediaRepairChild, RepairChild},
+        network_repair::MediaRepairChild,
     },
     shard::worker::ShardFrame,
 };
@@ -353,32 +353,6 @@ impl WanHost {
             destinations,
             repair: None,
         })
-    }
-
-    fn stage_repair_receive(
-        &mut self,
-        now: Instant,
-        parent: LiveNetworkChild,
-        child: RepairChild,
-        tx: LinkTx<ShardFrame>,
-    ) -> Result<RepairReceive, Error> {
-        let window = child.window.ok_or(Error::Binding)?;
-        if !child.matches_parent(parent)
-            || window.profile() != pulsebeam_core::fabric::Profile::Data
-        {
-            return Err(Error::Binding);
-        }
-        self.stage_exact_repair_receive(
-            now,
-            RepairReceiveSpec {
-                parent,
-                ingress: child.route.ingress,
-                window,
-                position: child.demand.sequence,
-                expires: child.demand.expires,
-            },
-            tx,
-        )
     }
 
     fn stage_media_repair_receive(

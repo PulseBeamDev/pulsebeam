@@ -53,7 +53,7 @@ if __name__ == "__main__":
         source_path=OWNERSHIP + "ticket_ledger/retirement.rs",
         function="replacement_retirement_refines_step",
         exec_checks=(
-            "lookup", "remove", "insert", "count", "Work::pending", "Work::waiters",
+            "lookup", "remove", "insert", "count", "Work::pending",
             "Record::new", "Record::pins", "Record::fresh_slots", "Record::work", "Record::works",
             "Record::apply", "Record::retain_fresh", "Record::update_work", "Record::insert_work", "Ledger::new", "Ledger::fresh",
             "Ledger::in_flight", "Ledger::records", "Ledger::record", "Ledger::apply", "Ledger::replace",

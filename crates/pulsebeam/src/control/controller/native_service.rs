@@ -537,12 +537,6 @@ impl ControllerActor {
         {
             return Some(lease);
         }
-        if let Some(lease) = self
-            .ownership
-            .pending_bootstrap_lease(connection, pulsebeam_runtime::time::Instant::now())
-        {
-            return Some(lease);
-        }
         self.materializations.iter().find_map(|work| {
             let pending = &work.pending;
             let lease = pending.authorization.as_ref()?;

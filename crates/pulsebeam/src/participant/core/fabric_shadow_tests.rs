@@ -3042,7 +3042,6 @@ fn prove_filtered_dd_switch(
                             marker: false,
                             ingress: None,
                             capture: None,
-                            sender_ntp: None,
                         }
                     ),
                     now,
@@ -3286,130 +3285,6 @@ fn prove_filtered_dd_switch(
             "participant's real protected RTP peak: {}",
             udp.peak
         );
-    }
-}
-
-#[test]
-fn native_video_reaches_a_protected_rtc_receiver_on_one_timeline() {
-    use crate::{
-        route::fabric::local::Emission,
-        rtp::{
-            fabric_egress::{
-                CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
-            },
-            fabric_ingress::QuicRtpIngress,
-        },
-        shard::core::FabricRtpFixture,
-    };
-    use pulsebeam_agent_quic::data_bindings::FabricOffer;
-    use pulsebeam_core::fabric::{FabricPacket, Header, MAJOR, Profile, packet::MAX_PACKET_BYTES};
-    use pulsebeam_proto::state::{self as wire, validation::QuicRtpBinding};
-    use str0m::media::{Direction, MediaKind};
-
-    let capabilities = crate::control::rtp::quic_capabilities(true);
-    let profiles = [Profile::H264, Profile::Vp8, Profile::Vp9, Profile::Av1];
-    assert_eq!(capabilities.codecs.len(), profiles.len() + 1);
-    for (candidate, profile) in capabilities.codecs.into_iter().skip(1).zip(profiles) {
-        let ((mut peer, receiver, mid, _, receiver_pt, _), _) = endpoint_pair_at(
-            MediaKind::Video,
-            Direction::RecvOnly,
-            true,
-            None,
-            false,
-            (profile != Profile::H264).then_some(profile),
-            [
-                "127.0.0.1:6000".parse().unwrap(),
-                "127.0.0.1:5000".parse().unwrap(),
-            ],
-        );
-        let parameters = wire::QuicRtpParameters {
-            binding_id: 7,
-            incarnation: 9,
-            primary_ssrc: 39,
-            codec: Some(wire::RtpCodecParameters {
-                payload_type: Some(125),
-                format: candidate.format,
-                ..Default::default()
-            }),
-            video_dd: Some(wire::QuicVideoDd::Absent as i32),
-        };
-        let binding = QuicRtpBinding::compile(&parameters, wire::TrackKind::Video).unwrap();
-        let offer = FabricOffer::CURRENT;
-        let tx = offer
-            .bind_rtp_publisher(offer, profile, Some(false))
-            .unwrap()
-            .agreement;
-        let emission =
-            Emission::from_wire_profile(profile as u8, tx.extension_mask(), MAJOR, tx.revision())
-                .unwrap();
-        let mut shard = FabricRtpFixture::with_quic_publisher(
-            receiver,
-            binding,
-            emission,
-            peer.clock.monotonic,
-        );
-        peer.connect(shard.receiver());
-        let form = match peer.output_form.unwrap() {
-            pulsebeam_rtc::RtpExtensionForm::OneByte => ExtensionForm::OneByte,
-            pulsebeam_rtc::RtpExtensionForm::TwoByte => ExtensionForm::TwoByte,
-            pulsebeam_rtc::RtpExtensionForm::Mixed => ExtensionForm::Mixed,
-        };
-        let leg = SenderLeg::new(
-            OutputLeg {
-                mid,
-                primary: None,
-                max_wire_bytes: 1200,
-            },
-            EndpointHints::new(profile, form, &[]).unwrap(),
-            timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
-        );
-        assert!(shard.bind_output(
-            leg,
-            SourceMetadata {
-                vad: Vad::On,
-                capture: CaptureClock::Unmapped,
-                same_topology: true,
-            }
-        ));
-        let ingress = QuicRtpIngress::new(binding).unwrap();
-        let mut output_ssrc = None;
-        for (index, timestamp) in [9000, 9900].into_iter().enumerate() {
-            let payload = [0x24, u8::try_from(index).unwrap()];
-            let packet = FabricPacket::new(
-                Header {
-                    profile,
-                    marker: true,
-                    sequence: 100 + u32::try_from(index).unwrap(),
-                    timestamp,
-                },
-                &[],
-                payload,
-            )
-            .unwrap();
-            let mut bytes = [0; MAX_PACKET_BYTES];
-            let len = tx.write(&packet, &mut bytes).unwrap();
-            let packet = tx.decode(&bytes[..len]).unwrap();
-            shard.ingest_quic(ingress, &packet, peer.clock.monotonic);
-            for _ in 0..200 {
-                peer.step_receiver(&mut shard);
-                if peer.received.len() > index {
-                    break;
-                }
-            }
-            let packet = &peer.received[index];
-            assert_eq!(packet.payload.as_ref(), payload);
-            assert!(packet.header.marker);
-            assert_eq!(*packet.header.payload_type, receiver_pt);
-            assert_eq!(
-                packet.header.ssrc,
-                *output_ssrc.get_or_insert(packet.header.ssrc)
-            );
-            assert_eq!(
-                packet.header.sequence_number,
-                500 + u16::try_from(index).unwrap()
-            );
-            assert_eq!(packet.header.timestamp, 1500 + timestamp - 9000);
-        }
     }
 }
 
@@ -4565,26 +4440,7 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         pulsebeam_clock::time::GlobalInstant::from_nanos(canonical_ns),
     ));
     assert!(shard.bind_output(leg, source));
-    use pulsebeam_agent_quic::data_bindings::FabricOffer;
-    use pulsebeam_core::fabric::{MAJOR, packet::MAX_PACKET_BYTES};
-    let offer = FabricOffer::CURRENT;
-    let receiver_dd = profile
-        .is_video()
-        .then_some(pulsebeam_proto::state::QuicVideoDd::Accept);
-    let agreement = offer
-        .bind_rtp_receiver(offer, profile, receiver_dd)
-        .unwrap()
-        .agreement;
-    let emission = crate::route::fabric::local::Emission::from_wire_profile(
-        profile as u8,
-        agreement.extension_mask(),
-        MAJOR,
-        agreement.revision(),
-    )
-    .unwrap();
-    let native_receiver = shard.add_quic_receiver(emission, 8);
     let mut remote = shard.bind_publisher_mailbox(publisher.clock.monotonic);
-    let remote_receiver = remote.subscribe(emission);
     let mut first_timestamp = None;
     // Use exact nanosecond intervals at both source clock rates.
     let step = if profile == Profile::Opus { 300 } else { 315 };
@@ -4630,30 +4486,6 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         let expected_payload = payload(sequence);
         assert_eq!(offer.packet.payload(), expected_payload);
         let now = publisher.clock.monotonic;
-        let mut wire = [0; MAX_PACKET_BYTES];
-        let len = shard
-            .read_quic_receiver(native_receiver, now, agreement, &mut wire)
-            .unwrap();
-        let native = agreement.decode(&wire[..len]).unwrap();
-        assert_eq!(native.header().profile, profile);
-        assert_eq!(native.header().marker, marker);
-        assert_eq!(native.header().timestamp, expected_canonical);
-        assert_eq!(native.payload(), expected_payload);
-        remote.deliver(frame, now);
-        let len = remote
-            .read_quic_receiver(remote_receiver, now, agreement, &mut wire)
-            .unwrap();
-        let imported = agreement.decode(&wire[..len]).unwrap();
-        assert_eq!(imported.header().timestamp, expected_canonical);
-        assert_eq!(imported.payload(), expected_payload);
-        assert_eq!(
-            shard.read_quic_receiver(native_receiver, now, agreement, &mut wire),
-            None
-        );
-        assert_eq!(
-            remote.read_quic_receiver(remote_receiver, now, agreement, &mut wire),
-            None
-        );
         pair.clock.monotonic = now;
         for _ in 0..200 {
             pair.step_receiver(&mut shard);
@@ -4681,50 +4513,20 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         shard
             .offer_report(now, now, 103, packet(103, origin.wrapping_add(900), false))
             .enqueued,
-        3
+        2
     );
     pair.stage_receiver_handoff(&mut shard);
-    // Adding another interest in the same publication must preserve packet 103
-    // for the existing subscriber without delivering it to the new subscriber.
-    shard.repeat_quic_interest(native_receiver);
-    let newcomer = shard.add_quic_receiver(emission, 9);
     let next = packet(104, origin.wrapping_add(199_000), false);
-    assert_eq!(shard.offer_report(now, now, 104, next).enqueued, 4);
+    assert_eq!(shard.offer_report(now, now, 104, next).enqueued, 2);
     assert!(shard.receiver_datagrams_queued());
-    let mut wire = [0; MAX_PACKET_BYTES];
     for sequence in [103, 104] {
-        let len = shard
-            .read_quic_receiver(native_receiver, now, agreement, &mut wire)
-            .unwrap();
-        let received = agreement.decode(&wire[..len]).unwrap();
-        assert_eq!(received.header().sequence, sequence);
-        let expected_payload = payload(sequence);
-        assert_eq!(received.payload(), expected_payload);
-        let frame = remote.take_frame().unwrap();
-        remote.deliver(frame, now);
-        let len = remote
-            .read_quic_receiver(remote_receiver, now, agreement, &mut wire)
-            .unwrap();
-        let received = agreement.decode(&wire[..len]).unwrap();
-        assert_eq!(received.header().sequence, sequence);
-        assert_eq!(received.payload(), expected_payload);
+        let crate::shard::worker::ShardFrame::Fabric(offer) = remote.take_frame().unwrap().packet
+        else {
+            panic!("expected published packet")
+        };
+        assert_eq!(offer.sequence, u64::from(sequence));
+        assert_eq!(offer.packet.payload(), payload(sequence));
     }
-    let len = shard
-        .read_quic_receiver(newcomer, now, agreement, &mut wire)
-        .unwrap();
-    let received = agreement.decode(&wire[..len]).unwrap();
-    assert_eq!(received.header().sequence, 104);
-    assert_eq!(received.payload(), payload(104));
-    for receiver in [native_receiver, newcomer] {
-        assert_eq!(
-            shard.read_quic_receiver(receiver, now, agreement, &mut wire),
-            None
-        );
-    }
-    assert_eq!(
-        remote.read_quic_receiver(remote_receiver, now, agreement, &mut wire),
-        None
-    );
     assert!(remote.take_frame().is_none());
     let mut writer_blocked = false;
     shard.submit_receiver(|offered| {
@@ -4737,8 +4539,6 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         "the RTC datagram must reach the held writer"
     );
     let mut leg = shard.receiver().media_egress.remove(&mid).unwrap().leg;
-    shard.keep_only_rtc_receiver(native_receiver);
-    shard.keep_only_rtc_receiver(newcomer);
     drop(remote);
     assert_eq!(
         shard.receiver().transport.fabric_primary_progress(mid),

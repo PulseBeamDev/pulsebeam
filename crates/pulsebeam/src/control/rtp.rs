@@ -48,31 +48,6 @@ pub(crate) fn fabric_profile(
     }
 }
 
-pub(crate) fn quic_capabilities(directional_video_dd: bool) -> wire::RtpCapabilities {
-    let media = if directional_video_dd {
-        &[
-            "audio/opus",
-            "video/h264",
-            "video/vp8",
-            "video/vp9",
-            "video/av1",
-        ][..]
-    } else {
-        &["audio/opus"][..]
-    };
-    wire::RtpCapabilities {
-        codecs: media
-            .iter()
-            .filter_map(|mime| wire::CodecFormat::stock(mime))
-            .map(|format| wire::RtpCodecCapability {
-                format: Some(format),
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    }
-}
-
 pub(crate) fn capabilities() -> wire::RtpCapabilities {
     use wire::RtpScalabilityMode::{L1t1, L1t3};
     let feedback = wire::RtcpFeedback::TransportCc.as_str();
@@ -447,40 +422,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quic_raw_video_requires_directional_dd_capability() {
-        let audio_only = quic_capabilities(false);
-        let current = quic_capabilities(true);
-        assert_eq!(validation::validate_capabilities(&audio_only), Ok(()));
-        assert_eq!(validation::validate_capabilities(&current), Ok(()));
-        assert_eq!(audio_only.codecs, current.codecs[..1]);
-        for (candidate, mime) in
-            current.codecs[1..]
-                .iter()
-                .zip(["video/h264", "video/vp8", "video/vp9", "video/av1"])
-        {
-            assert!(candidate.scalability_modes.is_empty());
-            let format = candidate.format.as_ref().unwrap();
-            assert_eq!(format.mime_type, mime);
-            let parameters = wire::QuicRtpParameters {
-                binding_id: 8,
-                incarnation: 9,
-                primary_ssrc: 37,
-                codec: Some(wire::RtpCodecParameters {
-                    payload_type: Some(125),
-                    format: Some(format.clone()),
-                    ..Default::default()
-                }),
-                video_dd: Some(wire::QuicVideoDd::Absent as i32),
-            };
-            let binding =
-                validation::QuicRtpBinding::compile(&parameters, wire::TrackKind::Video).unwrap();
-            assert_eq!(binding.payload_type(), 125);
-            assert_eq!(binding.ssrc().get(), 37);
-        }
-        assert_eq!(current.codecs.len(), 5);
-    }
-
-    #[test]
     fn publication_mode_requires_the_selected_format_and_advertised_intersection() {
         let mut capabilities = capabilities();
         let mut rtp = wire::RtpParameters {
@@ -521,7 +462,16 @@ mod tests {
 
     #[test]
     fn native_publication_rejects_deferred_modes_without_redefining_negotiation() {
-        let mut capabilities = quic_capabilities(true);
+        let mut capabilities = wire::RtpCapabilities {
+            codecs: ["video/av1", "video/vp9"]
+                .into_iter()
+                .map(|mime| wire::RtpCodecCapability {
+                    format: wire::CodecFormat::stock(mime),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
         let mid = wire::RtpHeaderExtensionType::RtpHeaderExtensionMid.as_str();
         capabilities.header_extensions.push(mid.into());
         capabilities

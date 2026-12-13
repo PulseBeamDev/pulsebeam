@@ -1,33 +1,19 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::num::NonZeroU64;
 use std::ops::{Deref, DerefMut};
 
-use pulsebeam_proto::data_control::{
-    publisher_observation::Record as PublisherRecord,
-    subscriber_observation::Record as SubscriberRecord,
-};
 use pulsebeam_runtime::{net::RecvPacketBatch, rt::EndpointSchedule};
 use slotmap::SlotMap;
 
 use crate::{
     entity::{ConnectionId, EndpointKey},
     id::ShardId,
-    participant::{Connection, ConnectionConfig, data_fabric::SubscriberLease},
+    participant::{Connection, ConnectionConfig},
     route::NodeTransportAddress,
-    shard::{
-        demux::Demuxer,
-        router::{FabricLocalBranch, FabricSourceHandle, ReceiverInstallation, SubscriberBindings},
-    },
+    shard::demux::Demuxer,
 };
 
 pub(crate) use crate::keys::ParticipantHandle;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(super) enum Endpoint {
-    Rtc(ParticipantHandle),
-    Quic(u64),
-}
 
 pub(crate) struct ParticipantMeta {
     connection: Connection,
@@ -130,45 +116,14 @@ impl ParticipantIndex {
     }
 }
 
-enum ShardOwner {
-    Rtc(Box<ParticipantMeta>),
-    Quic(QuicOwner),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct QuicGrant {
-    pub(crate) revision: u64,
-    pub(crate) expiry: pulsebeam_core::auth::AuthorizationExpiry,
-}
-
-struct QuicOwner {
-    connection: ConnectionId,
-    ingress: NodeTransportAddress,
-    association: NonZeroU64,
-    grant: QuicGrant,
-    data_receivers: BTreeMap<u64, SubscriberLease>,
-    data_control: VecDeque<(pulsebeam_rtc::MediaScope, SubscriberLease, SubscriberRecord)>,
-    publisher_control: VecDeque<(FabricSourceHandle, PublisherRecord)>,
-    publisher_refresh: VecDeque<(FabricSourceHandle, u32, pulsebeam_runtime::time::Instant)>,
-}
-
-impl ShardOwner {
-    fn ingress(&self) -> NodeTransportAddress {
-        match self {
-            Self::Rtc(meta) => meta.ingress,
-            Self::Quic(owner) => owner.ingress,
-        }
-    }
-}
-
 pub(crate) struct ParticipantRegistry {
     shard_id: ShardId,
     max_gso_segments: usize,
     /// Boxing keeps `SlotMap` growth from copying full participants on the
     /// shard's real-time media thread.
-    participants: SlotMap<ParticipantHandle, Box<ShardOwner>>,
+    participants: SlotMap<ParticipantHandle, Box<ParticipantMeta>>,
     index: ParticipantIndex,
-    pub(super) schedule: EndpointSchedule<Endpoint>,
+    pub(super) schedule: EndpointSchedule<ParticipantHandle>,
     demuxer: Demuxer,
 }
 
@@ -203,327 +158,24 @@ impl ParticipantRegistry {
                 .is_none()
         );
         let connection = Connection::new(cfg, self.shard_id, self.max_gso_segments);
-        let handle =
-            self.participants
-                .insert(Box::new(ShardOwner::Rtc(Box::new(ParticipantMeta {
-                    connection,
-                    ingress,
-                }))));
+        let handle = self.participants.insert(Box::new(ParticipantMeta {
+            connection,
+            ingress,
+        }));
         self.index.install(connection_id, endpoint, ingress, handle);
         tracing::info!(%connection_id, "participant added to shard");
         handle
     }
 
-    pub(super) fn insert_quic(
-        &mut self,
-        connection: ConnectionId,
-        ingress: NodeTransportAddress,
-        association: NonZeroU64,
-        grant: QuicGrant,
-    ) -> bool {
-        if grant.revision == 0
-            || ingress.shard() != self.shard_id
-            || self.resolve_connection(connection).is_some()
-            || self
-                .index
-                .transports
-                .get(ingress.route.index())
-                .is_some_and(Option::is_some)
-        {
-            return false;
-        }
-        let handle = self
-            .participants
-            .insert(Box::new(ShardOwner::Quic(QuicOwner {
-                connection,
-                ingress,
-                association,
-                grant,
-                data_receivers: BTreeMap::new(),
-                data_control: VecDeque::new(),
-                publisher_control: VecDeque::new(),
-                publisher_refresh: VecDeque::new(),
-            })));
-        self.index.install(connection, None, ingress, handle);
-        true
-    }
-
-    pub(super) fn connection_id(&self, handle: ParticipantHandle) -> Option<ConnectionId> {
-        match self.participants.get(handle)?.as_ref() {
-            ShardOwner::Rtc(owner) => Some(owner.connection_id),
-            ShardOwner::Quic(owner) => Some(owner.connection),
-        }
-    }
-
-    pub(super) fn is_quic_owner(&self, handle: ParticipantHandle) -> bool {
-        matches!(
-            self.participants.get(handle).map(Box::as_ref),
-            Some(ShardOwner::Quic(_))
-        )
-    }
-
-    pub(super) fn wake_quic(&mut self, handle: ParticipantHandle) -> bool {
-        let Some(ShardOwner::Quic(owner)) = self.participants.get(handle).map(Box::as_ref) else {
-            return false;
-        };
-        self.schedule.wake(Endpoint::Quic(owner.association.get()));
-        true
-    }
-
     pub(super) fn wake_rtc(&mut self, handle: ParticipantHandle) {
-        self.schedule.wake(Endpoint::Rtc(handle));
-    }
-
-    pub(super) fn bind_quic_data_receiver(
-        &mut self,
-        handle: ParticipantHandle,
-        lease: SubscriberLease,
-    ) -> bool {
-        let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
-        else {
-            return false;
-        };
-        match owner.data_receivers.entry(lease.owned) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(lease);
-                true
-            }
-            std::collections::btree_map::Entry::Occupied(_) => false,
-        }
-    }
-
-    pub(super) fn unbind_quic_data_receiver(&mut self, handle: ParticipantHandle, owned: u64) {
-        if let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut) {
-            owner.data_receivers.remove(&owned);
-            owner
-                .data_control
-                .retain(|(_, lease, _)| lease.owned != owned);
-        }
-    }
-
-    pub(super) fn enqueue_quic_subscriber_control(
-        &mut self,
-        handle: ParticipantHandle,
-        scope: pulsebeam_rtc::MediaScope,
-        lease: SubscriberLease,
-        record: SubscriberRecord,
-    ) -> bool {
-        const MAX_PENDING: usize = 64;
-        let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
-        else {
-            return false;
-        };
-        if owner.data_control.len() >= MAX_PENDING
-            || owner.data_receivers.get(&lease.owned) != Some(&lease)
-        {
-            return false;
-        }
-        owner.data_control.push_back((scope, lease, record));
-        self.wake_quic(handle)
-    }
-
-    pub(super) fn pop_quic_subscriber_control(
-        &mut self,
-        handle: ParticipantHandle,
-    ) -> Option<(pulsebeam_rtc::MediaScope, SubscriberLease, SubscriberRecord)> {
-        let ShardOwner::Quic(owner) = self.participants.get_mut(handle)?.as_mut() else {
-            return None;
-        };
-        owner.data_control.pop_front()
-    }
-
-    pub(super) fn enqueue_quic_publisher_control(
-        &mut self,
-        handle: ParticipantHandle,
-        source: FabricSourceHandle,
-        record: PublisherRecord,
-    ) -> bool {
-        const MAX_PENDING: usize = 64;
-        let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
-        else {
-            return false;
-        };
-        if owner.publisher_control.len() >= MAX_PENDING {
-            return false;
-        }
-        owner.publisher_control.push_back((source, record));
-        self.wake_quic(handle)
-    }
-
-    pub(super) fn pop_quic_publisher_control(
-        &mut self,
-        handle: ParticipantHandle,
-    ) -> Option<(FabricSourceHandle, PublisherRecord)> {
-        let ShardOwner::Quic(owner) = self.participants.get_mut(handle)?.as_mut() else {
-            return None;
-        };
-        owner.publisher_control.pop_front()
-    }
-
-    pub(super) fn enqueue_quic_publisher_refresh(
-        &mut self,
-        handle: ParticipantHandle,
-        source: FabricSourceHandle,
-        ssrc: u32,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
-        else {
-            return false;
-        };
-        let pending = &mut owner.publisher_refresh;
-        pending.retain(|(key, _, at)| {
-            *key != source && now.saturating_duration_since(*at) < crate::track::KEYFRAME_DEBOUNCE
-        });
-        if pending.len() >= 8 {
-            return false;
-        }
-        pending.push_back((source, ssrc, now));
-        self.wake_quic(handle)
-    }
-
-    pub(super) fn pop_quic_publisher_refresh(
-        &mut self,
-        handle: ParticipantHandle,
-    ) -> Option<(FabricSourceHandle, u32, pulsebeam_runtime::time::Instant)> {
-        let ShardOwner::Quic(owner) = self.participants.get_mut(handle)?.as_mut() else {
-            return None;
-        };
-        owner.publisher_refresh.pop_front()
-    }
-
-    pub(super) fn quic_receiver_lease(
-        &self,
-        handle: ParticipantHandle,
-        owned: u64,
-    ) -> Option<SubscriberLease> {
-        let ShardOwner::Quic(owner) = self.participants.get(handle)?.as_ref() else {
-            return None;
-        };
-        owner.data_receivers.get(&owned).copied()
-    }
-
-    pub(super) fn reliable_receiver(
-        &self,
-        bindings: &SubscriberBindings,
-        handle: ParticipantHandle,
-        branch: FabricLocalBranch,
-        unix_now: Option<u64>,
-    ) -> Option<SubscriberLease> {
-        match (
-            self.participants.get(handle)?.as_ref(),
-            bindings.installation(branch, handle)?,
-        ) {
-            (ShardOwner::Quic(owner), ReceiverInstallation::Quic(owned))
-                if self.quic_owner_authorized(handle, owner.association, unix_now?) =>
-            {
-                owner.data_receivers.get(&owned).copied()
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn reliable_installation(
-        &self,
-        handle: ParticipantHandle,
-        lease: SubscriberLease,
-        unix_now: Option<u64>,
-    ) -> Option<ReceiverInstallation> {
-        match self.participants.get(handle)?.as_ref() {
-            ShardOwner::Rtc(_) => None,
-            ShardOwner::Quic(owner) => {
-                (self.quic_owner_authorized(handle, owner.association, unix_now?)
-                    && owner.data_receivers.get(&lease.owned) == Some(&lease))
-                .then_some(ReceiverInstallation::Quic(lease.owned))
-            }
-        }
+        self.schedule.wake(handle);
     }
 
     pub(super) fn egress_expiry(
         &self,
         handle: ParticipantHandle,
     ) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
-        match self.participants.get(handle)?.as_ref() {
-            ShardOwner::Rtc(owner) => owner.authorization_expiry(),
-            ShardOwner::Quic(owner) => Some(owner.grant.expiry),
-        }
-    }
-
-    pub(super) fn current_quic_owner_authorized(
-        &self,
-        handle: ParticipantHandle,
-        now: u64,
-    ) -> bool {
-        let Some(ShardOwner::Quic(owner)) = self.participants.get(handle).map(Box::as_ref) else {
-            return false;
-        };
-        self.quic_owner_authorized(handle, owner.association, now)
-    }
-
-    pub(super) fn quic_owner_authorized(
-        &self,
-        handle: ParticipantHandle,
-        association: NonZeroU64,
-        now: u64,
-    ) -> bool {
-        matches!(self.participants.get(handle).map(Box::as_ref),
-            Some(ShardOwner::Quic(owner)) if owner.association == association
-                && self.resolve_transport(owner.ingress) == Some(handle)
-                && !owner.grant.expiry.is_expired_at(now))
-    }
-
-    pub(super) fn quic_grant(
-        &self,
-        connection: ConnectionId,
-        ingress: NodeTransportAddress,
-        association: NonZeroU64,
-        now: u64,
-    ) -> Option<QuicGrant> {
-        let handle = self.resolve_transport(ingress)?;
-        let ShardOwner::Quic(owner) = self.participants.get(handle)?.as_ref() else {
-            return None;
-        };
-        (owner.connection == connection
-            && owner.association == association
-            && !owner.grant.expiry.is_expired_at(now))
-        .then_some(owner.grant)
-    }
-
-    pub(super) fn update_quic_grant(&mut self, connection: ConnectionId, grant: QuicGrant) {
-        let Some(handle) = self.resolve_connection(connection) else {
-            return;
-        };
-        if let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
-            && owner.grant.revision.checked_add(1) == Some(grant.revision)
-        {
-            owner.grant = grant;
-        }
-    }
-
-    pub(super) fn retire_quic(
-        &mut self,
-        connection: ConnectionId,
-        ingress: NodeTransportAddress,
-        association: NonZeroU64,
-    ) -> Option<ParticipantHandle> {
-        let handle = self.resolve_connection(connection)?;
-        if matches!(self.participants.get(handle).map(Box::as_ref),
-            Some(ShardOwner::Quic(owner)) if owner.ingress == ingress && owner.association == association)
-        {
-            self.remove_quic_owner(handle, connection, ingress);
-            return Some(handle);
-        }
-        None
-    }
-
-    fn remove_quic_owner(
-        &mut self,
-        handle: ParticipantHandle,
-        connection: ConnectionId,
-        ingress: NodeTransportAddress,
-    ) {
-        self.participants.remove(handle);
-        self.index.remove(connection, None, ingress, handle);
+        self.participants.get(handle)?.authorization_expiry()
     }
 
     pub fn remove(
@@ -533,24 +185,15 @@ impl ParticipantRegistry {
     ) -> Option<Box<ParticipantMeta>> {
         let handle = self.resolve_connection(connection)?;
         let owner = self.participants.get(handle)?.as_ref();
-        if owner.ingress() != address {
-            return None;
-        }
-        if matches!(owner, ShardOwner::Quic(_)) {
-            self.remove_quic_owner(handle, connection, address);
+        if owner.ingress != address {
             return None;
         }
         self.remove_handle(handle)
     }
 
     fn remove_handle(&mut self, handle: ParticipantHandle) -> Option<Box<ParticipantMeta>> {
-        if !matches!(self.participants.get(handle)?.as_ref(), ShardOwner::Rtc(_)) {
-            return None;
-        }
-        let ShardOwner::Rtc(meta) = *self.participants.remove(handle)? else {
-            return None;
-        };
-        self.schedule.retire(Endpoint::Rtc(handle));
+        let meta = self.participants.remove(handle)?;
+        self.schedule.retire(handle);
         self.index.remove(
             meta.connection_id,
             meta.scope.endpoint(meta.participant_id),
@@ -570,10 +213,7 @@ impl ParticipantRegistry {
     }
 
     pub fn resolve_mut(&mut self, key: ParticipantHandle) -> Option<&mut ParticipantMeta> {
-        match self.participants.get_mut(key)?.as_mut() {
-            ShardOwner::Rtc(meta) => Some(meta.as_mut()),
-            ShardOwner::Quic(_) => None,
-        }
+        self.participants.get_mut(key).map(Box::as_mut)
     }
 
     pub fn resolve_transport(&self, address: NodeTransportAddress) -> Option<ParticipantHandle> {
@@ -581,7 +221,7 @@ impl ParticipantRegistry {
     }
 
     pub fn ingress_for(&self, handle: ParticipantHandle) -> Option<NodeTransportAddress> {
-        Some(self.participants.get(handle)?.ingress())
+        Some(self.participants.get(handle)?.ingress)
     }
 
     pub fn retire_transport(&mut self, address: NodeTransportAddress) {
@@ -616,7 +256,7 @@ impl ParticipantRegistry {
             debug_assert!(false, "authenticated participant must still be registered");
             return None;
         };
-        Some(meta.ingress())
+        Some(meta.ingress)
     }
 }
 
@@ -700,67 +340,6 @@ mod tests {
             Some(second_handle)
         );
         assert_eq!(registry.resolve_endpoint(endpoint), Some(joined_handle));
-    }
-
-    #[test]
-    fn quic_owner_uses_shared_indexes_and_requires_exact_retirement() {
-        let shard = ShardId::new(0);
-        let mut registry = ParticipantRegistry::new(shard, 1, 1);
-        let connection = ConnectionId::from_bytes([1; 16]);
-        let route = crate::route::TransportRoute::new(shard, 7);
-        let address = NodeTransportAddress::new(route, 1);
-        let serial = NonZeroU64::MIN;
-        let grant = QuicGrant {
-            revision: 1,
-            expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100),
-        };
-        assert!(registry.insert_quic(connection, address, serial, grant));
-        let handle = registry.resolve_connection(connection).unwrap();
-        assert_eq!(registry.resolve_transport(address), Some(handle));
-        assert!(registry.resolve_mut(handle).is_none());
-        assert!(!registry.insert_quic(connection, address, serial, grant));
-        assert!(
-            registry
-                .quic_grant(connection, address, serial, 100)
-                .is_none()
-        );
-        let next = QuicGrant {
-            revision: 2,
-            expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(200),
-        };
-        registry.update_quic_grant(
-            connection,
-            QuicGrant {
-                revision: 3,
-                ..next
-            },
-        );
-        assert!(
-            registry
-                .quic_grant(connection, address, serial, 100)
-                .is_none()
-        );
-        registry.update_quic_grant(connection, next);
-        registry.update_quic_grant(connection, grant);
-        assert_eq!(
-            registry
-                .quic_grant(connection, address, serial, 100)
-                .unwrap()
-                .revision,
-            2
-        );
-        assert_eq!(
-            registry.retire_quic(connection, address, NonZeroU64::new(2).unwrap()),
-            None
-        );
-        assert_eq!(registry.resolve_connection(connection), Some(handle));
-        assert_eq!(
-            registry.retire_quic(connection, address, serial),
-            Some(handle)
-        );
-        assert_eq!(registry.resolve_connection(connection), None);
-        assert_eq!(registry.resolve_transport(address), None);
-        assert_eq!(registry.len(), 0);
     }
 
     #[test]

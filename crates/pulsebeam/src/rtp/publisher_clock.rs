@@ -56,7 +56,6 @@ pub(crate) struct PublisherClock {
 pub(crate) struct AssignedSample {
     pub timestamp: u32,
     pub projection: Option<(Instant, Projection)>,
-    pub sender_ntp: Option<u64>,
 }
 
 struct EncodingClock {
@@ -210,7 +209,6 @@ impl PublisherClock {
         let fallback = AssignedSample {
             timestamp: 0,
             projection: None,
-            sender_ntp: None,
         };
         let Some(track) = self.encodings.get_mut(slot) else {
             return fallback;
@@ -226,12 +224,10 @@ impl PublisherClock {
         if let Some(sample) = track.assigned.get(&raw) {
             return *sample;
         }
-        let (projection, sender_ntp) = match self.media(slot, raw, arrival, now) {
-            Ok((projection, sender_time)) => {
-                (Some(projection), sender_time.and_then(sender_report_ntp))
-            }
-            Err(_) => (None, None),
-        };
+        let projection = self
+            .media(slot, raw, arrival, now)
+            .ok()
+            .map(|(projection, _)| projection);
         let Some(track) = self.encodings.get_mut(slot) else {
             return fallback;
         };
@@ -282,7 +278,6 @@ impl PublisherClock {
         let sample = AssignedSample {
             timestamp,
             projection: projection.map(|projection| (now, projection)),
-            sender_ntp,
         };
         track.assigned_order.push_back((now, raw));
         track.assigned.insert(raw, sample);
@@ -426,20 +421,6 @@ impl PublisherClock {
             i64::try_from(ns).map_err(|_| Error::Overflow)?,
         ))
     }
-}
-
-fn sender_report_ntp(time: SourceTime) -> Option<u64> {
-    let ntp = i128::from(time.as_nanos())
-        .checked_add(NTP_TO_UNIX_SECONDS.saturating_mul(NS_PER_SECOND))?;
-    let seconds = u32::try_from(ntp.div_euclid(NS_PER_SECOND).rem_euclid(NTP_ERA_SECONDS)).ok()?;
-    let fraction = u32::try_from(
-        ntp.rem_euclid(NS_PER_SECOND)
-            .saturating_mul(NTP_ERA_SECONDS)
-            .div_euclid(NS_PER_SECOND),
-    )
-    .ok()?;
-    let ntp = (u64::from(seconds) << 32) | u64::from(fraction);
-    (ntp != 0).then_some(ntp)
 }
 
 fn nearest_residue(residue: i128, pivot: i128, modulus: i128) -> Result<i128, Error> {

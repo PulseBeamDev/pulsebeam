@@ -128,7 +128,6 @@ impl DirectDataSource {
             image: image.into(),
             position,
             arrival: at,
-            sender_ntp: None,
         };
         events.relay_direct_data(self.relay, &packet);
         self.publisher.publish(packet);
@@ -450,13 +449,6 @@ impl Connection {
             PreparedResource::Publication(Publication::Data(plan)) => *plan,
             PreparedResource::Publication(Publication::Rtp(plan)) => {
                 self.prepare_native_rtp(work, *plan, events);
-                return;
-            }
-            PreparedResource::Publication(Publication::QuicRtp(_)) => {
-                self.complete_native_preparation(
-                    work,
-                    Err(ExecutionFailureKind::Unsupported.into()),
-                );
                 return;
             }
             PreparedResource::Receiver(plan) => {

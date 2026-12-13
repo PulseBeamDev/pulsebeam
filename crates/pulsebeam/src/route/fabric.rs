@@ -4,7 +4,6 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::{entity::PublicationKey, id::ShardId, route::NodeRouteAddress};
 
-pub(crate) mod hop_expectations;
 pub mod local;
 pub(crate) mod network_repair;
 pub(crate) mod relay;
@@ -26,48 +25,6 @@ pub(crate) struct RtpSourceEncoding {
     pub primary: crate::media::Ssrc,
     pub rid: Option<crate::media::Rid>,
     pub payload_type: crate::media::Pt,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShardDataReceiver {
-    pub(crate) connection: crate::entity::ConnectionId,
-    pub(crate) branch: NonZeroU64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShardDataReady {
-    pub(crate) binding: ShardBinding,
-    pub(crate) receiver: ShardDataReceiver,
-    pub(crate) reference: u64,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ShardDataExpectation {
-    pub(crate) binding: ShardBinding,
-    pub(crate) unit: local::DataExpectation,
-    pub(crate) expires: Instant,
-    pub(crate) receivers: Box<[ShardDataReceiver]>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShardDataReceipt {
-    pub(crate) binding: ShardBinding,
-    pub(crate) unit: local::DataExpectation,
-    pub(crate) branch: NonZeroU64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ShardDataRepair {
-    pub(crate) binding: ShardBinding,
-    pub(crate) receiver: ShardDataReceiver,
-    pub(crate) request: local::RepairRequest,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ShardDataRepairImage {
-    pub(crate) repair: ShardDataRepair,
-    pub(crate) sequence: u64,
-    pub(crate) packet: local::OwnedPacket,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,13 +103,6 @@ impl From<pulsebeam_link::wan::Received<local::OwnedPacket, pulsebeam_core::fabr
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NetworkDataExpectation {
-    pub(crate) parent: LiveNetworkChild,
-    pub(crate) unit: local::DataExpectation,
-    pub(crate) expires: Instant,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LiveNextHop {
     pub peer: pulsebeam_link::NetworkId,
@@ -167,27 +117,13 @@ pub(crate) struct CompiledPublisherSend {
     pub tx: crate::link::wan_host::WanTx,
 }
 
-impl hop_expectations::Path for CompiledPublisherSend {
-    fn matches(&self, other: &Self) -> bool {
+impl CompiledPublisherSend {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
         self.next == other.next
             && self.shard == other.shard
             && self.publisher == other.publisher
             && self.tx == other.tx
     }
-
-    fn deadline(&self) -> Instant {
-        self.tx.expires()
-    }
-}
-
-pub(crate) type PublisherExpectation = hop_expectations::Notice<CompiledPublisherSend>;
-pub(crate) type PublisherExpectationStep = hop_expectations::Step<CompiledPublisherSend>;
-
-#[derive(Debug)]
-pub(crate) struct PublisherObservation {
-    pub route: CompiledPublisherSend,
-    pub unit: local::DataExpectation,
-    pub outcome: local::PropagationOutcome,
 }
 
 #[derive(Debug)]
@@ -237,7 +173,6 @@ pub(crate) struct ShardOffer {
     pub arrival: Instant,
     pub ready_at: Option<std::time::Instant>,
     pub sequence: u64,
-    pub sender_ntp: Option<u64>,
     pub packet: local::OwnedPacket,
 }
 

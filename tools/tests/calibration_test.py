@@ -71,7 +71,7 @@ class CalibrationContract(unittest.TestCase):
         events = [{"claim": "materialization", "event": "request", "details": {"origin": "source", "topic": "calibration-origin", "mode": "lossy", "payload": list(b"materialization/before-fault/source-input"), "recipients": 1, "recipient_ids": ["first"], "phase": "before-fault"}},
                   {"claim": "materialization", "event": "receipt", "details": {"recipient": 0, "recipient_id": "first", "origin": "source", "payload": list(b"materialization/before-fault/source-input"), "phase": "before-fault"}},
                   {"claim": "materialization", "event": "premise", "details": {"fault": "materialization_failed", "consumed": 1}},
-                  {"claim": "materialization", "event": "http", "details": {"method": "POST", "uri": "http://sfu:7070/api/v1/native", "status": 201}},
+                  {"claim": "materialization", "event": "http", "details": {"method": "POST", "uri": "http://sfu:7070/api/v1/native/webrtc", "status": 201}},
                   {"claim": "materialization", "event": "violation", "details": {"boundary": "public", "reason": "admission-status", "expected": 503, "actual": 201}}]
         result = CALIBRATE.classify("materialization", "materialization", {"failure": "exit", "exit_status": 101}, events)
         self.assertEqual(result["classification"], "detected-public-defect")
@@ -94,7 +94,7 @@ class CalibrationContract(unittest.TestCase):
     def test_generated_layout_compile_data_and_transform_identity(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            variant = "local-fanout"
+            variant = "fanout"
             site = TRANSFORM.TRANSFORMS[variant][0]
             entries = []
             for relative, data in [(site, (ROOT / "crates/pulsebeam" / site).read_bytes()), ("src/lib.rs", b"mod shard;"), ("README.md", b"compile data")]:
@@ -120,7 +120,7 @@ class CalibrationContract(unittest.TestCase):
             control.write_text("ordinary executable")
             argv = ["calibrate", "--control", str(control)]
             binaries = {}
-            for variant in CALIBRATE.CASES:
+            for variant in ("fanout", "materialization"):
                 binary, provenance = root / variant, root / (variant + ".json")
                 binary.write_text("unique executable: " + variant)
                 provenance.write_text(json.dumps({"variant": variant, "transform_sha256": "unique-" + variant}))
@@ -146,12 +146,12 @@ class CalibrationContract(unittest.TestCase):
             with patch("sys.argv", argv), patch.object(CALIBRATE.runner, "run_process", side_effect=process):
                 self.assertEqual(CALIBRATE.main(), 1)
             self.assertEqual(len(invoked), 6)
-            self.assertEqual([binary for binary, _ in invoked], [str(control)] * 3 + list(binaries.values()))
+            self.assertEqual([binary for binary, _ in invoked], [str(control)] * 3 + [binaries["fanout"]] * 2 + [binaries["materialization"]])
             manifests = {path.parent: json.loads(path.read_text()) for path in root.glob("simulations/run-*/manifest.json")}
             mutant_root, mutant = next((directory, manifest) for directory, manifest in manifests.items()
-                                       if manifest["variant"]["id"] == "local-fanout")
+                                       if manifest["variant"]["id"] == "fanout" and manifest["variant"]["claim"] == "local-fanout")
             self.assertEqual(mutant["cases"][0]["classification"], "survived-defect")
-            self.assertEqual(mutant["variant"]["binary_sha256"], CALIBRATE.runner.sha256(binaries["local-fanout"]))
+            self.assertEqual(mutant["variant"]["binary_sha256"], CALIBRATE.runner.sha256(binaries["fanout"]))
             self.assertEqual(mutant["proof"]["inputs"]["simulator"], mutant["variant"]["binary_sha256"])
             self.assertIn("calibrator", mutant["proof"]["inputs"])
             self.assertEqual(mutant["cases"][0]["artifact_checksums"]["outputs/calibration.jsonl"],
@@ -202,7 +202,7 @@ class CalibrationContract(unittest.TestCase):
             binary = root / "fake-libtest"
             binary.write_text("fixture executable")
             args = argparse.Namespace(binary=str(binary), incident_cli=None, artifacts_dir=None, replay_bundle=None, filter="tests::calibration::local_fanout", exact=True, exclude_prefix=[], skip=[], run_skipped=False, seeds=1, from_seed=1, jobs=1, discovery_timeout=30, case_timeout=120, history_search="off")
-            identity = {"id": "local-fanout", "transform": "exact-transform"}
+            identity = {"id": "fanout", "transform": "exact-transform"}
             bundle = CALIBRATE.CalibrationBundle(args, identity)
             bundle.prepare(args)
             args.replay_bundle = str(bundle.root)

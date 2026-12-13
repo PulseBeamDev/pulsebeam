@@ -114,7 +114,6 @@ pub struct OutputEvidence {
     pub(crate) marker: bool,
     pub(crate) ingress: Option<NonZeroU64>,
     pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
-    pub(crate) sender_ntp: Option<u64>,
 }
 
 pub(crate) type CandidatePacket<'a, 'p> = (u64, &'a PacketView<'p>, OutputEvidence);

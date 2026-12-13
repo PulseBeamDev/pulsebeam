@@ -59,7 +59,7 @@ if __name__ == "__main__":
                "audited payload borrows and capacity reserve preserve membership and accounting fields",
                "clock selection, receipt validity, physical install and allocation are outside this claim"),
         spec_checks=("FRESH_PER_PRINCIPAL",),
-        exec_checks=("lookup", "remove", "insert", "count", "Work::pending", "Work::waiters",
+        exec_checks=("lookup", "remove", "insert", "count", "Work::pending",
                      "Record::new", "Record::pins", "Record::fresh_slots", "Record::work", "Record::works",
                      "Record::apply", "Record::retain_fresh", "Record::update_work", "Record::insert_work",
                      "Ledger::new", "Ledger::fresh", "Ledger::in_flight", "Ledger::records",

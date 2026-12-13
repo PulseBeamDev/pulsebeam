@@ -343,12 +343,12 @@ py_test(
 )
 
 py_test(
-    name = "data_receipt_expiry",
+    name = "local_reliable_topic",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)",
-        "--filter", "tests::native_runtime::provisioned::local_ordered_cross_shard_delivery_and_repair",
+        "--filter", "tests::native_runtime::provisioned::local_reliable_topic_replacement_and_late_join",
         "--exact",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,

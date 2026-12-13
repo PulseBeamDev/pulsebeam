@@ -3,12 +3,11 @@ use crate::keys::ParticipantHandle;
 use crate::media::Mid;
 use crate::participant::reverse::ReversePacket;
 use crate::route::fabric::local::{
-    Emission, Expectations, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, Rejection,
-    RepairAdmission, RepairRequest, RepairTarget, SourceFanout,
+    Emission, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, Rejection, SourceFanout,
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
-    ShardBinding, ShardOffer, network_repair::Interest, relay::LiveRelays, subscriber::Subscriber,
+    ShardBinding, ShardOffer, relay::LiveRelays, subscriber::Subscriber,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
 use indexmap::IndexMap;
@@ -73,28 +72,6 @@ impl FabricLocalBranch {
         self.source
     }
 
-    pub(super) fn repair_target(
-        self,
-        destination: ParticipantHandle,
-        incarnation: NonZeroU64,
-    ) -> crate::route::fabric::local::RepairTarget {
-        crate::route::fabric::local::RepairTarget {
-            branch: self.branch,
-            destination,
-            incarnation,
-        }
-    }
-
-    pub(super) fn for_repair(
-        source: FabricSourceHandle,
-        target: crate::route::fabric::local::RepairTarget,
-    ) -> Self {
-        Self {
-            source,
-            branch: target.branch,
-        }
-    }
-
     pub(super) fn scope(self) -> Option<pulsebeam_rtc::MediaScope> {
         let source = u128::from(self.source.0.get());
         let branch = u128::from(self.branch.incarnation().get());
@@ -119,16 +96,6 @@ pub(super) enum FabricOwner {
     Network,
 }
 
-pub(super) enum FabricRepairSource {
-    QuicPublisher(ParticipantHandle),
-    Shard(ShardBinding),
-}
-
-pub(super) enum FabricDeliveryTarget {
-    QuicPublisher(ParticipantHandle),
-    ShardShadow(ShardBinding),
-}
-
 struct FabricSource {
     track: TrackHandle,
     encoding: Option<crate::route::fabric::RtpSourceEncoding>,
@@ -141,117 +108,6 @@ struct FabricSource {
         pulsebeam_runtime::time::Instant,
         pulsebeam_clock::domain::Projection,
     )>,
-    quic_media: Option<(NonZeroU64, bool)>,
-    spatial_monitor: Option<Box<crate::track::FabricVideoMonitor>>,
-}
-
-impl FabricSource {
-    fn expectations(&self) -> Option<&Expectations> {
-        self.ingress.expectations()
-    }
-
-    fn expectations_mut(&mut self) -> Option<&mut Expectations> {
-        self.ingress.expectations_mut()
-    }
-
-    fn reliable_quic_publisher(
-        &self,
-    ) -> Option<
-        &crate::participant::data_fabric::PublisherSource<
-            crate::participant::data_fabric::QuicInstallation,
-        >,
-    > {
-        let FabricIngress::Publisher {
-            data: Some(data), ..
-        } = &self.ingress
-        else {
-            return None;
-        };
-        let DataPublisher::Quic(data) = data.as_ref();
-        (data.reliable() && data.sequence_anchor().is_some()).then_some(data)
-    }
-
-    fn freeze_publisher_expectation(
-        &mut self,
-        unit: crate::route::fabric::local::DataExpectation,
-        expires: pulsebeam_runtime::time::Instant,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        let FabricIngress::Publisher {
-            publisher_sends,
-            data_expectations,
-            ..
-        } = &mut self.ingress
-        else {
-            return;
-        };
-        if publisher_sends.is_empty() {
-            return;
-        }
-        let mut wan_peers = std::collections::HashSet::new();
-        let routes = publisher_sends
-            .iter()
-            .map(|hop| &hop.route)
-            .filter(|route| route.tx.expires() > now && route.tx.is_live())
-            .filter(|route| wan_peers.insert(route.next.peer));
-        if !data_expectations
-            .get_or_insert_with(Box::default)
-            .seed(now, (), unit, expires, routes)
-        {
-            metrics::counter!("fabric_relay_data_expectation_outcome", "outcome" => "unknown")
-                .increment(1);
-        }
-    }
-
-    fn repair_parent(
-        &self,
-        request: RepairRequest,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<LiveNetworkChild> {
-        let FabricIngress::Network {
-            children,
-            expected_parents,
-            ..
-        } = &self.ingress
-        else {
-            return None;
-        };
-        let parent = expected_parents.as_deref()?.parent(request.fragment, now)?;
-        children
-            .iter()
-            .any(|child| child.spec == parent && child.lifetime.is_live())
-            .then_some(parent)
-    }
-}
-
-struct NetworkRepair {
-    child: crate::route::fabric::network_repair::RepairChild,
-    parent: LiveNetworkChild,
-    target: crate::route::fabric::local::RepairTarget,
-    lifetime: pulsebeam_link::BindingCutoff,
-    ingress: crate::route::fabric::network_repair::RepairIngress,
-}
-
-impl NetworkRepair {
-    fn parent_at(
-        &self,
-        children: &[NetworkChild],
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<NonZeroU64> {
-        if !self.lifetime.is_live() || now >= self.child.demand.expires {
-            return None;
-        }
-        children
-            .iter()
-            .find(|parent| parent.spec == self.parent && parent.lifetime.is_live())
-            .map(|parent| parent.ingress)
-    }
-}
-
-impl Drop for NetworkRepair {
-    fn drop(&mut self) {
-        self.lifetime.fence();
-    }
 }
 
 struct NetworkMediaRepair {
@@ -278,109 +134,35 @@ impl Drop for NetworkChild {
     }
 }
 
-enum DataPublisher {
-    Quic(
-        crate::participant::data_fabric::PublisherSource<
-            crate::participant::data_fabric::QuicInstallation,
-        >,
-    ),
-}
-
-impl DataPublisher {
-    fn expectations(&self) -> Option<&Expectations> {
-        match self {
-            Self::Quic(source) => source.expectations.as_deref(),
-        }
-    }
-
-    fn expectation_slot(&mut self) -> &mut Option<Box<Expectations>> {
-        match self {
-            Self::Quic(source) => &mut source.expectations,
-        }
-    }
-
-    fn expiry(&self) -> Option<pulsebeam_runtime::time::Instant> {
-        match self {
-            Self::Quic(source) => source.expiry(),
-        }
-    }
-
-    fn cached_original<'a>(
-        &self,
-        fanout: &'a SourceFanout,
-        unit_seq: u64,
-        index: u16,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<(u64, &'a OwnedPacket, pulsebeam_runtime::time::Instant)> {
-        match self {
-            Self::Quic(source) => source.cached_original(fanout, unit_seq, index, now),
-        }
-    }
-
-    fn expire(&mut self, fanout: &mut SourceFanout, now: pulsebeam_runtime::time::Instant) {
-        match self {
-            Self::Quic(source) => source.expire(fanout, now),
-        }
-    }
-}
-
 enum FabricIngress {
     Publisher {
         participant: ParticipantHandle,
         incarnation: NonZeroU64,
-        data: Option<Box<DataPublisher>>,
         refresh: Option<FabricRefresh>,
         destinations: Vec<ShardFabricDestination>,
         publisher_sends: Vec<PublisherHop>,
-        data_expectations: Option<
-            Box<crate::route::fabric::hop_expectations::HopExpectations<(), CompiledPublisherSend>>,
-        >,
     },
     Shard {
         binding: ShardBinding,
         // Match only interests committed at both ends of this mailbox handoff.
         subscriptions_through: u64,
         last_refresh: Option<pulsebeam_runtime::time::Instant>,
-        expectations: Option<Box<Expectations>>,
     },
     Network {
         incarnation: NonZeroU64,
         emission: Emission,
         sequence_anchor: u64,
         children: Vec<NetworkChild>,
-        repairs: Vec<NetworkRepair>,
         media_repairs: Vec<NetworkMediaRepair>,
         last_media_refresh: Option<Instant>,
         last_ingress: NonZeroU64,
         members: Vec<ParticipantHandle>,
         wan_transit: bool,
         relays: LiveRelays,
-        expectations: Option<Box<Expectations>>,
-        expected_parents: Option<
-            Box<crate::route::fabric::hop_expectations::ExpectedUnits<LiveNetworkChild, ()>>,
-        >,
     },
 }
 
 impl FabricIngress {
-    fn expectations(&self) -> Option<&Expectations> {
-        match self {
-            Self::Publisher { data, .. } => data.as_deref()?.expectations(),
-            Self::Shard { expectations, .. } | Self::Network { expectations, .. } => {
-                expectations.as_deref()
-            }
-        }
-    }
-
-    fn expectations_mut(&mut self) -> Option<&mut Expectations> {
-        match self {
-            Self::Publisher { data, .. } => data.as_deref_mut()?.expectation_slot().as_deref_mut(),
-            Self::Shard { expectations, .. } | Self::Network { expectations, .. } => {
-                expectations.as_deref_mut()
-            }
-        }
-    }
-
     fn authorizes(&self, ingress: Option<NonZeroU64>) -> bool {
         match self {
             Self::Network { children, .. } => ingress.is_some_and(|ingress| {
@@ -395,22 +177,13 @@ impl FabricIngress {
     fn retain_members(&mut self, authorized: impl Fn(ParticipantHandle) -> bool) {
         match self {
             Self::Network {
-                members,
-                children,
-                repairs,
-                ..
+                members, children, ..
             } => {
                 let before = members.len();
                 members.retain(|member| authorized(*member));
-                if before != members.len() {
-                    if members.is_empty() {
-                        for child in children {
-                            child.lifetime.fence();
-                        }
-                        repairs.clear();
-                    } else {
-                        // The receive children belong to the source, not any one viewer.
-                        repairs.retain(|repair| members.contains(&repair.target.destination));
+                if before != members.len() && members.is_empty() {
+                    for child in children {
+                        child.lifetime.fence();
                     }
                 }
             }
@@ -447,7 +220,6 @@ struct ShardFabricDestination {
     route: crate::shard_update::CompiledRoute,
     admissions: LiveAdmissions,
     interests_through: u64,
-    ordered_receivers: Vec<crate::route::fabric::ShardDataReceiver>,
 }
 
 struct FabricRefresh {
@@ -592,11 +364,7 @@ impl RtpSubscription {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum ReceiverInstallation {
-    Sctp(pulsebeam_rtc::DataChannelInstallation),
-    Quic(u64),
-}
+type ReceiverInstallation = pulsebeam_rtc::DataChannelInstallation;
 
 #[derive(Default)]
 pub(super) struct SubscriberBindings {
@@ -750,10 +518,8 @@ impl ShardRuntime {
                 ingress: FabricIngress::Publisher {
                     participant: publisher,
                     incarnation,
-                    data: None,
                     destinations: Vec::new(),
                     publisher_sends: Vec::new(),
-                    data_expectations: None,
                     refresh: refresh_ssrc.map(|primary_ssrc| FabricRefresh {
                         primary_ssrc,
                         last_requested: None,
@@ -763,8 +529,6 @@ impl ShardRuntime {
                 direct_publisher: None,
                 publisher_clock: None,
                 publisher_timing: None,
-                quic_media: None,
-                spatial_monitor: None,
             },
         );
         bound.media.insert_fabric(source);
@@ -861,52 +625,8 @@ impl ShardRuntime {
             route,
             admissions: LiveAdmissions::default(),
             interests_through: generation,
-            ordered_receivers: Vec::new(),
         });
         source.fanout.advance_publisher_interests(generation);
-        Some(())
-    }
-
-    pub(super) fn set_shard_data_ready(
-        &mut self,
-        ready: crate::route::fabric::ShardDataReady,
-        enabled: bool,
-    ) -> Option<()> {
-        let track = self.track_handle(ready.binding.publication)?;
-        let source = self.tracks.get(track)?.media.fabric()?;
-        let bound = self.fabric_sources.get_mut(&source)?;
-        if bound.fanout.emission().profile() != pulsebeam_core::fabric::Profile::Data {
-            return None;
-        }
-        let FabricIngress::Publisher { destinations, .. } = &mut bound.ingress else {
-            return None;
-        };
-        let destination = destinations
-            .iter_mut()
-            .find(|entry| entry.binding == ready.binding && entry.route.tx.is_live())?;
-        let receivers = &mut destination.ordered_receivers;
-        if !enabled {
-            let index = receivers
-                .iter()
-                .position(|receiver| *receiver == ready.receiver)?;
-            receivers.swap_remove(index);
-            return Some(());
-        }
-        if let Some(current) = receivers
-            .iter_mut()
-            .find(|current| current.connection == ready.receiver.connection)
-        {
-            if current.branch > ready.receiver.branch {
-                return None;
-            }
-            *current = ready.receiver;
-        } else if receivers.len() < MAX_BRANCHES {
-            receivers.push(ready.receiver);
-        } else {
-            return None;
-        }
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_counter("fabric_shard_data_ready");
         Some(())
     }
 
@@ -976,14 +696,11 @@ impl ShardRuntime {
                     binding,
                     subscriptions_through: generation,
                     last_refresh: None,
-                    expectations: None,
                 },
                 fanout: SourceFanout::new(emission),
                 direct_publisher: None,
                 publisher_clock: None,
                 publisher_timing: None,
-                quic_media: None,
-                spatial_monitor: None,
             },
         );
         bound.media.insert_fabric(source);
@@ -1165,22 +882,17 @@ impl ShardRuntime {
                             lifetime,
                             media_gaps: Default::default(),
                         }],
-                        repairs: Vec::new(),
                         media_repairs: Vec::new(),
                         last_media_refresh: None,
                         last_ingress: NonZeroU64::MIN,
                         members: destinations().collect(),
                         wan_transit: plan.wan_transit,
                         relays: LiveRelays::default(),
-                        expectations: None,
-                        expected_parents: None,
                     },
                     fanout,
                     direct_publisher: None,
                     publisher_clock: None,
                     publisher_timing: None,
-                    quic_media: None,
-                    spatial_monitor: None,
                 },
             );
             track.media.insert_fabric(source);
@@ -1226,186 +938,6 @@ impl ShardRuntime {
         let handle = FabricLocalBranch { source, branch };
         self.fabric_handoff_owner(handle, member)?;
         Some(handle)
-    }
-
-    pub(super) fn network_fabric_branch(
-        &self,
-        address: NodeRouteAddress,
-        member: ParticipantHandle,
-    ) -> Option<FabricLocalBranch> {
-        let source = self.network_fabric_source(address)?;
-        self.remote_fabric_branch(source, member)
-    }
-
-    pub(super) fn request_network_repair(
-        &mut self,
-        source: FabricSourceHandle,
-        target: RepairTarget,
-        receiver: crate::entity::ConnectionId,
-        request: RepairRequest,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Result<Interest, RepairAdmission> {
-        let bound = self
-            .fabric_sources
-            .get_mut(&source)
-            .ok_or(RepairAdmission::Ineligible)?;
-        let parent = bound
-            .repair_parent(request, now)
-            .ok_or(RepairAdmission::Ineligible)?;
-        let expectations = bound
-            .ingress
-            .expectations()
-            .ok_or(RepairAdmission::Ineligible)?;
-        match bound
-            .fanout
-            .request_data_repair(expectations, now, target, request)
-        {
-            RepairAdmission::First | RepairAdmission::Replay => {}
-            other => return Err(other),
-        }
-        let expires = bound
-            .fanout
-            .pending_repair_until(expectations, now, target, request)
-            .ok_or(RepairAdmission::Replay)?;
-        Ok(Interest {
-            parent,
-            receiver,
-            branch: target.incarnation,
-            request,
-            expires,
-        })
-    }
-
-    pub(super) fn settle_unavailable_network_repair(
-        &mut self,
-        source: FabricSourceHandle,
-        target: RepairTarget,
-        interest: Interest,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        let Some(bound) = self.fabric_sources.get(&source) else {
-            return false;
-        };
-        if interest.branch != target.incarnation
-            || bound.repair_parent(interest.request, now) != Some(interest.parent)
-            || bound.expectations().and_then(|expected| {
-                bound
-                    .fanout
-                    .pending_repair_until(expected, now, target, interest.request)
-            }) != Some(interest.expires)
-        {
-            return false;
-        }
-        self.cancel_network_repair(
-            source,
-            target,
-            Some(interest.receiver),
-            interest.request,
-            now,
-        )
-        .is_some()
-    }
-
-    pub(super) fn cancel_network_repair(
-        &mut self,
-        source: FabricSourceHandle,
-        target: RepairTarget,
-        receiver: Option<crate::entity::ConnectionId>,
-        request: RepairRequest,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<Interest> {
-        let bound = self.fabric_sources.get_mut(&source)?;
-        let interest = (|| {
-            Some(Interest {
-                parent: bound.repair_parent(request, now)?,
-                receiver: receiver?,
-                branch: target.incarnation,
-                request,
-                expires: bound.fanout.pending_repair_until(
-                    bound.expectations()?,
-                    now,
-                    target,
-                    request,
-                )?,
-            })
-        })();
-        let FabricIngress::Network { repairs, .. } = &mut bound.ingress else {
-            return None;
-        };
-        if !bound.fanout.cancel_data_repair(target, request) {
-            return None;
-        }
-        repairs.retain(|repair| repair.target != target || repair.child.demand.request != request);
-        interest
-    }
-
-    pub(super) fn install_network_repair(
-        &mut self,
-        child: crate::route::fabric::network_repair::RepairChild,
-        target: crate::route::fabric::local::RepairTarget,
-        lifetime: pulsebeam_link::BindingCutoff,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::route::fabric::network_repair::RepairChild> {
-        use crate::route::fabric::network_repair::{Admission, RepairIngress};
-        let route = child.route;
-        if !lifetime.is_live() || target.incarnation != route.branch {
-            return None;
-        }
-        let source = self.network_fabric_source(child.destination)?;
-        let bound = self.fabric_sources.get_mut(&source)?;
-        let expected_parent = bound.repair_parent(child.demand.request, now)?;
-        if !child.matches_parent(expected_parent) {
-            return None;
-        }
-        let FabricIngress::Network {
-            children,
-            repairs,
-            expectations,
-            ..
-        } = &mut bound.ingress
-        else {
-            return None;
-        };
-        if !children
-            .iter()
-            .any(|parent| parent.lifetime.is_live() && parent.spec == expected_parent)
-        {
-            return None;
-        }
-        let deadline = bound.fanout.pending_repair_until(
-            expectations.as_deref()?,
-            now,
-            target,
-            child.demand.request,
-        )?;
-        if child.demand.expires > deadline {
-            return None;
-        }
-        repairs.retain(|repair| repair.lifetime.is_live() && now < repair.child.demand.expires);
-        if repairs.len() >= MAX_BRANCHES
-            || repairs
-                .iter()
-                .any(|repair| repair.child.route.ingress == route.ingress)
-        {
-            return None;
-        }
-        let mut ingress = RepairIngress::new(route, child.demand.expires)?;
-        if ingress.install(route, child.demand, now) != Admission::Installed
-            || !ingress.acknowledge(route, child.demand, now)
-            || !bound
-                .fanout
-                .arm_network_repair(target, child.demand.request)
-        {
-            return None;
-        }
-        repairs.push(NetworkRepair {
-            child,
-            parent: expected_parent,
-            target,
-            lifetime,
-            ingress,
-        });
-        Some(child)
     }
 
     pub(super) fn install_live_relay(
@@ -1620,10 +1152,8 @@ impl ShardRuntime {
             children,
             members,
             wan_transit,
-            repairs,
             media_repairs,
             relays,
-            expectations,
             ..
         } = &mut bound.ingress
         else {
@@ -1666,7 +1196,6 @@ impl ShardRuntime {
                     for child in children {
                         child.lifetime.fence();
                     }
-                    repairs.clear();
                     media_repairs.clear();
                 }
                 return Err(error);
@@ -1682,20 +1211,6 @@ impl ShardRuntime {
                 && now < repair.child.expires
                 && repair.lifetime.is_live()
         });
-        for repair in repairs.iter() {
-            if repair.child.demand.sequence == sequence
-                && repair.parent_at(children, now).is_some()
-                && let Some(expectations) = expectations.as_deref()
-            {
-                bound.fanout.claim_live_repair(
-                    expectations,
-                    now,
-                    repair.target,
-                    repair.child.demand.request,
-                    sequence,
-                );
-            }
-        }
         if let Some(frozen) = bound.fanout.network_transit(sequence, child.ingress) {
             relays.offer(now, input, frozen, &mut report);
         }
@@ -1715,13 +1230,11 @@ impl ShardRuntime {
                 }
                 FabricIngress::Network {
                     children,
-                    repairs,
                     media_repairs,
                     relays,
                     ..
                 } => {
                     children.retain(|child| child.spec.destination != address);
-                    repairs.retain(|repair| repair.child.destination != address);
                     media_repairs.retain(|repair| repair.child.parent.destination != address);
                     relays.retire_input(address);
                 }
@@ -1886,7 +1399,6 @@ impl ShardRuntime {
                 members,
                 children,
                 emission,
-                repairs,
                 ..
             } = &mut source.ingress
             {
@@ -1914,7 +1426,6 @@ impl ShardRuntime {
                     for child in children {
                         child.lifetime.fence();
                     }
-                    repairs.clear();
                 }
                 *wan_transit = permitted;
             }
@@ -1939,14 +1450,10 @@ impl ShardRuntime {
                     < crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
                 .then_some(timing)
         });
-        let ladder = source
-            .spatial_monitor
-            .as_ref()
-            .and_then(|monitor| monitor.measured_ladder());
         Some(crate::shard_update::PublisherPosition {
             sequence,
             timing,
-            ladder,
+            ladder: None,
         })
     }
 
@@ -2223,19 +1730,6 @@ impl ShardRuntime {
             })
     }
 
-    pub(super) fn receiver_branch(
-        &self,
-        destination: ParticipantHandle,
-        installation: ReceiverInstallation,
-    ) -> Option<FabricLocalBranch> {
-        let &branch = self
-            .subscriber_bindings
-            .installations
-            .get(&(destination, installation))?;
-        self.fabric_handoff_owner(branch, destination)?;
-        Some(branch)
-    }
-
     pub(super) fn bind_receiver(
         &mut self,
         destination: ParticipantHandle,
@@ -2252,20 +1746,6 @@ impl ShardRuntime {
         self.subscriber_bindings.installations.insert(key, branch);
         self.subscriber_bindings.branches.insert(branch, key);
         true
-    }
-
-    pub(super) fn retire_receiver(
-        &mut self,
-        destination: ParticipantHandle,
-        installation: ReceiverInstallation,
-    ) {
-        if let Some(&branch) = self
-            .subscriber_bindings
-            .installations
-            .get(&(destination, installation))
-        {
-            self.retire_fabric_branch(branch, destination);
-        }
     }
 
     pub(super) fn retire_fabric_branch(
@@ -2393,7 +1873,6 @@ impl ShardRuntime {
         route: &CompiledPublisherSend,
         update: crate::route::fabric::target_demand::VersionedUpdate,
     ) -> bool {
-        use crate::route::fabric::hop_expectations::Path;
         let Some(bound) = self.fabric_sources.get_mut(&source) else {
             return false;
         };
@@ -2433,229 +1912,6 @@ impl ShardRuntime {
             publisher_sends.retain(|hop| hop.route.tx != route.tx);
         }
         true
-    }
-
-    pub(super) fn next_endpoint_deadline(&self) -> Option<pulsebeam_runtime::time::Instant> {
-        self.fabric_sources
-            .values()
-            .filter_map(|bound| {
-                let data_expiry = match &bound.ingress {
-                    FabricIngress::Publisher {
-                        data: Some(data), ..
-                    } => data.expiry(),
-                    _ => None,
-                };
-                data_expiry
-                    .into_iter()
-                    .chain(
-                        bound
-                            .spatial_monitor
-                            .as_ref()
-                            .and_then(|monitor| monitor.deadline()),
-                    )
-                    .min()
-            })
-            .min()
-    }
-
-    pub(super) fn poll_endpoints(&mut self, now: pulsebeam_runtime::time::Instant) {
-        for bound in self.fabric_sources.values_mut() {
-            if let Some(monitor) = bound.spatial_monitor.as_mut() {
-                monitor.poll(now);
-            }
-            if let FabricIngress::Publisher {
-                data: Some(data), ..
-            } = &mut bound.ingress
-            {
-                data.expire(&mut bound.fanout, now);
-            }
-        }
-    }
-
-    pub(super) fn attach_quic_spatial_monitor(
-        &mut self,
-        source: FabricSourceHandle,
-        track: &crate::track::Track,
-    ) {
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return;
-        };
-        if self
-            .tracks
-            .get(bound.track)
-            .is_some_and(|local| local.id == track.id())
-            && bound.quic_media.is_some()
-            && bound.fanout.emission().profile() == pulsebeam_core::fabric::Profile::Vp9
-            && bound.fanout.emission().carries_video_dd()
-            && bound.spatial_monitor.is_none()
-        {
-            bound.spatial_monitor = crate::track::FabricVideoMonitor::new(track).map(Box::new);
-        }
-    }
-
-    pub(super) fn set_quic_media_binding(
-        &mut self,
-        source: FabricSourceHandle,
-        association: NonZeroU64,
-        enabled: bool,
-    ) -> bool {
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return false;
-        };
-        if bound
-            .quic_media
-            .is_some_and(|(current, _)| current != association)
-        {
-            return false;
-        }
-        bound.quic_media = Some((association, enabled));
-        if !enabled && let Some(monitor) = bound.spatial_monitor.as_mut() {
-            monitor.reset();
-        }
-        true
-    }
-
-    pub(super) fn quic_media_association(
-        &self,
-        source: FabricSourceHandle,
-        owner: ParticipantHandle,
-    ) -> Option<NonZeroU64> {
-        let bound = self.fabric_sources.get(&source)?;
-        let (association, enabled) = bound.quic_media?;
-        (enabled && bound.ingress.owner() == FabricOwner::Local(owner)).then_some(association)
-    }
-
-    pub(super) fn quic_data_association(
-        &self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-    ) -> Option<NonZeroU64> {
-        let bound = self.fabric_sources.get(&source)?;
-        let FabricIngress::Publisher {
-            participant, data, ..
-        } = &bound.ingress
-        else {
-            return None;
-        };
-        if *participant != publisher {
-            return None;
-        }
-        let DataPublisher::Quic(data) = data.as_deref()?;
-        data.sequence_anchor().map(|_| data.association())
-    }
-
-    pub(super) fn bind_quic_data_publisher(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        installation: crate::participant::data_fabric::QuicInstallation,
-        clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
-    ) -> bool {
-        use crate::participant::data_fabric::PublisherSource;
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return false;
-        };
-        let FabricIngress::Publisher {
-            participant,
-            incarnation,
-            data,
-            ..
-        } = &mut bound.ingress
-        else {
-            return false;
-        };
-        if *participant != publisher
-            || data.is_some()
-            || bound.fanout.emission().profile() != pulsebeam_core::fabric::Profile::Data
-        {
-            return false;
-        }
-        let endpoint = pulsebeam_proto::data_control::PublisherBinding {
-            source: *incarnation,
-        };
-        *data = Some(Box::new(DataPublisher::Quic(
-            PublisherSource::installed_quic(source, installation, endpoint, clock),
-        )));
-        true
-    }
-
-    pub(super) fn admit_quic_data(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        installation: crate::participant::data_fabric::QuicInstallation,
-        packet: &pulsebeam_core::fabric::BorrowedPacket<'_>,
-        now: pulsebeam_runtime::time::Instant,
-        time: crate::participant::data_fabric::DataTime,
-    ) -> Result<
-        crate::participant::event::FabricDataPosition<
-            crate::participant::data_fabric::QuicInstallation,
-        >,
-        crate::participant::data_fabric::Error,
-    > {
-        use crate::participant::data_fabric::Error;
-        let bound = self.fabric_sources.get_mut(&source).ok_or(Error::Fenced)?;
-        let FabricIngress::Publisher {
-            participant, data, ..
-        } = &mut bound.ingress
-        else {
-            return Err(Error::Fenced);
-        };
-        let Some(DataPublisher::Quic(data)) = data.as_deref_mut() else {
-            return Err(Error::Fenced);
-        };
-        if *participant != publisher || !data.matches(installation) {
-            return Err(Error::Fenced);
-        }
-        data.publish_quic(&mut bound.fanout, packet, now, time)
-    }
-
-    pub(super) fn offer_quic_fabric_data(
-        &mut self,
-        publisher: ParticipantHandle,
-        now: pulsebeam_runtime::time::Instant,
-        publication: &crate::participant::event::FabricDataPosition<
-            crate::participant::data_fabric::QuicInstallation,
-        >,
-    ) -> Result<Offers, Rejection> {
-        self.offer_installed_data(publisher, now, publication, |source, installation| {
-            matches!(source, DataPublisher::Quic(data) if data.matches(installation) && data.sequence_anchor().is_some())
-        })
-    }
-
-    fn offer_installed_data<I: Copy>(
-        &mut self,
-        publisher: ParticipantHandle,
-        now: pulsebeam_runtime::time::Instant,
-        publication: &crate::participant::event::FabricDataPosition<I>,
-        matches_live: impl FnOnce(&DataPublisher, I) -> bool,
-    ) -> Result<Offers, Rejection> {
-        let bound = self
-            .fabric_sources
-            .get_mut(&publication.source)
-            .ok_or(Rejection::Binding)?;
-        let FabricIngress::Publisher {
-            participant,
-            data: Some(data),
-            ..
-        } = &bound.ingress
-        else {
-            return Err(Rejection::Binding);
-        };
-        if *participant != publisher || !matches_live(data, publication.installation) {
-            return Err(Rejection::Binding);
-        }
-        let sequence = publication.sequence;
-        bound
-            .fanout
-            .endpoint_data(sequence)
-            .ok_or(Rejection::Stale)?;
-        let ordered = publication.reliable.map(|admission| admission.unit);
-        let mut report = bound
-            .fanout
-            .offer_retained_data(now, publication.arrival, sequence)?;
-        Self::forward_publisher_branches(bound, now, sequence, ordered, &mut report);
-        Ok(report)
     }
 
     pub(super) fn bind_fabric_media_identity(
@@ -2772,33 +2028,24 @@ impl ShardRuntime {
         else {
             return Ok(Offers::default());
         };
-        if let Some(sample) = assigned {
-            if let Some(ntp) = sample.sender_ntp {
-                bound
-                    .fanout
-                    .attach_sender_ntp(sequence, input.arrival.into(), ntp);
-            }
-            if bound.fanout.live_sequence_anchor(now) == Some(sequence) {
-                bound.publisher_timing = sample
-                    .projection
-                    .map(|(at, projection)| (sequence, at, projection));
-            }
-        }
-        if let Some(monitor) = bound.spatial_monitor.as_mut() {
-            monitor.observe(now, &report);
+        if let Some(sample) = assigned
+            && bound.fanout.live_sequence_anchor(now) == Some(sequence)
+        {
+            bound.publisher_timing = sample
+                .projection
+                .map(|(at, projection)| (sequence, at, projection));
         }
         if report.admitted_endpoint.is_some()
             && let Some(publisher) = &bound.direct_publisher
-            && let Some((image, arrival, sender_ntp)) = bound.fanout.delivery_image(sequence)
+            && let Some((image, arrival)) = bound.fanout.delivery_image(sequence)
         {
             publisher.publish(crate::fabric::Packet {
                 image,
                 position: sequence,
                 arrival,
-                sender_ntp,
             });
         }
-        Self::forward_publisher_branches(bound, now, sequence, None, &mut report);
+        Self::forward_publisher_branches(bound, now, sequence, &mut report);
         Ok(report)
     }
 
@@ -2823,7 +2070,7 @@ impl ShardRuntime {
             return Err(Rejection::Binding);
         }
         let mut report = bound.fanout.offer(now, arrival, sequence, packet)?;
-        Self::forward_publisher_branches(bound, now, sequence, None, &mut report);
+        Self::forward_publisher_branches(bound, now, sequence, &mut report);
         Ok(report)
     }
 
@@ -2901,13 +2148,11 @@ impl ShardRuntime {
         bound: &mut FabricSource,
         now: pulsebeam_runtime::time::Instant,
         sequence: u64,
-        ordered: Option<crate::route::fabric::local::DataExpectation>,
         report: &mut Offers,
     ) {
         let FabricIngress::Publisher {
             destinations,
             publisher_sends,
-            data,
             ..
         } = &mut bound.ingress
         else {
@@ -2917,25 +2162,7 @@ impl ShardRuntime {
             && let Some(frozen) = bound.fanout.transit(sequence)
         {
             for destination in destinations {
-                if ordered.is_some_and(|unit| {
-                    !data
-                        .as_deref()
-                        .and_then(DataPublisher::expectations)
-                        .is_some_and(|expected| {
-                            expected.has_shard(now, unit, destination.binding, &destination.route)
-                        })
-                }) {
-                    continue;
-                }
                 let outcome = frozen.work.enqueue(now, &mut destination.admissions, || {
-                    #[cfg(feature = "sim")]
-                    if frozen.packet.header().profile == pulsebeam_core::fabric::Profile::Data
-                        && destination.binding.origin != destination.binding.destination.shard()
-                        && crate::sim_metrics::drop_shard_data_offer(frozen.packet.payload())
-                    {
-                        // Simulate loss after admission, not mailbox backpressure.
-                        return true;
-                    }
                     destination.route.offer_fabric(ShardOffer {
                         binding: destination.binding,
                         interests_through: destination
@@ -2944,7 +2171,6 @@ impl ShardRuntime {
                         arrival: frozen.work.arrival(),
                         ready_at: frozen.ready_at,
                         sequence: frozen.work.sequence(),
-                        sender_ntp: frozen.sender_ntp,
                         packet: frozen.packet.clone().into_owned(),
                     })
                 });
@@ -3281,501 +2507,15 @@ impl ShardRuntime {
             .is_some_and(|source| source.ingress.authorizes(ingress))
     }
 
-    pub(super) fn accept_quic_data_expectation(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        admission: crate::participant::data_fabric::ReliableAdmission<
-            crate::participant::data_fabric::QuicInstallation,
-        >,
-        now: pulsebeam_runtime::time::Instant,
-        mut eligible: impl FnMut(
-            &SubscriberBindings,
-            FabricLocalBranch,
-            ParticipantHandle,
-        ) -> Option<NonZeroU64>,
-    ) -> bool {
-        if now >= admission.expires || self.local_fabric_publication(source, publisher).is_none() {
-            return false;
-        }
-        self.fabric_sources.get_mut(&source).is_some_and(|bound| {
-            if !matches!(&bound.ingress, FabricIngress::Publisher { data: Some(data), .. }
-                if matches!(data.as_ref(), DataPublisher::Quic(installed) if installed.matches(admission.installation)))
-            {
-                return false;
-            }
-            Self::accept_publisher_cohort(bound, source, now, admission.unit, admission.expires,
-                |branch, destination| eligible(&self.subscriber_bindings, branch, destination))
-        })
-    }
-
-    fn accept_publisher_cohort(
-        bound: &mut FabricSource,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        unit: crate::route::fabric::local::DataExpectation,
-        expires: pulsebeam_runtime::time::Instant,
-        mut eligible: impl FnMut(FabricLocalBranch, ParticipantHandle) -> Option<NonZeroU64>,
-    ) -> bool {
-        if !bound.fanout.accepts_data() {
-            return false;
-        }
-        let FabricIngress::Publisher {
-            destinations,
-            data: Some(data),
-            ..
-        } = &mut bound.ingress
-        else {
-            return false;
-        };
-        let Ok(accepted) = data
-            .expectation_slot()
-            .get_or_insert_with(Box::default)
-            .accept(
-                now,
-                Some(expires),
-                unit,
-                || {
-                    bound.fanout.destinations().filter_map(|(branch, dest)| {
-                        eligible(FabricLocalBranch { source, branch }, dest)
-                            .map(|incarnation| ((branch, dest), incarnation))
-                    })
-                },
-                || {
-                    let mut count = 0usize;
-                    let mut cohort = Vec::new();
-                    for destination in destinations.iter().filter(|dest| {
-                        dest.route.tx.is_live() && !dest.ordered_receivers.is_empty()
-                    }) {
-                        let remaining = MAX_BRANCHES.saturating_add(1).saturating_sub(count);
-                        let receivers: Box<[_]> = destination
-                            .ordered_receivers
-                            .iter()
-                            .take(remaining)
-                            .copied()
-                            .collect();
-                        count = count.saturating_add(receivers.len());
-                        cohort.push(crate::route::fabric::local::ShardDataCohort {
-                            binding: destination.binding,
-                            route: destination.route.clone(),
-                            receivers,
-                        });
-                        if count > MAX_BRANCHES {
-                            break;
-                        }
-                    }
-                    cohort
-                },
-            )
-        else {
-            return false;
-        };
-        if accepted == crate::route::fabric::local::ExpectationAdmission::First {
-            bound.freeze_publisher_expectation(unit, expires, now);
-            // Enter the same mailbox before live fragments.
-            if let Some(expectations) = bound.expectations_mut() {
-                expectations.send_initial_notices(now, unit, |route, notice| {
-                    #[cfg(feature = "sim")]
-                    crate::sim_metrics::record_shard_data_notice(&notice);
-                    Self::send_shard_data_notice(route, notice);
-                });
-            }
-        }
-        true
-    }
-
-    fn send_shard_data_notice(
-        route: crate::shard_update::CompiledRoute,
-        notice: crate::route::fabric::ShardDataExpectation,
-    ) {
-        crate::shard::worker::send_link_frame(
-            &route.tx,
-            route.clock_origin,
-            ShardFrame::FabricDataExpectation(notice),
-        );
-    }
-
-    pub(super) fn next_shard_data_notice(
-        &self,
-    ) -> Option<(
-        pulsebeam_runtime::time::Instant,
-        FabricSourceHandle,
-        ParticipantHandle,
-    )> {
-        self.fabric_sources
-            .iter()
-            .filter_map(|(&source, bound)| {
-                let FabricOwner::Local(publisher) = bound.ingress.owner() else {
-                    return None;
-                };
-                Some((bound.expectations()?.notice_deadline()?, source, publisher))
-            })
-            .min()
-    }
-
-    pub(super) fn tick_shard_data_notice(
-        &mut self,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        if let Some(bound) = self.fabric_sources.get_mut(&source) {
-            let FabricIngress::Publisher {
-                destinations,
-                data: Some(data),
-                ..
-            } = &mut bound.ingress
-            else {
-                return;
-            };
-            let Some(expectations) = data.expectation_slot().as_deref_mut() else {
-                return;
-            };
-            expectations.tick_notice(now, |route, notice| {
-                if destinations
-                    .iter()
-                    .any(|dest| dest.binding == notice.binding && dest.route == route)
-                {
-                    Self::send_shard_data_notice(route, notice);
-                }
-            });
-        }
-    }
-
-    pub(super) fn shard_receipt_publisher(
-        &self,
-        receipt: crate::route::fabric::ShardDataReceipt,
-    ) -> Option<(FabricSourceHandle, ParticipantHandle)> {
-        let track = self.track_handle(receipt.binding.publication)?;
-        let source = self.tracks.get(track)?.media.fabric()?;
-        let FabricOwner::Local(publisher) = self.fabric_sources.get(&source)?.ingress.owner()
-        else {
-            return None;
-        };
-        Some((source, publisher))
-    }
-
-    pub(super) fn resolve_shard_data_repair(
-        &self,
-        now: pulsebeam_runtime::time::Instant,
-        repair: crate::route::fabric::ShardDataRepair,
-    ) -> Option<(
-        FabricSourceHandle,
-        ParticipantHandle,
-        &crate::shard_update::CompiledRoute,
-        u16,
-    )> {
-        let track = self.track_handle(repair.binding.publication)?;
-        let source = self.tracks.get(track)?.media.fabric()?;
-        let bound = self.fabric_sources.get(&source)?;
-        let FabricIngress::Publisher {
-            participant,
-            destinations,
-            ..
-        } = &bound.ingress
-        else {
-            return None;
-        };
-        let destination = destinations.iter().find(|dest| {
-            dest.binding == repair.binding
-                && dest.route.tx.is_live()
-                && dest.ordered_receivers.contains(&repair.receiver)
-        })?;
-        bound.fanout.accepts_data().then_some(())?;
-        let count = bound
-            .expectations()?
-            .shard_repair_window(now, &destination.route, repair)?;
-        bound.reliable_quic_publisher()?;
-        Some((source, *participant, &destination.route, count))
-    }
-
-    pub(super) fn cached_data_original(
-        &self,
-        source: FabricSourceHandle,
-        fragment: crate::route::fabric::local::RepairFragment,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<(u64, &OwnedPacket, pulsebeam_runtime::time::Instant)> {
-        let bound = self.fabric_sources.get(&source)?;
-        let FabricIngress::Publisher {
-            data: Some(data), ..
-        } = &bound.ingress
-        else {
-            return None;
-        };
-        data.cached_original(&bound.fanout, fragment.unit_seq, fragment.index, now)
-    }
-
-    pub(super) fn record_shard_data_receipt(
-        &mut self,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        receipt: crate::route::fabric::ShardDataReceipt,
-    ) -> Option<crate::route::fabric::local::ReceiptAcceptance> {
-        let bound = self.fabric_sources.get_mut(&source)?;
-        bound.fanout.accepts_data().then_some(())?;
-        let FabricIngress::Publisher {
-            destinations,
-            data: Some(data),
-            ..
-        } = &mut bound.ingress
-        else {
-            return None;
-        };
-        let destination = destinations.iter().find(|dest| {
-            dest.binding == receipt.binding
-                && dest.route.tx.is_live()
-                && dest
-                    .ordered_receivers
-                    .iter()
-                    .any(|receiver| receiver.branch == receipt.branch)
-        })?;
-        data.expectation_slot()
-            .as_deref_mut()?
-            .record_shard_receipt(
-                now,
-                receipt.binding,
-                &destination.route,
-                receipt.unit,
-                receipt.branch,
-            )
-    }
-
-    pub(super) fn accept_shard_data_expectation(
-        &mut self,
-        notice: &crate::route::fabric::ShardDataExpectation,
-        now: pulsebeam_runtime::time::Instant,
-        mut receiver: impl FnMut(
-            &SubscriberBindings,
-            FabricLocalBranch,
-            ParticipantHandle,
-        ) -> Option<crate::route::fabric::ShardDataReceiver>,
-    ) -> Option<crate::route::fabric::local::ExpectationAdmission> {
-        if notice.receivers.is_empty() || notice.receivers.len() > MAX_BRANCHES {
-            return None;
-        }
-        let source = self.shard_fabric_source(notice.binding)?;
-        let bound = self.fabric_sources.get_mut(&source)?;
-        if !bound.fanout.accepts_data() {
-            return None;
-        }
-        let FabricIngress::Shard { expectations, .. } = &mut bound.ingress else {
-            return None;
-        };
-        expectations
-            .get_or_insert_with(Box::default)
-            .accept(
-                now,
-                Some(notice.expires),
-                notice.unit,
-                || {
-                    bound.fanout.destinations().filter_map(|(branch, dest)| {
-                        let current = receiver(
-                            &self.subscriber_bindings,
-                            FabricLocalBranch { source, branch },
-                            dest,
-                        )?;
-                        notice
-                            .receivers
-                            .contains(&current)
-                            .then_some(((branch, dest), current.branch))
-                    })
-                },
-                Vec::new,
-            )
-            .ok()
-    }
-
-    pub(super) fn accept_network_data_expectation(
-        &mut self,
-        notice: crate::route::fabric::NetworkDataExpectation,
-        now: pulsebeam_runtime::time::Instant,
-        mut eligible: impl FnMut(
-            &SubscriberBindings,
-            FabricLocalBranch,
-            ParticipantHandle,
-        ) -> Option<NonZeroU64>,
-    ) -> bool {
-        let parent = notice.parent;
-        let Some(source) = self.network_fabric_source(parent.destination) else {
-            return false;
-        };
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return false;
-        };
-        let FabricIngress::Network {
-            children,
-            expectations,
-            expected_parents,
-            ..
-        } = &mut bound.ingress
-        else {
-            return false;
-        };
-        if !bound.fanout.accepts_data()
-            || !children
-                .iter()
-                .any(|child| child.spec == parent && child.lifetime.is_live())
-        {
-            return false;
-        }
-        use crate::route::fabric::local::ExpectationAdmission;
-        match expectations.get_or_insert_with(Box::default).accept(
-            now,
-            Some(notice.expires),
-            notice.unit,
-            || {
-                bound.fanout.destinations().filter_map(|(branch, dest)| {
-                    eligible(
-                        &self.subscriber_bindings,
-                        FabricLocalBranch { source, branch },
-                        dest,
-                    )
-                    .map(|incarnation| ((branch, dest), incarnation))
-                })
-            },
-            Vec::new,
-        ) {
-            Ok(ExpectationAdmission::First) => expected_parents
-                .get_or_insert_with(Box::default)
-                .admit(now, parent, notice.unit, notice.expires, || ()),
-            Ok(ExpectationAdmission::Replay) => expected_parents
-                .as_deref()
-                .is_some_and(|units| units.contains(parent, notice.unit, now)),
-            Err(_) => false,
-        }
-    }
-
-    pub(super) fn next_publisher_data_expectation(
-        &self,
-    ) -> Option<(pulsebeam_runtime::time::Instant, FabricSourceHandle)> {
-        self.fabric_sources
-            .iter()
-            .filter_map(|(&source, bound)| {
-                let FabricIngress::Publisher {
-                    data_expectations, ..
-                } = &bound.ingress
-                else {
-                    return None;
-                };
-                Some((data_expectations.as_deref()?.deadline()?, source))
-            })
-            .min()
-    }
-
-    pub(super) fn tick_publisher_data_expectation(
-        &mut self,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::route::fabric::PublisherExpectationStep> {
-        let FabricIngress::Publisher {
-            data_expectations,
-            publisher_sends,
-            ..
-        } = &mut self.fabric_sources.get_mut(&source)?.ingress
-        else {
-            return None;
-        };
-        data_expectations.as_deref_mut()?.tick(now, |route| {
-            Self::publisher_path_live(publisher_sends, route, now)
-        })
-    }
-
     fn publisher_path_live(
         publisher_sends: &[PublisherHop],
         route: &CompiledPublisherSend,
         now: pulsebeam_runtime::time::Instant,
     ) -> bool {
-        use crate::route::fabric::hop_expectations::Path;
         route.tx.is_live()
             && publisher_sends
                 .iter()
                 .any(|hop| hop.route.matches(route) && now < hop.route.tx.expires())
-    }
-
-    pub(super) fn observe_publisher_data_expectation(
-        &mut self,
-        source: FabricSourceHandle,
-        observation: crate::route::fabric::PublisherObservation,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        let Some(bound) = self.fabric_sources.get_mut(&source) else {
-            return false;
-        };
-        let FabricIngress::Publisher {
-            data_expectations,
-            publisher_sends,
-            ..
-        } = &mut bound.ingress
-        else {
-            return false;
-        };
-        Self::publisher_path_live(publisher_sends, &observation.route, now)
-            && data_expectations.as_deref_mut().is_some_and(|tracker| {
-                tracker.observe(
-                    now,
-                    &observation.route,
-                    observation.unit,
-                    observation.outcome,
-                )
-            })
-    }
-
-    fn publisher_repair_window(
-        &self,
-        source: FabricSourceHandle,
-        lookup: &crate::route::fabric::relay::PublisherRepairLookup,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<(pulsebeam_runtime::time::Instant, u16)> {
-        let FabricIngress::Publisher {
-            data_expectations,
-            publisher_sends,
-            ..
-        } = &self.fabric_sources.get(&source)?.ingress
-        else {
-            return None;
-        };
-        if !Self::publisher_path_live(publisher_sends, &lookup.route, now) {
-            return None;
-        }
-        data_expectations
-            .as_deref()?
-            .confirmed_window(&lookup.route, lookup.request.fragment, now)
-    }
-
-    pub(super) fn locate_publisher_repair(
-        &self,
-        source: FabricSourceHandle,
-        lookup: &crate::route::fabric::relay::PublisherRepairLookup,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::route::fabric::relay::LocatedRepair> {
-        use crate::route::fabric::relay::{LocatedRepair, PeerRepairLookup};
-        let (expires, count) = self.publisher_repair_window(source, lookup, now)?;
-        let bound = self.fabric_sources.get(&source)?;
-        let (sequence, expires) = match &bound.ingress {
-            FabricIngress::Publisher {
-                data: Some(data), ..
-            } => {
-                let fragment = lookup.request.fragment;
-                let (sequence, packet, expiry) =
-                    data.cached_original(&bound.fanout, fragment.unit_seq, fragment.index, now)?;
-                if !pulsebeam_proto::data_record::wire_identity(packet.payload())
-                    .is_ok_and(|identity| identity.count == count)
-                {
-                    return None;
-                }
-                (sequence, expires.min(expiry))
-            }
-            _ => (
-                bound
-                    .fanout
-                    .cached_data_position(lookup.request.fragment, count, None, now)?,
-                expires,
-            ),
-        };
-        Some(LocatedRepair {
-            lookup: Box::new(PeerRepairLookup::Publisher(lookup.clone())),
-            sequence,
-            expires,
-        })
     }
 
     pub(super) fn answer_wan_rtx(
@@ -3909,358 +2649,17 @@ impl ShardRuntime {
     ) {
         use crate::route::fabric::relay::PeerRepairLookup;
         let located = &handoff.located;
-        let (source, window, count, fragment) = match located.lookup.as_ref() {
-            PeerRepairLookup::Refresh(_) => return,
-            PeerRepairLookup::Media(lookup) => {
-                if lookup.position == located.sequence
-                    && let Some((cached, expires)) =
-                        self.media_repair_cache(lookup, publisher_source, now)
-                {
-                    let expires = expires.min(located.expires);
-                    if now < expires {
-                        let _ = handoff
-                            .tx
-                            .try_send(now, expires, lookup.position, cached.clone());
-                    }
-                }
-                return;
-            }
-            PeerRepairLookup::Publisher(lookup) => {
-                let Some(source) = publisher_source else {
-                    return;
-                };
-                let Some((window, count)) = self.publisher_repair_window(source, lookup, now)
-                else {
-                    return;
-                };
-                (source, window, count, lookup.request.fragment)
-            }
-        };
-        let Some(bound) = self.fabric_sources.get(&source) else {
-            return;
-        };
-        let cached = match &bound.ingress {
-            FabricIngress::Publisher { data: Some(_), .. } => None,
-            _ => bound
-                .fanout
-                .cached_peer_data(located.sequence, fragment, count, None, now),
-        };
-        let Some((packet, cached_until)) = cached else {
-            return;
-        };
-        let expires = located.expires.min(window).min(cached_until);
-        if now >= expires {
-            return;
-        }
-        let _ = handoff
-            .tx
-            .try_send(now, expires, located.sequence, packet.clone());
-    }
-
-    pub(super) fn has_live_network_ingress(&self, source: FabricSourceHandle) -> bool {
-        self.fabric_sources.get(&source).is_some_and(|bound| matches!(&bound.ingress, FabricIngress::Network { children, .. } if children.iter().any(|child| child.lifetime.is_live())))
-    }
-
-    pub(super) fn next_fabric_data_propagation(
-        &self,
-    ) -> Option<(
-        pulsebeam_runtime::time::Instant,
-        FabricSourceHandle,
-        FabricOwner,
-    )> {
-        self.fabric_sources
-            .iter()
-            .filter_map(|(&source, bound)| {
-                Some((
-                    bound.expectations()?.deadline()?,
-                    source,
-                    bound.ingress.owner(),
-                ))
-            })
-            .min_by_key(|(deadline, source, _)| (*deadline, *source))
-    }
-
-    pub(super) fn next_fabric_delivery_report(
-        &self,
-    ) -> Option<(
-        pulsebeam_runtime::time::Instant,
-        FabricSourceHandle,
-        FabricDeliveryTarget,
-    )> {
-        self.fabric_sources
-            .iter()
-            .filter_map(|(&source, bound)| {
-                let deadline = bound.expectations()?.delivery_deadline()?;
-                let target = match bound.ingress.owner() {
-                    FabricOwner::Local(publisher) => {
-                        if bound.reliable_quic_publisher().is_some() {
-                            FabricDeliveryTarget::QuicPublisher(publisher)
-                        } else {
-                            return None;
-                        }
-                    }
-                    FabricOwner::Shard(binding) => FabricDeliveryTarget::ShardShadow(binding),
-                    FabricOwner::Network => return None,
-                };
-                Some((deadline, source, target))
-            })
-            .min_by_key(|(deadline, source, _)| (*deadline, *source))
-    }
-
-    pub(super) fn tick_fabric_delivery_report(
-        &mut self,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        write: impl FnOnce(
-            crate::route::fabric::local::DeliveryReport,
-        ) -> crate::route::fabric::local::ExpectationWrite,
-    ) {
-        if let Some(ledger) = self
-            .fabric_sources
-            .get_mut(&source)
-            .and_then(FabricSource::expectations_mut)
+        if let PeerRepairLookup::Media(lookup) = located.lookup.as_ref()
+            && lookup.position == located.sequence
+            && let Some((cached, expires)) = self.media_repair_cache(lookup, publisher_source, now)
         {
-            ledger.tick_delivery(now, write);
-        }
-    }
-
-    pub(super) fn tick_fabric_data_propagation(
-        &mut self,
-        source: FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        write: impl FnOnce(
-            &SubscriberBindings,
-            FabricLocalBranch,
-            ParticipantHandle,
-            crate::route::fabric::local::DataExpectation,
-            NonZeroU64,
-        ) -> crate::route::fabric::local::ExpectationWrite,
-    ) -> Option<crate::route::fabric::local::PropagationStep> {
-        let FabricSource {
-            ingress, fanout, ..
-        } = self.fabric_sources.get_mut(&source)?;
-        ingress
-            .expectations_mut()?
-            .tick(now, |(branch, destination), unit, incarnation| {
-                if !fanout.authorizes(branch, destination) {
-                    return crate::route::fabric::local::ExpectationWrite::Revoked;
-                }
-                write(
-                    &self.subscriber_bindings,
-                    FabricLocalBranch { source, branch },
-                    destination,
-                    unit,
-                    incarnation,
-                )
-            })
-    }
-
-    pub(super) fn settle_fabric_data_propagation(
-        &mut self,
-        destination: ParticipantHandle,
-        branch: FabricLocalBranch,
-        unit: crate::route::fabric::local::DataExpectation,
-        outcome: crate::route::fabric::local::PropagationOutcome,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        self.fabric_sources
-            .get_mut(&branch.source)
-            .is_some_and(|source| {
-                source.fanout.authorizes(branch.branch, destination)
-                    && source.expectations_mut().is_some_and(|ledger| {
-                        ledger.settle(now, unit, (branch.branch, destination), outcome)
-                    })
-            })
-    }
-
-    pub(super) fn record_fabric_assembly_receipt(
-        &mut self,
-        destination: ParticipantHandle,
-        branch: FabricLocalBranch,
-        incarnation: NonZeroU64,
-        unit: crate::route::fabric::local::DataExpectation,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::route::fabric::local::ReceiptAcceptance> {
-        let bound = self.fabric_sources.get_mut(&branch.source)?;
-        bound
-            .fanout
-            .authorizes(branch.branch, destination)
-            .then_some(())?;
-        bound.expectations_mut()?.record_receipt(
-            now,
-            unit,
-            (branch.branch, destination),
-            incarnation,
-        )
-    }
-
-    pub(super) fn request_quic_data_original(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        fragment: crate::route::fabric::local::RepairFragment,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> crate::participant::data_fabric::OriginalResolution {
-        use crate::participant::data_fabric::OriginalResolution;
-        let Some((data, fanout)) = self.quic_repair_publisher(source, publisher) else {
-            return OriginalResolution::Revoked;
-        };
-        data.request_original(fanout, fragment.unit_seq, fragment.index, now)
-    }
-
-    pub(super) fn settle_quic_original_unavailable(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        demand: pulsebeam_proto::data_control::OriginalDemand,
-        now: pulsebeam_runtime::time::Instant,
-    ) -> bool {
-        self.quic_repair_publisher(source, publisher)
-            .is_some_and(|(data, fanout)| data.original_unavailable(fanout, demand, now))
-    }
-
-    fn quic_repair_publisher(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-    ) -> Option<(
-        &mut crate::participant::data_fabric::PublisherSource<
-            crate::participant::data_fabric::QuicInstallation,
-        >,
-        &mut SourceFanout,
-    )> {
-        let bound = self.fabric_sources.get_mut(&source)?;
-        let FabricIngress::Publisher {
-            participant, data, ..
-        } = &mut bound.ingress
-        else {
-            return None;
-        };
-        let DataPublisher::Quic(data) = data.as_deref_mut()?;
-        (*participant == publisher && data.reliable() && data.sequence_anchor().is_some())
-            .then_some((data, &mut bound.fanout))
-    }
-
-    pub(super) fn repair_fanout(
-        &mut self,
-        source: FabricSourceHandle,
-    ) -> Option<(&mut SourceFanout, &Expectations)> {
-        let bound = self.fabric_sources.get_mut(&source)?;
-        let expectations = bound.ingress.expectations()?;
-        match bound.ingress.owner() {
-            FabricOwner::Local(_) if bound.reliable_quic_publisher().is_some() => {
-                Some((&mut bound.fanout, expectations))
+            let expires = expires.min(located.expires);
+            if now < expires {
+                let _ = handoff
+                    .tx
+                    .try_send(now, expires, lookup.position, cached.clone());
             }
-            FabricOwner::Shard(_) => Some((&mut bound.fanout, expectations)),
-            _ => None,
         }
-    }
-
-    pub(super) fn next_network_repair_expiry(
-        &self,
-    ) -> Option<(
-        pulsebeam_runtime::time::Instant,
-        FabricSourceHandle,
-        RepairTarget,
-        RepairRequest,
-    )> {
-        self.fabric_sources
-            .iter()
-            .filter_map(|(&source, bound)| {
-                if !matches!(bound.ingress, FabricIngress::Network { .. }) {
-                    return None;
-                }
-                let (expires, target, request) = bound.fanout.next_data_repair_expiry()?;
-                Some((expires, source, target, request))
-            })
-            .min_by_key(|(expires, _, _, request)| (*expires, request.id))
-    }
-
-    pub(super) fn next_fabric_data_repair(
-        &self,
-    ) -> Option<(
-        FabricSourceHandle,
-        FabricRepairSource,
-        crate::route::fabric::local::RepairWork,
-    )> {
-        self.fabric_sources
-            .iter()
-            .filter_map(|(&source, bound)| {
-                let owner = match bound.ingress.owner() {
-                    FabricOwner::Local(publisher) => {
-                        if bound.reliable_quic_publisher().is_some() {
-                            FabricRepairSource::QuicPublisher(publisher)
-                        } else {
-                            return None;
-                        }
-                    }
-                    FabricOwner::Shard(binding) => FabricRepairSource::Shard(binding),
-                    FabricOwner::Network => return None,
-                };
-                Some((source, owner, bound.fanout.next_data_repair()?))
-            })
-            .min_by_key(|(source, _, work)| (work.due, *source))
-    }
-
-    pub(super) fn admit_fabric_data<W: Into<crate::route::fabric::local::DataWrite>>(
-        &mut self,
-        handle: FabricLocalBranch,
-        destination: ParticipantHandle,
-        now: pulsebeam_runtime::time::Instant,
-        current_branch: Option<NonZeroU64>,
-        write: impl FnOnce(
-            u64,
-            PacketView<'_>,
-            Option<crate::route::fabric::local::RepairRequest>,
-            Option<NonZeroU64>,
-        ) -> W,
-    ) -> Option<crate::route::fabric::local::DataHandoff> {
-        let source = self.fabric_sources.get_mut(&handle.source)?;
-        if let FabricIngress::Network {
-            children, repairs, ..
-        } = &mut source.ingress
-        {
-            repairs.retain(|repair| {
-                let current = repair.target.branch != handle.branch
-                    || repair.target.destination != destination
-                    || current_branch == Some(repair.target.incarnation);
-                if current && repair.parent_at(children, now).is_some() {
-                    true
-                } else {
-                    source
-                        .fanout
-                        .cancel_data_repair(repair.target, repair.child.demand.request);
-                    false
-                }
-            });
-        }
-        // The WAN ingress has its own route-scoped expectation and repair binding.
-        let cohort_incarnation = match source.ingress {
-            FabricIngress::Network { .. } => None,
-            FabricIngress::Publisher { .. } | FabricIngress::Shard { .. } => current_branch,
-        };
-        let handoff = source.fanout.admit_data(
-            source.ingress.expectations(),
-            now,
-            (handle.branch, destination),
-            cohort_incarnation,
-            |ingress| source.ingress.authorizes(ingress),
-            write,
-        )?;
-        if let Some(completed) = handoff.completed
-            && let FabricIngress::Network { repairs, .. } = &mut source.ingress
-            && let Some(index) = repairs.iter().position(|repair| {
-                repair.target.branch == handle.branch
-                    && repair.target.destination == destination
-                    && repair.child.demand.request == completed
-            })
-        {
-            let mut repair = repairs.swap_remove(index);
-            repair
-                .ingress
-                .handoff(repair.child.route, repair.child.demand, now, || true);
-        }
-        Some(handoff)
     }
 
     pub(super) fn admit_fabric<T, E>(
@@ -4361,215 +2760,6 @@ mod tests {
         label: &str,
     ) -> crate::entity::PublicationKey {
         crate::entity::ConnectionId::new().fixture_publication(kind, label)
-    }
-
-    #[test]
-    fn ordered_readiness_requires_the_current_compiled_destination_and_incarnation() {
-        use crate::route::{
-            RouteId,
-            fabric::{ShardDataReady, ShardDataReceiver},
-        };
-        use crate::shard_update::CompiledRoute;
-        use pulsebeam_link::{Destination, LinkControl, LinkTime};
-
-        let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-        let origin = ShardId::new(0);
-        let address = NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1);
-        let mut runtime = ShardRuntime::new(origin);
-        let mut participants = SlotMap::<ParticipantHandle, ()>::with_key();
-        let publisher = participants.insert(());
-        let publication = publication_id(crate::entity::TrackKind::Data, "ordered");
-        let track = runtime.install_track(publication, None, Some(publisher), None);
-        let source = runtime
-            .install_fabric_source(track, publisher, Emission::DATA, None, None)
-            .unwrap();
-        let binding = ShardBinding {
-            destination: address,
-            publication,
-            origin,
-            incarnation: runtime.fabric_incarnation(source).unwrap(),
-        };
-        let current = ShardDataReady {
-            binding,
-            reference: 1,
-            receiver: ShardDataReceiver {
-                connection: crate::entity::ConnectionId::new(),
-                branch: NonZeroU64::MIN,
-            },
-        };
-        assert_eq!(runtime.set_shard_data_ready(current, true), None);
-        let mut links = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, mut rx) = links.create_port().unwrap();
-        let (_, tx) = links
-            .bind_send(Destination::Local {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap();
-        let plan = InstalledTrackPlan {
-            remote: vec![CompiledRoute {
-                address,
-                tx,
-                clock_origin: pulsebeam_runtime::time::Instant::now(),
-            }],
-            ..Default::default()
-        };
-        runtime.apply_fabric_plan(track, Some(plan));
-        assert_eq!(runtime.bind_shard_fabric_destination(binding, 1), Some(()));
-        let wrong_source = ShardDataReady {
-            binding: ShardBinding {
-                incarnation: NonZeroU64::MAX,
-                ..binding
-            },
-            ..current
-        };
-        assert_eq!(runtime.set_shard_data_ready(wrong_source, true), None);
-        assert_eq!(runtime.set_shard_data_ready(current, true), Some(()));
-        assert_eq!(runtime.set_shard_data_ready(current, true), Some(()));
-        use crate::route::fabric::{
-            ShardDataReceipt,
-            local::{
-                DataExpectation, DeliveryOutcome, ExpectationAdmission, ExpectationWrite,
-                ReceiptAcceptance, ShardDataCohort,
-            },
-        };
-        use pulsebeam_runtime::time::Duration;
-        let route = &runtime.fabric_plan(track).unwrap().remote[0].clone();
-        let now = route.clock_origin;
-        let expires = now + Duration::from_millis(250);
-        let unit = DataExpectation {
-            unit_seq: 1,
-            fragment_count: 1,
-        };
-        let silent = ShardDataReceiver {
-            connection: crate::entity::ConnectionId::new(),
-            branch: NonZeroU64::new(2).unwrap(),
-        };
-        use crate::participant::data_fabric::QuicInstallation;
-        use pulsebeam_agent_quic::data_bindings::DataBinding;
-        use pulsebeam_proto::state::{DataV1Delivery, QuicDataV1Parameters};
-        assert!(
-            runtime.bind_quic_data_publisher(
-                source,
-                publisher,
-                QuicInstallation {
-                    association: NonZeroU64::MIN,
-                    binding: DataBinding::from_parameters(QuicDataV1Parameters {
-                        binding_id: 1,
-                        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-                        incarnation: 1,
-                        delivery: DataV1Delivery::Reliable as i32,
-                        record_dd: false,
-                    })
-                    .unwrap(),
-                },
-                None
-            )
-        );
-        let FabricIngress::Publisher {
-            data: Some(data), ..
-        } = &mut runtime.fabric_sources.get_mut(&source).unwrap().ingress
-        else {
-            panic!("expected publisher")
-        };
-        let ledger = data.expectation_slot().get_or_insert_with(Box::default);
-        assert_eq!(
-            ledger.accept(
-                now,
-                Some(expires),
-                unit,
-                || [],
-                || vec![ShardDataCohort {
-                    binding,
-                    route: route.clone(),
-                    receivers: Box::new([current.receiver, silent]),
-                }]
-            ),
-            Ok(ExpectationAdmission::First)
-        );
-        assert!(ledger.has_shard(now, unit, binding, route));
-        runtime.tick_shard_data_notice(source, now);
-        let receipt = ShardDataReceipt {
-            binding,
-            unit,
-            branch: current.receiver.branch,
-        };
-        let wrong = ShardDataReceipt {
-            unit: DataExpectation {
-                fragment_count: 2,
-                ..unit
-            },
-            ..receipt
-        };
-        assert_eq!(runtime.record_shard_data_receipt(source, now, wrong), None);
-        assert_eq!(
-            runtime.record_shard_data_receipt(source, now, receipt),
-            Some(ReceiptAcceptance::First)
-        );
-        runtime.tick_fabric_delivery_report(source, now, |report| {
-            assert_eq!(
-                (report.unit, report.branch_incarnation, report.outcome),
-                (unit, receipt.branch, DeliveryOutcome::Confirmed)
-            );
-            ExpectationWrite::Queued
-        });
-        assert_eq!(
-            runtime.record_shard_data_receipt(source, now, receipt),
-            Some(ReceiptAcceptance::Replay)
-        );
-        let successor = ShardDataReady {
-            receiver: ShardDataReceiver {
-                branch: NonZeroU64::MAX,
-                ..current.receiver
-            },
-            ..current
-        };
-        assert_eq!(runtime.set_shard_data_ready(successor, true), Some(()));
-        assert_eq!(runtime.set_shard_data_ready(current, false), None);
-        assert_eq!(runtime.set_shard_data_ready(current, true), None);
-        runtime.tick_shard_data_notice(source, now + Duration::from_millis(100));
-        let mut sent = Vec::new();
-        assert_eq!(rx.try_recv_batch(&mut sent, 8), 2);
-        for received in sent {
-            let ShardFrame::FabricDataExpectation(notice) = received.packet else {
-                panic!("expected notice")
-            };
-            assert_eq!(
-                (notice.binding, notice.unit, notice.expires),
-                (binding, unit, expires)
-            );
-            assert_eq!(notice.receivers.as_ref(), &[current.receiver, silent]);
-        }
-        assert_eq!(
-            runtime.record_shard_data_receipt(
-                source,
-                now,
-                ShardDataReceipt {
-                    branch: successor.receiver.branch,
-                    ..receipt
-                }
-            ),
-            None
-        );
-        runtime.tick_shard_data_notice(source, expires);
-        assert!(runtime.next_shard_data_notice().is_none());
-        runtime.tick_fabric_delivery_report(source, expires, |report| {
-            assert_eq!(
-                (report.unit, report.branch_incarnation, report.outcome),
-                (unit, silent.branch, DeliveryOutcome::Unknown)
-            );
-            ExpectationWrite::Queued
-        });
-        assert!(
-            !runtime.fabric_sources[&source]
-                .expectations()
-                .unwrap()
-                .has_shard(expires, unit, binding, route)
-        );
-        assert_eq!(runtime.set_shard_data_ready(successor, false), Some(()));
-        assert_eq!(runtime.set_shard_data_ready(successor, false), None);
-        runtime.apply_fabric_plan(track, None);
-        assert_eq!(runtime.set_shard_data_ready(successor, true), None);
     }
 
     #[test]

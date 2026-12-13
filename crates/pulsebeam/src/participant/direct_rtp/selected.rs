@@ -319,7 +319,6 @@ fn evidence(
         marker,
         ingress: None,
         capture: None,
-        sender_ntp: delivery.packet.sender_ntp,
     }
 }
 

@@ -17,7 +17,7 @@ use pulsebeam_runtime::{
 
 use super::super::publisher_handoffs::Frame as HandoffFrame;
 use super::{
-    ControllerActor, Session, fabric_data, media_repair,
+    ControllerActor, Session, media_repair,
     ownership::{
         receipt::{
             Authority, Issuer, PeerTrust, epoch::Trust, standby::wire::Frame as StandbyFrame,
@@ -43,10 +43,6 @@ use crate::{
         link::wan::Carriage,
     },
     entity::ProjectRoomKey,
-    route::fabric::{
-        network_repair::{Interest, MAX_REPAIR_LIFETIME},
-        relay::LocatedRepair,
-    },
     shard_update::PublisherAnchor,
 };
 
@@ -56,7 +52,6 @@ const LIVENESS: Duration = Duration::from_secs(15);
 const FRAME_TTL: Duration = Duration::from_millis(450);
 const WAN_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(450);
 const RECEIVE_BUDGET: usize = 16;
-const EXPECTATION_BUDGET: usize = 32;
 pub(super) const REPAIR_LOOKUP_BUDGET: usize = 32;
 
 pub(in crate::control) struct Peer {
@@ -158,287 +153,10 @@ impl Transport {
     }
 }
 
-struct PendingExpectation {
-    frame: fabric_data::Frame,
-    expires: Instant,
-    receipts: Vec<oneshot::Receiver<bool>>,
-    failed: bool,
-}
-
-type LocationReceipt = oneshot::Receiver<Option<LocatedRepair>>;
-
-#[derive(Default)]
-pub(in crate::control) struct RepairLookups {
-    pending: Vec<PendingRepairLookup>,
-    paused_until: Option<Instant>,
-}
-
-struct PendingRepairLookup {
-    frame: fabric_data::RepairFrame,
-    expires: Instant,
-    phase: RepairLookupPhase,
-}
-
-enum RepairLookupPhase {
-    Resolving {
-        receipts: Vec<LocationReceipt>,
-        found: Option<LocatedRepair>,
-        conflicting: bool,
-    },
-    Reply {
-        found: Option<LocatedRepair>,
-        announced: bool,
-        repeat: bool,
-    },
-    Consumed(Option<pulsebeam_link::BindingId>),
-    Cancelled,
-    Silent,
-}
-
 #[cfg(test)]
 mod mesh_refinement;
 #[cfg(test)]
 mod tests;
-
-impl RepairLookups {
-    fn entry(
-        &mut self,
-        scope: fabric_data::Scope,
-        branch: NonZeroU64,
-        request: NonZeroU64,
-    ) -> Option<&mut PendingRepairLookup> {
-        self.pending.iter_mut().find(|entry| {
-            entry.frame.scope == scope
-                && entry.frame.branch == branch
-                && entry.frame.request.id == request
-        })
-    }
-
-    fn outside_reorder_window(&self, frame: fabric_data::RepairFrame) -> bool {
-        // Independent fragment lookups can arrive out of order on the DTLS lane.
-        // Keep exact replay state in pending and allow reordering within one unit's burst.
-        let width = u64::from(pulsebeam_proto::data_record::MAX_FRAGMENTS);
-        self.pending.iter().any(|entry| {
-            entry.frame.scope == frame.scope
-                && entry.frame.branch == frame.branch
-                && entry
-                    .frame
-                    .request
-                    .id
-                    .get()
-                    .saturating_sub(frame.request.id.get())
-                    >= width
-        })
-    }
-
-    pub(in crate::control) fn lookup(
-        &mut self,
-        frame: fabric_data::RepairFrame,
-        now: Instant,
-        stage: impl FnOnce() -> Vec<LocationReceipt>,
-    ) {
-        if let Some(entry) = self.entry(frame.scope, frame.branch, frame.request.id) {
-            if entry.frame == frame
-                && now < entry.expires
-                && let RepairLookupPhase::Reply { repeat, .. } = &mut entry.phase
-            {
-                *repeat = true;
-            }
-            return;
-        }
-        if self.paused_until.is_some_and(|limit| now < limit)
-            || self.pending.len() >= REPAIR_LOOKUP_BUDGET
-            || self.outside_reorder_window(frame)
-        {
-            return;
-        }
-        let Some(expires) = now.checked_add(MAX_REPAIR_LIFETIME) else {
-            return;
-        };
-        let receipts = stage();
-        if !receipts.is_empty() {
-            self.pending.push(PendingRepairLookup {
-                frame,
-                expires,
-                phase: RepairLookupPhase::Resolving {
-                    receipts,
-                    found: None,
-                    conflicting: false,
-                },
-            });
-        }
-    }
-
-    pub(in crate::control) fn flush(
-        &mut self,
-        now: Instant,
-        mut send: impl FnMut(fabric_data::RepairFrame) -> bool,
-    ) {
-        self.pending.retain_mut(|entry| {
-            if now >= entry.expires {
-                return false;
-            }
-            let frame = entry.frame;
-            entry.flush(now, |action| {
-                send(fabric_data::RepairFrame { action, ..frame })
-            });
-            true
-        });
-    }
-
-    pub(in crate::control) fn cancel(
-        &mut self,
-        frame: fabric_data::RepairFrame,
-        now: Instant,
-    ) -> Option<pulsebeam_link::BindingId> {
-        let expires = now.checked_add(MAX_REPAIR_LIFETIME)?;
-        if let Some(entry) = self.entry(frame.scope, frame.branch, frame.request.id) {
-            if entry.frame.request != frame.request {
-                return None;
-            }
-            entry.expires = entry.expires.max(expires);
-            return match std::mem::replace(&mut entry.phase, RepairLookupPhase::Cancelled) {
-                RepairLookupPhase::Consumed(binding) => binding,
-                _ => None,
-            };
-        }
-        if self.pending.len() >= REPAIR_LOOKUP_BUDGET {
-            // An unrecorded cancel cannot be followed by a new lookup during its lease.
-            self.paused_until = Some(expires);
-        } else {
-            self.pending.push(PendingRepairLookup {
-                frame,
-                expires,
-                phase: RepairLookupPhase::Cancelled,
-            });
-        }
-        None
-    }
-
-    fn ready_matching(
-        &mut self,
-        ready: fabric_data::WanRepairReady,
-        now: Instant,
-        matches_location: impl FnOnce(&LocatedRepair) -> bool,
-        handoff: impl FnOnce(LocatedRepair) -> Option<pulsebeam_link::BindingId>,
-    ) {
-        let Some(entry) = self
-            .entry(ready.scope, ready.branch, ready.request.id)
-            .filter(|entry| entry.frame.request == ready.request && now < entry.expires)
-        else {
-            return;
-        };
-        let RepairLookupPhase::Reply {
-            found,
-            announced: true,
-            ..
-        } = &mut entry.phase
-        else {
-            return;
-        };
-        if found.as_ref().is_some_and(|found| {
-            now < found.expires && ready.sequence == found.sequence && matches_location(found)
-        }) && let Some(mut located) = found.take()
-        {
-            located.expires = located.expires.min(entry.expires);
-            entry.phase = RepairLookupPhase::Consumed(handoff(located));
-        }
-    }
-}
-
-impl PendingRepairLookup {
-    fn flush(&mut self, now: Instant, send: impl FnOnce(fabric_data::RepairAction) -> bool) {
-        use fabric_data::RepairAction;
-        if let RepairLookupPhase::Resolving {
-            receipts,
-            found,
-            conflicting,
-        } = &mut self.phase
-        {
-            receipts.retain_mut(|receipt| match receipt.try_recv() {
-                Ok(Some(location)) => {
-                    *conflicting |= found.replace(location).is_some();
-                    false
-                }
-                Ok(None) => false,
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    *conflicting = true;
-                    false
-                }
-                Err(oneshot::error::TryRecvError::Empty) => true,
-            });
-            if !receipts.is_empty() {
-                return;
-            }
-            self.phase = if *conflicting {
-                RepairLookupPhase::Silent
-            } else {
-                RepairLookupPhase::Reply {
-                    found: found.take(),
-                    announced: false,
-                    repeat: true,
-                }
-            };
-        }
-        let RepairLookupPhase::Reply {
-            found,
-            announced,
-            repeat,
-        } = &mut self.phase
-        else {
-            return;
-        };
-        if !*repeat {
-            return;
-        }
-        if found.as_ref().is_some_and(|located| now >= located.expires) {
-            self.phase = RepairLookupPhase::Silent;
-            return;
-        }
-        let action =
-            found
-                .as_ref()
-                .map_or(RepairAction::Unavailable, |located| RepairAction::Located {
-                    sequence: located.sequence,
-                });
-        if send(action) {
-            *repeat = false;
-            *announced = matches!(action, RepairAction::Located { .. });
-        }
-    }
-}
-
-struct RepairInterest {
-    interest: Interest,
-    state: RepairInterestState,
-}
-
-enum RepairInterestState {
-    Lookup { sent: bool },
-    WanRepair(crate::route::fabric::network_repair::RepairChild),
-    Cancelled,
-}
-
-impl RepairInterest {
-    fn accepts_lookup_reply(&self, frame: fabric_data::RepairFrame, now: Instant) -> bool {
-        matches!(self.state, RepairInterestState::Lookup { sent: true })
-            && now < self.interest.expires
-            && self.frame(frame.action) == frame
-    }
-
-    fn frame(&self, action: fabric_data::RepairAction) -> fabric_data::RepairFrame {
-        fabric_data::RepairFrame {
-            scope: fabric_data::Scope {
-                key: self.interest.parent.ingress.key,
-                source: self.interest.parent.incarnation,
-            },
-            branch: self.interest.branch,
-            request: self.interest.request,
-            action,
-        }
-    }
-}
-
 type WanSample = (
     (crate::entity::ProjectRoomKey, PublisherAnchor),
     oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
@@ -465,9 +183,6 @@ struct Association {
     sender: transfer::Sender,
     pending_image: Option<PendingImage>,
     standby_cursor: usize,
-    data_expectations: Vec<PendingExpectation>,
-    repair_lookups: RepairLookups,
-    repair_interests: Vec<RepairInterest>,
     local_wan_receipts: Box<[super::relay::fabric::WanLiveRouteAck]>,
     local_wan_sources: Box<[WanSourceWindow]>,
     offer_cut: u64,
@@ -574,77 +289,6 @@ impl Peer {
             .is_some_and(|assoc| assoc.network == peer)
     }
 
-    pub(in crate::control) fn allows_wan_data_expectation(
-        &self,
-        expectation: &crate::route::fabric::PublisherExpectation,
-        now: Instant,
-    ) -> bool {
-        self.association.as_ref().is_some_and(|association| {
-            association.lane.is_ready()
-                && association
-                    .wan_publishers
-                    .allows_data_expectation(expectation, now)
-        })
-    }
-
-    pub(in crate::control) fn send_publisher_data_expectation(
-        &self,
-        expectation: crate::route::fabric::PublisherExpectation,
-        now: Instant,
-    ) {
-        self.send_data_expectation(
-            expectation.route.next,
-            expectation.route.publisher.incarnation,
-            expectation.unit,
-            expectation.expires.min(expectation.route.tx.expires()),
-            now,
-        );
-    }
-
-    fn send_data_expectation(
-        &self,
-        next: crate::route::fabric::LiveNextHop,
-        source: NonZeroU64,
-        unit: crate::route::fabric::local::DataExpectation,
-        expires: Instant,
-        now: Instant,
-    ) {
-        let Some(association) = self
-            .association
-            .as_ref()
-            .filter(|association| association.network == next.peer && association.lane.is_ready())
-        else {
-            return;
-        };
-        let milliseconds = expires
-            .saturating_duration_since(now)
-            .as_millis()
-            .min(2_000);
-        let Ok(lease_ms) = u16::try_from(milliseconds) else {
-            return;
-        };
-        let Some(expires_at) = u64::try_from(
-            expires
-                .saturating_duration_since(association.epoch)
-                .as_nanos(),
-        )
-        .ok()
-        .map(LinkTime) else {
-            return;
-        };
-        let frame = fabric_data::Frame {
-            scope: fabric_data::Scope {
-                key: next.key,
-                source,
-            },
-            unit,
-            action: fabric_data::Action::Expect { lease_ms },
-        };
-        if let Some(bytes) = frame.encode() {
-            let _ = association.lane.try_send(bytes, expires_at);
-        }
-    }
-
     pub(in crate::control) fn request_media_refresh(
         &self,
         interest: crate::route::fabric::network_repair::MediaInterest,
@@ -673,47 +317,6 @@ impl Peer {
             true
         } else {
             false
-        }
-    }
-
-    pub(in crate::control) fn request_repair(&mut self, interest: Interest, now: Instant) {
-        let Some(association) = self.association.as_mut().filter(|association| {
-            association.network == interest.parent.ingress.association
-                && interest.parent.window.is_some()
-                && association.lane.is_ready()
-        }) else {
-            return;
-        };
-        let pending = RepairInterest {
-            interest,
-            state: RepairInterestState::Lookup { sent: false },
-        };
-        let lookup = pending.frame(fabric_data::RepairAction::Lookup);
-        if now >= interest.expires
-            || now
-                .checked_add(MAX_REPAIR_LIFETIME)
-                .is_none_or(|limit| interest.expires > limit)
-            || association.repair_interests.len() >= REPAIR_LOOKUP_BUDGET
-            || association
-                .repair_interests
-                .iter()
-                .any(|pending| pending.frame(lookup.action) == lookup)
-        {
-            return;
-        }
-        association.repair_interests.push(pending);
-        self.next_step = self.next_step.min(now);
-    }
-
-    pub(in crate::control) fn cancel_repair(&mut self, interest: Interest, now: Instant) {
-        if let Some(association) = &mut self.association
-            && let Some(pending) = association
-                .repair_interests
-                .iter_mut()
-                .find(|pending| pending.interest == interest)
-        {
-            pending.state = RepairInterestState::Cancelled;
-            self.next_step = self.next_step.min(now);
         }
     }
 
@@ -848,9 +451,6 @@ impl Association {
             sender: transfer::Sender::default(),
             pending_image: None,
             standby_cursor: 0,
-            data_expectations: Vec::new(),
-            repair_lookups: RepairLookups::default(),
-            repair_interests: Vec::new(),
             local_wan_receipts: Box::default(),
             local_wan_sources: Box::default(),
             offer_cut: 0,
@@ -1180,52 +780,6 @@ impl Association {
             })
     }
 
-    fn receive_repair_control(
-        &mut self,
-        actor: &mut ControllerActor,
-        frame: fabric_data::RepairFrame,
-        now: Instant,
-    ) {
-        use fabric_data::RepairAction;
-        match frame.action {
-            RepairAction::Cancel => {
-                if let Some(binding) = self.repair_lookups.cancel(frame, now) {
-                    self.wan_repairs.cancel(actor, binding);
-                }
-            }
-            RepairAction::Lookup => {
-                if let Some(lookup) = self.wan_publishers.repair_lookup(self.network, frame, now) {
-                    self.repair_lookups
-                        .lookup(frame, now, || actor.stage_repair_lookups(vec![lookup]));
-                }
-            }
-            RepairAction::Located { sequence } => {
-                if let Some(pending) = self
-                    .repair_interests
-                    .iter_mut()
-                    .find(|pending| pending.accepts_lookup_reply(frame, now))
-                {
-                    pending.state = actor
-                        .stage_wan_repair_receive(now, pending.interest, sequence)
-                        .map_or(
-                            RepairInterestState::Cancelled,
-                            RepairInterestState::WanRepair,
-                        );
-                }
-            }
-            RepairAction::Unavailable => {
-                if let Some(index) = self
-                    .repair_interests
-                    .iter()
-                    .position(|pending| pending.accepts_lookup_reply(frame, now))
-                {
-                    let pending = self.repair_interests.swap_remove(index);
-                    actor.stage_unavailable_network_repair(pending.interest, now);
-                }
-            }
-        }
-    }
-
     fn receive_target_demand(
         &self,
         actor: &mut ControllerActor,
@@ -1307,201 +861,6 @@ impl Association {
                     .lookup_protected_wan_packet(fence, demand.position)
                     .map(media_repair::Receipt::Warm),
             });
-    }
-
-    fn receive_wan_repair_ready(
-        &mut self,
-        actor: &mut ControllerActor,
-        scope: fabric_data::Scope,
-        bytes: &[u8],
-        now: Instant,
-    ) {
-        use crate::route::fabric::{hop_expectations::Path, relay::PeerRepairLookup};
-        let Some((route, parent)) = self.wan_publishers.repair_parent(self.network, scope, now)
-        else {
-            return;
-        };
-        let Some(ready) = fabric_data::WanRepairReady::decode(bytes, parent.window.emission())
-        else {
-            return;
-        };
-        if parent
-            .window
-            .repair_window(ready.sequence, ready.window.ssrc())
-            .ok()
-            != Some(ready.window)
-        {
-            return;
-        }
-        self.repair_lookups.ready_matching(ready, now, |located| {
-            matches!(located.lookup.as_ref(), PeerRepairLookup::Publisher(lookup)
-                if lookup.route.matches(route) && lookup.branch == ready.branch && lookup.request == ready.request)
-        }, |mut located| {
-            located.expires = located.expires.min(route.tx.expires());
-            self.wan_repairs.start(actor, self.network, parent, ready, located, now)
-        });
-    }
-
-    fn flush_repair_interests(
-        &mut self,
-        actor: &mut ControllerActor,
-        now: Instant,
-        expires_at: LinkTime,
-    ) {
-        use fabric_data::RepairAction;
-        let lane = &self.lane;
-        self.repair_interests.retain_mut(|pending| {
-            if now >= pending.interest.expires {
-                actor.cancel_peer_repair_receive(pending.interest);
-                return false;
-            }
-            let demand_ttl = pending
-                .interest
-                .expires
-                .saturating_duration_since(self.epoch);
-            let deadline = expires_at.min(LinkTime::from_nanos(
-                u64::try_from(demand_ttl.as_nanos()).unwrap_or(u64::MAX),
-            ));
-            let action = match &pending.state {
-                RepairInterestState::Lookup { .. } => RepairAction::Lookup,
-                RepairInterestState::Cancelled => {
-                    actor.cancel_peer_repair_receive(pending.interest);
-                    RepairAction::Cancel
-                }
-                RepairInterestState::WanRepair(child) => {
-                    let receipt = actor
-                        .links
-                        .as_ref()
-                        .map_or(std::task::Poll::Ready(None), |links| {
-                            links.wan_repair_receive_state(pending.interest, *child, now)
-                        });
-                    match receipt {
-                        std::task::Poll::Pending => {}
-                        std::task::Poll::Ready(Some(window)) => {
-                            if let Some(bytes) = fabric_data::WanRepairReady::from_install(
-                                pending.interest.parent,
-                                *child,
-                                window,
-                            )
-                            .and_then(fabric_data::WanRepairReady::encode)
-                            {
-                                let _ = lane.try_send(bytes, deadline);
-                            }
-                        }
-                        std::task::Poll::Ready(None) => {
-                            pending.state = RepairInterestState::Cancelled;
-                        }
-                    }
-                    return true;
-                }
-            };
-            let sent = pending
-                .frame(action)
-                .encode()
-                .is_some_and(|bytes| lane.try_send(bytes, deadline).is_ok());
-            if sent && let RepairInterestState::Lookup { sent } = &mut pending.state {
-                *sent = true;
-            }
-            action != RepairAction::Cancel || !sent
-        });
-    }
-
-    fn flush_repair_lookups(&mut self, now: Instant, expires_at: LinkTime) {
-        let lane = &self.lane;
-        self.repair_lookups.flush(now, |response| {
-            response
-                .encode()
-                .is_some_and(|bytes| lane.try_send(bytes, expires_at).is_ok())
-        });
-    }
-
-    fn receive_data_expectation(
-        &mut self,
-        actor: &mut ControllerActor,
-        frame: fabric_data::Frame,
-        now: Instant,
-    ) {
-        let Some(mut expires) = frame.lease().and_then(|lease| now.checked_add(lease)) else {
-            return;
-        };
-        let Some(deadline) = actor
-            .links
-            .as_ref()
-            .and_then(|links| links.wan_data_receive_deadline(self.network, frame.scope, now))
-        else {
-            return;
-        };
-        expires = expires.min(deadline);
-        if self.data_expectations.len() >= EXPECTATION_BUDGET
-            || self.data_expectations.iter().any(|pending| {
-                pending.frame.scope == frame.scope && pending.frame.unit == frame.unit
-            })
-        {
-            return;
-        }
-        if let Some(receipts) = actor.stage_peer_data_expectation(self.network, frame, now) {
-            self.data_expectations.push(PendingExpectation {
-                frame,
-                expires,
-                receipts,
-                failed: false,
-            });
-        }
-    }
-
-    fn flush_data_expectations(
-        &mut self,
-        actor: &ControllerActor,
-        now: Instant,
-        expires_at: LinkTime,
-    ) {
-        use crate::route::fabric::local::PropagationOutcome;
-        let lane = &self.lane;
-        self.data_expectations.retain_mut(|pending| {
-            if now >= pending.expires {
-                return false;
-            }
-            let Some(deadline) = actor.links.as_ref().and_then(|links| {
-                links.wan_data_receive_deadline(self.network, pending.frame.scope, now)
-            }) else {
-                return false;
-            };
-            let ttl = pending
-                .expires
-                .min(deadline)
-                .saturating_duration_since(self.epoch);
-            let expires_at = expires_at.min(LinkTime::from_nanos(
-                u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX),
-            ));
-            pending
-                .receipts
-                .retain_mut(|receipt| match receipt.try_recv() {
-                    Ok(accepted) => {
-                        pending.failed |= !accepted;
-                        false
-                    }
-                    Err(oneshot::error::TryRecvError::Empty) => true,
-                    Err(oneshot::error::TryRecvError::Closed) => {
-                        pending.failed = true;
-                        false
-                    }
-                });
-            if !pending.failed && !pending.receipts.is_empty() {
-                return true;
-            }
-            let outcome = if pending.failed {
-                PropagationOutcome::Failed
-            } else {
-                PropagationOutcome::Confirmed
-            };
-            let response = fabric_data::Frame {
-                action: fabric_data::Action::Observed(outcome),
-                ..pending.frame
-            };
-            response
-                .encode()
-                .is_some_and(|bytes| lane.try_send(bytes, expires_at).is_err())
-        });
     }
 
     fn send_direct_interests(
@@ -1689,30 +1048,6 @@ impl Association {
                     self.media_repairs.ready(&bytes, demand, now);
                     continue;
                 }
-            }
-            if let Some(scope) = fabric_data::WanRepairReady::read_scope(&bytes) {
-                self.receive_wan_repair_ready(actor, scope, &bytes, now);
-                continue;
-            }
-            if let Some(frame) = fabric_data::RepairFrame::decode(&bytes) {
-                self.receive_repair_control(actor, frame, now);
-                continue;
-            }
-            if let Some(frame) = fabric_data::Frame::decode(&bytes) {
-                match frame.action {
-                    fabric_data::Action::Expect { .. } => {
-                        self.receive_data_expectation(actor, frame, now);
-                    }
-                    fabric_data::Action::Observed(_) => {
-                        if let Some(observation) =
-                            self.wan_publishers
-                                .data_observation(self.network, frame, now)
-                        {
-                            actor.stage_publisher_data_observations(vec![observation]);
-                        }
-                    }
-                }
-                continue;
             }
             match Frame::decode(&bytes) {
                 Some(Frame::WanImageChanged) => self.wan_refresh.pull = true,
@@ -1923,9 +1258,6 @@ impl Association {
                     now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
             }
         }
-        self.flush_repair_lookups(now, expires_at);
-        self.flush_data_expectations(actor, now, expires_at);
-        self.flush_repair_interests(actor, now, expires_at);
         self.flush_ownership_image(actor, now);
         let probe = self.accepts_direct_interest(actor)
             && self.send_direct_interests(actor, expires_at, now);

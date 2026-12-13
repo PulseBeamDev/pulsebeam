@@ -159,11 +159,6 @@ pub(crate) enum ReceiveCommand {
         children: Vec<ChildInstall<LiveNetworkChild>>,
         report: Report,
     },
-    Repair {
-        parent: LiveNetworkChild,
-        install: Box<ChildInstall<RepairChild>>,
-        report: Report,
-    },
     MediaRepair {
         install: Box<ChildInstall<MediaRepairChild>>,
         report: Report,
@@ -184,23 +179,19 @@ impl ReceiveCommand {
                 .iter()
                 .filter_map(|child| cutoff(&child.tx))
                 .collect(),
-            Self::Repair { install, .. } => cutoff(&install.tx).into_iter().collect(),
             Self::MediaRepair { install, .. } => cutoff(&install.tx).into_iter().collect(),
         }
     }
 
     fn report(self) -> Report {
         match self {
-            Self::Live { report, .. }
-            | Self::Repair { report, .. }
-            | Self::MediaRepair { report, .. } => report,
+            Self::Live { report, .. } | Self::MediaRepair { report, .. } => report,
         }
     }
 
     fn window(&self) -> Option<Window> {
         match self {
             Self::Live { children, .. } => children.first()?.child.window,
-            Self::Repair { install, .. } => install.child.window,
             Self::MediaRepair { install, .. } => Some(install.child.window),
         }
     }
@@ -222,24 +213,8 @@ enum Route {
 
 struct PendingRepair {
     route: RepairReceive,
-    receipt: RepairReceipt,
-}
-
-enum RepairReceipt {
-    Data(RepairChild, oneshot::Receiver<Option<RepairChild>>),
-    Media(
-        MediaRepairChild,
-        oneshot::Receiver<Option<MediaRepairChild>>,
-    ),
-}
-
-impl RepairReceipt {
-    fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<bool> {
-        match self {
-            Self::Data(child, receipt) => poll_receipt(*child, receipt, cx),
-            Self::Media(child, receipt) => poll_receipt(*child, receipt, cx),
-        }
-    }
+    child: MediaRepairChild,
+    receipt: oneshot::Receiver<Option<MediaRepairChild>>,
 }
 
 impl Route {
@@ -286,7 +261,7 @@ impl Route {
                     Poll::Pending
                 }
             }
-            Self::Repair(repair) => repair.receipt.poll(cx),
+            Self::Repair(repair) => poll_receipt(repair.child, &mut repair.receipt, cx),
         }
     }
 }
@@ -385,22 +360,6 @@ impl WanHost {
                     });
                 (result, report)
             }
-            ReceiveCommand::Repair {
-                parent,
-                install,
-                report,
-            } => {
-                let ChildInstall { child, tx, receipt } = *install;
-                let result = self
-                    .stage_repair_receive(now, parent, child, tx)
-                    .map(|route| {
-                        Route::Repair(Box::new(PendingRepair {
-                            route,
-                            receipt: RepairReceipt::Data(child, receipt),
-                        }))
-                    });
-                (result, report)
-            }
             ReceiveCommand::MediaRepair { install, report } => {
                 let ChildInstall { child, tx, receipt } = *install;
                 let result = self
@@ -408,7 +367,8 @@ impl WanHost {
                     .map(|route| {
                         Route::Repair(Box::new(PendingRepair {
                             route,
-                            receipt: RepairReceipt::Media(child, receipt),
+                            child,
+                            receipt,
                         }))
                     });
                 (result, report)

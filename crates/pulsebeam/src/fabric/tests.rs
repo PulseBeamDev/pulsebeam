@@ -36,7 +36,6 @@ fn packet(position: u32, raw: Option<&[u8]>) -> Packet {
         .into(),
         position: u64::from(position),
         arrival: Instant::now(),
-        sender_ntp: None,
     }
 }
 

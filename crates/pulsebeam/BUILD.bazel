@@ -54,7 +54,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = _DEPS + ["//agents/pulsebeam-agent-quic"],
+    deps = _DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -721,42 +721,6 @@ test_suite(
     ],
 )
 
-[
-    py_test(
-        name = name,
-        srcs = ["qa/exact_rust_witnesses.py"],
-        main = "qa/exact_rust_witnesses.py",
-        size = "small",
-        args = ["$(rootpath %s)" % owner] + witnesses,
-        data = [owner],
-        target_compatible_with = ["@platforms//os:linux"],
-        visibility = ["//visibility:private"],
-    )
-    for name, owner, witnesses in [
-        ("data_receipt_fanout_owner", ":unit_tests", [
-            "route::fabric::local::tests::reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff",
-            "route::fabric::local::tests::reliable_expectations_settle_wholly_missing_units_without_extending_retention",
-            "route::fabric::local::tests::reliable_propagation_retries_and_settles_only_the_current_exact_child",
-            "route::fabric::local::tests::two_child_delivery_requires_an_observed_receipt_per_recipient",
-            "route::fabric::hop_expectations::tests::replay_does_not_add_or_confirm_a_replacement_hop",
-            "shard::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
-        ]),
-        ("data_receipt_wire_owner", "//crates/pulsebeam-proto:default_unit_tests", [
-            "data_control::tests::literal_expectation_preserves_zero_identity_and_matches_exact_lifetime",
-            "data_control::tests::repair_identity_and_publisher_admission_are_not_delivery_receipts",
-        ]),
-    ]
-]
-
-test_suite(
-    name = "data_receipt_model",
-    tests = [
-        ":data_receipt_fanout_owner",
-        ":data_receipt_wire_owner",
-        "//crates/pulsebeam-simulator:data_receipt_expiry",
-    ],
-)
-
 py_test(
     name = "wan_demand_owner",
     srcs = ["qa/exact_rust_witnesses.py"],
@@ -797,11 +761,11 @@ py_test(
 
 filegroup(
     name = "calibration_inputs",
-    srcs = ["src/control/controller.rs", "src/route/fabric/local.rs", "src/shard/router.rs"],
+    srcs = ["src/control/controller.rs", "src/fabric.rs"],
 )
 sfu_variant_sources(glob(["README.md", "src/**"], exclude = ["src/bin/**"]))
 
-_SIM_DEPS = all_crate_deps(normal = True) + ["//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-clock", "//crates/pulsebeam-membership", "//agents/pulsebeam-agent-quic:pulsebeam-agent-quic-sim", "//crates/pulsebeam-transport:dtls_srtp", ":regional_proto"]
+_SIM_DEPS = all_crate_deps(normal = True) + ["//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-clock", "//crates/pulsebeam-membership", "//crates/pulsebeam-transport:dtls_srtp", ":regional_proto"]
 
 SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + variant for variant in VARIANTS}
 
@@ -856,7 +820,7 @@ rust_binary(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-udp:pulsebeam-udp", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core:pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-runtime:pulsebeam-runtime", "//crates/pulsebeam-membership", "//agents/pulsebeam-agent-quic", "//crates/pulsebeam-transport:dtls_srtp"] + [":pulsebeam"],
+    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-udp:pulsebeam-udp", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core:pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-runtime:pulsebeam-runtime", "//crates/pulsebeam-membership", "//crates/pulsebeam-transport:dtls_srtp"] + [":pulsebeam"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -906,7 +870,6 @@ rust_test(
         "protected_send_receipts_charge_only_live_windows_on_the_hop",
         "warm_receive_relays_authenticated_media_without_installing_a_shard_route",
         "omission_metadata_requires_explicit_selection_on_the_live_window",
-        "sparse_repair_requires_exact_receipt_and_live_parent",
         "provisioned_reverse_and_wan_sockets_cannot_activate_either_carrier",
         "wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
         "regional_control_is_ready_before_pinned_wan_media_delivery",
@@ -933,7 +896,6 @@ rust_test(
         "//agents/pulsebeam-agent-lite:packet_client",
         ":lite_fixture",
         "//agents/pulsebeam-agent-native",
-        "//agents/pulsebeam-agent-quic",
         "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
         "//crates/pulsebeam-testdata:pulsebeam-testdata",
         "//server/rust:pulsebeam-server",

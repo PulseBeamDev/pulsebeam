@@ -63,10 +63,7 @@ impl NativeSession {
                 let is_data = address.kind == wire::TrackKind::Data as i32;
                 if matches!(
                     transport.transport,
-                    Some(
-                        wire::track_binding::Transport::SctpDataV1(_)
-                            | wire::track_binding::Transport::QuicDataV1(_)
-                    )
+                    Some(wire::track_binding::Transport::SctpDataV1(_))
                 ) != is_data
                     || is_data != state.data_v1.is_some()
                 {
@@ -87,7 +84,7 @@ impl NativeSession {
                         },
                     )),
                 };
-                if validation::validate_spec_for(&exact, self.binding_profile).is_err() {
+                if validation::validate_spec(&exact).is_err() {
                     return self.fail_logical_binding(
                         reference,
                         failure(wire::FailureCode::InvalidConfiguration),

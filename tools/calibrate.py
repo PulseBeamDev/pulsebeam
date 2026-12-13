@@ -12,6 +12,7 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 CASES = {"local-fanout": "local_fanout", "remote-fanout": "remote_fanout", "materialization": "materialization"}
+DEFECTS = {"local-fanout": "fanout", "remote-fanout": "fanout", "materialization": "materialization"}
 OWNER = "//crates/pulsebeam-simulator:calibration_replay"
 
 
@@ -65,7 +66,7 @@ def classify(claim, variant, record, events):
                 return infrastructure
             receipts[phase].add(recipient)
         elif kind == "http":
-            if not premise_seen or details.get("method") != "POST" or not details.get("uri", "").endswith("/api/v1/native"):
+            if not premise_seen or details.get("method") != "POST" or not details.get("uri", "").endswith("/api/v1/native/webrtc"):
                 return infrastructure
             http.append(details)
         elif kind == "retry":
@@ -167,9 +168,10 @@ def main():
     if not 0 <= options.seed < 2**64 or not math.isfinite(options.case_timeout) or options.case_timeout <= 0:
         parser.error("seed must fit u64 and host deadline must be finite and positive")
     variants = {name: (binary, provenance) for name, binary, provenance in options.variant}
-    if len(options.variant) != 3 or set(variants) != set(CASES):
-        parser.error("exactly the three finite SFU variants are required")
-    selections = [("control", claim) for claim in CASES] + [(claim, claim) for claim in CASES]
+    expected = set(DEFECTS.values())
+    if len(options.variant) != len(expected) or set(variants) != expected:
+        parser.error(f"required SFU variants: {sorted(expected)}")
+    selections = [("control", claim) for claim in CASES] + [(defect, claim) for claim, defect in DEFECTS.items()]
     if options.replay_bundle:
         try:
             replay = json.loads((Path(options.replay_bundle) / "replay.json").read_text())

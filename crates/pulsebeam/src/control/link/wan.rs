@@ -13,9 +13,7 @@ use crate::{
     link::wan_host::{self, ChildInstall, Commands, ReceiveCommand},
     route::fabric::{
         LiveNetworkChild,
-        network_repair::{
-            Demand, Interest, MAX_REPAIR_LIFETIME, MediaRepairChild, RepairChild, RepairRoute,
-        },
+        network_repair::{MAX_REPAIR_LIFETIME, MediaRepairChild},
     },
 };
 
@@ -57,21 +55,6 @@ pub(in crate::control) struct RepairSendPermit {
     pub window: Window,
 }
 
-impl From<crate::control::controller::peer_ownership::fabric_data::WanRepairReady>
-    for RepairSendPermit
-{
-    fn from(
-        ready: crate::control::controller::peer_ownership::fabric_data::WanRepairReady,
-    ) -> Self {
-        Self {
-            live: ready.scope.key,
-            source: ready.scope.source,
-            position: ready.sequence,
-            window: ready.window,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::control) enum Carriage {
     Ownership,
@@ -92,12 +75,7 @@ struct Receive {
     window: Window,
     pending: Option<oneshot::Receiver<Result<Window, wan_host::Error>>>,
     live: Option<LiveAdvertisement>,
-    repair: Option<ReceiveRepair>,
-}
-
-enum ReceiveRepair {
-    Data(Box<(Interest, RepairChild)>),
-    Media(MediaRepairChild),
+    repair: Option<MediaRepairChild>,
 }
 
 struct LiveAdvertisement {
@@ -1144,62 +1122,6 @@ impl Links {
         }
     }
 
-    fn wan_data_receive(
-        &self,
-        peer: NetworkId,
-        scope: crate::control::controller::peer_ownership::fabric_data::Scope,
-        now: Instant,
-    ) -> Option<(&Receive, &LiveAdvertisement)> {
-        let label = NonZeroU32::new(u32::from_be_bytes(scope.key.to_bytes()))?;
-        let receive = self.wan.get(&peer)?.receives.get(&label)?;
-        let live = receive.live.as_ref()?;
-        (receive.pending.is_none()
-            && now < receive.expires()
-            && live.ack.incarnation == scope.source
-            && live.ack.window.profile() == fabric::Profile::Data
-            && receive.bindings.len() == live.children.len()
-            && receive.bindings.iter().all(|(_, tx)| tx.is_live())
-            && live.children.iter().all(|child| {
-                self.allows_live_scope(
-                    live.canonical_ingress,
-                    live.ack.room,
-                    live.ack.publication,
-                    child.destination,
-                )
-            }))
-        .then_some((receive, live))
-    }
-
-    pub(in crate::control) fn wan_data_receive_deadline(
-        &self,
-        peer: NetworkId,
-        scope: crate::control::controller::peer_ownership::fabric_data::Scope,
-        now: Instant,
-    ) -> Option<Instant> {
-        self.wan_data_receive(peer, scope, now)
-            .map(|(receive, _)| receive.expires())
-    }
-
-    pub(in crate::control) fn wan_data_expectations(
-        &self,
-        peer: NetworkId,
-        frame: crate::control::controller::peer_ownership::fabric_data::Frame,
-        now: Instant,
-    ) -> Option<Vec<crate::route::fabric::NetworkDataExpectation>> {
-        let (receive, live) = self.wan_data_receive(peer, frame.scope, now)?;
-        let expires = now.checked_add(frame.lease()?)?.min(receive.expires());
-        Some(
-            live.children
-                .iter()
-                .map(|&parent| crate::route::fabric::NetworkDataExpectation {
-                    parent,
-                    expires,
-                    unit: frame.unit,
-                })
-                .collect(),
-        )
-    }
-
     pub(in crate::control) fn wan_video_share(
         &self,
         network: NetworkId,
@@ -1349,107 +1271,6 @@ impl Links {
         offers.into_boxed_slice()
     }
 
-    pub(in crate::control) fn stage_wan_repair_receive(
-        &mut self,
-        now: Instant,
-        interest: Interest,
-        sequence: u64,
-        stage_child: impl FnOnce(RepairChild, BindingCutoff) -> oneshot::Receiver<Option<RepairChild>>,
-    ) -> Result<RepairChild, BindError> {
-        self.reap();
-        let parent = interest.parent;
-        let live = parent.window.ok_or(BindError::UnsupportedProfile)?;
-        if !self.allows_wan_repair_interest(interest, now) {
-            return Err(BindError::Closed);
-        }
-        if now >= interest.expires
-            || now
-                .checked_add(MAX_REPAIR_LIFETIME)
-                .is_none_or(|maximum| interest.expires > maximum)
-        {
-            return Err(BindError::Closed);
-        }
-        let peer = self
-            .wan
-            .get_mut(&parent.ingress.association)
-            .ok_or(BindError::Closed)?;
-        if peer.receives.len() >= RECEIVE_LIMIT {
-            return Err(BindError::Capacity);
-        }
-        if peer.receives.values().any(|receive| {
-            matches!(receive.repair.as_ref(), Some(ReceiveRepair::Data(data)) if data.0 == interest)
-        }) {
-            return Err(BindError::Closed);
-        }
-        let ssrc = peer.allocate_label()?;
-        let window = live
-            .repair_window(sequence, ssrc)
-            .map_err(|_| BindError::UnsupportedProfile)?;
-        let child = RepairChild {
-            parent: parent.ingress,
-            route: RepairRoute {
-                ingress: FabricIngress {
-                    association: parent.ingress.association,
-                    key: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
-                    purpose: pulsebeam_link::FabricPurpose::RepairOnly,
-                },
-                publication: parent.publication,
-                source: parent.incarnation,
-                branch: interest.branch,
-                major: parent.major,
-                revision: parent.revision,
-                emission: parent.emission,
-            },
-            destination: parent.destination,
-            receiver: interest.receiver,
-            demand: Demand {
-                request: interest.request,
-                sequence,
-                expires: interest.expires,
-            },
-            window: Some(window),
-        };
-        let bindings = self.bind_wan_locals(&[child.destination])?;
-        let Some((tx, cutoff)) = bindings
-            .first()
-            .and_then(|(_, tx)| Some((tx, tx.local_cutoff()?)))
-        else {
-            unbind(&mut self.control, bindings);
-            return Err(BindError::Closed);
-        };
-        let install = ChildInstall {
-            child,
-            tx: tx.clone(),
-            receipt: stage_child(child, cutoff),
-        };
-        let (report, installed) = oneshot::channel();
-        let Some(peer) = self.wan.get_mut(&parent.ingress.association) else {
-            unbind(&mut self.control, bindings);
-            return Err(BindError::Closed);
-        };
-        if let Err(error) = peer.commands.try_send(ReceiveCommand::Repair {
-            parent,
-            install: Box::new(install),
-            report,
-        }) {
-            unbind(&mut self.control, bindings);
-            return Err(error);
-        }
-        peer.receives.insert(
-            ssrc,
-            Receive {
-                expires: interest.expires,
-                deadline: None,
-                bindings,
-                window,
-                pending: Some(installed),
-                live: None,
-                repair: Some(ReceiveRepair::Data(Box::new((interest, child)))),
-            },
-        );
-        Ok(child)
-    }
-
     fn wan_repair_parent_deadline(
         &self,
         parent: LiveNetworkChild,
@@ -1477,17 +1298,6 @@ impl Links {
                         == Some(crate::link::delivery_tag(parent.destination))
             }))
         .then_some(receive.expires())
-    }
-
-    pub(in crate::control) fn allows_wan_repair_interest(
-        &self,
-        interest: Interest,
-        now: Instant,
-    ) -> bool {
-        now < interest.expires
-            && self
-                .wan_repair_parent_deadline(interest.parent, now)
-                .is_some_and(|deadline| interest.expires <= deadline)
     }
 
     pub(in crate::control) fn stage_wan_media_repair_receive(
@@ -1524,9 +1334,10 @@ impl Links {
         if peer.receives.len() >= RECEIVE_LIMIT {
             return Err(BindError::Capacity);
         }
-        if peer.receives.values().any(|receive| matches!(receive.repair.as_ref(),
-            Some(ReceiveRepair::Media(child)) if child.parent == parent && child.position == position))
-        {
+        if peer.receives.values().any(|receive| {
+            matches!(receive.repair.as_ref(),
+            Some(child) if child.parent == parent && child.position == position)
+        }) {
             return Err(BindError::Closed);
         }
         let label = peer.allocate_label()?;
@@ -1573,7 +1384,7 @@ impl Links {
                 window,
                 pending: Some(installed),
                 live: None,
-                repair: Some(ReceiveRepair::Media(child)),
+                repair: Some(child),
             },
         );
         Ok(child)
@@ -1589,7 +1400,7 @@ impl Links {
             .get(&child.parent.ingress.association)
             .and_then(|peer| peer.receives.get(&child.window.ssrc()))
             .filter(|receive| {
-                matches!(receive.repair.as_ref(), Some(ReceiveRepair::Media(expected)) if *expected == child)
+                receive.repair == Some(child)
                     && now < receive.expires()
                     && receive.bindings.iter().any(|(_, tx)| tx.is_live())
             })
@@ -1609,54 +1420,16 @@ impl Links {
         }
     }
 
-    pub(in crate::control) fn wan_repair_receive_state(
-        &self,
-        interest: Interest,
-        child: RepairChild,
-        now: Instant,
-    ) -> Poll<Option<Window>> {
-        if !self.allows_wan_repair_interest(interest, now) {
-            return Poll::Ready(None);
-        }
-        let route = child
-            .window
-            .and_then(|window| {
-                self.wan
-                    .get(&interest.parent.ingress.association)?
-                    .receives
-                    .get(&window.ssrc())
-            })
-            .filter(|receive| {
-                matches!(receive.repair.as_ref(), Some(ReceiveRepair::Data(data)) if **data == (interest, child))
-                    && now < receive.expires()
-                    && receive.bindings.iter().any(|(_, tx)| tx.is_live())
-            });
-        match route {
-            Some(receive) if receive.pending.is_some() => Poll::Pending,
-            Some(receive) => Poll::Ready(Some(receive.window)),
-            None => Poll::Ready(None),
-        }
-    }
-
     pub(in crate::control) fn cancel_wan_media_repair(&mut self, child: MediaRepairChild) {
         let Some(peer) = self.wan.get_mut(&child.parent.ingress.association) else {
             return;
         };
         let label = child.window.ssrc();
-        if peer.receives.get(&label).is_some_and(|receive| {
-            matches!(receive.repair.as_ref(), Some(ReceiveRepair::Media(expected)) if *expected == child)
-        }) && let Some(receive) = peer.receives.remove(&label) {
-            unbind(&mut self.control, receive.bindings);
-        }
-    }
-
-    pub(in crate::control) fn cancel_wan_repair(&mut self, interest: Interest) {
-        let Some(peer) = self.wan.get_mut(&interest.parent.ingress.association) else {
-            return;
-        };
-        if let Some(label) = peer.receives.iter().find_map(|(&label, receive)| {
-            matches!(receive.repair.as_ref(), Some(ReceiveRepair::Data(data)) if data.0 == interest).then_some(label)
-        }) && let Some(receive) = peer.receives.remove(&label)
+        if peer
+            .receives
+            .get(&label)
+            .is_some_and(|receive| receive.repair == Some(child))
+            && let Some(receive) = peer.receives.remove(&label)
         {
             unbind(&mut self.control, receive.bindings);
         }

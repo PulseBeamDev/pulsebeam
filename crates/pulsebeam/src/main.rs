@@ -258,8 +258,7 @@ async fn run(
         .runtime_profile(execution.profile, execution.shards_per_worker)
         .with_http_api(args.http_listen)
         .with_key_registry(key_registry)
-        .with_internal_metrics(args.internal_listen)
-        .with_native_quic();
+        .with_internal_metrics(args.internal_listen);
 
     let node_builder = match cluster {
         Some(options) => node_builder.with_cluster(options),
@@ -322,18 +321,11 @@ mod tests {
     }
 
     #[test]
-    fn native_quic_uses_the_rtc_advertisement_without_tls_flags() {
+    fn development_advertises_both_loopback_families() {
         let args = Args::try_parse_from(["pulsebeam", "--dev"]).unwrap();
         let advertised = advertised_ips(args.dev, args.iface.as_deref());
         assert_eq!(advertised.len(), 2);
         assert!(advertised.iter().all(IpAddr::is_loopback));
-        for invalid in [
-            ["--quic-host", "edge.example"],
-            ["--quic-key", "key.pem"],
-            ["--quic-cert", "cert.pem"],
-        ] {
-            assert!(Args::try_parse_from(["pulsebeam", invalid[0], invalid[1]]).is_err());
-        }
     }
 
     #[test]

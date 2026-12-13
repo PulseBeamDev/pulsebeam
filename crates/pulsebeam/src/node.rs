@@ -53,7 +53,6 @@ type SteeringFactory =
     Box<dyn FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send>;
 
 pub use crate::ice_tcp::Limits as IceTcpLimits;
-use pulsebeam_agent_quic::transport::ServerTls as NativeQuicTls;
 
 /// Media TCP is independent of HTTP signaling and metrics listeners.
 #[derive(Clone, Debug)]
@@ -108,7 +107,6 @@ pub struct NodeBuilder {
     local_addr: Option<SocketAddr>,
     external_addrs: Vec<SocketAddr>,
     advertise_bound_udp: bool,
-    native_quic: bool,
 
     // Dependencies (Transport / Logic)
     rng: Option<rand::Rng>,
@@ -180,7 +178,6 @@ impl NodeBuilder {
             local_addr: None,
             external_addrs: Vec::new(),
             advertise_bound_udp: false,
-            native_quic: false,
             rng: None,
             udp_mode: UdpMode::Batch,
             #[cfg(not(test))]
@@ -370,12 +367,6 @@ impl NodeBuilder {
 
     fn configured_shard_count(&self) -> std::io::Result<usize> {
         self.shard_runtime.shard_count()
-    }
-
-    /// Serve authenticated Native QUIC on the advertised RTC UDP addresses.
-    pub fn with_native_quic(mut self) -> Self {
-        self.native_quic = true;
-        self
     }
 
     /// Set the local bind address for UDP/TCP transports.
@@ -662,7 +653,6 @@ impl NodeBuilder {
             advertised_addrs.first().copied(),
             self.configured_shard_count()?,
             self.udp_mode,
-            self.native_quic,
         )
         .await?;
         self.run_bound(
@@ -766,26 +756,6 @@ impl NodeBuilder {
                 "node is running fewer logical shards than configured"
             );
         }
-
-        let quic = if self.native_quic {
-            anyhow::ensure!(
-                !self.tcp_only && self.key_registry.is_some() && self.http_api.is_some(),
-                "QUIC requires RTC UDP, native admission and a key registry"
-            );
-            let endpoints = udp_advertisement(&udp_sockets, &advertised_addrs);
-            anyhow::ensure!(
-                pulsebeam_proto::native_quic::valid_endpoints(&endpoints),
-                "QUIC requires concrete advertised RTC UDP addresses on a common port"
-            );
-            let tls = NativeQuicTls::generate()?;
-            let advertisement = crate::control::controller::QuicAdvertisement {
-                endpoints,
-                leaf_sha256: tls.leaf_pin()?,
-            };
-            Some((tls, advertisement))
-        } else {
-            None
-        };
 
         let steering = match self.steering {
             Some(attach) => Some(attach(&udp_sockets).context("attaching UDP steering")?),
@@ -968,12 +938,6 @@ impl NodeBuilder {
             let (clock_tx, clock_rx) = mailbox::bounded(core::num::NonZeroUsize::MIN);
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
-            let quic = quic.as_ref().map(|(tls, _)| -> Result<_> {
-                let shard = u16::try_from(shard_id.index()).context("QUIC shard index exceeds CID prefix")?;
-                crate::shard::quic::ingress::Ingress::on_shard(tls.listener_config()?, shard, clock_origin.into_std())
-                    .context("configuring shard QUIC endpoint")
-            }).transpose()?;
-            let controller = controller_command_tx.clone();
             let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
                 .context("missing dataplane workers")?;
             let fabric = fabric.clone().with_launcher(
@@ -1000,9 +964,6 @@ impl NodeBuilder {
                         clock_rx,
                     );
                     shard.enable_fabric(fabric);
-                    if let Some(ingress) = quic {
-                        shard.enable_quic(ingress, controller);
-                    }
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
                 };
 
@@ -1039,9 +1000,6 @@ impl NodeBuilder {
             view_writers,
         );
         controller.set_ownership_mode(ownership_mode);
-        if let Some((_, advertisement)) = quic {
-            controller.set_quic_advertisement(advertisement);
-        }
         if let Some(store) = self.publisher_handoff_store {
             controller.set_publisher_handoff_store(store)?;
         }
@@ -1422,7 +1380,6 @@ async fn bind_udp_sockets(
     advertised_addr: Option<SocketAddr>,
     shards: usize,
     mode: UdpMode,
-    shared_port: bool,
 ) -> Result<Vec<pulsebeam_udp::BoundUdpSocket>> {
     let mut sockets = Vec::with_capacity(shards);
 
@@ -1445,7 +1402,7 @@ async fn bind_udp_sockets(
                 break;
             }
         };
-        if shared_port && local_addr.port() == 0 {
+        if local_addr.port() == 0 {
             local_addr.set_port(socket.local_addr().port());
         }
         sockets.push(socket);

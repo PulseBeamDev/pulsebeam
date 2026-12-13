@@ -154,24 +154,6 @@ impl EventPipeline {
         true
     }
 
-    pub(super) fn push_publisher_data_expectation(
-        &mut self,
-        expectation: crate::route::fabric::PublisherExpectation,
-    ) {
-        if self.shard_events.len() < self.packet_capacity {
-            self.push_shard_event(ShardEvent::PublisherDataExpectation(expectation));
-        }
-    }
-
-    pub(super) fn push_network_data_repair(
-        &mut self,
-        event: crate::route::fabric::network_repair::InterestEvent,
-    ) {
-        if self.shard_events.len() < self.packet_capacity {
-            self.push_shard_event(ShardEvent::NetworkDataRepair(Box::new(event)));
-        }
-    }
-
     pub(super) fn push_network_media_repair(
         &mut self,
         interest: crate::route::fabric::network_repair::MediaInterest,
@@ -488,7 +470,6 @@ mod tests {
             source: crate::shard::router::FabricSourceHandle::allocate().unwrap(),
             arrival: pulsebeam_runtime::time::Instant::now(),
             sequence: u64::from(sequence),
-            reliable: None,
             packet: FabricPacket::new(
                 Header {
                     profile: Profile::Opus,

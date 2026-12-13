@@ -11,15 +11,13 @@
 use std::{num::NonZeroU16, time::Instant};
 
 use arrayvec::ArrayVec;
-use pulsebeam_agent_quic::data_bindings::rtp_profile;
 use pulsebeam_core::fabric::{
-    BorrowedPacket, Extension, ExtensionKind, ExtensionWidth, Profile,
+    Extension, ExtensionKind, ExtensionWidth, Profile,
     media_source::{
         Admission, Anchors, Input, Limits, MediaCopy, MediaIdentity, MediaSource, Position,
         Rejected,
     },
 };
-use pulsebeam_proto::state::validation::QuicRtpBinding;
 use pulsebeam_rtc::{
     AuthenticatedRtp, CodecProfile, RtpHeader, RtpReceiveCodec, RtpReceiveExtension,
 };
@@ -497,62 +495,6 @@ struct OwnedCopy {
     extensions: ArrayVec<(ExtensionKind, usize), 8>,
     extension_width: Option<ExtensionWidth>,
 }
-
-#[derive(Clone, Copy)]
-pub(crate) struct QuicRtpIngress {
-    profile: Profile,
-    emits_video_dd: bool,
-}
-
-impl QuicRtpIngress {
-    pub(crate) const fn profile(self) -> Profile {
-        self.profile
-    }
-
-    pub(crate) fn new(binding: QuicRtpBinding<'_>) -> Result<Self, DropReason> {
-        let profile = rtp_profile(&binding.format().mime_type).ok_or(DropReason::Binding)?;
-        Ok(Self {
-            profile,
-            emits_video_dd: binding.video_dd() == Some(pulsebeam_proto::state::QuicVideoDd::Emit),
-        })
-    }
-
-    /// Association, binding and extension agreement have already been checked.
-    /// The source ledger, not the sender, owns extended sequence and time.
-    pub(crate) fn prepare_packet(
-        self,
-        arrival: Instant,
-        packet: &BorrowedPacket<'_>,
-    ) -> Result<MediaIngress, DropReason> {
-        let header = packet.header();
-        if header.profile != self.profile {
-            return Err(DropReason::Binding);
-        }
-        if self.emits_video_dd
-            && !packet.payload().is_empty()
-            && !packet
-                .extensions()
-                .any(|extension| extension.kind == ExtensionKind::DependencyDescriptor)
-        {
-            return Err(DropReason::MissingDependencyDescriptor);
-        }
-        Ok(MediaIngress::from_normalized(
-            arrival,
-            Instant::now(),
-            Position::CanonicalSequence(header.sequence),
-            None,
-            Normalized {
-                payload: packet.payload(),
-                is_repair: false,
-                marker: header.marker,
-                timestamp: header.timestamp,
-                extensions: packet.extensions().collect(),
-                extension_width: None,
-            },
-        ))
-    }
-}
-
 impl MediaIngress {
     fn from_normalized(
         arrival: Instant,

@@ -21,7 +21,7 @@ use crate::{
     participant::ParticipantEffect,
     route::{
         NodeRouteAddress,
-        fabric::{RtpSourceEncoding, ShardDataReady, local::Emission, subscriber::Target},
+        fabric::{RtpSourceEncoding, local::Emission, subscriber::Target},
     },
     shard_update::{
         FabricInterests, ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate,
@@ -359,7 +359,6 @@ pub(crate) struct TrackLifecycle {
         arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
     >,
     placements: HashMap<(TrackAncestry, ShardId), TrackDestination>,
-    ordered_receivers: HashMap<ConnectionId, HashMap<u64, ShardDataReady>>,
     candidates: HashMap<TrackAncestry, HashSet<Subscriber>>,
     bindings: HashMap<TrackAncestry, HashSet<Subscriber>>,
     fabric_subscribers: crate::route::fabric::subscriber::Interests,
@@ -378,7 +377,6 @@ impl TrackLifecycle {
             routed_ingress: HashMap::new(),
             local_rtp_sources: HashMap::new(),
             placements: HashMap::new(),
-            ordered_receivers: HashMap::new(),
             candidates: HashMap::new(),
             bindings: HashMap::new(),
             fabric_subscribers: Default::default(),
@@ -412,40 +410,6 @@ impl TrackLifecycle {
             None,
         );
         Some(self.reconcile(identity, registry, now))
-    }
-
-    pub(super) fn record_ordered_receiver(
-        &mut self,
-        ready: ShardDataReady,
-    ) -> Option<ShardDataReady> {
-        self.ordered_receivers
-            .entry(ready.receiver.connection)
-            .or_default()
-            .insert(ready.reference, ready)
-    }
-
-    pub(super) fn withdraw_ordered_receiver(
-        &mut self,
-        connection: ConnectionId,
-        reference: u64,
-    ) -> Option<ShardDataReady> {
-        let receivers = self.ordered_receivers.get_mut(&connection)?;
-        let previous = receivers.remove(&reference);
-        if receivers.is_empty() {
-            self.ordered_receivers.remove(&connection);
-        }
-        previous
-    }
-
-    pub(super) fn withdraw_ordered_connection(
-        &mut self,
-        connection: ConnectionId,
-    ) -> Vec<ShardDataReady> {
-        self.ordered_receivers
-            .remove(&connection)
-            .into_iter()
-            .flat_map(HashMap::into_values)
-            .collect()
     }
 
     #[cfg(test)]

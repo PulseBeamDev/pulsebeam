@@ -1,13 +1,4 @@
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-    num::NonZeroU64,
-    time::Duration,
-};
-
-use super::AuthorizationLease;
-use pulsebeam_agent_quic::data_bindings::FabricOffer;
+use std::{cmp::Ordering, collections::BTreeSet, fmt, num::NonZeroU64, time::Duration};
 
 use pulsebeam_core::auth::VerifiedAuthorization;
 #[cfg(test)]
@@ -200,37 +191,13 @@ impl fmt::Debug for Proof {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RequestBinding([u8; 32], Carrier);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Carrier {
-    Rtc,
-    Quic,
-}
+pub(crate) struct RequestBinding([u8; 32]);
 
 impl RequestBinding {
     pub(crate) fn for_native(body: &[u8], credential: &str) -> Result<Self, Error> {
         Self::hash(
-            Carrier::Rtc,
             b"pulsebeam.admission.native-request.v1",
             [body, credential.as_bytes()],
-        )
-    }
-
-    pub(crate) fn for_quic_http(body: &[u8], credential: &str) -> Result<Self, Error> {
-        Self::hash(
-            Carrier::Quic,
-            b"pulsebeam.admission.quic-http.v1",
-            [body, credential.as_bytes()],
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_quic(body: &[u8]) -> Result<Self, Error> {
-        Self::hash(
-            Carrier::Quic,
-            b"pulsebeam.admission.quic-request.v1",
-            [body],
         )
     }
 
@@ -247,7 +214,6 @@ impl RequestBinding {
             SignalingProtocol::Whep => 3,
         }];
         Self::hash(
-            Carrier::Rtc,
             b"pulsebeam.admission.fixture-request.v1",
             [
                 protocol.as_slice(),
@@ -258,11 +224,7 @@ impl RequestBinding {
         )
     }
 
-    fn hash<'a>(
-        carrier: Carrier,
-        domain: &[u8],
-        parts: impl IntoIterator<Item = &'a [u8]>,
-    ) -> Result<Self, Error> {
+    fn hash<'a>(domain: &[u8], parts: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Error> {
         let mut digest = Sha3_256::new();
         digest.update(domain);
         for part in parts {
@@ -270,7 +232,7 @@ impl RequestBinding {
             digest.update(length.to_be_bytes());
             digest.update(part);
         }
-        Ok(Self(digest.finalize().into(), carrier))
+        Ok(Self(digest.finalize().into()))
     }
 }
 
@@ -333,47 +295,11 @@ impl Default for Limits {
     }
 }
 
-#[derive(Clone)]
 struct Fresh {
     proof: Proof,
-    carrier: Carrier,
     http_binding: Option<RequestBinding>,
     base: Option<Proof>,
     deadline: Instant,
-    bootstrap: Option<Box<QuicBootstrap>>,
-}
-
-pub(crate) type InitialCid = [u8; pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES];
-
-#[derive(Clone)]
-struct QuicBootstrap {
-    facts: QuicBootstrapFacts,
-    phase: BootstrapPhase,
-    response: ResultBytes,
-}
-
-impl QuicBootstrap {
-    fn pending_at(&self, now: Instant) -> bool {
-        self.phase == BootstrapPhase::Pending && self.facts.deadline > now
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BootstrapPhase {
-    Pending,
-    Claimed,
-    Cancelled,
-}
-
-#[derive(Clone)]
-pub(super) struct QuicBootstrapFacts {
-    pub initial: InitialCid,
-    pub connection: ConnectionId,
-    pub deadline: Instant,
-    pub lease: AuthorizationLease,
-    pub fabric: FabricOffer,
-    pub successor: Option<Vec<u8>>,
-    pub secret_hash: [u8; 32],
 }
 
 struct Family {
@@ -422,8 +348,6 @@ pub(crate) struct Authority {
     limits: Limits,
     book: Bookkeeping,
     deadlines: BTreeSet<(Instant, PrincipalKey)>,
-    quic_by_initial: BTreeMap<InitialCid, Ticket>,
-    quic_by_resource: BTreeMap<ConnectionId, Ticket>,
 }
 
 impl Default for Authority {
@@ -438,8 +362,6 @@ impl Authority {
             book: Bookkeeping::new(limits.result_bytes),
             limits,
             deadlines: BTreeSet::new(),
-            quic_by_initial: BTreeMap::new(),
-            quic_by_resource: BTreeMap::new(),
         }
     }
 
@@ -452,17 +374,6 @@ impl Authority {
     pub(crate) fn issue(
         &mut self,
         principal: PrincipalKey,
-        now: Instant,
-        entropy: &mut impl rand::CryptoRng,
-    ) -> Result<Proof, Error> {
-        self.issue_for(principal, Carrier::Rtc, now, entropy)
-    }
-
-    #[cfg(test)]
-    pub(super) fn issue_for(
-        &mut self,
-        principal: PrincipalKey,
-        carrier: Carrier,
         now: Instant,
         entropy: &mut impl rand::CryptoRng,
     ) -> Result<Proof, Error> {
@@ -501,9 +412,7 @@ impl Authority {
             principal,
             Fresh {
                 proof,
-                carrier,
                 http_binding: None,
-                bootstrap: None,
                 base,
                 deadline,
             },
@@ -514,7 +423,6 @@ impl Authority {
     pub(super) fn issue_roomless(
         &mut self,
         principal: PrincipalKey,
-        carrier: Carrier,
         now: Instant,
         entropy: &mut impl rand::CryptoRng,
     ) -> Result<Proof, Error> {
@@ -536,9 +444,7 @@ impl Authority {
                 key,
                 Fresh {
                     proof,
-                    carrier,
                     http_binding: None,
-                    bootstrap: None,
                     base: None,
                     deadline,
                 },
@@ -613,9 +519,7 @@ impl Authority {
             principal,
             Fresh {
                 proof,
-                carrier: binding.1,
                 http_binding: Some(binding),
-                bootstrap: None,
                 base: record.and_then(|record| record.data.generation),
                 deadline,
             },
@@ -632,166 +536,6 @@ impl Authority {
         Ok(proof)
     }
 
-    fn fresh_entry(&self, ticket: &Ticket) -> Option<(usize, &Fresh)> {
-        self.ledger()
-            .record(&ticket.principal)?
-            .fresh_slots()
-            .iter()
-            .enumerate()
-            .find_map(|(index, slot)| {
-                slot.as_ref()
-                    .filter(|fresh| fresh.proof == ticket.proof)
-                    .map(|fresh| (index, fresh))
-            })
-    }
-
-    pub(super) fn bootstrap_response(
-        &self,
-        ticket: &Ticket,
-        now: Instant,
-    ) -> Result<Option<ResultBytes>, Error> {
-        let Some((_, fresh)) = self.fresh_entry(ticket) else {
-            return Err(Error::ReplayUnavailable);
-        };
-        let Some(bootstrap) = &fresh.bootstrap else {
-            return Ok(None);
-        };
-        match bootstrap.phase {
-            BootstrapPhase::Cancelled => return Err(Error::ReplayUnavailable),
-            BootstrapPhase::Pending => {
-                if bootstrap.facts.deadline <= now {
-                    return Err(Error::ReplayUnavailable);
-                }
-                let record = self
-                    .ledger()
-                    .record(&ticket.principal)
-                    .ok_or(Error::UnknownProof)?;
-                if fresh.base != record.data.generation {
-                    return Err(Error::Replaced);
-                }
-            }
-            BootstrapPhase::Claimed => {
-                let work = self.work(ticket).ok_or(Error::ReplayUnavailable)?;
-                if !(self.is_current(ticket) || work.pending() && self.selected(ticket)) {
-                    return Err(Error::Replaced);
-                }
-            }
-        }
-        Ok(Some(bootstrap.response.clone()))
-    }
-
-    pub(super) fn store_bootstrap(
-        &mut self,
-        ticket: &Ticket,
-        facts: QuicBootstrapFacts,
-        bytes: Vec<u8>,
-    ) -> Result<ResultBytes, Error> {
-        if bytes.len() > MAX_RESULT_BYTES {
-            return Err(Error::ResultTooLarge);
-        }
-        if self.quic_by_initial.contains_key(&facts.initial)
-            || self.quic_by_resource.contains_key(&facts.connection)
-        {
-            return Err(Error::Capacity);
-        }
-        let (index, fresh) = self.fresh_entry(ticket).ok_or(Error::UnknownProof)?;
-        if fresh.carrier != Carrier::Quic
-            || fresh.bootstrap.is_some()
-            || facts.deadline > fresh.deadline
-        {
-            return Err(Error::InvalidTransition);
-        }
-        let mut fresh = fresh.clone();
-        let response = self.book.reserve_replay()?.finish(bytes);
-        self.quic_by_initial.insert(facts.initial, ticket.clone());
-        self.quic_by_resource
-            .insert(facts.connection, ticket.clone());
-        fresh.bootstrap = Some(Box::new(QuicBootstrap {
-            facts,
-            phase: BootstrapPhase::Pending,
-            response: response.clone(),
-        }));
-        self.book.replace_fresh(ticket, index, fresh);
-        Ok(response)
-    }
-
-    pub(super) fn pending_bootstrap_lease(
-        &self,
-        connection: ConnectionId,
-        now: Instant,
-    ) -> Option<&AuthorizationLease> {
-        let ticket = self.quic_by_resource.get(&connection)?;
-        let bootstrap = self.fresh_entry(ticket)?.1.bootstrap.as_ref()?;
-        bootstrap.pending_at(now).then_some(&bootstrap.facts.lease)
-    }
-
-    pub(super) fn cancel_bootstrap(&mut self, connection: ConnectionId, now: Instant) -> bool {
-        if self.pending_bootstrap_lease(connection, now).is_none() {
-            return false;
-        }
-        let Some(ticket) = self.quic_by_resource.get(&connection).cloned() else {
-            return false;
-        };
-        self.set_bootstrap_phase(&ticket, BootstrapPhase::Cancelled)
-    }
-
-    pub(super) fn bootstrap_deadline(&self, initial: InitialCid, now: Instant) -> Option<Instant> {
-        let ticket = self.quic_by_initial.get(&initial)?;
-        let bootstrap = self.fresh_entry(ticket)?.1.bootstrap.as_ref()?;
-        bootstrap
-            .pending_at(now)
-            .then_some(bootstrap.facts.deadline)
-    }
-
-    pub(super) fn authenticate_bootstrap(
-        &self,
-        initial: InitialCid,
-        secret_hash: [u8; 32],
-        now: Instant,
-    ) -> Result<(Ticket, RequestBinding, QuicBootstrapFacts), Error> {
-        let ticket = self
-            .quic_by_initial
-            .get(&initial)
-            .ok_or(Error::UnknownProof)?;
-        let (_, fresh) = self.fresh_entry(ticket).ok_or(Error::UnknownProof)?;
-        let bootstrap = fresh.bootstrap.as_ref().ok_or(Error::UnknownProof)?;
-        if !bootstrap.pending_at(now)
-            || !pulsebeam_agent_quic::transport::equal_ticket_digest(
-                &secret_hash,
-                &bootstrap.facts.secret_hash,
-            )
-        {
-            return Err(Error::InvalidProof);
-        }
-        Ok((
-            ticket.clone(),
-            fresh.http_binding.ok_or(Error::InvalidTransition)?,
-            bootstrap.facts.clone(),
-        ))
-    }
-
-    pub(super) fn claim_bootstrap(&mut self, ticket: &Ticket) {
-        if !self.set_bootstrap_phase(ticket, BootstrapPhase::Claimed) {
-            pulsebeam_runtime::fatal!("materialization lost its bootstrap ticket");
-        }
-    }
-
-    fn set_bootstrap_phase(&mut self, ticket: &Ticket, phase: BootstrapPhase) -> bool {
-        let Some((index, fresh)) = self.fresh_entry(ticket) else {
-            return false;
-        };
-        let mut fresh = fresh.clone();
-        let Some(bootstrap) = &mut fresh.bootstrap else {
-            return false;
-        };
-        if bootstrap.phase != BootstrapPhase::Pending {
-            return false;
-        }
-        bootstrap.phase = phase;
-        self.book.replace_fresh(ticket, index, fresh);
-        true
-    }
-
     fn work(&self, ticket: &Ticket) -> Option<&Work> {
         self.book.work(ticket)
     }
@@ -801,15 +545,16 @@ impl Authority {
         &mut self,
         principal: &PrincipalKey,
         proof: Proof,
-        carrier: Carrier,
         now: Instant,
     ) -> bool {
         self.expire_principal(principal, now);
         self.ledger().record(principal).is_some_and(|record| {
             record.data.generation == Some(proof)
-                && record.data.family.as_ref().is_some_and(|family| {
-                    family.proof == proof && family.binding.1 == carrier && !family.expired
-                })
+                && record
+                    .data
+                    .family
+                    .as_ref()
+                    .is_some_and(|family| family.proof == proof && !family.expired)
         })
     }
 
@@ -852,22 +597,15 @@ impl Authority {
                 .family
                 .as_ref()
                 .ok_or(Error::InvalidTransition)?;
-            if family.binding.1 != binding.1 {
-                return Err(Error::InvalidProof);
-            }
             match sequence.cmp(&family.sequence) {
                 Ordering::Less => return Err(Error::StaleAttempt),
                 Ordering::Equal => {
                     if family.binding != binding {
                         return Err(Error::ChangedAttempt);
                     }
-                    if let Some(_work) = self.work(&ticket).filter(|work| work.pending()) {
+                    if self.work(&ticket).is_some_and(Work::pending) {
                         if family.retryable_materialization {
                             return Err(Error::QuiescencePending);
-                        }
-                        #[cfg(test)]
-                        if matches!(proof, Proof::Issued(_)) && _work.waiters() >= MAX_WAITERS {
-                            return Err(Error::Capacity);
                         }
                         return Ok(Admission::Pending(ticket));
                     }
@@ -888,7 +626,7 @@ impl Authority {
             if fresh.is_some_and(|fresh| fresh.http_binding.is_some_and(|value| value != binding)) {
                 return Err(Error::ChangedAttempt);
             }
-            if fresh.is_none_or(|fresh| fresh.carrier != binding.1)
+            if fresh.is_none()
                 || matches!(proof, Proof::Http(_)) && record.data.generation == Some(proof)
             {
                 return Err(if record.data.generation.is_some() {
@@ -1327,17 +1065,6 @@ impl Authority {
             .iter()
             .zip(keep)
             .all(|(slot, keep)| slot.is_none() || !keep);
-        let expired = record.fresh_slots().each_ref().map(|slot| {
-            slot.as_ref()
-                .filter(|fresh| fresh.deadline <= now)?
-                .bootstrap
-                .as_ref()
-                .map(|bootstrap| (bootstrap.facts.initial, bootstrap.facts.connection))
-        });
-        for (initial, connection) in expired.into_iter().flatten() {
-            self.quic_by_initial.remove(&initial);
-            self.quic_by_resource.remove(&connection);
-        }
         if keep.contains(&false) {
             self.book.expire_fresh(principal, keep);
         }
@@ -1396,7 +1123,7 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     fn rtc_binding(value: u8) -> RequestBinding {
-        RequestBinding([value; 32], Carrier::Rtc)
+        RequestBinding([value; 32])
     }
 
     fn principal(name: &str) -> PrincipalKey {
@@ -1450,32 +1177,6 @@ mod tests {
             Ok(Admission::Start(first)),
         );
         check(&authority);
-    }
-
-    #[test]
-    fn a_quic_proof_is_not_redeemable_with_the_rtc_request_binding() {
-        let now = Instant::now();
-        let principal = principal("alice");
-        let mut authority = Authority::default();
-        let mut entropy = pulsebeam_runtime::rand::seeded_rng(2);
-        let proof = authority
-            .issue_for(principal.clone(), Carrier::Quic, now, &mut entropy)
-            .unwrap();
-        let rtc = RequestBinding::for_native(b"admit", "token").unwrap();
-        let quic = RequestBinding::for_quic(b"admit").unwrap();
-        assert_ne!(rtc, quic);
-        assert!(matches!(
-            authority.preview(&principal, proof, sequence(1), rtc, now),
-            Err(Error::UnknownProof)
-        ));
-        assert!(matches!(
-            authority.begin(&principal, proof, sequence(1), quic, now),
-            Ok(Admission::Start(_))
-        ));
-        assert!(matches!(
-            authority.preview(&principal, proof, sequence(2), rtc, now),
-            Err(Error::InvalidProof)
-        ));
     }
 
     #[test]
@@ -2015,12 +1716,11 @@ mod tests {
             ..principal("carol")
         };
         let proof = authority
-            .issue_roomless(roomless.clone(), Carrier::Rtc, now, &mut entropy)
+            .issue_roomless(roomless.clone(), now, &mut entropy)
             .unwrap();
         let principal = roomless.roomless(proof);
         let ticket = start(&mut authority, &principal, proof, 1, now);
-        assert!(authority.can_continue(&principal, proof, Carrier::Rtc, now));
-        assert!(!authority.can_continue(&principal, proof, Carrier::Quic, now));
+        assert!(authority.can_continue(&principal, proof, now));
         let incarnation = incarnation(&principal, 3);
         authority
             .bind(&ticket, &authorization(&principal), incarnation)

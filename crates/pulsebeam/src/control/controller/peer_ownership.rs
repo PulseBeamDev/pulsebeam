@@ -1,4 +1,3 @@
-pub(in crate::control) mod fabric_data;
 pub(super) mod media_repair;
 pub(crate) mod provisioned;
 pub(in crate::control) mod relay;

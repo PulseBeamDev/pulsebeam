@@ -35,17 +35,7 @@ impl ShardUpdateApplication {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn apply(&mut self, execution: &mut ShardExecution, budget: usize) -> usize {
-        self.apply_with_retirement(execution, budget, |_, _| None)
-    }
-
-    pub(super) fn apply_with_retirement(
-        &mut self,
-        execution: &mut ShardExecution,
-        budget: usize,
-        mut retire: impl FnMut(ConnectionId, crate::route::NodeTransportAddress) -> Option<u64>,
-    ) -> usize {
         debug_assert!(budget > 0);
         let mut applied = 0;
         while applied < budget {
@@ -130,14 +120,6 @@ impl ShardUpdateApplication {
                 self.apply_lifecycle_op(execution, op, delta.generation);
             }
             for op in delta.lifecycle.iter().filter(|op| is_retire(op)) {
-                if let ShardUpdateOp::RemoveParticipant {
-                    connection,
-                    address,
-                } = op
-                    && let Some(handle) = retire(*connection, *address)
-                {
-                    execution.retire_quic_endpoint(*connection, handle);
-                }
                 self.apply_lifecycle_op(execution, op, delta.generation);
             }
             self.generation = delta.generation;
@@ -166,27 +148,11 @@ impl ShardUpdateApplication {
                     .result
                     .send(execution.install_media_repair_child(install.child, install.lifetime));
             }
-            for observation in delta.publisher_observations.drain(..) {
-                execution.observe_publisher_data_expectation(observation);
-            }
-            for expectation in delta.data_expectations.drain(..) {
-                let _ = expectation
-                    .result
-                    .send(execution.accept_network_data_expectation(expectation.notice));
-            }
             for lookup in delta.repair_lookups.drain(..) {
                 execution.begin_peer_repair_lookup(lookup);
             }
             for handoff in delta.repair_handoffs.drain(..) {
                 execution.send_peer_repair(handoff);
-            }
-            for interest in delta.repair_unavailable.drain(..) {
-                execution.settle_unavailable_network_repair(interest);
-            }
-            for repair in delta.repair_children.drain(..) {
-                let _ = repair
-                    .result
-                    .send(execution.install_repair_network_child(repair.child, repair.lifetime));
             }
             for update in delta.publisher_sends.drain(..) {
                 let _ = update
@@ -256,7 +222,6 @@ fn is_fabric_binding(op: &ShardUpdateOp) -> bool {
         ShardUpdateOp::InstallDirectRtp { .. }
             | ShardUpdateOp::InstallShardFabricSource { .. }
             | ShardUpdateOp::BindShardFabricDestination { .. }
-            | ShardUpdateOp::SetShardDataReceiver { .. }
     )
 }
 

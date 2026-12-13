@@ -30,10 +30,7 @@ use crate::{
     track::Track,
 };
 
-use super::{
-    core::{IngressTransport, ShardCore},
-    participants::Endpoint,
-};
+use super::core::{IngressTransport, ShardCore};
 
 /// Depth of the shard -> controller topology queue.
 ///
@@ -162,17 +159,6 @@ pub(crate) enum ShardError {
 /// Topology and lifecycle changes are published through `ShardUpdate`.
 #[derive(Debug)]
 pub(crate) enum ShardCommand {
-    MaterializeQuic {
-        association: std::num::NonZeroU64,
-        connection: crate::entity::ConnectionId,
-        participant: crate::entity::ParticipantId,
-        transport: crate::route::NodeTransportAddress,
-        handoff: Box<crate::control::native::handoff::EndpointHandoff>,
-        grant: super::participants::QuicGrant,
-        fabric: pulsebeam_agent_quic::data_bindings::FabricOffer,
-        scope: crate::entity::ConnectionScope,
-        ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
-    },
     MaterializeParticipant {
         transport: crate::route::NodeTransportAddress,
         config: Box<ConnectionConfig>,
@@ -216,15 +202,7 @@ pub(crate) enum ShardFrame {
         address: crate::route::NodeTransportAddress,
         source_shard: ShardId,
     },
-    QuicIngress {
-        shard: ShardId,
-        datagram: NativeDatagram,
-    },
     Fabric(crate::route::fabric::ShardOffer),
-    FabricDataExpectation(crate::route::fabric::ShardDataExpectation),
-    FabricDataReceipt(crate::route::fabric::ShardDataReceipt),
-    FabricDataRepair(crate::route::fabric::ShardDataRepair),
-    FabricDataRepairImage(crate::route::fabric::ShardDataRepairImage),
     FabricRefresh(crate::route::fabric::ShardBinding),
     WanRtx(Box<crate::link::wan_host::RepairRequest>),
     FabricWanImage {
@@ -235,37 +213,6 @@ pub(crate) enum ShardFrame {
         address: crate::route::NodeRouteAddress,
         packet: crate::participant::reverse::ReversePacket,
     },
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct NativeDatagram {
-    source: std::net::SocketAddr,
-    destination: std::net::SocketAddr,
-    received_at: net::ReceiveTime,
-    ecn: Option<pulsebeam_udp::Ecn>,
-    payload: Box<[u8]>,
-}
-
-impl NativeDatagram {
-    fn new(item: pulsebeam_udp::ReceivedDatagram<'_>) -> Self {
-        Self {
-            source: item.source,
-            destination: item.destination,
-            received_at: item.received_at,
-            ecn: item.ecn,
-            payload: item.payload.into(),
-        }
-    }
-
-    fn as_received(&self) -> pulsebeam_udp::ReceivedDatagram<'_> {
-        pulsebeam_udp::ReceivedDatagram {
-            source: self.source,
-            destination: self.destination,
-            received_at: self.received_at,
-            ecn: self.ecn,
-            payload: &self.payload,
-        }
-    }
 }
 
 pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
@@ -281,9 +228,6 @@ pub(crate) enum ShardEvent {
         direct: Option<crate::fabric::Source>,
     },
     DirectRtpMatchSettled(crate::fabric::InstallReport),
-    ShardDataReceiverReady(crate::route::fabric::ShardDataReady),
-    PublisherDataExpectation(crate::route::fabric::PublisherExpectation),
-    NetworkDataRepair(Box<crate::route::fabric::network_repair::InterestEvent>),
     NetworkMediaRepair(Box<crate::route::fabric::network_repair::MediaInterest>),
     NetworkMediaRefresh(Box<crate::route::fabric::network_repair::MediaInterest>),
     TransportAuthenticated {
@@ -372,44 +316,7 @@ pub(crate) fn send_link_frame(
         ShardFrame::Ingress { batch, .. } => {
             (batch.received_at.monotonic, Some(batch.received_at.wall))
         }
-        ShardFrame::QuicIngress { shard, datagram } => {
-            if tx.local_delivery_tag() != Some(shard_tag(*shard)) {
-                return false;
-            }
-            (
-                datagram.received_at.monotonic,
-                Some(datagram.received_at.wall),
-            )
-        }
         ShardFrame::Fabric(offer) => (offer.arrival, None),
-        ShardFrame::FabricDataExpectation(notice) => {
-            if tx.local_delivery_tag()
-                != Some(crate::link::delivery_tag(notice.binding.destination))
-            {
-                return false;
-            }
-            (Instant::now(), None)
-        }
-        ShardFrame::FabricDataRepair(repair) => {
-            if tx.local_delivery_tag() != Some(shard_tag(repair.binding.origin)) {
-                return false;
-            }
-            (Instant::now(), None)
-        }
-        ShardFrame::FabricDataRepairImage(image) => {
-            if tx.local_delivery_tag()
-                != Some(crate::link::delivery_tag(image.repair.binding.destination))
-            {
-                return false;
-            }
-            (Instant::now(), None)
-        }
-        ShardFrame::FabricDataReceipt(receipt) => {
-            if tx.local_delivery_tag() != Some(shard_tag(receipt.binding.origin)) {
-                return false;
-            }
-            (Instant::now(), None)
-        }
         ShardFrame::FabricWanImage { .. } | ShardFrame::WanRtx(_) => return false,
         ShardFrame::Reverse { .. } | ShardFrame::FabricRefresh(_) => (Instant::now(), None),
     };
@@ -436,22 +343,6 @@ pub(super) fn bind_received_frame(
         || crate::link::delivery_address(received.tag).filter(|address| address.shard() == shard);
     match &mut received.packet {
         ShardFrame::Fabric(offer) => tagged_route() == Some(offer.binding.destination),
-        ShardFrame::FabricDataExpectation(notice) => {
-            tagged_route() == Some(notice.binding.destination)
-        }
-        ShardFrame::FabricDataRepair(repair) => {
-            repair.binding.origin == shard
-                && repair.binding.destination.shard() != shard
-                && received.tag == shard_tag(shard)
-        }
-        ShardFrame::FabricDataRepairImage(image) => {
-            tagged_route() == Some(image.repair.binding.destination)
-        }
-        ShardFrame::FabricDataReceipt(receipt) => {
-            receipt.binding.origin == shard
-                && receipt.binding.destination.shard() != shard
-                && received.tag == shard_tag(shard)
-        }
         ShardFrame::FabricRefresh(binding) => {
             binding.origin == shard
                 && binding.destination.shard() != shard
@@ -466,9 +357,6 @@ pub(super) fn bind_received_frame(
             true
         }
         ShardFrame::Ingress { .. } => true,
-        ShardFrame::QuicIngress { shard: target, .. } => {
-            *target == shard && received.tag == shard_tag(shard)
-        }
     }
 }
 
@@ -492,7 +380,6 @@ impl IngressTransport for LinkTransport {
 
 pub(crate) struct ShardWorker {
     core: ShardCore,
-    quic: Option<super::quic::QuicShard>,
     recv_batch: Vec<RecvPacketBatch>,
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
@@ -631,7 +518,6 @@ impl ShardWorker {
 
         Self {
             core,
-            quic: None,
             recv_batch: Vec::with_capacity(net::BATCH_SIZE),
             tcp_inbox,
             loop_start: Instant::now(),
@@ -655,14 +541,6 @@ impl ShardWorker {
 
     pub(crate) fn enable_fabric(&mut self, fabric: crate::fabric::Control) {
         self.core.enable_fabric(fabric);
-    }
-
-    pub(crate) fn enable_quic(
-        &mut self,
-        ingress: super::quic::ingress::Ingress,
-        controller: mailbox::Sender<crate::control::controller::ControllerCommand>,
-    ) {
-        self.quic = Some(super::quic::QuicShard::new(ingress, controller));
     }
 
     /// What every shard reports whether or not it is carrying traffic.
@@ -723,28 +601,12 @@ impl ShardWorker {
             return Ok(());
         }
         let deadline = self.next_wait_deadline();
-        let wait_for_write = self
-            .quic
-            .as_ref()
-            .is_some_and(super::quic::QuicShard::wants_write);
-        let quic_enabled = self.quic.is_some();
-        let mut admission_replies = Vec::new();
-
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
             biased;
             true = self.core.update_readable() => {}
             true = self.clock_rx.readable() => {}
-            () = std::future::poll_fn(|cx| {
-                if let Some(quic) = &mut self.quic {
-                    quic.poll_replies(cx, |handle| admission_replies.push(handle));
-                    if quic.has_replies() || !admission_replies.is_empty() {
-                        return Poll::Ready(());
-                    }
-                }
-                Poll::Pending
-            }), if quic_enabled => {}
-            ready = io.udp_ready(deadline, wait_for_write) => { ready?; }
+            ready = io.udp_ready(deadline, false) => { ready?; }
             true = self.frame_rx.readable() => {}
             true = async {
                 match self.tcp_inbox.as_mut() {
@@ -755,10 +617,6 @@ impl ShardWorker {
             true = self.command_rx.readable() => {}
             else => return Err(ShardError::ManagerDisconnected),
         }
-        for handle in admission_replies {
-            self.core.wake_quic(handle);
-        }
-
         Ok(())
     }
 
@@ -779,85 +637,12 @@ impl ShardWorker {
                 break;
             };
             commands = commands.saturating_add(1);
-            match cmd {
-                ShardCommand::MaterializeQuic {
-                    association,
-                    connection,
-                    participant,
-                    transport,
-                    handoff,
-                    grant,
-                    fabric,
-                    scope,
-                    ack,
-                } => {
-                    let installed = super::quic::Installed::new(
-                        connection,
-                        participant,
-                        transport,
-                        scope,
-                        handoff,
-                        fabric,
-                    );
-                    let accepted = self.quic.as_mut().is_some_and(|quic| {
-                        if transport.shard() != self.router.shard_id
-                            || !self.core.register_quic_owner(
-                                connection,
-                                transport,
-                                association,
-                                grant,
-                            )
-                        {
-                            return false;
-                        }
-                        if quic.install(association, installed) {
-                            true
-                        } else {
-                            self.core
-                                .retire_quic_owner(connection, transport, association);
-                            false
-                        }
-                    });
-                    tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
-                        event = "shard_install", candidate = %connection,
-                        shard = self.router.shard_id.index(), %transport, carrier = "quic",
-                        association = association.get(), accepted);
-                    let _ = ack.send(accepted);
-                }
-                ShardCommand::PublicationCutoffResult {
-                    connection_id,
-                    reference,
-                    success,
-                } if self.quic.as_mut().is_some_and(|quic| {
-                    quic.publication_cutoff_result(
-                        connection_id,
-                        reference,
-                        success,
-                        &mut self.core,
-                    )
-                }) => {}
-                ShardCommand::NativeReady { connection_id }
-                    if self
-                        .quic
-                        .as_mut()
-                        .is_some_and(|quic| quic.native_ready(connection_id, &mut self.core)) => {}
-                cmd => {
-                    let _ = self.core.on_command(cmd, &self.router);
-                }
-            }
+            let _ = self.core.on_command(cmd, &self.router);
         }
         if commands == SHARD_COMMAND_BUDGET {
             self.tick_budget_hit("commands");
         }
-        let quic = &mut self.quic;
-        if self.core.apply_updates_with_retirement(
-            SHARD_UPDATE_OP_BUDGET,
-            |connection, transport| {
-                quic.as_mut()?
-                    .retire(connection, transport, now, Some(udp_socket))
-            },
-        ) >= SHARD_UPDATE_OP_BUDGET
-        {
+        if self.core.apply_update_batch(SHARD_UPDATE_OP_BUDGET) >= SHARD_UPDATE_OP_BUDGET {
             self.tick_budget_hit("shard_update");
         }
         self.core.poll_writer_completions(cx);
@@ -895,18 +680,8 @@ impl ShardWorker {
             if !bind_received_frame(self.router.shard_id, &mut received) {
                 continue;
             }
-            match received.packet {
-                ShardFrame::QuicIngress { datagram, .. } => {
-                    if let Some(quic) = &mut self.quic {
-                        #[cfg(feature = "sim")]
-                        crate::sim_metrics::record_routing_counter("quic_wrong_ingress_received");
-                        quic.receive(datagram.as_received(), now, &mut self.core);
-                    }
-                }
-                frame => self
-                    .core
-                    .on_shard_frames(std::iter::once(frame), now, &self.router),
-            }
+            self.core
+                .on_shard_frames(std::iter::once(received.packet), now, &self.router);
         }
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
@@ -918,37 +693,10 @@ impl ShardWorker {
                 net::UdpMode::Scalar
             };
             if let Ok(batch) = udp_socket.try_recv_batch() {
-                use super::demux::{UdpDestination, classify_udp};
-                let quic_shards = if self.quic.is_some() {
-                    self.router.frame_txs.len()
-                } else {
-                    0
-                };
-                let mut native_budget = SHARD_UDP_BATCH_BUDGET;
                 for datagram in batch.iter() {
-                    match classify_udp(datagram.payload, quic_shards) {
-                        Some(UdpDestination::Rtc) => {
-                            append_owned_udp(&mut self.recv_batch, mode, datagram);
-                        }
-                        Some(UdpDestination::Quic(shard)) if native_budget != 0 => {
-                            native_budget = native_budget.saturating_sub(1);
-                            if shard != self.router.shard_id {
-                                self.router.send_frame(
-                                    shard,
-                                    ShardFrame::QuicIngress {
-                                        shard,
-                                        datagram: NativeDatagram::new(datagram),
-                                    },
-                                );
-                            } else if let Some(quic) = &mut self.quic {
-                                quic.receive(datagram, now, &mut self.core);
-                            }
-                        }
-                        _ => {}
+                    if super::demux::is_rtc_datagram(datagram.payload) {
+                        append_owned_udp(&mut self.recv_batch, mode, datagram);
                     }
-                }
-                if native_budget == 0 {
-                    self.tick_budget_hit("quic_udp");
                 }
             }
         }
@@ -965,15 +713,12 @@ impl ShardWorker {
 
         // Input can install a transport newer than the turn's input timestamp.
         let now = Instant::now();
-        if let Some(quic) = &mut self.quic {
-            quic.flush_replies(udp_socket, &mut self.core, cx)?;
-        }
-        self.drive_endpoints(now, udp_socket)?;
+        self.drive_endpoints(now, udp_socket);
         if self.core.flush_stream_buffers(now, SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
             self.tick_budget_hit("pipeline");
         }
         self.core.poll_writer_completions(cx);
-        self.drive_endpoints(now, udp_socket)?;
+        self.drive_endpoints(now, udp_socket);
         if self
             .core
             .flush_participant_events(&self.router, SHARD_PIPELINE_BUDGET)
@@ -999,39 +744,20 @@ impl ShardWorker {
         Ok(())
     }
 
-    fn drive_endpoints(
-        &mut self,
-        now: Instant,
-        socket: &mut pulsebeam_udp::UdpSocket,
-    ) -> std::io::Result<()> {
+    fn drive_endpoints(&mut self, now: Instant, socket: &mut pulsebeam_udp::UdpSocket) {
         let turns = self
             .core
-            .begin_endpoint_turns(now, SHARD_PARTICIPANT_BUDGET, &self.router);
+            .begin_endpoint_turns(now, SHARD_PARTICIPANT_BUDGET);
         for _ in 0..turns {
-            match self.core.next_endpoint() {
-                Some((Endpoint::Rtc(handle), due)) => {
-                    self.core.poll_rtc(handle, due, now, socket);
-                }
-                Some((Endpoint::Quic(handle), _)) => {
-                    if let Some(quic) = &mut self.quic {
-                        quic.step(
-                            handle,
-                            self.router.shard_id,
-                            socket,
-                            now,
-                            &mut self.shard_event_backlog,
-                            &mut self.core,
-                        )?;
-                    }
-                }
-                None => break,
-            }
+            let Some((handle, due)) = self.core.next_endpoint() else {
+                break;
+            };
+            self.core.poll_rtc(handle, due, now, socket);
         }
         self.core.flush_endpoint_writes(socket);
         if turns == SHARD_PARTICIPANT_BUDGET {
             self.tick_budget_hit("participants");
         }
-        Ok(())
     }
 
     /// Hand this tick's topology events to the controller without dropping
@@ -1169,104 +895,14 @@ mod tests {
     }
 
     #[test]
-    fn shared_udp_routes_same_peer_by_header_and_bounds_wrong_shard_handoff() {
-        use super::super::demux::{UdpDestination, classify_udp};
-        use pulsebeam_agent_quic::transport::routing::{ROUTED_CID_BYTES, mint};
-        use pulsebeam_link::{Destination, LinkControl, LinkTime};
-
-        let ingress = ShardId::new(0);
-        let owner = ShardId::new(1);
-        let now = Instant::now();
-        let mut links = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
-        let mut receivers = Vec::new();
-        let mut frame_txs = Vec::new();
-        for shard in [ingress, owner] {
-            let (port, rx) = links.create_port().unwrap();
-            receivers.push(rx);
-            let (_, tx) = links
-                .bind_send(Destination::Local {
-                    port,
-                    tag: shard_tag(shard),
-                })
-                .unwrap();
-            frame_txs.push(tx);
-        }
-        let router = LinkTransport {
-            shard_id: ingress,
-            frame_txs,
-            clock_origin: now,
-        };
-
+    fn rtc_ingress_rejects_short_and_unknown_datagrams() {
+        use super::super::demux::is_rtc_datagram;
         let mut rtp = [0; 12];
-        *rtp.first_mut().unwrap() = 0x80;
-        let peer = pulsebeam_udp::ReceivedDatagram {
-            source: "192.0.2.10:1000".parse().unwrap(),
-            destination: "192.0.2.20:2000".parse().unwrap(),
-            payload: &rtp,
-            received_at: net::ReceiveTime::now(),
-            ecn: Some(pulsebeam_udp::Ecn::Ect1),
-        };
-        assert_eq!(classify_udp(peer.payload, 2), Some(UdpDestination::Rtc));
-        for short in [
-            &[][..],
-            &[0][..],
-            &[22][..],
-            &[0x80][..],
-            &[0x40][..],
-            &[0xc0][..],
-        ] {
-            assert_eq!(classify_udp(short, 2), None);
+        rtp[0] = 0x80;
+        assert!(is_rtc_datagram(&rtp));
+        for packet in [&[][..], &[0], &[22], &[0x80], &[0x40; 32], &[0xc0; 32]] {
+            assert!(!is_rtc_datagram(packet));
         }
-        let mut short_header = Vec::with_capacity(1 + ROUTED_CID_BYTES + 20);
-        short_header.push(0x40);
-        short_header.extend(mint(1).unwrap());
-        short_header.extend([0; 20]);
-        let rebound = pulsebeam_udp::ReceivedDatagram {
-            source: "192.0.2.10:1001".parse().unwrap(),
-            payload: &short_header,
-            ..peer
-        };
-        for item in [
-            pulsebeam_udp::ReceivedDatagram {
-                payload: &short_header,
-                ..peer
-            },
-            rebound,
-        ] {
-            assert_eq!(
-                classify_udp(item.payload, 2),
-                Some(UdpDestination::Quic(owner))
-            );
-            assert_eq!(classify_udp(item.payload, 1), None);
-        }
-        let frame = ShardFrame::QuicIngress {
-            shard: owner,
-            datagram: NativeDatagram::new(rebound),
-        };
-        assert!(!router.enqueue(ingress, frame.clone()));
-        assert!(router.enqueue(owner, frame.clone()));
-        assert!((0..2048).any(|_| !router.enqueue(owner, frame.clone())));
-
-        let mut received = Vec::new();
-        assert_eq!(
-            receivers
-                .last_mut()
-                .unwrap()
-                .try_recv_batch(&mut received, 1),
-            1
-        );
-        let mut received = received.pop().unwrap();
-        assert!(!bind_received_frame(ingress, &mut received));
-        assert!(bind_received_frame(owner, &mut received));
-        let ShardFrame::QuicIngress { datagram, .. } = received.packet else {
-            panic!("expected native ingress")
-        };
-        let forwarded = datagram.as_received();
-        assert_eq!(forwarded.payload, rebound.payload);
-        assert_eq!(forwarded.source, rebound.source);
-        assert_eq!(forwarded.destination, rebound.destination);
-        assert_eq!(forwarded.ecn, rebound.ecn);
-        assert_eq!(forwarded.received_at, rebound.received_at);
     }
 
     fn find(keys: &[MetricSeries], name: &str) -> usize {

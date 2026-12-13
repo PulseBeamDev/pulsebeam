@@ -1,16 +1,13 @@
-"""Three finite, context-checked SFU defects, never a worktree editor."""
+"""Finite, context-checked SFU defects, never a worktree editor."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 
 TRANSFORMS = {
-    "local-fanout": ("src/route/fabric/local.rs",
-                     "for branch in self.branches.values_mut() {\n            branch.discard_stale(now, &self.fates, |_| true);",
-                     "for branch in self.branches.values_mut().take(1) {\n            branch.discard_stale(now, &self.fates, |_| true);"),
-    "remote-fanout": ("src/shard/router.rs",
-                      "for destination in destinations {\n                if ordered.is_some_and(|unit| {",
-                      "for destination in destinations.iter_mut().take(1) {\n                if ordered.is_some_and(|unit| {"),
+    "fanout": ("src/fabric.rs",
+               ".range((start, std::ops::Bound::Unbounded))\n        {",
+               ".range((start, std::ops::Bound::Unbounded)).take(1)\n        {"),
     "materialization": ("src/control/controller.rs",
                         "let observation = match rtc_install {\n            Some(mut receipt) => InstallObservation::Rtc {",
                         "let observation = match rtc_install {\n"

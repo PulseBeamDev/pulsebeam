@@ -81,20 +81,6 @@ impl RepairSends {
             false
         });
     }
-
-    pub(in crate::control::controller::peer_ownership) fn cancel(
-        &mut self,
-        actor: &mut ControllerActor,
-        binding: BindingId,
-    ) {
-        if let Some(index) = self
-            .flights
-            .iter()
-            .position(|flight| flight.cutoff.id() == binding)
-        {
-            self.flights.swap_remove(index).retire(actor);
-        }
-    }
 }
 
 impl Flight {

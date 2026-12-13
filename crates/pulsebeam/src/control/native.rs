@@ -127,15 +127,12 @@ pub(crate) struct Receiver {
 
 pub(crate) enum ReceiveTransport {
     FabricData(Box<FabricDataReceiver>),
-    QuicData(Box<FabricDataReceiver<wire::QuicDataV1Parameters, SubscriberBinding>>),
-    QuicRtp(Box<wire::QuicRtpParameters>),
     Rtp(Box<ReceiverRtpConfiguration>),
 }
 
-pub(crate) struct FabricDataReceiver<P = wire::SctpDataV1Parameters, E = Option<SubscriberBinding>>
-{
-    pub(crate) parameters: P,
-    pub(crate) endpoint: E,
+pub(crate) struct FabricDataReceiver {
+    pub(crate) parameters: wire::SctpDataV1Parameters,
+    pub(crate) endpoint: Option<SubscriberBinding>,
     pub(crate) capture_clock: Option<wire::DataV1CaptureClock>,
 }
 
@@ -179,10 +176,7 @@ pub(crate) fn receiver_target(
                 .binding
                 .as_ref()
                 .and_then(|binding| binding.transport.as_ref()),
-            Some(
-                wire::track_binding::Transport::SctpDataV1(_)
-                    | wire::track_binding::Transport::QuicDataV1(_)
-            )
+            Some(wire::track_binding::Transport::SctpDataV1(_))
         )
     {
         return Err(wire::FailureCode::Unsupported);
@@ -213,10 +207,7 @@ pub(crate) fn receiver(
     ) {
         (
             Some(wire::track::Kind::Data(data)),
-            Some(
-                transport @ (wire::track_binding::Transport::SctpDataV1(_)
-                | wire::track_binding::Transport::QuicDataV1(_)),
-            ),
+            Some(wire::track_binding::Transport::SctpDataV1(parameters)),
         ) if subscription.kind == wire::TrackKind::Data as i32 => {
             let endpoint = match data_v1_offer {
                 Some(offer) if offer.capture_clock == data.capture_clock => Some(
@@ -228,55 +219,17 @@ pub(crate) fn receiver(
                 None if data.byte_record && source.fabric_data_source().is_none() => None,
                 _ => return Err(wire::FailureCode::Incompatible),
             };
-            if data.record_dd
-                && !matches!(transport, wire::track_binding::Transport::QuicDataV1(p) if p.record_dd)
-            {
+            if data.record_dd {
                 return Err(wire::FailureCode::Incompatible);
             }
-            match transport {
-                wire::track_binding::Transport::SctpDataV1(parameters)
-                    if wire::DataV1Binding::Sctp(*parameters).matches_delivery(data.delivery) =>
-                {
-                    Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
-                        parameters: *parameters,
-                        endpoint,
-                        capture_clock: data.capture_clock.clone(),
-                    })))
-                }
-                wire::track_binding::Transport::QuicDataV1(parameters)
-                    if !data.byte_record
-                        && wire::DataV1Binding::Quic(*parameters)
-                            .matches_delivery(data.delivery) =>
-                {
-                    Ok(ReceiveTransport::QuicData(Box::new(FabricDataReceiver {
-                        parameters: *parameters,
-                        endpoint: endpoint.ok_or(wire::FailureCode::Incompatible)?,
-                        capture_clock: data.capture_clock.clone(),
-                    })))
-                }
-                _ => Err(wire::FailureCode::InvalidConfiguration),
+            if !wire::DataV1Binding::Sctp(*parameters).matches_delivery(data.delivery) {
+                return Err(wire::FailureCode::InvalidConfiguration);
             }
-        }
-        (
-            Some(wire::track::Kind::Audio(_) | wire::track::Kind::Video(_)),
-            Some(wire::track_binding::Transport::QuicRtp(parameters)),
-        ) => {
-            let kind = wire::TrackKind::try_from(subscription.kind)
-                .map_err(|_| wire::FailureCode::InvalidConfiguration)?;
-            let format = match (kind, source) {
-                (wire::TrackKind::Audio, Track::Audio(audio)) => audio.format.as_ref(),
-                (wire::TrackKind::Video, Track::Video(video)) if video.layers.len() == 1 => {
-                    video.format.as_ref()
-                }
-                _ => return Err(wire::FailureCode::Incompatible),
-            };
-            let binding = compile_quic_rtp(parameters, kind, rtp.map(|rtp| rtp.capabilities))?;
-            if !format.is_some_and(|format| {
-                wire::validation::formats_equivalent(format, binding.format())
-            }) {
-                return Err(wire::FailureCode::Incompatible);
-            }
-            Ok(ReceiveTransport::QuicRtp(Box::new(parameters.clone())))
+            Ok(ReceiveTransport::FabricData(Box::new(FabricDataReceiver {
+                parameters: *parameters,
+                endpoint,
+                capture_clock: data.capture_clock.clone(),
+            })))
         }
         (
             Some(
@@ -295,9 +248,7 @@ pub(crate) fn receiver(
     }?;
     let video = match &transport {
         ReceiveTransport::Rtp(rtp) => rtp.video,
-        ReceiveTransport::FabricData(_)
-        | ReceiveTransport::QuicData(_)
-        | ReceiveTransport::QuicRtp(_) => non_rtc_video(spec)?,
+        ReceiveTransport::FabricData(_) => non_rtc_video(spec)?,
     };
     Ok((
         transport,
@@ -334,22 +285,7 @@ fn non_rtc_video(spec: &wire::ResourceSpec) -> Result<Option<VideoPolicy>, wire:
     {
         return Ok(None);
     }
-    let Some(wire::resource_spec::Declaration::Subscription(subscription)) = &spec.declaration
-    else {
-        return Err(wire::FailureCode::Unsupported);
-    };
-    if subscription.kind != wire::TrackKind::Video as i32
-        || !matches!(
-            subscription
-                .binding
-                .as_ref()
-                .and_then(|binding| binding.transport.as_ref()),
-            Some(wire::track_binding::Transport::QuicRtp(_))
-        )
-    {
-        return Err(wire::FailureCode::Unsupported);
-    }
-    policy::receiver_settings(MediaKind::Video, spec)
+    Err(wire::FailureCode::Unsupported)
 }
 
 pub(crate) struct DataPublication {
@@ -370,17 +306,9 @@ pub(crate) struct RtpPublication {
     pub(crate) enabled: bool,
 }
 
-pub(crate) struct QuicRtpPublication {
-    pub(crate) track_id: TrackId,
-    pub(crate) kind: TrackKind,
-    pub(crate) parameters: wire::QuicRtpParameters,
-    pub(crate) enabled: bool,
-}
-
 pub(crate) enum Publication {
     Data(Box<DataPublication>),
     Rtp(Box<RtpPublication>),
-    QuicRtp(Box<QuicRtpPublication>),
 }
 
 impl Publication {
@@ -396,61 +324,8 @@ impl Publication {
                 spec_bytes,
                 rtp.binding.description().encodings.len(),
             ),
-            Self::QuicRtp(_) => Connection::native_rtp_execution_bytes(spec_bytes, 1),
         }
     }
-}
-
-fn quic_rtp_publication(
-    declaration: &wire::PublicationSpec,
-    capabilities: Option<&wire::RtpCapabilities>,
-    enabled: bool,
-) -> Result<Option<QuicRtpPublication>, wire::FailureCode> {
-    let (kind, binding) = match declaration.kind.as_ref() {
-        Some(wire::publication_spec::Kind::Audio(audio)) => {
-            (wire::TrackKind::Audio, &audio.binding)
-        }
-        Some(wire::publication_spec::Kind::Video(video)) => {
-            (wire::TrackKind::Video, &video.binding)
-        }
-        _ => return Ok(None),
-    };
-    let Some(wire::track_binding::Transport::QuicRtp(parameters)) = binding
-        .as_ref()
-        .and_then(|binding| binding.transport.as_ref())
-    else {
-        return Ok(None);
-    };
-    compile_quic_rtp(parameters, kind, capabilities)?;
-    Ok(Some(QuicRtpPublication {
-        track_id: TrackId::new(&declaration.track_id)
-            .map_err(|_| wire::FailureCode::InvalidConfiguration)?,
-        kind: track_kind(kind as i32).ok_or(wire::FailureCode::Unsupported)?,
-        parameters: parameters.clone(),
-        enabled,
-    }))
-}
-
-fn compile_quic_rtp<'a>(
-    parameters: &'a wire::QuicRtpParameters,
-    kind: wire::TrackKind,
-    capabilities: Option<&wire::RtpCapabilities>,
-) -> Result<wire::validation::QuicRtpBinding<'a>, wire::FailureCode> {
-    let binding = wire::validation::QuicRtpBinding::compile(parameters, kind)
-        .map_err(|_| wire::FailureCode::InvalidConfiguration)?;
-    let capabilities = capabilities.ok_or(wire::FailureCode::Unsupported)?;
-    if !capabilities.codecs.iter().any(|candidate| {
-        candidate.format.as_ref().is_some_and(|format| {
-            wire::validation::formats_equivalent(format, binding.format())
-                && binding
-                    .feedback()
-                    .iter()
-                    .all(|feedback| candidate.feedback.contains(feedback))
-        })
-    }) {
-        return Err(wire::FailureCode::Incompatible);
-    }
-    Ok(binding)
 }
 
 fn data_lane(delivery: i32) -> Result<DataLane, wire::FailureCode> {
@@ -470,22 +345,19 @@ pub(crate) fn publication(
         return Ok(None);
     };
     let enabled = enabled(spec);
-    if let Some(plan) = quic_rtp_publication(declaration, rtp.map(|rtp| rtp.capabilities), enabled)?
-    {
-        let plan = Publication::QuicRtp(Box::new(plan));
-        let bytes = plan.execution_bytes(spec.encoded_len());
-        return Ok(Some((plan, bytes)));
-    }
     let plan = match &declaration.kind {
         Some(wire::publication_spec::Kind::Data(data))
             if !wire::validation::is_byte_record_binding(data.binding.as_ref()) =>
         {
             let lane = data_lane(data.delivery)?;
-            let parameters = data
+            let Some(wire::track_binding::Transport::SctpDataV1(parameters)) = data
                 .binding
                 .as_ref()
-                .and_then(wire::DataV1Binding::from_track)
-                .ok_or(wire::FailureCode::Unsupported)?;
+                .and_then(|binding| binding.transport.as_ref())
+            else {
+                return Err(wire::FailureCode::Unsupported);
+            };
+            let parameters = wire::DataV1Binding::Sctp(*parameters);
             if !parameters.matches_delivery(data.delivery) {
                 return Err(wire::FailureCode::InvalidConfiguration);
             }

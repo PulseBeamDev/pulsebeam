@@ -68,19 +68,6 @@ impl Bookkeeping {
         )
     }
 
-    pub(super) fn replace_fresh(&mut self, ticket: &Ticket, index: usize, fresh: Fresh) {
-        if !matches!(
-            self.apply(ticket, Change::ReplaceFresh(index, fresh)),
-            Outcome::Applied
-        ) {
-            pulsebeam_runtime::fatal!("ownership transition lost the fresh ticket slot");
-        }
-    }
-
-    pub(super) fn reserve_replay(&self) -> Result<ResultReservation, Error> {
-        self.result_budget.reserve()
-    }
-
     pub(super) fn reserve_binding(&mut self, principal: &PrincipalKey) -> Result<(), Error> {
         if !self.ledger.reserve_work(principal) {
             return Err(Error::Capacity);

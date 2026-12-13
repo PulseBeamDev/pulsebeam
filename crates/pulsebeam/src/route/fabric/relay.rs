@@ -241,18 +241,8 @@ impl SendProjection {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct RepairLookup<R> {
-    pub(crate) route: R,
-    pub(crate) branch: std::num::NonZeroU64,
-    pub(crate) request: super::local::RepairRequest,
-}
-
-pub(crate) type PublisherRepairLookup = RepairLookup<super::CompiledPublisherSend>;
-
 #[derive(Debug)]
 pub(crate) enum PeerRepairLookup {
-    Publisher(PublisherRepairLookup),
     Media(MediaRepairLookup),
     Refresh(MediaRepairLookup),
 }
@@ -281,7 +271,6 @@ impl MediaRepairParent {
 impl PeerRepairLookup {
     pub(crate) fn shard(&self) -> crate::id::ShardId {
         match self {
-            Self::Publisher(lookup) => lookup.route.shard,
             Self::Media(lookup) | Self::Refresh(lookup) => lookup.parent.shard(),
         }
     }

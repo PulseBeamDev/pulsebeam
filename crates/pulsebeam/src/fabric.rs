@@ -476,7 +476,6 @@ pub(crate) struct Packet {
     pub image: SharedImage,
     pub position: u64,
     pub arrival: Instant,
-    pub sender_ntp: Option<u64>,
 }
 
 #[derive(Clone)]

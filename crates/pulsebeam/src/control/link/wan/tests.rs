@@ -7,15 +7,8 @@ use pulsebeam_core::{
 use pulsebeam_link::{LinkTime, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
 
 use crate::{
-    control::controller::peer_ownership::fabric_data::{self, RepairFrame, WanRepairReady},
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
-    route::{
-        RouteId,
-        fabric::{
-            NetworkPacket,
-            local::{DataExpectation, RepairFragment, RepairRequest},
-        },
-    },
+    route::{RouteId, fabric::NetworkPacket},
     shard_update::PublisherAnchor,
 };
 
@@ -118,7 +111,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             .unwrap();
         (left, sender_lane, right, receiver_lane)
     };
-    let (sender_peer, mut sender_lane, peer, mut receiver_lane) = initiate(&mut links);
+    let (sender_peer, sender_lane, peer, mut receiver_lane) = initiate(&mut links);
     let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
     let sender_task = pulsebeam_runtime::task::spawn(sender_host.run(shutdown.child_token()));
     let receiver_task = pulsebeam_runtime::task::spawn(receiver_host.run(shutdown.child_token()));
@@ -225,22 +218,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     pulsebeam_runtime::task::yield_now().await;
     assert!(links.wan_offers(peer).is_empty());
     let (installed, child, live_cutoff) = gate.unwrap();
-    let expectation = fabric_data::Frame {
-        scope: fabric_data::Scope {
-            key: child.ingress.key,
-            source: child.incarnation,
-        },
-        unit: DataExpectation {
-            unit_seq: 10,
-            fragment_count: 2,
-        },
-        action: fabric_data::Action::Expect { lease_ms: 1_000 },
-    };
-    assert!(
-        links
-            .wan_data_expectations(peer, expectation, now)
-            .is_none()
-    );
     installed.send(Some(child)).unwrap();
     let offers = pulsebeam_runtime::time::timeout(timeout, async {
         loop {
@@ -269,36 +246,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     );
     assert_eq!(child.window, Some(live_window));
     assert_eq!(live_window.start(), start);
-    sender_lane
-        .try_send(
-            expectation.encode().unwrap(),
-            LinkTime::from_nanos(u64::MAX),
-        )
-        .unwrap();
-    let wire = pulsebeam_runtime::time::timeout(timeout, receiver_lane.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let expect = fabric_data::Frame::decode(&wire).unwrap();
-    assert_eq!(expect, expectation);
-    let clipped = now + Duration::from_millis(1_500);
-    let notices = links.wan_data_expectations(peer, expect, clipped).unwrap();
-    assert!(
-        matches!(notices.as_slice(), [notice] if notice.parent == child && notice.unit == expect.unit && notice.expires == now + Duration::from_secs(2))
-    );
-    assert!(
-        links
-            .wan_data_expectations(sender_peer, expect, now)
-            .is_none()
-    );
-    let wrong = fabric_data::Frame {
-        scope: fabric_data::Scope {
-            source: NonZeroU64::MAX,
-            ..expect.scope
-        },
-        ..expect
-    };
-    assert!(links.wan_data_expectations(peer, wrong, now).is_none());
     let source = WanSourceWindow {
         room,
         publisher: PublisherAnchor {
@@ -438,122 +385,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert_eq!(repaired.1.window, live_window);
     assert!(repaired.1.packet.same_content(&expected));
 
-    let interest = Interest {
-        parent: child,
-        receiver,
-        branch: NonZeroU64::MIN,
-        request: RepairRequest {
-            id: NonZeroU64::MIN,
-            fragment: RepairFragment {
-                unit_seq: 10,
-                index: 0,
-            },
-        },
-        expires: now + Duration::from_secs(1),
-    };
-    let position = start + 0xffff;
-    let mut repair_gate = None;
-    let repair = links
-        .stage_wan_repair_receive(now, interest, position, |child, cutoff| {
-            let (installed, receipt) = oneshot::channel();
-            repair_gate = Some((installed, child, cutoff));
-            receipt
-        })
-        .unwrap();
-    assert_eq!(
-        links.wan_repair_receive_state(interest, repair, now),
-        Poll::Pending
-    );
-    let (installed, expected, repair_cutoff) = repair_gate.unwrap();
-    assert_eq!(repair, expected);
-    installed.send(Some(repair)).unwrap();
-    let repair_window = pulsebeam_runtime::time::timeout(timeout, async {
-        loop {
-            links.reap();
-            if let Poll::Ready(window) = links.wan_repair_receive_state(interest, repair, now) {
-                break window.unwrap();
-            }
-            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(repair.window, Some(repair_window));
-    let ready = WanRepairReady::from_install(child, repair, repair_window).unwrap();
-    assert!(WanRepairReady::from_install(child, repair, live_window).is_none());
-    receiver_lane
-        .try_send(ready.encode().unwrap(), LinkTime::from_nanos(u64::MAX))
-        .unwrap();
-    let bytes = pulsebeam_runtime::time::timeout(timeout, sender_lane.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        WanRepairReady::decode(&bytes, live_window.emission()),
-        Some(ready)
-    );
-    assert!(RepairFrame::decode(&bytes).is_none());
-    let parent = wan_host::ParentSend {
-        cutoff: send_cutoff.clone(),
-        window: live_window,
-    };
-    let mismatched = WanRepairReady {
-        window: Window::new(
-            Profile::Data,
-            repair_window.start(),
-            1,
-            repair_window.ssrc(),
-            0,
-        )
-        .unwrap(),
-        ..ready
-    };
-    assert!(matches!(
-        links.stage_wan_repair_transport(
-            sender_peer,
-            parent.clone(),
-            mismatched,
-            interest.expires,
-            now
-        ),
-        Err(BindError::Closed)
-    ));
-    let (repair_send_cutoff, mut flight) = links
-        .stage_wan_repair_transport(sender_peer, parent, ready, interest.expires, now)
-        .unwrap();
-    let repair_tx = pulsebeam_runtime::time::timeout(timeout, async {
-        loop {
-            if let Poll::Ready(tx) = flight.poll() {
-                break tx.unwrap();
-            }
-            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let repaired = FabricPacket::new(
-        Header {
-            sequence: u32::try_from(repair.demand.sequence & u64::from(u32::MAX)).unwrap(),
-            ..packet.header()
-        },
-        &[],
-        vec![0; 64].into_boxed_slice(),
-    )
-    .unwrap();
-    assert!(repair_tx.try_send(Instant::now(), interest.expires, position, repaired.clone()));
-    assert!(
-        pulsebeam_runtime::time::timeout(timeout, mailbox.readable())
-            .await
-            .unwrap()
-    );
-    assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
-    assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window, position: full, packet, .. } }
-        if ingress == repair.route.ingress && window == repair_window && full == position && packet.same_content(&repaired))
-    );
-    assert_ne!(live_window.ssrc(), repair_window.ssrc());
-    assert!(repair_window.contains(position));
-    assert!(live_cutoff.is_live() && repair_cutoff.is_live());
+    assert!(live_cutoff.is_live());
 
     let relay_window = Window::new(
         live_window.profile(),
@@ -825,14 +657,9 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     links.close_peer(peer);
     assert!(!relay_tx.try_send(Instant::now(), deadline, start, packet));
     assert!(links.wan_offers(peer).is_empty());
-    assert!(links.wan_data_expectations(peer, expect, now).is_none());
-    assert_eq!(
-        links.wan_repair_receive_state(interest, repair, now),
-        Poll::Ready(None)
-    );
-    assert!(!live_cutoff.is_live() && !repair_cutoff.is_live());
+    assert!(!live_cutoff.is_live());
     links.close_peer(sender_peer);
-    assert!(!send_cutoff.is_live() && !repair_send_cutoff.is_live());
+    assert!(!send_cutoff.is_live());
     assert!(!tx.renew(Instant::now(), extended + Duration::from_secs(1)));
     pulsebeam_runtime::time::timeout(timeout, async {
         while !sender_lane.is_closed() || !receiver_lane.is_closed() {
@@ -850,7 +677,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .await
     .unwrap();
-    assert!(!live_cutoff.is_live() && !repair_cutoff.is_live());
+    assert!(!live_cutoff.is_live());
     shutdown.cancel();
     sender_task.await.unwrap().unwrap();
     receiver_task.await.unwrap().unwrap();

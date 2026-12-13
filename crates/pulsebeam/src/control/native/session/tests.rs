@@ -5,23 +5,6 @@ mod discovery;
 mod permissions;
 
 #[test]
-fn quic_native_session_rejects_wrong_carrier_as_a_scoped_proposal() {
-    let mut model = NativeSession::with_binding_profile(validation::BindingProfile::Quic);
-    model
-        .authorization(900, 1, ResourcePermissions::RoomBound)
-        .unwrap();
-    input(&mut model, vec![present(1, 1, subscription("source"))]).unwrap();
-    let row = &model.rows[&Key::Owned(1)].value;
-    assert_eq!(row.evaluated_revision, 1);
-    assert_eq!(
-        row.rejection.as_ref().unwrap().code,
-        wire::FailureCode::InvalidConfiguration as i32
-    );
-    assert!(model.take_preparation().unwrap().is_none());
-    assert!(!model.closed);
-}
-
-#[test]
 fn selector_declarations_are_bounded_and_retire_without_media_work() {
     let mut session = NativeSession::default();
     session.identify(ProjectId::new(), ConnectionId::new());
@@ -886,139 +869,6 @@ fn session() -> NativeSession {
     session
 }
 
-#[test]
-fn quic_opus_preparation_checks_capabilities_and_receiver_source_format() {
-    use crate::control::native::{Publication, publication as prepare};
-
-    let format = wire::CodecFormat::from(wire::codec_format::Codec::Opus(
-        wire::OpusParameters::default(),
-    ));
-    let parameters = wire::QuicRtpParameters {
-        binding_id: 7,
-        incarnation: 9,
-        primary_ssrc: 11,
-        video_dd: None,
-        codec: Some(wire::RtpCodecParameters {
-            payload_type: Some(111),
-            format: Some(format.clone()),
-            ..Default::default()
-        }),
-    };
-    let spec = wire::ResourceSpec {
-        declaration: Some(wire::resource_spec::Declaration::Publication(
-            wire::PublicationSpec {
-                track_id: "voice".into(),
-                kind: Some(wire::publication_spec::Kind::Audio(
-                    wire::AudioPublication {
-                        binding: Some(wire::TrackBinding {
-                            transport: Some(wire::track_binding::Transport::QuicRtp(
-                                parameters.clone(),
-                            )),
-                        }),
-                    },
-                )),
-            },
-        )),
-        ..Default::default()
-    };
-    assert!(matches!(
-        prepare(&spec, None),
-        Err(wire::FailureCode::Unsupported)
-    ));
-    assert!(matches!(
-        prepare(
-            &spec,
-            Some(crate::control::rtp::Admission::fixture(
-                &wire::RtpCapabilities::default()
-            ))
-        ),
-        Err(wire::FailureCode::Incompatible)
-    ));
-    let capabilities = wire::RtpCapabilities {
-        codecs: vec![wire::RtpCodecCapability {
-            format: Some(format),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let Some((Publication::QuicRtp(plan), bytes)) = prepare(
-        &spec,
-        Some(crate::control::rtp::Admission::fixture(&capabilities)),
-    )
-    .unwrap() else {
-        panic!("QUIC RTP preparation")
-    };
-    assert_eq!(plan.track_id.as_str(), "voice");
-    assert_eq!(plan.kind, crate::entity::TrackKind::Audio);
-    assert_eq!(plan.parameters, parameters);
-    assert_eq!(plan.enabled, crate::control::native::enabled(&spec));
-    assert!(bytes >= spec.encoded_len());
-
-    use crate::control::native::{ReceiveTransport, receiver};
-    use crate::entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind};
-    use crate::track::{AudioTrack, TrackMeta};
-    let connection = ConnectionId::new();
-    let meta = TrackMeta {
-        room: ProjectRoomKey::fixture(RoomId::new("room").unwrap()),
-        id: connection.fixture_publication(TrackKind::Audio, "voice"),
-        origin: ParticipantId::new("source").unwrap(),
-        connection_id: connection,
-        track_id: Some(plan.track_id),
-    };
-    let audio = AudioTrack {
-        meta,
-        format: capabilities
-            .codecs
-            .first()
-            .and_then(|codec| codec.format.clone()),
-        reverse: None,
-    };
-    let source = Track::Audio(audio.clone());
-    let track = track_descriptor(&source).unwrap();
-    let spec = wire::ResourceSpec {
-        declaration: Some(wire::resource_spec::Declaration::Subscription(
-            wire::SubscriptionSpec {
-                publication_id: track.publication_id.clone(),
-                kind: wire::TrackKind::Audio as i32,
-                source_room: "room".into(),
-                binding: Some(wire::TrackBinding {
-                    transport: Some(wire::track_binding::Transport::QuicRtp(parameters.clone())),
-                }),
-            },
-        )),
-        ..Default::default()
-    };
-    assert!(matches!(
-        receiver(&spec, &source, &track, None, None),
-        Err(wire::FailureCode::Unsupported)
-    ));
-    let (ReceiveTransport::QuicRtp(prepared), _) = receiver(
-        &spec,
-        &source,
-        &track,
-        Some(crate::control::rtp::Admission::fixture(&capabilities)),
-        None,
-    )
-    .unwrap() else {
-        panic!("QUIC RTP receiver preparation")
-    };
-    assert_eq!(*prepared, parameters);
-    let incompatible = Track::Audio(AudioTrack {
-        format: None,
-        ..audio
-    });
-    assert!(matches!(
-        receiver(
-            &spec,
-            &incompatible,
-            &track,
-            Some(crate::control::rtp::Admission::fixture(&capabilities)),
-            None
-        ),
-        Err(wire::FailureCode::Incompatible)
-    ));
-}
-
 fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
     wire::ResourceSpec {
         settings: Some(wire::ResourceSettings {
@@ -1060,14 +910,6 @@ fn data_v1_publication_keeps_its_exact_transport_in_the_execution_plan() {
         delivery: wire::DataV1Delivery::Unreliable as i32,
     };
     let sctp = wire::track_binding::Transport::SctpDataV1(parameters);
-    let quic_parameters = wire::QuicDataV1Parameters {
-        binding_id: 1,
-        packet_format,
-        incarnation: u64::MAX,
-        delivery: wire::DataV1Delivery::Unreliable as i32,
-        record_dd: false,
-    };
-    let quic = wire::track_binding::Transport::QuicDataV1(quic_parameters);
     let spec = |delivery: wire::DataDelivery, transport| {
         let mut spec = publication("events", true);
         let Some(wire::resource_spec::Declaration::Publication(publication)) =
@@ -1107,26 +949,6 @@ fn data_v1_publication_keeps_its_exact_transport_in_the_execution_plan() {
         matches!(session.compile_execution(&work, None, |_| None).unwrap().into_action(),
         ExecutionAction::Prepare { resource: crate::control::native::PreparedResource::Publication(Publication::Data(data)), .. }
             if data.parameters == wire::DataV1Binding::Sctp(parameters))
-    );
-
-    let mut model = NativeSession::with_binding_profile(validation::BindingProfile::Quic);
-    model
-        .authorization(900, 1, ResourcePermissions::RoomBound)
-        .unwrap();
-    model.set_cid(
-        ChannelId::from_value(0),
-        pulsebeam_runtime::time::Instant::now(),
-    );
-    input(
-        &mut model,
-        vec![present(1, 1, spec(wire::DataDelivery::Lossy, quic))],
-    )
-    .unwrap();
-    let work = model.take_preparation().unwrap().unwrap();
-    assert!(
-        matches!(model.compile_execution(&work, None, |_| None).unwrap().into_action(),
-        ExecutionAction::Prepare { resource: crate::control::native::PreparedResource::Publication(Publication::Data(data)), .. }
-            if data.parameters == wire::DataV1Binding::Quic(quic_parameters))
     );
 }
 
@@ -3443,11 +3265,7 @@ fn fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source
     assert_eq!(offer(&mut model, &legacy), (3, None));
     assert_eq!(offer(&mut model, &first), (4, Some((10, 3))));
     let mut other_subscriber = session();
-    input(
-        &mut other_subscriber,
-        vec![present(1, 1, subscription.clone())],
-    )
-    .unwrap();
+    input(&mut other_subscriber, vec![present(1, 1, subscription)]).unwrap();
     assert_eq!(offer(&mut other_subscriber, &first), (1, Some((10, 4))));
     assert_eq!(offer(&mut model, &first), (4, Some((10, 3))));
 
@@ -3530,56 +3348,6 @@ fn fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source
     assert_eq!(endpoint.source.get(), 10);
     assert_eq!(endpoint.branch.get(), 3);
     assert_eq!(fabric.capture_clock.unwrap().epoch, 10);
-
-    let mut quic = NativeSession::with_binding_profile(validation::BindingProfile::Quic);
-    quic.authorization(900, 1, ResourcePermissions::RoomBound)
-        .unwrap();
-    quic.set_cid(
-        ChannelId::from_value(0),
-        pulsebeam_runtime::time::Instant::now(),
-    );
-    input(&mut quic, vec![present(1, 1, subscription)]).unwrap();
-    assert_eq!(offer(&mut quic, &capable), (1, Some((10, 5))));
-    let parameters = wire::QuicDataV1Parameters {
-        binding_id: 2,
-        packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-        incarnation: 19,
-        delivery: wire::DataV1Delivery::Latest as i32,
-        record_dd: true,
-    };
-    quic.receive_input(
-        &codec::encode_quic_client(&report(
-            1,
-            wire::track_binding::Transport::QuicDataV1(parameters),
-        ))
-        .unwrap(),
-        100,
-    )
-    .unwrap();
-    let work = quic.take_preparation().unwrap().unwrap();
-    let ExecutionAction::Prepare {
-        resource: PreparedResource::Receiver(ReceiverPreparation::Ready(plan)),
-        ..
-    } = quic
-        .compile_execution(&work, None, |_| {
-            Some(super::super::ResolvedSource {
-                track: &capable,
-                publisher: &publisher,
-            })
-        })
-        .unwrap()
-        .into_action()
-    else {
-        panic!("QUIC receiver preparation")
-    };
-    let ReceiveTransport::QuicData(fabric) = plan.transport else {
-        panic!("QUIC DATA receiver")
-    };
-    assert_eq!(fabric.parameters, parameters);
-    assert_eq!(fabric.endpoint.source.get(), 10);
-    assert_eq!(fabric.endpoint.branch.get(), 5);
-    assert_eq!(fabric.capture_clock.unwrap().epoch, 10);
-
     assert_eq!(offer(&mut model, &changed_clock), (5, None));
     let retirement = model.take_logical_retirement().unwrap().unwrap();
     assert!(
@@ -3588,7 +3356,7 @@ fn fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source
     model
         .observe_resource(crate::participant::policy::ResourceObservation::Released { binding: 2 })
         .unwrap();
-    assert_eq!(offer(&mut model, &changed_clock), (6, Some((10, 6))));
+    assert_eq!(offer(&mut model, &changed_clock), (6, Some((10, 5))));
 }
 
 #[test]

@@ -246,7 +246,6 @@ impl DataBranchIds {
 
 #[derive(Default)]
 pub(crate) struct NativeSession {
-    binding_profile: validation::BindingProfile,
     pub(crate) cid: Option<ChannelId>,
     connection_identity: Option<(ProjectId, ConnectionId)>,
     selectors: selectors::Selectors,
@@ -291,24 +290,6 @@ pub(crate) struct NativeSession {
 }
 
 impl NativeSession {
-    pub(super) fn with_binding_profile(binding_profile: validation::BindingProfile) -> Self {
-        Self {
-            binding_profile,
-            ..Self::default()
-        }
-    }
-
-    pub(in crate::control) fn uses_rtc(&self) -> bool {
-        self.binding_profile == validation::BindingProfile::Rtc
-    }
-
-    fn encode_batch(&self, batch: &wire::ServerStateBatch) -> Result<Vec<u8>, codec::EncodeError> {
-        match self.binding_profile {
-            validation::BindingProfile::Rtc => codec::encode_server(batch),
-            validation::BindingProfile::Quic => codec::encode_quic_server(batch),
-        }
-    }
-
     fn charge(&mut self, previous: usize, next: usize) -> Result<(), OutputError> {
         let bytes = self
             .retained_bytes
@@ -334,7 +315,7 @@ impl NativeSession {
             || matches!(key, Key::Session) && self.reserves_web_resource_keys;
         if !standalone {
             let (record, _) = Self::state_record(&key, &value, u64::MAX, 0)?;
-            self.encode_batch(&wire::ServerStateBatch {
+            codec::encode_server(&wire::ServerStateBatch {
                 records: vec![record],
                 initial_complete: false,
             })
@@ -843,17 +824,9 @@ impl NativeSession {
         }
     }
 
-    pub(super) fn uses_quic(&self) -> bool {
-        self.binding_profile == validation::BindingProfile::Quic
-    }
-
     pub(crate) fn apply_input(&mut self, bytes: &[u8]) -> Result<NativeInput, InputError> {
         self.source_wait_changed();
-        let batch = match self.binding_profile {
-            validation::BindingProfile::Rtc => codec::decode_client(bytes),
-            validation::BindingProfile::Quic => codec::decode_quic_client(bytes),
-        }
-        .map_err(InputError::Decode)?;
+        let batch = codec::decode_client(bytes).map_err(InputError::Decode)?;
         let mut effects = NativeInput::default();
         for record in batch.records {
             let reference = record.owned;
@@ -950,7 +923,7 @@ impl NativeSession {
                 )
             );
         let invalid = ordered_web_resource
-            || validation::validate_spec_for(&spec, self.binding_profile).is_err()
+            || validation::validate_spec(&spec).is_err()
             || matches!(
                 spec.declaration.as_ref(),
                 Some(wire::resource_spec::Declaration::Subscription(subscription))
@@ -1816,9 +1789,7 @@ impl NativeSession {
             &plan.source_id,
             match &plan.transport {
                 ReceiveTransport::Rtp(rtp) => Some(rtp.kind),
-                ReceiveTransport::FabricData(_)
-                | ReceiveTransport::QuicData(_)
-                | ReceiveTransport::QuicRtp(_) => None,
+                ReceiveTransport::FabricData(_) => None,
             },
         );
         self.reserve_receiver_source(work, bytes, participant, track)
@@ -2534,7 +2505,7 @@ impl NativeSession {
             self.initial_cursor = selected_cursor;
             return Ok(None);
         }
-        let bytes = self.encode_batch(&batch).map_err(OutputError::Encode)?;
+        let bytes = codec::encode_server(&batch).map_err(OutputError::Encode)?;
         let sequence = self
             .output_sequence
             .checked_add(1)

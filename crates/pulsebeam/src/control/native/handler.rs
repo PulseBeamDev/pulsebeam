@@ -5,7 +5,7 @@ use std::{
 
 use pulsebeam_proto::{
     native_lite::{AppliedProfiles, ProfileTable, ResourceCarrier},
-    state::{self as wire, datagram, resource::Refusal, validation::BindingProfile},
+    state::{self as wire, datagram, resource::Refusal},
 };
 use pulsebeam_runtime::time::Instant;
 
@@ -53,23 +53,7 @@ impl StateProtocolHandler {
         capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
         handoff: ControllerHandoff,
     ) -> Result<Self, OutputError> {
-        Self::with_binding_profile(
-            participant,
-            room,
-            capabilities,
-            handoff,
-            BindingProfile::Rtc,
-        )
-    }
-
-    pub(in crate::control) fn with_binding_profile(
-        participant: ParticipantId,
-        room: Option<RoomId>,
-        capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
-        handoff: ControllerHandoff,
-        profile: BindingProfile,
-    ) -> Result<Self, OutputError> {
-        let mut model = NativeSession::with_binding_profile(profile);
+        let mut model = NativeSession::default();
         if let Some(room) = room {
             model.observe_self(pulsebeam_proto::state::Participant {
                 participant_id: participant.as_str().to_owned(),
@@ -89,12 +73,6 @@ impl StateProtocolHandler {
             catalog_request: None,
             commands: VecDeque::new(),
         })
-    }
-
-    pub(in crate::control) fn rtp_capabilities(
-        &self,
-    ) -> Option<&pulsebeam_proto::state::RtpCapabilities> {
-        self.capabilities.as_ref()
     }
 
     pub(in crate::control) fn attach_rtp_compiler(
@@ -348,11 +326,7 @@ impl StateProtocolHandler {
         let Ok(bytes) = datagram::encode_catalog_result(result, datagram::MAX_CONTROL_BYTES) else {
             return false;
         };
-        if self.model.uses_quic() {
-            self.handoff.output_datagram(bytes)
-        } else {
-            self.output_datagram_payload(result.request, bytes)
-        }
+        self.output_datagram_payload(result.request, bytes)
     }
 
     fn output_resource_result(&self, result: wire::ControlResult) -> bool {
@@ -570,7 +544,7 @@ impl StateProtocolHandler {
         // One bounded wire batch per quantum, without making essential facts wait for input space.
         if self.commands.len() < PREPARATION_BUDGET {
             if let Some(bytes) = self.handoff.datagram()
-                && (self.datagram_resources.is_some() || self.model.uses_quic())
+                && self.datagram_resources.is_some()
             {
                 wake |= self.receive_datagram(&bytes, unix_now, &mut lookup_source)?;
             }

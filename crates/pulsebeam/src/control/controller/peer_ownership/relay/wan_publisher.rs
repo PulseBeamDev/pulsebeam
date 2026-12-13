@@ -12,16 +12,10 @@ use crate::{
     control::controller::{
         ControllerActor,
         ownership::{ClaimRank, receipt::Authority},
-        peer_ownership::fabric_data,
     },
     id::ShardId,
     link::wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx},
-    route::fabric::{
-        CompiledPublisherSend, LiveNextHop, PublisherExpectation, PublisherObservation,
-        PublisherSendChange,
-        hop_expectations::Path,
-        relay::{PeerRepairLookup, RepairLookup},
-    },
+    route::fabric::{CompiledPublisherSend, LiveNextHop, PublisherSendChange},
 };
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
@@ -130,93 +124,6 @@ impl PublisherSends {
                 window,
             },
             expires: entry.expires,
-        })
-    }
-
-    fn active_data_binding(
-        &self,
-        peer: NetworkId,
-        scope: fabric_data::Scope,
-        now: Instant,
-    ) -> Option<(&Entry, &CompiledPublisherSend)> {
-        let label = NonZeroU32::new(u32::from_be_bytes(scope.key.to_bytes()))?;
-        let entry = self.entries.get(&label)?;
-        let Phase::Installed(route) = &entry.phase else {
-            return None;
-        };
-        (now < entry.expires
-            && entry.cutoff.is_live()
-            && route.next.peer == peer
-            && route.publisher.incarnation == scope.source
-            && route.publisher.emission.profile() == pulsebeam_core::fabric::Profile::Data)
-            .then_some((entry, route))
-    }
-
-    pub(in crate::control) fn repair_lookup(
-        &self,
-        peer: NetworkId,
-        frame: fabric_data::RepairFrame,
-        now: Instant,
-    ) -> Option<PeerRepairLookup> {
-        let (_, route) = self.active_data_binding(peer, frame.scope, now)?;
-        matches!(frame.action, fabric_data::RepairAction::Lookup).then(|| {
-            PeerRepairLookup::Publisher(RepairLookup {
-                route: route.clone(),
-                branch: frame.branch,
-                request: frame.request,
-            })
-        })
-    }
-
-    pub(in crate::control) fn repair_parent(
-        &self,
-        peer: NetworkId,
-        scope: fabric_data::Scope,
-        now: Instant,
-    ) -> Option<(&CompiledPublisherSend, ParentSend)> {
-        let (entry, route) = self.active_data_binding(peer, scope, now)?;
-        Some((
-            route,
-            ParentSend {
-                cutoff: entry.cutoff.clone(),
-                window: entry.permit.send.ack.window,
-            },
-        ))
-    }
-
-    pub(in crate::control) fn allows_data_expectation(
-        &self,
-        notice: &PublisherExpectation,
-        now: Instant,
-    ) -> bool {
-        let route = &notice.route;
-        now < notice.expires
-            && self
-                .active_data_binding(
-                    route.next.peer,
-                    fabric_data::Scope {
-                        key: route.next.key,
-                        source: route.publisher.incarnation,
-                    },
-                    now,
-                )
-                .is_some_and(|(_, current)| current.matches(route))
-    }
-
-    pub(in crate::control) fn data_observation(
-        &self,
-        peer: NetworkId,
-        frame: fabric_data::Frame,
-        now: Instant,
-    ) -> Option<PublisherObservation> {
-        let fabric_data::Action::Observed(outcome) = frame.action else {
-            return None;
-        };
-        let (_, route) = self.active_data_binding(peer, frame.scope, now)?;
-        Some(PublisherObservation {
-            route: route.clone(),
-            unit: frame.unit,
-            outcome,
         })
     }
 

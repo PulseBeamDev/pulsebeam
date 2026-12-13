@@ -326,72 +326,15 @@ struct CrossShardRtpMailbox {
 }
 
 pub(crate) struct FixtureRemoteRtp {
-    execution: ShardExecution,
     _links: pulsebeam_link::LinkControl<ShardFrame>,
     rx: pulsebeam_link::LinkRx<ShardFrame>,
-    binding: crate::route::fabric::ShardBinding,
-    emission: Emission,
 }
 
 impl FixtureRemoteRtp {
-    pub(crate) fn subscribe(&mut self, emission: Emission) -> ParticipantHandle {
-        let (connection, receiver, _) = register_quic_rtp_owner(&mut self.execution, 1);
-        let publication = self.binding.publication;
-        self.execution
-            .apply_fabric_interests(&FabricInterests::fixture(
-                publication,
-                Vec::new(),
-                vec![connection],
-            ));
-        assert!(
-            self.execution
-                .install_quic_rtp_receiver(receiver, 1, publication, emission, None)
-                .is_none()
-        );
-        self.execution
-            .apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
-                binding: self.binding,
-                encoding: None,
-                emission: self.emission,
-            });
-        self.execution
-            .install_quic_rtp_receiver(receiver, 1, publication, emission, None)
-            .unwrap();
-        receiver
-    }
-
     pub(crate) fn take_frame(&mut self) -> Option<pulsebeam_link::Received<ShardFrame>> {
         let mut frames = Vec::new();
         self.rx.try_recv_batch(&mut frames, 1);
         frames.pop()
-    }
-
-    pub(crate) fn deliver(
-        &mut self,
-        mut frame: pulsebeam_link::Received<ShardFrame>,
-        now: Instant,
-    ) {
-        struct Local;
-        impl IngressTransport for Local {
-            fn send_frame(&self, _: ShardId, _: ShardFrame) {
-                panic!("receiving shard must not re-originate the offer");
-            }
-        }
-        assert!(crate::shard::worker::bind_received_frame(
-            self.execution.shard_id,
-            &mut frame
-        ));
-        self.execution.on_shard_frames([frame.packet], now, &Local);
-    }
-
-    pub(crate) fn read_quic_receiver(
-        &mut self,
-        receiver: ParticipantHandle,
-        now: Instant,
-        agreement: pulsebeam_core::fabric::packet::Agreement,
-        output: &mut [u8],
-    ) -> Option<usize> {
-        FabricRtpFixture::read_quic(&mut self.execution, receiver, now, agreement, output)
     }
 }
 
@@ -436,8 +379,7 @@ impl DirectRtpOrigin {
     pub(crate) fn flush(&mut self, now: Instant) -> usize {
         crate::shard_update::CompiledRoute::without_shard_offers(|| {
             let count = self.execution.flush_stream_buffers(now, 64);
-            self.execution
-                .fire_timers(now, |_, _| panic!("direct RTP must not use ShardFrame"));
+            self.execution.fire_timers(now);
             count
         })
     }
@@ -493,8 +435,9 @@ impl DirectRtpFixture {
         let owner = origin
             .execution
             .registry
-            .connection_id(origin.handle)
-            .unwrap();
+            .resolve_mut(origin.handle)
+            .unwrap()
+            .connection_id;
         origin
             .execution
             .runtime
@@ -608,14 +551,12 @@ impl DirectRtpFixture {
             .resolve_mut(self.receiver)
             .unwrap()
             .drain_network(&mut egress);
-        let unix_now = execution.fabric_unix_time();
         let submission = execution.udp_send_batch.submit(
             |pending| {
                 ShardExecution::authorize_media_handoff(
                     &execution.runtime,
                     &mut execution.registry,
                     pending,
-                    unix_now,
                 )
             },
             |offered| {
@@ -643,14 +584,12 @@ impl DirectRtpFixture {
             owner.handoff_pending(handoff.id),
             "the carrier has not observed the revoke yet"
         );
-        let unix_now = execution.fabric_unix_time();
         let submission = execution.udp_send_batch.submit(
             |pending| {
                 ShardExecution::authorize_media_handoff(
                     &execution.runtime,
                     &mut execution.registry,
                     pending,
-                    unix_now,
                 )
             },
             |_| panic!("revoked media must not reach socket submission"),
@@ -786,12 +725,10 @@ impl DirectRtpFixture {
     }
 
     fn authorizes(&mut self, handoff: Handoff) -> bool {
-        let unix_now = self.execution.fabric_unix_time();
         ShardExecution::authorize_media_handoff(
             &self.execution.runtime,
             &mut self.execution.registry,
             handoff,
-            unix_now,
         )
     }
 }
@@ -893,183 +830,6 @@ impl FabricRtpFixture {
             }),
             target,
         }
-    }
-
-    pub(crate) fn with_quic_publisher(
-        receiver: ConnectionConfig,
-        binding: pulsebeam_proto::state::validation::QuicRtpBinding<'_>,
-        emission: Emission,
-        now: Instant,
-    ) -> Self {
-        use crate::route::fabric::RtpSourceEncoding;
-        let shard = ShardId::new(0);
-        let (_writer, updates) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
-            shard,
-            8,
-            1,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-            updates,
-        );
-        core.execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(
-            now,
-            pulsebeam_clock::time::GlobalInstant::from_nanos(1_800_000_000_000_000_000),
-        ));
-        let (publisher_id, publisher, association) =
-            register_quic_rtp_owner(&mut core.execution, 7);
-        let receiver_id = receiver.connection_id;
-        assert!(core.execution.add_participant(
-            NodeTransportAddress::new(TransportRoute::new(shard, 1), 1),
-            receiver,
-        ));
-        let receiver = core
-            .execution
-            .registry
-            .resolve_connection(receiver_id)
-            .unwrap();
-        let publication = publisher_id.fixture_publication(TrackKind::Video, "quic-media");
-        let (source, _) = core
-            .install_quic_rtp_source(
-                publisher,
-                publication,
-                association,
-                true,
-                RtpSourceEncoding {
-                    primary: binding.ssrc().get().into(),
-                    rid: None,
-                    payload_type: binding.payload_type().into(),
-                },
-                emission,
-            )
-            .unwrap();
-        core.execution
-            .apply_fabric_interests(&FabricInterests::fixture(
-                publication,
-                Vec::new(),
-                vec![receiver_id],
-            ));
-        let track = core.execution.runtime.track_handle(publication).unwrap();
-        let branch = core
-            .execution
-            .install_fabric_branch(track, source, receiver, emission)
-            .unwrap();
-        Self {
-            execution: core.execution,
-            #[cfg(feature = "transport-conformance")]
-            cross_shard: None,
-            publisher,
-            receiver,
-            emission,
-            binding: Some(FixtureRtpBinding {
-                track,
-                source,
-                branch,
-            }),
-            target: None,
-        }
-    }
-
-    pub(crate) fn ingest_quic(
-        &mut self,
-        ingress: crate::rtp::fabric_ingress::QuicRtpIngress,
-        packet: &pulsebeam_core::fabric::BorrowedPacket<'_>,
-        now: Instant,
-    ) {
-        self.execution.ingest_quic_media_packet(
-            self.binding().source,
-            self.publisher,
-            ingress,
-            packet,
-            now,
-        );
-    }
-
-    pub(crate) fn add_quic_receiver(&mut self, emission: Emission, slot: u32) -> ParticipantHandle {
-        let publication = self
-            .execution
-            .runtime
-            .publication_id(self.binding().track)
-            .unwrap();
-        Self::subscribe_quic_receiver(&mut self.execution, publication, emission, slot)
-    }
-
-    fn subscribe_quic_receiver(
-        execution: &mut ShardExecution,
-        publication: crate::entity::PublicationKey,
-        emission: Emission,
-        slot: u32,
-    ) -> ParticipantHandle {
-        let (connection, receiver, _) = register_quic_rtp_owner(execution, slot);
-        execution.apply_fabric_interests(&FabricInterests::fixture(
-            publication,
-            Vec::new(),
-            vec![connection],
-        ));
-        execution
-            .install_quic_rtp_receiver(receiver, 1, publication, emission, None)
-            .unwrap();
-        receiver
-    }
-
-    pub(crate) fn repeat_quic_interest(&mut self, receiver: ParticipantHandle) {
-        let publication = self
-            .execution
-            .runtime
-            .publication_id(self.binding().track)
-            .unwrap();
-        let connection = self.execution.registry.connection_id(receiver).unwrap();
-        self.execution.apply_fabric_interests_at(
-            &FabricInterests::fixture(publication, Vec::new(), vec![connection]),
-            2,
-        );
-    }
-
-    pub(crate) fn keep_only_rtc_receiver(&mut self, receiver: ParticipantHandle) {
-        let publication = self
-            .execution
-            .runtime
-            .publication_id(self.binding().track)
-            .unwrap();
-        let connection = self.execution.registry.connection_id(receiver).unwrap();
-        self.execution
-            .apply_fabric_interests(&FabricInterests::fixture(
-                publication,
-                vec![connection],
-                Vec::new(),
-            ));
-        assert!(
-            self.execution
-                .runtime
-                .receiver_branch(receiver, ReceiverInstallation::Quic(1))
-                .is_none()
-        );
-    }
-
-    pub(crate) fn read_quic_receiver(
-        &mut self,
-        receiver: ParticipantHandle,
-        now: Instant,
-        agreement: pulsebeam_core::fabric::packet::Agreement,
-        output: &mut [u8],
-    ) -> Option<usize> {
-        Self::read_quic(&mut self.execution, receiver, now, agreement, output)
-    }
-
-    fn read_quic(
-        execution: &mut ShardExecution,
-        receiver: ParticipantHandle,
-        now: Instant,
-        agreement: pulsebeam_core::fabric::packet::Agreement,
-        output: &mut [u8],
-    ) -> Option<usize> {
-        let mut size = 0;
-        execution
-            .admit_quic_rtp(receiver, 1, now, |_, packet, _| {
-                size = agreement.write(&packet, output).map_err(|_| ())?;
-                Ok(())
-            })
-            .unwrap()
-            .map(|()| size)
     }
 
     pub(crate) fn attach_publisher_ingress_with_clock(
@@ -1400,32 +1160,7 @@ impl FabricRtpFixture {
         };
         self.execution
             .apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination { binding });
-        let mut execution = ShardExecution::new(
-            shard,
-            8,
-            1,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-        );
-        execution
-            .runtime
-            .install_track(publication, None, None, None);
-        execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::default()),
-        });
-        execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
-            address,
-            action: crate::shard_update::TrackRouteAction::Forward {
-                publication_id: publication,
-            },
-        });
-        FixtureRemoteRtp {
-            execution,
-            _links: links,
-            rx,
-            binding,
-            emission: self.emission,
-        }
+        FixtureRemoteRtp { _links: links, rx }
     }
 
     pub(crate) fn flush_publisher_media(&mut self, now: Instant) -> usize {
@@ -1608,14 +1343,12 @@ impl FabricRtpFixture {
     ) {
         self.queue_receiver_datagrams();
         let execution = &mut self.execution;
-        let unix_now = execution.fabric_unix_time();
         let submission = execution.udp_send_batch.submit(
             |handoff| {
                 ShardExecution::authorize_media_handoff(
                     &execution.runtime,
                     &mut execution.registry,
                     handoff,
-                    unix_now,
                 )
             },
             send,
@@ -1631,11 +1364,7 @@ impl FabricRtpFixture {
     pub(crate) fn renew_rtc_interest(&mut self, mid: crate::media::Mid) {
         let FixtureRtpBinding { track, branch, .. } = self.binding();
         let publication = self.execution.runtime.publication_id(track).unwrap();
-        let connection = self
-            .execution
-            .registry
-            .connection_id(self.receiver)
-            .unwrap();
+        let connection = self.receiver().connection_id;
         self.execution.apply_fabric_interests_at(
             &FabricInterests::fixture(publication, vec![connection], vec![connection]),
             2,
@@ -1736,647 +1465,6 @@ fn packet(sequence: u32) -> OwnedPacket {
     .unwrap()
 }
 
-fn register_quic_rtp_owner(
-    execution: &mut ShardExecution,
-    slot: u32,
-) -> (ConnectionId, ParticipantHandle, std::num::NonZeroU64) {
-    let connection = ConnectionId::new();
-    let transport = NodeTransportAddress::new(TransportRoute::new(execution.shard_id, slot), 1);
-    let association = std::num::NonZeroU64::new(u64::from(slot)).unwrap();
-    assert!(execution.registry.insert_quic(
-        connection,
-        transport,
-        association,
-        crate::shard::participants::QuicGrant {
-            revision: 1,
-            expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100),
-        },
-    ));
-    (
-        connection,
-        execution.registry.resolve_connection(connection).unwrap(),
-        association,
-    )
-}
-
-#[test]
-fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
-    use crate::{route::fabric::RtpSourceEncoding, rtp::fabric_ingress::QuicRtpIngress};
-    use pulsebeam_agent_quic::data_bindings::FabricOffer;
-    use pulsebeam_core::fabric::{Extension, MAJOR, packet::MAX_PACKET_BYTES};
-    use pulsebeam_proto::state::{self as wire, validation::QuicRtpBinding};
-
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let shard = ShardId::new(0);
-    let now = Instant::now();
-    let (_writer, updates) = crate::shard_update::new_shard_update(shard);
-    let mut core = ShardCore::new(
-        shard,
-        8,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-        updates,
-    );
-    core.execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(
-        now,
-        pulsebeam_clock::time::GlobalInstant::from_nanos(1_800_000_000_000_000_000),
-    ));
-    let (publisher_id, publisher, association) = register_quic_rtp_owner(&mut core.execution, 7);
-    let (receiver_id, receiver, receiver_serial) = register_quic_rtp_owner(&mut core.execution, 8);
-    let receiver_transport = core.execution.registry.ingress_for(receiver).unwrap();
-    let offer = FabricOffer::CURRENT;
-    for (candidate, (profile, label)) in crate::control::rtp::quic_capabilities(true)
-        .codecs
-        .into_iter()
-        .skip(1)
-        .zip([
-            (Profile::H264, "h264"),
-            (Profile::Vp8, "vp8"),
-            (Profile::Vp9, "vp9"),
-            (Profile::Av1, "av1"),
-        ])
-    {
-        let parameters = wire::QuicRtpParameters {
-            binding_id: 7,
-            incarnation: 9,
-            primary_ssrc: 39,
-            codec: Some(wire::RtpCodecParameters {
-                payload_type: Some(125),
-                format: candidate.format,
-                ..Default::default()
-            }),
-            video_dd: Some(wire::QuicVideoDd::Absent as i32),
-        };
-        let binding = QuicRtpBinding::compile(&parameters, wire::TrackKind::Video).unwrap();
-        let ingress = QuicRtpIngress::new(binding).unwrap();
-        let tx = offer
-            .bind_rtp_publisher(offer, profile, Some(false))
-            .unwrap()
-            .agreement;
-        let rx = offer
-            .bind_rtp_receiver(offer, profile, Some(wire::QuicVideoDd::Accept))
-            .unwrap()
-            .agreement;
-        let emission = |agreement: pulsebeam_core::fabric::packet::Agreement| {
-            Emission::from_wire_profile(
-                profile as u8,
-                agreement.extension_mask(),
-                MAJOR,
-                agreement.revision(),
-            )
-            .unwrap()
-        };
-        let publication = publisher_id.fixture_publication(TrackKind::Video, label);
-        let (source, incarnation) = core
-            .install_quic_rtp_source(
-                publisher,
-                publication,
-                association,
-                true,
-                RtpSourceEncoding {
-                    primary: binding.ssrc().get().into(),
-                    rid: None,
-                    payload_type: binding.payload_type().into(),
-                },
-                emission(tx),
-            )
-            .unwrap();
-        let capture = [0x24; 8];
-        let media = FabricPacket::new(
-            Header {
-                profile,
-                marker: true,
-                sequence: 0x10001,
-                timestamp: 0xffff_fffe,
-            },
-            &[Extension {
-                kind: ExtensionKind::AbsoluteCaptureTime,
-                value: &capture,
-            }],
-            [0x42, 0x24],
-        )
-        .unwrap();
-        let mut input = [0; MAX_PACKET_BYTES];
-        let len = tx.write(&media, &mut input).unwrap();
-        let packet = tx.decode(&input[..len]).unwrap();
-        let track = core.execution.runtime.track_handle(publication).unwrap();
-        let publisher_anchor = crate::shard_update::PublisherAnchor {
-            publication,
-            connection: publisher_id,
-            incarnation,
-            emission: emission(tx),
-        };
-        let expiry = now + std::time::Duration::from_millis(100);
-        if publisher_anchor.emission.supports_wan_rtp() {
-            use crate::shard_update::PublisherInterest;
-            let stale = crate::shard_update::PublisherAnchor {
-                incarnation: incarnation.checked_add(1).unwrap(),
-                ..publisher_anchor
-            };
-            core.execution.renew_publisher_interest(
-                PublisherInterest {
-                    publisher: stale,
-                    expires: expiry,
-                },
-                now,
-            );
-            assert!(!core.execution.has_publisher_interest(track, now));
-            let lease = PublisherInterest {
-                publisher: publisher_anchor,
-                expires: expiry,
-            };
-            core.execution.renew_publisher_interest(lease, now);
-            core.execution.renew_publisher_interest(lease, now);
-            assert_eq!(core.execution.publisher_interests.len(), 1);
-            assert!(core.execution.has_publisher_interest(track, now));
-        }
-        assert_eq!(
-            core.execution.runtime.fabric_sequence_anchor(source, now),
-            None
-        );
-        core.ingest_quic_media_packet(source, publisher, ingress, &packet, expiry);
-        assert_eq!(
-            core.execution
-                .runtime
-                .fabric_sequence_anchor(source, expiry),
-            None
-        );
-        core.execution.advance_publisher_interests(expiry);
-        assert!(core.execution.publisher_interests.is_empty());
-        core.execution
-            .apply_fabric_interests(&FabricInterests::fixture(
-                publication,
-                Vec::new(),
-                vec![receiver_id],
-            ));
-        let owned = 3;
-        let scope = core
-            .install_quic_rtp_receiver(receiver, owned, publication, emission(rx), None)
-            .unwrap();
-        let now = expiry;
-        core.ingest_quic_media_packet(source, receiver, ingress, &packet, now);
-        assert_eq!(
-            core.admit_quic_rtp(receiver, owned, now, |_, _, _| panic!("foreign owner")),
-            Ok(None)
-        );
-        core.ingest_quic_media_packet(source, publisher, ingress, &packet, now);
-        let mut output = [0; MAX_PACKET_BYTES];
-        let mut len = 0;
-        assert_eq!(
-            core.admit_quic_rtp(receiver, owned, now, |_, packet, _| {
-                len = rx.write(&packet, &mut output).map_err(|_| ())?;
-                Ok(())
-            }),
-            Ok(Some(()))
-        );
-        let packet = rx.decode(&output[..len]).unwrap();
-        assert_eq!(packet.header().profile, profile);
-        assert!(packet.header().marker);
-        assert_eq!(packet.payload(), &[0x42, 0x24]);
-        assert_eq!(packet.extensions().next().unwrap().value, &capture);
-        use crate::shard::quic::SendScope;
-        let scope = SendScope::Subscriber(scope);
-        assert!(core.quic_send_authorized(receiver_id, receiver_transport, receiver_serial, scope));
-        assert!(!core.quic_send_authorized(receiver_id, receiver_transport, association, scope));
-        core.execution.apply_fabric_interests_at(
-            &FabricInterests::fixture(publication, vec![receiver_id], vec![receiver_id]),
-            2,
-        );
-        assert!(core.quic_receiver_scope(receiver, owned).is_none());
-        assert_eq!(
-            core.admit_quic_rtp(receiver, owned, now, |_, _, _| panic!("revoked receiver")),
-            Ok(None)
-        );
-        let successor = SendScope::Subscriber(
-            core.install_quic_rtp_receiver(receiver, owned, publication, emission(rx), None)
-                .unwrap(),
-        );
-        assert!(!core.quic_send_authorized(
-            receiver_id,
-            receiver_transport,
-            receiver_serial,
-            scope
-        ));
-        assert!(core.quic_send_authorized(
-            receiver_id,
-            receiver_transport,
-            receiver_serial,
-            successor
-        ));
-        core.retire_quic_publication(publication);
-        assert!(!core.quic_send_authorized(
-            receiver_id,
-            receiver_transport,
-            receiver_serial,
-            successor
-        ));
-        assert!(core.quic_send_authorized(
-            receiver_id,
-            receiver_transport,
-            receiver_serial,
-            SendScope::Session
-        ));
-    }
-}
-
-#[test]
-fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
-    use crate::participant::data_fabric::{Error, QuicInstallation, r3_record};
-    use pulsebeam_agent_quic::data_bindings::DataBinding;
-    use pulsebeam_proto::state::{DataV1Delivery, QuicDataV1Parameters};
-    use std::num::NonZeroU64;
-
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let now = Instant::now();
-    let mut execution = ShardExecution::new(
-        ShardId::new(0),
-        8,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-    );
-    let connection = ConnectionId::new();
-    let transport =
-        NodeTransportAddress::new(crate::route::TransportRoute::new(ShardId::new(0), 7), 1);
-    assert!(execution.registry.insert_quic(
-        connection,
-        transport,
-        NonZeroU64::MIN,
-        crate::shard::participants::QuicGrant {
-            revision: 1,
-            expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100)
-        },
-    ));
-    let publisher = execution.registry.resolve_connection(connection).unwrap();
-    let subscriber_connection = ConnectionId::new();
-    let subscriber_transport =
-        NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 8), 1);
-    assert!(execution.registry.insert_quic(
-        subscriber_connection,
-        subscriber_transport,
-        NonZeroU64::new(2).unwrap(),
-        crate::shard::participants::QuicGrant {
-            revision: 1,
-            expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100)
-        },
-    ));
-    let other = execution
-        .registry
-        .resolve_connection(subscriber_connection)
-        .unwrap();
-    let publication = connection.fixture_publication(TrackKind::Data, "quic-data");
-    let track = execution
-        .runtime
-        .install_track(publication, None, Some(publisher), None);
-    let source = execution
-        .runtime
-        .install_fabric_source(track, publisher, Emission::data(false), None, None)
-        .unwrap();
-    let installation = QuicInstallation {
-        association: NonZeroU64::MIN,
-        binding: DataBinding::from_parameters(QuicDataV1Parameters {
-            binding_id: 7,
-            packet_format: pulsebeam_proto::data_endpoint::FABRIC_PACKET,
-            incarnation: 1,
-            delivery: DataV1Delivery::Reliable as i32,
-            record_dd: false,
-        })
-        .unwrap(),
-    };
-    let wrong_association = QuicInstallation {
-        association: NonZeroU64::new(2).unwrap(),
-        ..installation
-    };
-    let wrong_incarnation = QuicInstallation {
-        binding: DataBinding {
-            incarnation: NonZeroU64::new(2).unwrap(),
-            ..installation.binding
-        },
-        ..installation
-    };
-    assert!(
-        !execution
-            .runtime
-            .bind_quic_data_publisher(source, other, installation, None)
-    );
-    assert!(
-        execution
-            .runtime
-            .bind_quic_data_publisher(source, publisher, installation, None)
-    );
-    assert!(execution.fabric_publisher_authorized(publisher, source));
-    execution.apply_fabric_interests(&FabricInterests::fixture(
-        publication,
-        Vec::new(),
-        vec![subscriber_connection],
-    ));
-    let branch = execution
-        .runtime
-        .install_fabric_branch(track, source, other, Emission::data(false), None)
-        .unwrap();
-    let lease = crate::participant::data_fabric::SubscriberLease {
-        owned: 1,
-        endpoint: pulsebeam_proto::data_control::SubscriberBinding {
-            source: execution.runtime.fabric_incarnation(source).unwrap(),
-            branch: NonZeroU64::new(11).unwrap(),
-        },
-    };
-    let receiver_installation = ReceiverInstallation::Quic(lease.owned);
-    assert!(
-        execution
-            .runtime
-            .bind_receiver(other, receiver_installation, branch)
-    );
-    assert!(execution.registry.bind_quic_data_receiver(other, lease));
-    let scope = branch.scope().unwrap();
-    assert_eq!(
-        execution.registry.reliable_receiver(
-            &execution.runtime.subscriber_bindings,
-            other,
-            branch,
-            Some(99)
-        ),
-        Some(lease)
-    );
-    assert!(
-        execution
-            .registry
-            .reliable_receiver(
-                &execution.runtime.subscriber_bindings,
-                other,
-                branch,
-                Some(100)
-            )
-            .is_none()
-    );
-    assert!(
-        execution
-            .registry
-            .reliable_receiver(
-                &execution.runtime.subscriber_bindings,
-                publisher,
-                branch,
-                Some(99)
-            )
-            .is_none()
-    );
-    let unit = crate::route::fabric::local::DataExpectation {
-        unit_seq: 3,
-        fragment_count: 1,
-    };
-    let receipt = pulsebeam_proto::data_control::SubscriberControl {
-        record: Some(
-            pulsebeam_proto::data_control::subscriber_control::Record::AssemblyReceipt(
-                lease.expectation(unit),
-            ),
-        ),
-    };
-    let bytes = pulsebeam_proto::data_control::encode(lease.endpoint, &receipt).unwrap();
-    assert!(
-        matches!(crate::participant::event::FabricSubscriberFeedback::decode(lease, &bytes),
-        Some(feedback) if matches!(feedback.kind, crate::participant::event::FabricFeedbackKind::Assembled(received) if received == unit))
-    );
-    let stale = crate::participant::data_fabric::SubscriberLease {
-        endpoint: pulsebeam_proto::data_control::SubscriberBinding {
-            branch: NonZeroU64::MIN,
-            ..lease.endpoint
-        },
-        ..lease
-    };
-    assert!(crate::participant::event::FabricSubscriberFeedback::decode(stale, &bytes).is_none());
-    let request = crate::route::fabric::local::RepairRequest {
-        id: NonZeroU64::MIN,
-        fragment: crate::route::fabric::local::RepairFragment {
-            unit_seq: unit.unit_seq,
-            index: 0,
-        },
-    };
-    let status = pulsebeam_proto::data_control::RepairStatus::HandedOff;
-    assert!(execution.quic_subscriber_control_live(other, scope, lease));
-    execution.report_fabric_repair(other, branch, lease, request, status);
-    assert_eq!(
-        execution.registry.schedule.pop(),
-        Some((Endpoint::Quic(2), false))
-    );
-    assert_eq!(execution.registry.schedule.pop(), None);
-    assert_eq!(
-        execution.registry.pop_quic_subscriber_control(other),
-        Some((scope, lease, lease.repair_outcome(request, status)))
-    );
-    let record = pulsebeam_proto::data_control::subscriber_observation::Record::Expectation(
-        lease.expectation(unit),
-    );
-    for _ in 0..64 {
-        assert!(
-            execution
-                .registry
-                .enqueue_quic_subscriber_control(other, scope, lease, record)
-        );
-    }
-    assert!(
-        !execution
-            .registry
-            .enqueue_quic_subscriber_control(other, scope, lease, record)
-    );
-    assert_eq!(
-        execution.registry.pop_quic_subscriber_control(other),
-        Some((scope, lease, record))
-    );
-    assert_eq!(
-        execution.registry.schedule.pop(),
-        Some((Endpoint::Quic(2), false))
-    );
-    assert_eq!(execution.registry.schedule.pop(), None);
-    execution
-        .runtime
-        .retire_receiver(other, receiver_installation);
-    assert!(!execution.quic_subscriber_control_live(other, scope, lease));
-    let successor = execution
-        .runtime
-        .install_fabric_branch(track, source, other, Emission::data(false), None)
-        .unwrap();
-    assert!(
-        execution
-            .runtime
-            .bind_receiver(other, receiver_installation, successor)
-    );
-    assert!(execution.quic_subscriber_control_live(other, successor.scope().unwrap(), lease));
-    assert!(!execution.quic_subscriber_control_live(other, scope, lease));
-    execution
-        .runtime
-        .retire_receiver(other, receiver_installation);
-    execution
-        .registry
-        .unbind_quic_data_receiver(other, lease.owned);
-    assert!(
-        execution
-            .registry
-            .pop_quic_subscriber_control(other)
-            .is_none()
-    );
-    assert!(
-        execution
-            .registry
-            .reliable_receiver(
-                &execution.runtime.subscriber_bindings,
-                other,
-                branch,
-                Some(99)
-            )
-            .is_none()
-    );
-    let image = crate::participant::data_fabric::data_image(&r3_record(), None).unwrap();
-    let packet = pulsebeam_core::fabric::packet::Agreement::native_data(false)
-        .decode(&image)
-        .unwrap();
-    for (owner, candidate) in [
-        (other, installation),
-        (publisher, wrong_association),
-        (publisher, wrong_incarnation),
-    ] {
-        assert!(matches!(
-            execution.runtime.admit_quic_data(
-                source,
-                owner,
-                candidate,
-                &packet,
-                now,
-                Default::default()
-            ),
-            Err(Error::Fenced)
-        ));
-    }
-    let admitted = execution
-        .runtime
-        .admit_quic_data(
-            source,
-            publisher,
-            installation,
-            &packet,
-            now,
-            Default::default(),
-        )
-        .unwrap();
-    assert_eq!(admitted.installation, installation);
-    let reliable = admitted.reliable.unwrap();
-    assert_eq!(reliable.installation, installation);
-    assert_eq!(reliable.unit.unit_seq, 3);
-    assert_eq!(
-        execution
-            .runtime
-            .request_quic_data_original(source, publisher, request.fragment, now),
-        crate::participant::data_fabric::OriginalResolution::Cached {
-            sequence: admitted.sequence,
-            expires: reliable.expires
-        }
-    );
-    assert_eq!(
-        execution
-            .runtime
-            .request_quic_data_original(source, other, request.fragment, now),
-        crate::participant::data_fabric::OriginalResolution::Revoked
-    );
-    assert_eq!(
-        execution.runtime.request_quic_data_original(
-            source,
-            publisher,
-            request.fragment,
-            reliable.expires
-        ),
-        crate::participant::data_fabric::OriginalResolution::Unavailable
-    );
-    let missing = crate::route::fabric::local::RepairFragment {
-        index: 1,
-        ..request.fragment
-    };
-    let crate::participant::data_fabric::OriginalResolution::Request(demand) = execution
-        .runtime
-        .request_quic_data_original(source, publisher, missing, now)
-    else {
-        panic!("missing original request")
-    };
-    assert!(
-        !execution
-            .runtime
-            .settle_quic_original_unavailable(source, other, demand, now)
-    );
-    let stale = pulsebeam_proto::data_control::OriginalDemand {
-        request_id: demand.request_id + 1,
-        ..demand
-    };
-    assert!(
-        !execution
-            .runtime
-            .settle_quic_original_unavailable(source, publisher, stale, now)
-    );
-    assert!(
-        execution
-            .runtime
-            .settle_quic_original_unavailable(source, publisher, demand, now)
-    );
-    assert_eq!(
-        execution
-            .runtime
-            .request_quic_data_original(source, publisher, missing, now),
-        crate::participant::data_fabric::OriginalResolution::Unavailable
-    );
-    assert!(!execution.runtime.accept_quic_data_expectation(
-        source,
-        other,
-        reliable,
-        now,
-        |_, _, _| None
-    ));
-    assert!(!execution.runtime.accept_quic_data_expectation(
-        source,
-        publisher,
-        reliable,
-        reliable.expires,
-        |_, _, _| None
-    ));
-    assert!(execution.runtime.accept_quic_data_expectation(
-        source,
-        publisher,
-        reliable,
-        now,
-        |_, _, _| None
-    ));
-    assert!(matches!(
-        execution
-            .runtime
-            .offer_quic_fabric_data(other, now, &admitted),
-        Err(crate::route::fabric::local::Rejection::Binding)
-    ));
-    execution
-        .runtime
-        .offer_quic_fabric_data(publisher, now, &admitted)
-        .unwrap();
-    execution
-        .wall
-        .observe_execution(pulsebeam_runtime::net::ReceiveTime {
-            wall: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100),
-            monotonic: now,
-        });
-    assert!(!execution.fabric_publisher_authorized(publisher, source));
-    assert!(execution.runtime.retire_fabric_source(source));
-    assert!(matches!(
-        execution
-            .runtime
-            .offer_quic_fabric_data(publisher, now, &admitted),
-        Err(crate::route::fabric::local::Rejection::Binding)
-    ));
-    assert!(matches!(
-        execution.runtime.admit_quic_data(
-            source,
-            publisher,
-            installation,
-            &packet,
-            now,
-            Default::default()
-        ),
-        Err(Error::Fenced)
-    ));
-}
-
 #[test]
 fn opus_anchor_samples_only_the_exact_live_publisher_emission() {
     use crate::shard_update::PublisherAnchor;
@@ -2455,281 +1543,6 @@ fn opus_anchor_samples_only_the_exact_live_publisher_emission() {
         .runtime
         .fence_local_fabric_source(source, publisher);
     assert_eq!(execution.sample_publisher_anchor(query(), now), None);
-}
-
-#[test]
-fn shard_data_notice_admits_only_current_exact_receivers() {
-    use crate::route::fabric::local::{
-        DataExpectation, ExpectationAdmission, ExpectationWrite, PropagationStep,
-    };
-    use crate::route::{
-        NodeRouteAddress, RouteId,
-        fabric::{ShardBinding, ShardDataExpectation, ShardDataReceiver},
-    };
-    use crate::shard::worker::{ShardFrame, bind_received_frame, send_link_frame};
-    use pulsebeam_link::{Destination, LinkControl, LinkTime};
-    use std::num::NonZeroU64;
-
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let now = Instant::now();
-    let shard = ShardId::new(0);
-    let origin = ShardId::new(1);
-    let mut execution = ShardExecution::new(
-        shard,
-        8,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-    );
-    let (receiver_id, _, receiver_handle) = participant(&mut execution, 1, "current");
-    let (replacement_id, _, replacement) = participant(&mut execution, 2, "replaced");
-    let publication = receiver_id.fixture_publication(TrackKind::Data, "remote-ordered");
-    let track = execution
-        .runtime
-        .install_track(publication, None, None, None);
-    execution.apply_fabric_interests(&FabricInterests::fixture(
-        publication,
-        Vec::new(),
-        vec![receiver_id, replacement_id],
-    ));
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(TrackPlan::default()),
-    });
-    let address = NodeRouteAddress::new(RouteId::new(shard, 3), 1);
-    let binding = ShardBinding {
-        destination: address,
-        publication,
-        origin,
-        incarnation: NonZeroU64::MIN,
-    };
-    execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
-        address,
-        action: crate::shard_update::TrackRouteAction::Forward {
-            publication_id: publication,
-        },
-    });
-    execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
-        binding,
-        encoding: None,
-        emission: Emission::data(false),
-    });
-    let source = execution.runtime.shard_fabric_source(binding).unwrap();
-    let branch = execution
-        .install_fabric_branch(track, source, receiver_handle, Emission::data(false))
-        .unwrap();
-    execution
-        .install_fabric_branch(track, source, replacement, Emission::data(false))
-        .unwrap();
-
-    let mut links = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-    let (port, mut rx) = links.create_port().unwrap();
-    let bind = |links: &mut LinkControl<ShardFrame>, address| {
-        links
-            .bind_send(Destination::Local {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap()
-            .1
-    };
-    let tx = bind(&mut links, address);
-    let wrong = bind(&mut links, NodeRouteAddress::new(RouteId::new(shard, 4), 1));
-    let receiver = ShardDataReceiver {
-        connection: receiver_id,
-        branch: NonZeroU64::MIN,
-    };
-    let replaced = ShardDataReceiver {
-        connection: replacement_id,
-        branch: NonZeroU64::MIN,
-    };
-    let unit = DataExpectation {
-        unit_seq: 3,
-        fragment_count: 2,
-    };
-    let expires = now + std::time::Duration::from_secs(1);
-    let notice = ShardFrame::FabricDataExpectation(ShardDataExpectation {
-        binding,
-        unit,
-        expires,
-        receivers: Box::new([receiver, replaced]),
-    });
-    assert!(!send_link_frame(&wrong, now, notice.clone()));
-    assert!(send_link_frame(&tx, now, notice));
-    let mut frames = Vec::new();
-    assert_eq!(rx.try_recv_batch(&mut frames, 4), 1);
-    let mut frame = frames.pop().unwrap();
-    assert!(!bind_received_frame(origin, &mut frame));
-    assert!(bind_received_frame(shard, &mut frame));
-    let ShardFrame::FabricDataExpectation(mut notice) = frame.packet else {
-        panic!("expected a DATA notice")
-    };
-    assert_eq!(
-        execution
-            .runtime
-            .accept_shard_data_expectation(&notice, now, |_, _, member| {
-                Some(if member == replacement {
-                    ShardDataReceiver {
-                        branch: NonZeroU64::MAX,
-                        ..replaced
-                    }
-                } else {
-                    receiver
-                })
-            }),
-        Some(ExpectationAdmission::First)
-    );
-    notice.receivers[1].branch = NonZeroU64::MAX;
-    assert_eq!(
-        execution
-            .runtime
-            .accept_shard_data_expectation(&notice, now, |_, _, _| panic!(
-                "replay must not widen cohort"
-            )),
-        Some(ExpectationAdmission::Replay)
-    );
-    assert_eq!(
-        execution.runtime.tick_fabric_data_propagation(
-            source,
-            now,
-            |_, candidate, _, expected, incarnation| {
-                assert_eq!(
-                    (candidate, expected, incarnation),
-                    (branch, unit, receiver.branch)
-                );
-                ExpectationWrite::Queued
-            }
-        ),
-        Some(PropagationStep::Attempted)
-    );
-    assert_eq!(
-        execution
-            .runtime
-            .tick_fabric_data_propagation(source, now, |_, _, _, _, _| panic!("no second member")),
-        None
-    );
-    assert!(execution.runtime.settle_fabric_data_propagation(
-        receiver_handle,
-        branch,
-        unit,
-        crate::route::fabric::local::PropagationOutcome::Confirmed,
-        now
-    ));
-    use crate::route::fabric::{
-        ShardDataRepair, ShardDataRepairImage,
-        local::{RepairAdmission, RepairFragment, RepairQueue, RepairRequest},
-    };
-    let target = branch.repair_target(receiver_handle, receiver.branch);
-    let request = RepairRequest {
-        fragment: RepairFragment {
-            unit_seq: unit.unit_seq,
-            index: 1,
-        },
-        id: NonZeroU64::MIN,
-    };
-    let (fanout, expectations) = execution.runtime.repair_fanout(source).unwrap();
-    assert_eq!(
-        fanout.request_data_repair(expectations, now, target, request),
-        RepairAdmission::First
-    );
-    let packet = FabricPacket::new(
-        Header {
-            profile: Profile::Data,
-            marker: true,
-            sequence: 0,
-            timestamp: 3,
-        },
-        &[],
-        Box::<[u8]>::from(crate::participant::data_fabric::R4.as_slice()),
-    )
-    .unwrap();
-    let image = ShardDataRepairImage {
-        repair: ShardDataRepair {
-            binding,
-            receiver,
-            request,
-        },
-        sequence: 0,
-        packet,
-    };
-    let (fanout, expectations) = execution.runtime.repair_fanout(source).unwrap();
-    assert_eq!(
-        fanout.enqueue_shard_repair(expectations, now, target, image),
-        RepairQueue::Queued
-    );
-    assert!(
-        execution
-            .runtime
-            .admit_fabric_data(
-                branch,
-                receiver_handle,
-                now,
-                Some(receiver.branch),
-                |position, image, repair, _| {
-                    assert_eq!((position, repair), (0, Some(request)));
-                    assert_eq!(image.payload(), crate::participant::data_fabric::R4);
-                    true
-                }
-            )
-            .is_some_and(|handoff| handoff.completed == Some(request))
-    );
-    use crate::route::fabric::local::ReceiptAcceptance;
-    assert_eq!(
-        execution.runtime.record_fabric_assembly_receipt(
-            receiver_handle,
-            branch,
-            receiver.branch,
-            unit,
-            now
-        ),
-        Some(ReceiptAcceptance::First)
-    );
-    assert!(execution.runtime.next_fabric_delivery_report().is_some());
-    let sent = std::cell::Cell::new(0usize);
-    let send = |destination, frame| {
-        assert_eq!(destination, origin);
-        let ShardFrame::FabricDataReceipt(receipt) = frame else {
-            panic!("expected receipt")
-        };
-        assert_eq!(
-            (receipt.binding, receipt.unit, receipt.branch),
-            (binding, unit, receiver.branch)
-        );
-        sent.set(sent.get() + 1);
-    };
-    execution.advance_fabric_control(now, send);
-    execution.advance_fabric_control(now + std::time::Duration::from_millis(100), send);
-    assert_eq!(sent.get(), 2);
-    execution.advance_fabric_control(expires + std::time::Duration::from_millis(101), |_, _| {
-        panic!("expired receipt")
-    });
-    assert!(execution.runtime.next_fabric_delivery_report().is_none());
-    assert_eq!(
-        execution.runtime.record_fabric_assembly_receipt(
-            receiver_handle,
-            branch,
-            receiver.branch,
-            unit,
-            now
-        ),
-        Some(ReceiptAcceptance::Replay)
-    );
-    assert_eq!(
-        execution.runtime.record_fabric_assembly_receipt(
-            receiver_handle,
-            branch,
-            receiver.branch,
-            unit,
-            expires
-        ),
-        None
-    );
-    execution.apply_lifecycle_op(&ShardUpdateOp::RetireRoute { address });
-    assert_eq!(
-        execution
-            .runtime
-            .accept_shard_data_expectation(&notice, now, |_, _, _| panic!("retired route")),
-        None
-    );
 }
 
 #[test]
@@ -2868,7 +1681,6 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         arrival: now,
         ready_at: None,
         sequence: 1,
-        sender_ntp: None,
         packet: value.clone().into_owned(),
     };
     let mut full = false;
@@ -2967,7 +1779,6 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
                     handle: publisher,
                 });
         sink.publish_fabric_packet(FabricPublication {
-            reliable: None,
             source,
             arrival: now,
             sequence: 2,

@@ -1,6 +1,6 @@
 """Declared finite source variants. Only calibration targets consume these outputs."""
 
-VARIANTS = ["local-fanout", "remote-fanout", "materialization"]
+VARIANTS = ["fanout", "materialization"]
 
 def _sources_impl(ctx):
     sources = []

@@ -199,7 +199,6 @@ impl Inbox {
                 marker: image.header().marker,
                 ingress: None,
                 capture: None,
-                sender_ntp: delivery.packet.sender_ntp,
             };
             if matches!(
                 owner.queue_bound_fabric_rtp(

@@ -5,9 +5,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
-use crate::route::fabric::{
-    LiveNetworkChild, LiveRelayChange, NetworkDataExpectation, network_repair::RepairChild,
-};
+use crate::route::fabric::{LiveNetworkChild, LiveRelayChange};
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
@@ -215,10 +213,6 @@ pub(crate) enum ShardUpdateOp {
     BindShardFabricDestination {
         binding: crate::route::fabric::ShardBinding,
     },
-    SetShardDataReceiver {
-        ready: crate::route::fabric::ShardDataReady,
-        enabled: bool,
-    },
     RetireRoute {
         address: NodeRouteAddress,
     },
@@ -244,12 +238,6 @@ pub(crate) struct InstallNetworkChild<T> {
     pub child: T,
     pub lifetime: pulsebeam_link::BindingCutoff,
     pub result: oneshot::Sender<Option<T>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct ObserveNetworkDataExpectation {
-    pub notice: NetworkDataExpectation,
-    pub result: oneshot::Sender<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -335,17 +323,13 @@ pub(crate) struct ShardUpdate {
     pub plans: Vec<TrackPlanUpdate>,
     pub interests: Vec<FabricInterests>,
     pub fabric_children: Vec<InstallNetworkChild<LiveNetworkChild>>,
-    pub repair_children: Vec<InstallNetworkChild<RepairChild>>,
     pub media_repair_children:
         Vec<InstallNetworkChild<crate::route::fabric::network_repair::MediaRepairChild>>,
-    pub data_expectations: Vec<ObserveNetworkDataExpectation>,
-    pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub source_anchors: Vec<SamplePublisherAnchor>,
     pub viewer_projections: Vec<SampleViewerProjection>,
     pub publisher_interests: Vec<PublisherInterest>,
     pub repair_lookups: Vec<LocateRelayRepair>,
     pub repair_handoffs: Vec<crate::route::fabric::relay::PeerRepairHandoff>,
-    pub repair_unavailable: Vec<crate::route::fabric::network_repair::Interest>,
     pub fabric_relays: Vec<UpdateLiveRelay>,
     pub publisher_sends: Vec<UpdatePublisherSend>,
     pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
@@ -364,16 +348,12 @@ impl ShardUpdate {
             plans: Vec::new(),
             interests: Vec::new(),
             fabric_children: Vec::new(),
-            repair_children: Vec::new(),
             media_repair_children: Vec::new(),
-            data_expectations: Vec::new(),
-            publisher_observations: Vec::new(),
             source_anchors: Vec::new(),
             viewer_projections: Vec::new(),
             publisher_interests: Vec::new(),
             repair_lookups: Vec::new(),
             repair_handoffs: Vec::new(),
-            repair_unavailable: Vec::new(),
             fabric_relays: Vec::new(),
             publisher_sends: Vec::new(),
             cutoff_bindings: Vec::new(),
@@ -389,16 +369,12 @@ impl ShardUpdate {
             && self.plans.is_empty()
             && self.interests.is_empty()
             && self.fabric_children.is_empty()
-            && self.repair_children.is_empty()
             && self.media_repair_children.is_empty()
-            && self.data_expectations.is_empty()
-            && self.publisher_observations.is_empty()
             && self.source_anchors.is_empty()
             && self.viewer_projections.is_empty()
             && self.publisher_interests.is_empty()
             && self.repair_lookups.is_empty()
             && self.repair_handoffs.is_empty()
-            && self.repair_unavailable.is_empty()
             && self.fabric_relays.is_empty()
             && self.publisher_sends.is_empty()
             && self.cutoff_bindings.is_empty()
@@ -416,21 +392,9 @@ impl ShardUpdate {
                 .iter()
                 .all(|install| install.child.destination.shard() == shard)
             && self
-                .repair_children
-                .iter()
-                .all(|install| install.child.destination.shard() == shard)
-            && self
                 .media_repair_children
                 .iter()
                 .all(|install| install.child.parent.destination.shard() == shard)
-            && self
-                .data_expectations
-                .iter()
-                .all(|record| record.notice.parent.destination.shard() == shard)
-            && self
-                .publisher_observations
-                .iter()
-                .all(|observation| observation.route.shard == shard)
             && self
                 .repair_lookups
                 .iter()
@@ -439,10 +403,6 @@ impl ShardUpdate {
                 .repair_handoffs
                 .iter()
                 .all(|handoff| handoff.located.lookup.shard() == shard)
-            && self
-                .repair_unavailable
-                .iter()
-                .all(|interest| interest.parent.destination.shard() == shard)
             && self
                 .fabric_relays
                 .iter()
@@ -500,29 +460,6 @@ impl ShardUpdateWriter {
         }
         let (result, receipt) = oneshot::channel();
         commit.fabric_children.push(InstallNetworkChild {
-            child,
-            lifetime,
-            result,
-        });
-        receipt
-    }
-
-    pub(crate) fn stage_repair_network_child(
-        &mut self,
-        generation: u64,
-        child: RepairChild,
-        lifetime: pulsebeam_link::BindingCutoff,
-    ) -> oneshot::Receiver<Option<RepairChild>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || child.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!(
-                "a Fabric repair child must be installed at its shard generation"
-            );
-        }
-        let (result, receipt) = oneshot::channel();
-        commit.repair_children.push(InstallNetworkChild {
             child,
             lifetime,
             result,
@@ -619,22 +556,6 @@ impl ShardUpdateWriter {
         receipt
     }
 
-    pub(crate) fn stage_unavailable_network_repair(
-        &mut self,
-        generation: u64,
-        interest: crate::route::fabric::network_repair::Interest,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || interest.parent.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!(
-                "a network DATA repair outcome must target its shard generation"
-            );
-        }
-        commit.repair_unavailable.push(interest);
-    }
-
     pub(crate) fn stage_relay_repair_handoff(
         &mut self,
         generation: u64,
@@ -664,42 +585,6 @@ impl ShardUpdateWriter {
         commit
             .repair_lookups
             .push(LocateRelayRepair { lookup, result });
-        receipt
-    }
-
-    pub(crate) fn stage_publisher_data_observation(
-        &mut self,
-        generation: u64,
-        observation: crate::route::fabric::PublisherObservation,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || observation.route.shard != self.shard {
-            pulsebeam_runtime::fatal!(
-                "a DATA publisher observation must target its shard generation"
-            );
-        }
-        commit.publisher_observations.push(observation);
-    }
-
-    pub(crate) fn stage_network_data_expectation(
-        &mut self,
-        generation: u64,
-        notice: NetworkDataExpectation,
-    ) -> oneshot::Receiver<bool> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || notice.parent.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!(
-                "a network DATA expectation must target its shard generation"
-            );
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .data_expectations
-            .push(ObserveNetworkDataExpectation { notice, result });
         receipt
     }
 
@@ -912,7 +797,6 @@ impl ShardUpdateOp {
             Self::InstallDirectRtp { shard: owner, .. } => *owner == shard,
             Self::InstallShardFabricSource { binding, .. } => binding.destination.shard() == shard,
             Self::BindShardFabricDestination { binding } => binding.origin == shard,
-            Self::SetShardDataReceiver { ready, .. } => ready.binding.origin == shard,
             Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
                 address.shard() == shard
             }

@@ -50,7 +50,6 @@ pulsebeam-steer = { path = "../pulsebeam-steer" }
 pulsebeam-clock = { path = "../pulsebeam-clock" }
 pulsebeam-runtime = { path = "../pulsebeam-runtime", features = ["http"] }
 pulsebeam-udp = { path = "../pulsebeam-udp" }
-pulsebeam-agent-quic = { path = "../../agents/pulsebeam-agent-quic" }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0.150"
@@ -113,6 +112,6 @@ tower = { version = "0.5.3", features = ["util"] }
 default = []
 unpace = []
 parking_lot = ["pulsebeam-runtime/parking_lot"]
-sim = ["pulsebeam-runtime/sim", "pulsebeam-udp/sim", "pulsebeam-agent-quic/sim"]
+sim = ["pulsebeam-runtime/sim", "pulsebeam-udp/sim"]
 transport-conformance = []
 cluster-tests = []

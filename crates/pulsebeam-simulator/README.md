@@ -241,8 +241,7 @@ Bazel's separate build/cache cost when changing these workloads.
 
 | Defect | Controlled premise | Public rejection |
 | --- | --- | --- |
-| Local fanout serves only its first recipient | One shard, publisher then two subscribers | Exact source/topic/payload receipt missing at an intended subscriber after a bounded virtual deadline, with positive delivery at the other |
-| Remote fanout serves only its first destination | Three shards, sequential admissions with partition size one and round-robin placement | The same per-recipient public receipt contract across both destination shards |
+| Publication fanout serves only its first recipient | One shard, then three shards with sequential admissions and partition size one | In each placement, one subscriber receives the exact source, topic and payload, and the other misses the virtual deadline |
 | Negative materialization acknowledgement treated as success | Existing one-shot materialization failure consumed exactly once | Actual admission HTTP 201 instead of 503, observed through the SDK caller's HTTP host |
 
 Controls use the real native SDK and SFU without a private observer. The
@@ -252,7 +251,8 @@ only proves controlled exercise. Send admission and SDK topic readiness never
 count as recipient delivery. These topic controls prove forwarding and admission,
 not media decoding, presentation, all QoE guarantees or overall test adequacy.
 
-`tools/calibration-transform.py` owns three finite, exact-context transforms.
+Both placements exercise the same Fabric fanout transform. The other
+transform in `tools/calibration-transform.py` changes admission.
 Bazel generates complete source/compile-data layouts and substitutes exactly one
 SFU library into each separately linked, simulation-profile executable. Source
 context must match once or generation fails stale. To maintain a site, review

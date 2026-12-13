@@ -23,7 +23,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
     def test_sfu_has_no_direct_backend_dependencies(self):
         document = tomllib.loads((ROOT / "crates/pulsebeam/Cargo.toml").read_text())
         packages = set(dependency_packages(document, {"dependencies", "dev-dependencies", "build-dependencies"}))
-        self.assertTrue(packages.isdisjoint({"tokio", "tokio-util"}), packages)
+        self.assertTrue(packages.isdisjoint({"tokio", "tokio-util", "pulsebeam-agent-quic", "quiche"}), packages)
 
     def test_transport_cargo_manifests_do_not_depend_on_runtime_or_fabric(self):
         for owner in ("crates/pulsebeam-rtc", "agents/pulsebeam-agent-quic"):
