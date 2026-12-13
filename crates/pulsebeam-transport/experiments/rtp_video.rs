@@ -142,6 +142,7 @@ mod tests {
     use std::time::Instant;
     fn packet(sequence: u16, timestamp: u32, marker: bool, payload: &[u8]) -> RtpPacket {
         RtpPacket {
+            position: pulsebeam_core::rtp_serial::extend_u16(sequence, 65_535).unwrap(),
             arrival: Instant::now(),
             header: RtpHeader {
                 sequence,

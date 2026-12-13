@@ -258,6 +258,7 @@ rust_test(
         "//crates/pulsebeam-rtc:pulsebeam-rtc",
         "//crates/pulsebeam-testdata:pulsebeam-testdata",
         ":presentation",
+        _CORE_PACKET,
     ],
 )
 
