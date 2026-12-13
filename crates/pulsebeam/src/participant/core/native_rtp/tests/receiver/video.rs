@@ -150,10 +150,7 @@ pub(super) fn check(
     ] {
         pulsebeam_proto::state::validation::validate_spec(&spec).unwrap();
         desire(participant, sink, reference, reference, Some(spec));
-        assert_eq!(
-            last_live_for(participant, reference).1.execution,
-            wire::ExecutionStatus::WaitingForSource as i32
-        );
+        assert!(participant.result(reference).is_none());
         if reference == 5 {
             let blocked = Mid::from("blocked");
             assert!(participant.downstream.video.install_owned_slot(
@@ -174,13 +171,7 @@ pub(super) fn check(
                     803,
                 )),
             );
-            let rejected = native_data::tests::confirmations_for(participant, 6)
-                .pop()
-                .unwrap();
-            assert_eq!(
-                rejected.rejection.unwrap().code,
-                wire::FailureCode::Incompatible as i32
-            );
+            participant.gone(6, wire::FailureCode::Incompatible);
             assert!(participant.transport.stream_tx_ssrc(blocked).is_none());
             assert!(participant.downstream.video.has_slot(blocked));
             participant.downstream.video.remove_owned_slot(blocked);
@@ -192,7 +183,9 @@ pub(super) fn check(
             break;
         }
     }
-    confirmations(participant);
+    for index in [5, 7] {
+        assert_eq!(participant.live(index, index).publication_id, id.as_str());
+    }
     let a = Mid::from("video-a");
     let b = Mid::from("video-b");
     assert!(
@@ -243,7 +236,7 @@ pub(super) fn check(
     };
     options.min_fps = Some(2);
     desire(participant, sink, 5, 8, Some(updated));
-    confirmations(participant);
+    participant.live(5, 8);
     assert_eq!(outputs(participant, id), [b].into());
     let mut bounded = receiver_spec(id, audio.meta().room.room.as_str(), "video-a", 801);
     let Some(wire::resource_settings::Receive::Video(options)) = bounded
@@ -255,7 +248,7 @@ pub(super) fn check(
     };
     options.max_height = Some(180);
     desire(participant, sink, 5, 9, Some(bounded.clone()));
-    confirmations(participant);
+    participant.live(5, 9);
     participant.update_downstream_allocations(Instant::now());
     feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
     assert_eq!(outputs(participant, id), [a, b].into());
@@ -291,15 +284,18 @@ pub(super) fn check(
         options.max_height = Some(1);
     }
     desire(participant, sink, 5, 10, Some(bounded));
-    confirmations(participant);
+    participant.live(5, 10);
     participant.update_downstream_allocations(Instant::now());
     feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
     assert_eq!(outputs(participant, id), [b].into());
     desire(participant, sink, 5, 11, None);
     assert!(!participant.downstream.video.has_slot(a));
     assert!(participant.downstream.video.has_slot(b));
-    participant.complete_native_resource_cutoff(5, true);
-    confirmations(participant);
+    participant.complete_native_resource_cutoff(resource(5), true);
+    assert!(matches!(
+        participant.outcome(5, 11),
+        wire::control_result::Outcome::Retired(_)
+    ));
     participant.native_source_removed(id, crate::participant::effect::TrackRemoval::Withdrawn);
     participant.remove_track_candidate(handle, id);
     for _ in 0..16 {
@@ -307,7 +303,6 @@ pub(super) fn check(
             break;
         }
     }
-    confirmations(participant);
     assert!(
         !participant
             .native_receivers
@@ -321,7 +316,10 @@ pub(super) fn check(
             .stream_tx_ssrc(Mid::from("second"))
             .is_some()
     );
-    participant.complete_native_resource_cutoff(7, true);
-    confirmations(participant);
+    participant.complete_native_resource_cutoff(resource(7), true);
+    assert!(matches!(
+        participant.outcome(7, 12),
+        wire::control_result::Outcome::Retired(_)
+    ));
     assert!(participant.disconnect_reason.is_none());
 }

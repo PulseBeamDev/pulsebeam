@@ -1,7 +1,6 @@
 mod video;
 
 use super::*;
-use crate::participant::core::native_data::tests::frame_for;
 use crate::rtp::{AUDIO_FREQUENCY, MediaTime, RtpPacket};
 
 fn receiver_spec(
@@ -49,10 +48,7 @@ fn desire(
     revision: u64,
     spec: Option<wire::ResourceSpec>,
 ) {
-    let value = spec.map_or(wire::desired_state::Value::Absent(true), |spec| {
-        wire::desired_state::Value::Present(Box::new(spec))
-    });
-    participant.handle_native_signaling(&frame_for(reference, revision, value), sink);
+    participant.change(reference, revision, spec, sink);
     for _ in 0..16 {
         if !participant.advance_native_source(sink) {
             break;
@@ -62,8 +58,7 @@ fn desire(
 }
 
 pub(super) fn check_prebound(source: &Track) {
-    let mut participant =
-        participant_with_capabilities(native_data::unix_now() + 60, Some(capabilities()));
+    let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
     let id = source.id();
     participant
@@ -94,8 +89,7 @@ pub(super) fn check_prebound(source: &Track) {
             true,
         )),
     );
-    let (_, live) = last_live(&mut participant);
-    assert_eq!(live.execution, wire::ExecutionStatus::Installed as i32);
+    assert_eq!(participant.live(1, 1).publication_id, id.as_str());
     assert!(participant.native_receivers.can_write_rtp(
         Mid::from("prebound"),
         id,
@@ -105,8 +99,7 @@ pub(super) fn check_prebound(source: &Track) {
 }
 
 pub(super) fn check(source: &Track) {
-    let mut participant =
-        participant_with_capabilities(native_data::unix_now() + 60, Some(capabilities()));
+    let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
     let id = source.id();
     participant
@@ -122,18 +115,7 @@ pub(super) fn check(source: &Track) {
     let first = receiver_spec(id, source.meta().room.room.as_str(), "listen", 321, true);
     pulsebeam_proto::state::validation::validate_spec(&first).expect("valid receiving fixture");
     desire(&mut participant, &mut sink, 1, 1, Some(first.clone()));
-    let (_, live) = last_live(&mut participant);
-    assert_eq!(live.spec, Some(first.clone()));
-    assert_eq!(live.track, track_descriptor(source));
-    assert_eq!(
-        live.participant.unwrap().participant_id,
-        source.meta().origin.as_str()
-    );
-    assert_eq!(
-        live.execution,
-        wire::ExecutionStatus::WaitingForSource as i32
-    );
-    assert!(live.activity.is_none());
+    assert!(participant.result(1).is_none());
     let mid = Mid::from("listen");
     assert!(participant.downstream.audio.has_slot(mid));
     assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(321.into()));
@@ -154,10 +136,7 @@ pub(super) fn check(source: &Track) {
             break;
         }
     }
-    assert_eq!(
-        last_live(&mut participant).1.execution,
-        wire::ExecutionStatus::Installed as i32
-    );
+    assert_eq!(participant.live(1, 1).track, track_descriptor(source));
     desire(
         &mut participant,
         &mut sink,
@@ -171,12 +150,7 @@ pub(super) fn check(source: &Track) {
             true,
         )),
     );
-    let (rejected, live) = last_live(&mut participant);
-    assert_eq!(
-        rejected.rejection.unwrap().code,
-        wire::FailureCode::InvalidConfiguration as i32
-    );
-    assert_eq!(live.spec, Some(first.clone()));
+    participant.rejected(1, 2, wire::FailureCode::InvalidConfiguration);
     assert!(
         participant
             .transport
@@ -186,7 +160,7 @@ pub(super) fn check(source: &Track) {
     assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(321.into()));
     let second = receiver_spec(id, source.meta().room.room.as_str(), "second", 322, true);
     desire(&mut participant, &mut sink, 3, 3, Some(second));
-    confirmations(&mut participant);
+    assert_eq!(participant.live(3, 3).publication_id, id.as_str());
     let mut packet = RtpPacket {
         rtp_ts: MediaTime::new(960, AUDIO_FREQUENCY),
         ..Default::default()
@@ -227,17 +201,7 @@ pub(super) fn check(source: &Track) {
             true,
         )),
     );
-    let rejected = native_data::tests::confirmations_for(&mut participant, 4)
-        .pop()
-        .unwrap();
-    assert_eq!(
-        rejected.rejection.unwrap().code,
-        wire::FailureCode::Incompatible as i32
-    );
-    assert!(matches!(
-        rejected.value,
-        Some(wire::confirmed_state::Value::Absent(_))
-    ));
+    participant.gone(4, wire::FailureCode::Incompatible);
     assert!(
         participant
             .transport
@@ -271,10 +235,7 @@ pub(super) fn check(source: &Track) {
             false,
         )),
     );
-    assert_eq!(
-        last_live(&mut participant).1.execution,
-        wire::ExecutionStatus::Disabled as i32
-    );
+    participant.live(1, 13);
     assert!(
         !participant
             .native_receivers
@@ -285,10 +246,7 @@ pub(super) fn check(source: &Track) {
     );
     assert!(participant.stream_writer.pop().is_none());
     desire(&mut participant, &mut sink, 1, 14, Some(first));
-    assert_eq!(
-        last_live(&mut participant).1.execution,
-        wire::ExecutionStatus::Installed as i32
-    );
+    participant.live(1, 14);
     assert!(
         participant
             .native_receivers
@@ -304,62 +262,12 @@ pub(super) fn check(source: &Track) {
             .stream_tx_ssrc(Mid::from("second"))
             .is_some()
     );
-    assert_eq!(sink.owned_unsubscribes, vec![5, 7, 1]);
-    participant.complete_native_resource_cutoff(1, true);
-    assert!(
-        confirmations(&mut participant)
-            .iter()
-            .any(|value| matches!(value.value, Some(wire::confirmed_state::Value::Absent(_))))
-    );
-    participant.handle_native_signaling(
-        &wire::codec::encode_client(&wire::ClientStateBatch {
-            records: vec![wire::ClientStateRecord {
-                owned: 3,
-                desired: None,
-                execution: Some(wire::ExecutionReport {
-                    revision: 16,
-                    outcome: Some(wire::execution_report::Outcome::Failure(failure(
-                        wire::FailureCode::InternalFailure,
-                    ))),
-                }),
-            }],
-        })
-        .unwrap(),
-        &mut sink,
-    );
-    let failed = last_live_for(&mut participant, 3).1;
-    assert_eq!(failed.execution, wire::ExecutionStatus::Failed as i32);
-    assert_eq!(
-        failed.spec,
-        Some(receiver_spec(
-            id,
-            source.meta().room.room.as_str(),
-            "second",
-            322,
-            true
-        ))
-    );
-    assert_eq!(
-        failed.execution_failure.unwrap().code,
-        wire::FailureCode::InternalFailure as i32
-    );
-    participant.handle_native_signaling(
-        &wire::codec::encode_client(&wire::ClientStateBatch {
-            records: vec![wire::ClientStateRecord {
-                owned: 3,
-                desired: None,
-                execution: Some(wire::ExecutionReport {
-                    revision: 17,
-                    outcome: Some(wire::execution_report::Outcome::Failure(failure(
-                        wire::FailureCode::Unsupported,
-                    ))),
-                }),
-            }],
-        })
-        .unwrap(),
-        &mut sink,
-    );
-    assert!(native_data::tests::confirmations_for(&mut participant, 3).is_empty());
+    assert_eq!(sink.owned_unsubscribes, [5, 7, 1].map(resource));
+    participant.complete_native_resource_cutoff(resource(1), true);
+    assert!(matches!(
+        participant.outcome(1, 15),
+        wire::control_result::Outcome::Retired(_)
+    ));
     participant.native_source_binding(id, handle, false);
     participant.native_source_binding(id, handle, true);
     for _ in 0..16 {
@@ -367,11 +275,16 @@ pub(super) fn check(source: &Track) {
             break;
         }
     }
-    assert!(!participant.native_receivers.can_write_rtp(
+    assert!(
+        !participant
+            .native_receivers
+            .can_write_rtp(mid, id, 321.into(), 111u8.into())
+    );
+    assert!(participant.native_receivers.can_write_rtp(
         Mid::from("second"),
         id,
         322.into(),
-        111u8.into(),
+        111u8.into()
     ));
     participant.native_source_removed(id, crate::participant::effect::TrackRemoval::SourceEnded);
     for _ in 0..16 {
@@ -386,6 +299,6 @@ pub(super) fn check(source: &Track) {
             .is_none()
     );
     assert!(!participant.downstream.audio.has_slot(Mid::from("second")));
-    assert_eq!(sink.owned_unsubscribes, vec![5, 7, 1, 3]);
+    assert_eq!(sink.owned_unsubscribes, [5, 7, 1, 3].map(resource));
     assert!(participant.disconnect_reason.is_none());
 }

@@ -1,8 +1,11 @@
 use super::*;
 use crate::media::ChannelId;
 use crate::participant::event::test_utils::MockParticipantSink;
-use crate::participant::signaling::{SignalingChannel, SignalingProgress};
-use pulsebeam_proto::state::{codec, resource_spec};
+use crate::participant::signaling::SignalingChannel;
+use pulsebeam_proto::state::{control_result::Outcome, datagram, resource_spec};
+pub(in crate::participant::core) const fn resource(index: u64) -> u64 {
+    datagram::WEB_RESOURCE_KEY_BIT + index
+}
 
 pub(in crate::participant::core) struct NativeParticipant {
     endpoint: Connection,
@@ -69,14 +72,121 @@ impl NativeParticipant {
         panic!("bounded controller/endpoint fixture did not quiesce");
     }
 
-    pub(in crate::participant::core) fn handle_native_signaling(
+    // Exercise execution after profile resolution. Connected Fabric peers cover wire admission.
+    pub(in crate::participant::core) fn submit_resolved(
         &mut self,
-        bytes: &[u8],
+        index: u64,
+        revision: u64,
+        spec: Option<wire::ResourceSpec>,
+    ) -> Result<(), crate::control::native::InputError> {
+        use wire::{control_intent::Action, resource_spec::Declaration};
+        let action = match spec.as_ref() {
+            None => Action::Retire(wire::control_intent::Retire {}),
+            Some(spec) => match spec.declaration.as_ref().unwrap() {
+                Declaration::Publication(value) => Action::Publication(wire::ControlPublication {
+                    name: value.track_id.clone(),
+                    profile_id: 1,
+                    settings: spec.settings,
+                    data_delivery: match &value.kind {
+                        Some(wire::publication_spec::Kind::Data(data)) => Some(data.delivery),
+                        _ => None,
+                    },
+                    binding_id: None,
+                }),
+                Declaration::Subscription(value) => {
+                    Action::Subscription(wire::ControlSubscription {
+                        room: value.source_room.clone(),
+                        publication_id: value.publication_id.clone(),
+                        profile_id: 1,
+                        settings: spec.settings,
+                        ..Default::default()
+                    })
+                }
+                _ => panic!("expected publication or subscription"),
+            },
+        };
+        let request = wire::ResourceRequest {
+            generation: 1,
+            intent: Some(wire::ControlIntent {
+                resource: resource(index),
+                revision,
+                action: Some(action),
+            }),
+            attachment: None,
+        };
+        let (command, _) = self
+            .signaling
+            .apply_control_intent(request, unix_now(), |_, _| Ok(spec.unwrap()))?;
+        if let Some(command) = command {
+            self.signaling.command(command);
+        }
+        Ok(())
+    }
+
+    pub(in crate::participant::core) fn change(
+        &mut self,
+        index: u64,
+        revision: u64,
+        spec: Option<wire::ResourceSpec>,
         sink: &mut impl ParticipantSink,
     ) {
-        self.endpoint
-            .handle_native_signaling_message(DataMessage::Binary(bytes.to_vec().into()));
+        self.submit_resolved(index, revision, spec).unwrap();
         self.pump(sink);
+    }
+
+    pub(in crate::participant::core) fn result(
+        &mut self,
+        index: u64,
+    ) -> Option<wire::ControlResult> {
+        self.service_control();
+        self.signaling
+            .control_result(resource(index), unix_now())
+            .unwrap()
+    }
+
+    #[track_caller]
+    pub(in crate::participant::core) fn outcome(&mut self, index: u64, revision: u64) -> Outcome {
+        let result = self.result(index).expect("settled control result");
+        assert_eq!(
+            (result.resource, result.revision),
+            (resource(index), revision)
+        );
+        result.outcome.unwrap()
+    }
+
+    #[track_caller]
+    pub(in crate::participant::core) fn live(
+        &mut self,
+        index: u64,
+        revision: u64,
+    ) -> wire::ControlLive {
+        let outcome = self.outcome(index, revision);
+        let Outcome::Live(live) = outcome else {
+            panic!("expected live resource: {outcome:?}")
+        };
+        assert_eq!(live.binding_id, resource(index));
+        live
+    }
+
+    #[track_caller]
+    pub(in crate::participant::core) fn rejected(
+        &mut self,
+        index: u64,
+        revision: u64,
+        code: wire::FailureCode,
+    ) {
+        let outcome = self.outcome(index, revision);
+        let Outcome::Failure(failure) = outcome else {
+            panic!("expected refusal: {outcome:?}")
+        };
+        assert_eq!(failure.code(), code);
+    }
+    #[track_caller]
+    pub(in crate::participant::core) fn gone(&mut self, index: u64, code: wire::FailureCode) {
+        assert_eq!(
+            self.outcome(index, index),
+            Outcome::Gone(crate::control::native::failure(code))
+        );
     }
 
     pub(in crate::participant::core) fn add_track_candidate(
@@ -84,7 +194,6 @@ impl NativeParticipant {
         handle: TrackHandle,
         track: Track,
     ) {
-        self.signaling.observe_candidate(&track).unwrap();
         self.sources
             .insert(*track.id().as_bytes(), (handle, track.clone()));
         self.endpoint.add_track_candidate(handle, track);
@@ -95,7 +204,6 @@ impl NativeParticipant {
         handle: TrackHandle,
         track: PublicationKey,
     ) {
-        self.signaling.remove_track(track.as_str()).unwrap();
         self.sources.remove(track.as_bytes());
         self.endpoint.remove_track_candidate(handle, track);
     }
@@ -138,25 +246,18 @@ impl NativeParticipant {
     }
 }
 
-pub(in crate::participant::core) fn participant() -> NativeParticipant {
-    participant_with_expiry(unix_now() + 60)
+fn participant() -> NativeParticipant {
+    participant_with_capabilities(crate::control::rtp::capabilities())
 }
-
-pub(in crate::participant::core) fn participant_with_expiry(expiry: u64) -> NativeParticipant {
-    participant_with_capabilities(expiry, None)
-}
-
 pub(in crate::participant::core) fn participant_with_capabilities(
-    expiry: u64,
-    capabilities: Option<wire::RtpCapabilities>,
+    capabilities: wire::RtpCapabilities,
 ) -> NativeParticipant {
+    let expiry = unix_now() + 60;
     let (mut rtc, mut resources, _) =
         crate::control::application_only_test_connection_and_binding();
-    let capabilities = capabilities.unwrap_or_else(crate::control::rtp::capabilities);
     crate::control::rtp::initialize(&mut rtc.connection, &capabilities).unwrap();
-    resources.signaling_channel = Some(SignalingChannel::compile(
-        &crate::participant::signaling::native_signaling_config(),
-    ));
+    let channel = crate::participant::signaling::web_resource_config().unwrap();
+    resources.web_resource_channel = Some(SignalingChannel::compile(&channel));
     let mut config = ConnectionConfig {
         scope: crate::entity::ProjectRoomKey::fixture(entity::RoomId::new("native-data").unwrap())
             .into(),
@@ -169,13 +270,14 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         rtc: rtc.into(),
         resources,
     };
-    let (signaling, endpoint) = crate::control::native::fixture::NativeControl::new(
+    let (mut signaling, endpoint) = crate::control::native::fixture::NativeControl::new(
         config.participant_id,
         config.connection_id,
         config.scope.room.unwrap(),
         Some(capabilities),
         expiry,
     );
+    signaling.web_profiles(Vec::new());
     config.resources.native_handoff = Some(endpoint);
     let mut participant = NativeParticipant {
         endpoint: Connection::new(config, ShardId::new(0), 8),
@@ -185,8 +287,8 @@ pub(in crate::participant::core) fn participant_with_capabilities(
     participant.handle_event(
         Instant::now(),
         Event::DataChannel(DataChannelEvent::Opened {
-            channel: ChannelId::from_value(0),
-            config: crate::participant::signaling::native_signaling_config(),
+            channel: channel.id.unwrap(),
+            config: channel,
         }),
         &mut MockParticipantSink::new(),
     );
@@ -266,80 +368,6 @@ fn retain_publication(
     (channel, installation)
 }
 
-pub(in crate::participant::core) fn frame(
-    revision: u64,
-    value: wire::desired_state::Value,
-) -> Vec<u8> {
-    frame_for(1, revision, value)
-}
-
-pub(in crate::participant::core) fn frame_for(
-    reference: u64,
-    revision: u64,
-    value: wire::desired_state::Value,
-) -> Vec<u8> {
-    codec::encode_client(&wire::ClientStateBatch {
-        records: vec![wire::ClientStateRecord {
-            owned: reference,
-            execution: None,
-            desired: Some(wire::DesiredState {
-                revision,
-                value: Some(value),
-            }),
-        }],
-    })
-    .unwrap()
-}
-
-pub(in crate::participant::core) fn confirmations(
-    participant: &mut NativeParticipant,
-) -> Vec<wire::ConfirmedState> {
-    confirmations_for(participant, 1)
-}
-
-pub(in crate::participant::core) fn confirmations_for(
-    participant: &mut NativeParticipant,
-    reference: u64,
-) -> Vec<wire::ConfirmedState> {
-    let mut values = Vec::new();
-    for _ in 0..32 {
-        participant.service_control();
-        if let Some(output) = participant
-            .endpoint
-            .native_handoff
-            .as_mut()
-            .unwrap()
-            .output()
-        {
-            let batch = codec::decode_server(&output.bytes).unwrap();
-            for record in batch.records {
-                if record.key.and_then(|key| key.key)
-                    == Some(wire::resource_key::Key::Owned(reference))
-                    && let Some(value) = record.confirmed
-                {
-                    values.push(value);
-                }
-            }
-            // Projection fixture injects admission; connected replay proves real RTC admission.
-            assert!(
-                participant
-                    .endpoint
-                    .native_handoff
-                    .as_ref()
-                    .unwrap()
-                    .progress(SignalingProgress {
-                        sequence: output.sequence,
-                        cid: output.cid,
-                        at: Instant::now(),
-                    })
-            );
-        } else if !participant.signaling.needs_poll() {
-            return values;
-        }
-    }
-    panic!("bounded control output did not quiesce");
-}
-
 #[test]
 fn data_v1_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
     let mut participant = participant();
@@ -363,11 +391,12 @@ fn data_v1_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation()
         transport: Some(wire::track_binding::Transport::SctpDataV1(parameters)),
     });
 
-    participant.handle_native_signaling(
-        &frame(1, wire::desired_state::Value::Present(Box::new(spec))),
-        &mut sink,
-    );
-    let pending = participant.native_data.publications.get(&1).unwrap();
+    participant.change(1, 1, Some(spec), &mut sink);
+    let pending = participant
+        .native_data
+        .publications
+        .get(&resource(1))
+        .unwrap();
     assert_eq!(
         participant
             .transport
@@ -382,42 +411,33 @@ fn data_v1_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation()
     );
     assert!(sink.fabric_publications.is_empty());
     assert!(sink.publish_track_calls.is_empty());
-    assert!(
-        confirmations(&mut participant)
-            .iter()
-            .all(|confirmed| !matches!(
-                confirmed.value,
-                Some(wire::confirmed_state::Value::Owned(_))
-            ))
-    );
+    assert!(participant.result(1).is_none());
 }
 
 #[test]
 fn reserved_channel_uses_control_contract_without_label_grammar() {
     let mut participant = participant();
     let mut sink = MockParticipantSink::new();
-    let mut config = crate::participant::signaling::native_signaling_config();
+    let mut config = crate::participant::signaling::web_resource_config().unwrap();
+    let channel = config.id.unwrap();
     config.label = "opaque control channel".into();
     config.protocol = "opaque transport protocol".into();
-    participant.negotiated.signaling_channel = Some(SignalingChannel::compile(&config));
+    participant.negotiated.web_resource_channel = Some(SignalingChannel::compile(&config));
     config.priority = pulsebeam_rtc::DataChannelPriority::HIGH;
     participant.handle_event(
         Instant::now(),
         Event::DataChannel(DataChannelEvent::Opened {
-            channel: ChannelId::from_value(0),
+            channel,
             config: config.clone(),
         }),
         &mut sink,
     );
     assert!(participant.disconnect_reason.is_none());
-    assert_eq!(participant.signaling.cid, Some(ChannelId::from_value(0)));
+    assert_eq!(participant.web_resource_channel, Some(channel));
     config.protocol = "wrong protocol".into();
     participant.handle_event(
         Instant::now(),
-        Event::DataChannel(DataChannelEvent::Opened {
-            channel: ChannelId::from_value(0),
-            config,
-        }),
+        Event::DataChannel(DataChannelEvent::Opened { channel, config }),
         &mut sink,
     );
     assert!(matches!(
@@ -439,10 +459,7 @@ fn declaration_without_a_usable_binding_is_not_invented_execution() {
         panic!("data");
     };
     data.binding = None;
-    participant.handle_native_signaling(
-        &frame(1, wire::desired_state::Value::Present(Box::new(spec))),
-        &mut sink,
-    );
+    participant.change(1, 1, Some(spec), &mut sink);
     assert_eq!(participant.native_execution.sequence, 0);
     assert!(participant.native_execution.pending.is_empty());
     assert!(participant.disconnect_reason.is_none());
@@ -450,46 +467,15 @@ fn declaration_without_a_usable_binding_is_not_invented_execution() {
     assert!(participant.native_data.channels.is_empty());
     assert!(participant.native_data.deadlines.is_empty());
     assert!(sink.publish_track_calls.is_empty());
-    let values = confirmations(&mut participant);
-    assert_eq!(values.len(), 1);
-    assert_eq!(values[0].evaluated_revision, 1);
-    assert_eq!(
-        values[0].rejection.as_ref().unwrap().code,
-        wire::FailureCode::InvalidConfiguration as i32
-    );
-    assert!(matches!(
-        values[0].value,
-        Some(wire::confirmed_state::Value::Absent(_))
-    ));
+    participant.rejected(1, 1, wire::FailureCode::InvalidConfiguration);
 }
 
 #[test]
 fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output() {
     for in_flight in [false, true] {
         let mut participant = participant();
-        let initial = participant
-            .native_handoff
-            .as_mut()
-            .unwrap()
-            .output()
-            .unwrap();
-        assert!(
-            participant
-                .native_handoff
-                .as_ref()
-                .unwrap()
-                .progress(SignalingProgress {
-                    sequence: initial.sequence,
-                    cid: initial.cid,
-                    at: Instant::now(),
-                })
-        );
         participant
-            .signaling
-            .apply_input(&frame(
-                1,
-                wire::desired_state::Value::Present(Box::new(declaration())),
-            ))
+            .submit_resolved(1, 1, Some(declaration()))
             .unwrap();
         let work = participant.signaling.take_preparation().unwrap().unwrap();
         let queued = participant
@@ -588,18 +574,13 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
             .native_handoff
             .as_mut()
             .unwrap()
-            .output()
+            .output_datagram()
             .unwrap();
-        assert!(
-            codec::decode_server(&terminal.bytes)
-                .unwrap()
-                .records
-                .iter()
-                .any(|record| matches!(
-                    record.confirmed.as_ref().and_then(|value| value.value.as_ref()),
-                    Some(wire::confirmed_state::Value::Session(session))
-                        if session.closed == Some(wire::CloseReason::AuthorizationRevoked as i32)
-                ))
+        let result =
+            datagram::decode_ownership_result(&terminal, datagram::MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(
+            result.closed,
+            Some(wire::CloseReason::AuthorizationRevoked as i32)
         );
     }
 }
@@ -608,11 +589,7 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
 fn contradictory_execution_fact_terminates_its_connection() {
     let mut participant = participant();
     participant
-        .signaling
-        .apply_input(&frame(
-            1,
-            wire::desired_state::Value::Present(Box::new(declaration())),
-        ))
+        .submit_resolved(1, 1, Some(declaration()))
         .unwrap();
     let work = participant.signaling.take_preparation().unwrap().unwrap();
     let _command = participant
@@ -645,11 +622,7 @@ fn contradictory_execution_fact_terminates_its_connection() {
 fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_index() {
     let mut participant = participant();
     participant
-        .signaling
-        .apply_input(&frame(
-            1,
-            wire::desired_state::Value::Present(Box::new(declaration())),
-        ))
+        .submit_resolved(1, 1, Some(declaration()))
         .unwrap();
     let work = participant.signaling.take_preparation().unwrap().unwrap();
     let in_flight_duplicate = participant
@@ -690,11 +663,11 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
             .unwrap()
     );
     assert!(
-        participant.native_data.publications[&1]
+        participant.native_data.publications[&resource(1)]
             .preparation
             .is_some()
     );
-    assert!(!participant.native_data.publications[&1].retiring);
+    assert!(!participant.native_data.publications[&resource(1)].retiring);
     let sequence = participant.native_execution.sequence;
     participant.native_data_closed(channel, &mut sink);
     assert_eq!(participant.native_execution.sequence, sequence);
@@ -703,7 +676,11 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
         crate::participant::transport::native_data_config(channel, DataLane::Ordered),
         &mut sink,
     );
-    let pending = participant.native_data.publications.get_mut(&1).unwrap();
+    let pending = participant
+        .native_data
+        .publications
+        .get_mut(&resource(1))
+        .unwrap();
     assert!(!pending.opened && !pending.retiring && pending.preparation.is_some());
     assert!(pending.admitted().is_none());
     pending.opened = true;
@@ -720,9 +697,9 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     assert!(!first);
     assert_eq!(publication.admitted().unwrap().meta.id, id);
     let sequence = participant.native_execution.sequence;
-    assert!(!participant.native_callback_fenced(1));
-    participant.fence_native_resource(1);
-    assert!(participant.native_callback_fenced(1));
+    assert!(!participant.native_callback_fenced(resource(1)));
+    participant.fence_native_resource(resource(1));
+    assert!(participant.native_callback_fenced(resource(1)));
     assert!(
         participant
             .signaling
@@ -739,12 +716,12 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
         .begin_native_control_turn(Instant::now(), &mut sink);
     assert!(participant.native_execution.sequence > sequence);
     assert!(matches!(
-        participant.native_execution.pending.get(&1),
+        participant.native_execution.pending.get(&resource(1)),
         Some(NativeExecutionState::Fenced)
     ));
-    assert!(!participant.native_data.publications[&1].enabled);
+    assert!(!participant.native_data.publications[&resource(1)].enabled);
     assert_eq!(
-        participant.native_data.publications[&1].storage_sequence,
+        participant.native_data.publications[&resource(1)].storage_sequence,
         work.scope().sequence
     );
     participant
@@ -756,41 +733,41 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     participant.pump(&mut sink);
     assert_eq!(participant.native_execution.sequence, sequence + 1);
     assert!(participant.native_execution.pending.is_empty());
-    assert!(participant.native_data.publications[&1].retiring);
+    assert!(participant.native_data.publications[&resource(1)].retiring);
     assert!(participant.current_native_preparation(work).is_none());
     let sequence = participant.native_execution.sequence;
     participant.execute_native_command(delayed, &mut sink);
     assert_eq!(participant.native_execution.sequence, sequence);
-    assert!(participant.native_data.publications[&1].retiring);
-    assert!(!participant.native_data.publications[&1].enabled);
+    assert!(participant.native_data.publications[&resource(1)].retiring);
+    assert!(!participant.native_data.publications[&resource(1)].enabled);
     for revision in [2, 3] {
-        participant.handle_native_signaling(
-            &frame(revision, wire::desired_state::Value::Absent(true)),
-            &mut sink,
-        );
-        assert!(participant.native_data.publications[&1].retiring);
-        assert!(!participant.native_data.publications[&1].enabled);
+        assert!(matches!(
+            participant.submit_resolved(1, revision, None),
+            Err(crate::control::native::InputError::Resource(
+                wire::resource::Refusal::Settling
+            ))
+        ));
+        assert!(participant.native_data.publications[&resource(1)].retiring);
+        assert!(!participant.native_data.publications[&resource(1)].enabled);
         assert!(participant.native_data.channels.is_empty());
-        assert!(
-            confirmations(&mut participant)
-                .iter()
-                .all(|value| value.evaluated_revision < 2)
-        );
+        assert!(participant.result(1).is_none());
     }
     assert_eq!(sink.unpublish_track_calls, vec![id]);
     // A replacement SID owner can exist after reset while the old graph receipt is pending.
     participant.native_data.channels.insert(channel, 5);
-    participant.complete_native_data_cutoff(1, true);
+    participant.complete_native_data_cutoff(resource(1), true);
     assert_eq!(participant.native_data.channels.get(&channel), Some(&5));
     participant.execute_native_command(duplicate, &mut sink);
     assert_eq!(participant.native_data.channels.get(&channel), Some(&5));
-    assert!(!participant.native_data.publications.contains_key(&1));
-    let values = confirmations(&mut participant);
-    assert_eq!(values.len(), 1);
-    assert_eq!(values[0].evaluated_revision, 3);
     assert!(
-        matches!(&values[0].value, Some(wire::confirmed_state::Value::Absent(absent)) if absent.reason == wire::AbsenceReason::Removed as i32)
+        !participant
+            .native_data
+            .publications
+            .contains_key(&resource(1))
     );
+    assert!(matches!(participant.outcome(1, 1), Outcome::Gone(_)));
+    participant.change(1, 3, None, &mut sink);
+    assert!(matches!(participant.outcome(1, 3), Outcome::Retired(_)));
     assert!(participant.disconnect_reason.is_none());
     assert!(
         participant

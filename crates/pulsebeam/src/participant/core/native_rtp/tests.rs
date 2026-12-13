@@ -3,7 +3,7 @@ use pulsebeam_proto::state::resource_spec;
 mod receiver;
 use crate::control::native::track_descriptor;
 use crate::participant::core::native_data::tests::{
-    NativeParticipant, confirmations, frame, participant_with_capabilities,
+    NativeParticipant, participant_with_capabilities, resource,
 };
 use crate::participant::event::test_utils::MockParticipantSink;
 
@@ -154,29 +154,9 @@ fn video_spec(
     }
 }
 
-#[track_caller]
-fn last_live(participant: &mut NativeParticipant) -> (wire::ConfirmedState, wire::LiveResource) {
-    last_live_for(participant, 1)
-}
-
-#[track_caller]
-fn last_live_for(
-    participant: &mut NativeParticipant,
-    reference: u64,
-) -> (wire::ConfirmedState, wire::LiveResource) {
-    let value = native_data::tests::confirmations_for(participant, reference)
-        .pop()
-        .expect("owned output");
-    let Some(wire::confirmed_state::Value::Owned(live)) = value.value.as_ref() else {
-        panic!("accepted owned source/receiver, got {value:?}")
-    };
-    (value.clone(), live.as_ref().clone())
-}
-
 #[test]
 fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() {
-    let mut participant =
-        participant_with_capabilities(native_data::unix_now() + 60, Some(capabilities()));
+    let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
     let mut declaration = spec(true);
     let Some(resource_spec::Declaration::Publication(publication)) =
@@ -200,13 +180,7 @@ fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() 
                 .as_str()
                 .into(),
         });
-    participant.handle_native_signaling(
-        &frame(
-            1,
-            wire::desired_state::Value::Present(Box::new(declaration)),
-        ),
-        &mut sink,
-    );
+    participant.change(1, 1, Some(declaration), &mut sink);
     let published = sink.publish_track_calls[0];
     let mut handles = slotmap::SlotMap::<TrackHandle, ()>::with_key();
     let fanout = handles.insert(());
@@ -242,19 +216,17 @@ fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() 
 
 #[test]
 fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
-    let mut participant =
-        participant_with_capabilities(native_data::unix_now() + 60, Some(capabilities()));
+    let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
-    participant.handle_native_signaling(
-        &frame(
-            1,
-            wire::desired_state::Value::Present(Box::new(video_spec(
-                "camera",
-                1234,
-                wire::RtpScalabilityMode::L1t3,
-                true,
-            ))),
-        ),
+    participant.change(
+        1,
+        1,
+        Some(video_spec(
+            "camera",
+            1234,
+            wire::RtpScalabilityMode::L1t3,
+            true,
+        )),
         &mut sink,
     );
     let published = sink.publish_track_calls[0];
@@ -299,8 +271,7 @@ fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
 #[test]
 fn unsupported_congestion_control_rejects_before_source_installation() {
     for (feedback, extension) in [(false, true), (true, false), (false, false)] {
-        let mut participant =
-            participant_with_capabilities(native_data::unix_now() + 60, Some(capabilities()));
+        let mut participant = participant_with_capabilities(capabilities());
         let mut sink = MockParticipantSink::new();
         let mut unsupported = spec(true);
         let Some(resource_spec::Declaration::Publication(publication)) =
@@ -326,82 +297,53 @@ fn unsupported_congestion_control_rejects_before_source_installation() {
             });
         }
         assert_eq!(wire::validation::validate_spec(&unsupported), Ok(()));
-        participant.handle_native_signaling(
-            &frame(
-                1,
-                wire::desired_state::Value::Present(Box::new(unsupported)),
-            ),
-            &mut sink,
-        );
-        let rejected = confirmations(&mut participant).pop().unwrap();
-        assert_eq!(rejected.evaluated_revision, 1);
-        assert_eq!(
-            rejected.rejection.unwrap().code,
-            wire::FailureCode::Unsupported as i32
-        );
+        participant.change(1, 1, Some(unsupported), &mut sink);
+        participant.gone(1, wire::FailureCode::Unsupported);
         assert!(participant.native_rtp.publications.is_empty());
         assert!(sink.publish_track_calls.is_empty());
         assert!(participant.native_rtp.ssrcs.is_empty());
         assert!(participant.native_rtp.mids.is_empty());
         assert!(participant.disconnect_reason.is_none());
 
-        participant.handle_native_signaling(
-            &native_data::tests::frame_for(
-                2,
-                2,
-                wire::desired_state::Value::Present(Box::new(spec(true))),
-            ),
-            &mut sink,
-        );
-        let (accepted, live) = last_live_for(&mut participant, 2);
-        assert_eq!(accepted.evaluated_revision, 2);
-        assert!(accepted.rejection.is_none());
-        assert_eq!(live.execution, wire::ExecutionStatus::Installed as i32);
+        participant.change(2, 2, Some(spec(true)), &mut sink);
+        participant.live(2, 2);
         assert_eq!(sink.publish_track_calls.len(), 1);
     }
 }
 
 #[test]
 fn invalid_logical_name_does_not_admit_an_rtp_publication() {
-    let mut participant =
-        participant_with_capabilities(native_data::unix_now() + 60, Some(capabilities()));
-    let mut sink = MockParticipantSink::new();
+    let mut participant = participant_with_capabilities(capabilities());
     let mut invalid = spec(true);
     let Some(resource_spec::Declaration::Publication(publication)) = invalid.declaration.as_mut()
     else {
         panic!("publication")
     };
     publication.track_id = "room/camera".into();
-    participant.handle_native_signaling(
-        &frame(1, wire::desired_state::Value::Present(Box::new(invalid))),
-        &mut sink,
-    );
-    let outcome = confirmations(&mut participant).pop().unwrap();
-    assert_eq!(
-        outcome.rejection.unwrap().code,
-        wire::FailureCode::InvalidConfiguration as i32
-    );
+    assert!(matches!(
+        participant.submit_resolved(1, 1, Some(invalid)),
+        Err(crate::control::native::InputError::Resource(
+            wire::resource::Refusal::Structure
+        ))
+    ));
+    assert!(participant.result(1).is_none());
     assert!(participant.native_rtp.publications.is_empty());
-    assert!(sink.publish_track_calls.is_empty());
+    assert!(participant.signaling.take_preparation().unwrap().is_none());
 }
 
 #[test]
 fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire() {
-    let mut participant =
-        participant_with_capabilities(native_data::unix_now() + 60, Some(capabilities()));
+    let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
-    participant.handle_native_signaling(
-        &frame(1, wire::desired_state::Value::Present(Box::new(spec(true)))),
-        &mut sink,
-    );
+    participant.change(1, 1, Some(spec(true)), &mut sink);
     assert!(participant.disconnect_reason.is_none());
-    let (value, live) = last_live(&mut participant);
-    assert_eq!(value.evaluated_revision, 1);
-    assert!(value.rejection.is_none());
-    assert_eq!(live.execution, wire::ExecutionStatus::Installed as i32);
+    let live = participant.live(1, 1);
     assert_eq!(live.activity, Some(wire::MediaActivity::Idle as i32));
-    assert_eq!(live.spec, Some(spec(true)));
-    let source = participant.native_rtp.publications.get(&1).unwrap();
+    let source = participant
+        .native_rtp
+        .publications
+        .get(&resource(1))
+        .unwrap();
     let id = source.track.id();
     assert_eq!(id.kind(), TrackKind::Audio);
     assert!(id.as_str().starts_with("pub_0"));
@@ -437,41 +379,35 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     );
 
     participant.native_rtp_demand(id, true);
-    let (_, live) = last_live(&mut participant);
+    let live = participant.live(1, 1);
     assert_eq!(live.activity, Some(wire::MediaActivity::Active as i32));
     assert!(
-        participant.native_rtp.publications[&1]
+        participant.native_rtp.publications[&resource(1)]
             .binding
             .description()
             .encodings[0]
             .active
     );
-    participant.handle_native_signaling(
-        &frame(
-            2,
-            wire::desired_state::Value::Present(Box::new(spec(false))),
-        ),
-        &mut sink,
-    );
-    let (_, live) = last_live(&mut participant);
-    assert_eq!(live.execution, wire::ExecutionStatus::Disabled as i32);
+    participant.change(1, 2, Some(spec(false)), &mut sink);
+    let live = participant.live(1, 2);
+    assert_eq!(live.publication_id, id.as_str());
     assert_eq!(live.activity, Some(wire::MediaActivity::Idle as i32));
     assert!(
-        !participant.native_rtp.publications[&1]
+        !participant.native_rtp.publications[&resource(1)]
             .binding
             .description()
             .encodings[0]
             .active
     );
-    assert_eq!(participant.native_rtp.publications[&1].track.id(), id);
-    participant.handle_native_signaling(
-        &frame(3, wire::desired_state::Value::Present(Box::new(spec(true)))),
-        &mut sink,
+    assert_eq!(
+        participant.native_rtp.publications[&resource(1)].track.id(),
+        id
     );
-    let (_, live) = last_live(&mut participant);
+    participant.change(1, 3, Some(spec(true)), &mut sink);
+    let live = participant.live(1, 3);
     assert_eq!(live.activity, Some(wire::MediaActivity::Active as i32));
     assert!(
-        participant.native_rtp.publications[&1]
+        participant.native_rtp.publications[&resource(1)]
             .binding
             .description()
             .encodings[0]
@@ -486,23 +422,17 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         unreachable!()
     };
     publication.track_id = "different-source".into();
-    participant.handle_native_signaling(
-        &frame(
-            4,
-            wire::desired_state::Value::Present(Box::new(incompatible)),
-        ),
-        &mut sink,
-    );
-    let (rejected, live) = last_live(&mut participant);
-    assert!(rejected.rejection.is_some());
-    assert_eq!(live.spec, Some(spec(true)));
+    participant.change(1, 4, Some(incompatible), &mut sink);
+    let rejected = participant.result(1).unwrap();
+    assert_eq!(rejected.revision, 4);
+    assert!(matches!(
+        rejected.outcome,
+        Some(wire::control_result::Outcome::Failure(_))
+    ));
     participant.native_rtp_demand(id, false);
-    let (updated, live) = last_live(&mut participant);
-    assert_eq!(updated.evaluated_revision, rejected.evaluated_revision);
-    assert_eq!(updated.rejection, rejected.rejection);
-    assert_eq!(live.activity, Some(wire::MediaActivity::Idle as i32));
+    assert_eq!(participant.result(1), Some(rejected));
     assert!(
-        participant.native_rtp.publications[&1]
+        participant.native_rtp.publications[&resource(1)]
             .binding
             .description()
             .encodings[0]
@@ -513,11 +443,8 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     let expiry = participant.authorization_expiry;
     participant.authorization_expiry =
         Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(1));
-    participant.handle_native_signaling(
-        &frame(5, wire::desired_state::Value::Absent(true)),
-        &mut sink,
-    );
-    assert!(participant.native_rtp.publications[&1].retiring);
+    participant.change(1, 5, None, &mut sink);
+    assert!(participant.native_rtp.publications[&resource(1)].retiring);
     assert!(
         participant.native_rtp.tracks.is_empty()
             && participant.native_rtp.mids.is_empty()
@@ -526,30 +453,36 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     );
     assert_eq!(participant.upstream.track_for_fanout(source_fanout), None);
     assert_eq!(sink.unpublish_track_calls, vec![id]);
-    participant.retire_native_resource(1, &mut sink);
+    participant.retire_native_resource(resource(1), &mut sink);
     assert_eq!(sink.unpublish_track_calls, vec![id]);
-    assert!(participant.native_rtp.publications.contains_key(&1));
-    let retired_slot = participant.native_rtp.publications[&1].slot.unwrap();
+    assert!(
+        participant
+            .native_rtp
+            .publications
+            .contains_key(&resource(1))
+    );
+    let retired_slot = participant.native_rtp.publications[&resource(1)]
+        .slot
+        .unwrap();
     assert!(participant.upstream.track_mut(retired_slot).is_some());
     participant.native_rtp_demand(id, true);
-    assert!(participant.native_rtp.publications[&1].retiring);
-    let retired_binding = participant.native_rtp.publications[&1]
+    assert!(participant.native_rtp.publications[&resource(1)].retiring);
+    let retired_binding = participant.native_rtp.publications[&resource(1)]
         .binding
         .description();
     let retired_mid = Mid::new(&retired_binding.mid).unwrap();
     let retired_ssrc = retired_binding.encodings[0].primary;
     participant.native_rtp.mids.insert(retired_mid, 2);
     participant.native_rtp.ssrcs.insert(retired_ssrc, 2);
-    participant.native_rtp.detach(1);
+    participant.native_rtp.detach(resource(1));
     assert_eq!(participant.native_rtp.mids.get(&retired_mid), Some(&2));
     assert_eq!(participant.native_rtp.ssrcs.get(&retired_ssrc), Some(&2));
     participant.native_rtp.mids.remove(&retired_mid);
     participant.native_rtp.ssrcs.remove(&retired_ssrc);
-    participant.complete_native_resource_cutoff(1, true);
-    let absent = confirmations(&mut participant).pop().unwrap();
+    participant.complete_native_resource_cutoff(resource(1), true);
     assert!(matches!(
-        absent.value,
-        Some(wire::confirmed_state::Value::Absent(_))
+        participant.outcome(1, 5),
+        wire::control_result::Outcome::Retired(_)
     ));
     assert!(participant.native_rtp.publications.is_empty());
     assert!(participant.upstream.track_mut(retired_slot).is_none());
@@ -557,43 +490,31 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     participant.authorization_expiry = expiry;
 
     for (revision, descriptor) in [(6, false), (7, true)] {
-        participant.handle_native_signaling(
-            &native_data::tests::frame_for(
-                revision,
-                revision,
-                wire::desired_state::Value::Present(Box::new(video_spec(
-                    "camera",
-                    77,
-                    wire::RtpScalabilityMode::L1t3,
-                    descriptor,
-                ))),
-            ),
+        participant.change(
+            revision,
+            revision,
+            Some(video_spec(
+                "camera",
+                77,
+                wire::RtpScalabilityMode::L1t3,
+                descriptor,
+            )),
             &mut sink,
         );
         if !descriptor {
-            let rejected = native_data::tests::confirmations_for(&mut participant, 6)
-                .pop()
-                .unwrap();
-            assert_eq!(
-                rejected.rejection.unwrap().code,
-                wire::FailureCode::Unsupported as i32
+            participant.gone(6, wire::FailureCode::Unsupported);
+            assert!(
+                !participant
+                    .native_rtp
+                    .publications
+                    .contains_key(&resource(6))
             );
-            assert!(!participant.native_rtp.publications.contains_key(&6));
         }
     }
-    let (accepted, live) = last_live_for(&mut participant, 7);
-    assert!(accepted.rejection.is_none());
-    assert_eq!(
-        live.spec,
-        Some(video_spec(
-            "camera",
-            77,
-            wire::RtpScalabilityMode::L1t3,
-            true
-        ))
-    );
-    let video_id = participant.native_rtp.publications[&7].track.id();
-    let encodings = participant.native_rtp.publications[&7]
+    let live = participant.live(7, 7);
+    let video_id = participant.native_rtp.publications[&resource(7)].track.id();
+    assert_eq!(live.publication_id, video_id.as_str());
+    let encodings = participant.native_rtp.publications[&resource(7)]
         .track
         .layers()
         .iter()
@@ -618,7 +539,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     participant.native_rtp_demand(video_id, true);
     let other_kind = PublicationKey::Audio(video_id.publication_id());
     participant.native_rtp_demand(other_kind, false);
-    assert!(participant.native_rtp.publications[&7].demanded);
+    assert!(participant.native_rtp.publications[&resource(7)].demanded);
     assert!(!participant.native_rtp.bind_source(other_kind, fanout));
     assert_eq!(
         participant
@@ -632,16 +553,16 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         .unwrap();
     assert_eq!(
         Some(route.upstream_slot),
-        participant.native_rtp.publications[&7].slot
+        participant.native_rtp.publications[&resource(7)].slot
     );
     assert_eq!(route.encoding, track::SourceEncoding::Ssrc(77.into()));
-    let video_slot = participant.native_rtp.publications[&7].slot;
+    let video_slot = participant.native_rtp.publications[&resource(7)].slot;
     let now = Instant::now();
     {
         let ssrc = 77;
         // The RTC emits this notice before its first authenticated packet. Use
         // the committed binding, not bootstrap SDP or guessed source facts.
-        let binding = participant.native_rtp.publications[&7]
+        let binding = participant.native_rtp.publications[&resource(7)]
             .binding
             .description();
         let info = pulsebeam_rtc::EncodingInfo {
@@ -705,44 +626,41 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             .keyframe_mid(video_id, track::SourceEncoding::Rid(None)),
         None
     );
-    let video_binding = participant.native_rtp.publications[&7]
+    let video_binding = participant.native_rtp.publications[&resource(7)]
         .binding
         .description()
         .clone();
     assert_eq!(sink.publish_track_calls, vec![id, video_id]);
-    participant.handle_native_signaling(
-        &native_data::tests::frame_for(
-            8,
-            8,
-            wire::desired_state::Value::Present(Box::new(video_spec(
-                "other",
-                78,
-                wire::RtpScalabilityMode::L1t2,
-                true,
-            ))),
-        ),
+    participant.change(
+        8,
+        8,
+        Some(video_spec(
+            "other",
+            78,
+            wire::RtpScalabilityMode::L1t2,
+            true,
+        )),
         &mut sink,
     );
-    let rejected = native_data::tests::confirmations_for(&mut participant, 8)
-        .pop()
-        .unwrap();
-    assert_eq!(
-        rejected.rejection.unwrap().code,
-        wire::FailureCode::Unsupported as i32
+    participant.gone(8, wire::FailureCode::Unsupported);
+    assert!(
+        !participant
+            .native_rtp
+            .publications
+            .contains_key(&resource(8))
     );
-    assert!(!participant.native_rtp.publications.contains_key(&8));
-    assert_eq!(participant.native_rtp.publications[&7].track.id(), video_id);
     assert_eq!(
-        *participant.native_rtp.publications[&7]
+        participant.native_rtp.publications[&resource(7)].track.id(),
+        video_id
+    );
+    assert_eq!(
+        *participant.native_rtp.publications[&resource(7)]
             .binding
             .description(),
         video_binding
     );
     assert_eq!(sink.publish_track_calls, vec![id, video_id]);
-    participant.handle_native_signaling(
-        &native_data::tests::frame_for(7, 9, wire::desired_state::Value::Absent(true)),
-        &mut sink,
-    );
+    participant.change(7, 9, None, &mut sink);
     assert!(participant.upstream.owns_managed_track(video_id));
     for ssrc in [77, 79, 81] {
         assert!(
@@ -755,7 +673,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     assert!(participant.pending_keyframe_requests.is_empty());
     participant.enqueue_remote_keyframe((video_id, encodings[0]), KeyframeRequestKind::Pli);
     assert!(participant.pending_keyframe_requests.is_empty());
-    participant.complete_native_resource_cutoff(7, true);
+    participant.complete_native_resource_cutoff(resource(7), true);
     assert!(participant.native_rtp.publications.is_empty());
     assert!(participant.pending_keyframe_requests.is_empty());
     assert!(participant.last_keyframe_request.is_empty());

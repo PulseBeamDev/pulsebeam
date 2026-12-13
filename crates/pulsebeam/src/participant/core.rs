@@ -1,7 +1,5 @@
 use super::signaling::SignalingWrite;
 use crate::control::native::OutputError;
-#[cfg(test)]
-use crate::control::native::failure;
 use crate::control::native::handoff::{EndpointHandoff, Fact, Opened};
 #[cfg(test)]
 mod fabric_shadow_tests;

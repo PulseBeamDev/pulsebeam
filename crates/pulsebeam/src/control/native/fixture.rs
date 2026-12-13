@@ -164,16 +164,6 @@ impl NativeControl {
         Ok(())
     }
 
-    pub(crate) fn observe_candidate(&mut self, track: &Track) -> Result<(), OutputError> {
-        let publisher = self
-            .publishers
-            .get(&track.meta().origin)
-            .ok_or(OutputError::InvalidObservation)?;
-        self.handler
-            .model
-            .observe_candidate(ResolvedSource { track, publisher })
-    }
-
     pub(crate) fn command(&self, command: super::ExecutionCommand) {
         assert!(self.handler.handoff.command(command).is_ok());
     }
