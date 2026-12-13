@@ -86,24 +86,15 @@ fn signaling_recovery_is_a_metadata_change_and_only_the_current_send_clears_it()
 
 #[test]
 fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
-    let (mut agent, generation, channel, targets) = native_media::connected();
-    let (participant, tracks) = native_media::discover_receivers(&mut agent, generation, channel);
-    native_connection::observe(
-        &mut agent,
-        generation,
-        channel,
-        targets
-            .iter()
-            .map(|target| target.receiver_installed(&participant, &tracks))
-            .collect(),
-    );
-    assert!(agent.next_effect_after_turn().is_none());
-    let revision = targets
+    let (mut agent, media) = native_media::connected();
+    media.install(&mut agent);
+    assert_only_data_timers(&mut agent);
+    let revision = media
+        .receivers
         .iter()
-        .map(|target| target.desired.revision)
+        .map(|(request, _)| request.intent.as_ref().unwrap().revision)
         .max()
-        .unwrap()
-        + targets.len() as u64; // One prepared report per initial logical offer.
+        .unwrap();
     let mut changed = native_media::scoped_desired(2);
     changed.video[0].height = 1080;
     changed.video[0].priority = 4;
@@ -141,15 +132,7 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
     );
     for _ in 0..3 {
         fire(&mut agent, timer);
-        native_connection::observe(
-            &mut agent,
-            generation,
-            channel,
-            targets
-                .iter()
-                .map(|target| target.receiver_installed(&participant, &tracks))
-                .collect(),
-        );
+        media.install(&mut agent);
         assert!(
             agent.next_effect().is_none(),
             "stale wakes and duplicate facts are quiescent"
@@ -160,19 +143,17 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
     agent.command(AgentCommand::ReplaceDesired(latest)).unwrap();
     let timer = wake(&mut agent);
     fire(&mut agent, timer);
-    let update = native_media::next(&mut agent, generation, channel);
-    assert_eq!(update.len(), 1);
+    let update = native_media::next(&mut agent, &media.control);
     assert_eq!(
-        update[0].desired.revision,
+        update.intent.as_ref().unwrap().revision,
         revision + 1,
         "intermediate targets consume no wire revisions"
     );
-    assert!(
-        targets
-            .iter()
-            .any(|target| target.reference == update[0].reference)
+    assert_eq!(
+        native_media::resource(&update),
+        native_media::resource(&media.receiver("rv0").0)
     );
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
 }
 
 #[test]
@@ -215,7 +196,8 @@ fn released_preparation_cannot_install_or_serialize_its_late_success() {
         rtc_preparation,
     };
     use pulsebeam_proto::state;
-    let (mut agent, generation, _, _) = native_media::connected();
+    let (mut agent, media) = native_media::connected();
+    let generation = media.control.generation;
     let ResourceResult::Publication { owner, slot, .. } = agent
         .resource(ResourceCommand::claim_publication(TrackSpec::Video {
             track_id: "extra-camera".into(),

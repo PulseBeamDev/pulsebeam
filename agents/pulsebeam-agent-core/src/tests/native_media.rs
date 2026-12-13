@@ -1,150 +1,97 @@
+use super::control::Control;
 use super::*;
 use crate::{client_sdp, rtc_preparation};
-use pulsebeam_proto::state::{self, codec};
+use pulsebeam_proto::{
+    native_lite::{Direction, ExtensionForm, ResourceCarrier, RtpProfile, WebResourceBootstrap},
+    state::{self, ResourceRequest, control_intent::Action, datagram::Request},
+};
 
-#[derive(Clone)]
-pub(super) struct Target {
-    pub reference: u64,
-    pub desired: state::DesiredState,
-    pub prepared: Option<state::TrackBinding>,
+pub(super) struct Media {
+    pub control: Control,
+    pub publication: ResourceRequest,
+    pub receivers: Vec<(ResourceRequest, state::Track)>,
 }
 
-impl Target {
-    pub fn spec(&self) -> &state::ResourceSpec {
-        let Some(state::desired_state::Value::Present(spec)) = &self.desired.value else {
-            panic!("present resource")
-        };
-        spec
-    }
-
-    pub fn receiver_installed(
-        &self,
-        participant: &state::Participant,
-        tracks: &[state::Track],
-    ) -> state::ServerStateRecord {
-        let track = tracks
+impl Media {
+    pub fn receiver(&self, mid: &str) -> &(ResourceRequest, state::Track) {
+        self.receivers
             .iter()
-            .find(|track| match self.spec().declaration.as_ref().unwrap() {
-                state::resource_spec::Declaration::Subscription(subscription) => {
-                    track.publication_id == subscription.publication_id
-                }
-                state::resource_spec::Declaration::LogicalSubscription(subscription) => {
-                    state::validation::matches_source_address(
-                        track,
-                        subscription.source.as_ref().unwrap(),
-                    )
-                }
-                _ => false,
-            })
-            .unwrap();
-        self.installed(participant.clone(), track.clone())
+            .find(|(request, _)| binding(request).mid == mid)
+            .unwrap()
     }
 
-    pub fn offer(
-        &self,
-        revision: u64,
-        source: Option<state::Track>,
-        execution: Option<state::logical_subscription_state::Execution>,
-    ) -> state::ServerStateRecord {
-        native_connection::confirmed(
-            state::resource_key::Key::Owned(self.reference),
-            self.desired.revision,
-            state::confirmed_state::Value::LogicalSubscription(Box::new(
-                state::LogicalSubscriptionState {
-                    data_v1: None,
-                    spec: Some(self.spec().clone()),
-                    source_revision: revision,
-                    source,
-                    execution,
-                },
-            )),
-        )
-    }
-
-    pub fn installed_video_publication(
-        &self,
-        participant: state::Participant,
-        publication_id: &str,
-    ) -> state::ServerStateRecord {
-        let Some(state::resource_spec::Declaration::Publication(publication)) =
-            self.spec().declaration.as_ref()
-        else {
-            panic!("publication declaration");
-        };
-        let Some(state::publication_spec::Kind::Video(video)) = publication.kind.as_ref() else {
-            panic!("video publication");
-        };
-        let Some(state::track_binding::Transport::Rtp(rtp)) = video
-            .binding
-            .as_ref()
-            .and_then(|binding| binding.transport.as_ref())
-        else {
-            panic!("prepared RTP sender");
-        };
-        let track = state::Track {
-            publication_id: publication_id.into(),
-            participant_id: participant.participant_id.clone(),
-            room_id: participant.room_id.clone(),
-            track_id: publication.track_id.clone(),
-            kind: Some(state::track::Kind::Video(state::VideoTrack {
-                av1_whole_source: false,
-                guarantees_video_dd: false,
-                format: rtp.codec.as_ref().and_then(|codec| codec.format.clone()),
-            })),
-        };
-        self.installed(participant, track)
-    }
-
-    pub fn installed(
-        &self,
-        participant: state::Participant,
-        track: state::Track,
-    ) -> state::ServerStateRecord {
-        if matches!(
-            self.spec().declaration,
-            Some(state::resource_spec::Declaration::LogicalSubscription(_))
-        ) {
-            return self.offer(
-                1,
-                Some(track),
-                Some(state::logical_subscription_state::Execution::Installed(
-                    self.prepared.clone().expect("prepared logical receiver"),
-                )),
-            );
+    pub fn install(&self, agent: &mut Agent) {
+        for (request, track) in &self.receivers {
+            self.control.install(agent, request, 1, track.clone());
         }
-        native_connection::confirmed(
-            state::resource_key::Key::Owned(self.reference),
-            self.desired.revision,
-            state::confirmed_state::Value::Owned(alloc::boxed::Box::new(state::LiveResource {
-                data_v1_source: None,
-                spec: Some(self.spec().clone()),
-                participant: Some(participant),
-                track: Some(track),
-                execution: if self.spec().settings.as_ref().unwrap().enabled == Some(true) {
-                    state::ExecutionStatus::Installed
-                } else {
-                    state::ExecutionStatus::Disabled
-                } as i32,
-                execution_failure: None,
-                activity: matches!(
-                    self.spec().declaration,
-                    Some(state::resource_spec::Declaration::Publication(_))
-                )
-                .then_some(state::MediaActivity::Idle as i32),
-            })),
-        )
     }
 }
 
-fn format(kind: MediaKind) -> state::CodecFormat {
+pub(super) fn binding(request: &ResourceRequest) -> &state::WebRtpInstance {
+    let Some(state::resource_request::Attachment::Web(binding)) = &request.attachment else {
+        panic!("missing Web RTP installation: {request:?}")
+    };
+    binding
+}
+
+pub(super) fn resource(request: &ResourceRequest) -> u64 {
+    request.intent.as_ref().unwrap().resource
+}
+
+pub(super) fn next(agent: &mut Agent, control: &Control) -> ResourceRequest {
+    let Request::Resource(request) = control.next(agent) else {
+        panic!("expected media intent")
+    };
+    request
+}
+
+pub(super) fn publish(
+    agent: &mut Agent,
+    control: &Control,
+    request: &ResourceRequest,
+    kind: MediaKind,
+    name: &str,
+    id: &str,
+) {
+    let Some(Action::Publication(publication)) = &request.intent.as_ref().unwrap().action else {
+        panic!("expected publication")
+    };
+    assert_eq!(publication.name, name);
+    let source = media_track(id, "p1", name, kind, MediaDirection::SendOnly);
+    control.observe(
+        agent,
+        request,
+        1,
+        state::control_result::Outcome::Live(state::ControlLive {
+            publication_id: id.into(),
+            binding_id: resource(request),
+            track: Some(source),
+            activity: Some(state::MediaActivity::Idle.into()),
+        }),
+    );
+}
+
+fn format(kind: MediaKind, direction: MediaDirection) -> state::CodecFormat {
     state::CodecFormat::from(match kind {
+        MediaKind::Video if direction == MediaDirection::SendOnly => {
+            state::codec_format::Codec::H264(Default::default())
+        }
         MediaKind::Video => state::codec_format::Codec::Vp8(Default::default()),
         MediaKind::Audio => state::codec_format::Codec::Opus(Default::default()),
     })
 }
 
 pub(super) fn track(id: &str, participant: &str, track_id: &str, kind: MediaKind) -> state::Track {
-    let format = Some(format(kind));
+    media_track(id, participant, track_id, kind, MediaDirection::ReceiveOnly)
+}
+fn media_track(
+    id: &str,
+    participant: &str,
+    track_id: &str,
+    kind: MediaKind,
+    direction: MediaDirection,
+) -> state::Track {
+    let format = Some(format(kind, direction));
     state::Track {
         publication_id: id.into(),
         participant_id: participant.into(),
@@ -160,100 +107,6 @@ pub(super) fn track(id: &str, participant: &str, track_id: &str, kind: MediaKind
     }
 }
 
-pub(super) fn discover_receivers(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-) -> (state::Participant, [state::Track; 2]) {
-    let participant = state::Participant {
-        participant_id: "publisher".into(),
-
-        room_id: "room".into(),
-    };
-    let tracks = [
-        track("video-track", "publisher", "camera", MediaKind::Video),
-        track("audio-track", "publisher", "microphone", MediaKind::Audio),
-    ];
-    let mut records = vec![native_connection::confirmed(
-        state::resource_key::Key::Participant(participant.clone()),
-        0,
-        state::confirmed_state::Value::Participant(participant.clone()),
-    )];
-    records.extend(tracks.iter().map(|track| {
-        native_connection::confirmed(
-            state::resource_key::Key::Publication(track.publication_id.clone()),
-            0,
-            state::confirmed_state::Value::Track(track.clone()),
-        )
-    }));
-    native_connection::observe(agent, generation, channel, records);
-    (participant, tracks)
-}
-
-#[track_caller]
-pub(super) fn next(agent: &mut Agent, generation: Generation, channel: ChannelId) -> Vec<Target> {
-    next_if_ready(agent, generation, channel).expect("native resource frame")
-}
-
-fn next_if_ready(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-) -> Option<Vec<Target>> {
-    Some(
-        next_state_records(agent, generation, channel)?
-            .into_iter()
-            .map(|record| Target {
-                reference: record.owned,
-                desired: record.desired.expect("desired resource"),
-                prepared: None,
-            })
-            .collect(),
-    )
-}
-
-pub(super) fn next_reports(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-) -> Vec<(u64, state::LogicalReceiverReport)> {
-    next_state_records(agent, generation, channel)
-        .expect("receiver reports")
-        .into_iter()
-        .map(|record| {
-            assert!(record.desired.is_none());
-            let Some(state::execution_report::Outcome::LogicalReceiver(report)) =
-                record.execution.expect("receiver execution report").outcome
-            else {
-                panic!("logical receiver report");
-            };
-            (record.owned, report)
-        })
-        .collect()
-}
-
-fn next_state_records(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-) -> Option<Vec<state::ClientStateRecord>> {
-    let effect = agent.next_effect_after_turn()?;
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation,
-        generation: actual_generation,
-        channel: actual_channel,
-        payload,
-        ..
-    }) = effect
-    else {
-        panic!("native resource frame, got {effect:?}")
-    };
-    assert_eq!((actual_generation, actual_channel), (generation, channel));
-    let batch = codec::decode_client(&payload).unwrap();
-    acknowledge_send(agent, generation, channel, operation);
-    Some(batch.records)
-}
-
 fn current_bindings(updated: &[SlotBinding]) -> client_sdp::Bindings {
     let mut resources = resources(channel(9));
     resources
@@ -261,41 +114,6 @@ fn current_bindings(updated: &[SlotBinding]) -> client_sdp::Bindings {
         .retain(|binding| !updated.iter().any(|current| current.slot == binding.slot));
     resources.slots.extend_from_slice(updated);
     prepared_media(&resources).0
-}
-
-pub(super) fn confirm_missing_lookups(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-) {
-    let targets = next(agent, generation, channel);
-    let records = targets
-        .iter()
-        .map(|target| {
-            let value = match &target.desired.value {
-                Some(state::desired_state::Value::Absent(true)) => {
-                    state::confirmed_state::Value::Absent(state::AbsentState {
-                        reason: state::AbsenceReason::Removed as i32,
-                    })
-                }
-                Some(state::desired_state::Value::Present(spec))
-                    if matches!(
-                        spec.declaration,
-                        Some(state::resource_spec::Declaration::LogicalSubscription(_))
-                    ) =>
-                {
-                    return target.offer(0, None, None);
-                }
-                value => panic!("unexpected unresolved source work: {value:?}"),
-            };
-            native_connection::confirmed(
-                state::resource_key::Key::Owned(target.reference),
-                target.desired.revision,
-                value,
-            )
-        })
-        .collect();
-    native_connection::observe(agent, generation, channel, records);
 }
 
 pub(super) fn finish_retirements(
@@ -308,7 +126,7 @@ pub(super) fn finish_retirements(
     let mut retired = Vec::new();
     let mut operations = Vec::new();
     for _ in expected {
-        let effect = next_effect(agent);
+        let effect = next_without_data_timer(agent);
         let Effect::Rtc(RtcEffect::RetireMedia {
             operation,
             generation: actual,
@@ -355,7 +173,7 @@ pub(super) fn finish_allocation(
         operation,
         generation: actual,
         allocations,
-    }) = next_effect(agent)
+    }) = next_without_data_timer(agent)
     else {
         panic!("media allocation")
     };
@@ -368,7 +186,7 @@ pub(super) fn finish_allocation(
                 .then_some(VideoCodecRequirement::H264),
             slot: assigned.slot.clone(),
             format: (assigned.direction == MediaDirection::ReceiveOnly)
-                .then(|| format(assigned.kind)),
+                .then(|| format(assigned.kind, assigned.direction)),
         }]
     );
     let mut resources = resources(channel(9));
@@ -400,13 +218,7 @@ pub(super) fn prepared_media(
     let mut bindings = client_sdp::Bindings::default();
     let mut capabilities = state::RtpCapabilities::default();
     for assigned in &resources.slots {
-        let format = if assigned.kind == MediaKind::Video
-            && assigned.direction == MediaDirection::SendOnly
-        {
-            state::CodecFormat::from(state::codec_format::Codec::H264(Default::default()))
-        } else {
-            format(assigned.kind)
-        };
+        let format = format(assigned.kind, assigned.direction);
         let (mut binding, capability) = rtc_preparation::binding_fixture(format);
         binding.key = rtc_preparation::bootstrap_media_key(&assigned.slot);
         binding.mid = assigned.mid.clone();
@@ -452,25 +264,24 @@ pub(super) fn scoped_desired(revision: u64) -> DesiredState {
     state
 }
 
-pub(super) fn connected() -> (Agent, Generation, ChannelId, Vec<Target>) {
-    let connected = connected_with_tracks(
-        Agent::new(config()).unwrap(),
-        scoped_desired(1),
-        "video-track",
-        "audio-track",
-    );
-    assert_eq!(connected.3.len(), 2);
-    (connected.0, connected.1, connected.2, connected.3)
+pub(super) fn connected() -> (Agent, Media) {
+    connected_with(Agent::new(config()).unwrap(), scoped_desired(1), 2)
 }
 
 pub(super) fn begin(
     mut agent: Agent,
     initial: DesiredState,
     prepare: impl FnOnce(&mut client_sdp::Bindings),
-) -> (Agent, Generation, ChannelId) {
+) -> (Agent, Control, ResourceRequest) {
     let channel = channel(9);
     let resources = resources(channel);
     let (mut bindings, capabilities) = prepared_media(&resources);
+    let applied = rtc_preparation::prepare_bootstrap_bindings(
+        bindings.clone(),
+        &resources.slots,
+        &capabilities,
+    )
+    .unwrap();
     prepare(&mut bindings);
     let offer = offer()
         .replace("m=video 9 UDP/TLS/RTP/SAVPF 102", "m=video 9 UDP/TLS/RTP/SAVPF 102 97\r\na=rtpmap:102 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=102\r\na=rtcp-fb:102 transport-cc\r\na=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=extmap:20 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01")
@@ -490,8 +301,34 @@ pub(super) fn begin(
         }))
         .unwrap();
     let (operation, _) = native_request(&mut agent, generation);
-    let mut response = create_response("p1", "unused", PARTICIPANT_URI);
+    let mut response = control::response();
     let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    let mut bootstrap: WebResourceBootstrap =
+        serde_json::from_value(body["resources"].take()).unwrap();
+    for (slot, applied) in applied {
+        let Some(state::track_binding::Transport::Rtp(parameters)) =
+            &applied.unwrap().binding.transport
+        else {
+            panic!("expected applied RTP")
+        };
+        let direction = match slot.direction() {
+            MediaDirection::SendOnly => Direction::ClientToEdge,
+            MediaDirection::ReceiveOnly => Direction::EdgeToClient,
+        };
+        let id = u32::try_from(bootstrap.profiles.len() + 1).unwrap();
+        bootstrap.profiles.push(
+            RtpProfile::from_applied_media(
+                id,
+                direction,
+                ResourceCarrier::Web,
+                ExtensionForm::Mixed,
+                parameters,
+            )
+            .unwrap(),
+        );
+    }
+    bootstrap.applied_profiles().unwrap();
+    body["resources"] = serde_json::to_value(bootstrap).unwrap();
     body["rtp_capabilities"] = serde_json::to_value(&capabilities).unwrap();
     response.body = serde_json::to_vec(&body).unwrap();
     agent
@@ -523,107 +360,74 @@ pub(super) fn begin(
     ] {
         agent.handle(event).unwrap();
     }
-    native_connection::observe(
-        &mut agent,
+    let control = Control {
         generation,
         channel,
-        vec![native_connection::grant(1)],
-    );
+    };
+    let publication = next(&mut agent, &control);
+    control.authorize(&mut agent, 1);
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
-    (agent, generation, channel)
+    (agent, control, publication)
 }
 
 pub(super) fn connected_with(
     agent: Agent,
     initial: DesiredState,
-) -> (Agent, Generation, ChannelId, Vec<Target>, Vec<Target>) {
-    connected_with_tracks(agent, initial, "video-one", "audio-one")
-}
-
-fn connected_with_tracks(
-    agent: Agent,
-    initial: DesiredState,
-    video_track: &str,
-    audio_track: &str,
-) -> (Agent, Generation, ChannelId, Vec<Target>, Vec<Target>) {
-    let (mut agent, generation, channel) = begin(agent, initial, |_| {});
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel,
-            binary: true,
-            payload: codec::encode_server(&state::ServerStateBatch {
-                records: Vec::new(),
-                initial_complete: true,
-            })
-            .unwrap(),
-        }))
-        .unwrap();
-    let mut pending = next(&mut agent, generation, channel);
-    let publication = pending.remove(
-        pending
-            .iter()
-            .position(|target| {
-                matches!(
-                    target.spec().declaration,
-                    Some(state::resource_spec::Declaration::Publication(_))
-                )
-            })
-            .unwrap(),
+    expected: usize,
+) -> (Agent, Media) {
+    let (mut agent, control, publication) = begin(agent, initial, |_| {});
+    assert_eq!(binding(&publication).mid, "lv0");
+    publish(
+        &mut agent,
+        &control,
+        &publication,
+        MediaKind::Video,
+        "camera",
+        "local-camera-source",
     );
-    let mut targets = pending;
-    let offers = targets
-        .iter()
-        .map(|target| {
-            let Some(state::resource_spec::Declaration::LogicalSubscription(subscription)) =
-                &target.spec().declaration
-            else {
-                panic!("logical receive intent");
-            };
-            let address = subscription.source.as_ref().unwrap();
-            let (publication_id, kind) = match state::TrackKind::try_from(address.kind).unwrap() {
-                state::TrackKind::Video => (video_track, MediaKind::Video),
-                state::TrackKind::Audio => (audio_track, MediaKind::Audio),
-                _ => panic!("RTP receiver"),
-            };
-            let mut source = track(
-                publication_id,
-                &address.participant_id,
-                &address.track_id,
-                kind,
-            );
-            source.room_id = address.room.clone();
-            target.offer(1, Some(source), None)
-        })
-        .collect::<Vec<_>>();
-    if !offers.is_empty() {
-        native_connection::observe(&mut agent, generation, channel, offers);
-        for (reference, report) in next_reports(&mut agent, generation, channel) {
-            assert_eq!(report.source_revision, 1);
-            let Some(state::logical_receiver_report::Outcome::Prepared(binding)) = report.outcome
-            else {
-                panic!("prepared RTP fixture");
-            };
-            targets
-                .iter_mut()
-                .find(|target| target.reference == reference)
-                .unwrap()
-                .prepared = Some(binding);
+    let mut offers = Vec::new();
+    let mut receivers = Vec::new();
+    for _ in 0..2 * expected {
+        match control.next(&mut agent) {
+            Request::SourceLookup(query) => {
+                let address = query.source.as_ref().unwrap();
+                let (kind, id) = match address.kind() {
+                    state::TrackKind::Video => (MediaKind::Video, "video-track"),
+                    state::TrackKind::Audio => (MediaKind::Audio, "audio-track"),
+                    _ => panic!("media lookup"),
+                };
+                let source = track(id, &address.participant_id, &address.track_id, kind);
+                control.lookup(
+                    &mut agent,
+                    query,
+                    state::control_source_lookup_result::Outcome::Track(source.clone()),
+                );
+                offers.push(source);
+            }
+            Request::Resource(request) => {
+                match request.intent.as_ref().unwrap().action.as_ref().unwrap() {
+                    Action::Subscription(sub) => {
+                        let index = offers
+                            .iter()
+                            .position(|source| source.publication_id == sub.publication_id)
+                            .unwrap();
+                        receivers.push((request, offers.swap_remove(index)));
+                    }
+                    _ => panic!("unexpected media action"),
+                }
+            }
+            _ => panic!("unexpected control request"),
         }
     }
-    let lookup_targets = targets.clone();
-    let participant = state::Participant {
-        participant_id: agent.snapshot().participant_id.clone().unwrap(),
-
-        room_id: agent.snapshot().room_id.clone().unwrap(),
-    };
-    native_connection::observe(
-        &mut agent,
-        generation,
-        channel,
-        vec![publication.installed_video_publication(participant, "local-camera-source")],
-    );
-    assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
-    assert!(agent.next_effect_after_turn().is_none());
-    (agent, generation, channel, targets, lookup_targets)
+    assert!(offers.is_empty());
+    assert_eq!(receivers.len(), expected);
+    assert_only_data_timers(&mut agent);
+    (
+        agent,
+        Media {
+            control,
+            publication,
+            receivers,
+        },
+    )
 }

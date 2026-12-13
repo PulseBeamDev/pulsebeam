@@ -912,7 +912,13 @@ pub(super) fn reconcile(
         let slot = MediaSlot::RemoteVideo(video.slot);
         let receive = Some(video_receive(video));
         let track = if let Some(selector) = &video.selector {
-            let spec = logical_subscription(selector, state::TrackKind::Video, receive);
+            // A lookup identifies the source. Preferences belong to the installed receiver.
+            let lookup_settings = if web {
+                Some(state::resource_settings::Receive::Video(Default::default()))
+            } else {
+                receive
+            };
+            let spec = logical_subscription(selector, state::TrackKind::Video, lookup_settings);
             let lookup = Resource::LogicalReception(slot.clone());
             if !web {
                 reconcile_logical_media(session, &mut media, &slot, &lookup, &spec)?;

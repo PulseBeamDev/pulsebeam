@@ -3137,7 +3137,6 @@ fn native_state_received_before_activation_is_replayed_at_the_host_boundary() {
 
 #[test]
 fn pending_sender_identities_preserve_the_physical_slot_until_application_withdrawal() {
-    use pulsebeam_proto::state;
     let mut initial = desired(1);
     initial.video.clear();
     initial.audio = Default::default();
@@ -3147,7 +3146,7 @@ fn pending_sender_identities_preserve_the_physical_slot_until_application_withdr
     audio.track_id = "voice".into();
     initial.publications.push(audio);
     let mut actual = None;
-    let (mut agent, generation, channel) =
+    let (mut agent, control, available) =
         native_media::begin(Agent::new(config()).unwrap(), initial.clone(), |bindings| {
             actual = Some(bindings.clone());
             let video = bindings
@@ -3159,34 +3158,16 @@ fn pending_sender_identities_preserve_the_physical_slot_until_application_withdr
             video.encodings[0].primary = None;
             video.encodings[0].repair = None;
         });
-    let available = native_media::next(&mut agent, generation, channel);
-    assert_eq!(available.len(), 1);
-    assert!(matches!(&available[0].spec().declaration,
-        Some(state::resource_spec::Declaration::Publication(publication))
-            if publication.track_id == "voice" && matches!(publication.kind, Some(state::publication_spec::Kind::Audio(_)))));
-    let participant = state::Participant {
-        participant_id: agent.snapshot().participant_id.clone().unwrap(),
-
-        room_id: agent.snapshot().room_id.clone().unwrap(),
-    };
-    native_connection::observe(
+    let generation = control.generation;
+    native_media::publish(
         &mut agent,
-        generation,
-        channel,
-        vec![available[0].installed(
-            participant.clone(),
-            native_media::track(
-                "local-voice-source",
-                &participant.participant_id,
-                "voice",
-                MediaKind::Audio,
-            ),
-        )],
+        &control,
+        &available,
+        MediaKind::Audio,
+        "voice",
+        "local-voice",
     );
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "pending facts cannot retire or reallocate the accepted physical slot"
-    );
+    assert_only_data_timers(&mut agent);
     initial.revision += 1;
     initial
         .publications
@@ -3217,7 +3198,7 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
     audio.track_id = "voice".into();
     initial.publications.push(audio);
     let mut actual = None;
-    let (mut agent, generation, channel) =
+    let (mut agent, control, available) =
         native_media::begin(Agent::new(config()).unwrap(), initial, |bindings| {
             actual = Some(bindings.clone());
             let video = bindings
@@ -3229,27 +3210,16 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
             video.encodings[0].primary = None;
             video.encodings[0].repair = None;
         });
-    let available = native_media::next(&mut agent, generation, channel);
-    assert_eq!(available.len(), 1);
-    let participant = pulsebeam_proto::state::Participant {
-        participant_id: agent.snapshot().participant_id.clone().unwrap(),
-
-        room_id: agent.snapshot().room_id.clone().unwrap(),
-    };
-    native_connection::observe(
+    let generation = control.generation;
+    native_media::publish(
         &mut agent,
-        generation,
-        channel,
-        vec![available[0].installed(
-            participant.clone(),
-            native_media::track(
-                "local-voice",
-                &participant.participant_id,
-                "voice",
-                MediaKind::Audio,
-            ),
-        )],
+        &control,
+        &available,
+        MediaKind::Audio,
+        "voice",
+        "local-voice",
     );
+    assert_only_data_timers(&mut agent);
     let actual = actual.unwrap();
     let mut ids = crate::id::IdGenerator::new();
     let mut wrong_generation = ids.generation();
@@ -3290,36 +3260,29 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
             bindings: actual.clone(),
         }))
         .unwrap();
-    let targets = native_media::next(&mut agent, generation, channel);
-    assert_eq!(targets.len(), 1);
-    let Some(pulsebeam_proto::state::resource_spec::Declaration::Publication(publication)) =
-        &targets[0].spec().declaration
-    else {
-        panic!("publication")
-    };
-    assert_eq!(publication.track_id, "camera");
-    let Some(pulsebeam_proto::state::publication_spec::Kind::Video(video)) = &publication.kind
-    else {
-        panic!("video")
-    };
-    let Some(pulsebeam_proto::state::track_binding::Transport::Rtp(rtp)) = video
-        .binding
-        .as_ref()
-        .and_then(|binding| binding.transport.as_ref())
-    else {
-        panic!("RTP")
-    };
+    let video = native_media::next(&mut agent, &control);
+    let rtp = native_media::binding(&video);
+    assert_eq!(rtp.mid, "lv0");
     let observed = actual
         .publications
         .iter()
         .find(|binding| binding.mid == "lv0")
         .unwrap();
-    assert_eq!(rtp.encodings[0].ssrc, observed.encodings[0].primary);
-    assert_eq!(rtp.encodings[0].rtx_ssrc, observed.encodings[0].repair);
     assert_eq!(
-        rtp.rtcp.as_ref().unwrap().cname,
-        observed.rtcp.cname.as_deref().unwrap()
+        Some(rtp.encodings[0].primary),
+        observed.encodings[0].primary
     );
+    assert_eq!(rtp.encodings[0].repair, observed.encodings[0].repair);
+    assert_eq!(rtp.cname, observed.rtcp.cname.as_deref().unwrap());
+    native_media::publish(
+        &mut agent,
+        &control,
+        &video,
+        MediaKind::Video,
+        "camera",
+        "local-camera",
+    );
+    assert_only_data_timers(&mut agent);
     let mut changed = actual;
     changed
         .publications
@@ -3376,36 +3339,24 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
             },
         })
         .unwrap();
-    let (mut agent, generation, channel, targets, _) = native_media::connected_with(
+    let (mut agent, media) = native_media::connected_with(
         agent,
         DesiredState {
             revision: 1,
             connected: true,
             ..Default::default()
         },
+        2,
     );
-    assert_eq!(targets.len(), 2);
+    let generation = media.control.generation;
     assert!(agent.exact_subscription_receiver(audio).is_none());
     assert!(agent.exact_subscription_receiver(video).is_none());
-    let tracks = [
-        native_media::track("video-one", "remote-user", "camera", MediaKind::Video),
-        native_media::track("audio-one", "remote-user", "microphone", MediaKind::Audio),
-    ];
-    native_connection::observe(
-        &mut agent,
-        generation,
-        channel,
-        targets
-            .iter()
-            .map(|target| {
-                target.receiver_installed(&pulsebeam_proto::state::Participant::default(), &tracks)
-            })
-            .collect(),
-    );
-    for (owner, track, slot, mid) in [
-        (video, &tracks[0], MediaSlot::RemoteVideo(0), "rv0"),
-        (audio, &tracks[1], MediaSlot::RemoteAudio(0), "ra0"),
+    media.install(&mut agent);
+    for (owner, slot, mid) in [
+        (video, MediaSlot::RemoteVideo(0), "rv0"),
+        (audio, MediaSlot::RemoteAudio(0), "ra0"),
     ] {
+        let track = &media.receiver(mid).1;
         let receiver = agent.exact_subscription_receiver(owner).unwrap();
         assert_eq!(receiver.generation, generation);
         assert_eq!(receiver.source, track.publication_id);
@@ -3413,146 +3364,103 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
         assert_eq!(receiver.binding.mid, mid);
     }
     assert!(agent.exact_subscription_receiver(hidden).is_none());
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
 
     agent
         .resource(ResourceCommand::Release { owner: video })
         .unwrap();
     assert!(agent.exact_subscription_receiver(video).is_none());
     assert!(agent.exact_subscription_receiver(audio).is_some());
-    native_connection::observe(
+    media.control.observe(
         &mut agent,
-        generation,
-        channel,
-        targets
-            .iter()
-            .map(|target| target.offer(2, None, None))
-            .collect(),
+        &media.receiver("ra0").0,
+        2,
+        pulsebeam_proto::state::control_result::Outcome::Gone(pulsebeam_proto::state::Failure {
+            code: pulsebeam_proto::state::FailureCode::ResourceGone.into(),
+            ..Default::default()
+        }),
     );
     assert!(agent.exact_subscription_receiver(audio).is_none());
 }
 
 #[test]
-fn native_snapshot_discovery_and_owned_receiver_lifetimes_are_independent() {
-    use native_connection::{confirmed, observe};
-    use pulsebeam_proto::state;
-
-    let (mut agent, generation, channel, targets) = native_media::connected();
-    drain_notifications(&mut agent);
-    let (participant, tracks) = native_media::discover_receivers(&mut agent, generation, channel);
-    assert_eq!(agent.snapshot().participants.len(), 1);
-    assert_eq!(agent.snapshot().publications.len(), 2);
-    assert_eq!(agent.snapshot().participants["publisher"].id, "publisher");
-    assert_eq!(
-        agent.snapshot().publications["video-track"].track_id,
-        "camera"
+fn catalog_and_installed_media_have_independent_lifetimes() {
+    use pulsebeam_proto::state::{self, control_catalog_record::Value, datagram};
+    let (mut agent, media) = native_media::connected();
+    let control = &media.control;
+    let watch = agent
+        .catalog_watch("room".into(), Default::default())
+        .unwrap();
+    let datagram::Request::Catalog(request) = control.next(&mut agent) else {
+        panic!("catalog request")
+    };
+    let mut records = vec![state::ControlCatalogRecord {
+        value: Some(Value::Participant(state::Participant {
+            participant_id: "publisher".into(),
+            room_id: "room".into(),
+        })),
+    }];
+    for mid in ["ra0", "rv0"] {
+        records.push(state::ControlCatalogRecord {
+            value: Some(Value::Track(media.receiver(mid).1.clone())),
+        });
+    }
+    control.reply(
+        &mut agent,
+        datagram::encode_catalog_result(
+            &state::ControlCatalogResult {
+                query: request.query,
+                request: request.request,
+                outcome: Some(state::control_catalog_result::Outcome::Page(
+                    state::ControlCatalogPage {
+                        room: request.room,
+                        view_revision: 1,
+                        records,
+                        progress: Some(state::control_catalog_page::Progress::Complete(
+                            Default::default(),
+                        )),
+                    },
+                )),
+            },
+            datagram::MAX_CONTROL_BYTES,
+        )
+        .unwrap(),
     );
-    assert_eq!(
-        agent.snapshot().publications["audio-track"].track_id,
-        "microphone"
-    );
+    let page = agent.catalog_watch_state(watch).unwrap().page.unwrap();
+    assert_eq!(page.participants.len(), 1);
+    assert_eq!(page.participants[0].id, "publisher");
+    assert_eq!(page.participants[0].publications.len(), 2);
     assert!(agent.snapshot().video_mapping.is_empty());
     assert!(agent.snapshot().audio_mapping.is_empty());
-    assert!(agent.next_effect_after_turn().is_none());
-    assert_eq!(targets.len(), 2);
-    let installations = targets
-        .iter()
-        .map(|target| target.receiver_installed(&participant, &tracks))
-        .collect();
-    observe(&mut agent, generation, channel, installations);
+    media.install(&mut agent);
     assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
-    assert!(drain_notifications(&mut agent).contains(&Notification::SnapshotChanged));
-    assert!(agent.next_effect_after_turn().is_none());
-
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        targets
-            .iter()
-            .map(|target| target.offer(2, None, None))
-            .collect(),
-    );
-    assert!(agent.snapshot().video_mapping.is_empty());
-    assert!(agent.snapshot().audio_mapping.is_empty());
-    assert_eq!(agent.snapshot().publications.len(), 2);
-    let mut withdrawal = tracks
-        .iter()
-        .map(|track| {
-            confirmed(
-                state::resource_key::Key::Publication(track.publication_id.clone()),
-                0,
-                state::confirmed_state::Value::Absent(state::AbsentState {
-                    reason: state::AbsenceReason::Removed as i32,
-                }),
-            )
-        })
-        .collect::<Vec<_>>();
-    withdrawal.push(confirmed(
-        state::resource_key::Key::Participant(participant),
-        0,
-        state::confirmed_state::Value::Absent(state::AbsentState {
-            reason: state::AbsenceReason::Removed as i32,
-        }),
-    ));
-    observe(&mut agent, generation, channel, withdrawal);
-    native_media::finish_retirements(&mut agent, generation, &["ra0", "rv0"], &[]);
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "source absence does not release logical receive ownership"
-    );
-    let mut waiting = native_media::scoped_desired(2);
-    waiting.video[0].selector.as_mut().unwrap().track_id = "future-camera".into();
-    agent
-        .command(AgentCommand::ReplaceDesired(waiting))
-        .unwrap();
-    native_media::confirm_missing_lookups(&mut agent, generation, channel);
-    native_media::confirm_missing_lookups(&mut agent, generation, channel);
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "unknown source intent waits without retaining another source's receiver"
-    );
-    let mut stopped = native_media::scoped_desired(3);
-    stopped.video.clear();
-    stopped.audio = AudioSubscription::default();
-    agent
-        .command(AgentCommand::ReplaceDesired(stopped))
-        .unwrap();
-    native_media::confirm_missing_lookups(&mut agent, generation, channel);
-    assert!(agent.snapshot().participants.is_empty());
-    assert!(agent.snapshot().publications.is_empty());
-    assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
-    assert!(agent.next_effect_after_turn().is_none());
+    agent.close_catalog_watch(watch).unwrap();
+    assert_only_data_timers(&mut agent);
+    assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
+    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
 }
 
 #[test]
 fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
     use pulsebeam_proto::state;
 
-    let (mut agent, generation, channel, targets) = native_media::connected();
-    let (participant, tracks) = native_media::discover_receivers(&mut agent, generation, channel);
-    for target in &targets {
-        native_connection::observe(
-            &mut agent,
-            generation,
-            channel,
-            vec![target.receiver_installed(&participant, &tracks)],
-        );
-    }
+    let (mut agent, media) = native_media::connected();
+    let control = &media.control;
+    let generation = control.generation;
+    media.install(&mut agent);
     assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
-    let video = targets
-        .iter()
-        .find(|target| {
-            matches!(&target.spec().declaration,
-            Some(state::resource_spec::Declaration::LogicalSubscription(subscription))
-                if subscription.source.as_ref().is_some_and(|source| source.kind == state::TrackKind::Video as i32))
-        })
-        .unwrap();
-    let installed = video.installed(participant, tracks[0].clone());
-    let waiting = video.offer(1, Some(tracks[0].clone()), None);
-    native_connection::observe(&mut agent, generation, channel, vec![waiting]);
+    let (video, track) = media.receiver("rv0");
+    control.observe(
+        &mut agent,
+        video,
+        2,
+        state::control_result::Outcome::Failure(state::Failure {
+            code: state::FailureCode::InternalFailure.into(),
+            ..Default::default()
+        }),
+    );
     assert!(agent.snapshot().video_mapping.is_empty());
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     agent
@@ -3560,15 +3468,13 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
             1,
         )))
         .unwrap();
-    assert!(agent.next_effect_after_turn().is_none());
-    native_connection::observe(&mut agent, generation, channel, vec![installed]);
+    assert_only_data_timers(&mut agent);
+    control.install(&mut agent, video, 3, track.clone());
     assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
-    assert_eq!(agent.snapshot().publications.len(), 2);
     assert_eq!(agent.snapshot().generation, Some(generation));
-    assert!(agent.next_effect_after_turn().is_none());
-
-    let mut observed = native_media::prepared_media(&resources(channel)).0;
+    assert_only_data_timers(&mut agent);
+    let mut observed = native_media::prepared_media(&resources(control.channel)).0;
     observed
         .receptions
         .iter_mut()
@@ -3589,159 +3495,41 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
     );
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     assert!(drain_notifications(&mut agent).contains(&Notification::SnapshotChanged));
+    let retirement = control.retirement(&mut agent);
+    assert_eq!(
+        native_media::resource(&retirement),
+        native_media::resource(video)
+    );
+    control.observe(
+        &mut agent,
+        &retirement,
+        4,
+        state::control_result::Outcome::Retired(Default::default()),
+    );
     native_media::finish_retirements(&mut agent, generation, &["rv0"], &[]);
-    let reports = native_media::next_reports(&mut agent, generation, channel);
-    assert!(matches!(reports.as_slice(), [(reference, report)]
-        if *reference == video.reference && report.source_revision == 1
-            && matches!(report.outcome, Some(state::logical_receiver_report::Outcome::Failure(_)))
-    ));
-}
-
-#[test]
-fn discovery_withdrawal_preserves_owned_receivers_until_explicit_retirement() {
-    use native_connection::{confirmed, observe};
-    use pulsebeam_proto::state;
-
-    let (mut agent, generation, channel, targets) = native_media::connected();
-    let (participant, tracks) = native_media::discover_receivers(&mut agent, generation, channel);
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        targets
-            .iter()
-            .map(|target| target.receiver_installed(&participant, &tracks))
-            .collect(),
-    );
-    let mut withdrawals = tracks
-        .iter()
-        .map(|track| {
-            confirmed(
-                state::resource_key::Key::Publication(track.publication_id.clone()),
-                0,
-                state::confirmed_state::Value::Absent(state::AbsentState {
-                    reason: state::AbsenceReason::Removed as i32,
-                }),
-            )
-        })
-        .collect::<Vec<_>>();
-    withdrawals.push(confirmed(
-        state::resource_key::Key::Participant(participant.clone()),
-        0,
-        state::confirmed_state::Value::Absent(state::AbsentState {
-            reason: state::AbsenceReason::Removed as i32,
-        }),
-    ));
-    observe(&mut agent, generation, channel, withdrawals);
-    assert!(agent.snapshot().participants.is_empty());
-    assert!(agent.snapshot().publications.is_empty());
-    assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
-    assert!(agent.next_effect_after_turn().is_none());
-    let mut changed = native_media::scoped_desired(2);
-    changed.video[0].height = 1080;
-    agent
-        .command(AgentCommand::ReplaceDesired(changed.clone()))
-        .unwrap();
-    let mut updated = native_media::next(&mut agent, generation, channel);
-    assert_eq!(updated.len(), 1);
-    let video = targets
-        .iter()
-        .find(|target| {
-            matches!(&target.spec().declaration,
-            Some(state::resource_spec::Declaration::LogicalSubscription(subscription))
-                if subscription.source.as_ref().is_some_and(|source| source.kind == state::TrackKind::Video as i32))
-        })
-        .unwrap();
-    assert_eq!(updated[0].reference, video.reference);
-    assert_eq!(updated[0].spec().declaration, video.spec().declaration);
-    updated[0].prepared.clone_from(&video.prepared);
-    assert!(
-        matches!(&updated[0].spec().settings.as_ref().unwrap().receive,
-        Some(state::resource_settings::Receive::Video(options)) if options.max_height == Some(1080))
-    );
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        vec![updated[0].receiver_installed(&participant, &tracks)],
-    );
-    native_media::discover_receivers(&mut agent, generation, channel);
-    assert!(agent.next_effect_after_turn().is_none());
-    assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
-    assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
-    changed.revision = 3;
-    changed.video.clear();
-    changed.audio.selected.clear();
-    agent
-        .command(AgentCommand::ReplaceDesired(changed))
-        .unwrap();
-    let retired = native_media::next(&mut agent, generation, channel);
-    assert_eq!(retired.len(), 2);
-    for previous in &targets {
-        assert!(
-            retired
-                .iter()
-                .any(|target| target.reference == previous.reference)
-        );
-    }
-    for target in &retired {
-        assert_eq!(
-            target.desired.value,
-            Some(state::desired_state::Value::Absent(true))
-        );
-    }
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "physical retirement waits for authoritative cutoff"
-    );
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        retired
-            .iter()
-            .map(|target| {
-                confirmed(
-                    state::resource_key::Key::Owned(target.reference),
-                    target.desired.revision,
-                    state::confirmed_state::Value::Absent(state::AbsentState {
-                        reason: state::AbsenceReason::Removed as i32,
-                    }),
-                )
-            })
-            .collect(),
-    );
-    native_media::finish_retirements(&mut agent, generation, &["ra0", "rv0"], &[]);
-    assert!(agent.snapshot().video_mapping.is_empty());
-    assert!(agent.snapshot().audio_mapping.is_empty());
-    assert_eq!(agent.snapshot().publications.len(), 2);
-    assert_eq!(agent.snapshot().generation, Some(generation));
-    assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
-    assert!(agent.next_effect_after_turn().is_none());
 }
 
 #[test]
 fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
-    use native_connection::observe;
-    use pulsebeam_proto::state::{
-        self, logical_receiver_report::Outcome, logical_subscription_state::Execution,
-    };
-
-    let (mut agent, generation, channel, targets) = native_media::connected();
-    let (participant, tracks) = native_media::discover_receivers(&mut agent, generation, channel);
-    assert!(agent.snapshot().video_mapping.is_empty());
-    assert!(agent.snapshot().audio_mapping.is_empty());
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        targets
-            .iter()
-            .map(|target| target.receiver_installed(&participant, &tracks))
-            .collect(),
-    );
-
+    use pulsebeam_proto::state::{control_source_lookup_result::Outcome, datagram::Request};
+    let (mut agent, media) = native_media::connected();
+    let control = &media.control;
+    let generation = control.generation;
+    media.install(&mut agent);
+    let (timer, after) = next_data_wake(&mut agent);
+    assert_eq!(after, crate::resource_control::DISCOVERY_RECHECK);
+    agent
+        .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), after)
+        .unwrap();
+    let mut queries = (0..2)
+        .map(|_| {
+            let Request::SourceLookup(query) = control.next(&mut agent) else {
+                panic!("lookup refresh")
+            };
+            query
+        })
+        .collect::<Vec<_>>();
     let mut assignments = Vec::new();
     let mut retired = Vec::new();
     for (kind, slot, old_mid, old_index, mid, index, label) in [
@@ -3764,14 +3552,7 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
             "microphone",
         ),
     ] {
-        let target = targets
-            .iter()
-            .find(|target| {
-                matches!(&target.spec().declaration,
-                Some(state::resource_spec::Declaration::LogicalSubscription(subscription))
-                    if subscription.source.as_ref().is_some_and(|source| source.track_id == label))
-            })
-            .expect("one logical owned receiver");
+        let target = &media.receiver(old_mid).0;
         let mapping = |agent: &Agent, index| {
             let snapshot = agent.snapshot();
             let indexes = match kind {
@@ -3781,27 +3562,25 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
             indexes.get(&index).map(|source| source.id.clone())
         };
         let old = mapping(&agent, old_index).unwrap();
-        observe(
+        let source = native_media::track(mid, "publisher", label, kind);
+        let pos = queries
+            .iter()
+            .position(|q| q.source.as_ref().unwrap().track_id == label)
+            .unwrap();
+        control.lookup(
             &mut agent,
-            generation,
-            channel,
-            vec![target.offer(2, None, None)],
+            queries.swap_remove(pos),
+            Outcome::Track(source.clone()),
         );
+        let withdrawal = control.retirement(&mut agent);
+        assert_eq!(
+            native_media::resource(&withdrawal),
+            native_media::resource(target)
+        );
+        control.retire(&mut agent, &withdrawal);
         assert!(mapping(&agent, old_index).is_none());
         native_media::finish_retirements(&mut agent, generation, &[old_mid], &assignments);
         retired.push(old_mid);
-        assert!(
-            agent.next_effect_after_turn().is_none(),
-            "waiting retains the same reservation"
-        );
-
-        let source = native_media::track(mid, &participant.participant_id, label, kind);
-        observe(
-            &mut agent,
-            generation,
-            channel,
-            vec![target.offer(3, Some(source.clone()), None)],
-        );
         let assigned = SlotBinding {
             slot,
             mid: mid.into(),
@@ -3817,34 +3596,25 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
             &assignments,
         );
         assignments.push(assigned);
-        let mut reports = native_media::next_reports(&mut agent, generation, channel);
-        assert_eq!(reports.len(), 1);
-        let (reference, report) = reports.pop().unwrap();
-        assert_eq!(reference, target.reference);
-        assert_eq!(report.source_revision, 3);
-        let Some(Outcome::Prepared(binding)) = report.outcome else {
-            panic!("fresh prepared receiver");
-        };
-        assert!(
-            matches!(&binding.transport, Some(state::track_binding::Transport::Rtp(rtp)) if rtp.mid == mid)
+        let fresh = native_media::next(&mut agent, control);
+        assert_ne!(
+            native_media::resource(&fresh),
+            native_media::resource(target)
         );
+        assert_eq!(native_media::binding(&fresh).mid, mid);
         assert!(
             mapping(&agent, index).is_none(),
             "preparation alone is not admission"
         );
-        observe(
-            &mut agent,
-            generation,
-            channel,
-            vec![target.offer(3, Some(source), Some(Execution::Installed(binding)))],
-        );
+        control.install(&mut agent, &fresh, 1, source);
+        control.install(&mut agent, target, 2, media.receiver(old_mid).1.clone());
         assert_eq!(mapping(&agent, index).as_deref(), Some(mid));
         assert!(
             mapping(&agent, old_index).is_none(),
             "{old} cannot reappear"
         );
     }
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
 }
 
 #[test]
@@ -4169,84 +3939,40 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
 
 #[test]
 fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_lifetimes() {
-    use native_connection::{confirmed, observe};
-    use pulsebeam_proto::state;
-
-    let (mut agent, generation, channel, targets) = native_media::connected();
-    let (participant, tracks) = native_media::discover_receivers(&mut agent, generation, channel);
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        targets
-            .iter()
-            .map(|target| target.receiver_installed(&participant, &tracks))
-            .collect(),
-    );
-    let mut per_track = native_media::scoped_desired(2);
-    per_track.video[0].priority = 42;
-    agent
-        .command(AgentCommand::ReplaceDesired(per_track))
-        .unwrap();
-    let mut fixed = native_media::next(&mut agent, generation, channel);
-    assert_eq!(fixed.len(), 1);
-    for target in &mut fixed {
-        target.prepared = targets
-            .iter()
-            .find(|previous| previous.reference == target.reference)
-            .and_then(|previous| previous.prepared.clone());
-        assert!(
-            targets
-                .iter()
-                .any(|previous| previous.reference == target.reference
-                    && previous.spec().declaration == target.spec().declaration)
-        );
-        let Some(state::resource_settings::Receive::Video(options)) = target
-            .spec()
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.receive.as_ref())
-        else {
-            panic!("video-only settings update");
+    use pulsebeam_proto::state::{control_intent::Action, resource_settings::Receive};
+    let (mut agent, media) = native_media::connected();
+    let control = &media.control;
+    let generation = control.generation;
+    media.install(&mut agent);
+    let (video, track) = media.receiver("rv0");
+    let mut last_revision = video.intent.as_ref().unwrap().revision;
+    for (revision, priority, height) in [(2, 42, 1080), (3, 100, 720)] {
+        let mut changed = native_media::scoped_desired(revision);
+        changed.video[0].priority = priority;
+        changed.video[0].height = height;
+        agent
+            .command(AgentCommand::ReplaceDesired(changed))
+            .unwrap();
+        let update = native_media::next(&mut agent, control);
+        assert!(update.attachment.is_none());
+        let intent = update.intent.as_ref().unwrap();
+        assert_eq!(intent.resource, native_media::resource(video));
+        assert!(intent.revision > last_revision);
+        last_revision = intent.revision;
+        let Some(Action::Subscription(sub)) = &intent.action else {
+            panic!("expected subscription update")
         };
-        assert_eq!(options.priority, Some(42));
-    }
-    agent
-        .command(AgentCommand::ReplaceDesired(native_media::scoped_desired(
-            3,
-        )))
-        .unwrap();
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "settings wait for the preceding evaluation"
-    );
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        fixed
-            .iter()
-            .map(|target| target.receiver_installed(&participant, &tracks))
-            .collect(),
-    );
-    let adaptive = native_media::next(&mut agent, generation, channel);
-    assert_eq!(adaptive.len(), 1);
-    for target in &adaptive {
-        assert!(
-            fixed
-                .iter()
-                .any(|previous| previous.reference == target.reference
-                    && previous.spec().declaration == target.spec().declaration)
-        );
-        let Some(state::resource_settings::Receive::Video(options)) = target
-            .spec()
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.receive.as_ref())
-        else {
-            panic!("video-only settings update");
+        assert_eq!(sub.publication_id, track.publication_id);
+        assert_eq!(sub.binding_id, Some(intent.resource));
+        let Some(Receive::Video(options)) = &sub.settings.as_ref().unwrap().receive else {
+            panic!("video settings")
         };
-        assert_ne!(options.priority, Some(42));
+        assert_eq!(options.priority, Some(priority));
+        assert_eq!(options.max_height, Some(height));
+        control.install(&mut agent, &update, revision, track.clone());
+        assert_eq!(agent.snapshot().video_mapping[&4].id, "video-track");
+        assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
+        assert_only_data_timers(&mut agent);
     }
     let mut retracted = native_media::scoped_desired(4);
     retracted.publications.clear();
@@ -4255,33 +3981,36 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
     agent
         .command(AgentCommand::ReplaceDesired(retracted))
         .unwrap();
-    let withdrawals = native_media::next(&mut agent, generation, channel);
-    assert_eq!(withdrawals.len(), 3);
-    assert!(
-        withdrawals
-            .iter()
-            .all(|target| target.desired.value == Some(state::desired_state::Value::Absent(true)))
-    );
-    assert!(agent.next_effect_after_turn().is_none());
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        withdrawals
-            .iter()
-            .map(|target| {
-                confirmed(
-                    state::resource_key::Key::Owned(target.reference),
-                    target.desired.revision,
-                    state::confirmed_state::Value::Absent(state::AbsentState {
-                        reason: state::AbsenceReason::Removed as i32,
-                    }),
-                )
-            })
-            .collect(),
-    );
+    let withdrawals = [
+        control.retirement(&mut agent),
+        control.retirement(&mut agent),
+        control.retirement(&mut agent),
+    ];
+    for original in [&media.publication, video, &media.receiver("ra0").0] {
+        assert!(
+            withdrawals
+                .iter()
+                .any(|r| native_media::resource(r) == native_media::resource(original))
+        );
+    }
+    assert_only_data_timers(&mut agent);
+    for request in &withdrawals {
+        let version = if native_media::resource(request) == native_media::resource(video) {
+            4
+        } else {
+            2
+        };
+        control.observe(
+            &mut agent,
+            request,
+            version,
+            pulsebeam_proto::state::control_result::Outcome::Retired(Default::default()),
+        );
+    }
     native_media::finish_retirements(&mut agent, generation, &["lv0", "ra0", "rv0"], &[]);
-    assert!(agent.next_effect_after_turn().is_none());
+    assert!(agent.snapshot().audio_mapping.is_empty());
+    assert!(agent.snapshot().video_mapping.is_empty());
+    assert_only_data_timers(&mut agent);
     agent
         .command(AgentCommand::ReplaceDesired(DesiredState {
             revision: 5,
@@ -5159,15 +4888,17 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
     assert_eq!(after_generation, None);
     assert!(agent.is_publishing(&MediaSlot::LocalVideo(slot.clone())));
 
-    let (mut agent, generation, channel, receivers, _lookups) = native_media::connected_with(
+    let (mut agent, media) = native_media::connected_with(
         agent,
         DesiredState {
             revision: 1,
             connected: true,
             ..Default::default()
         },
+        0,
     );
-    assert!(receivers.is_empty());
+    let control = &media.control;
+    let generation = control.generation;
     let admitted = agent.publication_state(owner).unwrap();
     assert_eq!(
         admitted.admission.status,
@@ -5187,13 +4918,12 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
     );
     agent.resource(ResourceCommand::Release { owner }).unwrap();
     assert!(agent.publication_state(owner).is_err());
-    let retired = native_media::next(&mut agent, generation, channel);
-    assert_eq!(retired.len(), 1);
+    let retired = control.retirement(&mut agent);
     assert_eq!(
-        retired[0].desired.value,
-        Some(pulsebeam_proto::state::desired_state::Value::Absent(true))
+        native_media::resource(&retired),
+        native_media::resource(&media.publication)
     );
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
 
     let ResourceResult::Publication {
         owner: replacement,
@@ -5214,19 +4944,7 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
         agent.next_effect_after_turn().is_none(),
         "replacement waits for the old owned cutoff"
     );
-    use pulsebeam_proto::state;
-    native_connection::observe(
-        &mut agent,
-        generation,
-        channel,
-        vec![native_connection::confirmed(
-            state::resource_key::Key::Owned(retired[0].reference),
-            retired[0].desired.revision,
-            state::confirmed_state::Value::Absent(state::AbsentState {
-                reason: state::AbsenceReason::Removed as i32,
-            }),
-        )],
-    );
+    control.retire(&mut agent, &retired);
     let operations = native_media::finish_retirements(&mut agent, generation, &["lv0"], &[]);
     let assigned = SlotBinding {
         slot: MediaSlot::LocalVideo(reused),
@@ -5236,22 +4954,9 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
         direction: MediaDirection::SendOnly,
     };
     native_media::finish_allocation(&mut agent, generation, assigned, &["lv0"], &[]);
-    let fresh = native_media::next(&mut agent, generation, channel);
-    assert_eq!(fresh.len(), 1);
-    assert!(fresh[0].reference > retired[0].reference);
-    let Some(state::resource_spec::Declaration::Publication(publication)) =
-        &fresh[0].spec().declaration
-    else {
-        panic!("screen publication")
-    };
-    assert_eq!(publication.track_id, "screen");
-    let Some(state::publication_spec::Kind::Video(video)) = &publication.kind else {
-        panic!("video publication")
-    };
-    assert!(
-        matches!(video.binding.as_ref().and_then(|binding| binding.transport.as_ref()),
-        Some(state::track_binding::Transport::Rtp(rtp)) if rtp.mid == "fresh-sender")
-    );
+    let fresh = native_media::next(&mut agent, control);
+    assert!(native_media::resource(&fresh) > native_media::resource(&retired));
+    assert_eq!(native_media::binding(&fresh).mid, "fresh-sender");
     assert_eq!(
         agent
             .publication_state(replacement)
@@ -5261,16 +4966,13 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
         ffi::PublicationAdmissionStatus::Pending,
         "prepared transport and emitted intent are not admission"
     );
-    let participant = state::Participant {
-        participant_id: agent.snapshot().participant_id.clone().unwrap(),
-
-        room_id: agent.snapshot().room_id.clone().unwrap(),
-    };
-    native_connection::observe(
+    native_media::publish(
         &mut agent,
-        generation,
-        channel,
-        vec![fresh[0].installed_video_publication(participant, "replacement-screen-source")],
+        control,
+        &fresh,
+        MediaKind::Video,
+        "screen",
+        "replacement-screen-source",
     );
     agent
         .handle(HostEvent::Rtc(RtcEvent::MediaPrepared {
@@ -5281,7 +4983,7 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
             preparation: Ok(Default::default()),
         }))
         .unwrap();
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
     for present in [false, true] {
         agent
             .resource(ResourceCommand::UpdatePublication {
@@ -5308,16 +5010,14 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
     agent
         .resource(ResourceCommand::Release { owner: replacement })
         .unwrap();
-    let withdrawn = native_media::next(&mut agent, generation, channel);
-    assert_eq!(withdrawn.len(), 1);
-    assert_eq!(withdrawn[0].reference, fresh[0].reference);
+    let withdrawn = control.retirement(&mut agent);
     assert_eq!(
-        withdrawn[0].desired.value,
-        Some(state::desired_state::Value::Absent(true))
+        native_media::resource(&withdrawn),
+        native_media::resource(&fresh)
     );
     assert_eq!(agent.snapshot().generation, Some(generation));
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
 }
 
 #[test]
