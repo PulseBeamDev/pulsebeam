@@ -109,8 +109,7 @@ fn register_viewer_at(
         Some(viewer_room),
         Some(crate::control::rtp::capabilities()),
         controller,
-    )
-    .unwrap();
+    );
     native
         .model
         .authorization(i64::MAX, 1, lease.permissions().clone())

@@ -13,8 +13,6 @@ use super::{ExecutionDisposition, ResourceExecution, ResourcePermissions};
 enum Key {
     Session,
     Owned(u64),
-    Participant((String, String)),
-    Publication(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -143,12 +141,9 @@ struct Row {
     owned: Option<Owned>,
     ordinal: u64,
     version: u64,
-    discovered_tracks: usize,
-    self_context: bool,
 }
 
 mod datagram;
-mod discovery;
 mod incident;
 pub(in crate::control) mod page;
 mod revocation;
@@ -199,7 +194,6 @@ pub(crate) struct NativeSession {
     grant_revision: u64,
     permissions: ResourcePermissions,
     permission_sweep: Option<PermissionSweep>,
-    discovery_reconciling: bool,
     closed: bool,
     retained_bytes: usize,
 }
@@ -227,10 +221,7 @@ impl NativeSession {
         if self.rows.get(&key).is_some_and(|row| row.value == value) {
             return Ok(());
         }
-        if matches!(
-            &key,
-            Key::Publication(_) | Key::Participant(_) | Key::Session
-        ) {
+        if matches!(key, Key::Session) {
             self.source_wait_changed();
         }
         let previous = self
@@ -240,7 +231,7 @@ impl NativeSession {
         let overhead = if self.rows.contains_key(&key) {
             0
         } else {
-            key_cost(&key)
+            ROW_BYTES
         };
         self.charge(previous, confirmed_bytes(&value).saturating_add(overhead))?;
         let version = self.next_version()?;
@@ -261,8 +252,6 @@ impl NativeSession {
                 owned: None,
                 ordinal: self.ordinal,
                 version,
-                discovered_tracks: 0,
-                self_context: false,
             },
         );
         Ok(())
@@ -423,11 +412,6 @@ impl NativeSession {
         }
         let changed = self.permissions != permissions;
         if changed {
-            self.discovery_reconciling = self.grant_revision != 0
-                || matches!(
-                    permissions,
-                    ResourcePermissions::Grants { .. } | ResourcePermissions::Denied
-                );
             self.permissions = permissions;
             self.permissions_changed();
             self.reset_selector_scans()?;
@@ -897,7 +881,7 @@ impl NativeSession {
         work: &Preparation,
         unix_now: u64,
         capabilities: Option<&wire::RtpCapabilities>,
-        source: impl FnOnce(PublicationKey) -> Option<super::ResolvedSource<'a>>,
+        source: impl FnOnce(PublicationKey) -> Option<&'a Track>,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
         self.prepare_execution_in_room(
             work,
@@ -913,7 +897,7 @@ impl NativeSession {
         work: &Preparation,
         unix_now: u64,
         rtp: Option<crate::control::rtp::Admission<'_>>,
-        source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
+        source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
         branches: &DataBranchIds,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
         match self.compile_execution_in_room(work, rtp, source, branches) {
@@ -958,7 +942,7 @@ impl NativeSession {
         &mut self,
         work: &Preparation,
         capabilities: Option<&wire::RtpCapabilities>,
-        source: impl FnOnce(PublicationKey) -> Option<super::ResolvedSource<'a>>,
+        source: impl FnOnce(PublicationKey) -> Option<&'a Track>,
     ) -> Result<ExecutionCommand, wire::Failure> {
         self.compile_execution_in_room(
             work,
@@ -972,7 +956,7 @@ impl NativeSession {
         &mut self,
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
-        source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
+        source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
         branches: &DataBranchIds,
     ) -> Result<ExecutionCommand, wire::Failure> {
         use crate::control::native::PreparedResource;
@@ -1038,7 +1022,7 @@ impl NativeSession {
         &mut self,
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
-        source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
+        source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
         branches: &DataBranchIds,
     ) -> Result<crate::control::native::ReceiverPreparation, wire::Failure> {
         use crate::control::native::{ReceiveTransport, Receiver, ReceiverPreparation};
@@ -1068,17 +1052,17 @@ impl NativeSession {
         let source = source(&target.source_room, target.source);
         if source
             .as_ref()
-            .is_some_and(|source| source.track.id() != target.source)
+            .is_some_and(|source| source.id() != target.source)
         {
             return Err(failure(wire::FailureCode::Incompatible));
         }
-        let Some(source) = source.filter(super::ResolvedSource::is_available) else {
+        let Some((source, track)) =
+            source.and_then(|source| track_descriptor(source).map(|track| (source, track)))
+        else {
             self.reserve_execution(work.reference, 4096)
                 .map_err(|_| failure(wire::FailureCode::CapacityExceeded))?;
             return Ok(ReceiverPreparation::Waiting(target.source));
         };
-        let track = track_descriptor(source.track)
-            .ok_or_else(|| failure(wire::FailureCode::Incompatible))?;
         let participant = wire::Participant {
             participant_id: track.participant_id.clone(),
             room_id: track.room_id.clone(),
@@ -1099,7 +1083,7 @@ impl NativeSession {
                     if matches!(subscription.binding.as_ref().and_then(|binding| binding.transport.as_ref()),
                         Some(wire::track_binding::Transport::SctpDataV1(_)))
             );
-        let web_offer = if web_bytes && let Some(incarnation) = source.track.fabric_data_source() {
+        let web_offer = if web_bytes && let Some(incarnation) = source.fabric_data_source() {
             Some(wire::DataV1ReceiverOffer {
                 source: incarnation.get(),
                 branch: branches
@@ -1111,14 +1095,14 @@ impl NativeSession {
             None
         };
         let (transport, policy) =
-            crate::control::native::receiver(spec, source.track, &track, rtp, web_offer.as_ref())
+            crate::control::native::receiver(spec, source, &track, rtp, web_offer.as_ref())
                 .map_err(|code| wire::Failure {
-                diagnostic: "native receiver transport preparation failed".to_owned(),
-                ..failure(code)
-            })?;
+                    diagnostic: "native receiver transport preparation failed".to_owned(),
+                    ..failure(code)
+                })?;
         let plan = Receiver {
-            source_room: source.track.meta().room,
-            source: source.track.clone(),
+            source_room: source.meta().room,
+            source: source.clone(),
             source_id: track.publication_id.clone(),
             transport,
             policy,
@@ -1598,17 +1582,15 @@ impl NativeSession {
 
     fn collect(&mut self, key: &Key) -> Result<(), OutputError> {
         let remove = self.rows.get(key).is_some_and(|row| {
-            row.discovered_tracks == 0
-                && matches!(
-                    row.value.value,
-                    Some(wire::confirmed_state::Value::Absent(_))
-                )
-                && row.owned.as_ref().is_none_or(|owned| {
-                    owned.retired
-                        && !owned.cutoff_pending
-                        && owned.active.is_none()
-                        && owned.execution_bytes == 0
-                })
+            matches!(
+                row.value.value,
+                Some(wire::confirmed_state::Value::Absent(_))
+            ) && row.owned.as_ref().is_none_or(|owned| {
+                owned.retired
+                    && !owned.cutoff_pending
+                    && owned.active.is_none()
+                    && owned.execution_bytes == 0
+            })
         });
         if remove && let Key::Owned(reference) = key {
             self.sync_resource_cutoff(*reference)?;
@@ -1627,7 +1609,7 @@ impl NativeSession {
                             .map_or(0, |source| source.bytes()),
                     )
             });
-            let bytes = key_cost(key)
+            let bytes = ROW_BYTES
                 .saturating_add(confirmed_bytes(&row.value))
                 .saturating_add(owned_bytes);
             self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
@@ -1636,26 +1618,8 @@ impl NativeSession {
     }
 }
 
-fn key_cost(key: &Key) -> usize {
-    let text = match key {
-        Key::Participant((room, participant)) => room.len().saturating_add(participant.len()),
-        Key::Publication(id) => id.len(),
-        _ => 0,
-    };
-    // Track observations fund the indexed native source runtime and its bounded work queue.
-    let source = if matches!(key, Key::Publication(_)) {
-        4096
-    } else {
-        0
-    };
-    std::mem::size_of::<Row>()
-        .saturating_add(
-            std::mem::size_of::<Key>()
-                .saturating_add(text)
-                .saturating_mul(4),
-        )
-        .saturating_add(source)
-}
+const ROW_BYTES: usize =
+    std::mem::size_of::<Row>() + 2 * std::mem::size_of::<Key>() + std::mem::size_of::<u64>();
 
 fn confirmed(value: wire::confirmed_state::Value) -> wire::ConfirmedState {
     wire::ConfirmedState {

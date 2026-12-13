@@ -1,3 +1,4 @@
+use crate::track::Track;
 use std::{
     collections::VecDeque,
     num::{NonZeroU64, NonZeroUsize},
@@ -9,7 +10,7 @@ use pulsebeam_proto::{
 };
 
 use super::handoff::{ControllerHandoff, Fact};
-use super::{ExecutionCommand, InputError, NativeSession, OutputError, ResolvedSource};
+use super::{ExecutionCommand, InputError, NativeSession, OutputError};
 use crate::{
     control::{
         lifecycle::SelectorPage,
@@ -51,18 +52,11 @@ impl StateProtocolHandler {
         room: Option<RoomId>,
         capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
         handoff: ControllerHandoff,
-    ) -> Result<Self, OutputError> {
-        let mut model = NativeSession::default();
-        if let Some(room) = room {
-            model.observe_self(pulsebeam_proto::state::Participant {
-                participant_id: participant.as_str().to_owned(),
-                room_id: room.as_str().to_owned(),
-            })?;
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             participant,
             room,
-            model,
+            model: NativeSession::default(),
             handoff,
             successor_refresh: None,
             terminal_datagram_queued: false,
@@ -71,7 +65,7 @@ impl StateProtocolHandler {
             datagram_resources: None,
             catalog_request: None,
             commands: VecDeque::new(),
-        })
+        }
     }
 
     pub(in crate::control) fn attach_rtp_compiler(
@@ -127,9 +121,7 @@ impl StateProtocolHandler {
         &mut self,
         bytes: &[u8],
         unix_now: u64,
-        lookup_source: impl FnOnce(
-            &wire::LogicalSourceAddress,
-        ) -> std::task::Poll<Option<ResolvedSource<'a>>>,
+        lookup_source: impl FnOnce(&wire::LogicalSourceAddress) -> std::task::Poll<Option<&'a Track>>,
     ) -> Result<bool, InputError> {
         use datagram::Request;
         let budget = datagram::MAX_CONTROL_BYTES;
@@ -424,11 +416,10 @@ impl StateProtocolHandler {
         &mut self,
         unix_now: u64,
         branches: &super::DataBranchIds,
-        source: impl Fn(PublicationKey) -> Option<ResolvedSource<'a>>,
-        source_in_room: impl Fn(&str, PublicationKey) -> Option<ResolvedSource<'a>>,
+        source_in_room: impl Fn(&str, PublicationKey) -> Option<&'a Track>,
         lookup_source: impl FnOnce(
             &pulsebeam_proto::state::LogicalSourceAddress,
-        ) -> std::task::Poll<Option<ResolvedSource<'a>>>,
+        ) -> std::task::Poll<Option<&'a Track>>,
         scan_selector: impl FnOnce(
             u64,
             &ResourcePermissions,
@@ -475,10 +466,10 @@ impl StateProtocolHandler {
                 }
             }
         }
-        for command in self.model.service_revocations(
-            PREPARATION_BUDGET.saturating_sub(self.commands.len()),
-            &source,
-        )? {
+        for command in self
+            .model
+            .service_revocations(PREPARATION_BUDGET.saturating_sub(self.commands.len()))?
+        {
             self.retain(command)?;
         }
         if self.commands.len() < PREPARATION_BUDGET
@@ -492,8 +483,9 @@ impl StateProtocolHandler {
             unix_now,
             pulsebeam_runtime::time::Instant::now(),
             |room, track| {
-                source_in_room(room, track)
-                    .is_some_and(|source| source.track.id() == track && source.is_available())
+                source_in_room(room, track).is_some_and(|source| {
+                    source.id() == track && super::track_descriptor(source).is_some()
+                })
             },
         )?;
         for _ in 0..PREPARATION_BUDGET {

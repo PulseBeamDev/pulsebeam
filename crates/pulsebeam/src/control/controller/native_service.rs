@@ -711,7 +711,6 @@ impl ControllerActor {
             self.source_lookup_index.remove_connection(connection);
             return;
         };
-        let room = meta.scope.joined_room();
         let project = meta.scope.project;
         let wall_now = SystemTime::now();
         let unix_now = wall_now
@@ -747,30 +746,14 @@ impl ControllerActor {
                 native.service(
                     unix_now,
                     &self.data_branches,
-                    |track| {
-                        let track = self.lifecycle.source_for_connection(
-                            room?,
-                            connection,
-                            track,
-                            &self.core.registry,
-                        )?;
-                        Some(crate::control::native::ResolvedSource {
-                            track,
-                            publisher: &track.meta().origin,
-                        })
-                    },
                     |source_room, track| {
                         let source_room = self.source_room(connection, source_room)?;
-                        let track = self.lifecycle.source_for_connection(
+                        self.lifecycle.source_for_connection(
                             source_room,
                             connection,
                             track,
                             &self.core.registry,
-                        )?;
-                        Some(crate::control::native::ResolvedSource {
-                            track,
-                            publisher: &track.meta().origin,
-                        })
+                        )
                     },
                     |address| {
                         use std::task::Poll;
@@ -783,10 +766,7 @@ impl ControllerActor {
                             address,
                             &self.core.registry,
                         ) {
-                            return Poll::Ready(Some(crate::control::native::ResolvedSource {
-                                track,
-                                publisher: &track.meta().origin,
-                            }));
+                            return Poll::Ready(Some(track));
                         }
                         if self.regional_routing.is_none() {
                             return Poll::Ready(None);

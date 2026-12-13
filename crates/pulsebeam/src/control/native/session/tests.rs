@@ -483,7 +483,7 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
         .unwrap();
     // A grant update during the original sweep requests another bounded pass.
     for _ in 0..2 {
-        assert!(session.service_revocations(1, |_| None).unwrap().is_empty());
+        assert!(session.service_revocations(1).unwrap().is_empty());
     }
     assert!(!session.revocation_pending());
     assert!(!session.rows.contains_key(&Key::Owned(resource)));
@@ -551,14 +551,14 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         Expire,
         Cancel,
         SourceArrives,
-        SourceArrivesWithoutDiscovery,
+        SourceArrivesAfterIncompleteObservation,
         SourceArrivesAfterRenewal,
     }
     for outcome in [
         Outcome::Expire,
         Outcome::Cancel,
         Outcome::SourceArrives,
-        Outcome::SourceArrivesWithoutDiscovery,
+        Outcome::SourceArrivesAfterIncompleteObservation,
         Outcome::SourceArrivesAfterRenewal,
     ] {
         let mut model = NativeSession::default();
@@ -654,7 +654,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                 ));
             }
             Outcome::SourceArrives
-            | Outcome::SourceArrivesWithoutDiscovery
+            | Outcome::SourceArrivesAfterIncompleteObservation
             | Outcome::SourceArrivesAfterRenewal => {
                 let revision = if matches!(outcome, Outcome::SourceArrivesAfterRenewal) {
                     3
@@ -677,35 +677,19 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                     },
                     DataLane::Ordered,
                 );
-                let publisher = owner;
-                if matches!(outcome, Outcome::SourceArrivesWithoutDiscovery) {
+                if matches!(outcome, Outcome::SourceArrivesAfterIncompleteObservation) {
                     let mut incomplete = track.clone();
                     incomplete.meta_mut().track_id = None;
-                    let unresolved = super::super::ResolvedSource {
-                        track: &incomplete,
-                        publisher: &publisher,
-                    };
-                    assert!(!unresolved.is_available());
+                    assert!(track_descriptor(&incomplete).is_none());
                     model.source_wait_changed();
                     model
-                        .service_source_waits(100, Instant::now(), |_| unresolved.is_available())
+                        .service_source_waits(100, Instant::now(), |_| {
+                            track_descriptor(&incomplete).is_some()
+                        })
                         .unwrap();
                     assert_eq!(model.source_waits[&1].deadline, wait.deadline);
-                    model.source_wait_changed();
-                } else {
-                    model
-                        .observe_participant(wire::Participant {
-                            participant_id: owner.as_str().to_owned(),
-                            room_id: "room".into(),
-                        })
-                        .unwrap();
-                    model
-                        .observe_candidate(super::super::ResolvedSource {
-                            track: &track,
-                            publisher: &publisher,
-                        })
-                        .unwrap();
                 }
+                assert!(model.notify_waiting_source(source));
                 model
                     .service_source_waits(100, Instant::now(), |id| id == source)
                     .unwrap();
@@ -713,7 +697,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                 let work = model.take_preparation().unwrap().unwrap();
                 assert!(work.scope().sequence > wait.work.scope().sequence);
                 assert_eq!(work.grant_revision, revision);
-                if matches!(outcome, Outcome::SourceArrivesWithoutDiscovery) {
+                if matches!(outcome, Outcome::SourceArrivesAfterIncompleteObservation) {
                     let mut replacement = track.clone();
                     let replacement_connection = ConnectionId::new();
                     replacement.meta_mut().connection_id = replacement_connection;
@@ -724,7 +708,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                     );
                     let before_rejection = model.retained_bytes;
                     assert!(
-                        matches!(model.compile_execution(&work, None, |_| Some(super::super::ResolvedSource { track: &replacement, publisher: &publisher })), Err(error) if error.code == wire::FailureCode::Incompatible as i32)
+                        matches!(model.compile_execution(&work,None,|_|Some(&replacement)),Err(error) if error.code==wire::FailureCode::Incompatible as i32)
                     );
                     assert_eq!(model.retained_bytes, before_rejection);
                     assert!(
@@ -738,12 +722,9 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                 }
                 let before = model.retained_bytes;
                 assert!(matches!(
-                    model.compile_execution(&work, None, |_| Some(super::super::ResolvedSource {
-                        track: &track,
-                        publisher: &publisher,
-                    })),
-                    Err(error) if error.code() == wire::FailureCode::Incompatible
-                ));
+                model.compile_execution(&work,None,|_|Some(&track)),
+                                    Err(error) if error.code() == wire::FailureCode::Incompatible
+                                ));
                 assert_eq!(model.retained_bytes, before);
             }
         }
@@ -1120,7 +1101,7 @@ fn execution_attempts_and_grants_fence_stale_work_and_expired_commits() {
 #[test]
 fn queued_publication_is_rechecked_before_endpoint_handoff() {
     let mut session = datagrams(1);
-    assert!(session.service_revocations(0, |_| None).unwrap().is_empty());
+    assert!(session.service_revocations(0).unwrap().is_empty());
     assert!(!session.revocation_pending());
     assert!(resolve(&mut session, 1, 1, publication("topic", true), 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
@@ -1137,7 +1118,7 @@ fn queued_publication_is_rechecked_before_endpoint_handoff() {
     let owned = session.rows[&Key::Owned(1)].owned.as_ref().unwrap();
     assert_eq!(owned.execution_bytes, 0);
     assert!(owned.active.is_none());
-    let commands = session.service_revocations(1, |_| None).unwrap();
+    let commands = session.service_revocations(1).unwrap();
     assert!(matches!(commands.as_slice(), [retire] if matches!(
         retire.action, ExecutionAction::Retire(_)
     )));
@@ -1421,7 +1402,6 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
     let connection = ConnectionId::new();
     let origin = crate::entity::fixture_participant_id();
     let room = RoomId::new("discovery").unwrap();
-    let external_id = crate::entity::ParticipantId::new("Owner").unwrap();
     for (index, (lane, expected)) in [
         (DataLane::Latest, wire::DataDelivery::Latest),
         (DataLane::Lossy, wire::DataDelivery::Lossy),
@@ -1446,21 +1426,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             None,
             false,
         );
-        session
-            .observe_candidate(super::super::ResolvedSource {
-                track: &source,
-                publisher: &external_id,
-            })
-            .unwrap();
-        let Some(wire::confirmed_state::Value::Track(observed)) = &session
-            .rows
-            .get(&Key::Publication(id.as_str()))
-            .unwrap()
-            .value
-            .value
-        else {
-            panic!("discovered track")
-        };
+        let observed = track_descriptor(&source).unwrap();
         assert_eq!(observed.publication_id, id.as_str());
         assert_eq!(observed.participant_id, origin.as_str());
         assert_eq!(observed.track_id, label);
@@ -1473,7 +1439,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
                 record_dd: false,
             }))
         );
-        let descriptor = observed.clone();
+        let descriptor = observed;
         let mut spec = publication(&label, true);
         let Some(wire::resource_spec::Declaration::Publication(declaration)) =
             &mut spec.declaration
@@ -1591,7 +1557,7 @@ fn source_end_preserves_latest_evaluation_and_funds_retained_execution() {
 }
 
 #[test]
-fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cutoff() {
+fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutoff() {
     let mut session = datagrams(1);
     let base = session.retained_bytes;
     session
@@ -1615,16 +1581,8 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
     };
     let owner = wire::Participant {
         participant_id: track.participant_id.clone(),
-
         room_id: "room".into(),
     };
-    session.observe_participant(owner.clone()).unwrap();
-    session
-        .observe_track(
-            track.clone(),
-            &crate::entity::ParticipantId::new(&owner.participant_id).unwrap(),
-        )
-        .unwrap();
     let spec = subscription(&track.publication_id);
     assert!(resolve(&mut session, 1, 1, spec.clone(), 98).is_none());
     let work = session.take_preparation().unwrap().unwrap();
@@ -1656,15 +1614,6 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
         .unwrap()
         .bytes();
     assert_eq!(session.retained_bytes, before + 8192 + source_bytes);
-    session.remove_track(track.publication_id.clone()).unwrap();
-    session
-        .remove_participant(owner.room_id.clone(), owner.participant_id.clone())
-        .unwrap();
-    assert!(
-        !session
-            .rows
-            .contains_key(&Key::Publication(track.publication_id.clone()))
-    );
     let before_observation = session.retained_bytes;
     assert!(
         session
@@ -1964,11 +1913,11 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
             track_id: track_id.into(),
         }),
     };
-    let resolved = super::super::ResolvedSource {
-        track: &track,
-        publisher: &publisher,
-    };
-    assert!(!model.permissions.can_discover_source(&resolved));
+    assert!(
+        !model
+            .permissions
+            .allows_source(Action::Discover, Some(publisher.as_str()), &track)
+    );
     use std::task::Poll;
     assert!(
         model
@@ -1976,7 +1925,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
             .is_none()
     );
     let found = model
-        .lookup_source(request(1, "label"), 99, |_| Poll::Ready(Some(resolved)))
+        .lookup_source(request(1, "label"), 99, |_| Poll::Ready(Some(&track)))
         .unwrap();
     assert_eq!(found.request, 7);
     assert_eq!(found.grant_revision, 1);
@@ -1989,12 +1938,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     replacement.meta_mut().id = next.fixture_publication(TrackKind::Data, "label");
     let lookup = |candidate: &Track| {
         model
-            .lookup_source(request(1, "label"), 99, |_| {
-                Poll::Ready(Some(super::super::ResolvedSource {
-                    track: candidate,
-                    publisher: &publisher,
-                }))
-            })
+            .lookup_source(request(1, "label"), 99, |_| Poll::Ready(Some(candidate)))
             .unwrap()
             .outcome
     };
@@ -2043,11 +1987,6 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
             ))
             .is_none()
     );
-    assert!(
-        !model
-            .rows
-            .keys()
-            .any(|key| matches!(key, Key::Owned(_) | Key::Publication(_)))
-    );
+    assert!(!model.rows.keys().any(|key| matches!(key, Key::Owned(_))));
     assert!(model.take_preparation().unwrap().is_none());
 }

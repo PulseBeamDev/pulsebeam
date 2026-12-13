@@ -3,30 +3,6 @@ use pulsebeam_core::auth::grants::{Action, TrackKind};
 use pulsebeam_proto::state as wire;
 
 impl ResourcePermissions {
-    pub(super) fn can_discover_participant(&self, participant: Option<&str>) -> bool {
-        self.allows(Action::Discover, participant, None, None)
-    }
-
-    pub(super) fn can_discover_source(&self, source: &super::ResolvedSource<'_>) -> bool {
-        self.allows_source(
-            Action::Discover,
-            Some(source.publisher.as_str()),
-            source.track,
-        )
-    }
-
-    pub(super) fn can_discover_track(&self, publisher: &str, track: &wire::Track) -> bool {
-        let Some(kind) = descriptor_kind(track) else {
-            return false;
-        };
-        self.allows(
-            Action::Discover,
-            Some(publisher),
-            Some(kind),
-            Some(&track.track_id),
-        )
-    }
-
     pub(super) fn permits_intent(&self, spec: &wire::ResourceSpec) -> bool {
         match spec.declaration.as_ref() {
             Some(wire::resource_spec::Declaration::Publication(publication)) => {

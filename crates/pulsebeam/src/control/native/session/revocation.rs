@@ -79,10 +79,9 @@ impl NativeSession {
         self.permission_sweep.is_some()
     }
 
-    pub(in crate::control) fn service_revocations<'a>(
+    pub(in crate::control) fn service_revocations(
         &mut self,
         capacity: usize,
-        source: impl Fn(PublicationKey) -> Option<super::super::ResolvedSource<'a>>,
     ) -> Result<Vec<ExecutionCommand>, OutputError> {
         let mut commands = Vec::new();
         let Some(mut sweep) = self.permission_sweep else {
@@ -100,9 +99,6 @@ impl NativeSession {
                     end: self.ordinal,
                     again: false,
                 });
-                if self.permission_sweep.is_none() {
-                    self.discovery_reconciling = false;
-                }
                 return Ok(commands);
             };
             sweep.cursor = ordinal;
@@ -129,9 +125,6 @@ impl NativeSession {
                 } else {
                     sweep.again = true;
                 }
-            }
-            if self.discovery_reconciling {
-                self.reconcile_discovery(&key, &source)?;
             }
         }
         self.permission_sweep = Some(sweep);

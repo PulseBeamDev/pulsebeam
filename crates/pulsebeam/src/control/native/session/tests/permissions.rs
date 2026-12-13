@@ -1,5 +1,5 @@
 use super::*;
-use crate::control::native::{PreparedResource, ReceiverPreparation, ResolvedSource};
+use crate::control::native::{PreparedResource, ReceiverPreparation};
 use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
 use crate::participant::policy::ResourceObservation;
 use crate::track::TrackMeta;
@@ -37,7 +37,7 @@ pub(super) fn settle_sweep(model: &mut NativeSession) -> Vec<ExecutionCommand> {
         if !model.revocation_pending() {
             return commands;
         }
-        commands.extend(model.service_revocations(SELECT_WORK, |_| None).unwrap());
+        commands.extend(model.service_revocations(SELECT_WORK).unwrap());
     }
     panic!("bounded permission sweep did not settle")
 }
@@ -55,7 +55,7 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
         .authorization(10_000, 2, permissions(Action::Publish, None, Some("keep")))
         .unwrap();
     assert!(model.preparation_spec(&stale).is_none());
-    assert!(model.service_revocations(0, |_| None).unwrap().is_empty());
+    assert!(model.service_revocations(0).unwrap().is_empty());
     assert!(!model.rows[&Key::Owned(2)].owned.as_ref().unwrap().retired);
     assert!(!model.complete(stale, Ok(stale_value.clone()), 100).unwrap());
     let resumed = model.take_preparation().unwrap().unwrap();
@@ -182,18 +182,12 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
             connection_id: connection,
             track_id: Some(crate::entity::TrackId::new(label).unwrap()),
         });
-        let publisher = ParticipantId::new(external).unwrap();
         let command = model
             .prepare_execution(
                 &work,
                 100,
                 Some(&crate::control::rtp::capabilities()),
-                |_| {
-                    Some(ResolvedSource {
-                        track: &track,
-                        publisher: &publisher,
-                    })
-                },
+                |_| Some(&track),
             )
             .unwrap()
             .unwrap();
@@ -238,12 +232,6 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
                 matches!(model.control_result(1,100).unwrap().unwrap().outcome,Some(Outcome::Gone(error)) if error.code()==wire::FailureCode::PermissionDenied)
             );
         }
-        assert!(
-            model
-                .rows
-                .keys()
-                .all(|key| !matches!(key, Key::Participant(_) | Key::Publication(_)))
-        );
     }
     let mut model = datagrams(1);
     model
@@ -280,7 +268,7 @@ fn permission_sweeps_are_bounded_and_new_revisions_do_not_starve_the_tail() {
             permissions(Action::Discover, None, None)
         };
         model.authorization(10_000, revision, scope).unwrap();
-        let commands = model.service_revocations(SELECT_WORK, |_| None).unwrap();
+        let commands = model.service_revocations(SELECT_WORK).unwrap();
         assert!(commands.len() <= SELECT_WORK);
         for command in commands {
             let ExecutionAction::Retire(scope) = command.into_action() else {

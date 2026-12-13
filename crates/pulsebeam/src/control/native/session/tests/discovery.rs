@@ -1,5 +1,5 @@
 use super::*;
-use crate::control::native::{ExecutionCompletion, ResolvedSource};
+use crate::control::native::ExecutionCompletion;
 use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
 use crate::participant::policy::ReceiverExecution;
 use crate::track::TrackMeta;
@@ -48,12 +48,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
             &work,
             100,
             Some(&crate::control::rtp::capabilities()),
-            |_| {
-                Some(ResolvedSource {
-                    track: &track,
-                    publisher: &publisher,
-                })
-            },
+            |_| Some(&track),
         )
         .unwrap()
         .unwrap();
@@ -73,11 +68,12 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
     assert!(
         matches!(&live.outcome,Some(wire::control_result::Outcome::Live(value)) if value.publication_id==target.as_str())
     );
-    let source = ResolvedSource {
-        track: &track,
-        publisher: &publisher,
+    let discover = |model: &NativeSession| {
+        model
+            .permissions
+            .allows_source(Action::Discover, Some(publisher.as_str()), &track)
     };
-    assert!(model.permissions.can_discover_source(&source));
+    assert!(discover(&model));
     model
         .authorization(
             10_000,
@@ -89,7 +85,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
             ),
         )
         .unwrap();
-    assert!(!model.permissions.can_discover_source(&source));
+    assert!(!discover(&model));
     assert_eq!(model.control_result(1, 100).unwrap().unwrap(), live);
     assert!(permissions::settle_sweep(&mut model).is_empty());
     assert!(model.wants_media(1));
@@ -116,7 +112,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
             ),
         )
         .unwrap();
-    assert!(model.permissions.can_discover_source(&source));
+    assert!(discover(&model));
     assert!(model.control_result(1, 100).unwrap().is_none());
     let commands = permissions::settle_sweep(&mut model);
     assert!(

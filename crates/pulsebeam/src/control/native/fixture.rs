@@ -1,10 +1,9 @@
 use super::handler::StateProtocolHandler;
 use super::handoff::{self, EndpointHandoff};
-use super::{InputError, NativeSession, OutputError, ResolvedSource};
+use super::{InputError, NativeSession};
 use crate::entity::{ConnectionId, ParticipantId, PublicationKey, RoomId};
 use crate::track::{Track, TrackMeta};
 use pulsebeam_proto::state as wire;
-use std::collections::BTreeMap;
 
 fn opus() -> wire::CodecFormat {
     crate::control::rtp::capabilities().codecs[0]
@@ -107,7 +106,6 @@ pub(crate) fn execution_handoff(
 pub(crate) struct NativeControl {
     handler: StateProtocolHandler,
     ready: pulsebeam_queue::Receiver<ConnectionId>,
-    publishers: BTreeMap<ParticipantId, ParticipantId>,
     data_branches: super::DataBranchIds,
 }
 
@@ -131,9 +129,8 @@ impl NativeControl {
     ) -> (Self, EndpointHandoff) {
         let (sender, ready) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
         let (controller, endpoint) = handoff::pair(connection, sender);
-        let publishers = BTreeMap::from([(participant, participant)]);
         let mut handler =
-            StateProtocolHandler::new(participant, Some(room), capabilities, controller).unwrap();
+            StateProtocolHandler::new(participant, Some(room), capabilities, controller);
         handler
             .model
             .authorization(
@@ -146,7 +143,6 @@ impl NativeControl {
             Self {
                 handler,
                 ready,
-                publishers,
                 data_branches: super::DataBranchIds::default(),
             },
             endpoint,
@@ -156,21 +152,6 @@ impl NativeControl {
     pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>) {
         self.handler.use_web(&web_bootstrap(profiles)).unwrap();
     }
-    pub(crate) fn observe_participant(
-        &mut self,
-        participant: pulsebeam_proto::state::Participant,
-    ) -> Result<(), OutputError> {
-        let id = participant
-            .participant_id
-            .parse()
-            .map_err(|_| OutputError::InvalidObservation)?;
-        let external = ParticipantId::new(&participant.participant_id)
-            .map_err(|_| OutputError::InvalidObservation)?;
-        self.handler.model.observe_participant(participant)?;
-        self.publishers.insert(id, external);
-        Ok(())
-    }
-
     pub(crate) fn command(&self, command: super::ExecutionCommand) {
         assert!(self.handler.handoff.command(command).is_ok());
     }
@@ -192,25 +173,11 @@ impl NativeControl {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let publishers = &self.publishers;
         self.handler
             .service(
                 now,
                 &self.data_branches,
-                |id| {
-                    let track = source(id)?;
-                    Some(ResolvedSource {
-                        track,
-                        publisher: publishers.get(&track.meta().origin)?,
-                    })
-                },
-                |_, id| {
-                    let track = source(id)?;
-                    Some(ResolvedSource {
-                        track,
-                        publisher: publishers.get(&track.meta().origin)?,
-                    })
-                },
+                |_, id| source(id),
                 |_| std::task::Poll::Ready(None),
                 |_, _, _, _| None,
             )

@@ -61,13 +61,6 @@ pub(super) fn check_prebound(source: &Track) {
     let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
     let id = source.id();
-    participant
-        .signaling
-        .observe_participant(wire::Participant {
-            participant_id: source.meta().origin.as_str().to_owned(),
-            room_id: source.meta().room.room.as_str().into(),
-        })
-        .unwrap();
     let mut handles = slotmap::SlotMap::<TrackHandle, _>::with_key();
     let handle = handles.insert(id);
     participant.add_track_candidate(handle, source.clone());
@@ -102,13 +95,6 @@ pub(super) fn check(source: &Track) {
     let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
     let id = source.id();
-    participant
-        .signaling
-        .observe_participant(wire::Participant {
-            participant_id: source.meta().origin.as_str().to_owned(),
-            room_id: source.meta().room.room.as_str().into(),
-        })
-        .unwrap();
     let mut handles = slotmap::SlotMap::<TrackHandle, _>::with_key();
     let handle = handles.insert(id);
     participant.add_track_candidate(handle, source.clone());

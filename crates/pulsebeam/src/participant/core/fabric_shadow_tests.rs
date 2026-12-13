@@ -1070,12 +1070,6 @@ fn prepare_fabric_test_subscription(
     stream: NonZeroU16,
     delivery: pulsebeam_proto::state::DataDelivery,
 ) {
-    control
-        .observe_participant(pulsebeam_proto::state::Participant {
-            participant_id: track.meta().origin.to_string(),
-            room_id: track.meta().room.room.to_string(),
-        })
-        .unwrap();
     subscriber.send_resource(
         shard.receiver(),
         &topic_request(Some(track), stream, delivery),
@@ -3482,12 +3476,6 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         native_data::unix_now(),
         Some(capabilities),
     );
-    control
-        .observe_participant(pulsebeam_proto::state::Participant {
-            participant_id: source.meta().origin.as_str().into(),
-            room_id: source.meta().room.room.as_str().into(),
-        })
-        .unwrap();
     let mut path = DirectRtpFixture::new(origin, config, publication);
     rx.connect(path.receiver());
     let mut sink = MockParticipantSink::new();
@@ -3789,12 +3777,6 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             .0
             .native_rtp_demand(publication, true);
         rx.connect(path.receiver());
-        rx_control
-            .observe_participant(wire::Participant {
-                participant_id: source.meta().origin.as_str().into(),
-                room_id: source.meta().room.room.as_str().into(),
-            })
-            .unwrap();
         rx.send_media(
             path.receiver(),
             &mut rx_control,

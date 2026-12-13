@@ -4057,15 +4057,12 @@ impl ControllerActor {
             let (control, endpoint) =
                 super::native::handoff::pair(connection_id, self.native_ready_tx.clone());
             resources.native_handoff = Some(endpoint);
-            let Ok(mut native) = StateProtocolHandler::new(
+            let mut native = StateProtocolHandler::new(
                 participant_id,
                 state.room_id,
                 Some(capabilities),
                 control,
-            ) else {
-                self.core.release_transport(address, now);
-                return Err(ControllerError::ServiceUnavailable);
-            };
+            );
             let Ok(compiler) = rtc.connection.rtp_binding_compiler() else {
                 self.core.release_transport(address, now);
                 return Err(ControllerError::ServiceUnavailable);
@@ -5188,8 +5185,7 @@ mod replacement_tests {
                 Some(room),
                 Some(crate::control::rtp::capabilities()),
                 controller,
-            )
-            .unwrap();
+            );
             native
                 .model
                 .authorization(
@@ -5294,8 +5290,7 @@ mod replacement_tests {
         let (handoff, mut endpoint) = handoff::pair(connection, ready_tx);
         let participant = crate::entity::fixture_participant_id();
         let room = RoomId::new("handler-room").unwrap();
-        let mut handler =
-            StateProtocolHandler::new(participant, Some(room), None, handoff).unwrap();
+        let mut handler = StateProtocolHandler::new(participant, Some(room), None, handoff);
         handler
             .model
             .authorization(
@@ -5338,7 +5333,6 @@ mod replacement_tests {
                 .service(
                     1,
                     &branches,
-                    |_| None,
                     |_, _| None,
                     |address| {
                         calls += 1;
@@ -5394,7 +5388,7 @@ mod replacement_tests {
             .unwrap();
         let (handoff, endpoint) =
             super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
-        let native = StateProtocolHandler::new(participant, Some(room), None, handoff).unwrap();
+        let native = StateProtocolHandler::new(participant, Some(room), None, handoff);
         assert!(native.model.deadline().is_none());
         let previous = pulsebeam_runtime::time::Instant::now() + Duration::from_secs(60);
         actor.native_connections.insert(
@@ -5454,8 +5448,7 @@ mod replacement_tests {
                 .unwrap();
             let (handoff, mut endpoint) =
                 super::super::native::handoff::pair(old, actor.native_ready_tx.clone());
-            let mut native =
-                StateProtocolHandler::new(participant, Some(room), None, handoff).unwrap();
+            let mut native = StateProtocolHandler::new(participant, Some(room), None, handoff);
             native
                 .model
                 .authorization(
@@ -7244,8 +7237,7 @@ mod replacement_tests {
             actor.core.registry.mark_materialized(&participant);
             let (handoff, endpoint) =
                 super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
-            let handler =
-                StateProtocolHandler::new(participant, Some(room_id), None, handoff).unwrap();
+            let handler = StateProtocolHandler::new(participant, Some(room_id), None, handoff);
             actor.native_connections.insert(
                 connection,
                 NativeService {
@@ -9004,8 +8996,7 @@ mod replacement_tests {
         actor.native_connections.insert(
             connection,
             NativeService {
-                handler: StateProtocolHandler::new(participant, Some(room.room), None, handoff)
-                    .unwrap(),
+                handler: StateProtocolHandler::new(participant, Some(room.room), None, handoff),
                 deadline: None,
             },
         );

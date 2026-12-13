@@ -1,4 +1,4 @@
-use crate::entity::{ParticipantId, PublicationKey, TrackId, TrackKind};
+use crate::entity::{PublicationKey, TrackId, TrackKind};
 use crate::participant::Connection;
 use crate::participant::policy::{
     PublicationExecution, ReceiverExecution, ReceiverRtpConfiguration, VideoPolicy,
@@ -24,22 +24,6 @@ pub(crate) use session::{
     DataBranchIds, ExecutionAction, ExecutionCommand, InputError, LookupInterestChange,
     NativeSession, OutputError, Preparation, failure,
 };
-
-pub(crate) struct ResolvedSource<'a> {
-    pub(crate) track: &'a Track,
-    pub(crate) publisher: &'a ParticipantId,
-}
-
-impl ResolvedSource<'_> {
-    fn is_available(&self) -> bool {
-        self.track.meta().track_id.is_some()
-            && match self.track {
-                Track::Audio(track) => track.format.is_some(),
-                Track::Video(track) => track.format.is_some(),
-                Track::Data(_) => true,
-            }
-    }
-}
 
 pub(crate) struct ReceiverTarget {
     pub(crate) source: PublicationKey,

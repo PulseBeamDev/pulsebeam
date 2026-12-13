@@ -38,9 +38,7 @@ impl NativeSession {
         &self,
         request: wire::ControlSourceLookupRequest,
         unix_now: u64,
-        resolve: impl FnOnce(
-            &wire::LogicalSourceAddress,
-        ) -> std::task::Poll<Option<super::super::ResolvedSource<'a>>>,
+        resolve: impl FnOnce(&wire::LogicalSourceAddress) -> std::task::Poll<Option<&'a Track>>,
     ) -> Option<wire::ControlSourceLookupResult> {
         use wire::control_source_lookup_result::Outcome;
         let source = request.source.as_ref()?;
@@ -53,7 +51,7 @@ impl NativeSession {
             match resolve(source) {
                 Poll::Pending => return None,
                 Poll::Ready(None) => Outcome::Absent(true),
-                Poll::Ready(Some(resolved)) => match track_descriptor(resolved.track) {
+                Poll::Ready(Some(resolved)) => match track_descriptor(resolved) {
                     Some(track) if validation::matches_source_address(&track, source) => {
                         Outcome::Track(track)
                     }
