@@ -83,6 +83,14 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Ses
     };
     assert!(offer.sdp.contains("m=audio "));
     assert!(offer.sdp.contains("m=video "));
+    assert!(offer.sdp.contains("a=fingerprint:sha-256 "));
+    assert!(
+        offer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("m=audio ") || line.starts_with("m=video "))
+            .all(|line| line.split_ascii_whitespace().nth(2) == Some("UDP/TLS/RTP/SAVPF"))
+    );
     let operation = session.set_local_description(peer, offer.clone()).unwrap();
     loop {
         if let Some(SessionEvent::OperationComplete(done)) = session.try_peer_event(peer).unwrap()

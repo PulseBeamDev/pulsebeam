@@ -5,7 +5,6 @@
 #include "pulsebeam-webrtc-sys/native/audio.h"
 #include "api/audio/audio_device.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
-#include "pulsebeam-webrtc-sys/native/metronome.h"
 
 #include <array>
 #include <atomic>
@@ -1095,8 +1094,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     bool production_system_clock,
     AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory* event_log_factory,
-    rust::Box<RustMetronome> encode_metronome,
-    rust::Box<RustMetronome> decode_metronome,
     const NativeReadiness* readiness,
     std::int32_t codec_core_budget,
     const FfiAudioProcessingConfig& processing,
@@ -1104,8 +1101,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   if (codec_core_budget < 0) { error = "codec-core budget must be positive or absent"; return nullptr; }
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.env = environment.environment();
-  dependencies.encode_metronome = metronome_adapter(std::move(encode_metronome));
-  dependencies.decode_metronome = metronome_adapter(std::move(decode_metronome));
   if (event_log_factory != nullptr) {
     dependencies.event_log_factory = event_log_factory->CreateAdapter();
   }
@@ -1237,6 +1232,14 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     error = "CreateModularPeerConnectionFactory failed";
     return nullptr;
   }
+  if (loopback_only) {
+    // The stock allocator ignores the only interface the qualification manager provides.
+    signaling_thread.thread()->BlockingCall([&] {
+      webrtc::PeerConnectionFactoryInterface::Options options;
+      options.network_ignore_mask = 0;
+      factory->SetOptions(options);
+    });
+  }
   if (requested_processing && processing_selection->module) {
     worker_thread->BlockingCall([&] {
       processing_selection->module->ApplyConfig(*requested_processing);
@@ -1288,19 +1291,6 @@ rust::Vec<FfiRtpCodecCapabilityFields> factory_rtp_capabilities_value(
     out.push_back(rtp_codec_capability_fields(std::move(codec)));
   }
   return out;
-}
-
-void factory_set_options(const NativePeerConnectionFactory& factory,
-                         const FfiFactoryOptions& options) noexcept {
-  webrtc::PeerConnectionFactoryInterface::Options native;
-  native.disable_encryption = options.disable_encryption;
-  native.disable_network_monitor = options.disable_network_monitor;
-  native.network_ignore_mask = options.network_ignore_mask;
-  native.ssl_max_version =
-      static_cast<webrtc::SSLProtocolVersion>(options.ssl_max_version);
-  factory.signaling_thread()->BlockingCall([&] {
-    factory.factory()->SetOptions(native);
-  });
 }
 
 std::unique_ptr<NativeAudioEncoderFailureObserver> factory_audio_encoder_failure_observer(

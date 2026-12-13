@@ -220,11 +220,10 @@ fn public_cooperative_queue_is_not_run_by_native_lifecycle_yields() {
         return;
     }
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let manual = ManualClock::new(Duration::from_secs(1)).unwrap();
-    let source = TaskQueueFactory::cooperative(&manual).unwrap();
-    let environment = Environment::builder()
-        .task_queue_factory(&source)
-        .build()
+    let world = ControlledWorld::acquire(0x7401, Duration::from_secs(1)).unwrap();
+    let runtime = world.runtime().unwrap();
+    let environment = runtime
+        .create_environment(&runtime.environment_factory().unwrap())
         .unwrap();
     let utility = environment.task_queue_factory().unwrap();
     let queue = utility
@@ -233,35 +232,30 @@ fn public_cooperative_queue_is_not_run_by_native_lifecycle_yields() {
     let completed = Shared::<CallbackFlag>::default();
     let result = completed.clone();
     assert!(queue.post(move || result.set(true, Ordering::SeqCst)));
-    let rebound = Environment::builder()
-        .task_queue_factory(&utility)
-        .build()
-        .unwrap();
-    let driver = ControlledPeerDriver::new(&manual).unwrap();
-    let network = ControlledSimulatedNetwork::new(&manual, &driver).unwrap();
+    let network = world.create_network().unwrap();
     let endpoint = network
         .register_endpoint(std::net::Ipv4Addr::new(10, 74, 0, 1).into())
         .unwrap();
     #[cfg(target_os = "linux")]
     let before = std::fs::read_dir("/proc/self/task").unwrap().count();
-    let factory = PeerConnectionFactory::builder()
-        .environment(rebound)
-        .controlled_driver(&driver)
-        .network_manager(endpoint.network_manager().unwrap())
-        .packet_socket_factory(endpoint.packet_socket_factory().unwrap())
-        .build()
-        .unwrap();
-    drop(factory);
+    let session = Session::with_runtime(
+        runtime.with_endpoint(&endpoint).unwrap(),
+        SessionConfig::default(),
+    )
+    .task_queue_factory(&utility)
+    .build()
+    .unwrap();
+    drop(session);
     // Native construction/retirement may yield to engine lifecycle queues, but
     // never to public queues, including ones returned through an SDK utility.
     assert!(!completed.get(Ordering::SeqCst));
-    assert_eq!(manual.now(), Duration::from_secs(1));
+    assert_eq!(world.now(), Duration::from_secs(1));
     #[cfg(target_os = "linux")]
     assert_eq!(
         std::fs::read_dir("/proc/self/task").unwrap().count(),
         before
     );
-    assert_eq!(driver.pump(1).dispatched, 1);
+    assert_eq!(world.pump(1).dispatched, 1);
     assert!(completed.get(Ordering::SeqCst));
 }
 
@@ -348,14 +342,13 @@ fn actual_peer_creation_utility_outlives_native_peer_factory_and_context() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let lease = RandomnessLease::acquire(0x7403).unwrap();
     let contexts = Shared::<CallbackState<Vec<TaskQueueFactory>>>::default();
-    let environment = Environment::builder().randomness(&lease).build().unwrap();
-    let factory = PeerConnectionFactory::builder()
-        .environment(environment)
+    let mut session = Session::builder(SessionConfig::default())
+        .randomness(&lease)
         .event_log_factory(Capture(contexts.clone()))
         .build()
         .unwrap();
-    let mut peer = factory
-        .create_peer_connection_with_dependencies(
+    let peer = session
+        .create_peer_with_dependencies(
             PeerConfiguration::default(),
             PeerConnectionDependencies::default()
                 .field_trials(FieldTrials::parse("Queue-Context/EnabledPeer/").unwrap()),
@@ -364,9 +357,8 @@ fn actual_peer_creation_utility_outlives_native_peer_factory_and_context() {
     let utility = contexts
         .update(Vec::pop)
         .expect("selected native event log factory was not called");
-    peer.close().unwrap();
-    drop(peer);
-    drop(factory);
+    session.close_peer(peer).unwrap();
+    drop(session);
     drop(lease);
     let mut queue = utility
         .create_queue("retained-context", QueuePriority::Normal)

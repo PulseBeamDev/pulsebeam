@@ -1,7 +1,7 @@
 use native_test_support::{CallbackCount, CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
-    Clock, ClockProvider, Environment, FiniteTimestamp, ManualClock, NtpTime,
-    PeerConnectionFactory, Session, SessionConfig, TaskQueueFactory, TimeValueError, Timestamp,
+    Clock, ClockProvider, Environment, FiniteTimestamp, ManualClock, NtpTime, Session,
+    SessionConfig, TaskQueueFactory, TimeValueError, Timestamp,
 };
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -176,15 +176,9 @@ fn cooperative_factory_requires_its_actual_manual_clock() {
 }
 
 #[test]
-fn local_and_migrating_actor_creation_use_selected_clock() {
+fn migrating_session_uses_selected_clock() {
     let provider = Shared::new(Provider::new(1_000_000));
     let clock = Clock::from_provider(provider.clone().into_arc());
-    let factory = PeerConnectionFactory::builder()
-        .environment(Environment::builder().clock_handle(&clock).build().unwrap())
-        .build()
-        .unwrap();
-    assert_eq!(factory.clock_timestamp().microseconds().unwrap(), 1_000_000);
-    drop(factory);
     let mut actor = Session::builder(SessionConfig::default())
         .clock_handle(&clock)
         .build()

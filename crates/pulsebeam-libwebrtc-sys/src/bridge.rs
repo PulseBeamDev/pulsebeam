@@ -391,13 +391,6 @@ pub(super) mod ffi {
         has_sctp_cause_code: bool,
         sctp_cause_code: u16,
     }
-    struct FfiFactoryOptions {
-        disable_encryption: bool,
-        disable_network_monitor: bool,
-        network_ignore_mask: i32,
-        ssl_max_version: i32,
-    }
-
     struct FfiIceServer {
         urls: Vec<String>,
         username: String,
@@ -602,10 +595,6 @@ pub(super) mod ffi {
             high_precision: bool,
         );
         fn task_queue_provider_delete(provider: &RustTaskQueueProvider);
-        type RustMetronome;
-        fn metronome_present(source: &RustMetronome) -> bool;
-        fn metronome_tick_period(source: &RustMetronome) -> i64;
-        fn metronome_request_tick(source: &RustMetronome, tick: UniquePtr<NativeMetronomeTick>);
         type RustClockProvider;
         fn clock_provider_current_time(provider: &RustClockProvider) -> i64;
         fn clock_provider_convert_ntp(provider: &RustClockProvider, timestamp: i64) -> u64;
@@ -768,9 +757,6 @@ pub(super) mod ffi {
         fn new_provider_task_queue_factory(
             provider: Box<RustTaskQueueFactory>,
         ) -> UniquePtr<NativeTaskQueueFactory>;
-        include!("pulsebeam-webrtc-sys/native/metronome.h");
-        type NativeMetronomeTick;
-        fn metronome_tick_signal(tick: UniquePtr<NativeMetronomeTick>) -> bool;
         include!("pulsebeam-webrtc-sys/native/clock.h");
         type NativeClock;
         fn new_provider_clock(
@@ -1422,15 +1408,12 @@ pub(super) mod ffi {
             production_system_clock: bool,
             audio_layer: AudioDeviceLayer,
             event_log_factory: *const NativeRtcEventLogFactory,
-            encode_metronome: Box<RustMetronome>,
-            decode_metronome: Box<RustMetronome>,
             readiness: *const NativeReadiness,
             codec_core_budget: i32,
             processing: &FfiAudioProcessingConfig,
             error: &mut String,
         ) -> UniquePtr<NativePeerConnectionFactory>;
         fn srtp_profiles(preference: SrtpPreference) -> Vec<u16>;
-        fn factory_set_options(factory: &NativePeerConnectionFactory, options: &FfiFactoryOptions);
         fn factory_audio_encoder_failure_observer(
             factory: &NativePeerConnectionFactory,
         ) -> UniquePtr<NativeAudioEncoderFailureObserver>;

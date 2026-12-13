@@ -204,19 +204,15 @@ fn actual_peer_creation_clock_utility_outlives_peer_factory_and_registration() {
     let source = selected(&observed);
     let lease = RandomnessLease::acquire(0xc10f).unwrap();
     let contexts = Shared::<CallbackState<Vec<Clock>>>::default();
-    let environment = Environment::builder()
+    let mut session = Session::builder(SessionConfig::default())
         .clock_handle(&source)
         .randomness(&lease)
         .field_trials(FieldTrials::parse("Clock-Context/EnabledFactory/").unwrap())
-        .build()
-        .unwrap();
-    let factory = PeerConnectionFactory::builder()
-        .environment(environment)
         .event_log_factory(Capture(contexts.clone()))
         .build()
         .unwrap();
-    let mut peer = factory
-        .create_peer_connection_with_dependencies(
+    let peer = session
+        .create_peer_with_dependencies(
             PeerConfiguration::default(),
             PeerConnectionDependencies::default()
                 .field_trials(FieldTrials::parse("Clock-Context/EnabledPeer/").unwrap()),
@@ -227,9 +223,8 @@ fn actual_peer_creation_clock_utility_outlives_peer_factory_and_registration() {
         .expect("native selected factory was not called");
     assert_eq!(utility.time_bounds(), source.time_bounds());
     assert!(utility.is_monotonic());
-    peer.close().unwrap();
-    drop(peer);
-    drop(factory);
+    session.close_peer(peer).unwrap();
+    drop(session);
     drop(source);
     drop(lease);
     observed.time.store(400, Ordering::SeqCst);

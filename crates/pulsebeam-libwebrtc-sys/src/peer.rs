@@ -520,8 +520,6 @@ pub(crate) struct FactorySettings {
     pub(crate) video_decoder: Option<VideoDecoderFactoryHandle>,
     pub(crate) audio_layer: ffi::AudioDeviceLayer,
     pub(crate) event_log_factory: Option<std::sync::Arc<dyn crate::RtcEventLogFactory>>,
-    pub(crate) encode_metronome: Option<crate::Metronome>,
-    pub(crate) decode_metronome: Option<crate::Metronome>,
     pub(crate) audio_processing: Option<crate::AudioProcessingConfig>,
     pub(crate) execution_resources: Option<crate::ExecutionResources>,
 }
@@ -570,7 +568,6 @@ pub struct PeerConnectionFactoryBuilder {
     controlled_driver: Option<ControlledPeerDriver>,
     network_manager: Option<NetworkManagerProvider>,
     packet_socket_factory: Option<PacketSocketFactoryProvider>,
-    options: crate::FactoryOptions,
     readiness: Option<std::sync::Arc<crate::readiness::Readiness>>,
 }
 
@@ -584,35 +581,9 @@ impl PeerConnectionFactoryBuilder {
         self
     }
 
-    /// Use an owned encode metronome with native worker-sequence tick delivery.
-    /// Controlled execution requires a caller-driven provider, without timer
-    /// threads or wall-clock progress. Clones share the source, not requests.
-    pub fn encode_metronome(mut self, metronome: &crate::Metronome) -> Self {
-        self.settings.encode_metronome = Some(metronome.clone());
-        self
-    }
-    pub fn encode_metronome_provider(self, provider: impl crate::MetronomeProvider) -> Self {
-        self.encode_metronome(&crate::Metronome::from_provider(provider))
-    }
-    /// Use an independent owned decode metronome. Its provider must supply
-    /// ticks for decode consumers to progress. See `MetronomeProvider`.
-    pub fn decode_metronome(mut self, metronome: &crate::Metronome) -> Self {
-        self.settings.decode_metronome = Some(metronome.clone());
-        self
-    }
-    pub fn decode_metronome_provider(self, provider: impl crate::MetronomeProvider) -> Self {
-        self.decode_metronome(&crate::Metronome::from_provider(provider))
-    }
-
     /// Observe native events on the SDK callback sequence.
     pub fn event_log_factory(mut self, factory: impl crate::RtcEventLogFactory) -> Self {
         self.settings.event_log_factory = Some(std::sync::Arc::new(factory));
-        self
-    }
-
-    /// Apply native factory options before any peer is created.
-    pub fn options(mut self, options: crate::FactoryOptions) -> Self {
-        self.options = options;
         self
     }
 
@@ -888,14 +859,6 @@ impl PeerConnectionFactoryBuilder {
                         .as_ref()
                         .and_then(|factory| factory.as_ref()),
                 ),
-                self.settings
-                    .encode_metronome
-                    .as_ref()
-                    .map_or_else(crate::Metronome::absent, crate::Metronome::bridge),
-                self.settings
-                    .decode_metronome
-                    .as_ref()
-                    .map_or_else(crate::Metronome::absent, crate::Metronome::bridge),
                 optional_ptr(readiness.as_ref().and_then(|value| value.as_ref())),
                 crate::ExecutionResources::resolve(
                     self.settings.execution_resources,
@@ -920,10 +883,6 @@ impl PeerConnectionFactoryBuilder {
                 message,
             });
         }
-        ffi::factory_set_options(
-            native.as_ref().expect("validated peer factory"),
-            &self.options.ffi(),
-        );
         let inner = Rc::new(FactoryInner {
             native,
             _environment: environment,
@@ -1162,13 +1121,6 @@ impl PeerConnectionFactory {
     }
     pub fn builder() -> PeerConnectionFactoryBuilder {
         PeerConnectionFactoryBuilder::default()
-    }
-
-    /// Replace the native options used for subsequently created peers.
-    /// Existing peers retain the options copied at their construction. Native
-    /// `SetOptions` is infallible and has no effective-state getter.
-    pub fn set_options(&self, options: crate::FactoryOptions) {
-        ffi::factory_set_options(self.native(), &options.ffi());
     }
 
     pub fn create_peer_connection(

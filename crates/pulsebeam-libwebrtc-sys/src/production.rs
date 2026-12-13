@@ -385,23 +385,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self.factory.audio_layer = layer;
         self
     }
-    /// Register a worker-sequence encode metronome without importing a local
-    /// native handle into the actor's captive resource graph.
-    pub fn encode_metronome(mut self, metronome: &crate::Metronome) -> Self {
-        self.factory.encode_metronome = Some(metronome.clone());
-        self
-    }
-    pub fn encode_metronome_provider(self, provider: impl crate::MetronomeProvider) -> Self {
-        self.encode_metronome(&crate::Metronome::from_provider(provider))
-    }
-    pub fn decode_metronome(mut self, metronome: &crate::Metronome) -> Self {
-        self.factory.decode_metronome = Some(metronome.clone());
-        self
-    }
-    pub fn decode_metronome_provider(self, provider: impl crate::MetronomeProvider) -> Self {
-        self.decode_metronome(&crate::Metronome::from_provider(provider))
-    }
-
     /// Select a thread-safe production scheduler. Controlled factories remain
     /// excluded from the actor resource graph.
     pub fn task_queue_factory(mut self, factory: &crate::TaskQueueFactory) -> Self {
@@ -696,15 +679,6 @@ impl<R: SessionRuntime> Session<R> {
         } else {
             Ok(())
         }
-    }
-
-    /// Replace factory options for subsequently created peers. Existing peers
-    /// are unchanged. This can be called before the first peer is created and
-    /// after migrating the actor. Native `SetOptions` has no validation result.
-    pub fn set_factory_options(&mut self, options: crate::FactoryOptions) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.factory.set_options(options);
-        Ok(())
     }
 
     pub fn create_peer(

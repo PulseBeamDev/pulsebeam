@@ -1,8 +1,8 @@
 use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
-    Environment, EventLogEnvironment, FieldTrials, ManualClock, PeerConfiguration,
-    PeerConnectionFactory, RandomnessLease, RandomnessLeaseError, RtcEvent, RtcEventLogFactory,
-    RtcEventLogger, Session, SessionConfig,
+    EnvironmentFactory, EventLogEnvironment, FieldTrials, ManualClock, PeerConfiguration,
+    RandomnessLease, RandomnessLeaseError, RtcEvent, RtcEventLogFactory, RtcEventLogger, Session,
+    SessionConfig,
 };
 use std::time::Duration;
 
@@ -33,28 +33,24 @@ fn installed_creation_context_retains_rust_leases_after_native_peer_retirement()
     let lease = RandomnessLease::acquire(seed).unwrap();
     let clock = ManualClock::new(Duration::from_secs(10)).unwrap();
     let contexts = CapturedEnvironments::default();
-    let environment = Environment::builder()
-        .clock(&clock)
+    let mut environment = EnvironmentFactory::new();
+    environment.set_clock(&clock).unwrap();
+    let mut session = Session::builder(SessionConfig::default())
+        .environment_factory(&environment)
         .randomness(&lease)
         .field_trials(FieldTrials::parse("Provider-Context/Enabled/").unwrap())
-        .build()
-        .unwrap();
-    let factory = PeerConnectionFactory::builder()
-        .environment(environment)
         .event_log_factory(Factory(contexts.clone()))
         .build()
         .unwrap();
-    let mut peer = factory
-        .create_peer_connection(PeerConfiguration::default())
-        .unwrap();
+    drop(environment);
+    let peer = session.create_peer(PeerConfiguration::default()).unwrap();
     assert_eq!(
         contexts.read(Vec::len),
         1,
         "selected factory was not called"
     );
-    peer.close().unwrap();
-    drop(peer);
-    drop(factory);
+    session.close_peer(peer).unwrap();
+    drop(session);
     drop(lease);
 
     assert_eq!(

@@ -21,14 +21,12 @@ class Thread;
 namespace pulsebeam::webrtc_sys {
 
 struct EncodedFrameSelection;
-struct RustMetronome;
 struct Environment;
 struct RustFieldTrials;
 struct FfiPeerConfiguration;
 class NativePeerConnection;
 class NativeRtpSender;
 class NativeRtpReceiver;
-struct FfiFactoryOptions;
 enum class SrtpPreference : std::uint8_t;
 struct FfiAudioDevice;
 enum class AudioDeviceLayer : std::uint8_t;
@@ -121,15 +119,12 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     rust::Box<Environment> video_creation_environment,
     bool production_system_clock, AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory *event_log_factory,
-    rust::Box<RustMetronome> encode_metronome,
-    rust::Box<RustMetronome> decode_metronome, const NativeReadiness *readiness,
+    const NativeReadiness *readiness,
     std::int32_t codec_core_budget, const FfiAudioProcessingConfig &processing,
     rust::String &error) noexcept;
 std::unique_ptr<NativeAudioEncoderFailureObserver> factory_audio_encoder_failure_observer(
     const NativePeerConnectionFactory&) noexcept;
 rust::Vec<std::uint16_t> srtp_profiles(SrtpPreference preference) noexcept;
-void factory_set_options(const NativePeerConnectionFactory &factory,
-                         const FfiFactoryOptions &options) noexcept;
 bool factory_audio_devices(const NativePeerConnectionFactory &factory,
                            bool recording, rust::Vec<FfiAudioDevice> &devices,
                            rust::String &error) noexcept;

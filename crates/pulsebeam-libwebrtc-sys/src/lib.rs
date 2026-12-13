@@ -41,7 +41,6 @@ pub use audio_decoder::{
     AudioDecoder, AudioDecoderError, AudioPacketInfo, AudioSpeechType, DecodableAudioFrame,
     DecodedAudio, ParsedAudioFrame,
 };
-mod configuration;
 mod data_channel;
 mod video_encoder_product;
 pub use video_encoder_product::OwnedVideoEncoder;
@@ -89,11 +88,6 @@ pub use task_queue_provider::{
 };
 mod timestamp;
 pub use timestamp::{FiniteTimestamp, TimeValueError, Timestamp};
-mod metronome;
-pub use metronome::{Metronome, MetronomeProvider, MetronomeTick, MetronomeTickError};
-pub(crate) use metronome::{
-    RustMetronome, metronome_present, metronome_request_tick, metronome_tick_period,
-};
 mod clock;
 pub use clock::{Clock, ClockProvider, ClockTimeBounds, RealTimeClockUnavailable, SimulatedClock};
 pub(crate) use clock::{
@@ -149,7 +143,6 @@ pub use codec::{
     VideoEncoderFactoryHandle, VideoFrame, VideoFrameBuffer, VideoRateControl, VideoRotation,
     VideoScalabilityMode,
 };
-pub use configuration::{FactoryOptions, NetworkAdapterMask, SslProtocolVersion};
 pub use data_channel::{
     DataChannel, DataChannelConfiguration, DataChannelCounters, DataChannelError,
     DataChannelErrorDetail, DataChannelEvent, DataChannelMessage, DataChannelMessageKind,

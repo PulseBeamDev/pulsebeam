@@ -207,12 +207,6 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         }
         let mut session =
             native_media::session(runtime, config.audio_input, config.video_input, loopback)?;
-        if loopback {
-            session.set_factory_options(rtc::FactoryOptions {
-                ignored_network_adapters: rtc::NetworkAdapterMask::NONE,
-                ..Default::default()
-            })?;
-        }
         let peer = session.create_peer(rtc::PeerConfiguration {
             enable_ipv6: loopback,
             always_negotiate_data_channels: !loopback,
