@@ -192,8 +192,8 @@ pub use production::{
 };
 #[cfg(feature = "native")]
 pub use video::{
-    CameraCapture, CameraCaptureStatus, CameraDevice, CameraFormat, CameraPixelFormat,
-    ScreenCapture, ScreenCaptureStatus, ScreenSource, WindowCapture, WindowSource,
+    CameraCaptureStatus, CameraDevice, CameraFormat, CameraPixelFormat, ScreenCaptureStatus,
+    ScreenSource,
 };
 pub use video::{
     DecodeTargetIndication, EncodedReceivedVideoFrame, EncodedVideoSink, MediaType,

@@ -107,7 +107,7 @@ rust_library(
 )
 
 RUNTIME_TARGETS = runtime_tests(
-    sources = glob(["tests/*.rs"], exclude = ["tests/device_smoke.rs"]),
+    sources = glob(["tests/*.rs"]),
     support = glob(["tests/common/**/*.rs", "tests/support/**/*.rs"], exclude = ["tests/common/callbacks.rs", "tests/common/signals.rs"]),
     fixtures = glob(["tests/fixtures/*.opus", "tests/fixtures/*.vp8"]),
 )

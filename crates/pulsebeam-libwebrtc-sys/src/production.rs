@@ -141,9 +141,7 @@ enum Source {
     Opus(EncodedAudioSource),
     Video(EncodedVideoSource),
     #[cfg(feature = "native")]
-    Camera(crate::CameraCapture),
-    #[cfg(feature = "native")]
-    Desktop(crate::ScreenCapture),
+    Capture(capture::Capture, crate::VideoSource),
 }
 impl Source {
     fn audio_source(&self) -> Result<&crate::AudioSource, PeerError> {
@@ -164,9 +162,7 @@ impl Source {
                 .map_err(|e| error(PeerErrorKind::Internal, &e.to_string())),
             Self::Video(source) => source.close().map_err(codec_error),
             #[cfg(feature = "native")]
-            Self::Camera(capture) => capture.stop(),
-            #[cfg(feature = "native")]
-            Self::Desktop(capture) => capture.stop(),
+            Self::Capture(device, source) => device.stop(source),
         }
     }
     fn video_track(
@@ -178,9 +174,7 @@ impl Source {
             Self::RawVideo(source) => factory.create_video_track(id, source),
             Self::Video(source) => source.create_track(factory, id),
             #[cfg(feature = "native")]
-            Self::Camera(capture) => factory.create_video_track(id, capture.source()),
-            #[cfg(feature = "native")]
-            Self::Desktop(capture) => factory.create_video_track(id, capture.source()),
+            Self::Capture(_, source) => factory.create_video_track(id, source),
             _ => Err(missing()),
         }
     }
