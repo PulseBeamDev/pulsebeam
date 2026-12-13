@@ -20,14 +20,14 @@ use retirement::SessionRetirement;
 pub use runtime::{ManagedRuntime, SessionRuntime, ThreadedRuntime};
 
 use crate::{
-    AudioDecoderFactory, AudioEncoderFactory, CodecError, DataChannel, DataChannelConfiguration,
-    DataChannelError, DataChannelEvent, DataChannelMessage, DataChannelSendResult,
-    EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource, EncodedReceivedVideoFrame,
-    EncodedVideoAccessUnit, EncodedVideoInput, EncodedVideoSink, EncodedVideoSource, IceCandidate,
-    OperationCompletion, OperationId, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
-    PeerDescriptions, PeerError, PeerErrorKind, PeerStatsSnapshot, RtpHeaderExtensionCapability,
-    RtpReceiver, RtpSender, RtpTransceiver, RtpTransceiverDirection, SessionDescription,
-    VideoCodecFormat, VideoRateControl, readiness::Readiness,
+    CodecError, DataChannel, DataChannelConfiguration, DataChannelError, DataChannelEvent,
+    DataChannelMessage, DataChannelSendResult, EncodedAudioFrame, EncodedAudioSink,
+    EncodedAudioSource, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoInput,
+    EncodedVideoSink, EncodedVideoSource, IceCandidate, OperationCompletion, OperationId,
+    PeerConnection, PeerConnectionEvent, PeerConnectionFactory, PeerDescriptions, PeerError,
+    PeerErrorKind, PeerStatsSnapshot, RtpHeaderExtensionCapability, RtpReceiver, RtpSender,
+    RtpTransceiver, RtpTransceiverDirection, SessionDescription, VideoCodecFormat,
+    VideoRateControl, readiness::Readiness,
 };
 
 #[path = "production_cleanup.rs"]
@@ -122,7 +122,7 @@ fn codec_error(value: CodecError) -> PeerError {
 #[derive(Clone, Debug, Default)]
 pub struct SessionConfig {
     /// Optional direct encoded-video format. H.264, VP8 and AV1 are accepted.
-    /// Reception is encoded-only; this does not advertise decoded H.264 output.
+    /// Decoding still uses the stock receiver codecs.
     pub video_format: Option<VideoCodecFormat>,
 }
 
@@ -358,7 +358,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     }
 
     /// Select stock PCM encoding, which is also the headless default.
-    /// An explicitly selected encoder factory is unchanged.
     pub fn pcm_audio(mut self) -> Self {
         self.pcm_audio = true;
         self
@@ -384,23 +383,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
     #[cfg(feature = "native")]
     pub fn native_audio(mut self, layer: crate::AudioDeviceLayer) -> Self {
         self.factory.audio_layer = layer;
-        self
-    }
-    /// Explicit selection, distinct from this builder's absent carrier default.
-    pub fn audio_encoder_factory(mut self, factory: &AudioEncoderFactory) -> Self {
-        self.factory.audio_encoder = Some(factory.clone());
-        self
-    }
-    pub fn audio_decoder_factory(mut self, factory: &AudioDecoderFactory) -> Self {
-        self.factory.audio_decoder = Some(factory.clone());
-        self
-    }
-    pub fn video_encoder_factory(mut self, factory: &crate::VideoEncoderFactoryHandle) -> Self {
-        self.factory.video_encoder = Some(factory.clone());
-        self
-    }
-    pub fn video_decoder_factory(mut self, factory: &crate::VideoDecoderFactoryHandle) -> Self {
-        self.factory.video_decoder = Some(factory.clone());
         self
     }
     /// Register a worker-sequence encode metronome without importing a local
@@ -2465,7 +2447,6 @@ impl<R: SessionRuntime> Session<R> {
     /// Observe ordered encoded video and native-decoded I420 on the SAME
     /// receiver. The ordered tap forwards original frames unchanged to the
     /// configured decoder; this does not select a codec or change interception.
-    /// A factory configured for encoded-only receive is refused as for raw video.
     /// Drain the two existing frame APIs independently. Dropped-frame counts
     /// aggregate both observer queues, not native decoder/playout losses.
     pub fn attach_raw_and_encoded_video(

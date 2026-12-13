@@ -51,7 +51,10 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
         .audio_processing(AudioProcessingConfig::default())
         .build()
         .unwrap();
-    assert!(raw.create_opus_source(1).is_err());
+    assert_eq!(
+        raw.create_opus_source(1).unwrap_err().kind,
+        PeerErrorKind::UnsupportedOperation
+    );
     assert!(raw.push_pcm(encoded_source, &pcm(0)).is_err());
     let source = raw.create_pcm_source().unwrap();
     let foreign_peer = encoded.create_peer(PeerConfiguration::default()).unwrap();
@@ -85,15 +88,6 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
     raw.close_source(source).unwrap();
     assert!(raw.push_pcm(source, &pcm(0)).is_err());
     raw.shutdown().unwrap();
-    // Explicit factories are not replaced by pcm_audio's absent-choice default.
-    assert!(
-        Session::builder(SessionConfig::default())
-            .pcm_audio()
-            .audio_encoder_factory(&AudioEncoderFactory::with_opus_frames().unwrap())
-            .audio_processing(AudioProcessingConfig::default())
-            .build()
-            .is_err()
-    );
 }
 
 #[derive(Default)]

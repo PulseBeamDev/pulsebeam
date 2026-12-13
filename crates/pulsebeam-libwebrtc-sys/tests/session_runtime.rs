@@ -160,20 +160,3 @@ fn only_the_threaded_session_is_movable() {
     let _ = <Session<ThreadedRuntime> as AmbiguousIfSync<_>>::check;
     let _ = <Session<ManagedRuntime> as AmbiguousIfSync<_>>::check;
 }
-
-#[test]
-fn encoded_audio_is_an_explicit_mode_independent_adapter() {
-    let mut raw = Session::with_runtime(ThreadedRuntime, SessionConfig::default())
-        .build()
-        .unwrap();
-    assert!(raw.create_pcm_source().is_ok());
-    assert!(raw.create_opus_source(1).is_err());
-    raw.shutdown().unwrap();
-    drop(raw);
-    let mut encoded = Session::with_runtime(ThreadedRuntime, SessionConfig::default())
-        .encoded_audio()
-        .build()
-        .unwrap();
-    assert!(encoded.create_opus_source(1).is_ok());
-    assert!(encoded.create_pcm_source().is_err());
-}

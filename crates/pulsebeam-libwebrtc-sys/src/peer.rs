@@ -532,31 +532,23 @@ impl FactorySettings {
         pcm: bool,
         input: Option<&crate::EncodedVideoInput>,
     ) -> Result<Self, crate::CodecError> {
-        if self.audio_encoder.is_none() {
-            self.audio_encoder = Some(if pcm {
-                AudioEncoderFactory::builtin()?
-            } else {
-                AudioEncoderFactory::with_opus_frames()?
-            });
-        }
-        if self.audio_decoder.is_none() {
-            self.audio_decoder = Some(if pcm {
-                AudioDecoderFactory::builtin()?
-            } else {
-                AudioDecoderFactory::builtin_opus()?
-            });
-        }
-        if let Some(input) = input {
-            if self.video_encoder.is_some() {
-                return Err(crate::CodecError::InvalidConfiguration);
-            }
-            self.video_encoder = Some(input.encoder_factory());
-            if self.video_decoder.is_none() {
-                self.video_decoder = Some(input.encoded_receive_factory()?);
-            }
-        } else if self.video_decoder.is_none() && self.video_encoder.is_none() {
-            self.video_encoder = Some(VideoEncoderFactoryHandle::builtin()?);
-        }
+        let (encoder, decoder) = if pcm {
+            (
+                AudioEncoderFactory::builtin()?,
+                AudioDecoderFactory::builtin()?,
+            )
+        } else {
+            (
+                AudioEncoderFactory::with_opus_frames()?,
+                AudioDecoderFactory::builtin_opus()?,
+            )
+        };
+        self.audio_encoder = Some(encoder);
+        self.audio_decoder = Some(decoder);
+        self.video_encoder = Some(match input {
+            Some(input) => input.encoder_factory(),
+            None => VideoEncoderFactoryHandle::builtin()?,
+        });
         Ok(self)
     }
 

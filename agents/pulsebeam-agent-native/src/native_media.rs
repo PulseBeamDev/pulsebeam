@@ -526,12 +526,6 @@ pub(crate) fn session<R: rtc::SessionRuntime>(
     if video == VideoInput::EncodedH264 {
         builder = builder.h264_profiles([64, 128, 255]);
     }
-    // Encoded input's default interception factory is not a decoded receiver.
-    // Both runtimes deliberately use the stock H.264 decoder here.
-    let decoder = rtc::VideoDecoderFactoryHandle::builtin().map_err(|error| rtc::PeerError {
-        kind: rtc::PeerErrorKind::NativeConstruction,
-        message: error.to_string(),
-    })?;
     #[cfg(feature = "sim")]
     if tracing::enabled!(target: crate::native_packet_diagnostics::TARGET, tracing::Level::TRACE)
         || tracing::enabled!(target: crate::native_packet_diagnostics::CC_TARGET, tracing::Level::TRACE)
@@ -542,5 +536,5 @@ pub(crate) fn session<R: rtc::SessionRuntime>(
     if loopback {
         builder = builder.loopback_only();
     }
-    builder.video_decoder_factory(&decoder).build()
+    builder.build()
 }

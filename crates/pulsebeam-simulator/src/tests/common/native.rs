@@ -415,7 +415,6 @@ impl NativeHost {
         let (runtime, lease) = self.runtime()?;
         let session = Session::with_runtime(runtime, SessionConfig { video_format })
             .encoded_audio()
-            .video_decoder_factory(&pulsebeam_rtc_simulation::VideoDecoderFactoryHandle::builtin()?)
             .build()?;
         Ok((lease, session))
     }
