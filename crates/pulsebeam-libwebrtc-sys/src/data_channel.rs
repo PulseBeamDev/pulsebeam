@@ -227,11 +227,8 @@ pub enum DataChannelEvent {
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<pulsebeam_webrtc_sys::DataChannel>();
 /// ```
-#[derive(Clone)]
-pub struct DataChannel(Rc<DataChannelInner>);
-
-struct DataChannelInner {
-    // The last alias unregisters the observer before releasing the peer roles.
+pub struct DataChannel {
+    // Unregister the native observer before releasing the peer roles.
     native: cxx::UniquePtr<ffi::NativeDataChannel>,
     _peer: Rc<PeerInner>,
 }
@@ -247,14 +244,6 @@ impl fmt::Debug for DataChannel {
 }
 
 impl PeerConnection {
-    pub fn create_data_channel(
-        &self,
-        label: &str,
-        configuration: DataChannelConfiguration,
-    ) -> Result<DataChannel, crate::PeerErrorBytes> {
-        self.create_data_channel_bytes(label.as_bytes(), Some(configuration))
-    }
-
     /// `None` passes a null configuration to the native creation operation.
     /// Labels, protocols and native error diagnostics retain their actual bytes.
     pub fn create_data_channel_bytes(
@@ -304,16 +293,10 @@ impl DataChannel {
         native: cxx::UniquePtr<ffi::NativeDataChannel>,
         peer: Rc<PeerInner>,
     ) -> Self {
-        Self(Rc::new(DataChannelInner {
+        Self {
             native,
             _peer: peer,
-        }))
-    }
-
-    /// Aliases share one observer, inbox and asynchronous send budget. Dropping
-    /// an alias does not close the channel until its final owner is released.
-    pub fn same_resource(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        }
     }
 
     pub fn receive_queue_limits() -> DataChannelReceiveQueueLimits {
@@ -334,7 +317,7 @@ impl DataChannel {
     /// by the engine rather than copied from the request.
     pub fn configuration(&self) -> DataChannelConfiguration {
         DataChannelConfiguration {
-            reliable: self.reliable(),
+            reliable: ffi::data_channel_reliable(self.native()),
             ordered: ffi::data_channel_ordered(self.native()),
             max_retransmit_time_ms: optional_i32(ffi::data_channel_max_retransmit_time_ms(
                 self.native(),
@@ -349,11 +332,6 @@ impl DataChannel {
 
     pub fn state(&self) -> DataChannelState {
         state(ffi::data_channel_state(self.native()))
-    }
-
-    /// Native reliability property, not an inference from ordered delivery.
-    pub fn reliable(&self) -> bool {
-        ffi::data_channel_reliable(self.native())
     }
 
     pub fn counters(&self) -> DataChannelCounters {
@@ -494,7 +472,7 @@ impl DataChannel {
     }
 
     fn native(&self) -> &ffi::NativeDataChannel {
-        self.0.native.as_ref().expect("validated data channel")
+        self.native.as_ref().expect("validated data channel")
     }
 }
 

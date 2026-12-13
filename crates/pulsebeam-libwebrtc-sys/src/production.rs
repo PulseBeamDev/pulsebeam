@@ -964,18 +964,17 @@ impl<R: SessionRuntime> Session<R> {
         self.channels.insert(id, Resource { peer, value });
         Ok(id)
     }
+    fn channel(&mut self, channel: SessionChannelId) -> Result<&mut DataChannel, PeerError> {
+        Ok(&mut self.channels.get_mut(&channel).ok_or_else(missing)?.value)
+    }
+
     pub fn send(
         &mut self,
         channel: SessionChannelId,
         message: DataChannelMessage,
     ) -> Result<DataChannelSendResult, PeerError> {
         self.check_open()?;
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .send(message))
+        Ok(self.channel(channel)?.send(message))
     }
     /// Admit a bounded native send without blocking on network-thread completion.
     /// Consume `SendComplete` from `try_channel_event` for the terminal result.
@@ -985,11 +984,7 @@ impl<R: SessionRuntime> Session<R> {
         message: DataChannelMessage,
     ) -> Result<crate::DataChannelSendId, PeerError> {
         self.check_open()?;
-        self.channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .send_async(message)
+        self.channel(channel)?.send_async(message)
     }
 
     /// Independently sampled native cumulative transport counters.
@@ -997,86 +992,42 @@ impl<R: SessionRuntime> Session<R> {
         &mut self,
         channel: SessionChannelId,
     ) -> Result<crate::DataChannelCounters, PeerError> {
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .counters())
+        Ok(self.channel(channel)?.counters())
     }
     pub fn channel_configuration(
         &mut self,
         channel: SessionChannelId,
     ) -> Result<DataChannelConfiguration, PeerError> {
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .configuration())
+        Ok(self.channel(channel)?.configuration())
     }
 
     pub fn channel_label(&mut self, channel: SessionChannelId) -> Result<Vec<u8>, PeerError> {
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .label())
+        Ok(self.channel(channel)?.label())
     }
 
     pub fn channel_state(
         &mut self,
         channel: SessionChannelId,
     ) -> Result<crate::DataChannelState, PeerError> {
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .state())
-    }
-
-    pub fn channel_reliable(&mut self, channel: SessionChannelId) -> Result<bool, PeerError> {
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .reliable())
+        Ok(self.channel(channel)?.state())
     }
 
     pub fn channel_buffered_amount(&mut self, channel: SessionChannelId) -> Result<u64, PeerError> {
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .buffered_amount())
+        Ok(self.channel(channel)?.buffered_amount())
     }
 
     pub fn try_channel_event(
         &mut self,
         channel: SessionChannelId,
     ) -> Result<Option<DataChannelEvent>, PeerError> {
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .try_next_event())
+        Ok(self.channel(channel)?.try_next_event())
     }
     /// Copy the engine's current data-channel error without protocol progress.
     pub fn channel_error(
         &mut self,
         channel: SessionChannelId,
     ) -> Result<Option<DataChannelError>, PeerError> {
-        Ok(self
-            .channels
-            .get(&channel)
-            .ok_or_else(missing)?
-            .value
-            .error())
+        Ok(self.channel(channel)?.error())
     }
 
     /// Register/unregister native callbacks, retaining already-owned events.
@@ -1086,11 +1037,7 @@ impl<R: SessionRuntime> Session<R> {
         channel: SessionChannelId,
         enabled: bool,
     ) -> Result<(), PeerError> {
-        self.channels
-            .get_mut(&channel)
-            .ok_or_else(missing)?
-            .value
-            .set_event_observation(enabled);
+        self.channel(channel)?.set_event_observation(enabled);
         Ok(())
     }
 
@@ -1111,13 +1058,9 @@ impl<R: SessionRuntime> Session<R> {
     }
 
     pub fn close_channel(&mut self, channel: SessionChannelId) -> Result<(), PeerError> {
-        self.channels.get(&channel).ok_or_else(missing)?;
+        let resource = self.channels.get_mut(&channel).ok_or_else(missing)?;
         self.factory.check_control_call()?;
-        self.channels
-            .get_mut(&channel)
-            .ok_or_else(missing)?
-            .value
-            .close()
+        resource.value.close()
     }
 
     /// Forward native bandwidth-estimation constraints without a binding allocator.

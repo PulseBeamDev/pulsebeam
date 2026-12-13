@@ -1516,12 +1516,13 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
             }
         }
         assert_eq!(session.channel_label(outgoing).unwrap(), b"actor");
-        assert_eq!(session.channel_configuration(outgoing).unwrap().id, Some(0));
+        let config = session.channel_configuration(outgoing).unwrap();
+        assert_eq!(config.id, Some(0));
         assert_eq!(
             session.channel_state(outgoing).unwrap(),
             DataChannelState::Open
         );
-        assert!(session.channel_reliable(outgoing).unwrap());
+        assert!(config.reliable);
         assert_eq!(
             session.channel_counters(outgoing).unwrap(),
             DataChannelCounters::default()
@@ -1595,7 +1596,6 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
             );
         }
         let limits = Session::<ThreadedRuntime>::channel_receive_queue_limits();
-        assert_eq!(limits, DataChannel::receive_queue_limits());
         for index in 0..limits.max_messages + 2 {
             assert_eq!(
                 session

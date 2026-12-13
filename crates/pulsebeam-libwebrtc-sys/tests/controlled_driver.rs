@@ -107,11 +107,9 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
             },
         )
         .unwrap();
-    assert_eq!(
-        session.channel_configuration(channel).unwrap().priority,
-        Some(pulsebeam_webrtc_sys::DataChannelPriority::Custom(67))
-    );
-    assert!(!session.channel_reliable(channel).unwrap());
+    let config = session.channel_configuration(channel).unwrap();
+    assert_eq!(config.priority, Some(DataChannelPriority::Custom(67)));
+    assert!(!config.reliable);
     assert!(!world.pump(1024).blocked);
     let negotiation = std::iter::from_fn(|| session.try_peer_event(peer).unwrap())
         .find_map(|event| {

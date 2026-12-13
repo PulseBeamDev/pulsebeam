@@ -33,10 +33,16 @@ pub fn completed(
     );
 }
 
-pub fn start_gathering(tick: &mut impl FnMut(), session: &mut Managed, peer: SessionPeerId) {
+pub fn start_gathering(
+    tick: &mut impl FnMut(),
+    session: &mut Managed,
+    peer: SessionPeerId,
+) -> (OperationId, Vec<SessionEvent>) {
+    let mut events = Vec::new();
     let operation = session.create_offer(peer).unwrap();
-    let offer = completed(tick, session, peer, operation, &mut Vec::new()).unwrap();
-    session.set_local_description(peer, offer).unwrap();
+    let offer = completed(tick, session, peer, operation, &mut events).unwrap();
+    assert_eq!(offer.kind, SessionDescriptionType::Offer);
+    (session.set_local_description(peer, offer).unwrap(), events)
 }
 
 pub fn gathered(
@@ -80,15 +86,13 @@ pub fn negotiate(
     b: &mut Managed,
     bob: SessionPeerId,
 ) -> (Vec<SessionEvent>, Vec<SessionEvent>) {
-    let mut left = Vec::new();
     let mut right = Vec::new();
     let first = a.descriptions(alice).unwrap().current_local.is_none();
-    let id = a.create_offer(alice).unwrap();
-    let offer = completed(tick, a, alice, id, &mut left).unwrap();
-    assert!(offer.sdp.contains("m=application"));
-    let id = a.set_local_description(alice, offer).unwrap();
+    let (id, mut left) = start_gathering(tick, a, alice);
     completed(tick, a, alice, id, &mut left);
     let offer = gathered(tick, a, alice, &mut left);
+    assert!(offer.sdp.contains("m=application"));
+    assert_eq!(offer.kind, SessionDescriptionType::Offer);
     assert!(offer.sdp.contains("a=fingerprint:sha-256 "));
     check(&offer.sdp);
     assert_eq!(
@@ -105,6 +109,7 @@ pub fn negotiate(
     let id = b.set_local_description(bob, answer).unwrap();
     completed(tick, b, bob, id, &mut right);
     let answer = gathered(tick, b, bob, &mut right);
+    assert_eq!(answer.kind, SessionDescriptionType::Answer);
     assert!(answer.sdp.contains("a=fingerprint:sha-256 "));
     check(&answer.sdp);
     let id = a.set_remote_description(alice, answer).unwrap();

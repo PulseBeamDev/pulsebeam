@@ -680,7 +680,7 @@ fn run_media_with_logs(
             audio_tracks.push(audio_track);
         }
         let outgoing = peers[0]
-            .create_data_channel("media-control", DataChannelConfiguration::default())
+            .create_data_channel_bytes(b"media-control", Some(Default::default()))
             .unwrap();
         let mut observations = Observations {
             impaired,
