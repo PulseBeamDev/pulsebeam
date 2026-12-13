@@ -2949,6 +2949,15 @@ fn controlled_peer_admission_and_pending_close_preserve_exact_outcomes() {
             .create_peer_connection(PeerConfiguration::default())
             .unwrap();
         let mut accepted = std::collections::HashSet::new();
+        for _ in 0..63 {
+            accepted.insert(
+                peer.set_remote_description(SessionDescription {
+                    kind: SessionDescriptionType::Offer,
+                    sdp: "invalid".into(),
+                })
+                .unwrap(),
+            );
+        }
         accepted.insert(peer.create_offer().unwrap());
         // Keep one real native SDP callback pending; queuing more behind it
         // is rejected rather than creating upstream shutdown callback hazards.
@@ -2956,16 +2965,6 @@ fn controlled_peer_admission_and_pending_close_preserve_exact_outcomes() {
             peer.create_offer().unwrap_err().kind,
             PeerErrorKind::ResourceExhausted
         );
-        for _ in 0..63 {
-            accepted.insert(
-                peer.add_ice_candidate(IceCandidate {
-                    sdp_mid: "unit".into(),
-                    sdp_mline_index: 0,
-                    candidate: "not a candidate".into(),
-                })
-                .unwrap(),
-            );
-        }
         let before = peer.event_observation();
         assert_eq!(before.admitted_operations, 64);
         assert!(

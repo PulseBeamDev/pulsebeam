@@ -3,7 +3,7 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     marker::PhantomData,
     sync::{
         Arc,
@@ -107,7 +107,6 @@ resource_id!(
 );
 
 static NEXT_RESOURCE: AtomicU64 = AtomicU64::new(1);
-const MAX_OUTSTANDING_OPERATIONS: usize = 64;
 
 fn next_id() -> Result<u64, PeerError> {
     NEXT_RESOURCE
@@ -156,10 +155,6 @@ enum StreamTrack {
     Video(crate::VideoTrack),
 }
 
-struct Peer {
-    value: PeerConnection,
-    outstanding: HashSet<OperationId>,
-}
 struct Resource<T> {
     peer: SessionPeerId,
     value: T,
@@ -456,7 +451,7 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     camera_options: HashMap<SessionCameraOptionsId, crate::CameraCaptureOptions>,
     #[cfg(feature = "native")]
     desktop_metadata: HashMap<SessionDesktopMetadataId, crate::DesktopCaptureMetadata>,
-    peers: HashMap<SessionPeerId, Peer>,
+    peers: HashMap<SessionPeerId, PeerConnection>,
     input: Option<EncodedVideoInput>,
     // Release defaults after native peer dependents, before their role owners.
     video_bitrate_allocator_factory: Option<crate::VideoBitrateAllocatorFactory>,
@@ -1336,13 +1331,7 @@ impl<R: SessionRuntime> Session<R> {
         let value = self
             .factory
             .create_peer_connection_with_dependencies(config, dependencies)?;
-        self.peers.insert(
-            id,
-            Peer {
-                value,
-                outstanding: HashSet::new(),
-            },
-        );
+        self.peers.insert(id, value);
         Ok(id)
     }
 
@@ -1350,11 +1339,11 @@ impl<R: SessionRuntime> Session<R> {
     /// migrations; it contains no peer-affine references.
     pub fn peer_configuration(&self, peer: SessionPeerId) -> Result<RtcConfiguration, PeerError> {
         self.check_open()?;
-        let peer = self.peers.get(&peer).ok_or_else(missing)?;
-        if peer.value.inner.closed.get() {
+        let peer = self.peer(peer)?;
+        if peer.inner.closed.get() {
             return Err(error(PeerErrorKind::Closed, "peer is closed"));
         }
-        Ok(peer.value.configuration())
+        Ok(peer.configuration())
     }
 
     /// Read binding RTP admission diagnostics without an SDK role hop. Remains
@@ -1363,12 +1352,7 @@ impl<R: SessionRuntime> Session<R> {
         &self,
         peer: SessionPeerId,
     ) -> Result<Option<crate::CallAdmissionStats>, PeerError> {
-        Ok(self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .call_admission_stats())
+        Ok(self.peer(peer)?.call_admission_stats())
     }
 
     pub fn set_peer_configuration(
@@ -1377,39 +1361,30 @@ impl<R: SessionRuntime> Session<R> {
         config: RtcConfiguration,
     ) -> Result<(), PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .set_configuration(config)
+        self.peer(peer)?.set_configuration(config)
+    }
+
+    fn peer(&self, peer: SessionPeerId) -> Result<&PeerConnection, PeerError> {
+        self.peers.get(&peer).ok_or_else(missing)
     }
 
     fn operation(
-        &mut self,
+        &self,
         peer: SessionPeerId,
         submit: impl FnOnce(&PeerConnection) -> Result<OperationId, PeerError>,
     ) -> Result<OperationId, PeerError> {
         self.check_open()?;
-        let peer = self.peers.get_mut(&peer).ok_or_else(missing)?;
-        Self::submit_operation(peer, submit)
+        Self::submit_operation(self.peer(peer)?, submit)
     }
+
     fn submit_operation<E: From<PeerError>>(
-        peer: &mut Peer,
+        peer: &PeerConnection,
         submit: impl FnOnce(&PeerConnection) -> Result<OperationId, E>,
     ) -> Result<OperationId, E> {
-        if peer.value.inner.closed.get() {
+        if peer.inner.closed.get() {
             return Err(error(PeerErrorKind::Closed, "peer is closed").into());
         }
-        if peer.outstanding.len() >= MAX_OUTSTANDING_OPERATIONS {
-            return Err(error(
-                PeerErrorKind::ResourceExhausted,
-                "consume operation outcomes before submitting more work (limit 64)",
-            )
-            .into());
-        }
-        let id = submit(&peer.value)?;
-        peer.outstanding.insert(id);
-        Ok(id)
+        submit(peer)
     }
 
     pub fn create_offer(&mut self, peer: SessionPeerId) -> Result<OperationId, PeerError> {
@@ -1417,11 +1392,7 @@ impl<R: SessionRuntime> Session<R> {
     }
     pub fn restart_ice(&mut self, peer: SessionPeerId) -> Result<(), PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .restart_ice()
+        self.peer(peer)?.restart_ice()
     }
     pub fn should_fire_negotiation_needed(
         &mut self,
@@ -1429,11 +1400,7 @@ impl<R: SessionRuntime> Session<R> {
         event_id: u32,
     ) -> Result<bool, PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .should_fire_negotiation_needed(event_id)
+        self.peer(peer)?.should_fire_negotiation_needed(event_id)
     }
     pub fn set_local_description_auto(
         &mut self,
@@ -1447,11 +1414,7 @@ impl<R: SessionRuntime> Session<R> {
         settings: crate::BandwidthEstimationSettings,
     ) -> Result<(), PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .reconfigure_bandwidth_estimation(settings)
+        self.peer(peer)?.reconfigure_bandwidth_estimation(settings)
     }
     /// Generic SDK SetTrack for existing audio/video senders. None detaches.
     /// The boolean is the native acceptance result, not a fabricated RTCError.
@@ -1478,10 +1441,7 @@ impl<R: SessionRuntime> Session<R> {
         enabled: bool,
     ) -> Result<(), PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
+        self.peer(peer)?
             .set_data_channel_message_observation(enabled)
     }
     pub fn add_ice_candidate_sync(
@@ -1490,11 +1450,7 @@ impl<R: SessionRuntime> Session<R> {
         candidate: IceCandidate,
     ) -> Result<IceCandidateDisposition, PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .add_ice_candidate_sync(candidate)
+        self.peer(peer)?.add_ice_candidate_sync(candidate)
     }
     pub fn add_ice_candidate_sync_bytes(
         &mut self,
@@ -1511,7 +1467,6 @@ impl<R: SessionRuntime> Session<R> {
                 kind: PeerErrorKind::InvalidParameter,
                 message: b"resource does not belong to this session".to_vec(),
             })?
-            .value
             .add_ice_candidate_sync_bytes(candidate)
     }
     pub fn remove_ice_candidate_bytes(
@@ -1529,7 +1484,6 @@ impl<R: SessionRuntime> Session<R> {
                 kind: PeerErrorKind::InvalidParameter,
                 message: b"resource does not belong to this session".to_vec(),
             })?
-            .value
             .remove_ice_candidate_bytes(candidate)
     }
     pub fn remove_ice_candidate(
@@ -1538,18 +1492,7 @@ impl<R: SessionRuntime> Session<R> {
         candidate: IceCandidate,
     ) -> Result<IceCandidateDisposition, PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .remove_ice_candidate(candidate)
-    }
-    pub fn add_ice_candidate_bytes(
-        &mut self,
-        peer: SessionPeerId,
-        candidate: crate::IceCandidateBytes,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |value| value.add_ice_candidate_bytes(candidate))
+        self.peer(peer)?.remove_ice_candidate(candidate)
     }
     pub fn create_answer(&mut self, peer: SessionPeerId) -> Result<OperationId, PeerError> {
         self.operation(peer, PeerConnection::create_answer)
@@ -1584,13 +1527,6 @@ impl<R: SessionRuntime> Session<R> {
             value.set_remote_description_bytes(description)
         })
     }
-    pub fn add_ice_candidate(
-        &mut self,
-        peer: SessionPeerId,
-        candidate: IceCandidate,
-    ) -> Result<OperationId, PeerError> {
-        self.operation(peer, |p| p.add_ice_candidate(candidate))
-    }
     pub fn request_stats(&mut self, peer: SessionPeerId) -> Result<OperationId, PeerError> {
         self.operation(peer, PeerConnection::request_stats)
     }
@@ -1600,7 +1536,7 @@ impl<R: SessionRuntime> Session<R> {
         level: crate::LegacyStatsOutputLevel,
     ) -> Result<OperationId, crate::LegacyStatsRequestError> {
         self.check_open()?;
-        let peer = self.peers.get_mut(&peer).ok_or_else(missing)?;
+        let peer = self.peer(peer)?;
         Self::submit_operation(peer, |p| p.request_legacy_stats(level))
     }
     pub fn request_legacy_stats_with_track(
@@ -1618,7 +1554,7 @@ impl<R: SessionRuntime> Session<R> {
                     .ok_or_else(missing)
             })
             .transpose()?;
-        let peer = self.peers.get_mut(&peer).ok_or_else(missing)?;
+        let peer = self.peer(peer)?;
         Self::submit_operation(peer, |p| {
             p.request_legacy_stats_with_track(selector.as_ref(), level)
         })
@@ -1629,7 +1565,7 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<OperationId, PeerError> {
         self.check_open()?;
         let sender = self.senders.get(&sender).ok_or_else(missing)?;
-        let peer = self.peers.get_mut(&sender.peer).ok_or_else(missing)?;
+        let peer = self.peer(sender.peer)?;
         Self::submit_operation(peer, |p| p.request_sender_stats(&sender.value))
     }
     pub fn request_receiver_stats(
@@ -1638,7 +1574,7 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<OperationId, PeerError> {
         self.check_open()?;
         let receiver = self.receivers.get(&receiver).ok_or_else(missing)?;
-        let peer = self.peers.get_mut(&receiver.peer).ok_or_else(missing)?;
+        let peer = self.peer(receiver.peer)?;
         Self::submit_operation(peer, |p| p.request_receiver_stats(&receiver.value))
     }
     /// A selector may belong to another peer in this session; native selection
@@ -1653,7 +1589,7 @@ impl<R: SessionRuntime> Session<R> {
             .map(|id| self.senders.get(&id).ok_or_else(missing))
             .transpose()?
             .map(|r| &r.value);
-        let peer = self.peers.get_mut(&peer).ok_or_else(missing)?;
+        let peer = self.peer(peer)?;
         Self::submit_operation(peer, |p| p.request_stats_with_sender_selector(selector))
     }
     pub fn request_stats_with_receiver_selector(
@@ -1666,24 +1602,16 @@ impl<R: SessionRuntime> Session<R> {
             .map(|id| self.receivers.get(&id).ok_or_else(missing))
             .transpose()?
             .map(|r| &r.value);
-        let peer = self.peers.get_mut(&peer).ok_or_else(missing)?;
+        let peer = self.peer(peer)?;
         Self::submit_operation(peer, |p| p.request_stats_with_receiver_selector(selector))
     }
     pub fn clear_stats_cache(&mut self, peer: SessionPeerId) -> Result<(), PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .clear_stats_cache();
+        self.peer(peer)?.clear_stats_cache();
         Ok(())
     }
     pub fn descriptions(&self, peer: SessionPeerId) -> Result<PeerDescriptions, PeerError> {
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .descriptions()
+        self.peer(peer)?.descriptions()
     }
 
     pub fn peer_ice_snapshot(
@@ -1691,12 +1619,7 @@ impl<R: SessionRuntime> Session<R> {
         peer: SessionPeerId,
     ) -> Result<crate::PeerIceSnapshot, PeerError> {
         self.check_open()?;
-        Ok(self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .ice_snapshot())
+        Ok(self.peer(peer)?.ice_snapshot())
     }
     pub fn peer_ice_connection_state(
         &mut self,
@@ -1723,47 +1646,28 @@ impl<R: SessionRuntime> Session<R> {
         &mut self,
         peer: SessionPeerId,
     ) -> Result<crate::SignalingState, PeerError> {
-        Ok(self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .signaling_state())
+        Ok(self.peer(peer)?.signaling_state())
     }
 
     pub fn peer_connection_state(
         &mut self,
         peer: SessionPeerId,
     ) -> Result<crate::ConnectionState, PeerError> {
-        Ok(self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .peer_connection_state())
+        Ok(self.peer(peer)?.peer_connection_state())
     }
 
     pub fn peer_ice_gathering_state(
         &mut self,
         peer: SessionPeerId,
     ) -> Result<crate::IceGatheringState, PeerError> {
-        Ok(self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .ice_gathering_state())
+        Ok(self.peer(peer)?.ice_gathering_state())
     }
 
     pub fn descriptions_bytes(
         &mut self,
         peer: SessionPeerId,
     ) -> Result<crate::PeerDescriptionBytes, PeerError> {
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .descriptions_bytes()
+        self.peer(peer)?.descriptions_bytes()
     }
 
     /// Activity notification only, not proof of a particular queued event.
@@ -1784,43 +1688,27 @@ impl<R: SessionRuntime> Session<R> {
         &mut self,
         peer: SessionPeerId,
     ) -> Result<Option<SessionEvent>, PeerError> {
-        let value = self.peers.get_mut(&peer).ok_or_else(missing)?;
-        let Some(event) = value.value.try_next_event() else {
+        let Some(event) = self.peer(peer)?.try_next_event() else {
             return Ok(None);
         };
         let event = match event {
-            PeerConnectionEvent::LegacyStats(stats) => {
-                value.outstanding.remove(&stats.operation_id);
-                SessionEvent::LegacyStats(stats)
-            }
-            PeerConnectionEvent::Stats(stats) => {
-                value.outstanding.remove(&stats.operation_id);
-                SessionEvent::Stats(stats)
-            }
-            PeerConnectionEvent::OperationComplete(done) => {
-                value.outstanding.remove(&done.operation_id);
-                SessionEvent::OperationComplete(done)
-            }
+            PeerConnectionEvent::LegacyStats(stats) => SessionEvent::LegacyStats(stats),
+            PeerConnectionEvent::Stats(stats) => SessionEvent::Stats(stats),
+            PeerConnectionEvent::OperationComplete(done) => SessionEvent::OperationComplete(done),
             PeerConnectionEvent::OperationCompleteBytes {
                 operation_id,
                 description,
-            } => {
-                value.outstanding.remove(&operation_id);
-                SessionEvent::OperationCompleteBytes {
-                    operation_id,
-                    description,
-                }
-            }
+            } => SessionEvent::OperationCompleteBytes {
+                operation_id,
+                description,
+            },
             PeerConnectionEvent::OperationFailedBytes {
                 operation_id,
                 error,
-            } => {
-                value.outstanding.remove(&operation_id);
-                SessionEvent::OperationFailedBytes {
-                    operation_id,
-                    error,
-                }
-            }
+            } => SessionEvent::OperationFailedBytes {
+                operation_id,
+                error,
+            },
             PeerConnectionEvent::IceSelectedCandidatePairChanged(value) => {
                 SessionEvent::IceSelectedCandidatePairChanged(value)
             }
@@ -1924,12 +1812,7 @@ impl<R: SessionRuntime> Session<R> {
     ) -> Result<SessionChannelId, crate::PeerErrorBytes> {
         self.check_open()?;
         let id = SessionChannelId(next_id()?);
-        let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .create_data_channel_bytes(label, config)?;
+        let value = self.peer(peer)?.create_data_channel_bytes(label, config)?;
         self.channels.insert(id, Resource { peer, value });
         Ok(id)
     }
@@ -2103,7 +1986,6 @@ impl<R: SessionRuntime> Session<R> {
         self.peers
             .get(&peer)
             .ok_or(crate::EventLogError::Closed)?
-            .value
             .start_event_log(output, period)
     }
 
@@ -2115,7 +1997,6 @@ impl<R: SessionRuntime> Session<R> {
         self.peers
             .get(&peer)
             .ok_or(crate::EventLogError::Closed)?
-            .value
             .stop_event_log()
     }
     /// Forward native bandwidth-estimation constraints without a binding allocator.
@@ -2127,11 +2008,7 @@ impl<R: SessionRuntime> Session<R> {
         maximum: Option<u32>,
     ) -> Result<(), PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .set_bitrate(minimum, start, maximum)
+        self.peer(peer)?.set_bitrate(minimum, start, maximum)
     }
     /// Current binding observation backlog, separate from native transport
     /// buffering and already-returned owned outputs.
@@ -2139,12 +2016,7 @@ impl<R: SessionRuntime> Session<R> {
         &self,
         peer: SessionPeerId,
     ) -> Result<crate::PeerEventObservation, PeerError> {
-        Ok(self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .event_observation())
+        Ok(self.peer(peer)?.event_observation())
     }
 
     /// Idempotently retire one producer and release its actor-owned entry.
@@ -4251,10 +4123,7 @@ impl<R: SessionRuntime> Session<R> {
         enabled: bool,
     ) -> Result<(), PeerError> {
         self.check_open()?;
-        self.peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
+        self.peer(peer)?
             .set_native_audio_enabled(recording, enabled)
     }
 
@@ -4458,7 +4327,7 @@ impl<R: SessionRuntime> Session<R> {
         processing: Option<crate::AudioProcessingOptions>,
     ) -> Result<SessionTransceiverId, PeerError> {
         self.check_open()?;
-        let target = &self.peers.get(&peer).ok_or_else(missing)?.value;
+        let target = self.peer(peer)?;
         if target.inner.closed.get() {
             return Err(error(PeerErrorKind::Closed, "peer is closed"));
         }
@@ -4485,7 +4354,7 @@ impl<R: SessionRuntime> Session<R> {
         processing: Option<crate::AudioProcessingOptions>,
     ) -> Result<SessionTransceiverId, PeerError> {
         self.check_open()?;
-        let target = &self.peers.get(&peer).ok_or_else(missing)?.value;
+        let target = self.peer(peer)?;
         if target.inner.closed.get() {
             return Err(error(PeerErrorKind::Closed, "peer is closed"));
         }
@@ -4512,12 +4381,7 @@ impl<R: SessionRuntime> Session<R> {
             return Err(missing());
         };
         let track = self.factory.create_encoded_audio_track(track_id, source)?;
-        let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .add_audio_transceiver(&track, direction)?;
+        let value = self.peer(peer)?.add_audio_transceiver(&track, direction)?;
         self.insert_transceiver(peer, value)
     }
     /// Add a transceiver with no sending source, using the complete SDK init.
@@ -4528,12 +4392,7 @@ impl<R: SessionRuntime> Session<R> {
         init: &crate::RtpTransceiverInit,
     ) -> Result<SessionTransceiverId, crate::RtpSenderOperationError> {
         self.check_open()?;
-        let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .add_transceiver(kind, init)?;
+        let value = self.peer(peer)?.add_transceiver(kind, init)?;
         Ok(self.insert_transceiver(peer, value)?)
     }
 
@@ -4550,10 +4409,7 @@ impl<R: SessionRuntime> Session<R> {
         self.check_open()?;
         let track = &self.media_tracks.get(&track).ok_or_else(missing)?.value;
         let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
+            .peer(peer)?
             .add_media_transceiver_with_init(track, init)?;
         Ok(self.insert_transceiver(peer, value)?)
     }
@@ -4574,10 +4430,7 @@ impl<R: SessionRuntime> Session<R> {
             .audio_source()?;
         let track = self.factory.create_audio_track(track_id, source)?;
         let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
+            .peer(peer)?
             .add_audio_transceiver_with_init(&track, init)?;
         Ok(self.insert_transceiver(peer, value)?)
     }
@@ -4596,10 +4449,7 @@ impl<R: SessionRuntime> Session<R> {
             .ok_or_else(missing)?
             .video_track(&self.factory, track_id)?;
         let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
+            .peer(peer)?
             .add_video_transceiver_with_init(&track, init)?;
         Ok(self.insert_transceiver(peer, value)?)
     }
@@ -4618,10 +4468,7 @@ impl<R: SessionRuntime> Session<R> {
             .ok_or_else(missing)?
             .video_track(&self.factory, track_id)?;
         let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
+            .peer(peer)?
             .add_video_transceiver_with_rids(&track, direction, rids)?;
         self.insert_transceiver(peer, value)
     }
@@ -6252,11 +6099,7 @@ impl<R: SessionRuntime> Session<R> {
         {
             observer.value.unregister_observer();
         }
-        self.peers
-            .get_mut(&peer)
-            .ok_or_else(missing)?
-            .value
-            .close()?;
+        self.peers.get_mut(&peer).ok_or_else(missing)?.close()?;
         for resource in self.channels.values_mut().filter(|v| v.peer == peer) {
             resource.value.close()?;
         }

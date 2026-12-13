@@ -132,12 +132,7 @@ impl<R: SessionRuntime> Session<R> {
         &mut self,
         peer: SessionPeerId,
     ) -> Result<Option<SessionSctpTransportId>, PeerError> {
-        let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .sctp_transport();
+        let value = self.peer(peer)?.sctp_transport();
         value.map(|value| self.insert_sctp(peer, value)).transpose()
     }
     pub fn peer_dtls_transport_by_mid(
@@ -145,12 +140,7 @@ impl<R: SessionRuntime> Session<R> {
         peer: SessionPeerId,
         mid: &[u8],
     ) -> Result<Option<SessionDtlsTransportId>, PeerError> {
-        let value = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .dtls_transport_by_mid(mid);
+        let value = self.peer(peer)?.dtls_transport_by_mid(mid);
         value.map(|value| self.insert_dtls(peer, value)).transpose()
     }
     pub fn sender_dtls_transport(

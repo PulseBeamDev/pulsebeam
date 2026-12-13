@@ -212,11 +212,11 @@ struct EventState {
   // 0 accepted, 1 closed, 2 exhausted, 3 previous stats not consumed,
   // 4 another native SDP callback pending.
   // Queued terminal outcomes retain their admission until Take observes them.
-  std::uint8_t Begin(std::uint64_t operation_id, bool sdp = false) {
+  std::uint8_t BeginSdp(std::uint64_t operation_id) {
     std::lock_guard lock(mutex);
-    if (!closed && sdp && sdp_operation_id != 0) return 4;
+    if (!closed && sdp_operation_id != 0) return 4;
     const auto status = BeginLocked(operation_id);
-    if (status == 0 && sdp) sdp_operation_id = operation_id;
+    if (status == 0) sdp_operation_id = operation_id;
     return status;
   }
 
@@ -2358,7 +2358,7 @@ bool pump_headless_audio(const NativePeerConnection& peer) noexcept {
 std::uint8_t peer_create_offer(const NativePeerConnection& peer,
                                 std::uint64_t operation_id) noexcept {
   const auto& state = peer.state();
-  const auto status = state->events->Begin(operation_id, true);
+  const auto status = state->events->BeginSdp(operation_id);
   if (status != 0) return status;
   auto observer =
       webrtc::make_ref_counted<CreateDescriptionObserver>(state->events,
@@ -2500,7 +2500,7 @@ std::uint8_t peer_descriptions(
 std::uint8_t peer_create_answer(const NativePeerConnection& peer,
                                 std::uint64_t operation_id) noexcept {
   const auto& state = peer.state();
-  const auto status = state->events->Begin(operation_id, true);
+  const auto status = state->events->BeginSdp(operation_id);
   if (status != 0) return status;
   auto observer =
       webrtc::make_ref_counted<CreateDescriptionObserver>(state->events,
@@ -2607,7 +2607,7 @@ std::unique_ptr<NativeMediaStream> peer_factory_create_stream(
 std::uint8_t peer_set_local_description_auto(const NativePeerConnection& peer,
     std::uint64_t operation_id) noexcept {
   const auto& state = peer.state();
-  const auto status = state->events->Begin(operation_id, true);
+  const auto status = state->events->BeginSdp(operation_id);
   if (status != 0) return status;
   state->signaling_thread->BlockingCall([&] {
     state->peer->SetLocalDescription(
@@ -2641,7 +2641,7 @@ std::uint8_t peer_set_local_description(const NativePeerConnection& peer,
                                 std::uint8_t sdp_type,
                                 rust::Slice<const std::uint8_t> sdp) noexcept {
   const auto& state = peer.state();
-  const auto status = state->events->Begin(operation_id, true);
+  const auto status = state->events->BeginSdp(operation_id);
   if (status != 0) return status;
   webrtc::SdpParseError parse_error;
   auto description = ParseDescription(sdp_type, sdp, parse_error);
@@ -2665,7 +2665,7 @@ std::uint8_t peer_set_remote_description(const NativePeerConnection& peer,
                                  std::uint8_t sdp_type,
                                  rust::Slice<const std::uint8_t> sdp) noexcept {
   const auto& state = peer.state();
-  const auto status = state->events->Begin(operation_id, true);
+  const auto status = state->events->BeginSdp(operation_id);
   if (status != 0) return status;
   webrtc::SdpParseError parse_error;
   auto description = ParseDescription(sdp_type, sdp, parse_error);
@@ -2679,39 +2679,6 @@ std::uint8_t peer_set_remote_description(const NativePeerConnection& peer,
     state->peer->SetRemoteDescription(std::move(description),
         webrtc::make_ref_counted<SetRemoteObserver>(state->events, operation_id));
   });
-  return 0;
-}
-
-std::uint8_t peer_add_ice_candidate(const NativePeerConnection& peer,
-                            std::uint64_t operation_id,
-                            rust::Slice<const std::uint8_t> sdp_mid,
-                            std::int32_t sdp_mline_index,
-                            rust::Slice<const std::uint8_t> candidate_sdp) noexcept {
-  const auto& state = peer.state();
-  const auto status = state->events->Begin(operation_id);
-  if (status != 0) return status;
-  webrtc::SdpParseError parse_error;
-  auto candidate = webrtc::IceCandidate::Create(
-      std::string_view(reinterpret_cast<const char *>(sdp_mid.data()), sdp_mid.size()), sdp_mline_index,
-      std::string_view(reinterpret_cast<const char *>(candidate_sdp.data()), candidate_sdp.size()),
-      &parse_error);
-  if (!candidate) {
-    state->events->Complete(ErrorEvent(
-        operation_id, webrtc::RTCErrorType::SYNTAX_ERROR,
-        parse_error.description));
-    return 0;
-  }
-  state->peer->AddIceCandidate(
-      std::move(candidate),
-      [events = state->events, operation_id](webrtc::RTCError error) {
-        FfiPeerEvent event = error.ok()
-                                 ? EmptyEvent()
-                                 : ErrorEvent(operation_id, error.type(),
-                                              error.message());
-        event.kind = kOperationComplete;
-        event.operation_id = operation_id;
-        events->Complete(std::move(event));
-      });
   return 0;
 }
 

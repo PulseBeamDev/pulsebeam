@@ -78,34 +78,6 @@ fn ice_state_queries_and_byte_candidate_failures_follow_migrated_actor_ownership
                 .kind,
             PeerErrorKind::Syntax
         );
-        let operation = session
-            .add_ice_candidate_bytes(peer, invalid.clone())
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(event) = session.try_peer_event(peer).unwrap() {
-                match event {
-                    SessionEvent::OperationComplete(done) if done.operation_id == operation => {
-                        panic!("native byte candidate error was projected to text: {done:?}");
-                    }
-                    SessionEvent::OperationFailedBytes {
-                        operation_id,
-                        error,
-                    } if operation_id == operation => {
-                        assert_eq!(error.kind, PeerErrorKind::Syntax);
-                        assert!(error.message.contains(&0xfe));
-                        assert!(String::from_utf8(error.message).is_err());
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "native candidate failure timeout"
-            );
-            std::thread::yield_now();
-        }
         assert_eq!(
             session
                 .peer_event_observation(peer)

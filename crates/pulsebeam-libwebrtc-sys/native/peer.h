@@ -296,11 +296,6 @@ std::uint8_t peer_set_remote_description(const NativePeerConnection &peer,
                                          std::uint64_t operation_id,
                                          std::uint8_t sdp_type,
                                          rust::Slice<const std::uint8_t> sdp) noexcept;
-std::uint8_t peer_add_ice_candidate(const NativePeerConnection &peer,
-                                    std::uint64_t operation_id,
-                                    rust::Slice<const std::uint8_t> sdp_mid,
-                                    std::int32_t sdp_mline_index,
-                                    rust::Slice<const std::uint8_t> candidate) noexcept;
 std::uint8_t peer_request_sender_stats(const NativePeerConnection&, const NativeRtpSender&, std::uint64_t) noexcept;
 std::uint8_t peer_request_receiver_stats(const NativePeerConnection&, const NativeRtpReceiver&, std::uint64_t) noexcept;
 std::uint8_t peer_request_stats_with_empty_selector(const NativePeerConnection&, bool, std::uint64_t) noexcept;

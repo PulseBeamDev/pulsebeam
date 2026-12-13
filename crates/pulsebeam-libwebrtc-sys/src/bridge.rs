@@ -8312,13 +8312,6 @@ pub(super) mod ffi {
             sdp_type: u8,
             sdp: &[u8],
         ) -> u8;
-        fn peer_add_ice_candidate(
-            peer: &NativePeerConnection,
-            operation_id: u64,
-            sdp_mid: &[u8],
-            sdp_mline_index: i32,
-            candidate: &[u8],
-        ) -> u8;
         fn peer_take_event(peer: &NativePeerConnection) -> FfiPeerEvent;
         fn peer_event_observation(peer: &NativePeerConnection) -> FfiPeerEventObservation;
         fn test_peer_candidate_observation(

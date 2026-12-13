@@ -1802,12 +1802,11 @@ fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close
         // Parse rejection still reserves and delivers exactly one terminal result.
         accepted.insert(
             session
-                .add_ice_candidate(
+                .set_remote_description(
                     peer,
-                    IceCandidate {
-                        sdp_mid: String::new(),
-                        sdp_mline_index: 0,
-                        candidate: "invalid".into(),
+                    SessionDescription {
+                        kind: SessionDescriptionType::Offer,
+                        sdp: "invalid".into(),
                     },
                 )
                 .unwrap(),

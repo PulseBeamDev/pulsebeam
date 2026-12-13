@@ -4,7 +4,7 @@ use super::*;
 impl<R: SessionRuntime> Session<R> {
     pub fn senders(&mut self, peer: SessionPeerId) -> Result<Vec<SessionSenderId>, PeerError> {
         self.check_open()?;
-        let values = self.peers.get(&peer).ok_or_else(missing)?.value.senders();
+        let values = self.peer(peer)?.senders();
         values
             .into_iter()
             .map(|v| self.insert_sender(peer, v))
@@ -12,7 +12,7 @@ impl<R: SessionRuntime> Session<R> {
     }
     pub fn receivers(&mut self, peer: SessionPeerId) -> Result<Vec<SessionReceiverId>, PeerError> {
         self.check_open()?;
-        let values = self.peers.get(&peer).ok_or_else(missing)?.value.receivers();
+        let values = self.peer(peer)?.receivers();
         values
             .into_iter()
             .map(|v| self.insert_receiver(peer, v))
@@ -23,12 +23,7 @@ impl<R: SessionRuntime> Session<R> {
         peer: SessionPeerId,
     ) -> Result<Vec<SessionTransceiverId>, PeerError> {
         self.check_open()?;
-        let values = self
-            .peers
-            .get(&peer)
-            .ok_or_else(missing)?
-            .value
-            .transceivers()?;
+        let values = self.peer(peer)?.transceivers()?;
         values
             .into_iter()
             .map(|v| self.insert_transceiver(peer, v))

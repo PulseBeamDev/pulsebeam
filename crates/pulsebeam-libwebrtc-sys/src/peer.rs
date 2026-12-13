@@ -3175,30 +3175,7 @@ impl PeerConnection {
         Self::operation_admission(id, status)
     }
 
-    pub fn add_ice_candidate(&self, candidate: IceCandidate) -> Result<OperationId, PeerError> {
-        self.add_ice_candidate_bytes(candidate.into())
-    }
-    pub fn add_ice_candidate_bytes(
-        &self,
-        candidate: IceCandidateBytes,
-    ) -> Result<OperationId, PeerError> {
-        let id = self.next_operation();
-        Self::operation_admission(
-            id,
-            ffi::peer_add_ice_candidate(
-                self.native(),
-                id.0,
-                &candidate.sdp_mid,
-                candidate.sdp_mline_index,
-                &candidate.candidate,
-            ),
-        )
-    }
-
-    /// Native synchronous candidate admission. Unlike `add_ice_candidate`,
-    /// this is not chained after pending SDP operations and produces no
-    /// completion event. Parsing failures are typed errors; native `false`
-    /// remains a rejection without an invented error reason.
+    /// Native synchronous admission returns a rejection separately from parse errors.
     pub fn add_ice_candidate_sync(
         &self,
         candidate: IceCandidate,
