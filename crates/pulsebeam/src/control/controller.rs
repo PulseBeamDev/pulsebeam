@@ -5404,12 +5404,8 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn replacement_and_join_loss_preserve_terminal_output_until_bounded_teardown() {
-        use crate::participant::signaling::SignalingProgress;
-        use pulsebeam_proto::state::{self, codec};
-
-        for (acknowledge, revoke_join) in
-            [(true, false), (false, false), (true, true), (false, true)]
-        {
+        use pulsebeam_proto::state::{ControlOwnershipRequest, datagram};
+        for (blocked, revoke_join) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut actor = actor();
             let participant = crate::entity::fixture_participant_id();
             let room = RoomId::new("terminal-replacement").unwrap();
@@ -5454,22 +5450,13 @@ mod replacement_tests {
                     lease.permissions().clone(),
                 )
                 .unwrap();
-            native.model.set_cid(
-                crate::media::ChannelId::from_value(0),
-                pulsebeam_runtime::time::Instant::now(),
-            );
             native
-                .service(
-                    0,
-                    &crate::control::native::DataBranchIds::default(),
-                    |_| None,
-                    |_, _| None,
-                    |_| std::task::Poll::Ready(None),
-                    |_, _, _, _| None,
-                )
+                .use_web(&pulsebeam_proto::native_lite::WebResourceBootstrap {
+                    generation: std::num::NonZeroU64::MIN,
+                    media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
+                    profiles: Vec::new(),
+                })
                 .unwrap();
-            let initial = endpoint.output().expect("initial session output in flight");
-            endpoint.acknowledge_wakeup();
             actor.native_connections.insert(
                 old,
                 NativeService {
@@ -5477,7 +5464,24 @@ mod replacement_tests {
                     deadline: None,
                 },
             );
-
+            assert!(
+                endpoint.input_datagram(
+                    &datagram::encode_ownership_request(
+                        &ControlOwnershipRequest { request: 1 },
+                        datagram::MAX_CONTROL_BYTES
+                    )
+                    .unwrap()
+                )
+            );
+            actor.service_native_connections();
+            if !blocked {
+                endpoint.acknowledge_wakeup();
+                let initial = endpoint.output_datagram().unwrap();
+                let result =
+                    datagram::decode_ownership_result(&initial, datagram::MAX_CONTROL_BYTES)
+                        .unwrap();
+                assert_eq!((result.request, result.closed), (1, None));
+            }
             let source = permissions::source(
                 room,
                 participant,
@@ -5616,30 +5620,23 @@ mod replacement_tests {
                 "keep the old endpoint alive while handing off terminal output"
             );
 
-            assert!(endpoint.progress(SignalingProgress {
-                sequence: initial.sequence,
-                cid: initial.cid,
-                at: pulsebeam_runtime::time::Instant::now()
-            }));
-            actor.service_native_connections();
-            assert!(
-                actor.retiring_native.contains_key(&old),
-                "an earlier send is not terminal progress"
-            );
-            let terminal = endpoint.output().expect("terminal session output");
-            let batch = codec::decode_server(&terminal.bytes).unwrap();
-            assert!(batch.records.iter().any(|record| matches!(
-                record.confirmed.as_ref().and_then(|value| value.value.as_ref()),
-                Some(state::confirmed_state::Value::Session(session))
-                    if session.closed == Some(reason as i32)
-            )));
-            if acknowledge {
-                assert!(endpoint.progress(SignalingProgress {
-                    sequence: terminal.sequence,
-                    cid: terminal.cid,
-                    at: pulsebeam_runtime::time::Instant::now()
-                }));
+            assert!(endpoint.execution_stopped());
+            endpoint.acknowledge_wakeup();
+            if blocked {
+                assert!(
+                    endpoint.output_datagram().is_none(),
+                    "an unsubmitted ownership reply cannot survive cutoff"
+                );
+                actor.service_native_connections();
+                endpoint.acknowledge_wakeup();
             }
+            let terminal = endpoint
+                .output_datagram()
+                .expect("terminal ownership result");
+            let result =
+                datagram::decode_ownership_result(&terminal, datagram::MAX_CONTROL_BYTES).unwrap();
+            assert_eq!((result.request, result.closed), (0, Some(reason as i32)));
+            assert!(endpoint.output_datagram().is_none());
             actor.service_native_connections();
             assert!(
                 !endpoint.failed(),

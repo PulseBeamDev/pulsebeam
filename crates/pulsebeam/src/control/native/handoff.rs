@@ -112,6 +112,11 @@ impl Readiness {
     }
 }
 
+struct DatagramOutput {
+    bytes: Vec<u8>,
+    terminal: bool,
+}
+
 pub(crate) struct ControllerHandoff {
     input: mailbox::Receiver<Vec<u8>>,
     datagrams: mailbox::Receiver<Vec<u8>>,
@@ -120,7 +125,7 @@ pub(crate) struct ControllerHandoff {
     progress: mailbox::Receiver<SignalingProgress>,
     commands: mailbox::Sender<ExecutionCommand>,
     output: mailbox::Sender<SignalingOutput>,
-    datagram_output: mailbox::Sender<Vec<u8>>,
+    datagram_output: mailbox::Sender<DatagramOutput>,
     next_input: Option<Vec<u8>>,
     next_datagram: Option<Vec<u8>>,
     next_fact: Option<Fact>,
@@ -137,7 +142,7 @@ pub(crate) struct EndpointHandoff {
     progress: mailbox::Sender<SignalingProgress>,
     commands: mailbox::Receiver<ExecutionCommand>,
     output: mailbox::Receiver<SignalingOutput>,
-    datagram_output: mailbox::Receiver<Vec<u8>>,
+    datagram_output: mailbox::Receiver<DatagramOutput>,
     first_opened: Option<ChannelId>,
     next_command: Option<ExecutionCommand>,
     signal: Signal,
@@ -276,7 +281,13 @@ impl ControllerHandoff {
         !self.failed()
             && !bytes.is_empty()
             && bytes.len() <= pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
-            && self.datagram_output.try_send(bytes).is_ok()
+            && self
+                .datagram_output
+                .try_send(DatagramOutput {
+                    bytes,
+                    terminal: self.signal.state.load(Ordering::Acquire) & EXECUTION_STOPPED != 0,
+                })
+                .is_ok()
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -425,7 +436,13 @@ impl EndpointHandoff {
         if self.failed() {
             return None;
         }
-        self.datagram_output.try_recv().ok()
+        let output = self.datagram_output.try_recv().ok()?;
+        if !output.terminal && self.execution_stopped() {
+            // The stale reply may have occupied the terminal notice's only slot.
+            self.signal.notify();
+            return None;
+        }
+        Some(output.bytes)
     }
 
     pub(crate) fn failed(&self) -> bool {

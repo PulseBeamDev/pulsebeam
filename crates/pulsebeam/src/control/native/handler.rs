@@ -430,6 +430,10 @@ impl StateProtocolHandler {
         }
         let _ = self.handoff.input();
         let _ = self.handoff.datagram();
+        // Arm before trying the terminal slot so a concurrent discard cannot lose its wake.
+        if !self.handoff.rearm_for(false) {
+            return Err(OutputError::Capacity.into());
+        }
         let mut wake = false;
         if !self.terminal_datagram_queued
             && self
@@ -452,9 +456,6 @@ impl StateProtocolHandler {
             self.terminal_datagram_queued = wake;
         }
         if !self.uses_ordered_state() || self.model.terminal_sent() {
-            if !self.handoff.rearm_for(false) {
-                return Err(OutputError::Capacity.into());
-            }
             return Ok(wake && self.handoff.wake_endpoint());
         }
         self.model.poll()?;
@@ -463,9 +464,6 @@ impl StateProtocolHandler {
                 Ok(()) => wake = true,
                 Err(output) => self.model.restore_output(output)?,
             }
-        }
-        if !self.handoff.rearm_for(false) {
-            return Err(OutputError::Capacity.into());
         }
         Ok(wake && self.handoff.wake_endpoint())
     }
