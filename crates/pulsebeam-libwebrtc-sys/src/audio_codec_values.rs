@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::{CodecError, ffi};
+use crate::ffi;
 
 /// Complete native SDP audio format. Native strings are byte-preserving,
 /// including embedded NUL and non-UTF-8 bytes; parameter keys are case-sensitive.
@@ -28,10 +28,6 @@ impl SdpAudioFormat {
         self.name.eq_ignore_ascii_case(&other.name)
             && self.clockrate_hz == other.clockrate_hz
             && self.num_channels == other.num_channels
-    }
-
-    pub fn to_native_description(&self) -> Vec<u8> {
-        ffi::audio_format_description(&self.to_native())
     }
 
     pub(crate) fn to_native(&self) -> ffi::FfiSdpAudioFormat {
@@ -82,86 +78,6 @@ pub struct AudioCodecInfo {
     pub supports_network_adaption: bool,
 }
 impl AudioCodecInfo {
-    /// Actual three-argument SDK constructor. Only assertions enabled in the
-    /// matched native artifact are guarded. Construction does not authorize
-    /// feeding this metadata to a media-engine or codec consumer.
-    pub fn new(
-        sample_rate_hz: i32,
-        num_channels: usize,
-        bitrate_bps: i32,
-    ) -> Result<Self, CodecError> {
-        let mut valid = false;
-        let value = ffi::audio_codec_info_create(
-            sample_rate_hz,
-            num_channels,
-            bitrate_bps,
-            bitrate_bps,
-            bitrate_bps,
-            false,
-            &mut valid,
-        );
-        if valid {
-            Ok(Self::from_native(value))
-        } else {
-            Err(CodecError::InvalidConfiguration)
-        }
-    }
-
-    /// Actual five-argument SDK constructor, retaining native defaults and
-    /// every field unchanged. Enabled constructor DCHECKs are guarded locally;
-    /// release artifacts preserve standalone metadata outside those domains.
-    pub fn with_bitrate_range(
-        sample_rate_hz: i32,
-        num_channels: usize,
-        default_bitrate_bps: i32,
-        min_bitrate_bps: i32,
-        max_bitrate_bps: i32,
-    ) -> Result<Self, CodecError> {
-        let mut valid = false;
-        let value = ffi::audio_codec_info_create(
-            sample_rate_hz,
-            num_channels,
-            default_bitrate_bps,
-            min_bitrate_bps,
-            max_bitrate_bps,
-            true,
-            &mut valid,
-        );
-        if valid {
-            Ok(Self::from_native(value))
-        } else {
-            Err(CodecError::InvalidConfiguration)
-        }
-    }
-
-    /// Actual SDK HasFixedBitrate, guarding only the reached bitrate DCHECKs
-    /// in the matched artifact. Unrelated sample-rate/channel metadata remains
-    /// intact; release artifacts preserve the SDK's direct equality behavior.
-    pub fn has_fixed_bitrate(&self) -> Result<bool, CodecError> {
-        let mut valid = false;
-        let value = ffi::audio_codec_info_has_fixed_bitrate(&self.to_native(), &mut valid);
-        if valid {
-            Ok(value)
-        } else {
-            Err(CodecError::InvalidConfiguration)
-        }
-    }
-
-    pub fn to_native_description(&self) -> Vec<u8> {
-        ffi::audio_codec_info_description(&self.to_native())
-    }
-
-    pub(crate) fn to_native(&self) -> ffi::FfiAudioCodecInfo {
-        ffi::FfiAudioCodecInfo {
-            sample_rate_hz: self.sample_rate_hz,
-            num_channels: self.num_channels,
-            default_bitrate_bps: self.default_bitrate_bps,
-            min_bitrate_bps: self.min_bitrate_bps,
-            max_bitrate_bps: self.max_bitrate_bps,
-            allow_comfort_noise: self.allow_comfort_noise,
-            supports_network_adaption: self.supports_network_adaption,
-        }
-    }
     pub(crate) fn from_native(value: ffi::FfiAudioCodecInfo) -> Self {
         Self {
             sample_rate_hz: value.sample_rate_hz,
@@ -181,12 +97,6 @@ pub struct AudioCodecSpec {
     pub info: AudioCodecInfo,
 }
 impl AudioCodecSpec {
-    pub fn to_native_description(&self) -> Vec<u8> {
-        ffi::audio_codec_spec_description(&ffi::FfiAudioCodecSpec {
-            format: self.format.to_native(),
-            info: self.info.to_native(),
-        })
-    }
     pub(crate) fn from_native(value: ffi::FfiAudioCodecSpec) -> Self {
         Self {
             format: SdpAudioFormat::from_native(value.format),

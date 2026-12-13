@@ -402,15 +402,6 @@ pub(super) mod ffi {
         valid: bool,
         encoder: UniquePtr<NativeAudioEncoder>,
     }
-    struct FfiBitrateAllocationUpdate {
-        target_bitrate: i64,
-        target_kind: i8,
-        packet_loss_ratio: f64,
-        round_trip_time: i64,
-        packet_overhead: i64,
-        packet_overhead_kind: i8,
-        cwnd_reduce_ratio: f64,
-    }
     struct FfiAudioEncodedInfoLeaf {
         encoded_bytes: usize,
         encoded_timestamp: u32,
@@ -424,19 +415,6 @@ pub(super) mod ffi {
         bytes: Vec<u8>,
         primary: FfiAudioEncodedInfoLeaf,
         redundant: Vec<FfiAudioEncodedInfoLeaf>,
-    }
-    struct FfiAudioEncoderRange {
-        present: bool,
-        minimum: i64,
-        maximum: i64,
-        minimum_kind: i8,
-        maximum_kind: i8,
-    }
-    struct FfiAudioEncoderStatistics {
-        counters: [u32; 6],
-        present_mask: u8,
-        loss: f32,
-        loss_present: bool,
     }
     struct FfiAudioEncoderInfo {
         sample_rate_hz: i32,
@@ -3136,33 +3114,16 @@ pub(super) mod ffi {
             source: &NativeAudioEncoderFailureObserver,
         ) -> UniquePtr<NativeAudioEncoderFailureObserver>;
         fn audio_encoder_info(encoder: &NativeAudioEncoder) -> FfiAudioEncoderInfo;
-        fn audio_encoder_frame_length_range(encoder: &NativeAudioEncoder) -> FfiAudioEncoderRange;
-        fn audio_encoder_bitrate_range(encoder: &NativeAudioEncoder) -> FfiAudioEncoderRange;
-        fn audio_encoder_statistics(encoder: &NativeAudioEncoder) -> FfiAudioEncoderStatistics;
         fn audio_encoder_encode(
             encoder: &NativeAudioEncoder,
             timestamp: u32,
             audio: &[i16],
         ) -> FfiAudioEncoderOutput;
         fn audio_encoder_reset(encoder: &NativeAudioEncoder);
-        fn audio_encoder_set_fec(encoder: &NativeAudioEncoder, enable: bool) -> bool;
         fn audio_encoder_set_dtx(encoder: &NativeAudioEncoder, enable: bool) -> bool;
-        fn audio_encoder_set_application(encoder: &NativeAudioEncoder, speech: bool) -> bool;
-        fn audio_encoder_set_max_playback_rate(encoder: &NativeAudioEncoder, frequency: i32);
         fn audio_encoder_set_target_bitrate(encoder: &NativeAudioEncoder, bitrate: i32) -> bool;
         fn audio_encoder_on_target_bitrate(encoder: &NativeAudioEncoder, bitrate: i32) -> bool;
-        fn audio_encoder_on_allocation(
-            encoder: &NativeAudioEncoder,
-            update: &FfiBitrateAllocationUpdate,
-        ) -> bool;
-        fn audio_encoder_on_overhead(encoder: &NativeAudioEncoder, overhead: usize) -> bool;
         fn audio_encoder_on_packet_loss(encoder: &NativeAudioEncoder, fraction: f32) -> u8;
-        fn audio_encoder_on_rtt(encoder: &NativeAudioEncoder, rtt: i32) -> bool;
-        fn audio_encoder_set_receiver_frame_length_range(
-            encoder: &NativeAudioEncoder,
-            minimum: i32,
-            maximum: i32,
-        ) -> bool;
         fn audio_decoder_formats(factory: &NativeAudioDecoderFactory) -> Vec<FfiAudioCodecSpec>;
         fn audio_decoder_supported(
             factory: &NativeAudioDecoderFactory,
@@ -3194,19 +3155,6 @@ pub(super) mod ffi {
         fn audio_frame_duration(frame: &NativeDecodableAudioFrame) -> usize;
         fn audio_frame_is_dtx(frame: &NativeDecodableAudioFrame) -> bool;
         fn audio_frame_decode(frame: &NativeDecodableAudioFrame) -> FfiDecodedAudio;
-        fn audio_format_description(format: &FfiSdpAudioFormat) -> Vec<u8>;
-        fn audio_codec_info_description(info: &FfiAudioCodecInfo) -> Vec<u8>;
-        fn audio_codec_info_has_fixed_bitrate(info: &FfiAudioCodecInfo, valid: &mut bool) -> bool;
-        fn audio_codec_info_create(
-            sample_rate_hz: i32,
-            num_channels: usize,
-            default_bitrate_bps: i32,
-            min_bitrate_bps: i32,
-            max_bitrate_bps: i32,
-            use_range: bool,
-            valid: &mut bool,
-        ) -> FfiAudioCodecInfo;
-        fn audio_codec_spec_description(spec: &FfiAudioCodecSpec) -> Vec<u8>;
         fn native_codec_thread_token() -> u64;
         fn video_scalability_mode_valid(name: &str) -> bool;
         unsafe fn video_encoder_query_value(

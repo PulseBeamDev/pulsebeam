@@ -39,10 +39,7 @@ struct FfiAudioDecoderCreation;
 struct FfiAudioEncoderQuery;
 struct FfiAudioEncoderCreation;
 struct FfiAudioEncoderInfo;
-struct FfiAudioEncoderRange;
-struct FfiAudioEncoderStatistics;
 struct FfiAudioEncoderOutput;
-struct FfiBitrateAllocationUpdate;
 struct FfiParsedAudioFrames;
 struct FfiDecodedAudio;
 struct FfiAudioPacketInfo;
@@ -375,54 +372,22 @@ FfiAudioEncoderCreation audio_encoder_create(
     std::int32_t payload_type) noexcept;
 FfiAudioEncoderInfo
 audio_encoder_info(const NativeAudioEncoder &encoder) noexcept;
-FfiAudioEncoderRange
-audio_encoder_frame_length_range(const NativeAudioEncoder &encoder) noexcept;
-FfiAudioEncoderRange
-audio_encoder_bitrate_range(const NativeAudioEncoder &encoder) noexcept;
-FfiAudioEncoderStatistics
-audio_encoder_statistics(const NativeAudioEncoder &encoder) noexcept;
 FfiAudioEncoderOutput
 audio_encoder_encode(const NativeAudioEncoder &encoder, std::uint32_t timestamp,
                      rust::Slice<const std::int16_t> audio) noexcept;
 void audio_encoder_reset(const NativeAudioEncoder &encoder) noexcept;
-bool audio_encoder_set_fec(const NativeAudioEncoder &encoder,
-                           bool enable) noexcept;
 bool audio_encoder_set_dtx(const NativeAudioEncoder &encoder,
                            bool enable) noexcept;
-bool audio_encoder_set_application(const NativeAudioEncoder &encoder,
-                                   bool speech) noexcept;
-void audio_encoder_set_max_playback_rate(const NativeAudioEncoder &encoder,
-                                         std::int32_t frequency) noexcept;
 bool audio_encoder_set_target_bitrate(const NativeAudioEncoder &encoder,
                                       std::int32_t bitrate) noexcept;
 bool audio_encoder_on_target_bitrate(const NativeAudioEncoder &encoder,
                                      std::int32_t bitrate) noexcept;
-bool audio_encoder_on_allocation(
-    const NativeAudioEncoder &encoder,
-    const FfiBitrateAllocationUpdate &update) noexcept;
-bool audio_encoder_on_overhead(const NativeAudioEncoder &encoder,
-                               std::size_t overhead) noexcept;
 std::uint8_t audio_encoder_on_packet_loss(const NativeAudioEncoder &encoder,
                                           float fraction) noexcept;
-bool audio_encoder_on_rtt(const NativeAudioEncoder &encoder,
-                          std::int32_t rtt) noexcept;
-bool audio_encoder_set_receiver_frame_length_range(
-    const NativeAudioEncoder &encoder, std::int32_t minimum,
-    std::int32_t maximum) noexcept;
 rust::Vec<FfiAudioCodecSpec>
 audio_decoder_formats(const NativeAudioDecoderFactory &factory) noexcept;
 std::int8_t audio_decoder_supported(const NativeAudioDecoderFactory &factory,
                                     const FfiSdpAudioFormat &format) noexcept;
-rust::Vec<std::uint8_t>
-audio_format_description(const FfiSdpAudioFormat &format) noexcept;
-rust::Vec<std::uint8_t>
-audio_codec_info_description(const FfiAudioCodecInfo &info) noexcept;
-bool audio_codec_info_has_fixed_bitrate(const FfiAudioCodecInfo &info, bool &valid) noexcept;
-FfiAudioCodecInfo audio_codec_info_create(std::int32_t sample_rate_hz, std::size_t num_channels,
-    std::int32_t default_bitrate_bps, std::int32_t min_bitrate_bps,
-    std::int32_t max_bitrate_bps, bool use_range, bool &valid) noexcept;
-rust::Vec<std::uint8_t>
-audio_codec_spec_description(const FfiAudioCodecSpec &spec) noexcept;
 std::uint64_t native_codec_thread_token() noexcept;
 
 FfiVideoFactorySupport video_encoder_query_value(

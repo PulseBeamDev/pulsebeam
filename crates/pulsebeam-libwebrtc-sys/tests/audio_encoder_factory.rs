@@ -1,7 +1,7 @@
 use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::{
-    AudioEncoderCodecType, AudioEncoderError, AudioEncoderFactory, AudioEncoderOutput,
-    AudioNetworkAdaptationStatistics, CodecError, Environment, SdpAudioFormat,
+    AudioEncoderCodecType, AudioEncoderError, AudioEncoderFactory, CodecError, Environment,
+    SdpAudioFormat,
 };
 
 #[test]
@@ -27,7 +27,6 @@ fn selected_factories_expose_native_prioritized_metadata() {
         spec.format.parameters.get(b"stereo".as_slice()).unwrap(),
         b"0"
     );
-    assert!(!spec.to_native_description().is_empty());
 }
 
 #[test]
@@ -150,12 +149,6 @@ fn owning_pcm_encoder_preserves_packet_state_metadata_and_environment() {
     assert_eq!(encoder.sample_rate_hz(), 8000);
     assert_eq!(encoder.channels(), 1);
     assert_eq!(encoder.frames_in_next_packet(), 2);
-    assert!(
-        encoder
-            .network_adaptation_statistics()
-            .bitrate_action_counter
-            .is_none()
-    );
     let first = encoder.encode(100, &[0; 80]).unwrap();
     assert!(first.bytes.is_empty());
     assert_eq!(
@@ -299,10 +292,6 @@ fn opus_loss_requires_a_durable_native_clock_contract() {
         encoder.on_received_uplink_packet_loss_fraction(-0.1),
         Err(AudioEncoderError::InvalidControl)
     );
-    assert_eq!(
-        encoder.on_received_uplink_recoverable_packet_loss_fraction(0.1),
-        Err(AudioEncoderError::UnsupportedControl)
-    );
     struct Constant;
     impl ClockProvider for Constant {
         fn current_time(&self) -> FiniteTimestamp {
@@ -326,52 +315,4 @@ fn opus_loss_requires_a_durable_native_clock_contract() {
         encoder.on_received_uplink_packet_loss_fraction(0.1),
         Err(AudioEncoderError::UnsafeClock)
     );
-}
-
-#[test]
-fn allocation_preserves_current_sdk_fields_and_checks_target_domain() {
-    use pulsebeam_webrtc_sys::{BitrateAllocationUpdate, DataRate, TimeDelta};
-    let environment = Environment::builder().build().unwrap();
-    let factory = AudioEncoderFactory::builtin().unwrap();
-    let format = SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1);
-    let payload_type = 111;
-    let encoder = factory
-        .create(&environment, &format, payload_type)
-        .unwrap()
-        .unwrap();
-    let mut allocation = BitrateAllocationUpdate {
-        round_trip_time: TimeDelta::minus_infinity(),
-        packet_loss_ratio: f64::NAN,
-        cwnd_reduce_ratio: f64::INFINITY,
-        packet_overhead: pulsebeam_webrtc_sys::DataSize::PositiveInfinity,
-        ..Default::default()
-    };
-    encoder.on_received_uplink_allocation(allocation).unwrap();
-    allocation.target_bitrate = DataRate::BitsPerSecond(-1);
-    assert_eq!(
-        encoder.on_received_uplink_allocation(allocation),
-        Err(AudioEncoderError::InvalidControl)
-    );
-    allocation.target_bitrate = DataRate::PositiveInfinity;
-    assert_eq!(
-        encoder.on_received_uplink_allocation(allocation),
-        Err(AudioEncoderError::InvalidControl)
-    );
-    allocation.target_bitrate = DataRate::BitsPerSecond(0);
-    allocation.packet_overhead = pulsebeam_webrtc_sys::DataSize::NegativeInfinity;
-    assert_eq!(
-        encoder.on_received_uplink_allocation(allocation),
-        Err(AudioEncoderError::InvalidControl)
-    );
-}
-
-#[test]
-fn encoder_values_are_public_owned_and_preserve_absence() {
-    let output = AudioEncoderOutput::default();
-    assert!(output.bytes.is_empty());
-    assert!(output.info.redundant.is_empty());
-    assert!(output.info.primary.speech);
-    let statistics = AudioNetworkAdaptationStatistics::default();
-    assert!(statistics.bitrate_action_counter.is_none());
-    assert!(statistics.uplink_packet_loss_fraction.is_none());
 }

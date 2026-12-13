@@ -7,16 +7,11 @@ pub struct AudioEncoderSdkOperation(pub u8);
 impl AudioEncoderSdkOperation {
     pub const SET_TARGET_BITRATE: Self = Self(1);
     pub const TARGET_AUDIO_BITRATE: Self = Self(2);
-    pub const UPLINK_BANDWIDTH: Self = Self(3);
     pub const UPLINK_ALLOCATION: Self = Self(4);
     pub const PACKET_LOSS: Self = Self(5);
     pub const RECOVERABLE_PACKET_LOSS: Self = Self(6);
     pub const QUERY_ENCODER: Self = Self(8);
     pub const CREATE_ENCODER: Self = Self(9);
-    pub const ENCODE_ADAPTATION: Self = Self(10);
-    pub const OVERHEAD: Self = Self(11);
-    pub const RTT: Self = Self(12);
-    pub const RECEIVER_FRAME_RANGE: Self = Self(13);
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AudioEncoderSdkFailure {

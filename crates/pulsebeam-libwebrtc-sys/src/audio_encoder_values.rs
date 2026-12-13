@@ -1,21 +1,5 @@
 //! Owning values for the pinned AudioEncoder and AudioEncoderFactory contracts.
 //! Representability is separate from operation-specific native preconditions.
-use crate::{DataRate, TimeDelta};
-
-/// Native byte count. Finite native construction requires nonnegative values
-/// strictly between its sentinel endpoints; both infinities remain expressible.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DataSize {
-    Bytes(i64),
-    PositiveInfinity,
-    NegativeInfinity,
-}
-impl Default for DataSize {
-    fn default() -> Self {
-        Self::Bytes(0)
-    }
-}
-
 /// Exact native codec metric tag, including unknown future values.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct AudioEncoderCodecType(pub i32);
@@ -26,12 +10,6 @@ impl AudioEncoderCodecType {
     pub const PCMA: Self = Self(3);
     pub const PCMU: Self = Self(4);
     pub const G722: Self = Self(5);
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AudioEncoderApplication {
-    Speech,
-    Audio,
 }
 
 /// Metadata for one contiguous encoding within an appended payload.
@@ -85,94 +63,4 @@ pub struct AudioEncodedInfo {
 pub struct AudioEncoderOutput {
     pub bytes: Vec<u8>,
     pub info: AudioEncodedInfo,
-}
-
-/// All optional Audio Network Adaptation statistics. Absence means the
-/// corresponding controller is disabled or has no reported statistic, not zero.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AudioNetworkAdaptationStatistics {
-    pub bitrate_action_counter: Option<u32>,
-    pub channel_action_counter: Option<u32>,
-    pub dtx_action_counter: Option<u32>,
-    pub fec_action_counter: Option<u32>,
-    pub frame_length_increase_counter: Option<u32>,
-    pub frame_length_decrease_counter: Option<u32>,
-    pub uplink_packet_loss_fraction: Option<f32>,
-}
-
-/// Ordered by the operation that consumes it; values themselves preserve native
-/// TimeDelta domains, including native infinite values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AudioEncoderFrameLengthRange {
-    pub minimum: TimeDelta,
-    pub maximum: TimeDelta,
-}
-
-/// Complete pinned bitrate-allocation update. Fields retain their native
-/// state; consumer preconditions are checked only at dispatch.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BitrateAllocationUpdate {
-    pub target_bitrate: DataRate,
-    pub packet_loss_ratio: f64,
-    pub round_trip_time: TimeDelta,
-    pub cwnd_reduce_ratio: f64,
-    pub packet_overhead: DataSize,
-}
-impl Default for BitrateAllocationUpdate {
-    fn default() -> Self {
-        Self {
-            target_bitrate: DataRate::BitsPerSecond(0),
-            packet_loss_ratio: 0.0,
-            round_trip_time: TimeDelta::plus_infinity(),
-            cwnd_reduce_ratio: 0.0,
-            packet_overhead: DataSize::Bytes(0),
-        }
-    }
-}
-impl BitrateAllocationUpdate {
-    pub(crate) fn to_native(self) -> crate::ffi::FfiBitrateAllocationUpdate {
-        let (target_bitrate, target_kind) = match self.target_bitrate {
-            DataRate::BitsPerSecond(value) => (value, 0),
-            DataRate::PositiveInfinity => (0, 1),
-            DataRate::NegativeInfinity => (0, -1),
-        };
-        let (packet_overhead, packet_overhead_kind) = match self.packet_overhead {
-            DataSize::Bytes(value) => (value, 0),
-            DataSize::PositiveInfinity => (0, 1),
-            DataSize::NegativeInfinity => (0, -1),
-        };
-        crate::ffi::FfiBitrateAllocationUpdate {
-            target_bitrate,
-            target_kind,
-            packet_loss_ratio: self.packet_loss_ratio,
-            round_trip_time: self.round_trip_time.native_microsecond_bits(),
-            packet_overhead,
-            packet_overhead_kind,
-            cwnd_reduce_ratio: self.cwnd_reduce_ratio,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AudioEncoderBitrateRange {
-    pub minimum: DataRate,
-    pub maximum: DataRate,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn defaults_preserve_native_absence_and_packet_metadata() {
-        let leaf = AudioEncodedInfoLeaf::default();
-        assert!(leaf.speech);
-        assert!(!leaf.send_even_if_empty);
-        assert_eq!(leaf.payload_type, 0);
-        assert!(
-            AudioNetworkAdaptationStatistics::default()
-                .uplink_packet_loss_fraction
-                .is_none()
-        );
-        assert_eq!(AudioEncoderOutput::default().info.primary, leaf);
-    }
 }

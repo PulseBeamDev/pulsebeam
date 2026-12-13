@@ -30,7 +30,6 @@
 #include <vector>
 
 #include "absl/strings/match.h"
-#include "absl/strings/str_cat.h"
 #include "api/audio/audio_frame.h"
 #include "api/audio_codecs/audio_decoder.h"
 #include "api/audio_codecs/audio_decoder_factory.h"
@@ -2236,49 +2235,6 @@ FfiAudioEncoderInfo audio_encoder_info(const NativeAudioEncoder& encoder) noexce
       value.GetTargetBitrate(), value.GetDtx()};
 }
 
-FfiAudioEncoderRange audio_encoder_frame_length_range(const NativeAudioEncoder& encoder) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  FfiAudioEncoderRange result{};
-  const auto range = state.encoder->GetFrameLengthRange();
-  if (!range) return result;
-  result.present = true;
-  result.minimum = range->first.IsMinusInfinity() ? INT64_MIN : range->first.us_or(INT64_MAX);
-  result.maximum = range->second.IsMinusInfinity() ? INT64_MIN : range->second.us_or(INT64_MAX);
-  return result;
-}
-FfiAudioEncoderRange audio_encoder_bitrate_range(const NativeAudioEncoder& encoder) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  FfiAudioEncoderRange result{};
-  const auto range = state.encoder->GetBitrateRange();
-  if (!range) return result;
-  result.present = true;
-  result.minimum = range->first.bps_or(0);
-  result.maximum = range->second.bps_or(0);
-  result.minimum_kind = range->first.IsMinusInfinity() ? -1 : range->first.IsPlusInfinity() ? 1 : 0;
-  result.maximum_kind = range->second.IsMinusInfinity() ? -1 : range->second.IsPlusInfinity() ? 1 : 0;
-  return result;
-}
-FfiAudioEncoderStatistics audio_encoder_statistics(const NativeAudioEncoder& encoder) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  const auto stats = state.encoder->GetANAStats();
-  FfiAudioEncoderStatistics result{};
-  const std::array<std::optional<std::uint32_t>, 6> counters = {
-      stats.bitrate_action_counter, stats.channel_action_counter, stats.dtx_action_counter,
-      stats.fec_action_counter, stats.frame_length_increase_counter, stats.frame_length_decrease_counter};
-  for (std::size_t i = 0; i < counters.size(); ++i) {
-    if (counters[i]) {
-      result.present_mask |= 1u << i;
-      result.counters[i] = *counters[i];
-    }
-  }
-  result.loss_present = stats.uplink_packet_loss_fraction.has_value();
-  result.loss = stats.uplink_packet_loss_fraction.value_or(0.0f);
-  return result;
-}
-
 namespace {
 bool AudioEncoderTargetBitrateSafe(const NativeAudioEncoder::State& state, int target) {
   if (!state.opus) return true;
@@ -2343,27 +2299,11 @@ void audio_encoder_reset(const NativeAudioEncoder& encoder) noexcept {
   std::lock_guard lock(state.mutex);
   state.encoder->Reset();
 }
-bool audio_encoder_set_fec(const NativeAudioEncoder& encoder, bool enable) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  return state.encoder->SetFec(enable);
-}
 bool audio_encoder_set_dtx(const NativeAudioEncoder& encoder, bool enable) noexcept {
   auto& state = encoder.state();
   std::lock_guard lock(state.mutex);
   return state.encoder->SetDtx(enable);
 }
-bool audio_encoder_set_application(const NativeAudioEncoder& encoder, bool speech) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  return state.encoder->SetApplication(speech ? webrtc::AudioEncoder::Application::kSpeech : webrtc::AudioEncoder::Application::kAudio);
-}
-void audio_encoder_set_max_playback_rate(const NativeAudioEncoder& encoder, std::int32_t frequency) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  state.encoder->SetMaxPlaybackRate(frequency);
-}
-
 bool audio_encoder_set_target_bitrate(const NativeAudioEncoder& encoder, std::int32_t bitrate) noexcept {
   auto& state = encoder.state();
   std::lock_guard lock(state.mutex);
@@ -2378,39 +2318,6 @@ bool audio_encoder_on_target_bitrate(const NativeAudioEncoder& encoder, std::int
   state.encoder->OnReceivedTargetAudioBitrate(bitrate);
   return true;
 }
-bool audio_encoder_on_allocation(const NativeAudioEncoder& encoder, const FfiBitrateAllocationUpdate& update) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  // Opus narrows target_bitrate to int in its allocation callback. Preserve
-  // the exact SDK DataSize domain for packet overhead, including +infinity.
-  if (update.target_kind != 0 || update.target_bitrate < 0 || update.target_bitrate > INT32_MAX ||
-      update.packet_overhead_kind < 0 || update.packet_overhead_kind > 1 ||
-      (update.packet_overhead_kind == 0 &&
-       (update.packet_overhead < 0 || update.packet_overhead == INT64_MAX)) ||
-      !AudioEncoderBandwidthSafe(state, static_cast<int>(update.target_bitrate))) return false;
-  const auto delta = [](std::int64_t value) {
-    if (value == INT64_MIN) return webrtc::TimeDelta::MinusInfinity();
-    if (value == INT64_MAX) return webrtc::TimeDelta::PlusInfinity();
-    return webrtc::TimeDelta::Micros(value);
-  };
-  webrtc::BitrateAllocationUpdate native;
-  native.target_bitrate = webrtc::DataRate::BitsPerSec(update.target_bitrate);
-  native.packet_loss_ratio = update.packet_loss_ratio;
-  native.round_trip_time = delta(update.round_trip_time);
-  native.packet_overhead = update.packet_overhead_kind == 1
-      ? webrtc::DataSize::PlusInfinity()
-      : webrtc::DataSize::Bytes(update.packet_overhead);
-  native.cwnd_reduce_ratio = update.cwnd_reduce_ratio;
-  state.encoder->OnReceivedUplinkAllocation(native);
-  return true;
-}
-bool audio_encoder_on_overhead(const NativeAudioEncoder& encoder, std::size_t overhead) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  state.encoder->OnReceivedOverhead(overhead);
-  if (state.opus) state.overhead_bytes = overhead;
-  return true;
-}
 std::uint8_t audio_encoder_on_packet_loss(const NativeAudioEncoder& encoder, float fraction) noexcept {
   auto& state = encoder.state();
   std::lock_guard lock(state.mutex);
@@ -2422,20 +2329,6 @@ std::uint8_t audio_encoder_on_packet_loss(const NativeAudioEncoder& encoder, flo
   state.encoder->OnReceivedUplinkPacketLossFraction(fraction);
   return 0;
 }
-bool audio_encoder_on_rtt(const NativeAudioEncoder& encoder, std::int32_t rtt) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  state.encoder->OnReceivedRtt(rtt);
-  return true;
-}
-bool audio_encoder_set_receiver_frame_length_range(const NativeAudioEncoder& encoder,
-    std::int32_t minimum, std::int32_t maximum) noexcept {
-  auto& state = encoder.state();
-  std::lock_guard lock(state.mutex);
-  state.encoder->SetReceiverFrameLengthRange(minimum, maximum);
-  return true;
-}
-
 namespace {
 struct InstalledAudioEncoderContext {
   std::shared_ptr<NativeProductionLease> production_clock_lease;
@@ -2461,12 +2354,20 @@ class RetainedAudioEncoder final : public webrtc::AudioEncoder {
   int GetTargetBitrate() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetTargetBitrate(); }
   bool GetDtx() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetDtx(); }
   void Reset() override { audio_encoder_reset(original()); }
-  bool SetFec(bool enabled) override { return audio_encoder_set_fec(original(), enabled); }
+  bool SetFec(bool enabled) override {
+    auto& state = original().state();
+    std::lock_guard lock(state.mutex);
+    return state.encoder->SetFec(enabled);
+  }
   bool SetDtx(bool enabled) override { return audio_encoder_set_dtx(original(), enabled); }
   bool SetApplication(Application application) override {
     auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->SetApplication(application);
   }
-  void SetMaxPlaybackRate(int frequency) override { audio_encoder_set_max_playback_rate(original(), frequency); }
+  void SetMaxPlaybackRate(int frequency) override {
+    auto& state = original().state();
+    std::lock_guard lock(state.mutex);
+    state.encoder->SetMaxPlaybackRate(frequency);
+  }
   void SetTargetBitrate(int bitrate) override {
     if (!audio_encoder_set_target_bitrate(original(), bitrate)) Reject(1, 1);
   }
@@ -2474,18 +2375,16 @@ class RetainedAudioEncoder final : public webrtc::AudioEncoder {
     if (!audio_encoder_on_target_bitrate(original(), bitrate)) Reject(2, 1);
   }
   void OnReceivedUplinkAllocation(webrtc::BitrateAllocationUpdate update) override {
-    const auto delta = [](webrtc::TimeDelta value) {
-      return value.IsMinusInfinity() ? INT64_MIN : value.us_or(INT64_MAX);
-    };
-    FfiBitrateAllocationUpdate value{};
-    value.target_kind = update.target_bitrate.IsMinusInfinity() ? -1 : update.target_bitrate.IsPlusInfinity() ? 1 : 0;
-    value.target_bitrate = update.target_bitrate.bps_or(0);
-    value.packet_loss_ratio = update.packet_loss_ratio;
-    value.round_trip_time = delta(update.round_trip_time);
-    value.packet_overhead_kind = update.packet_overhead.IsPlusInfinity() ? 1 : 0;
-    value.packet_overhead = update.packet_overhead.bytes_or(INT64_MAX);
-    value.cwnd_reduce_ratio = update.cwnd_reduce_ratio;
-    if (!audio_encoder_on_allocation(original(), value)) Reject(4, 1);
+    auto& state = original().state();
+    std::lock_guard lock(state.mutex);
+    // Opus narrows the target to int before subtracting packet overhead.
+    const auto bitrate = update.target_bitrate.bps_or(-1);
+    if (bitrate < 0 || bitrate > INT32_MAX ||
+        !AudioEncoderBandwidthSafe(state, static_cast<int>(bitrate))) {
+      Reject(4, 1);
+      return;
+    }
+    state.encoder->OnReceivedUplinkAllocation(update);
   }
   void OnReceivedUplinkPacketLossFraction(float fraction) override {
     const auto status = audio_encoder_on_packet_loss(original(), fraction);
@@ -2496,9 +2395,22 @@ class RetainedAudioEncoder final : public webrtc::AudioEncoder {
     // default. Do not invoke it or pretend an unimplemented control succeeded.
     Reject(6, 3);
   }
-  void OnReceivedRtt(int rtt) override { if (!audio_encoder_on_rtt(original(), rtt)) Reject(12, 4); }
-  void OnReceivedOverhead(std::size_t bytes) override { if (!audio_encoder_on_overhead(original(), bytes)) Reject(11, 4); }
-  void SetReceiverFrameLengthRange(int minimum, int maximum) override { if (!audio_encoder_set_receiver_frame_length_range(original(), minimum, maximum)) Reject(13, 1); }
+  void OnReceivedRtt(int rtt) override {
+    auto& state = original().state();
+    std::lock_guard lock(state.mutex);
+    state.encoder->OnReceivedRtt(rtt);
+  }
+  void OnReceivedOverhead(std::size_t bytes) override {
+    auto& state = original().state();
+    std::lock_guard lock(state.mutex);
+    state.encoder->OnReceivedOverhead(bytes);
+    if (state.opus) state.overhead_bytes = bytes;
+  }
+  void SetReceiverFrameLengthRange(int minimum, int maximum) override {
+    auto& state = original().state();
+    std::lock_guard lock(state.mutex);
+    state.encoder->SetReceiverFrameLengthRange(minimum, maximum);
+  }
   webrtc::ANAStats GetANAStats() const override { auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetANAStats(); }
   std::optional<std::pair<webrtc::TimeDelta, webrtc::TimeDelta>> GetFrameLengthRange() const override {
     auto& s = original().state(); std::lock_guard lock(s.mutex); return s.encoder->GetFrameLengthRange();
@@ -2792,44 +2704,6 @@ FfiDecodedAudio audio_frame_decode(const NativeDecodableAudioFrame& frame) noexc
   return result;
 }
 
-rust::Vec<std::uint8_t> audio_format_description(const FfiSdpAudioFormat& format) noexcept {
-  return AudioBytes(absl::StrCat(ToNative(format)));
-}
-FfiAudioCodecInfo audio_codec_info_create(std::int32_t sample_rate_hz, std::size_t num_channels,
-    std::int32_t default_bitrate_bps, std::int32_t min_bitrate_bps,
-    std::int32_t max_bitrate_bps, bool use_range, bool &valid) noexcept {
-  valid = true;
-#if RTC_DCHECK_IS_ON
-  // Guard only constructor assertions actually compiled into this artifact.
-  const auto minimum = use_range ? min_bitrate_bps : default_bitrate_bps;
-  const auto maximum = use_range ? max_bitrate_bps : default_bitrate_bps;
-  if (sample_rate_hz <= 0 || num_channels == 0 || minimum < 0 ||
-      minimum > default_bitrate_bps || maximum < default_bitrate_bps) {
-    valid = false;
-    return {};
-  }
-#endif
-  if (use_range) return FromNative(webrtc::AudioCodecInfo(sample_rate_hz, num_channels,
-      default_bitrate_bps, min_bitrate_bps, max_bitrate_bps));
-  return FromNative(webrtc::AudioCodecInfo(sample_rate_hz, num_channels, default_bitrate_bps));
-}
-bool audio_codec_info_has_fixed_bitrate(const FfiAudioCodecInfo &info, bool &valid) noexcept {
-  valid = true;
-#if RTC_DCHECK_IS_ON
-  if (info.min_bitrate_bps < 0 || info.min_bitrate_bps > info.default_bitrate_bps ||
-      info.max_bitrate_bps < info.default_bitrate_bps) {
-    valid = false;
-    return false;
-  }
-#endif
-  return AudioInfo(info).HasFixedBitrate();
-}
-rust::Vec<std::uint8_t> audio_codec_info_description(const FfiAudioCodecInfo& info) noexcept {
-  return AudioBytes(absl::StrCat(AudioInfo(info)));
-}
-rust::Vec<std::uint8_t> audio_codec_spec_description(const FfiAudioCodecSpec& spec) noexcept {
-  return AudioBytes(absl::StrCat(webrtc::AudioCodecSpec{ToNative(spec.format), AudioInfo(spec.info)}));
-}
 std::uint64_t native_codec_thread_token() noexcept {
   return static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
 }

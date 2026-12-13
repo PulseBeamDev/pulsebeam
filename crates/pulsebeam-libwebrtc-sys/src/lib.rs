@@ -80,11 +80,8 @@ mod audio_codec_values;
 pub use audio_codec_values::{AudioCodecInfo, AudioCodecSpec, SdpAudioFormat};
 mod audio_encoder_values;
 pub use audio_encoder_values::{
-    AudioEncodedInfo, AudioEncodedInfoLeaf, AudioEncoderApplication, AudioEncoderBitrateRange,
-    AudioEncoderCodecType, AudioEncoderFrameLengthRange, AudioEncoderOutput,
-    AudioNetworkAdaptationStatistics,
+    AudioEncodedInfo, AudioEncodedInfoLeaf, AudioEncoderCodecType, AudioEncoderOutput,
 };
-pub use audio_encoder_values::{BitrateAllocationUpdate, DataSize};
 mod audio_encoder;
 pub use audio_encoder::{AudioEncoder, AudioEncoderError};
 mod audio_encoder_sdk_failure;

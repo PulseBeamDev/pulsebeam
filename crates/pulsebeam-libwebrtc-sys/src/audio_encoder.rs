@@ -116,20 +116,8 @@ impl AudioEncoder {
     pub fn reset(&self) {
         ffi::audio_encoder_reset(self.native());
     }
-    pub fn set_fec(&self, enable: bool) -> bool {
-        ffi::audio_encoder_set_fec(self.native(), enable)
-    }
     pub fn set_dtx(&self, enable: bool) -> bool {
         ffi::audio_encoder_set_dtx(self.native(), enable)
-    }
-    pub fn set_application(&self, application: crate::AudioEncoderApplication) -> bool {
-        ffi::audio_encoder_set_application(
-            self.native(),
-            application == crate::AudioEncoderApplication::Speech,
-        )
-    }
-    pub fn set_max_playback_rate(&self, frequency_hz: i32) {
-        ffi::audio_encoder_set_max_playback_rate(self.native(), frequency_hz);
     }
     pub fn set_target_bitrate(&self, bitrate_bps: i32) -> Result<(), AudioEncoderError> {
         control_result(ffi::audio_encoder_set_target_bitrate(
@@ -146,21 +134,6 @@ impl AudioEncoder {
             bitrate_bps,
         ))
     }
-    pub fn on_received_uplink_allocation(
-        &self,
-        update: crate::BitrateAllocationUpdate,
-    ) -> Result<(), AudioEncoderError> {
-        control_result(ffi::audio_encoder_on_allocation(
-            self.native(),
-            &update.to_native(),
-        ))
-    }
-    pub fn on_received_overhead(&self, bytes_per_packet: usize) -> Result<(), AudioEncoderError> {
-        control_result(ffi::audio_encoder_on_overhead(
-            self.native(),
-            bytes_per_packet,
-        ))
-    }
     /// Ordinary Opus requires a finite fraction in 0..=1 and a retaining
     /// nondecreasing clock whose complete range fits native timestamp subtraction.
     pub fn on_received_uplink_packet_loss_fraction(
@@ -172,58 +145,6 @@ impl AudioEncoder {
             1 => Err(AudioEncoderError::InvalidControl),
             2 => Err(AudioEncoderError::UnsafeClock),
             _ => Err(AudioEncoderError::NativeInvariant),
-        }
-    }
-    /// No selected pinned implementation overrides the aborting native default.
-    /// Report that unsupported control rather than invoking DCHECK_NOTREACHED.
-    pub fn on_received_uplink_recoverable_packet_loss_fraction(
-        &self,
-        _fraction: f32,
-    ) -> Result<(), AudioEncoderError> {
-        Err(AudioEncoderError::UnsupportedControl)
-    }
-    pub fn on_received_rtt(&self, rtt_ms: i32) -> Result<(), AudioEncoderError> {
-        control_result(ffi::audio_encoder_on_rtt(self.native(), rtt_ms))
-    }
-    /// Forward the frame-length range to the selected stock encoder.
-    pub fn set_receiver_frame_length_range(
-        &self,
-        minimum_ms: i32,
-        maximum_ms: i32,
-    ) -> Result<(), AudioEncoderError> {
-        control_result(ffi::audio_encoder_set_receiver_frame_length_range(
-            self.native(),
-            minimum_ms,
-            maximum_ms,
-        ))
-    }
-    pub fn frame_length_range(&self) -> Option<crate::AudioEncoderFrameLengthRange> {
-        let range = ffi::audio_encoder_frame_length_range(self.native());
-        range.present.then(|| crate::AudioEncoderFrameLengthRange {
-            minimum: crate::TimeDelta::from_native_microsecond_bits(range.minimum),
-            maximum: crate::TimeDelta::from_native_microsecond_bits(range.maximum),
-        })
-    }
-    pub fn bitrate_range(&self) -> Option<crate::AudioEncoderBitrateRange> {
-        let range = ffi::audio_encoder_bitrate_range(self.native());
-        range.present.then(|| crate::AudioEncoderBitrateRange {
-            minimum: crate::DataRate::from_native(range.minimum, range.minimum_kind),
-            maximum: crate::DataRate::from_native(range.maximum, range.maximum_kind),
-        })
-    }
-    pub fn network_adaptation_statistics(&self) -> crate::AudioNetworkAdaptationStatistics {
-        let statistics = ffi::audio_encoder_statistics(self.native());
-        let counter = |i: usize| {
-            (statistics.present_mask & (1u8 << i) != 0).then_some(statistics.counters[i])
-        };
-        crate::AudioNetworkAdaptationStatistics {
-            bitrate_action_counter: counter(0),
-            channel_action_counter: counter(1),
-            dtx_action_counter: counter(2),
-            fec_action_counter: counter(3),
-            frame_length_increase_counter: counter(4),
-            frame_length_decrease_counter: counter(5),
-            uplink_packet_loss_fraction: statistics.loss_present.then_some(statistics.loss),
         }
     }
 }
