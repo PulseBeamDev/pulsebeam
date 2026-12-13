@@ -855,8 +855,11 @@ impl<M> PeerFixture<M> {
             .create_network()
             .expect("controlled network");
         let (client_ip, server_addr) = if let Some(endpoint) = loopback {
+            // Controlled peers can select the same port in concurrent processes.
+            // The kernel already reserves a unique server port for this fixture.
+            let [hi, lo] = endpoint.server.port().to_be_bytes();
             let host = if endpoint.publish { 3 } else { 2 };
-            ([127, 0, 0, host].into(), endpoint.server)
+            ([127, hi, lo, host].into(), endpoint.server)
         } else {
             (
                 "192.0.2.1".parse().expect("fixture endpoint IP"),
