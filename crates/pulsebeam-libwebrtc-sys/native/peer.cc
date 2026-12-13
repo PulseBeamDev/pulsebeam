@@ -180,10 +180,7 @@ struct NotifyOnExit {
 };
 
 struct EventState {
-  struct ReceiverArrival {
-    webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver;
-    webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner;
-  };
+  using ReceiverArrival = webrtc::scoped_refptr<webrtc::RtpReceiverInterface>;
   explicit EventState(std::shared_ptr<ReadinessSignal> signal)
       : readiness(std::move(signal)) {}
 
@@ -353,9 +350,7 @@ struct EventState {
     return transceiver;
   }
 
-  void RemoveReceiver(
-      webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver,
-      webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner) {
+  void RemoveReceiver(ReceiverArrival receiver) {
     NotifyOnExit notify{readiness};
     std::lock_guard lock(mutex);
     if (closed) {
@@ -366,7 +361,7 @@ struct EventState {
     event.kind = kTrackRemoved;
     event.operation_id = arrival_id;
     if (AdmitArrivalLocked(std::move(event)))
-      receivers.emplace(arrival_id, ReceiverArrival{std::move(receiver), std::move(owner)});
+      receivers.emplace(arrival_id, std::move(receiver));
   }
 
   ReceiverArrival TakeReceiver(std::uint64_t arrival_id) {
@@ -445,10 +440,6 @@ class PeerObserver final : public webrtc::PeerConnectionObserver {
   explicit PeerObserver(std::shared_ptr<EventState> state) noexcept
       : state_(std::move(state)) {}
 
-  // Borrowed SDK proxy, assigned/cleared on signaling. Native peer teardown
-  // closes before releasing the proxy or observer, so callbacks cannot outlive it.
-  void SetPeer(webrtc::PeerConnectionInterface* peer) { peer_ = peer; }
-
   void OnSignalingChange(
       webrtc::PeerConnectionInterface::SignalingState state) override {
     FfiPeerEvent event;
@@ -469,15 +460,7 @@ class PeerObserver final : public webrtc::PeerConnectionObserver {
 
   void OnRemoveTrack(
       webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver) override {
-    webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner;
-    if (peer_) {
-      for (const auto& candidate : peer_->GetTransceivers()) {
-        if (candidate->receiver() == receiver) { owner = candidate; break; }
-      }
-    }
-    // Retain before completed negotiation removes a stopped graph owner.
-    // Rollback can already have removed it; creation must then fail closed.
-    state_->RemoveReceiver(std::move(receiver), std::move(owner));
+    state_->RemoveReceiver(std::move(receiver));
   }
 
   void OnRenegotiationNeeded() override {
@@ -558,7 +541,6 @@ class PeerObserver final : public webrtc::PeerConnectionObserver {
 
  private:
   std::shared_ptr<EventState> state_;
-  webrtc::PeerConnectionInterface* peer_ = nullptr;  // signaling only
 };
 
 class PeerChannelMessageObserver : public webrtc::DataChannelEventObserverInterface {
@@ -1057,7 +1039,6 @@ NativePeerConnection::~NativePeerConnection() {
   close_peer_connection(*this);
   if (state_ && state_->peer && state_->signaling_thread) {
     state_->signaling_thread->BlockingCall([this] {
-      state_->observer->SetPeer(nullptr);
       state_->association = nullptr;
       state_->peer = nullptr;
     });
@@ -1512,7 +1493,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
   webrtc::PeerConnectionInterface::RTCConfiguration configuration;
   configuration.always_negotiate_data_channels = config.always_negotiate_data_channels;
   configuration.crypto_options = PeerCrypto(config.srtp);
-  configuration.crypto_options.sframe.require_frame_encryption = config.require_frame_encryption;
   configuration.type = static_cast<webrtc::PeerConnectionInterface::IceTransportsType>(config.ice_transport_policy);
   if (config.enable_ipv6) configuration.port_allocator_config.flags |= webrtc::PORTALLOCATOR_ENABLE_IPV6;
   for (const auto& server : config.ice_servers) {
@@ -1569,7 +1549,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
   state->peer = result.MoveValue();
   state->events = std::move(events);
   state->observer = std::move(observer);
-  factory.state()->signaling_thread->BlockingCall([&] { state->observer->SetPeer(state->peer.get()); });
   state->encoded_frames = std::move(encoded_frames);
   state->network_thread = factory.state()->network_thread;
   state->signaling_thread = factory.state()->signaling_thread;
@@ -1939,8 +1918,7 @@ std::unique_ptr<NativeRtpTransceiver> peer_take_transceiver(
 
 std::unique_ptr<NativeRtpReceiver> peer_take_receiver(
     const NativePeerConnection& peer, std::uint64_t arrival_id) noexcept {
-  auto arrival = peer.state()->events->TakeReceiver(arrival_id);
-  return wrap_rtp_receiver(std::move(arrival.receiver), std::move(arrival.owner));
+  return wrap_rtp_receiver(peer.state()->events->TakeReceiver(arrival_id));
 }
 
 bool peer_set_native_audio_enabled(const NativePeerConnection& peer,

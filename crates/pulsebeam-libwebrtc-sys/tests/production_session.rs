@@ -6,10 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use native_test_support::{Shared, poll_native_until};
+use native_test_support::poll_native_until;
 use pulsebeam_webrtc_sys::*;
-#[path = "support/frame_crypto.rs"]
-mod frame_crypto_support;
 
 struct Notification(SyncSender<()>);
 
@@ -224,20 +222,13 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
             .set_header_extensions_to_negotiate(transceiver, &extensions)
             .unwrap();
     }
-    let crypto_trace = Shared::<frame_crypto_support::Trace>::default();
     let mut session = Session::builder(SessionConfig::default())
         .encoded_audio()
         .build()
         .unwrap();
-    let encrypted_configuration = PeerConfiguration {
-        require_frame_encryption: true,
-        ..Default::default()
-    };
     let peers = [
-        session
-            .create_peer(encrypted_configuration.clone())
-            .unwrap(),
-        session.create_peer(encrypted_configuration).unwrap(),
+        session.create_peer(PeerConfiguration::default()).unwrap(),
+        session.create_peer(PeerConfiguration::default()).unwrap(),
     ];
     let sources = [
         session.create_opus_source(1).unwrap(),
@@ -254,21 +245,8 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
             )
             .unwrap();
         capture_extension(&mut session, transceiver);
-        let sender = session.sender(transceiver).unwrap();
-        let encryptor = session
-            .create_frame_encryptor(frame_crypto_support::Cipher::encoder(crypto_trace.clone()))
-            .unwrap();
-        session
-            .set_sender_frame_encryptor(sender, Some(encryptor))
-            .unwrap();
-        assert_eq!(
-            session.sender_frame_encryptor(sender).unwrap(),
-            Some(encryptor)
-        );
-        session.release_frame_encryptor(encryptor).unwrap();
         outgoing.push(transceiver);
     }
-    let receive_crypto_trace = crypto_trace.clone();
     let (session, receivers) = thread::spawn(move || {
         let mut session = session;
         let mut observed = Observations::default();
@@ -309,20 +287,6 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
                 Err(pulsebeam_webrtc_sys::RtpReceiverOperationError::UnsafeDelayNaN)
             );
             session.receiver_sources(*receiver).unwrap();
-            let decryptor = session
-                .create_frame_decryptor(
-                    *receiver,
-                    frame_crypto_support::Cipher::decoder(receive_crypto_trace.clone()),
-                )
-                .unwrap();
-            session
-                .set_receiver_frame_decryptor(*receiver, Some(decryptor))
-                .unwrap();
-            assert_eq!(
-                session.receiver_frame_decryptor(*receiver).unwrap(),
-                Some(decryptor)
-            );
-            session.release_frame_decryptor(decryptor).unwrap();
             session.attach_encoded_audio(*receiver).unwrap();
         }
         for transceiver in outgoing
@@ -348,164 +312,128 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
     })
     .join()
     .unwrap();
-    let send_crypto_trace = crypto_trace.clone();
-    let (session, frames) =
-        thread::spawn(move || {
-            let mut session = session;
-            let media_caller_thread = thread::current().id();
-            let mut packet = OpusInputFrame {
-                data: vec![0xf8, 0xff, 0xfe],
-                rtp_timestamp: 0,
-                samples_per_channel: 960,
-            };
-            // Connected is not proof of first-packet delivery. Prime both native
-            // carrier/send paths at audio cadence and require an actual received
-            // warmup frame per receiver before the two independently marked probes.
-            let warmup_level = OpusAudioLevel::new(0, true).unwrap();
-            let mut warmed = [false; 2];
-            let warmup_deadline = Instant::now() + Duration::from_secs(15);
-            while warmed != [true; 2] {
-                let warmup_time =
-                    session.opus_capture_time_now(sources[0]).unwrap() - Duration::from_secs(1);
-                for source in sources {
-                    session
-                        .push_opus_at_with_audio_level(source, &packet, warmup_time, warmup_level)
-                        .unwrap();
-                }
-                packet.rtp_timestamp = packet.rtp_timestamp.wrapping_add(960);
-                for (index, receiver) in receivers.iter().enumerate() {
-                    while let Some(frame) = session.try_audio_frame(*receiver).unwrap() {
-                        assert_eq!(frame.data, packet.data);
-                        assert_eq!(frame.audio_level_dbov, Some(warmup_level.level_dbov()));
-                        assert_eq!(frame.voice_activity, Some(warmup_level.voice_activity()));
-                        warmed[index] = true;
-                    }
-                }
-                assert!(
-                    Instant::now() < warmup_deadline,
-                    "Opus warmup receivers={warmed:?}"
-                );
-                if warmed != [true; 2] {
-                    #[allow(
-                        clippy::disallowed_methods,
-                        reason = "the native warmup fixture sends one Opus frame per audio interval"
-                    )]
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }
-            let capture_now = session.opus_capture_time_now(sources[0]).unwrap();
-            let wall_ntp_us = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_micros() as i64
-                + 2_208_988_800_000_000;
-            assert!(
-                session
-                    .push_opus_at(sources[0], &packet, capture_now + Duration::from_secs(60))
-                    .is_err()
-            );
-            let levels = [
-                OpusAudioLevel::new(27, true).unwrap(),
-                OpusAudioLevel::new(83, false).unwrap(),
-            ];
-            let offsets = [Duration::from_millis(400), Duration::from_millis(200)];
-            for index in 0..2 {
-                session
-                    .push_opus_at_with_audio_level(
-                        sources[index],
-                        &packet,
-                        capture_now - offsets[index],
-                        levels[index],
-                    )
-                    .unwrap();
-            }
-            let mut frames = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(15);
-            // Actor readiness coalesces peer activity, not encoded sink arrivals.
-            let received = poll_native_until(deadline, || {
-                for receiver in &receivers {
-                    while let Some(frame) = session.try_audio_frame(*receiver).unwrap() {
-                        if frame.audio_level_dbov == Some(warmup_level.level_dbov()) {
-                            assert_eq!(frame.data, packet.data);
-                            assert_eq!(frame.voice_activity, Some(warmup_level.voice_activity()));
-                            continue;
-                        }
-                        frames.push(frame);
-                    }
-                }
-                (frames.len() >= 2).then_some(())
-            });
-            assert!(
-                received.is_some(),
-                "received only {} of two mapped Opus frames; crypto calls={}",
-                frames.len(),
-                send_crypto_trace.calls.read(Vec::len)
-            );
-            assert_eq!(frames.len(), 2);
-            assert_ne!(frames[0].ssrc, frames[1].ssrc);
-            for frame in &frames {
-                assert_eq!(frame.data, packet.data);
-                let index = levels
-                    .iter()
-                    .position(|v| Some(v.level_dbov()) == frame.audio_level_dbov)
-                    .unwrap();
-                assert_eq!(frame.voice_activity, Some(levels[index].voice_activity()));
-                let capture = frame
-                    .capture_time_us
-                    .expect("actual negotiated received capture metadata");
-                let expected = wall_ntp_us - offsets[index].as_micros() as i64;
-                assert!(
-                    (capture - expected).abs() < 5_000,
-                    "capture={capture}, expected={expected}"
-                );
-            }
-            send_crypto_trace.calls.read(|calls| {
-                assert!(calls.iter().filter(|call| call.encrypt).count() >= 2);
-                assert!(calls.iter().filter(|call| !call.encrypt).count() >= 2);
-                assert!(calls.iter().all(
-                    |call| call.media == MediaType::Audio && call.thread != media_caller_thread
-                ));
-                for call in calls.iter().filter(|call| call.encrypt) {
-                    assert!(
-                        call.ssrc != 0 && call.csrcs.is_empty() && call.input == packet.data,
-                        "unexpected encrypt callback (AAD {:?}): {call:?}",
-                        call.additional
-                    );
-                }
-                assert!(
-                    calls
-                        .iter()
-                        .filter(|call| !call.encrypt)
-                        .all(|call| call.input.first() == Some(&0xa5))
-                );
-            });
-            // Retire actor ownership and preserve already-returned owned output.
+    let (session, frames) = thread::spawn(move || {
+        let mut session = session;
+        let mut packet = OpusInputFrame {
+            data: vec![0xf8, 0xff, 0xfe],
+            rtp_timestamp: 0,
+            samples_per_channel: 960,
+        };
+        // Connected is not proof of first-packet delivery. Prime both native
+        // carrier/send paths at audio cadence and require an actual received
+        // warmup frame per receiver before the two independently marked probes.
+        let warmup_level = OpusAudioLevel::new(0, true).unwrap();
+        let mut warmed = [false; 2];
+        let warmup_deadline = Instant::now() + Duration::from_secs(15);
+        while warmed != [true; 2] {
+            let warmup_time =
+                session.opus_capture_time_now(sources[0]).unwrap() - Duration::from_secs(1);
             for source in sources {
-                session.close_source(source).unwrap();
+                session
+                    .push_opus_at_with_audio_level(source, &packet, warmup_time, warmup_level)
+                    .unwrap();
             }
-            assert!(session.opus_capture_time_now(sources[0]).is_err());
-            (session, frames)
-        })
-        .join()
-        .unwrap();
+            packet.rtp_timestamp = packet.rtp_timestamp.wrapping_add(960);
+            for (index, receiver) in receivers.iter().enumerate() {
+                while let Some(frame) = session.try_audio_frame(*receiver).unwrap() {
+                    assert_eq!(frame.data, packet.data);
+                    assert_eq!(frame.audio_level_dbov, Some(warmup_level.level_dbov()));
+                    assert_eq!(frame.voice_activity, Some(warmup_level.voice_activity()));
+                    warmed[index] = true;
+                }
+            }
+            assert!(
+                Instant::now() < warmup_deadline,
+                "Opus warmup receivers={warmed:?}"
+            );
+            if warmed != [true; 2] {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "the native warmup fixture sends one Opus frame per audio interval"
+                )]
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let capture_now = session.opus_capture_time_now(sources[0]).unwrap();
+        let wall_ntp_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64
+            + 2_208_988_800_000_000;
+        assert!(
+            session
+                .push_opus_at(sources[0], &packet, capture_now + Duration::from_secs(60))
+                .is_err()
+        );
+        let levels = [
+            OpusAudioLevel::new(27, true).unwrap(),
+            OpusAudioLevel::new(83, false).unwrap(),
+        ];
+        let offsets = [Duration::from_millis(400), Duration::from_millis(200)];
+        for index in 0..2 {
+            session
+                .push_opus_at_with_audio_level(
+                    sources[index],
+                    &packet,
+                    capture_now - offsets[index],
+                    levels[index],
+                )
+                .unwrap();
+        }
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        // Actor readiness coalesces peer activity, not encoded sink arrivals.
+        let received = poll_native_until(deadline, || {
+            for receiver in &receivers {
+                while let Some(frame) = session.try_audio_frame(*receiver).unwrap() {
+                    if frame.audio_level_dbov == Some(warmup_level.level_dbov()) {
+                        assert_eq!(frame.data, packet.data);
+                        assert_eq!(frame.voice_activity, Some(warmup_level.voice_activity()));
+                        continue;
+                    }
+                    frames.push(frame);
+                }
+            }
+            (frames.len() >= 2).then_some(())
+        });
+        assert!(
+            received.is_some(),
+            "received only {} of two mapped Opus frames",
+            frames.len()
+        );
+        assert_eq!(frames.len(), 2);
+        assert_ne!(frames[0].ssrc, frames[1].ssrc);
+        for frame in &frames {
+            assert_eq!(frame.data, packet.data);
+            let index = levels
+                .iter()
+                .position(|v| Some(v.level_dbov()) == frame.audio_level_dbov)
+                .unwrap();
+            assert_eq!(frame.voice_activity, Some(levels[index].voice_activity()));
+            let capture = frame
+                .capture_time_us
+                .expect("actual negotiated received capture metadata");
+            let expected = wall_ntp_us - offsets[index].as_micros() as i64;
+            assert!(
+                (capture - expected).abs() < 5_000,
+                "capture={capture}, expected={expected}"
+            );
+        }
+        // Retire actor ownership and preserve already-returned owned output.
+        for source in sources {
+            session.close_source(source).unwrap();
+        }
+        assert!(session.opus_capture_time_now(sources[0]).is_err());
+        (session, frames)
+    })
+    .join()
+    .unwrap();
     thread::spawn(move || {
         let mut session = session;
         session.shutdown().unwrap();
         drop(session);
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].data, vec![0xf8, 0xff, 0xfe]);
-        assert_eq!(
-            crypto_trace
-                .encoder_drops
-                .get(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
-        assert_eq!(
-            crypto_trace
-                .decoder_drops
-                .get(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
         let _world = ControlledWorld::acquire(742, Duration::from_secs(1)).unwrap();
     })
     .join()
@@ -1823,63 +1751,6 @@ fn accepted_operations_are_bounded_until_outcomes_are_consumed_and_survive_close
     .join()
     .unwrap();
     drop(session);
-}
-
-#[test]
-fn sframe_after_negotiated_disabled_preserves_native_invalid_modification() {
-    let mut session = Session::builder(SessionConfig::default())
-        .encoded_audio()
-        .build()
-        .unwrap();
-    let alice = session.create_peer(PeerConfiguration::default()).unwrap();
-    let bob = session.create_peer(PeerConfiguration::default()).unwrap();
-    let source = session.create_opus_source(1).unwrap();
-    let transceiver = session
-        .publish_opus(
-            alice,
-            source,
-            "sframe-disabled",
-            RtpTransceiverDirection::SendReceive,
-        )
-        .unwrap();
-    let sender = session.sender(transceiver).unwrap();
-    let receiver = session.receiver(transceiver).unwrap();
-    assert_eq!(session.sframe_enabled(transceiver).unwrap(), None);
-    let operation = session.create_offer(alice).unwrap();
-    let offer = finish(&mut session, alice, operation).unwrap();
-    let operation = session.set_local_description(alice, offer.clone()).unwrap();
-    finish(&mut session, alice, operation);
-    let operation = session.set_remote_description(bob, offer).unwrap();
-    finish(&mut session, bob, operation);
-    let operation = session.create_answer(bob).unwrap();
-    let answer = finish(&mut session, bob, operation).unwrap();
-    let operation = session.set_local_description(bob, answer.clone()).unwrap();
-    finish(&mut session, bob, operation);
-    let operation = session.set_remote_description(alice, answer).unwrap();
-    finish(&mut session, alice, operation);
-    assert_eq!(session.sframe_enabled(transceiver).unwrap(), Some(false));
-    let init = SframeEncrypterInit::new(
-        SframeMode::PerPacket,
-        SframeCipherSuite::Aes128CtrHmacSha256_80,
-    );
-    for error in [
-        session.create_sframe_encrypter(sender, &init).unwrap_err(),
-        session
-            .create_sframe_decrypter(receiver, init.cipher_suite())
-            .unwrap_err(),
-    ] {
-        match error {
-            SframeCreateError::Native(error) => {
-                assert_eq!(error.kind(), RtcErrorType::InvalidModification);
-                assert_eq!(
-                    error.message(),
-                    "Cannot enable Sframe after it has been disabled by a completed negotiation."
-                );
-            }
-            error => panic!("expected native invalid modification, got {error:?}"),
-        }
-    }
-    assert_eq!(session.sframe_enabled(transceiver).unwrap(), Some(false));
 }
 
 #[test]

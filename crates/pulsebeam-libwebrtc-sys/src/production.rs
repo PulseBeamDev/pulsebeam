@@ -108,10 +108,6 @@ resource_id!(
     SessionSenderId,
     SessionReceiverId,
     SessionFrameTransformerId,
-    SessionFrameEncryptorId,
-    SessionFrameDecryptorId,
-    SessionSframeEncrypterId,
-    SessionSframeDecrypterId,
 );
 
 static NEXT_RESOURCE: AtomicU64 = AtomicU64::new(1);
@@ -408,11 +404,7 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     audio_track_processors: HashMap<SessionAudioTrackProcessorId, crate::AudioTrackProcessor>,
     audio_observers: HashMap<SessionAudioObserverId, crate::AudioObserver>,
     audio_source_views: HashMap<SessionAudioSourceViewId, crate::AudioSourceView>,
-    sframe_encrypters: HashMap<SessionSframeEncrypterId, Resource<crate::SframeEncrypter>>,
-    sframe_decrypters: HashMap<SessionSframeDecrypterId, Resource<crate::SframeDecrypter>>,
     frame_transformers: HashMap<SessionFrameTransformerId, crate::FrameTransformer>,
-    frame_encryptors: HashMap<SessionFrameEncryptorId, crate::FrameEncryptor>,
-    frame_decryptors: HashMap<SessionFrameDecryptorId, Resource<crate::FrameDecryptor>>,
     sender_observers: HashMap<SessionSenderId, Resource<crate::RtpSenderObserver>>,
     receiver_observers: HashMap<SessionReceiverId, Resource<crate::RtpReceiverObserver>>,
     channels: HashMap<SessionChannelId, Resource<DataChannel>>,
@@ -898,11 +890,7 @@ impl<R: SessionRuntime> Session<R> {
             decoded_callbacks: HashMap::new(),
             video_selectors: HashMap::new(),
             sender_parameter_operations: HashMap::new(),
-            sframe_encrypters: HashMap::new(),
-            sframe_decrypters: HashMap::new(),
             frame_transformers: HashMap::new(),
-            frame_encryptors: HashMap::new(),
-            frame_decryptors: HashMap::new(),
             sender_observers: HashMap::new(),
             receiver_observers: HashMap::new(),
             channels: HashMap::new(),
@@ -3854,332 +3842,6 @@ impl<R: SessionRuntime> Session<R> {
             .map_or(0, |observer| observer.value.take_dropped_events()))
     }
 
-    /// Preserve native creation failures and renegotiation side effects; no
-    /// local handle is imported or exported, even after actor migration.
-    pub fn create_sframe_encrypter(
-        &mut self,
-        sender: SessionSenderId,
-        init: &crate::SframeEncrypterInit,
-    ) -> Result<SessionSframeEncrypterId, crate::SframeCreateError> {
-        self.check_open()?;
-        let sender = self.senders.get(&sender).ok_or_else(missing)?;
-        let id = SessionSframeEncrypterId(next_id()?);
-        let value = sender.value.create_sframe_encrypter(init)?;
-        self.sframe_encrypters.insert(
-            id,
-            Resource {
-                peer: sender.peer,
-                value,
-            },
-        );
-        Ok(id)
-    }
-    pub fn create_sframe_decrypter(
-        &mut self,
-        receiver: SessionReceiverId,
-        suite: crate::SframeCipherSuite,
-    ) -> Result<SessionSframeDecrypterId, crate::SframeCreateError> {
-        self.check_open()?;
-        let receiver = self.receivers.get(&receiver).ok_or_else(missing)?;
-        let id = SessionSframeDecrypterId(next_id()?);
-        let value = receiver.value.create_sframe_decrypter(suite)?;
-        self.sframe_decrypters.insert(
-            id,
-            Resource {
-                peer: receiver.peer,
-                value,
-            },
-        );
-        Ok(id)
-    }
-    pub fn sframe_set_encryption_key(
-        &mut self,
-        value: SessionSframeEncrypterId,
-        id: u64,
-        key: &[u8],
-    ) -> Result<crate::RtcError, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .sframe_encrypters
-            .get(&value)
-            .ok_or_else(missing)?
-            .value
-            .set_encryption_key(id, key))
-    }
-    pub fn sframe_add_decryption_key(
-        &mut self,
-        value: SessionSframeDecrypterId,
-        id: u64,
-        key: &[u8],
-    ) -> Result<crate::SframeKeyUpdateOperation, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .sframe_decrypters
-            .get(&value)
-            .ok_or_else(missing)?
-            .value
-            .add_decryption_key(id, key))
-    }
-    pub fn sframe_remove_decryption_key(
-        &mut self,
-        value: SessionSframeDecrypterId,
-        id: u64,
-    ) -> Result<crate::SframeKeyUpdateOperation, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .sframe_decrypters
-            .get(&value)
-            .ok_or_else(missing)?
-            .value
-            .remove_decryption_key(id))
-    }
-    /// Takes the next decrypt failure observed for this retained SFrame handle.
-    pub fn try_take_sframe_decrypt_error(
-        &self,
-        value: SessionSframeDecrypterId,
-    ) -> Result<Option<crate::SframeDecryptError>, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .sframe_decrypters
-            .get(&value)
-            .ok_or_else(missing)?
-            .value
-            .try_take_decrypt_error())
-    }
-    /// Takes saturating counts of diagnostic SFrame error events/frame bytes
-    /// omitted by bounded retention. Drops do not indicate cryptographic success.
-    pub fn take_sframe_decrypt_error_drops(
-        &self,
-        value: SessionSframeDecrypterId,
-    ) -> Result<crate::SframeDecryptErrorDropCounts, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .sframe_decrypters
-            .get(&value)
-            .ok_or_else(missing)?
-            .value
-            .take_decrypt_error_drops())
-    }
-    pub fn release_sframe_encrypter(
-        &mut self,
-        value: SessionSframeEncrypterId,
-    ) -> Result<(), PeerError> {
-        self.sframe_encrypters
-            .remove(&value)
-            .map(|_| ())
-            .ok_or_else(missing)
-    }
-    pub fn release_sframe_decrypter(
-        &mut self,
-        value: SessionSframeDecrypterId,
-    ) -> Result<(), PeerError> {
-        self.sframe_decrypters
-            .remove(&value)
-            .map(|_| ())
-            .ok_or_else(missing)
-    }
-    /// Construct inside the captive graph; no local native handle is imported.
-    pub fn create_frame_encryptor(
-        &mut self,
-        provider: impl crate::FrameEncryptorProvider,
-    ) -> Result<SessionFrameEncryptorId, PeerError> {
-        self.check_open()?;
-        let id = SessionFrameEncryptorId(next_id()?);
-        self.frame_encryptors
-            .insert(id, crate::FrameEncryptor::from_provider(provider));
-        Ok(id)
-    }
-    pub fn create_frame_decryptor(
-        &mut self,
-        receiver: SessionReceiverId,
-        provider: impl crate::FrameDecryptorProvider,
-    ) -> Result<SessionFrameDecryptorId, PeerError> {
-        self.check_open()?;
-        let receiver = self.receivers.get(&receiver).ok_or_else(missing)?;
-        let id = SessionFrameDecryptorId(next_id()?);
-        let value = receiver.value.create_frame_decryptor(provider);
-        self.frame_decryptors.insert(
-            id,
-            Resource {
-                peer: receiver.peer,
-                value,
-            },
-        );
-        Ok(id)
-    }
-    pub fn set_sender_frame_encryptor(
-        &mut self,
-        sender: SessionSenderId,
-        encryptor: Option<SessionFrameEncryptorId>,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        let value = encryptor
-            .map(|id| self.frame_encryptors.get(&id).ok_or_else(missing))
-            .transpose()?;
-        self.senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .set_frame_encryptor(value);
-        Ok(())
-    }
-    pub fn set_receiver_frame_decryptor(
-        &mut self,
-        receiver: SessionReceiverId,
-        decryptor: Option<SessionFrameDecryptorId>,
-    ) -> Result<(), crate::FrameDecryptorInstallError> {
-        let binding = crate::FrameDecryptorInstallError::Binding;
-        self.check_open().map_err(binding)?;
-        let value = decryptor
-            .map(|id| {
-                self.frame_decryptors
-                    .get(&id)
-                    .map(|r| &r.value)
-                    .ok_or_else(missing)
-            })
-            .transpose()
-            .map_err(binding)?;
-        self.receivers
-            .get(&receiver)
-            .ok_or_else(missing)
-            .map_err(binding)?
-            .value
-            .set_frame_decryptor(value)
-    }
-    pub fn sender_frame_encryptor(
-        &mut self,
-        sender: SessionSenderId,
-    ) -> Result<Option<SessionFrameEncryptorId>, PeerError> {
-        self.check_open()?;
-        let Some(value) = self
-            .senders
-            .get(&sender)
-            .ok_or_else(missing)?
-            .value
-            .frame_encryptor()
-        else {
-            return Ok(None);
-        };
-        if let Some((&id, _)) = self
-            .frame_encryptors
-            .iter()
-            .find(|(_, existing)| existing.same_resource(&value))
-        {
-            return Ok(Some(id));
-        }
-        let id = SessionFrameEncryptorId(next_id()?);
-        self.frame_encryptors.insert(id, value);
-        Ok(Some(id))
-    }
-    pub fn receiver_frame_decryptor(
-        &mut self,
-        receiver: SessionReceiverId,
-    ) -> Result<Option<SessionFrameDecryptorId>, PeerError> {
-        self.check_open()?;
-        let receiver = self.receivers.get(&receiver).ok_or_else(missing)?;
-        let Some(value) = receiver.value.frame_decryptor() else {
-            return Ok(None);
-        };
-        if let Some((&id, _)) = self
-            .frame_decryptors
-            .iter()
-            .find(|(_, existing)| existing.value.same_resource(&value))
-        {
-            return Ok(Some(id));
-        }
-        let id = SessionFrameDecryptorId(next_id()?);
-        self.frame_decryptors.insert(
-            id,
-            Resource {
-                peer: receiver.peer,
-                value,
-            },
-        );
-        Ok(Some(id))
-    }
-    pub fn frame_encryptor_failure(
-        &mut self,
-        encryptor: SessionFrameEncryptorId,
-    ) -> Result<Option<crate::FrameCryptoFailure>, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .frame_encryptors
-            .get(&encryptor)
-            .ok_or_else(missing)?
-            .failure())
-    }
-    pub fn frame_decryptor_failure(
-        &mut self,
-        decryptor: SessionFrameDecryptorId,
-    ) -> Result<Option<crate::FrameCryptoFailure>, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .frame_decryptors
-            .get(&decryptor)
-            .ok_or_else(missing)?
-            .value
-            .failure())
-    }
-    pub fn frame_encryptor_max_ciphertext_byte_size(
-        &mut self,
-        encryptor: SessionFrameEncryptorId,
-        media: crate::MediaType,
-        frame_size: usize,
-    ) -> Result<usize, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .frame_encryptors
-            .get(&encryptor)
-            .ok_or_else(missing)?
-            .max_ciphertext_byte_size(media, frame_size))
-    }
-    pub fn frame_decryptor_max_plaintext_byte_size(
-        &mut self,
-        decryptor: SessionFrameDecryptorId,
-        media: crate::MediaType,
-        frame_size: usize,
-    ) -> Result<usize, PeerError> {
-        self.check_open()?;
-        Ok(self
-            .frame_decryptors
-            .get(&decryptor)
-            .ok_or_else(missing)?
-            .value
-            .max_plaintext_byte_size(media, frame_size))
-    }
-    pub fn encrypt_frame(
-        &mut self,
-        encryptor: SessionFrameEncryptorId,
-        media: crate::MediaType,
-        ssrc: u32,
-        additional_data: &[u8],
-        frame: &[u8],
-        capacity: usize,
-    ) -> Result<crate::EncryptedFrame, crate::FrameCryptoOperationError> {
-        self.check_open()?;
-        self.frame_encryptors
-            .get(&encryptor)
-            .ok_or_else(missing)?
-            .encrypt(media, ssrc, additional_data, frame, capacity)
-    }
-    pub fn decrypt_frame(
-        &mut self,
-        decryptor: SessionFrameDecryptorId,
-        media: crate::MediaType,
-        csrcs: &[u32],
-        additional_data: &[u8],
-        frame: &[u8],
-        capacity: usize,
-    ) -> Result<crate::DecryptedFrame, crate::FrameCryptoOperationError> {
-        self.check_open()?;
-        self.frame_decryptors
-            .get(&decryptor)
-            .ok_or_else(missing)?
-            .value
-            .decrypt(media, csrcs, additional_data, frame, capacity)
-    }
-    /// Release this application identity. An installed SDK reference remains
-    /// alive until replaced/cleared or its sender/receiver is destroyed.
     pub fn create_frame_transformer(
         &mut self,
         provider: Arc<dyn crate::FrameTransformerProvider>,
@@ -4279,27 +3941,6 @@ impl<R: SessionRuntime> Session<R> {
     }
     pub fn release_frame_transformer(&mut self, transformer: SessionFrameTransformerId) {
         self.frame_transformers.remove(&transformer);
-    }
-
-    pub fn release_frame_encryptor(
-        &mut self,
-        encryptor: SessionFrameEncryptorId,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.frame_encryptors
-            .remove(&encryptor)
-            .ok_or_else(missing)?;
-        Ok(())
-    }
-    pub fn release_frame_decryptor(
-        &mut self,
-        decryptor: SessionFrameDecryptorId,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.frame_decryptors
-            .remove(&decryptor)
-            .ok_or_else(missing)?;
-        Ok(())
     }
 
     /// Actual native GenerateKeyFrame, including audio unsupported results and
@@ -4680,19 +4321,6 @@ impl<R: SessionRuntime> Session<R> {
             .value
             .value
             .fired_direction())
-    }
-
-    pub fn sframe_enabled(
-        &mut self,
-        transceiver: SessionTransceiverId,
-    ) -> Result<Option<bool>, PeerError> {
-        Ok(self
-            .transceivers
-            .get(&transceiver)
-            .ok_or_else(missing)?
-            .value
-            .value
-            .sframe_enabled())
     }
 
     pub fn direction_value(

@@ -55,7 +55,6 @@ fn full_capability_preferences_preserve_metadata_errors_and_migrated_ownership()
     assert!(!session.transceiver_stopping(transceiver).unwrap());
     assert!(!session.transceiver_receptive(transceiver).unwrap());
     assert_eq!(session.fired_direction(transceiver).unwrap(), None);
-    assert_eq!(session.sframe_enabled(transceiver).unwrap(), None);
     assert_eq!(
         session.direction_value(transceiver).unwrap(),
         RtpTransceiverDirectionValue::SendOnly
@@ -195,7 +194,6 @@ fn full_capability_preferences_preserve_metadata_errors_and_migrated_ownership()
         assert!(!session.transceiver_stopping(transceiver).unwrap());
         assert!(!session.transceiver_receptive(transceiver).unwrap());
         assert_eq!(session.fired_direction(transceiver).unwrap(), None);
-        assert_eq!(session.sframe_enabled(transceiver).unwrap(), None);
         assert_eq!(
             session.direction_value(transceiver).unwrap(),
             RtpTransceiverDirectionValue::SendOnly

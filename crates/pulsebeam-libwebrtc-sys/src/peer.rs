@@ -485,7 +485,6 @@ impl crate::SrtpPreference {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerConfiguration {
     pub srtp: crate::SrtpPreference,
-    pub require_frame_encryption: bool,
     pub enable_ipv6: bool,
     pub always_negotiate_data_channels: bool,
     pub ice_servers: Vec<IceServer>,
@@ -500,7 +499,6 @@ impl Default for PeerConfiguration {
     fn default() -> Self {
         Self {
             srtp: crate::SrtpPreference::Stock,
-            require_frame_encryption: false,
             enable_ipv6: false,
             always_negotiate_data_channels: true,
             ice_servers: Vec::new(),
@@ -1454,7 +1452,6 @@ impl PeerConnectionFactory {
         }
         let config = ffi::FfiPeerConfiguration {
             srtp: configuration.srtp,
-            require_frame_encryption: configuration.require_frame_encryption,
             enable_ipv6: configuration.enable_ipv6,
             always_negotiate_data_channels: configuration.always_negotiate_data_channels,
             ice_servers: configuration

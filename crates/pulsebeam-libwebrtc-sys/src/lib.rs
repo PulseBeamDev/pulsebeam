@@ -331,17 +331,6 @@ pub use audio_decoder::{
 pub(crate) use audio_decoder::{AudioDecoderTransfer, audio_decoder_transfer_native};
 mod configuration;
 mod data_channel;
-mod sframe;
-pub(crate) use sframe::{
-    RustSframeDecryptErrorObserver, RustSframeKeyCompletion, sframe_decrypt_error_observed,
-    sframe_key_update_complete,
-};
-pub use sframe::{
-    SframeCipherSuite, SframeCreateError, SframeDecryptError, SframeDecryptErrorDropCounts,
-    SframeDecryptErrorType, SframeDecrypter, SframeEncryptedFrame, SframeEncrypter,
-    SframeEncrypterInit, SframeEncryptorInit, SframeKeyUpdateError, SframeKeyUpdateOperation,
-    SframeMode,
-};
 mod video_encoder_selector;
 pub use codec::VideoEncoderLossNotification;
 pub use video_encoder_selector::{
@@ -405,18 +394,6 @@ pub use frame_transformer::{
     TransformableAudioFrame, TransformableAudioFrameType, TransformableFrame,
     TransformableFrameDirection, TransformableFrameError, TransformableMediaFrame,
     TransformableVideoFrame,
-};
-mod frame_crypto;
-pub use frame_crypto::{
-    DecryptedFrame, EncryptedFrame, FrameCryptoFailure, FrameCryptoOperationError,
-    FrameDecryptionResult, FrameDecryptionStatus, FrameDecryptor, FrameDecryptorInstallError,
-    FrameDecryptorProvider, FrameEncryptionResult, FrameEncryptor, FrameEncryptorProvider,
-};
-pub(crate) use frame_crypto::{
-    RustFrameDecryptorProvider, RustFrameEncryptorProvider, frame_decryptor_provider_decrypt,
-    frame_decryptor_provider_failure, frame_decryptor_provider_max_size,
-    frame_encryptor_provider_encrypt, frame_encryptor_provider_failure,
-    frame_encryptor_provider_max_size,
 };
 mod rtp_extensions;
 pub use rtp_extensions::{
@@ -681,10 +658,9 @@ pub use production::{
     SessionCameraDeviceInfoId, SessionCameraOptionsId, SessionChannelId, SessionConfig,
     SessionDecodedImageCallbackId, SessionDesktopMetadataId, SessionDesktopOptionsId,
     SessionEncodedImageCallbackId, SessionEncodedImageId, SessionEncodedVideoBufferId,
-    SessionEvent, SessionFrameDecryptorId, SessionFrameEncryptorId, SessionFrameTransformerId,
-    SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId, SessionReceiverId,
-    SessionRuntime, SessionSctpAssociation, SessionSenderId, SessionSenderParametersOperationId,
-    SessionSframeDecrypterId, SessionSframeEncrypterId, SessionSourceId, SessionTrackId,
+    SessionEvent, SessionFrameTransformerId, SessionPeerId, SessionRawVideoBufferId,
+    SessionRawVideoFrameId, SessionReceiverId, SessionRuntime, SessionSctpAssociation,
+    SessionSenderId, SessionSenderParametersOperationId, SessionSourceId, SessionTrackId,
     SessionTransceiverId, SessionVideoBufferPreparationId, SessionVideoDecoderId,
     SessionVideoEncoderId, SessionVideoEncoderSelectorId, SessionVideoObserverId,
     SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId,

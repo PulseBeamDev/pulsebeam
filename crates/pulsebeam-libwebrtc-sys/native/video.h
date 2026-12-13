@@ -17,29 +17,6 @@ class RtpTransceiverInterface;
 
 namespace pulsebeam::webrtc_sys {
 
-struct RustFrameEncryptorProvider;
-struct RustFrameDecryptorProvider;
-struct FfiFrameCryptoOutput;
-struct FfiFrameCryptoFailure;
-std::size_t frame_crypto_max_output_capacity() noexcept;
-class NativeFrameEncryptor final {
- public:
-  struct State;
-  explicit NativeFrameEncryptor(std::unique_ptr<State> state) noexcept;
-  ~NativeFrameEncryptor();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-class NativeFrameDecryptor final {
- public:
-  struct State;
-  explicit NativeFrameDecryptor(std::unique_ptr<State> state) noexcept;
-  ~NativeFrameDecryptor();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
 class NativePeerConnectionFactory;
 class NativePeerConnection;
 class NativeRtpCapabilities;
@@ -196,42 +173,11 @@ class NativeVideoSink final {
   std::unique_ptr<State> state_;
 };
 
-class NativeSframeEncrypterInit;
 class NativeRtcError;
 class NativePeerConnection;
-struct FfiSframeEncrypterCreation;
-struct FfiSframeDecrypterCreation;
-struct RustSframeKeyCompletion;
-struct RustSframeDecryptErrorObserver;
-class NativeSframeEncrypter final {
- public:
-  struct State;
-  explicit NativeSframeEncrypter(std::unique_ptr<State> state) noexcept;
-  ~NativeSframeEncrypter();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
-class NativeSframeDecrypter final {
- public:
-  struct State;
-  explicit NativeSframeDecrypter(std::unique_ptr<State> state) noexcept;
-  ~NativeSframeDecrypter();
-  const std::unique_ptr<State>& state() const noexcept;
- private:
-  std::unique_ptr<State> state_;
-};
 struct FfiRtpByteString;
 class NativeRtpSender;
 class NativeRtpReceiver;
-FfiSframeEncrypterCreation rtp_sender_create_sframe(const NativeRtpSender& sender, const NativePeerConnection& peer, const NativeSframeEncrypterInit& init) noexcept;
-FfiSframeDecrypterCreation rtp_receiver_create_sframe(const NativeRtpReceiver& receiver, const NativePeerConnection& peer, std::int32_t suite, rust::Box<RustSframeDecryptErrorObserver> observer) noexcept;
-std::unique_ptr<NativeSframeEncrypter> sframe_encrypter_clone(const NativeSframeEncrypter& value) noexcept;
-std::unique_ptr<NativeSframeDecrypter> sframe_decrypter_clone(const NativeSframeDecrypter& value) noexcept;
-std::unique_ptr<NativeRtcError> sframe_set_encryption_key(const NativeSframeEncrypter& value, std::uint64_t id, rust::Slice<const std::uint8_t> key) noexcept;
-void sframe_add_decryption_key(const NativeSframeDecrypter& value, std::uint64_t id, rust::Slice<const std::uint8_t> key, rust::Box<RustSframeKeyCompletion> completion) noexcept;
-void sframe_remove_decryption_key(const NativeSframeDecrypter& value, std::uint64_t id, rust::Box<RustSframeKeyCompletion> completion) noexcept;
-
 class NativeRtpSender final {
  public:
   struct State;
@@ -239,7 +185,6 @@ class NativeRtpSender final {
   ~NativeRtpSender();
   const std::unique_ptr<State>& state() const noexcept;
   webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender() const noexcept;
-  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> sframe_owner() const noexcept;
 
  private:
   std::unique_ptr<State> state_;
@@ -305,7 +250,6 @@ class NativeRtpReceiver final {
   ~NativeRtpReceiver();
   const std::unique_ptr<State>& state() const noexcept;
   webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver() const noexcept;
-  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> sframe_owner() const noexcept;
 
  private:
   std::unique_ptr<State> state_;
@@ -536,8 +480,7 @@ std::uint64_t encoded_video_sink_dropped_frames(
 bool close_encoded_video_sink(const NativeEncodedVideoSink& sink) noexcept;
 
 std::unique_ptr<NativeRtpReceiver> wrap_rtp_receiver(
-    webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver,
-    webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner = nullptr) noexcept;
+    webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver) noexcept;
 std::unique_ptr<NativeRtpSender> rtp_transceiver_sender(
     const NativeRtpTransceiver& transceiver) noexcept;
 std::unique_ptr<NativeRtpReceiver> rtp_transceiver_receiver(
@@ -563,8 +506,6 @@ bool rtp_transceiver_stopping(const NativeRtpTransceiver& transceiver) noexcept;
 bool rtp_transceiver_receptive(const NativeRtpTransceiver& transceiver) noexcept;
 bool rtp_transceiver_fired_direction(
     const NativeRtpTransceiver& transceiver, std::int32_t& direction) noexcept;
-bool rtp_transceiver_sframe_enabled(
-    const NativeRtpTransceiver& transceiver, bool& enabled) noexcept;
 std::unique_ptr<NativeRtpCapabilities> rtp_transceiver_codec_preferences_value(
     const NativeRtpTransceiver& transceiver) noexcept;
 std::unique_ptr<NativeRtpCapabilities> rtp_transceiver_header_capabilities_value(
@@ -602,28 +543,10 @@ std::unique_ptr<NativeRtpSender> rtp_sender_copy(const NativeRtpSender& sender) 
 bool rtp_sender_same_resource(const NativeRtpSender& first, const NativeRtpSender& second) noexcept;
 bool rtp_receiver_same_resource(const NativeRtpReceiver& first, const NativeRtpReceiver& second) noexcept;
 bool rtp_transceiver_same_resource(const NativeRtpTransceiver& first, const NativeRtpTransceiver& second) noexcept;
-std::unique_ptr<NativeFrameEncryptor> frame_encryptor_new(rust::Box<RustFrameEncryptorProvider> provider) noexcept;
-std::unique_ptr<NativeFrameEncryptor> frame_encryptor_clone(const NativeFrameEncryptor& value) noexcept;
-bool frame_encryptor_same(const NativeFrameEncryptor& lhs, const NativeFrameEncryptor& rhs) noexcept;
-FfiFrameCryptoFailure frame_encryptor_failure(const NativeFrameEncryptor& value) noexcept;
-std::size_t frame_encryptor_max_size(const NativeFrameEncryptor& value, std::int32_t media, std::size_t size) noexcept;
-FfiFrameCryptoOutput frame_encryptor_encrypt(const NativeFrameEncryptor& value, std::int32_t media, std::uint32_t ssrc,
-    rust::Slice<const std::uint8_t> additional, rust::Slice<const std::uint8_t> input, std::size_t capacity) noexcept;
-std::unique_ptr<NativeFrameDecryptor> frame_decryptor_new(const NativeRtpReceiver& receiver, rust::Box<RustFrameDecryptorProvider> provider) noexcept;
-std::unique_ptr<NativeFrameDecryptor> frame_decryptor_clone(const NativeFrameDecryptor& value) noexcept;
-bool frame_decryptor_same(const NativeFrameDecryptor& lhs, const NativeFrameDecryptor& rhs) noexcept;
-FfiFrameCryptoFailure frame_decryptor_failure(const NativeFrameDecryptor& value) noexcept;
-std::size_t frame_decryptor_max_size(const NativeFrameDecryptor& value, std::int32_t media, std::size_t size) noexcept;
-FfiFrameCryptoOutput frame_decryptor_decrypt(const NativeFrameDecryptor& value, std::int32_t media, rust::Slice<const std::uint32_t> csrcs,
-    rust::Slice<const std::uint8_t> additional, rust::Slice<const std::uint8_t> input, std::size_t capacity) noexcept;
 class NativeVideoEncoderSelector;
 class NativeOwnedVideoEncoderSelector;
 void rtp_sender_set_encoder_selector(const NativeRtpSender&, const NativeVideoEncoderSelector*) noexcept;
 void rtp_sender_set_owned_encoder_selector(const NativeRtpSender&, std::unique_ptr<NativeOwnedVideoEncoderSelector>) noexcept;
-void rtp_sender_set_frame_encryptor(const NativeRtpSender& sender, const NativeFrameEncryptor* value) noexcept;
-std::unique_ptr<NativeFrameEncryptor> rtp_sender_frame_encryptor(const NativeRtpSender& sender) noexcept;
-bool rtp_receiver_set_frame_decryptor(const NativeRtpReceiver& receiver, const NativeFrameDecryptor* value) noexcept;
-std::unique_ptr<NativeFrameDecryptor> rtp_receiver_frame_decryptor(const NativeRtpReceiver& receiver) noexcept;
 bool media_type_to_string(std::int32_t kind, rust::String& name) noexcept;
 std::uint32_t rtp_sender_ssrc(const NativeRtpSender& sender) noexcept;
 std::int32_t rtp_sender_media_type(const NativeRtpSender& sender) noexcept;

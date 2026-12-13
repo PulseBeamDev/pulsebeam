@@ -1952,18 +1952,6 @@ impl PeerInner {
 }
 
 impl RtpSender {
-    /// SDK creation can change the owning transceiver and request negotiation
-    /// even when it returns an error. The selected stock SDK does not implement
-    /// the encryption pipeline; errors are returned without fake handles.
-    pub fn create_sframe_encrypter(
-        &self,
-        init: &crate::SframeEncrypterInit,
-    ) -> Result<crate::SframeEncrypter, crate::SframeCreateError> {
-        crate::SframeEncrypter::from_creation(
-            ffi::rtp_sender_create_sframe(self.native(), self.peer.native(), init.native()),
-            self.peer.clone(),
-        )
-    }
     /// Complete native initial encoding values, copied through the signaling
     /// proxy. Their SDK fields/optionality and comparison are not a partial DTO.
     pub fn init_send_encodings(&self) -> Vec<crate::RtpEncodingParameters> {
@@ -2374,18 +2362,6 @@ impl RtpSender {
             ),
         );
     }
-    pub fn set_frame_encryptor(&self, encryptor: Option<&crate::FrameEncryptor>) {
-        let value = encryptor
-            .map(|value| value.native() as *const _)
-            .unwrap_or(std::ptr::null());
-        // SAFETY: the optional pointer is borrowed for this synchronous proxy
-        // call; the SDK retains its own reference before the borrow ends.
-        unsafe { ffi::rtp_sender_set_frame_encryptor(self.native(), value) };
-    }
-    pub fn frame_encryptor(&self) -> Option<crate::FrameEncryptor> {
-        crate::FrameEncryptor::from_native(ffi::rtp_sender_frame_encryptor(self.native()))
-    }
-
     pub(crate) fn native(&self) -> &ffi::NativeRtpSender {
         self.native.as_ref().expect("validated RTP sender")
     }
@@ -2452,24 +2428,6 @@ impl RtpReceiver {
         ffi::rtp_receiver_same_resource(self.native(), other.native())
     }
 
-    /// Preserve native error and transceiver/negotiation side effects. SFrame
-    /// key management is distinct from the legacy frame decryptor provider.
-    pub fn create_sframe_decrypter(
-        &self,
-        suite: crate::SframeCipherSuite,
-    ) -> Result<crate::SframeDecrypter, crate::SframeCreateError> {
-        let (observer, errors) = crate::sframe::sframe_decrypt_error_observer();
-        crate::SframeDecrypter::from_creation(
-            ffi::rtp_receiver_create_sframe(
-                self.native(),
-                self.peer.native(),
-                suite.raw(),
-                observer,
-            ),
-            self.peer.clone(),
-            errors,
-        )
-    }
     /// Select caller transformation before the receiver's encoded collector.
     /// Retiring the caller preserves the stable native delegate and collector.
     pub fn set_frame_transformer(
@@ -2502,33 +2460,6 @@ impl RtpReceiver {
         transformer: Option<&crate::FrameTransformer>,
     ) -> Result<(), PeerError> {
         self.set_frame_transformer(transformer)
-    }
-
-    /// Construct a decryptor bound permanently to this native receiver.
-    pub fn create_frame_decryptor(
-        &self,
-        provider: impl crate::FrameDecryptorProvider,
-    ) -> crate::FrameDecryptor {
-        crate::FrameDecryptor::new(self.native(), self.peer.clone(), provider)
-    }
-    pub fn set_frame_decryptor(
-        &self,
-        decryptor: Option<&crate::FrameDecryptor>,
-    ) -> Result<(), crate::FrameDecryptorInstallError> {
-        let value = decryptor
-            .map(|value| value.native() as *const _)
-            .unwrap_or(std::ptr::null());
-        // SAFETY: the native wrapper checks exact receiver identity before
-        // installation. The SDK retains its reference during the proxy call.
-        unsafe { ffi::rtp_receiver_set_frame_decryptor(self.native(), value) }
-            .then_some(())
-            .ok_or(crate::FrameDecryptorInstallError::WrongReceiver)
-    }
-    pub fn frame_decryptor(&self) -> Option<crate::FrameDecryptor> {
-        crate::FrameDecryptor::from_native(
-            ffi::rtp_receiver_frame_decryptor(self.native()),
-            self.peer.clone(),
-        )
     }
 
     /// Copies the SDK's current SSRC and CSRC observations, including native
@@ -2930,12 +2861,6 @@ impl RtpTransceiver {
         let mut raw = 0;
         ffi::rtp_transceiver_fired_direction(self.native(), &mut raw)
             .then(|| crate::RtpTransceiverDirectionValue::from_raw(raw))
-    }
-
-    /// The SDK's optional SFrame state. None is not replaced with false.
-    pub fn sframe_enabled(&self) -> Option<bool> {
-        let mut enabled = false;
-        ffi::rtp_transceiver_sframe_enabled(self.native(), &mut enabled).then_some(enabled)
     }
 
     /// Full signed SDK direction metadata, including Stopped and unknown values.

@@ -1459,7 +1459,6 @@ pub(super) mod ffi {
         ice_transport_policy: u8,
         turn_tls_ca_pem: String,
         srtp: SrtpPreference,
-        require_frame_encryption: bool,
         enable_ipv6: bool,
     }
 
@@ -1593,44 +1592,6 @@ pub(super) mod ffi {
         checksum: u64,
     }
 
-    struct FfiSframeInit {
-        mode: i32,
-        suite: i32,
-    }
-    struct FfiSframeEncrypterCreation {
-        product: UniquePtr<NativeSframeEncrypter>,
-        error: UniquePtr<NativeRtcError>,
-        detached_owner: bool,
-    }
-    struct FfiSframeDecrypterCreation {
-        product: UniquePtr<NativeSframeDecrypter>,
-        error: UniquePtr<NativeRtcError>,
-        detached_owner: bool,
-    }
-    struct FfiSframeDecryptError {
-        error_type: i32,
-        has_key_id: bool,
-        key_id: u64,
-        has_frame: bool,
-        payload_type: u8,
-        ssrc: u32,
-        mime_type: String,
-        frame_data: Vec<u8>,
-    }
-    struct FfiFrameCryptoOutput {
-        status: i32,
-        written: usize,
-        bytes: Vec<u8>,
-    }
-    struct FfiFrameDecryptionResult {
-        status: i32,
-        written: usize,
-    }
-    struct FfiFrameCryptoFailure {
-        kind: u8,
-        first: usize,
-        second: usize,
-    }
     struct FfiNetEqFactoryCreation {
         product: UniquePtr<NativeNetEq>,
         observer: Box<RustNetEqFailureObserver>,
@@ -2199,40 +2160,6 @@ pub(super) mod ffi {
             registered: bool,
         );
         fn frame_transformer_provider_panics(provider: &RustFrameTransformerProvider) -> u64;
-        type RustFrameEncryptorProvider;
-        type RustFrameDecryptorProvider;
-        fn frame_encryptor_provider_failure(
-            provider: &RustFrameEncryptorProvider,
-        ) -> FfiFrameCryptoFailure;
-        fn frame_decryptor_provider_failure(
-            provider: &RustFrameDecryptorProvider,
-        ) -> FfiFrameCryptoFailure;
-        fn frame_encryptor_provider_max_size(
-            provider: &RustFrameEncryptorProvider,
-            media: i32,
-            size: usize,
-        ) -> usize;
-        fn frame_decryptor_provider_max_size(
-            provider: &RustFrameDecryptorProvider,
-            media: i32,
-            size: usize,
-        ) -> usize;
-        fn frame_encryptor_provider_encrypt(
-            provider: &RustFrameEncryptorProvider,
-            media: i32,
-            ssrc: u32,
-            additional: &[u8],
-            input: &[u8],
-            capacity: usize,
-        ) -> FfiFrameCryptoOutput;
-        fn frame_decryptor_provider_decrypt(
-            provider: &RustFrameDecryptorProvider,
-            media: i32,
-            csrcs: &[u32],
-            additional: &[u8],
-            input: &[u8],
-            capacity: usize,
-        ) -> FfiFrameCryptoOutput;
         type RustNetEqFactory;
         type RustNetEqFailureObserver;
         fn neteq_factory_create_product(
@@ -2378,16 +2305,6 @@ pub(super) mod ffi {
             high_precision: bool,
         );
         fn task_queue_provider_delete(provider: &RustTaskQueueProvider);
-        type RustSframeKeyCompletion;
-        type RustSframeDecryptErrorObserver;
-        fn sframe_key_update_complete(
-            source: &RustSframeKeyCompletion,
-            error: UniquePtr<NativeRtcError>,
-        );
-        fn sframe_decrypt_error_observed(
-            source: &RustSframeDecryptErrorObserver,
-            error: FfiSframeDecryptError,
-        );
         type RustVideoBitrateAllocatorFactory;
         type RustVideoBitrateAllocator;
         fn video_bitrate_factory_present(source: &RustVideoBitrateAllocatorFactory) -> bool;
@@ -6933,10 +6850,6 @@ pub(super) mod ffi {
             transceiver: &NativeRtpTransceiver,
             direction: &mut i32,
         ) -> bool;
-        fn rtp_transceiver_sframe_enabled(
-            transceiver: &NativeRtpTransceiver,
-            enabled: &mut bool,
-        ) -> bool;
         fn rtp_transceiver_mid(transceiver: &NativeRtpTransceiver, mid: &mut String) -> bool;
         fn peer_rtp_transceiver_applied_local_cname(
             peer: &NativePeerConnection,
@@ -7000,77 +6913,6 @@ pub(super) mod ffi {
         ) -> bool;
         fn rtp_sender_track(sender: &NativeRtpSender) -> UniquePtr<NativeVideoTrack>;
         fn rtp_sender_set_video_track(sender: &NativeRtpSender, track: &NativeVideoTrack) -> bool;
-        type NativeSframeEncrypterInit;
-        type NativeSframeEncrypter;
-        type NativeSframeDecrypter;
-        fn sframe_init_new(mode: i32, suite: i32) -> UniquePtr<NativeSframeEncrypterInit>;
-        fn sframe_init_clone(
-            source: &NativeSframeEncrypterInit,
-        ) -> UniquePtr<NativeSframeEncrypterInit>;
-        fn sframe_init_assign(
-            target: Pin<&mut NativeSframeEncrypterInit>,
-            source: &NativeSframeEncrypterInit,
-        );
-        fn sframe_init_fields(value: &NativeSframeEncrypterInit) -> FfiSframeInit;
-        fn sframe_init_set_mode(value: Pin<&mut NativeSframeEncrypterInit>, mode: i32);
-        fn sframe_init_set_suite(value: Pin<&mut NativeSframeEncrypterInit>, suite: i32);
-        fn rtp_sender_create_sframe(
-            sender: &NativeRtpSender,
-            peer: &NativePeerConnection,
-            init: &NativeSframeEncrypterInit,
-        ) -> FfiSframeEncrypterCreation;
-        fn rtp_receiver_create_sframe(
-            receiver: &NativeRtpReceiver,
-            peer: &NativePeerConnection,
-            suite: i32,
-            observer: Box<RustSframeDecryptErrorObserver>,
-        ) -> FfiSframeDecrypterCreation;
-        fn sframe_encrypter_clone(
-            value: &NativeSframeEncrypter,
-        ) -> UniquePtr<NativeSframeEncrypter>;
-        fn sframe_decrypter_clone(
-            value: &NativeSframeDecrypter,
-        ) -> UniquePtr<NativeSframeDecrypter>;
-        fn sframe_set_encryption_key(
-            value: &NativeSframeEncrypter,
-            id: u64,
-            key: &[u8],
-        ) -> UniquePtr<NativeRtcError>;
-        fn sframe_add_decryption_key(
-            value: &NativeSframeDecrypter,
-            id: u64,
-            key: &[u8],
-            completion: Box<RustSframeKeyCompletion>,
-        );
-        fn sframe_remove_decryption_key(
-            value: &NativeSframeDecrypter,
-            id: u64,
-            completion: Box<RustSframeKeyCompletion>,
-        );
-        type NativeFrameDecryptionResult;
-        fn frame_decryption_result_new(
-            status: i32,
-            written: usize,
-        ) -> UniquePtr<NativeFrameDecryptionResult>;
-        fn frame_decryption_result_clone(
-            value: &NativeFrameDecryptionResult,
-        ) -> UniquePtr<NativeFrameDecryptionResult>;
-        fn frame_decryption_result_fields(
-            value: &NativeFrameDecryptionResult,
-        ) -> FfiFrameDecryptionResult;
-        fn frame_decryption_result_is_ok(value: &NativeFrameDecryptionResult) -> bool;
-        fn frame_decryption_result_assign(
-            target: Pin<&mut NativeFrameDecryptionResult>,
-            source: &NativeFrameDecryptionResult,
-        );
-        fn frame_decryption_result_set_status(
-            value: Pin<&mut NativeFrameDecryptionResult>,
-            status: i32,
-        );
-        fn frame_decryption_result_set_written(
-            value: Pin<&mut NativeFrameDecryptionResult>,
-            written: usize,
-        );
         type NativeFrameTransformer;
         type NativeFrameTransformCompletion;
         type NativeFrameTransformCallback;
@@ -7124,42 +6966,6 @@ pub(super) mod ffi {
             frame: UniquePtr<NativeTransformableFrame>,
         ) -> u8;
         fn frame_transform_short_circuit(value: &NativeFrameTransformCompletion) -> bool;
-        type NativeFrameEncryptor;
-        type NativeFrameDecryptor;
-        fn frame_crypto_max_output_capacity() -> usize;
-        fn frame_encryptor_new(
-            provider: Box<RustFrameEncryptorProvider>,
-        ) -> UniquePtr<NativeFrameEncryptor>;
-        fn frame_encryptor_clone(value: &NativeFrameEncryptor) -> UniquePtr<NativeFrameEncryptor>;
-        fn frame_encryptor_same(lhs: &NativeFrameEncryptor, rhs: &NativeFrameEncryptor) -> bool;
-        fn frame_encryptor_failure(value: &NativeFrameEncryptor) -> FfiFrameCryptoFailure;
-        fn frame_encryptor_max_size(value: &NativeFrameEncryptor, media: i32, size: usize)
-        -> usize;
-        fn frame_encryptor_encrypt(
-            value: &NativeFrameEncryptor,
-            media: i32,
-            ssrc: u32,
-            additional: &[u8],
-            input: &[u8],
-            capacity: usize,
-        ) -> FfiFrameCryptoOutput;
-        fn frame_decryptor_new(
-            receiver: &NativeRtpReceiver,
-            provider: Box<RustFrameDecryptorProvider>,
-        ) -> UniquePtr<NativeFrameDecryptor>;
-        fn frame_decryptor_clone(value: &NativeFrameDecryptor) -> UniquePtr<NativeFrameDecryptor>;
-        fn frame_decryptor_same(lhs: &NativeFrameDecryptor, rhs: &NativeFrameDecryptor) -> bool;
-        fn frame_decryptor_failure(value: &NativeFrameDecryptor) -> FfiFrameCryptoFailure;
-        fn frame_decryptor_max_size(value: &NativeFrameDecryptor, media: i32, size: usize)
-        -> usize;
-        fn frame_decryptor_decrypt(
-            value: &NativeFrameDecryptor,
-            media: i32,
-            csrcs: &[u32],
-            additional: &[u8],
-            input: &[u8],
-            capacity: usize,
-        ) -> FfiFrameCryptoOutput;
         unsafe fn rtp_sender_set_encoder_selector(
             sender: &NativeRtpSender,
             selector: *const NativeVideoEncoderSelector,
@@ -7168,18 +6974,6 @@ pub(super) mod ffi {
             sender: &NativeRtpSender,
             selector: UniquePtr<NativeOwnedVideoEncoderSelector>,
         );
-        unsafe fn rtp_sender_set_frame_encryptor(
-            sender: &NativeRtpSender,
-            value: *const NativeFrameEncryptor,
-        );
-        fn rtp_sender_frame_encryptor(sender: &NativeRtpSender) -> UniquePtr<NativeFrameEncryptor>;
-        unsafe fn rtp_receiver_set_frame_decryptor(
-            receiver: &NativeRtpReceiver,
-            value: *const NativeFrameDecryptor,
-        ) -> bool;
-        fn rtp_receiver_frame_decryptor(
-            receiver: &NativeRtpReceiver,
-        ) -> UniquePtr<NativeFrameDecryptor>;
         fn rtp_sender_clear_track(sender: &NativeRtpSender) -> bool;
         fn rtp_receiver_media_type(receiver: &NativeRtpReceiver) -> i32;
         fn rtp_receiver_id_bytes(receiver: &NativeRtpReceiver) -> Vec<u8>;

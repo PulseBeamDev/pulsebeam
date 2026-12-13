@@ -4,8 +4,6 @@
 #include <optional>
 #include <utility>
 #include "api/priority.h"
-#include "api/crypto/frame_decryptor_interface.h"
-#include "api/sframe/sframe_encryptor_interface.h"
 #include "api/rtp_parameters.h"
 #include "api/transport/rtp/rtp_source.h"
 #include <vector>
@@ -13,39 +11,6 @@
 #include "api/video/resolution.h"
 #include "rust/cxx.h"
 namespace pulsebeam::webrtc_sys {
-struct FfiSframeInit;
-class NativeSframeEncrypterInit final {
- public:
-  explicit NativeSframeEncrypterInit(webrtc::SframeEncryptorInit value) : value_(value) {}
-  const webrtc::SframeEncryptorInit& value() const noexcept { return value_; }
-  webrtc::SframeEncryptorInit& value() noexcept { return value_; }
- private:
-  webrtc::SframeEncryptorInit value_;
-};
-std::unique_ptr<NativeSframeEncrypterInit> sframe_init_new(std::int32_t mode, std::int32_t suite) noexcept;
-std::unique_ptr<NativeSframeEncrypterInit> sframe_init_clone(const NativeSframeEncrypterInit& source) noexcept;
-void sframe_init_assign(NativeSframeEncrypterInit& target, const NativeSframeEncrypterInit& source) noexcept;
-FfiSframeInit sframe_init_fields(const NativeSframeEncrypterInit& value) noexcept;
-void sframe_init_set_mode(NativeSframeEncrypterInit& value, std::int32_t mode) noexcept;
-void sframe_init_set_suite(NativeSframeEncrypterInit& value, std::int32_t suite) noexcept;
-struct FfiFrameDecryptionResult;
-class NativeFrameDecryptionResult final {
- public:
-  explicit NativeFrameDecryptionResult(webrtc::FrameDecryptorInterface::Result value) : value_(value) {}
-  const webrtc::FrameDecryptorInterface::Result& value() const noexcept { return *value_; }
-  // SDK Result fields are const. Rebuild the complete native value rather than
-  // attempting assignment or mutating those fields. Storage is always engaged.
-  void replace(webrtc::FrameDecryptorInterface::Result value) noexcept { value_.emplace(value); }
- private:
-  std::optional<webrtc::FrameDecryptorInterface::Result> value_;
-};
-std::unique_ptr<NativeFrameDecryptionResult> frame_decryption_result_new(std::int32_t status, std::size_t written) noexcept;
-std::unique_ptr<NativeFrameDecryptionResult> frame_decryption_result_clone(const NativeFrameDecryptionResult& value) noexcept;
-FfiFrameDecryptionResult frame_decryption_result_fields(const NativeFrameDecryptionResult& value) noexcept;
-bool frame_decryption_result_is_ok(const NativeFrameDecryptionResult& value) noexcept;
-void frame_decryption_result_assign(NativeFrameDecryptionResult& target, const NativeFrameDecryptionResult& source) noexcept;
-void frame_decryption_result_set_status(NativeFrameDecryptionResult& value, std::int32_t status) noexcept;
-void frame_decryption_result_set_written(NativeFrameDecryptionResult& value, std::size_t written) noexcept;
 struct FfiRtpResolutionPair;
 class NativeRtpResolution final {
  public:

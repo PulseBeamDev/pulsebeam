@@ -27,9 +27,7 @@
 #include <utility>
 #include <vector>
 
-#include "api/crypto/frame_encryptor_interface.h"
 #include "pulsebeam-webrtc-sys/native/video_encoder_selector.h"
-#include "api/crypto/frame_decryptor_interface.h"
 #include "api/frame_transformer_interface.h"
 #include "pulsebeam-webrtc-sys/native/frame_callback_slot.h"
 #include "pulsebeam-webrtc-sys/native/media_values.h"
@@ -37,8 +35,6 @@
 #include "api/media_stream_interface.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtp_receiver_interface.h"
-#include "api/sframe/sframe_decryptor_interface.h"
-#include "api/sframe/sframe_encryptor_interface.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_sender_interface.h"
 #include "api/rtp_transceiver_interface.h"
@@ -72,247 +68,13 @@
 #include "rtc_base/thread.h"
 
 namespace pulsebeam::webrtc_sys {
-
-std::size_t frame_crypto_max_output_capacity() noexcept { return std::vector<std::uint8_t>().max_size(); }
-
-class RustFrameEncryptorAdapter : public webrtc::FrameEncryptorInterface {
- public:
-  explicit RustFrameEncryptorAdapter(rust::Box<RustFrameEncryptorProvider> provider) : provider_(std::move(provider)) {}
-  FfiFrameCryptoFailure failure() const noexcept { return frame_encryptor_provider_failure(*provider_); }
-  std::size_t GetMaxCiphertextByteSize(webrtc::MediaType media, std::size_t size) override {
-    return frame_encryptor_provider_max_size(*provider_, static_cast<std::int32_t>(media), size);
-  }
-  int Encrypt(webrtc::MediaType media, std::uint32_t ssrc, std::span<const std::uint8_t> additional,
-      std::span<const std::uint8_t> input, std::span<std::uint8_t> output, std::size_t* written) override {
-    *written = 0;
-    auto result = frame_encryptor_provider_encrypt(*provider_, static_cast<std::int32_t>(media), ssrc,
-        {additional.data(), additional.size()}, {input.data(), input.size()}, output.size());
-    // Audio and video send consumers resize their SDK buffer without this check.
-    if (result.written > output.size() || result.written > result.bytes.size()) return -1;
-    if (result.written != 0) std::memcpy(output.data(), result.bytes.data(), result.written);
-    *written = result.written;
-    return result.status;
-  }
- private:
-  rust::Box<RustFrameEncryptorProvider> provider_;
-};
-class RustFrameDecryptorAdapter : public webrtc::FrameDecryptorInterface {
- public:
-  explicit RustFrameDecryptorAdapter(rust::Box<RustFrameDecryptorProvider> provider) : provider_(std::move(provider)) {}
-  FfiFrameCryptoFailure failure() const noexcept { return frame_decryptor_provider_failure(*provider_); }
-  std::size_t GetMaxPlaintextByteSize(webrtc::MediaType media, std::size_t size) override {
-    return frame_decryptor_provider_max_size(*provider_, static_cast<std::int32_t>(media), size);
-  }
-  Result Decrypt(webrtc::MediaType media, const std::vector<std::uint32_t>& csrcs,
-      std::span<const std::uint8_t> additional, std::span<const std::uint8_t> input,
-      std::span<std::uint8_t> output) override {
-    auto result = frame_decryptor_provider_decrypt(*provider_, static_cast<std::int32_t>(media),
-        {csrcs.data(), csrcs.size()}, {additional.data(), additional.size()}, {input.data(), input.size()}, output.size());
-    // Audio trusts bytes_written. Video may decrypt in-place, so input and SDK
-    // output can overlap. Rust sees separate zero-filled scratch, never output.
-    if (result.written > output.size() || result.written > result.bytes.size()) return {Status::kFailedToDecrypt, 0};
-    if (result.written != 0) std::memcpy(output.data(), result.bytes.data(), result.written);
-    return {static_cast<Status>(result.status), result.written};
-  }
- private:
-  rust::Box<RustFrameDecryptorProvider> provider_;
-};
-struct NativeFrameEncryptor::State { webrtc::scoped_refptr<webrtc::FrameEncryptorInterface> value; };
-struct NativeFrameDecryptor::State {
-  webrtc::scoped_refptr<webrtc::FrameDecryptorInterface> value;
-  // A decryptor must only ever attach to one receiver, including after detach.
-  webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver;
-};
-NativeFrameEncryptor::NativeFrameEncryptor(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeFrameEncryptor::~NativeFrameEncryptor() = default;
-const std::unique_ptr<NativeFrameEncryptor::State>& NativeFrameEncryptor::state() const noexcept { return state_; }
-NativeFrameDecryptor::NativeFrameDecryptor(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeFrameDecryptor::~NativeFrameDecryptor() = default;
-const std::unique_ptr<NativeFrameDecryptor::State>& NativeFrameDecryptor::state() const noexcept { return state_; }
-std::unique_ptr<NativeFrameEncryptor> frame_encryptor_new(rust::Box<RustFrameEncryptorProvider> provider) noexcept {
-  auto state = std::make_unique<NativeFrameEncryptor::State>();
-  state->value = webrtc::make_ref_counted<RustFrameEncryptorAdapter>(std::move(provider));
-  return std::make_unique<NativeFrameEncryptor>(std::move(state));
-}
-std::unique_ptr<NativeFrameEncryptor> frame_encryptor_clone(const NativeFrameEncryptor& value) noexcept {
-  return std::make_unique<NativeFrameEncryptor>(std::make_unique<NativeFrameEncryptor::State>(*value.state()));
-}
-bool frame_encryptor_same(const NativeFrameEncryptor& lhs, const NativeFrameEncryptor& rhs) noexcept { return lhs.state()->value.get() == rhs.state()->value.get(); }
-FfiFrameCryptoFailure frame_encryptor_failure(const NativeFrameEncryptor& value) noexcept {
-  // All admitted producers are our adapters; no SDK automatic producer exists.
-  return static_cast<RustFrameEncryptorAdapter*>(value.state()->value.get())->failure();
-}
-std::size_t frame_encryptor_max_size(const NativeFrameEncryptor& value, std::int32_t media, std::size_t size) noexcept {
-  return value.state()->value->GetMaxCiphertextByteSize(static_cast<webrtc::MediaType>(media), size);
-}
-FfiFrameCryptoOutput frame_encryptor_encrypt(const NativeFrameEncryptor& value, std::int32_t media, std::uint32_t ssrc,
-    rust::Slice<const std::uint8_t> additional, rust::Slice<const std::uint8_t> input, std::size_t capacity) noexcept {
-  std::vector<std::uint8_t> output(capacity, 0);
-  std::size_t written = 0;
-  const auto status = value.state()->value->Encrypt(static_cast<webrtc::MediaType>(media), ssrc,
-      {additional.data(), additional.size()}, {input.data(), input.size()}, output, &written);
-  if (written > output.size()) return {-1, 0, {}};
-  FfiFrameCryptoOutput result{status, written, {}};
-  for (std::size_t i = 0; i < written; ++i) result.bytes.push_back(output[i]);
-  return result;
-}
-std::unique_ptr<NativeFrameDecryptor> frame_decryptor_new(const NativeRtpReceiver& receiver, rust::Box<RustFrameDecryptorProvider> provider) noexcept {
-  auto state = std::make_unique<NativeFrameDecryptor::State>();
-  state->value = webrtc::make_ref_counted<RustFrameDecryptorAdapter>(std::move(provider));
-  state->receiver = receiver.receiver();
-  return std::make_unique<NativeFrameDecryptor>(std::move(state));
-}
-std::unique_ptr<NativeFrameDecryptor> frame_decryptor_clone(const NativeFrameDecryptor& value) noexcept {
-  return std::make_unique<NativeFrameDecryptor>(std::make_unique<NativeFrameDecryptor::State>(*value.state()));
-}
-bool frame_decryptor_same(const NativeFrameDecryptor& lhs, const NativeFrameDecryptor& rhs) noexcept { return lhs.state()->value.get() == rhs.state()->value.get(); }
-FfiFrameCryptoFailure frame_decryptor_failure(const NativeFrameDecryptor& value) noexcept {
-  return static_cast<RustFrameDecryptorAdapter*>(value.state()->value.get())->failure();
-}
-std::size_t frame_decryptor_max_size(const NativeFrameDecryptor& value, std::int32_t media, std::size_t size) noexcept {
-  return value.state()->value->GetMaxPlaintextByteSize(static_cast<webrtc::MediaType>(media), size);
-}
-FfiFrameCryptoOutput frame_decryptor_decrypt(const NativeFrameDecryptor& value, std::int32_t media, rust::Slice<const std::uint32_t> csrcs,
-    rust::Slice<const std::uint8_t> additional, rust::Slice<const std::uint8_t> input, std::size_t capacity) noexcept {
-  std::vector<std::uint8_t> output(capacity, 0);
-  const auto result = value.state()->value->Decrypt(static_cast<webrtc::MediaType>(media),
-      std::vector<std::uint32_t>(csrcs.begin(), csrcs.end()), {additional.data(), additional.size()}, {input.data(), input.size()}, output);
-  if (result.bytes_written > output.size()) return {static_cast<std::int32_t>(webrtc::FrameDecryptorInterface::Status::kFailedToDecrypt), 0, {}};
-  FfiFrameCryptoOutput converted{static_cast<std::int32_t>(result.status), result.bytes_written, {}};
-  for (std::size_t i = 0; i < result.bytes_written; ++i) converted.bytes.push_back(output[i]);
-  return converted;
-}
 void rtp_sender_set_encoder_selector(const NativeRtpSender& sender, const NativeVideoEncoderSelector* selector) noexcept {
   sender.sender()->SetEncoderSelector(selector ? selector->value() : nullptr);
 }
 void rtp_sender_set_owned_encoder_selector(const NativeRtpSender& sender, std::unique_ptr<NativeOwnedVideoEncoderSelector> selector) noexcept {
   sender.sender()->SetEncoderSelector(selector ? selector->Take() : nullptr);
 }
-void rtp_sender_set_frame_encryptor(const NativeRtpSender& sender, const NativeFrameEncryptor* value) noexcept {
-  sender.sender()->SetFrameEncryptor(value ? value->state()->value : nullptr);
-}
-std::unique_ptr<NativeFrameEncryptor> rtp_sender_frame_encryptor(const NativeRtpSender& sender) noexcept {
-  auto value = sender.sender()->GetFrameEncryptor();
-  if (!value) return nullptr;
-  auto state = std::make_unique<NativeFrameEncryptor::State>();
-  state->value = std::move(value);
-  return std::make_unique<NativeFrameEncryptor>(std::move(state));
-}
-bool rtp_receiver_set_frame_decryptor(const NativeRtpReceiver& receiver, const NativeFrameDecryptor* value) noexcept {
-  if (value && value->state()->receiver.get() != receiver.receiver().get()) return false;
-  receiver.receiver()->SetFrameDecryptor(value ? value->state()->value : nullptr);
-  return true;
-}
-std::unique_ptr<NativeFrameDecryptor> rtp_receiver_frame_decryptor(const NativeRtpReceiver& receiver) noexcept {
-  auto value = receiver.receiver()->GetFrameDecryptor();
-  if (!value) return nullptr;
-  auto state = std::make_unique<NativeFrameDecryptor::State>();
-  state->value = std::move(value);
-  state->receiver = receiver.receiver();
-  return std::make_unique<NativeFrameDecryptor>(std::move(state));
-}
-// Preserve actual SFrame interface products and native creation errors. The SDK
-// may update transceiver negotiation state before returning an error.
-struct NativeSframeEncrypter::State {
-  webrtc::scoped_refptr<webrtc::SframeEncryptorInterface> value;
-  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner;
-  webrtc::Thread* signaling;
-};
-struct NativeSframeDecrypter::State {
-  webrtc::scoped_refptr<webrtc::SframeDecryptorInterface> value;
-  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner;
-  webrtc::Thread* signaling;
-};
-NativeSframeEncrypter::NativeSframeEncrypter(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeSframeDecrypter::NativeSframeDecrypter(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
-NativeSframeEncrypter::~NativeSframeEncrypter() {
-  if (state_ && state_->value) state_->signaling->BlockingCall([value = std::move(state_->value)]() mutable { value = nullptr; });
-}
-NativeSframeDecrypter::~NativeSframeDecrypter() {
-  if (state_ && state_->value) state_->signaling->BlockingCall([value = std::move(state_->value)]() mutable { value = nullptr; });
-}
-const std::unique_ptr<NativeSframeEncrypter::State>& NativeSframeEncrypter::state() const noexcept { return state_; }
-const std::unique_ptr<NativeSframeDecrypter::State>& NativeSframeDecrypter::state() const noexcept { return state_; }
-FfiSframeEncrypterCreation rtp_sender_create_sframe(const NativeRtpSender& sender, const NativePeerConnection& peer, const NativeSframeEncrypterInit& init) noexcept {
-  // The SDK binds this endpoint's creation callback to raw transceiver this.
-  // Peer retention alone is insufficient after negotiation/rollback removal.
-  auto owner = sender.sframe_owner();
-  if (!owner) return {nullptr, nullptr, true};
-  auto result = sender.sender()->CreateSframeEncryptorOrError(init.value());
-  if (!result.ok()) return {nullptr, std::make_unique<NativeRtcError>(result.MoveError()), false};
-  auto state = std::make_unique<NativeSframeEncrypter::State>();
-  state->value = result.MoveValue();
-  state->owner = std::move(owner);
-  state->signaling = peer.signaling_thread();
-  if (!state->value) return {nullptr, nullptr, false};
-  return {std::make_unique<NativeSframeEncrypter>(std::move(state)), nullptr, false};
-}
-FfiSframeDecrypterCreation rtp_receiver_create_sframe(const NativeRtpReceiver& receiver, const NativePeerConnection& peer, std::int32_t suite, rust::Box<RustSframeDecryptErrorObserver> observer) noexcept {
-  auto owner = receiver.sframe_owner();
-  if (!owner) {
-    // A receiver-only TrackRemoved record may predate transceiver destruction.
-    // Use only exact SDK graph ownership, never IDs/SSRCs or guessed joins.
-    for (const auto& candidate : peer.peer()->GetTransceivers()) {
-      if (candidate->receiver() == receiver.receiver()) { owner = candidate; break; }
-    }
-    if (!owner) return {nullptr, nullptr, true};
-  }
-  // The upstream receiver implementation determines creation errors and product availability.
-  auto error_callback = webrtc::SframeDecryptErrorCallback(
-      [observer = std::move(observer)](webrtc::SframeDecryptError error) mutable {
-        FfiSframeDecryptError converted{};
-        converted.error_type = static_cast<std::int32_t>(error.error_type);
-        converted.has_key_id = error.key_id.has_value();
-        converted.key_id = error.key_id.value_or(0);
-        if (error.frame) {
-          converted.has_frame = true;
-          const auto data = error.frame->GetData();
-          converted.frame_data.reserve(data.size());
-          for (std::uint8_t byte : data) converted.frame_data.push_back(byte);
-          converted.payload_type = error.frame->GetPayloadType();
-          converted.ssrc = error.frame->GetSsrc();
-          converted.mime_type = rust::String(error.frame->GetMimeType());
-        }
-        sframe_decrypt_error_observed(*observer, std::move(converted));
-      });
-  auto result = receiver.receiver()->CreateSframeDecryptorOrError(
-      static_cast<webrtc::SframeCipherSuite>(suite), std::move(error_callback));
-  if (!result.ok()) return {nullptr, std::make_unique<NativeRtcError>(result.MoveError()), false};
-  auto state = std::make_unique<NativeSframeDecrypter::State>();
-  state->value = result.MoveValue();
-  state->owner = std::move(owner);
-  state->signaling = peer.signaling_thread();
-  if (!state->value) return {nullptr, nullptr, false};
-  return {std::make_unique<NativeSframeDecrypter>(std::move(state)), nullptr, false};
-}
-std::unique_ptr<NativeSframeEncrypter> sframe_encrypter_clone(const NativeSframeEncrypter& value) noexcept {
-  return std::make_unique<NativeSframeEncrypter>(std::make_unique<NativeSframeEncrypter::State>(*value.state()));
-}
-std::unique_ptr<NativeSframeDecrypter> sframe_decrypter_clone(const NativeSframeDecrypter& value) noexcept {
-  return std::make_unique<NativeSframeDecrypter>(std::make_unique<NativeSframeDecrypter::State>(*value.state()));
-}
-std::unique_ptr<NativeRtcError> sframe_set_encryption_key(const NativeSframeEncrypter& value, std::uint64_t id, rust::Slice<const std::uint8_t> key) noexcept {
-  return value.state()->signaling->BlockingCall([&] {
-    return std::make_unique<NativeRtcError>(value.state()->value->SetEncryptionKey(id, {key.data(), key.size()}));
-  });
-}
-void sframe_add_decryption_key(const NativeSframeDecrypter& value, std::uint64_t id, rust::Slice<const std::uint8_t> key, rust::Box<RustSframeKeyCompletion> completion) noexcept {
-  // The SDK copies the borrowed material before returning from submission.
-  value.state()->signaling->BlockingCall([&] {
-    value.state()->value->AddDecryptionKey(id, {key.data(), key.size()},
-        webrtc::SframeKeyUpdateCallback([completion = std::move(completion)](webrtc::RTCError error) mutable {
-          sframe_key_update_complete(*completion, std::make_unique<NativeRtcError>(std::move(error)));
-        }));
-  });
-}
-void sframe_remove_decryption_key(const NativeSframeDecrypter& value, std::uint64_t id, rust::Box<RustSframeKeyCompletion> completion) noexcept {
-  value.state()->signaling->BlockingCall([&] {
-    value.state()->value->RemoveDecryptionKey(id,
-        webrtc::SframeKeyUpdateCallback([completion = std::move(completion)](webrtc::RTCError error) mutable {
-          sframe_key_update_complete(*completion, std::make_unique<NativeRtcError>(std::move(error)));
-        }));
-  });
-}
+
 namespace {
 
 #if defined(PULSEBEAM_WEBRTC_NATIVE_AUDIO) && !defined(WEBRTC_ANDROID) && !defined(WEBRTC_IOS)
@@ -1683,7 +1445,6 @@ std::uint64_t rtp_receiver_observer_take_dropped(const NativeRtpReceiverObserver
 
 struct NativeRtpReceiver::State {
   webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver;
-  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner;
 };
 
 struct NativeRtpTransceiver::State {
@@ -1750,7 +1511,6 @@ NativeRtpSender::NativeRtpSender(std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
 NativeRtpSender::~NativeRtpSender() = default;
 webrtc::scoped_refptr<webrtc::RtpSenderInterface> NativeRtpSender::sender() const noexcept { return state_->sender; }
-webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> NativeRtpSender::sframe_owner() const noexcept { return state_->owner; }
 const std::unique_ptr<NativeRtpSender::State>&
 NativeRtpSender::state() const noexcept {
   return state_;
@@ -1766,7 +1526,6 @@ NativeRtpReceiver::state() const noexcept {
 }
 webrtc::scoped_refptr<webrtc::RtpReceiverInterface>
 NativeRtpReceiver::receiver() const noexcept { return state_->receiver; }
-webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> NativeRtpReceiver::sframe_owner() const noexcept { return state_->owner; }
 
 NativeRtpTransceiver::NativeRtpTransceiver(
     std::unique_ptr<State> state) noexcept
@@ -2949,14 +2708,12 @@ bool close_encoded_video_sink(const NativeEncodedVideoSink& sink) noexcept {
 }
 
 std::unique_ptr<NativeRtpReceiver> wrap_rtp_receiver(
-    webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver,
-    webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> owner) noexcept {
+    webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver) noexcept {
   if (!receiver) {
     return nullptr;
   }
   auto state = std::make_unique<NativeRtpReceiver::State>();
   state->receiver = std::move(receiver);
-  state->owner = std::move(owner);
   return std::make_unique<NativeRtpReceiver>(std::move(state));
 }
 
@@ -3030,10 +2787,7 @@ std::unique_ptr<NativeRtpSender> rtp_transceiver_sender(
 
 std::unique_ptr<NativeRtpReceiver> rtp_transceiver_receiver(
     const NativeRtpTransceiver& transceiver) noexcept {
-  auto state = std::make_unique<NativeRtpReceiver::State>();
-  state->receiver = transceiver.state()->transceiver->receiver();
-  state->owner = transceiver.state()->transceiver;
-  return std::make_unique<NativeRtpReceiver>(std::move(state));
+  return wrap_rtp_receiver(transceiver.state()->transceiver->receiver());
 }
 
 std::uint8_t rtp_transceiver_direction(
@@ -3096,14 +2850,6 @@ bool rtp_transceiver_fired_direction(
   direction = static_cast<std::int32_t>(*value);
   return true;
 }
-bool rtp_transceiver_sframe_enabled(
-    const NativeRtpTransceiver& transceiver, bool& enabled) noexcept {
-  const auto value = transceiver.state()->transceiver->SframeEnabled();
-  if (!value) return false;
-  enabled = *value;
-  return true;
-}
-
 std::unique_ptr<NativeRtpCapabilities> rtp_transceiver_codec_preferences_value(
     const NativeRtpTransceiver& transceiver) noexcept {
   // The container is private FFI transport for the complete copied SDK vector.

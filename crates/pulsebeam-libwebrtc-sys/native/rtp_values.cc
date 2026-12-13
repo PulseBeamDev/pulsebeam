@@ -7,31 +7,6 @@
 #include "pulsebeam-webrtc-sys/native/string_builder.h"
 namespace pulsebeam::webrtc_sys {
 static_assert(std::numeric_limits<int>::digits == 31);
-std::unique_ptr<NativeSframeEncrypterInit> sframe_init_new(std::int32_t mode, std::int32_t suite) noexcept {
-  return std::make_unique<NativeSframeEncrypterInit>(webrtc::SframeEncryptorInit{
-      static_cast<webrtc::SframeMode>(mode), static_cast<webrtc::SframeCipherSuite>(suite)});
-}
-std::unique_ptr<NativeSframeEncrypterInit> sframe_init_clone(const NativeSframeEncrypterInit& source) noexcept { return std::make_unique<NativeSframeEncrypterInit>(source.value()); }
-void sframe_init_assign(NativeSframeEncrypterInit& target, const NativeSframeEncrypterInit& source) noexcept { target.value() = source.value(); }
-FfiSframeInit sframe_init_fields(const NativeSframeEncrypterInit& value) noexcept {
-  return {static_cast<std::int32_t>(value.value().mode), static_cast<std::int32_t>(value.value().cipher_suite)};
-}
-void sframe_init_set_mode(NativeSframeEncrypterInit& value, std::int32_t mode) noexcept { value.value().mode = static_cast<webrtc::SframeMode>(mode); }
-void sframe_init_set_suite(NativeSframeEncrypterInit& value, std::int32_t suite) noexcept { value.value().cipher_suite = static_cast<webrtc::SframeCipherSuite>(suite); }
-std::unique_ptr<NativeFrameDecryptionResult> frame_decryption_result_new(std::int32_t status, std::size_t written) noexcept {
-  return std::make_unique<NativeFrameDecryptionResult>(webrtc::FrameDecryptorInterface::Result(
-      static_cast<webrtc::FrameDecryptorInterface::Status>(status), written));
-}
-std::unique_ptr<NativeFrameDecryptionResult> frame_decryption_result_clone(const NativeFrameDecryptionResult& value) noexcept {
-  return std::make_unique<NativeFrameDecryptionResult>(value.value());
-}
-FfiFrameDecryptionResult frame_decryption_result_fields(const NativeFrameDecryptionResult& value) noexcept {
-  return {static_cast<std::int32_t>(value.value().status), value.value().bytes_written};
-}
-bool frame_decryption_result_is_ok(const NativeFrameDecryptionResult& value) noexcept { return value.value().IsOk(); }
-void frame_decryption_result_assign(NativeFrameDecryptionResult& target, const NativeFrameDecryptionResult& source) noexcept { target.replace(source.value()); }
-void frame_decryption_result_set_status(NativeFrameDecryptionResult& value, std::int32_t status) noexcept { value.replace({static_cast<webrtc::FrameDecryptorInterface::Status>(status), value.value().bytes_written}); }
-void frame_decryption_result_set_written(NativeFrameDecryptionResult& value, std::size_t written) noexcept { value.replace({value.value().status, written}); }
 std::unique_ptr<NativeRtpResolution> rtp_resolution_new(std::int32_t width, std::int32_t height) noexcept {
   return std::make_unique<NativeRtpResolution>(webrtc::Resolution{width, height});
 }
