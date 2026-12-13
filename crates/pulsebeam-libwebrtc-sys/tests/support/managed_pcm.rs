@@ -230,7 +230,7 @@ impl Call {
             .replace_audio_source(sender, Some(answer_source), "pcm-tone-1")
             .unwrap();
         self.sessions[1]
-            .set_direction(transceiver, RtpTransceiverDirection::SendReceive)
+            .set_direction_value(transceiver, RtpTransceiverDirectionValue::SendReceive)
             .unwrap();
         self.observe_sender(1, sender);
         let operation = self.sessions[1].create_answer(self.peers[1]).unwrap();

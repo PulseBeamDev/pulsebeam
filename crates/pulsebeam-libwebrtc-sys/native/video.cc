@@ -204,7 +204,6 @@ class CameraFrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFra
 
 
 
-// Raw interception consumes receiver frames before native reference finding.
 // Ordered observation snapshots metadata and forwards the original unchanged;
 // decoder ingress then selects snapshots using the SDK stream and RTP identity.
 // Keep one transformer per receiver lifetime: replacing upstream's delegate
@@ -224,14 +223,13 @@ struct EncodedObserverNotification {
 class EncodedFrameCollector
     : public webrtc::FrameTransformerInterface {
  public:
-  EncodedFrameCollector(std::shared_ptr<ReadinessSignal> readiness, bool ordered,
+  EncodedFrameCollector(std::shared_ptr<ReadinessSignal> readiness,
       std::optional<rust::Box<RustEncodedVideoObserver>> observer = std::nullopt)
-      : readiness_(std::move(readiness)), ordered_(ordered) {
+      : readiness_(std::move(readiness)) {
     if (observer) observer_ =
         std::make_shared<rust::Box<RustEncodedVideoObserver>>(std::move(*observer));
   }
   void Transform(std::unique_ptr<webrtc::TransformableFrameInterface> frame) override {
-    ReadinessNotification notify{};
     EncodedObserverNotification observation;
     std::shared_ptr<StockFrameCallbackSlot> callback;
     {
@@ -242,14 +240,11 @@ class EncodedFrameCollector
         auto* video = static_cast<webrtc::TransformableVideoFrameInterface*>(frame.get());
         const auto data = frame->GetData();
         if (data.size() <= kMaxBytes) {
-          auto& queue = ordered_ ? pending_frames_ : frames_;
-          auto& queued_bytes = ordered_ ? pending_bytes_ : queued_bytes_;
-          const auto max_frames = ordered_ ? kMaxPendingFrames : kMaxFrames;
-          while (!queue.empty() &&
-                 (queue.size() >= max_frames ||
-                  queued_bytes > kMaxBytes - data.size())) {
-            queued_bytes -= queue.front().data.size();
-            queue.pop_front();
+          while (!pending_frames_.empty() &&
+                 (pending_frames_.size() >= kMaxPendingFrames ||
+                  pending_bytes_ > kMaxBytes - data.size())) {
+            pending_bytes_ -= pending_frames_.front().data.size();
+            pending_frames_.pop_front();
             Lost();
             ++observation.dropped;
           }
@@ -274,15 +269,11 @@ class EncodedFrameCollector
             for (auto indication : metadata.GetDecodeTargetIndications())
               snapshot.decode_target_indications.push_back(static_cast<std::uint8_t>(indication));
           }
-          queued_bytes += snapshot.data.size();
-          queue.push_back(std::move(snapshot));
+          pending_bytes_ += snapshot.data.size();
+          pending_frames_.push_back(std::move(snapshot));
         } else {
           Lost();
           ++observation.dropped;
-        }
-        if (!ordered_) {
-          notify.readiness = readiness_;
-          return;
         }
       }
       const auto it = callbacks_.find(frame->GetSsrc());
@@ -298,7 +289,7 @@ class EncodedFrameCollector
     EncodedObserverNotification observation;
     {
       std::lock_guard lock(mutex_);
-      if (!active_ || !ordered_ || !callbacks_.contains(ssrc)) return;
+      if (!active_ || !callbacks_.contains(ssrc)) return;
       observation.observer = observer_;
       if (!frame.data() || frame.size() == 0) {
         Lost();
@@ -433,7 +424,6 @@ class EncodedFrameCollector
   }
   const std::shared_ptr<ReadinessSignal> readiness_;
   std::shared_ptr<rust::Box<RustEncodedVideoObserver>> observer_;
-  const bool ordered_;
   // Native reference recovery can synchronously release a two-second 30 fps
   // history before the host can drain it. The byte cap still bounds retention.
   static constexpr std::size_t kMaxFrames = 64;
@@ -1140,22 +1130,8 @@ bool rtp_sender_set_track_enabled(const NativeRtpSender& sender, bool& enabled) 
   enabled = track->enabled();
   return true;
 }
-rust::String video_track_id(const NativeVideoTrack& track) noexcept {
-  return track.state()->track->id();
-}
-bool video_track_enabled(const NativeVideoTrack& track) noexcept {
-  return track.state()->track->enabled();
-}
-bool video_track_set_enabled(const NativeVideoTrack& track,
-                             bool enabled) noexcept {
-  return track.state()->track->set_enabled(enabled);
-}
 std::uint8_t video_track_state(const NativeVideoTrack& track) noexcept {
   return static_cast<std::uint8_t>(track.state()->track->state());
-}
-
-rust::String video_track_kind(const NativeVideoTrack& track) noexcept {
-  return track.state()->track->kind();
 }
 
 namespace {
@@ -1215,8 +1191,11 @@ std::unique_ptr<NativeTransceiverList> peer_transceivers(
   return std::make_unique<NativeTransceiverList>(std::move(state));
 }
 
-bool rtp_sender_sends_dependency_descriptor(const NativeRtpSender& sender) noexcept {
+bool rtp_sender_allows_temporal_input(const NativeRtpSender& sender) noexcept {
   const auto& owner = sender.state()->owner;
+  // Session sender IDs outlive remote transceiver removal. A retired
+  // attachment must not gate another sender sharing the same source.
+  if (owner->stopped()) return true;
   for (const auto& extension : owner->GetNegotiatedHeaderExtensions()) {
     if (extension.uri == webrtc::RtpExtension::kDependencyDescriptorUri &&
         (extension.direction == webrtc::RtpTransceiverDirection::kSendRecv ||
@@ -1264,7 +1243,7 @@ bool rtp_receiver_request_keyframe(
 
 static std::unique_ptr<NativeEncodedVideoSink> AttachEncodedVideoSink(
     const NativePeerConnection& peer, const NativeRtpReceiver& receiver,
-    bool ordered, std::optional<rust::Box<RustEncodedVideoObserver>> observer) noexcept {
+    std::optional<rust::Box<RustEncodedVideoObserver>> observer) noexcept {
   if (!peer.worker_thread()) return nullptr;
   // Receiver handles may outlive their original peer or come from another peer.
   const auto receivers = peer.peer()->GetReceivers();
@@ -1275,31 +1254,28 @@ static std::unique_ptr<NativeEncodedVideoSink> AttachEncodedVideoSink(
   if (!track || !track->GetSource() || !track->GetSource()->remote()) return nullptr;
   auto state = std::make_unique<NativeEncodedVideoSink::State>();
   state->collector = webrtc::make_ref_counted<EncodedFrameCollector>(
-      peer.readiness(), ordered, std::move(observer));
-  if (ordered) {
-    state->selection = peer.observe_encoded_frames(
-        [collector = state->collector](const webrtc::EncodedImage& frame,
-                                        std::uint32_t ssrc) {
-          collector->OnSelected(frame, ssrc);
-        });
-    if (!state->selection) return nullptr;
-  }
+      peer.readiness(), std::move(observer));
+  state->selection = peer.observe_encoded_frames(
+      [collector = state->collector](const webrtc::EncodedImage& frame,
+                                     std::uint32_t ssrc) {
+        collector->OnSelected(frame, ssrc);
+      });
+  if (!state->selection) return nullptr;
   peer.worker_thread()->BlockingCall([&] {
     receiver.state()->receiver->SetFrameTransformer(state->collector);
-    if (ordered) track->GetSource()->GenerateKeyFrame();
+    track->GetSource()->GenerateKeyFrame();
   });
   return std::make_unique<NativeEncodedVideoSink>(std::move(state));
 }
 
 std::unique_ptr<NativeEncodedVideoSink> rtp_receiver_attach_encoded_video_sink(
-    const NativePeerConnection& peer, const NativeRtpReceiver& receiver,
-    bool ordered) noexcept {
-  return AttachEncodedVideoSink(peer, receiver, ordered, std::nullopt);
+    const NativePeerConnection& peer, const NativeRtpReceiver& receiver) noexcept {
+  return AttachEncodedVideoSink(peer, receiver, std::nullopt);
 }
 std::unique_ptr<NativeEncodedVideoSink> rtp_receiver_attach_observed_encoded_video_sink(
     const NativePeerConnection& peer, const NativeRtpReceiver& receiver,
     rust::Box<RustEncodedVideoObserver> observer) noexcept {
-  return AttachEncodedVideoSink(peer, receiver, true, std::move(observer));
+  return AttachEncodedVideoSink(peer, receiver, std::move(observer));
 }
 
 FfiEncodedVideoFrame encoded_video_sink_take_frame(
@@ -1388,18 +1364,6 @@ std::unique_ptr<NativeRtpSender> rtp_transceiver_sender(
 std::unique_ptr<NativeRtpReceiver> rtp_transceiver_receiver(
     const NativeRtpTransceiver& transceiver) noexcept {
   return wrap_rtp_receiver(transceiver.state()->transceiver->receiver());
-}
-
-std::uint8_t rtp_transceiver_direction(
-    const NativeRtpTransceiver& transceiver) noexcept {
-  return static_cast<std::uint8_t>(
-      transceiver.state()->transceiver->direction());
-}
-
-std::int8_t rtp_transceiver_current_direction(
-    const NativeRtpTransceiver& transceiver) noexcept {
-  const auto direction = transceiver.state()->transceiver->current_direction();
-  return direction ? static_cast<std::int8_t>(*direction) : -1;
 }
 
 std::int32_t rtp_transceiver_direction_value(
@@ -1538,44 +1502,6 @@ bool rtp_transceiver_mid(const NativeRtpTransceiver& transceiver,
   return true;
 }
 
-bool rtp_transceiver_stop(const NativeRtpTransceiver& transceiver,
-                          std::uint8_t& error_type,
-                          rust::String& error) noexcept {
-  auto result = transceiver.state()->transceiver->StopStandard();
-  if (!result.ok()) {
-    SetError(result, error_type, error);
-    return false;
-  }
-  return true;
-}
-
-bool rtp_transceiver_set_direction(const NativeRtpTransceiver& transceiver,
-                                   std::uint8_t direction,
-                                   std::uint8_t& error_type,
-                                   rust::String& error) noexcept {
-  const auto parsed = Direction(direction);
-  if (!parsed) {
-    error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_PARAMETER);
-    error = "invalid RTP transceiver direction";
-    return false;
-  }
-  auto result = transceiver.state()->transceiver->SetDirectionWithError(*parsed);
-  if (!result.ok()) {
-    SetError(result, error_type, error);
-    return false;
-  }
-  return true;
-}
-
-std::size_t rtp_sender_identity(const NativeRtpSender& sender) noexcept {
-  return reinterpret_cast<std::uintptr_t>(sender.state()->sender.get());
-}
-std::unique_ptr<NativeRtpSender> rtp_sender_copy(const NativeRtpSender& sender) noexcept {
-  auto state = std::make_unique<NativeRtpSender::State>();
-  state->sender = sender.state()->sender;
-  state->owner = sender.state()->owner;
-  return std::make_unique<NativeRtpSender>(std::move(state));
-}
 bool rtp_sender_same_resource(const NativeRtpSender& first, const NativeRtpSender& second) noexcept {
   return first.sender().get() == second.sender().get();
 }
@@ -1657,17 +1583,6 @@ std::unique_ptr<NativeRtcError> rtp_sender_generate_keyframe(
   // peer/factory graph keeps that role alive for the complete native call.
   return std::make_unique<NativeRtcError>(sender.sender()->GenerateKeyFrame(names));
 }
-std::unique_ptr<NativeVideoTrack> rtp_sender_track(
-    const NativeRtpSender& sender) noexcept {
-  auto track = VideoTrack(sender.state()->sender->track());
-  if (!track) {
-    return nullptr;
-  }
-  auto state = std::make_unique<NativeVideoTrack::State>();
-  state->track = std::move(track);
-  return std::make_unique<NativeVideoTrack>(std::move(state));
-}
-
 bool rtp_sender_set_video_track(const NativeRtpSender& sender,
                                 const NativeVideoTrack& track) noexcept {
   return sender.state()->sender->SetTrack(track.state()->track.get());
@@ -1691,12 +1606,6 @@ std::int32_t rtp_receiver_media_type(const NativeRtpReceiver& receiver) noexcept
 }
 rust::Vec<std::uint8_t> rtp_receiver_id_bytes(const NativeRtpReceiver& receiver) noexcept {
   rust::Vec<std::uint8_t> out; for (unsigned char c : receiver.state()->receiver->id()) out.push_back(c); return out;
-}
-rust::Vec<std::uint8_t> rtp_sender_id_bytes(const NativeRtpSender& sender) noexcept {
-  rust::Vec<std::uint8_t> out; for (unsigned char c : sender.state()->sender->id()) out.push_back(c); return out;
-}
-rust::String rtp_receiver_id(const NativeRtpReceiver& receiver) noexcept {
-  return receiver.state()->receiver->id();
 }
 std::unique_ptr<NativeVideoTrack> rtp_receiver_track(
     const NativeRtpReceiver& receiver) noexcept {

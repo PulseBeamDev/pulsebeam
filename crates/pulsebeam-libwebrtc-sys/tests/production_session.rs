@@ -115,7 +115,7 @@ fn migrated_actor_negotiates_trackless_receivers_and_full_audio_init() {
         assert_eq!(offered.len(), 2);
         for transceiver in offered {
             session
-                .set_direction(transceiver, RtpTransceiverDirection::SendOnly)
+                .set_direction_value(transceiver, RtpTransceiverDirectionValue::SendOnly)
                 .unwrap();
         }
         let operation = session.create_answer(sender).unwrap();

@@ -301,7 +301,7 @@ pub struct Session<R: SessionRuntime = ThreadedRuntime> {
     channels: HashMap<SessionChannelId, Resource<DataChannel>>,
     media_sinks: HashMap<SessionReceiverId, MediaSink>,
     transceivers: HashMap<SessionTransceiverId, Resource<Transceiver>>,
-    senders: HashMap<SessionSenderId, Resource<RtpSender>>,
+    senders: HashMap<SessionSenderId, Resource<std::rc::Rc<RtpSender>>>,
     receivers: HashMap<SessionReceiverId, Resource<RtpReceiver>>,
     sources: HashMap<SessionSourceId, Source>,
     peers: HashMap<SessionPeerId, PeerConnection>,
@@ -1373,7 +1373,11 @@ impl<R: SessionRuntime> Session<R> {
         };
         let track = self.factory.create_audio_track(track_id, source)?;
         let value = target.add_audio_transceiver(&track, direction)?;
-        self.insert_transceiver(peer, value)
+        self.bind_track(
+            peer,
+            value,
+            crate::video::LocalTrack::Audio { _track: track },
+        )
     }
 
     #[cfg(feature = "native")]
@@ -1390,7 +1394,11 @@ impl<R: SessionRuntime> Session<R> {
         }
         let track = self.factory.create_microphone_track(track_id)?;
         let value = target.add_audio_transceiver(&track, direction)?;
-        self.insert_transceiver(peer, value)
+        self.bind_track(
+            peer,
+            value,
+            crate::video::LocalTrack::Audio { _track: track },
+        )
     }
 
     pub fn publish_opus(
@@ -1406,7 +1414,11 @@ impl<R: SessionRuntime> Session<R> {
         };
         let track = self.factory.create_encoded_audio_track(track_id, source)?;
         let value = self.peer(peer)?.add_audio_transceiver(&track, direction)?;
-        self.insert_transceiver(peer, value)
+        self.bind_track(
+            peer,
+            value,
+            crate::video::LocalTrack::Audio { _track: track },
+        )
     }
     /// Add a transceiver with no sending source, using the complete SDK init.
     pub fn add_transceiver(
@@ -1438,7 +1450,11 @@ impl<R: SessionRuntime> Session<R> {
         let value = self
             .peer(peer)?
             .add_audio_transceiver_with_init(&track, init)?;
-        Ok(self.insert_transceiver(peer, value)?)
+        Ok(self.bind_track(
+            peer,
+            value,
+            crate::video::LocalTrack::Audio { _track: track },
+        )?)
     }
 
     pub fn publish_video_with_init(
@@ -1457,7 +1473,7 @@ impl<R: SessionRuntime> Session<R> {
         let value = self
             .peer(peer)?
             .add_video_transceiver_with_init(&track, init)?;
-        Ok(self.insert_transceiver(peer, value)?)
+        Ok(self.bind_track(peer, value, crate::video::LocalTrack::Video(track))?)
     }
     pub fn publish_video(
         &mut self,
@@ -1476,8 +1492,21 @@ impl<R: SessionRuntime> Session<R> {
         let value = self
             .peer(peer)?
             .add_video_transceiver_with_rids(&track, direction, rids)?;
-        self.insert_transceiver(peer, value)
+        self.bind_track(peer, value, crate::video::LocalTrack::Video(track))
     }
+    fn bind_track(
+        &mut self,
+        peer: SessionPeerId,
+        value: RtpTransceiver,
+        track: crate::video::LocalTrack,
+    ) -> Result<SessionTransceiverId, PeerError> {
+        let id = self.insert_transceiver(peer, value)?;
+        self.senders[&self.transceivers[&id].value.sender]
+            .value
+            .retain_track(Some(track));
+        Ok(id)
+    }
+
     fn insert_sender(
         &mut self,
         peer: SessionPeerId,
@@ -1491,7 +1520,13 @@ impl<R: SessionRuntime> Session<R> {
             return Ok(id);
         }
         let id = SessionSenderId(next_id()?);
-        self.senders.insert(id, Resource { peer, value });
+        self.senders.insert(
+            id,
+            Resource {
+                peer,
+                value: std::rc::Rc::new(value),
+            },
+        );
         Ok(id)
     }
 
@@ -1871,19 +1906,6 @@ impl<R: SessionRuntime> Session<R> {
             .stopped())
     }
 
-    pub fn set_direction(
-        &mut self,
-        transceiver: SessionTransceiverId,
-        direction: RtpTransceiverDirection,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.transceivers
-            .get(&transceiver)
-            .ok_or_else(missing)?
-            .value
-            .value
-            .set_direction(direction)
-    }
     /// Replace/detach one native audio source. PCM and encoded Opus retain
     /// their selected factory contracts; no codec factory is rebuilt here.
     pub fn replace_audio_source(
@@ -1904,7 +1926,7 @@ impl<R: SessionRuntime> Session<R> {
             .get(&sender)
             .ok_or_else(missing)?
             .value
-            .set_audio_track(track.as_ref())
+            .set_audio_track(track)
     }
 
     pub fn replace_video_source(
@@ -1926,7 +1948,7 @@ impl<R: SessionRuntime> Session<R> {
             .get(&sender)
             .ok_or_else(missing)?
             .value
-            .set_track(track.as_ref())
+            .set_track(track)
     }
     pub fn request_keyframe(&mut self, receiver: SessionReceiverId) -> Result<(), PeerError> {
         self.check_open()?;
@@ -2175,6 +2197,9 @@ impl<R: SessionRuntime> Session<R> {
         // native roles and must not partly mutate a rejected callback close.
         self.factory.check_control_call()?;
         self.peers.get_mut(&peer).ok_or_else(missing)?.close()?;
+        for resource in self.senders.values().filter(|v| v.peer == peer) {
+            resource.value.retain_track(None);
+        }
         for resource in self.channels.values_mut().filter(|v| v.peer == peer) {
             resource.value.close()?;
         }

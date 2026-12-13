@@ -229,7 +229,7 @@ fn video_sender_updates_and_stop_preserve_the_negotiated_session_identity() {
         )
         .unwrap();
     session
-        .set_direction(transceiver, RtpTransceiverDirection::SendOnly)
+        .set_direction_value(transceiver, RtpTransceiverDirectionValue::SendOnly)
         .unwrap();
     let sender = session.sender(transceiver).unwrap();
     assert_eq!(session.sender_ssrc(sender).unwrap(), 0);

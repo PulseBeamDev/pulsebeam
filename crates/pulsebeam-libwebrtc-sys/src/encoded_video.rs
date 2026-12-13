@@ -317,10 +317,6 @@ pub struct EncodedVideoInput {
 }
 
 impl EncodedVideoInput {
-    pub fn new() -> Result<Self, CodecError> {
-        Self::new_for_format(format())
-    }
-
     /// Advertise a single encoded-input format without requiring a bundled
     /// software encoder. Format parameters must agree with the compressed input.
     pub fn new_for_format(format: VideoCodecFormat) -> Result<Self, CodecError> {
@@ -331,10 +327,6 @@ impl EncodedVideoInput {
     /// cumulative temporal frame-rate capabilities, on native's 0..=255 scale.
     /// They are passed unchanged, not used to build a GOP or calculate VLA.
     /// Select L1T3 on the sender before submitting explicitly indexed units.
-    pub fn new_l1t3(fps: [u8; 3]) -> Result<Self, CodecError> {
-        Self::new_l1t3_for_format(format(), fps)
-    }
-
     pub(crate) fn new_l1t3_for_format(
         format: VideoCodecFormat,
         fps: [u8; 3],
@@ -370,29 +362,12 @@ impl EncodedVideoInput {
     /// One installed factory supporting single-encoding and three-rung sources,
     /// each with L1T1 or L1T3. Every T3 encoding shares these declared cumulative
     /// FPS capabilities. Select the source profile explicitly before input.
-    pub fn new_h264_profiles(fps: [u8; 3]) -> Result<Self, CodecError> {
-        Self::new_h264_profiles_for_format(format(), fps)
-    }
     pub(crate) fn new_h264_profiles_for_format(
         format: VideoCodecFormat,
         fps: [u8; 3],
     ) -> Result<Self, CodecError> {
         Self::temporal(format, fps, true)
     }
-    /// Direct three-rung H264 L1T1 simulcast. Submit ordered, distinct rung batches.
-    /// Native publication is not atomic. Stock receivers do not receive all
-    /// simulcast rungs concurrently; native initialization must retain all three.
-    pub fn new_simulcast() -> Result<Self, CodecError> {
-        Self::new_simulcast_for_format(format())
-    }
-
-    pub(crate) fn new_simulcast_for_format(format: VideoCodecFormat) -> Result<Self, CodecError> {
-        if format.name != "H264" || !format.scalability_modes.is_empty() {
-            return Err(CodecError::UnsupportedFormat);
-        }
-        Self::build(format, None, true)
-    }
-
     fn build(
         mut format: VideoCodecFormat,
         temporal_fps: Option<[u8; 3]>,
@@ -440,26 +415,12 @@ impl EncodedVideoInput {
         self.encoder.clone()
     }
 
-    pub fn create_source_with_profile(
-        &self,
-        factory: &PeerConnectionFactory,
-        profile: EncodedVideoProfile,
-    ) -> Result<EncodedVideoSource, PeerError> {
-        self.create_profile_source_with_readiness(factory, profile, None)
-    }
     pub(crate) fn default_profile(&self) -> EncodedVideoProfile {
         if self.maximum.simulcast() {
             EncodedVideoProfile::SimulcastL1T1
         } else {
             self.maximum
         }
-    }
-
-    pub fn create_source(
-        &self,
-        factory: &PeerConnectionFactory,
-    ) -> Result<EncodedVideoSource, PeerError> {
-        self.create_source_with_profile(factory, self.default_profile())
     }
 
     pub(crate) fn create_profile_source_with_readiness(
@@ -529,10 +490,6 @@ pub struct EncodedVideoSource {
 }
 
 impl EncodedVideoSource {
-    pub fn stream_id(&self) -> u64 {
-        self.id
-    }
-
     pub fn create_track(
         &self,
         factory: &PeerConnectionFactory,

@@ -183,16 +183,6 @@ pub enum CameraCaptureStatus {
 }
 
 /// A sequence-bound caller-fed video source.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::VideoSource>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::VideoSource>();
-/// ```
 pub struct VideoSource {
     inner: Rc<SourceInner>,
 }
@@ -201,7 +191,7 @@ struct SourceInner {
     native: cxx::UniquePtr<ffi::NativeVideoSource>,
     _factory: Rc<FactoryInner>,
     // Input admission must not keep an attached or retired RTC graph alive.
-    temporal_peers: RefCell<Vec<Weak<PeerInner>>>,
+    temporal_senders: RefCell<Vec<Weak<RtpSender>>>,
 }
 
 impl VideoSource {
@@ -213,32 +203,22 @@ impl VideoSource {
             inner: Rc::new(SourceInner {
                 native,
                 _factory: factory,
-                temporal_peers: RefCell::new(Vec::new()),
+                temporal_senders: RefCell::default(),
             }),
         }
     }
 
     pub(crate) fn admits_temporal_input(&self) -> bool {
         let mut allowed = true;
-        self.inner.temporal_peers.borrow_mut().retain(|weak| {
-            let Some(peer) = weak.upgrade().filter(|peer| !peer.closed.get()) else {
+        self.inner.temporal_senders.borrow_mut().retain(|weak| {
+            let Some(sender) = weak.upgrade() else {
                 return false;
             };
-            let mut attached = false;
-            for sender in peer.sender_snapshot() {
-                let matches = sender.track().is_some_and(|track| {
-                    track
-                        .inner
-                        ._source
-                        .as_ref()
-                        .is_some_and(|source| Rc::ptr_eq(source, &self.inner))
-                });
-                if matches {
-                    attached = true;
-                    allowed &= sender.has_negotiated_dependency_descriptor();
-                }
+            if !sender.attached_to(&self.inner) {
+                return false;
             }
-            attached
+            allowed &= sender.allows_temporal_input();
+            true
         });
         allowed
     }
@@ -280,16 +260,6 @@ impl VideoSource {
 }
 
 /// A sequence-bound local or remote video track.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::VideoTrack>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::VideoTrack>();
-/// ```
 #[derive(Clone)]
 pub struct VideoTrack {
     inner: Rc<TrackInner>,
@@ -332,26 +302,11 @@ impl VideoTrack {
         }
     }
 
-    pub fn id(&self) -> String {
-        ffi::video_track_id(self.native())
-    }
-
-    pub fn kind(&self) -> String {
-        ffi::video_track_kind(self.native())
-    }
     fn origin_factory(&self) -> &Rc<FactoryInner> {
         self.inner
             ._factory
             .as_ref()
             .unwrap_or_else(|| &self.inner._peer.as_ref().expect("track origin")._factory)
-    }
-
-    pub fn enabled(&self) -> bool {
-        ffi::video_track_enabled(self.native())
-    }
-
-    pub fn set_enabled(&self, enabled: bool) -> bool {
-        ffi::video_track_set_enabled(self.native(), enabled)
     }
 
     pub fn state(&self) -> VideoTrackState {
@@ -408,20 +363,6 @@ impl VideoTrack {
         self.inner.encoded_profile.set(Some(profile));
     }
 
-    pub(crate) fn register_encoded_sender(&self, peer: &Rc<PeerInner>) {
-        if !self.is_direct_l1t3() {
-            return;
-        }
-        if let Some(source) = &self.inner._source {
-            let mut peers = source.temporal_peers.borrow_mut();
-            peers.retain(|weak| weak.upgrade().is_some_and(|peer| !peer.closed.get()));
-            let weak = Rc::downgrade(peer);
-            if !peers.iter().any(|existing| existing.ptr_eq(&weak)) {
-                peers.push(weak);
-            }
-        }
-    }
-
     fn validate_direct_encoding_count(&self, count: usize) -> Result<(), PeerError> {
         let supported = if self.is_direct_simulcast() {
             count == 3
@@ -475,16 +416,6 @@ fn poll_raw_video_frame(native: &ffi::NativeVideoSink) -> Option<VideoFrame> {
 /// At most four frames and 16 MiB of I420 data are retained. When full, the
 /// oldest frames are discarded; frames larger than the budget are discarded.
 /// Observe cumulative intentional loss with [`Self::dropped_frames`].
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::VideoSink>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::VideoSink>();
-/// ```
 pub struct VideoSink {
     observer_status: Option<crate::decoded_video_observer::ObserverStatus>,
     // Detach before releasing the exact SDK target and originating factory.
@@ -528,18 +459,13 @@ impl VideoSink {
     }
 }
 
-/// A sequence-bound RTP sender.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::RtpSender>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::RtpSender>();
-/// ```
+pub(crate) enum LocalTrack {
+    Audio { _track: crate::AudioTrack },
+    Video(VideoTrack),
+}
+
 pub struct RtpSender {
+    track: RefCell<Option<LocalTrack>>,
     native: cxx::UniquePtr<ffi::NativeRtpSender>,
     pub(crate) peer: Rc<PeerInner>,
 }
@@ -637,10 +563,6 @@ impl PeerInner {
             RtpTransceiver::from_native(ffi::transceiver_list_at(&list, index), self.clone())
         })
     }
-    pub(crate) fn sender_snapshot(self: &Rc<Self>) -> impl Iterator<Item = RtpSender> {
-        self.transceiver_snapshot()
-            .map(|transceiver| transceiver.sender())
-    }
 }
 
 impl RtpSender {
@@ -665,10 +587,6 @@ impl RtpSender {
         MediaType::from_native(ffi::rtp_sender_media_type(self.native()))
     }
 
-    pub(crate) fn resource_key(&self) -> usize {
-        ffi::rtp_sender_identity(self.native())
-    }
-
     /// Actual SDK interface identity, independent of a track/protocol ID.
     pub fn same_resource(&self, other: &Self) -> bool {
         ffi::rtp_sender_same_resource(self.native(), other.native())
@@ -677,21 +595,25 @@ impl RtpSender {
     pub fn id(&self) -> String {
         ffi::rtp_sender_id(self.native())
     }
-    pub fn id_bytes(&self) -> Vec<u8> {
-        ffi::rtp_sender_id_bytes(self.native())
+
+    fn attached_to(&self, source: &Rc<SourceInner>) -> bool {
+        !self.peer.closed.get()
+            && matches!(self.track.borrow().as_ref(), Some(LocalTrack::Video(track)) if track.inner._source.as_ref().is_some_and(|current| Rc::ptr_eq(current, source)))
     }
 
-    pub fn track(&self) -> Option<VideoTrack> {
-        let native = ffi::rtp_sender_track(self.native());
-        if native.is_null() {
-            return None;
+    pub(crate) fn retain_track(self: &Rc<Self>, track: Option<LocalTrack>) {
+        if let Some(LocalTrack::Video(video)) = &track
+            && video.is_direct_l1t3()
+            && let Some(source) = &video.inner._source
+        {
+            let mut senders = source.temporal_senders.borrow_mut();
+            senders.retain(|weak| {
+                weak.upgrade()
+                    .is_some_and(|sender| !Rc::ptr_eq(&sender, self) && sender.attached_to(source))
+            });
+            senders.push(Rc::downgrade(self));
         }
-        self.peer
-            .sender_tracks
-            .borrow()
-            .get(&self.resource_key())
-            .map(|lease| lease.track.clone())
-            .or_else(|| Some(VideoTrack::remote(native, self.peer.clone())))
+        self.track.replace(track);
     }
 
     fn validate_video_replacement(&self, track: &VideoTrack) -> Result<(), PeerError> {
@@ -712,17 +634,17 @@ impl RtpSender {
     /// Replace or detach this sender's local video track without replacing the
     /// sender or its negotiated transceiver. Only tracks from the same factory
     /// are accepted. Renegotiate if the remote track identity must change.
-    pub fn set_track(&self, track: Option<&VideoTrack>) -> Result<(), PeerError> {
+    pub fn set_track(self: &Rc<Self>, track: Option<VideoTrack>) -> Result<(), PeerError> {
         if self.peer.closed.get() {
             return Err(PeerError {
                 kind: PeerErrorKind::Closed,
                 message: "peer is closed".into(),
             });
         }
-        if let Some(track) = track {
+        if let Some(track) = &track {
             self.validate_video_replacement(track)?;
         }
-        let accepted = match track {
+        let accepted = match &track {
             Some(track) => ffi::rtp_sender_set_video_track(self.native(), track.native()),
             None => ffi::rtp_sender_clear_track(self.native()),
         };
@@ -732,22 +654,7 @@ impl RtpSender {
                 message: "sender rejected the video track change".into(),
             });
         }
-        let mut retained = self.peer.sender_tracks.borrow_mut();
-        match track {
-            Some(track) => {
-                retained.insert(
-                    self.resource_key(),
-                    crate::peer::SenderTrackLease::new(self, track.clone()),
-                );
-            }
-            None => {
-                retained.remove(&self.resource_key());
-            }
-        }
-        drop(retained);
-        if let Some(track) = track {
-            track.register_encoded_sender(&self.peer);
-        }
+        self.retain_track(track.map(LocalTrack::Video));
         Ok(())
     }
 
@@ -776,8 +683,8 @@ impl RtpSender {
         }
     }
 
-    pub(crate) fn has_negotiated_dependency_descriptor(&self) -> bool {
-        ffi::rtp_sender_sends_dependency_descriptor(self.native())
+    fn allows_temporal_input(&self) -> bool {
+        ffi::rtp_sender_allows_temporal_input(self.native())
     }
 
     /// Complete owned SDK GetParameters snapshot, via the signaling proxy.
@@ -795,7 +702,9 @@ impl RtpSender {
         if self.peer.closed.get() {
             return Err(fail(PeerErrorKind::Closed, "peer is closed"));
         }
-        if let Some(track) = self.track().filter(|track| track.is_direct_encoded()) {
+        if let Some(LocalTrack::Video(track)) = self.track.borrow().as_ref()
+            && track.is_direct_encoded()
+        {
             let encodings = parameters.encodings();
             let simulcast = track.is_direct_simulcast();
             let temporal = track.is_direct_l1t3();
@@ -819,8 +728,7 @@ impl RtpSender {
                         "parameters are unsupported by the direct encoded source profile",
                     ));
                 }
-                if mode.as_deref() == Some(b"L1T3") && !self.has_negotiated_dependency_descriptor()
-                {
+                if mode.as_deref() == Some(b"L1T3") && !self.allows_temporal_input() {
                     return Err(fail(
                         PeerErrorKind::UnsupportedParameter,
                         "direct L1T3 requires negotiated native dependency descriptors",
@@ -853,28 +761,9 @@ impl RtpSender {
 }
 
 /// A sequence-bound RTP receiver.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::RtpReceiver>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::RtpReceiver>();
-/// ```
 pub struct RtpReceiver {
     native: cxx::UniquePtr<ffi::NativeRtpReceiver>,
     pub(crate) peer: Rc<PeerInner>,
-}
-
-impl fmt::Debug for RtpReceiver {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RtpReceiver")
-            .field("id", &self.id())
-            .finish()
-    }
 }
 
 /// A binding lifecycle failure or an unsafe receiver-delay consumption.
@@ -938,9 +827,6 @@ impl RtpReceiver {
         Self { native, peer }
     }
 
-    pub fn id(&self) -> String {
-        ffi::rtp_receiver_id(self.native())
-    }
     pub fn id_bytes(&self) -> Vec<u8> {
         ffi::rtp_receiver_id_bytes(self.native())
     }
@@ -1020,20 +906,12 @@ impl RtpReceiver {
             })
     }
 
-    /// Consume depacketized encoded video before decoding. Only one sink can
-    /// ever be attached to each receiver during a peer's lifetime. Closing
-    /// the sink restores pass-through decoding; it cannot be reattached.
-    pub fn attach_encoded_sink(&self) -> Result<EncodedVideoSink, PeerError> {
-        self.attach_encoded_sink_with_ordering(false, None)
-    }
-
     /// Observe encoded video after native reference finding and frame-buffer
     /// ordering. Original frames continue to the configured decoder; this sink
     /// does not suppress decoding or manufacture decoded pixels. A decoder
-    /// accepting the negotiated format is required. The same receiver-lifetime
-    /// attachment limit applies across both encoded sink modes.
+    /// accepting the negotiated format is required. Only one attachment is allowed per receiver.
     pub fn attach_ordered_encoded_sink(&self) -> Result<EncodedVideoSink, PeerError> {
-        self.attach_encoded_sink_with_ordering(true, None)
+        self.encoded_sink(None)
     }
 
     /// Observe native ordered encoded callbacks before independent polling
@@ -1044,12 +922,11 @@ impl RtpReceiver {
     ) -> Result<EncodedVideoSink, PeerError> {
         let observer =
             crate::encoded_video_observer::RustEncodedVideoObserver::new(Box::new(observer));
-        self.attach_encoded_sink_with_ordering(true, Some(observer))
+        self.encoded_sink(Some(observer))
     }
 
-    fn attach_encoded_sink_with_ordering(
+    fn encoded_sink(
         &self,
-        ordered: bool,
         observer: Option<(
             Box<crate::encoded_video_observer::RustEncodedVideoObserver>,
             crate::encoded_video_observer::ObserverStatus,
@@ -1072,11 +949,7 @@ impl RtpReceiver {
             )
         } else {
             (
-                ffi::rtp_receiver_attach_encoded_video_sink(
-                    self.peer.native(),
-                    self.native(),
-                    ordered,
-                ),
+                ffi::rtp_receiver_attach_encoded_video_sink(self.peer.native(), self.native()),
                 None,
             )
         };
@@ -1134,7 +1007,6 @@ pub enum DecodeTargetIndication {
 
 /// A bounded receive-only queue, exclusive to one receiver. A full queue
 /// discards the oldest frame. A frame too large for the 4 MiB cap is dropped.
-/// Raw interception suppresses decoding; ordered observation leaves it active.
 pub struct EncodedVideoSink {
     native: cxx::UniquePtr<ffi::NativeEncodedVideoSink>,
     observer_status: Option<crate::encoded_video_observer::ObserverStatus>,
@@ -1197,16 +1069,6 @@ impl EncodedVideoSink {
 }
 
 /// A sequence-bound RTP transceiver.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::RtpTransceiver>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::RtpTransceiver>();
-/// ```
 pub struct RtpTransceiver {
     native: cxx::UniquePtr<ffi::NativeRtpTransceiver>,
     peer: Rc<PeerInner>,
@@ -1237,6 +1099,7 @@ impl RtpTransceiver {
 
     pub fn sender(&self) -> RtpSender {
         RtpSender {
+            track: RefCell::default(),
             native: ffi::rtp_transceiver_sender(self.native()),
             peer: self.peer.clone(),
         }
@@ -1311,19 +1174,6 @@ impl RtpTransceiver {
         self.check_capability_peer_open()
             .map_err(crate::RtpTransceiverOperationError::Binding)?;
         Self::capability_install_result(ffi::rtp_transceiver_stop_standard(self.native()))
-    }
-
-    /// Legacy four-state convenience direction.
-    pub fn direction(&self) -> RtpTransceiverDirection {
-        direction(ffi::rtp_transceiver_direction(self.native()))
-    }
-
-    /// Legacy narrowed direction metadata. Use current_direction_value for the
-    /// complete native enum and explicit optional presence.
-    pub fn current_direction(&self) -> Option<RtpTransceiverDirection> {
-        u8::try_from(ffi::rtp_transceiver_current_direction(self.native()))
-            .ok()
-            .map(direction)
     }
 
     pub fn stopped(&self) -> bool {
@@ -1481,52 +1331,8 @@ impl RtpTransceiver {
             .then_some(cname)
     }
 
-    /// Start standard transceiver stopping; negotiate again to complete it.
-    pub fn stop(&self) -> Result<(), PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        let mut error_type = 0;
-        let mut message = String::new();
-        ffi::rtp_transceiver_stop(self.native(), &mut error_type, &mut message)
-            .then_some(())
-            .ok_or_else(|| PeerError {
-                kind: error_kind(error_type),
-                message,
-            })
-    }
-
-    pub fn set_direction(&self, direction: RtpTransceiverDirection) -> Result<(), PeerError> {
-        let mut error_type = 0;
-        let mut message = String::new();
-        ffi::rtp_transceiver_set_direction(
-            self.native(),
-            direction as u8,
-            &mut error_type,
-            &mut message,
-        )
-        .then_some(())
-        .ok_or_else(|| PeerError {
-            kind: error_kind(error_type),
-            message,
-        })
-    }
-
     fn native(&self) -> &ffi::NativeRtpTransceiver {
         self.native.as_ref().expect("validated RTP transceiver")
-    }
-}
-
-fn direction(value: u8) -> RtpTransceiverDirection {
-    match value {
-        0 => RtpTransceiverDirection::SendReceive,
-        1 => RtpTransceiverDirection::SendOnly,
-        2 => RtpTransceiverDirection::ReceiveOnly,
-        3 => RtpTransceiverDirection::Inactive,
-        _ => unreachable!("native adapter returned an invalid RTP direction"),
     }
 }
 

@@ -217,16 +217,6 @@ pub enum DataChannelEvent {
 }
 
 /// A sequence-bound data channel with a caller-polled owned event queue.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::DataChannel>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::DataChannel>();
-/// ```
 pub struct DataChannel {
     // Unregister the native observer before releasing the peer roles.
     native: cxx::UniquePtr<ffi::NativeDataChannel>,

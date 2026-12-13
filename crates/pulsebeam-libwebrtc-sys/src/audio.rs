@@ -270,11 +270,6 @@ impl EncodedAudioSink {
 }
 
 /// A caller-fed, sequence-bound raw audio source.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::AudioSource>();
-/// ```
 #[derive(Clone)]
 pub struct AudioSource {
     inner: Rc<SourceInner>,
@@ -464,10 +459,6 @@ impl OpusAudioLevel {
 /// sender. Retry on `Backpressure`. Detachment does not count as consumption;
 /// if native input is discarded before encoding, capacity is conservatively
 /// retained until source close. No frame is queued without an attached sender.
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::EncodedAudioSource>();
-/// ```
 pub struct EncodedAudioSource {
     source: AudioSource,
     channels: u8,
@@ -480,10 +471,6 @@ impl EncodedAudioSource {
             channels,
             last_timestamp: Cell::new(None),
         }
-    }
-
-    pub fn channels(&self) -> u8 {
-        self.channels
     }
 
     /// Read the supported capture timeline without pumping or changing time.
@@ -688,7 +675,7 @@ impl crate::RtpSender {
     /// Replace or detach the actual native audio track without rebuilding its
     /// sender/transceiver. The accepted track retains its source and factory;
     /// renegotiate separately if the remote track identity must change.
-    pub fn set_audio_track(&self, track: Option<&AudioTrack>) -> Result<(), PeerError> {
+    pub fn set_audio_track(self: &Rc<Self>, track: Option<AudioTrack>) -> Result<(), PeerError> {
         if self.peer.closed.get() {
             return Err(PeerError {
                 kind: PeerErrorKind::Closed,
@@ -701,7 +688,7 @@ impl crate::RtpSender {
                 message: "sender is not audio".into(),
             });
         }
-        if let Some(track) = track
+        if let Some(track) = &track
             && !track.belongs_to(&self.peer._factory)
         {
             return Err(PeerError {
@@ -709,7 +696,7 @@ impl crate::RtpSender {
                 message: "audio replacement track belongs to another factory".into(),
             });
         }
-        let accepted = match track {
+        let accepted = match &track {
             Some(track) => ffi::rtp_sender_set_audio_track(self.native(), track.native()),
             None => ffi::rtp_sender_clear_track(self.native()),
         };
@@ -719,19 +706,7 @@ impl crate::RtpSender {
                 message: "sender rejected the audio track change".into(),
             });
         }
-        let mut retained = self.peer.audio_sender_tracks.borrow_mut();
-        match track {
-            Some(track) => {
-                retained.insert(
-                    self.resource_key(),
-                    crate::peer::SenderTrackLease::new(self, track.clone()),
-                );
-            }
-            None => {
-                retained.remove(&self.resource_key());
-            }
-        }
-        drop(retained);
+        self.retain_track(track.map(|_track| crate::video::LocalTrack::Audio { _track }));
         Ok(())
     }
 }

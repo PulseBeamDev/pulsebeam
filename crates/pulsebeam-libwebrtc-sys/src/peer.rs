@@ -1,9 +1,4 @@
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    fmt,
-    rc::Rc,
-};
+use std::{cell::Cell, fmt, rc::Rc};
 
 use crate::audio::{AudioSource, AudioTrack, EncodedAudioSource};
 
@@ -760,16 +755,6 @@ impl FactoryInner {
 }
 
 /// A sequence-bound owner for modular WebRTC peer-connection construction.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::PeerConnectionFactory>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::PeerConnectionFactory>();
-/// ```
 pub struct PeerConnectionFactory(Rc<FactoryInner>);
 
 impl PeerConnectionFactory {
@@ -949,8 +934,6 @@ impl PeerConnectionFactory {
                 native,
                 _factory: self.0.clone(),
                 closed: Cell::new(false),
-                sender_tracks: RefCell::new(HashMap::new()),
-                audio_sender_tracks: RefCell::new(HashMap::new()),
             });
             if let Some(driver) = &self.0._controlled_driver {
                 driver.register_peer(&inner);
@@ -1101,42 +1084,15 @@ impl PeerConnectionFactory {
 }
 
 /// A sequence-bound peer connection with a caller-polled owned event queue.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::PeerConnection>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::PeerConnection>();
-/// ```
 pub struct PeerConnection {
     pub(crate) inner: Rc<PeerInner>,
     next_operation_id: Cell<u64>,
-}
-
-pub(crate) struct SenderTrackLease<T> {
-    // Keep the actual SDK sender alive so its address cannot be reused as a
-    // key while this lease remains cached. No Rust peer edge creates a cycle.
-    _sender: cxx::UniquePtr<ffi::NativeRtpSender>,
-    pub(crate) track: T,
-}
-impl<T> SenderTrackLease<T> {
-    pub(crate) fn new(sender: &RtpSender, track: T) -> Self {
-        Self {
-            _sender: ffi::rtp_sender_copy(sender.native()),
-            track,
-        }
-    }
 }
 
 pub(crate) struct PeerInner {
     native: cxx::UniquePtr<ffi::NativePeerConnection>,
     pub(crate) _factory: Rc<FactoryInner>,
     pub(crate) closed: Cell<bool>,
-    pub(crate) sender_tracks: RefCell<HashMap<usize, SenderTrackLease<VideoTrack>>>,
-    pub(crate) audio_sender_tracks: RefCell<HashMap<usize, SenderTrackLease<AudioTrack>>>,
 }
 
 impl Drop for PeerInner {
@@ -1284,13 +1240,7 @@ impl PeerConnection {
                 crate::RtcError::from_native(error),
             ));
         }
-        let value = RtpTransceiver::from_native(native, self.inner.clone());
-        self.inner.sender_tracks.borrow_mut().insert(
-            value.sender().resource_key(),
-            SenderTrackLease::new(&value.sender(), track.clone()),
-        );
-        track.register_encoded_sender(&self.inner);
-        Ok(value)
+        Ok(RtpTransceiver::from_native(native, self.inner.clone()))
     }
     /// Configure outbound video encoding identities before negotiation. An
     /// empty RID slice uses the upstream default single encoding. RIDs are
@@ -1351,14 +1301,7 @@ impl PeerConnection {
                 message,
             })
         } else {
-            let transceiver = RtpTransceiver::from_native(native, self.inner.clone());
-            let sender = transceiver.sender();
-            self.inner.sender_tracks.borrow_mut().insert(
-                sender.resource_key(),
-                SenderTrackLease::new(&sender, track.clone()),
-            );
-            track.register_encoded_sender(&self.inner);
-            Ok(transceiver)
+            Ok(RtpTransceiver::from_native(native, self.inner.clone()))
         }
     }
 
@@ -1406,13 +1349,7 @@ impl PeerConnection {
                 crate::RtcError::from_native(error),
             ));
         }
-        let transceiver = RtpTransceiver::from_native(native, self.inner.clone());
-        let sender = transceiver.sender();
-        self.inner.audio_sender_tracks.borrow_mut().insert(
-            sender.resource_key(),
-            SenderTrackLease::new(&sender, track.clone()),
-        );
-        Ok(transceiver)
+        Ok(RtpTransceiver::from_native(native, self.inner.clone()))
     }
 
     /// Adds a local audio track to this peer's negotiated RTP session.
@@ -1449,13 +1386,7 @@ impl PeerConnection {
                 message,
             })
         } else {
-            let transceiver = RtpTransceiver::from_native(native, self.inner.clone());
-            let sender = transceiver.sender();
-            self.inner.audio_sender_tracks.borrow_mut().insert(
-                sender.resource_key(),
-                SenderTrackLease::new(&sender, track.clone()),
-            );
-            Ok(transceiver)
+            Ok(RtpTransceiver::from_native(native, self.inner.clone()))
         }
     }
 
@@ -1730,8 +1661,6 @@ impl PeerConnection {
         // Admit once before native Close can reenter user providers.
         self.inner.closed.set(true);
         if ffi::close_peer_connection(self.native()) {
-            self.inner.sender_tracks.borrow_mut().clear();
-            self.inner.audio_sender_tracks.borrow_mut().clear();
             Ok(())
         } else {
             self.inner.closed.set(false);

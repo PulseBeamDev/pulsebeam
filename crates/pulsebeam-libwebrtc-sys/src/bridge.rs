@@ -1565,11 +1565,7 @@ pub(super) mod ffi {
             source: &NativeVideoSource,
             id: &str,
         ) -> UniquePtr<NativeVideoTrack>;
-        fn video_track_id(track: &NativeVideoTrack) -> String;
-        fn video_track_enabled(track: &NativeVideoTrack) -> bool;
-        fn video_track_set_enabled(track: &NativeVideoTrack, enabled: bool) -> bool;
         fn video_track_state(track: &NativeVideoTrack) -> u8;
-        fn video_track_kind(track: &NativeVideoTrack) -> String;
         fn video_track_attach_sink(
             track: &NativeVideoTrack,
             factory: &NativePeerConnectionFactory,
@@ -1583,7 +1579,7 @@ pub(super) mod ffi {
         fn video_sink_dropped_frames(sink: &NativeVideoSink) -> u64;
         fn close_video_sink(sink: &NativeVideoSink) -> bool;
         fn peer_transceivers(peer: &NativePeerConnection) -> UniquePtr<NativeTransceiverList>;
-        fn rtp_sender_sends_dependency_descriptor(sender: &NativeRtpSender) -> bool;
+        fn rtp_sender_allows_temporal_input(sender: &NativeRtpSender) -> bool;
         fn transceiver_list_len(list: &NativeTransceiverList) -> usize;
         fn transceiver_list_at(
             list: &NativeTransceiverList,
@@ -1631,8 +1627,6 @@ pub(super) mod ffi {
         fn rtp_transceiver_receiver(
             transceiver: &NativeRtpTransceiver,
         ) -> UniquePtr<NativeRtpReceiver>;
-        fn rtp_transceiver_direction(transceiver: &NativeRtpTransceiver) -> u8;
-        fn rtp_transceiver_current_direction(transceiver: &NativeRtpTransceiver) -> i8;
         fn rtp_transceiver_direction_value(transceiver: &NativeRtpTransceiver) -> i32;
         fn rtp_transceiver_current_direction_value(
             transceiver: &NativeRtpTransceiver,
@@ -1674,19 +1668,6 @@ pub(super) mod ffi {
             transceiver: &NativeRtpTransceiver,
             cname: &mut Vec<u8>,
         ) -> bool;
-        fn rtp_transceiver_stop(
-            transceiver: &NativeRtpTransceiver,
-            error_type: &mut u8,
-            error: &mut String,
-        ) -> bool;
-        fn rtp_transceiver_set_direction(
-            transceiver: &NativeRtpTransceiver,
-            direction: u8,
-            error_type: &mut u8,
-            error: &mut String,
-        ) -> bool;
-        fn rtp_sender_identity(sender: &NativeRtpSender) -> usize;
-        fn rtp_sender_copy(sender: &NativeRtpSender) -> UniquePtr<NativeRtpSender>;
         fn rtp_sender_same_resource(first: &NativeRtpSender, second: &NativeRtpSender) -> bool;
         fn rtp_receiver_same_resource(
             first: &NativeRtpReceiver,
@@ -1705,7 +1686,6 @@ pub(super) mod ffi {
             rids: &[FfiRtpByteString],
         ) -> UniquePtr<NativeRtcError>;
         fn rtp_sender_id(sender: &NativeRtpSender) -> String;
-        fn rtp_sender_track(sender: &NativeRtpSender) -> UniquePtr<NativeVideoTrack>;
         fn rtp_sender_set_video_track(sender: &NativeRtpSender, track: &NativeVideoTrack) -> bool;
         fn observe_pcm_encoder(
             peer: &NativePeerConnection,
@@ -1715,8 +1695,6 @@ pub(super) mod ffi {
         fn rtp_sender_clear_track(sender: &NativeRtpSender) -> bool;
         fn rtp_receiver_media_type(receiver: &NativeRtpReceiver) -> i32;
         fn rtp_receiver_id_bytes(receiver: &NativeRtpReceiver) -> Vec<u8>;
-        fn rtp_sender_id_bytes(sender: &NativeRtpSender) -> Vec<u8>;
-        fn rtp_receiver_id(receiver: &NativeRtpReceiver) -> String;
         fn rtp_receiver_track(receiver: &NativeRtpReceiver) -> UniquePtr<NativeVideoTrack>;
         fn rtp_receiver_request_keyframe(
             peer: &NativePeerConnection,
@@ -1725,7 +1703,6 @@ pub(super) mod ffi {
         fn rtp_receiver_attach_encoded_video_sink(
             peer: &NativePeerConnection,
             receiver: &NativeRtpReceiver,
-            ordered: bool,
         ) -> UniquePtr<NativeEncodedVideoSink>;
         fn rtp_receiver_attach_observed_encoded_video_sink(
             peer: &NativePeerConnection,

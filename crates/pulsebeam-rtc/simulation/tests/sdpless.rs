@@ -11,9 +11,10 @@ use pulsebeam_rtc_simulation::{apply_answer, gathered_offer, publish_opus};
 use pulsebeam_webrtc_sys::{
     ControlledSimulatedNetwork, ControlledWorld, DataChannelConfiguration, DataChannelEvent,
     DataChannelMessage, DataChannelSendResult, DataChannelState, MediaType, NetworkAddress,
-    NetworkError, OpusInputFrame, PeerStatsRecord, RtpTransceiverDirection, SessionDescription,
-    SessionEvent, SessionPeerId, SessionReceiverId, SessionSenderId, SessionSourceId,
-    SessionTransceiverId, SimulatedUdpSocket, VideoFrame,
+    NetworkError, OpusInputFrame, PeerStatsRecord, RtpTransceiverDirection,
+    RtpTransceiverDirectionValue, SessionDescription, SessionEvent, SessionPeerId,
+    SessionReceiverId, SessionSenderId, SessionSourceId, SessionTransceiverId, SimulatedUdpSocket,
+    VideoFrame,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
@@ -1489,7 +1490,7 @@ fn video_cycles(
             let first_repair =
                 isolated_frame_repair(source, audio, pump, upstream, output, video_sink);
             pump.session
-                .set_direction(transceiver, RtpTransceiverDirection::Inactive)
+                .set_direction_value(transceiver, RtpTransceiverDirectionValue::Inactive)
                 .unwrap();
             let offer = local_offer(pump.world, &mut pump.session, pump.peer);
             reconcile(context, pump, &offer.sdp, &[]);
@@ -1509,7 +1510,7 @@ fn video_cycles(
                     .is_none()
             );
             pump.session
-                .set_direction(transceiver, RtpTransceiverDirection::SendOnly)
+                .set_direction_value(transceiver, RtpTransceiverDirectionValue::SendOnly)
                 .unwrap();
             let offer = local_offer(pump.world, &mut pump.session, pump.peer);
             reconcile(context, pump, &offer.sdp, &[]);
@@ -1524,7 +1525,7 @@ fn video_cycles(
                         .is_none()
             );
             pump.session
-                .set_direction(transceiver, RtpTransceiverDirection::SendReceive)
+                .set_direction_value(transceiver, RtpTransceiverDirectionValue::SendReceive)
                 .unwrap();
             let offer = local_offer(pump.world, &mut pump.session, pump.peer);
             let readded = reconcile(context, pump, &offer.sdp, &[]);

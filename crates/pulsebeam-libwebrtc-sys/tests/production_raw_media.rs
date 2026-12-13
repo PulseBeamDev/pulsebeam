@@ -187,7 +187,7 @@ fn two_way_pcm(level: bool) {
             .replace_audio_source(sender, Some(sources[1]), "tone-1")
             .unwrap();
         session
-            .set_direction(transceiver, RtpTransceiverDirection::SendReceive)
+            .set_direction_value(transceiver, RtpTransceiverDirectionValue::SendReceive)
             .unwrap();
         let answer = call.answer(&mut session, peers, |_| {});
         call.connect(&mut session, peers, answer);
