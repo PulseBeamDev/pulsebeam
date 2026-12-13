@@ -187,13 +187,6 @@ pub(super) async fn prove_cutoff(
 
     // Keep both viewer sessions and their UDP associations live throughout the drain.
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let repaired = wan_repair::protected_report().context("repair observation did not finish")?;
-    anyhow::ensure!(
-        repaired.position == pending.position
-            && repaired.repaired_timestamp == Some(pending.timestamp)
-            && repaired.independent_offers == 1,
-        "the pending repair did not serve just the authorized viewer: {repaired:?}"
-    );
     let at_cutoff = wire.peaks().received_count;
     let control_at_cutoff = (*decoded.borrow(), control_wire.peaks().received_count);
     let until = tokio::time::Instant::now() + Duration::from_millis(600);
@@ -205,6 +198,14 @@ pub(super) async fn prove_cutoff(
         Ok(Ok(None)) | Err(_) => {}
     }
     tokio::time::sleep_until(until).await;
+    // Account for all repair offers through the entire revoked observation window.
+    let repaired = wan_repair::protected_report().context("repair observation did not finish")?;
+    anyhow::ensure!(
+        repaired.position == pending.position
+            && repaired.repaired_timestamp == Some(pending.timestamp)
+            && repaired.independent_offers == 1,
+        "the pending repair did not serve just the authorized viewer: {repaired:?}"
+    );
     anyhow::ensure!(
         wire.peaks().received_count == at_cutoff,
         "revoked viewer still received RTP on its native socket"
