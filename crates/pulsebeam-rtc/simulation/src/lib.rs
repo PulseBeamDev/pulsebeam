@@ -2,20 +2,19 @@
 
 pub use pulsebeam_webrtc_sys::{
     AudioDecoderFactory, AudioEncoderFactory, AudioEncoderOptions, ConnectionState,
-    ControlledSimulatedNetwork, CryptoOptions, DataChannelConfiguration, DataChannelEvent,
-    DataChannelMessage, DataChannelMessageKind, DataChannelSendResult, DataChannelState,
-    DecodedImageCallbackProvider, DecodedImageCallbackSink, DtlsSrtpCipherSuite, EncodedAudioFrame,
-    EncodedImage, EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit,
-    EncodedVideoBuffer, EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials,
-    IceGatheringState, ManagedRuntime, MediaType, NetworkAddress, NetworkEndpoint, NetworkError,
-    OperationId, OpusAudioLevel, OpusInputFrame, OutboundKind, OwnedVideoDecoder,
-    OwnedVideoDecoderSettings, PeerConfiguration, PeerConnectionDependencies, PeerStatsRecord,
-    RawVideoFrame, RawVideoPlaneKind, RawVideoSamples, RtcConfiguration,
+    ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelEvent, DataChannelMessage,
+    DataChannelMessageKind, DataChannelSendResult, DataChannelState, DecodedImageCallbackProvider,
+    DecodedImageCallbackSink, EncodedAudioFrame, EncodedImage, EncodedImageFrameType,
+    EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer, EncodedVideoCodec,
+    EncodedVideoMetadata, Environment, FieldTrials, IceGatheringState, ManagedRuntime, MediaType,
+    NetworkAddress, NetworkEndpoint, NetworkError, OperationId, OpusAudioLevel, OpusInputFrame,
+    OutboundKind, OwnedVideoDecoder, OwnedVideoDecoderSettings, PeerConfiguration,
+    PeerConnectionDependencies, PeerStatsRecord, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
     RtpHeaderExtensionCapability, RtpHeaderExtensionDirection, RtpTransceiverDirection,
     RtpTransceiverDirectionValue, RtpTransceiverInit, SdpAudioFormat, SdpVideoFormat, Session,
     SessionChannelId, SessionConfig, SessionDescription, SessionDescriptionType, SessionEvent,
     SessionPeerId, SessionReceiverId, SessionSourceId, SessionTransceiverId, SimulatedUdpSocket,
-    VideoCodecFormat, VideoDecoderFactoryHandle, VideoFrame,
+    SrtpPreference, VideoCodecFormat, VideoDecoderFactoryHandle, VideoFrame,
 };
 use pulsebeam_webrtc_sys::{ControlledWorld, OutboundPacket};
 mod h264_fixture;

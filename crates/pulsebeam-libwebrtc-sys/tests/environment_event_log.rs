@@ -254,7 +254,7 @@ fn actual_peer_control_uses_installed_utility_and_transports_worker_errors() {
         .unwrap();
     let mut peer = factory
         .create_peer_connection_with_dependencies(
-            RtcConfiguration::default(),
+            PeerConfiguration::default(),
             PeerConnectionDependencies::default(),
         )
         .unwrap();
@@ -310,7 +310,7 @@ fn factory_context_getter_uses_prior_sdk_utility_not_newly_created_logger() {
         .unwrap();
     let mut peer = factory
         .create_peer_connection_with_dependencies(
-            RtcConfiguration::default(),
+            PeerConfiguration::default(),
             PeerConnectionDependencies::default(),
         )
         .unwrap();

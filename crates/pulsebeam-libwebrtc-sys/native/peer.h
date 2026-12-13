@@ -16,7 +16,6 @@ class EncodedImage;
 class FrameTransformerInterface;
 class PeerConnectionFactoryInterface;
 class PeerConnectionInterface;
-class RTCCertificate;
 class Thread;
 } // namespace webrtc
 
@@ -28,17 +27,12 @@ struct RustVideoFactoryEnvironment;
 struct RustVideoBitrateAllocatorFactory;
 struct RustFecControllerFactory;
 struct RustFieldTrials;
-struct FfiCertificateKeyParams;
-struct FfiCertificatePem;
-struct FfiCertificateData;
-struct FfiCertificateFingerprint;
-struct FfiIceServer;
 struct FfiPeerConfiguration;
 class NativePeerConnection;
 class NativeRtpSender;
 class NativeRtpReceiver;
 struct FfiFactoryOptions;
-struct FfiCryptoOptions;
+enum class SrtpPreference : std::uint8_t;
 struct FfiAudioDevice;
 struct FfiNativeAudioDeviceCreation;
 struct FfiAudioProcessingConfig;
@@ -63,49 +57,6 @@ class NativeVideoEncoderFactory;
 
 class NativeReadiness;
 class ReadinessSignal;
-
-// An immutable, independently retained certificate resource. No mutable
-// identity or SSL backend pointers are exposed by the Rust bridge.
-class NativeCertificate final {
-public:
-  explicit NativeCertificate(
-      webrtc::scoped_refptr<webrtc::RTCCertificate> certificate) noexcept;
-  ~NativeCertificate();
-  const webrtc::scoped_refptr<webrtc::RTCCertificate> &
-  certificate() const noexcept;
-
-private:
-  const webrtc::scoped_refptr<webrtc::RTCCertificate> certificate_;
-};
-
-class NativePeerConfiguration final {
-public:
-  struct State;
-  explicit NativePeerConfiguration(std::unique_ptr<State> state) noexcept;
-  ~NativePeerConfiguration();
-  const std::unique_ptr<State> &state() const noexcept;
-
-private:
-  std::unique_ptr<State> state_;
-};
-FfiPeerConfiguration peer_configuration_default(bool aggressive) noexcept;
-std::unique_ptr<NativePeerConfiguration>
-peer_configuration_new(const FfiPeerConfiguration &values) noexcept;
-void peer_configuration_add_certificate(
-    NativePeerConfiguration &native,
-    const NativeCertificate &certificate) noexcept;
-FfiPeerConfiguration
-peer_configuration_values(const NativePeerConfiguration &native) noexcept;
-std::size_t peer_configuration_certificate_count(
-    const NativePeerConfiguration &native) noexcept;
-std::shared_ptr<NativeCertificate>
-peer_configuration_certificate(const NativePeerConfiguration &native,
-                               std::size_t index) noexcept;
-std::unique_ptr<NativePeerConfiguration>
-peer_get_configuration(const NativePeerConnection &peer) noexcept;
-std::uint8_t peer_set_configuration(const NativePeerConnection &peer,
-                                    const NativePeerConfiguration &native,
-                                    rust::String &error) noexcept;
 
 class NativePeerConnectionFactory final {
 public:
@@ -185,39 +136,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     std::int32_t codec_core_budget, const FfiAudioProcessingConfig &processing, std::unique_ptr<NativeAudioMixer> audio_mixer, std::unique_ptr<NativeInstalledAudioProcessor> audio_processor, rust::String &error) noexcept;
 std::unique_ptr<NativeAudioEncoderFailureObserver> factory_audio_encoder_failure_observer(
     const NativePeerConnectionFactory&) noexcept;
-FfiCertificateKeyParams certificate_default_key_params(bool rsa) noexcept;
-bool certificate_key_params_valid(
-    const FfiCertificateKeyParams &params) noexcept;
-std::shared_ptr<NativeCertificate>
-certificate_generate(const FfiCertificateKeyParams &params, bool has_lifetime,
-                     std::uint64_t lifetime_ms) noexcept;
-std::shared_ptr<NativeCertificate> certificate_from_pem(rust::Str private_key,
-                                                        rust::Str certificate,
-                                                        bool chain) noexcept;
-FfiCertificatePem
-certificate_to_pem(const NativeCertificate &certificate) noexcept;
-std::uint64_t
-certificate_expires(const NativeCertificate &certificate) noexcept;
-bool certificate_has_expired(const NativeCertificate &certificate,
-                             std::uint64_t now) noexcept;
-rust::Vec<FfiCertificateData>
-certificate_chain(const NativeCertificate &certificate) noexcept;
-FfiCertificateFingerprint
-certificate_fingerprint(const NativeCertificate &certificate,
-                        rust::Str algorithm) noexcept;
-bool certificate_equal(const NativeCertificate &a,
-                       const NativeCertificate &b) noexcept;
-bool certificate_same_resource(const NativeCertificate &a,
-                               const NativeCertificate &b) noexcept;
-FfiCryptoOptions crypto_default_options() noexcept;
-bool crypto_supported_srtp_suites(const FfiCryptoOptions &options,
-                                  rust::Vec<std::uint16_t> &suites) noexcept;
-rust::Vec<std::uint16_t> crypto_supported_key_exchange_groups() noexcept;
-bool crypto_key_exchange_group_name(std::uint16_t group,
-                                    rust::String &name) noexcept;
-FfiCryptoOptions crypto_update_key_exchange_groups(
-    const NativeEnvironment &environment, const FfiCryptoOptions &options,
-    rust::Slice<const std::uint16_t> disabled) noexcept;
+rust::Vec<std::uint16_t> srtp_profiles(SrtpPreference preference) noexcept;
 void factory_set_options(const NativePeerConnectionFactory &factory,
                          const FfiFactoryOptions &options) noexcept;
 FfiApmConfig factory_audio_processor_config(const NativePeerConnectionFactory&, std::uint8_t&) noexcept;
@@ -233,7 +152,7 @@ bool factory_select_audio_device(const NativePeerConnectionFactory &factory,
 
 std::unique_ptr<NativePeerConnection> create_peer_connection(
     const NativePeerConnectionFactory &factory,
-    const NativePeerConfiguration &configuration,
+    const FfiPeerConfiguration &configuration,
     rust::Box<RustFieldTrials> field_trials,
     rust::Box<RustVideoBitrateAllocatorFactory> video_bitrate_factory,
     std::uint8_t &error_kind, rust::String &error) noexcept;

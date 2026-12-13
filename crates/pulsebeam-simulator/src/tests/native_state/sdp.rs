@@ -3,8 +3,8 @@ use crate::tests::common::media_claims::{self, MediaClaim};
 use http::StatusCode;
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc_simulation::{
-    CryptoOptions, MediaType, RtcConfiguration, RtpHeaderExtensionDirection,
-    RtpTransceiverDirection, RtpTransceiverDirectionValue, VideoFrame,
+    MediaType, RtpHeaderExtensionDirection, RtpTransceiverDirection, RtpTransceiverDirectionValue,
+    SrtpPreference, VideoFrame,
 };
 
 async fn operation(
@@ -265,9 +265,10 @@ pub(in crate::tests) fn camera(
                     .any(|p| p.key == b"profile-level-id" && p.value == profile_level)
         })
         .context("stock H.264 packetization capability")?;
-    let mut config: RtcConfiguration = PeerConfiguration::default().into();
-    config.options.crypto_options = CryptoOptions::prefer_gcm();
-    let peer = session.create_peer_with_configuration(config)?;
+    let peer = session.create_peer(PeerConfiguration {
+        srtp: SrtpPreference::GcmFirst,
+        ..Default::default()
+    })?;
     let source = session.create_raw_video_source()?;
     let transceiver = session.publish_video(peer, source, "whip-h264", direction, &[])?;
     session.set_rtp_codec_preferences(transceiver, &[capability])?;

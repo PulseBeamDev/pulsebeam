@@ -596,15 +596,14 @@ pub(super) async fn prove_whip_whep_opus(
     server: IpAddr,
     cross_shard: bool,
 ) -> anyhow::Result<()> {
-    use pulsebeam_rtc_simulation::{CryptoOptions, RtcConfiguration};
+    use pulsebeam_rtc_simulation::SrtpPreference;
     let (_lease, mut session) = host.media_session(None)?;
 
-    let peer_config = || {
-        let mut config: RtcConfiguration = PeerConfiguration::default().into();
-        config.options.crypto_options = CryptoOptions::prefer_gcm();
-        config
+    let peer_config = PeerConfiguration {
+        srtp: SrtpPreference::GcmFirst,
+        ..Default::default()
     };
-    let publisher = session.create_peer_with_configuration(peer_config())?;
+    let publisher = session.create_peer(peer_config.clone())?;
     let (source, sender) = publish_opus(
         &mut session,
         publisher,
@@ -626,7 +625,7 @@ pub(super) async fn prove_whip_whep_opus(
     wait_sdp_dtls(&mut session, publisher, mid.as_bytes()).await?;
     push(&mut session, source, 20).await?;
 
-    let receiver = session.create_peer_with_configuration(peer_config())?;
+    let receiver = session.create_peer(peer_config)?;
     let receiver_source = session.create_opus_source(1)?;
     let receive = session.publish_opus(
         receiver,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 /// Owned executable dependencies supplied for one peer, separate from its
-/// RtcConfiguration values. Providers are retained by native peer/environment
+/// PeerConfiguration values. Providers are retained by native peer/environment
 /// owners, not borrowed from the caller or factory builder.
 #[derive(Clone, Default)]
 pub struct PeerConnectionDependencies {

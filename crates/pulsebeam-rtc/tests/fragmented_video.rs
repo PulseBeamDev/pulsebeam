@@ -15,29 +15,16 @@ const PROTECTED_UDP_CEILING: usize = 1_216;
 
 #[test]
 fn stock_native_media_negotiates_aes256_even_when_the_client_offers_legacy_first() {
-    use pulsebeam_rtc_simulation::{CryptoOptions, DtlsSrtpCipherSuite as Suite};
-
-    let mut legacy_first = CryptoOptions::prefer_gcm();
-    legacy_first.srtp.prefer_gcm_crypto_suites = false;
-    let legacy_only = CryptoOptions::no_gcm();
+    use pulsebeam_rtc_simulation::SrtpPreference;
     for (crypto, offered, selected) in [
         (
-            legacy_first,
-            &[
-                Suite::AES128_CM_SHA1_80,
-                Suite::AEAD_AES256_GCM,
-                Suite::AEAD_AES128_GCM,
-            ][..],
+            SrtpPreference::LegacyFirst,
+            &[0x0001, 0x0008, 0x0007][..],
             0x0008,
         ),
-        (legacy_only, &[Suite::AES128_CM_SHA1_80][..], 0x0001),
+        (SrtpPreference::LegacyOnly, &[0x0001][..], 0x0001),
     ] {
-        assert_eq!(
-            crypto
-                .supported_dtls_srtp_cipher_suites()
-                .expect("stock native SRTP offers"),
-            offered,
-        );
+        assert_eq!(crypto.profiles(), offered);
         let mut fixture = PeerFixture::connected_with_media_crypto(crypto);
         assert_eq!(
             fixture.native_media_dtls_parameters(&fixture.sender_mid.clone()),

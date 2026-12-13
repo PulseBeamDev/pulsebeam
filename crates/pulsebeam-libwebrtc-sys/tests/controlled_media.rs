@@ -325,9 +325,6 @@ impl Observations {
                     PeerConnectionEvent::IceConnectionReceivingChanged(value) => {
                         format!("ice-receiving:{value}")
                     }
-                    PeerConnectionEvent::InterestingUsage { usage_pattern } => {
-                        format!("usage:{usage_pattern}")
-                    }
                     PeerConnectionEvent::DataChannelMessage(message) => {
                         format!(
                             "channel-message:{}:{:?}:{:?}:{:?}",

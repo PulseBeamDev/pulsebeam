@@ -221,7 +221,7 @@ fn actual_peer_creation_clock_utility_outlives_peer_factory_and_registration() {
         .unwrap();
     let mut peer = factory
         .create_peer_connection_with_dependencies(
-            RtcConfiguration::default(),
+            PeerConfiguration::default(),
             PeerConnectionDependencies::default()
                 .field_trials(FieldTrials::parse("Clock-Context/EnabledPeer/").unwrap()),
         )

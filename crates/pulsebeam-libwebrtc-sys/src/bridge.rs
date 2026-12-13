@@ -1416,29 +1416,13 @@ pub(super) mod ffi {
         gain_control: u8,
     }
 
-    struct FfiCryptoOptions {
-        enable_gcm_crypto_suites: bool,
-        prefer_gcm_crypto_suites: bool,
-        enable_aes128_sha1_32_crypto_cipher: bool,
-        enable_aes128_sha1_80_crypto_cipher: bool,
-        enable_encrypted_rtp_header_extensions: bool,
-        cryptex_policy: u8,
-        require_frame_encryption: bool,
-        key_exchange_groups: Vec<u16>,
+    #[derive(Debug, PartialEq, Eq)]
+    enum SrtpPreference {
+        Stock,
+        GcmFirst,
+        LegacyFirst,
+        LegacyOnly,
     }
-
-    struct FfiCertificateKeyParams {
-        kind: u8,
-        modulus_bits: u32,
-        public_exponent: u32,
-        curve: i32,
-    }
-
-    struct FfiCertificatePem {
-        private_key: String,
-        certificate: String,
-    }
-
     struct FfiDtlsStatus {
         present: bool,
         connected: bool,
@@ -1464,21 +1448,6 @@ pub(super) mod ffi {
         has_sctp_cause_code: bool,
         sctp_cause_code: u16,
     }
-    struct FfiCertificateData {
-        pem: String,
-        der: Vec<u8>,
-        expiration_unix_seconds: i64,
-        has_signature_digest_algorithm: bool,
-        signature_digest_algorithm: String,
-    }
-
-    struct FfiCertificateFingerprint {
-        valid: bool,
-        algorithm: String,
-        value: String,
-        digest: Vec<u8>,
-    }
-
     struct FfiFactoryOptions {
         disable_encryption: bool,
         disable_network_monitor: bool,
@@ -1487,91 +1456,23 @@ pub(super) mod ffi {
     }
 
     struct FfiIceServer {
-        uri: String,
         urls: Vec<String>,
         username: String,
         password: String,
-        tls_certificate_policy: u8,
-        hostname: String,
-        tls_alpn_protocols: Vec<String>,
-        tls_elliptic_curves: Vec<String>,
     }
 
     struct FfiOptionalI32 {
         present: bool,
         value: i32,
     }
-    struct FfiOptionalI64 {
-        present: bool,
-        value: i64,
-    }
-    struct FfiNetworkMask {
-        address: String,
-        prefix_length: i32,
-    }
-    struct FfiPortAllocatorOptions {
-        min_port: i32,
-        max_port: i32,
-        flags: u32,
-    }
-    struct FfiPeerConnectionOptions {
-        bundle_policy: u8,
-        rtcp_mux_policy: u8,
-        disable_ipv6_on_wifi: bool,
-        max_ipv6_networks: i32,
-        disable_link_local_networks: bool,
-        screencast_min_bitrate: FfiOptionalI32,
-        tcp_candidate_policy: u8,
-        candidate_network_policy: u8,
-        audio_jitter_buffer_max_packets: i32,
-        audio_jitter_buffer_fast_accelerate: bool,
-        audio_jitter_buffer_min_delay_ms: i32,
-        ice_connection_receiving_timeout: i32,
-        ice_backup_candidate_pair_ping_interval: i32,
-        continual_gathering_policy: u8,
-        prioritize_most_likely_ice_candidate_pairs: bool,
-        prune_turn_ports: bool,
-        turn_port_prune_policy: u8,
-        presume_writable_when_fully_relayed: bool,
-        enable_ice_renomination: bool,
-        redetermine_role_on_ice_restart: bool,
-        surface_ice_candidates_on_ice_transport_type_changed: bool,
-        ice_check_interval_strong_connectivity: FfiOptionalI32,
-        ice_check_interval_weak_connectivity: FfiOptionalI32,
-        ice_check_min_interval: FfiOptionalI32,
-        ice_unwritable_timeout: FfiOptionalI32,
-        ice_unwritable_min_checks: FfiOptionalI32,
-        ice_inactive_timeout: FfiOptionalI32,
-        stun_candidate_keepalive_interval: FfiOptionalI32,
-        stable_writable_connection_ping_interval_ms: FfiOptionalI32,
-        report_usage_pattern_delay_ms: FfiOptionalI32,
-        network_preference: FfiOptionalI32,
-        crypto_options: FfiCryptoOptions,
-        offer_extmap_allow_mixed: bool,
-        turn_logging_id: String,
-        enable_implicit_rollback: bool,
-        vpn_preference: u8,
-        vpn_list: Vec<FfiNetworkMask>,
-        port_allocator: FfiPortAllocatorOptions,
-        pacer_burst_interval: FfiOptionalI64,
-        max_sctp_streams: i32,
-        enable_sctp_snap: bool,
-        dscp: bool,
-        stats_timestamp_with_environment_clock: bool,
-        cpu_adaptation: bool,
-        suspend_below_min_bitrate: bool,
-        prerenderer_smoothing: bool,
-        experiment_cpu_load_estimator: bool,
-        audio_rtcp_report_interval_ms: i32,
-        video_rtcp_report_interval_ms: i32,
-    }
     struct FfiPeerConfiguration {
-        ice_candidate_pool_size: i32,
         always_negotiate_data_channels: bool,
         ice_servers: Vec<FfiIceServer>,
         ice_transport_policy: u8,
         turn_tls_ca_pem: String,
-        options: FfiPeerConnectionOptions,
+        srtp: SrtpPreference,
+        require_frame_encryption: bool,
+        enable_ipv6: bool,
     }
 
     struct FfiDescriptionSnapshot {
@@ -4285,7 +4186,6 @@ pub(super) mod ffi {
         type NativeEncodedVideoFrame;
         type NativeEncodedImageCallback;
         type NativeDecodedImageCallback;
-        type NativeCertificate;
         type NativePeerConnectionFactory;
         fn factory_requires_deferred_teardown(factory: &NativePeerConnectionFactory) -> bool;
         type NativePeerConnection;
@@ -6487,37 +6387,7 @@ pub(super) mod ffi {
             audio_processor: UniquePtr<NativeInstalledAudioProcessor>,
             error: &mut String,
         ) -> UniquePtr<NativePeerConnectionFactory>;
-        fn certificate_default_key_params(rsa: bool) -> FfiCertificateKeyParams;
-        fn certificate_key_params_valid(params: &FfiCertificateKeyParams) -> bool;
-        fn certificate_generate(
-            params: &FfiCertificateKeyParams,
-            has_lifetime: bool,
-            lifetime_ms: u64,
-        ) -> SharedPtr<NativeCertificate>;
-        fn certificate_from_pem(
-            private_key: &str,
-            certificate: &str,
-            chain: bool,
-        ) -> SharedPtr<NativeCertificate>;
-        fn certificate_to_pem(certificate: &NativeCertificate) -> FfiCertificatePem;
-        fn certificate_expires(certificate: &NativeCertificate) -> u64;
-        fn certificate_has_expired(certificate: &NativeCertificate, now: u64) -> bool;
-        fn certificate_chain(certificate: &NativeCertificate) -> Vec<FfiCertificateData>;
-        fn certificate_fingerprint(
-            certificate: &NativeCertificate,
-            algorithm: &str,
-        ) -> FfiCertificateFingerprint;
-        fn certificate_equal(a: &NativeCertificate, b: &NativeCertificate) -> bool;
-        fn certificate_same_resource(a: &NativeCertificate, b: &NativeCertificate) -> bool;
-        fn crypto_default_options() -> FfiCryptoOptions;
-        fn crypto_supported_srtp_suites(options: &FfiCryptoOptions, suites: &mut Vec<u16>) -> bool;
-        fn crypto_supported_key_exchange_groups() -> Vec<u16>;
-        fn crypto_key_exchange_group_name(group: u16, name: &mut String) -> bool;
-        fn crypto_update_key_exchange_groups(
-            environment: &NativeEnvironment,
-            options: &FfiCryptoOptions,
-            disabled: &[u16],
-        ) -> FfiCryptoOptions;
+        fn srtp_profiles(preference: SrtpPreference) -> Vec<u16>;
         fn factory_set_options(factory: &NativePeerConnectionFactory, options: &FfiFactoryOptions);
         fn factory_audio_encoder_failure_observer(
             factory: &NativePeerConnectionFactory,
@@ -6554,32 +6424,9 @@ pub(super) mod ffi {
             index: u16,
             error: &mut String,
         ) -> bool;
-        type NativePeerConfiguration;
-        fn peer_configuration_default(aggressive: bool) -> FfiPeerConfiguration;
-        fn peer_configuration_new(
-            values: &FfiPeerConfiguration,
-        ) -> UniquePtr<NativePeerConfiguration>;
-        fn peer_configuration_add_certificate(
-            config: Pin<&mut NativePeerConfiguration>,
-            certificate: &NativeCertificate,
-        );
-        fn peer_configuration_values(config: &NativePeerConfiguration) -> FfiPeerConfiguration;
-        fn peer_configuration_certificate_count(config: &NativePeerConfiguration) -> usize;
-        fn peer_configuration_certificate(
-            config: &NativePeerConfiguration,
-            index: usize,
-        ) -> SharedPtr<NativeCertificate>;
-        fn peer_get_configuration(
-            peer: &NativePeerConnection,
-        ) -> UniquePtr<NativePeerConfiguration>;
-        fn peer_set_configuration(
-            peer: &NativePeerConnection,
-            config: &NativePeerConfiguration,
-            error: &mut String,
-        ) -> u8;
         fn create_peer_connection(
             factory: &NativePeerConnectionFactory,
-            config: &NativePeerConfiguration,
+            config: &FfiPeerConfiguration,
             field_trials: Box<RustFieldTrials>,
             video_bitrate_factory: Box<RustVideoBitrateAllocatorFactory>,
             error_kind: &mut u8,

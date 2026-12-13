@@ -120,14 +120,9 @@ impl WirePeer {
         let format = matches!(bootstrap, MediaBootstrap::EncodedAv1 { .. })
             .then(|| VideoCodecFormat::new("AV1"));
         let (lease, mut session) = host.media_session(format)?;
-        let mut configuration: pulsebeam_rtc_simulation::RtcConfiguration = PeerConfiguration {
-            always_negotiate_data_channels: true,
-            ..Default::default()
-        }
-        .into();
+        let mut configuration = PeerConfiguration::default();
         if media {
-            configuration.options.crypto_options =
-                pulsebeam_rtc_simulation::CryptoOptions::prefer_gcm();
+            configuration.srtp = pulsebeam_rtc_simulation::SrtpPreference::GcmFirst;
         }
         let trials = match bootstrap {
             MediaBootstrap::AudioResources | MediaBootstrap::Ownership => "",

@@ -360,7 +360,7 @@ fn actual_peer_creation_utility_outlives_native_peer_factory_and_context() {
         .unwrap();
     let mut peer = factory
         .create_peer_connection_with_dependencies(
-            RtcConfiguration::default(),
+            PeerConfiguration::default(),
             PeerConnectionDependencies::default()
                 .field_trials(FieldTrials::parse("Queue-Context/EnabledPeer/").unwrap()),
         )

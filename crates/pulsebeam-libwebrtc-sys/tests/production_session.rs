@@ -229,18 +229,15 @@ fn migrated_actor_transports_mapped_opus_capture_time_and_independent_levels() {
         .encoded_audio()
         .build()
         .unwrap();
-    let mut encrypted_configuration = RtcConfiguration::default();
-    encrypted_configuration
-        .options
-        .crypto_options
-        .require_frame_encryption = true;
+    let encrypted_configuration = PeerConfiguration {
+        require_frame_encryption: true,
+        ..Default::default()
+    };
     let peers = [
         session
-            .create_peer_with_configuration(encrypted_configuration.clone())
+            .create_peer(encrypted_configuration.clone())
             .unwrap(),
-        session
-            .create_peer_with_configuration(encrypted_configuration)
-            .unwrap(),
+        session.create_peer(encrypted_configuration).unwrap(),
     ];
     let sources = [
         session.create_opus_source(1).unwrap(),
@@ -1450,14 +1447,8 @@ fn migrated_actor_preserves_native_signaling_choices() {
 #[test]
 fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
     let mut session = Session::new(SessionConfig::default()).unwrap();
-    let mut configuration = RtcConfiguration::default();
-    configuration.options.max_sctp_streams = 8;
-    let alice = session
-        .create_peer_with_configuration(configuration.clone())
-        .unwrap();
-    let bob = session
-        .create_peer_with_configuration(configuration)
-        .unwrap();
+    let alice = session.create_peer(PeerConfiguration::default()).unwrap();
+    let bob = session.create_peer(PeerConfiguration::default()).unwrap();
     let config = DataChannelConfiguration {
         negotiated: true,
         id: Some(0),
@@ -1664,17 +1655,22 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
                 }
             }
         };
+        let information = session.sctp_status(alice).unwrap().unwrap();
+        let association = information.association;
+        assert!(information.connected);
+        let capacity = information.max_channels.expect("negotiated SCTP streams");
+        assert!(capacity > 1);
+        assert_eq!(
+            session.sctp_status(bob).unwrap().unwrap().max_channels,
+            Some(capacity)
+        );
         let payload_config = DataChannelConfiguration {
             negotiated: true,
-            id: Some(7),
+            id: Some(capacity - 1),
             ordered: false,
             max_retransmits: Some(0),
             ..DataChannelConfiguration::default()
         };
-        let information = session.sctp_status(alice).unwrap().unwrap();
-        let association = information.association;
-        assert!(information.connected);
-        assert_eq!(information.max_channels, Some(8));
         let mut retired = HashSet::new();
         for lifetime in 0..3u8 {
             let payload_out = session
@@ -1685,7 +1681,10 @@ fn migrated_actor_is_woken_for_real_reliable_channel_delivery() {
                 .unwrap();
             for channel in [payload_out, payload_in] {
                 assert!(!retired.contains(&channel));
-                assert_eq!(session.channel_configuration(channel).unwrap().id, Some(7));
+                assert_eq!(
+                    session.channel_configuration(channel).unwrap().id,
+                    payload_config.id
+                );
             }
             let mut opened = HashSet::new();
             while opened.len() != 2 {

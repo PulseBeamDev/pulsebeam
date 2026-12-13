@@ -375,7 +375,7 @@ impl Pair {
         );
         let alice = alice_factory
             .create_peer_connection_with_dependencies(
-                PeerConfiguration::default().into(),
+                PeerConfiguration::default(),
                 dependencies,
             )
             .unwrap();

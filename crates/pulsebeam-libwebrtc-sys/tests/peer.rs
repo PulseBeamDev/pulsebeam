@@ -435,15 +435,6 @@ fn simulated_stun_ipv6_gathers_server_reflexive_candidate() {
 #[test]
 fn invalid_inputs_closed_operations_and_construction_failures_are_explicit() {
     let factory = PeerConnectionFactory::builder().build().unwrap();
-    assert!(
-        factory
-            .create_peer_connection_with_configuration(pulsebeam_webrtc_sys::RtcConfiguration {
-                ice_candidate_pool_size: 65536,
-                ..Default::default()
-            })
-            .is_err()
-    );
-
     let mut peer = factory
         .create_peer_connection(PeerConfiguration::default())
         .unwrap();

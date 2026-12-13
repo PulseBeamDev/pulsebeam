@@ -410,9 +410,6 @@ pub struct PeerEventObservation {
 pub enum PeerConnectionEvent {
     RenegotiationNeeded,
     IceConnectionReceivingChanged(bool),
-    InterestingUsage {
-        usage_pattern: i32,
-    },
     DataChannelMessage(PeerDataChannelMessage),
     Stats(PeerStatsSnapshot),
     OperationComplete(OperationCompletion),
@@ -480,21 +477,16 @@ pub enum IceTransportPolicy {
     #[default]
     All = 3,
 }
-impl IceTransportPolicy {
-    pub(crate) fn from_native(value: u8) -> Self {
-        match value {
-            0 => Self::None,
-            1 => Self::RelayOnly,
-            2 => Self::NoHost,
-            3 => Self::All,
-            _ => unreachable!("unknown pinned native ICE transport policy"),
-        }
+impl crate::SrtpPreference {
+    pub fn profiles(self) -> Vec<u16> {
+        ffi::srtp_profiles(self)
     }
 }
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerConfiguration {
-    pub ice_candidate_pool_size: u16,
+    pub srtp: crate::SrtpPreference,
+    pub require_frame_encryption: bool,
+    pub enable_ipv6: bool,
     pub always_negotiate_data_channels: bool,
     pub ice_servers: Vec<IceServer>,
     pub ice_transport_policy: IceTransportPolicy,
@@ -507,7 +499,9 @@ pub struct PeerConfiguration {
 impl Default for PeerConfiguration {
     fn default() -> Self {
         Self {
-            ice_candidate_pool_size: 0,
+            srtp: crate::SrtpPreference::Stock,
+            require_frame_encryption: false,
+            enable_ipv6: false,
             always_negotiate_data_channels: true,
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
@@ -1449,14 +1443,6 @@ impl PeerConnectionFactory {
         &self,
         configuration: PeerConfiguration,
     ) -> Result<PeerConnection, PeerError> {
-        self.create_peer_connection_with_configuration(configuration.into())
-    }
-
-    /// Create a peer using the complete owned native configuration.
-    pub fn create_peer_connection_with_configuration(
-        &self,
-        configuration: crate::RtcConfiguration,
-    ) -> Result<PeerConnection, PeerError> {
         self.create_peer_connection_with_dependencies(
             configuration,
             crate::PeerConnectionDependencies::default(),
@@ -1467,7 +1453,7 @@ impl PeerConnectionFactory {
     /// override only this peer's environment; factory defaults remain intact.
     pub fn create_peer_connection_with_dependencies(
         &self,
-        configuration: crate::RtcConfiguration,
+        configuration: PeerConfiguration,
         dependencies: crate::PeerConnectionDependencies,
     ) -> Result<PeerConnection, PeerError> {
         let _turn = self
@@ -1481,7 +1467,23 @@ impl PeerConnectionFactory {
                 message: "TURN TLS CA certificate cannot be empty".into(),
             });
         }
-        let config = configuration.to_native();
+        let config = ffi::FfiPeerConfiguration {
+            srtp: configuration.srtp,
+            require_frame_encryption: configuration.require_frame_encryption,
+            enable_ipv6: configuration.enable_ipv6,
+            always_negotiate_data_channels: configuration.always_negotiate_data_channels,
+            ice_servers: configuration
+                .ice_servers
+                .into_iter()
+                .map(|server| ffi::FfiIceServer {
+                    urls: server.urls,
+                    username: server.username,
+                    password: server.password,
+                })
+                .collect(),
+            ice_transport_policy: configuration.ice_transport_policy as u8,
+            turn_tls_ca_pem: configuration.turn_tls_ca_pem.unwrap_or_default(),
+        };
         let controlled_id = self
             .0
             ._controlled_driver
@@ -1497,7 +1499,7 @@ impl PeerConnectionFactory {
         let mut native_error_kind = 10;
         let native = ffi::create_peer_connection(
             self.0.native.as_ref().expect("validated peer factory"),
-            config.as_ref().expect("owned native configuration"),
+            &config,
             Box::new(crate::RustFieldTrials(dependencies.field_trials)),
             Box::new(crate::RustVideoBitrateAllocatorFactory(
                 dependencies.video_bitrate_allocator_factory,
@@ -2149,46 +2151,6 @@ impl PeerConnection {
             _ => unreachable!("native channel observer admission"),
         }
     }
-    /// Owned effective native configuration, including retained certificates.
-    pub fn configuration(&self) -> crate::RtcConfiguration {
-        let native = ffi::peer_get_configuration(self.inner.native());
-        crate::RtcConfiguration::from_native(
-            native.as_ref().expect("native configuration snapshot"),
-        )
-    }
-
-    /// Apply native SetConfiguration semantics. Unsupported changes return
-    /// InvalidModification. Failed updates do not change the effective config.
-    pub fn set_configuration(&self, config: crate::RtcConfiguration) -> Result<(), PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        if config.turn_tls_ca_pem.as_deref() == Some("") {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "TURN TLS CA certificate cannot be empty".into(),
-            });
-        }
-        let native = config.to_native();
-        let mut message = String::new();
-        let status = ffi::peer_set_configuration(
-            self.inner.native(),
-            native.as_ref().expect("native configuration"),
-            &mut message,
-        );
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(PeerError {
-                kind: error_kind(status),
-                message,
-            })
-        }
-    }
-
     /// Stable identifier within the controlled world, allocated in peer
     /// creation order. Owned media outputs carry this recipient identity.
     /// Ordinary production peers have no controlled identity.
@@ -3232,9 +3194,6 @@ fn event_from_ffi(event: ffi::FfiPeerEvent, peer: &Rc<PeerInner>) -> Option<Peer
         22 => Some(PeerConnectionEvent::IceConnectionReceivingChanged(
             event.state != 0,
         )),
-        23 => Some(PeerConnectionEvent::InterestingUsage {
-            usage_pattern: event.ice_state,
-        }),
         24 => {
             let value = event.channel_message;
             Some(PeerConnectionEvent::DataChannelMessage(

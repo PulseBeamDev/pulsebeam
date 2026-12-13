@@ -34,7 +34,6 @@ struct Events {
     gathered: HashSet<SessionPeerId>,
     channels: Vec<(SessionPeerId, SessionChannelId, Vec<u8>)>,
     messages: Vec<(SessionPeerId, PeerDataChannelMessage)>,
-    usage: Vec<(SessionPeerId, i32)>,
     renegotiation: HashSet<SessionPeerId>,
     receivers: Vec<(SessionPeerId, SessionReceiverId)>,
 }
@@ -44,9 +43,6 @@ impl Events {
             while let Some(event) = session.try_peer_event(peer).unwrap() {
                 match event {
                     SessionEvent::DataChannelMessage(value) => self.messages.push((peer, value)),
-                    SessionEvent::InterestingUsage { usage_pattern } => {
-                        self.usage.push((peer, usage_pattern))
-                    }
                     SessionEvent::RenegotiationNeeded => {
                         self.renegotiation.insert(peer);
                     }
@@ -132,13 +128,9 @@ impl Wake for NetworkDrop {
 #[test]
 fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes() {
     let mut session = Session::new(Default::default()).unwrap();
-    let mut config = RtcConfiguration::default();
-    config.options.report_usage_pattern_delay_ms = Some(20);
     let peers = [
-        session
-            .create_peer_with_configuration(config.clone())
-            .unwrap(),
-        session.create_peer_with_configuration(config).unwrap(),
+        session.create_peer(PeerConfiguration::default()).unwrap(),
+        session.create_peer(PeerConfiguration::default()).unwrap(),
     ];
     for peer in peers {
         session
@@ -243,12 +235,6 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
             assert_eq!(logged.direction, if *peer == peers[0] { DataChannelMessageDirection::Send } else { DataChannelMessageDirection::Receive });
             assert!(logged.unix_timestamp_ms >= start);
             assert!(logged.unix_timestamp_ms <= std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64);
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while events.usage.len() < 2 {
-            events.drain(&mut session, peers);
-            assert!(Instant::now() < deadline, "no actual scheduled SDK usage reports");
-            wait_native_tick();
         }
         assert!(events.renegotiation.contains(&peers[0]));
         let operation = session.request_stats(peers[1]).unwrap();
@@ -455,9 +441,9 @@ fn migrated_actor_replaces_audio_tracks() {
     let mut session = Session::builder(SessionConfig {
         video_format: Some(VideoCodecFormat::new("VP8")),
     })
-        .encoded_audio()
-        .build()
-        .unwrap();
+    .encoded_audio()
+    .build()
+    .unwrap();
     let peers = [
         session.create_peer(Default::default()).unwrap(),
         session.create_peer(Default::default()).unwrap(),

@@ -131,7 +131,6 @@ use audio_mixer_provider::{
     RustMixerProvider, mixer_provider_add, mixer_provider_invalid, mixer_provider_mix,
     mixer_provider_remove,
 };
-mod certificate;
 mod codec;
 mod panic_payload;
 mod video_factory_values;
@@ -344,7 +343,6 @@ pub use audio_decoder::{
 };
 pub(crate) use audio_decoder::{AudioDecoderTransfer, audio_decoder_transfer_native};
 mod configuration;
-mod crypto;
 mod data_channel;
 mod sframe;
 pub(crate) use sframe::{
@@ -507,7 +505,6 @@ pub(crate) use clock::{
     RustClockProvider, clock_provider_convert_ntp, clock_provider_current_time,
 };
 mod peer;
-mod peer_configuration;
 mod peer_dependencies;
 pub use peer_dependencies::PeerConnectionDependencies;
 mod production;
@@ -651,10 +648,6 @@ pub use audio::{
 pub use audio_processing::{
     AudioProcessingConfig, AudioProcessingOptions, GainControl, NoiseSuppression, ProcessingChoice,
 };
-pub use certificate::{
-    Certificate, CertificateCurve, CertificateData, CertificateFingerprint, CertificateKeyParams,
-    CertificatePem,
-};
 pub use codec::{
     AudioDecoderFactory, AudioEncoderFactory, CodecError, CodecParameter, CodecSupport,
     DecodedImageCallback, DecoderStatistics, EncodedImageCallback, EncodedVideoCodec,
@@ -665,10 +658,6 @@ pub use codec::{
     VideoRateControl, VideoResolution, VideoRotation, VideoScalabilityMode, VideoSimulcastStream,
 };
 pub use configuration::{FactoryOptions, NetworkAdapterMask, SslProtocolVersion};
-pub use crypto::{
-    CryptexPolicy, CryptoOptions, DtlsSrtpCipherSuite, KeyExchangeGroup, KeyExchangeGroups,
-    SrtpCryptoOptions,
-};
 pub use data_channel::{
     DataChannel, DataChannelConfiguration, DataChannelCounters, DataChannelError,
     DataChannelErrorDetail, DataChannelEvent, DataChannelMessage, DataChannelMessageKind,
@@ -686,6 +675,7 @@ pub use execution::{
     TaskQueue, TaskQueueFactory, ThreadStartError, WorkerThread, WorldAcquireError,
 };
 pub use execution_resources::{CodecCoreBudget, ExecutionResources, InvalidCodecCoreBudget};
+pub use ffi::SrtpPreference;
 pub use network::{
     ControlledSimulatedNetwork, NetworkAddress, NetworkEndpoint, NetworkError,
     NetworkManagerProvider, OutboundKind, OutboundPacket, PacketSocketFactoryProvider,
@@ -699,11 +689,6 @@ pub use peer::{
     PeerDataChannelMessage, PeerDescriptions, PeerError, PeerErrorBytes, PeerErrorKind,
     PeerEventObservation, PeerIceConnectionState, PeerStatsRecord, PeerStatsSnapshot,
     SessionDescription, SessionDescriptionType, SignalingState, TransportStats,
-};
-pub use peer_configuration::{
-    BundlePolicy, CandidateNetworkPolicy, ContinualGatheringPolicy, NativeTimeDelta, NetworkMask,
-    PeerConnectionOptions, PortAllocatorOptions, RtcConfiguration, RtcIceServer, RtcpMuxPolicy,
-    TcpCandidatePolicy, TlsCertificatePolicy, TurnPortPrunePolicy, VpnPreference,
 };
 pub use production::{
     DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,

@@ -207,21 +207,18 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         }
         let mut session =
             native_media::session(runtime, config.audio_input, config.video_input, loopback)?;
-        let mut peer_config = if loopback {
+        if loopback {
             session.set_factory_options(rtc::FactoryOptions {
                 ignored_network_adapters: rtc::NetworkAdapterMask::NONE,
                 ..Default::default()
             })?;
-            let mut configuration = rtc::RtcConfiguration::default();
-            // Pinned native port_allocator.h: PORTALLOCATOR_ENABLE_IPV6.
-            configuration.options.port_allocator.flags |= 1 << 6;
-            configuration
-        } else {
-            rtc::PeerConfiguration::default().into()
-        };
-        // Prefer the full GCM tag used by Fabric WAN while preserving stock fallback.
-        peer_config.options.crypto_options = rtc::CryptoOptions::prefer_gcm();
-        let peer = session.create_peer_with_configuration(peer_config)?;
+        }
+        let peer = session.create_peer(rtc::PeerConfiguration {
+            enable_ipv6: loopback,
+            always_negotiate_data_channels: !loopback,
+            srtp: rtc::SrtpPreference::GcmFirst,
+            ..Default::default()
+        })?;
         // Fund a normal three-rung video start without imposing a bitrate
         // floor. Subsequent native congestion feedback remains authoritative.
         session.set_peer_bitrate(peer, None, Some(1_500_000), None)?;

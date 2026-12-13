@@ -26,19 +26,18 @@ use pulsebeam_rtc::{
 };
 use pulsebeam_rtc_simulation::{
     AudioDecoderFactory, AudioEncoderFactory, AudioEncoderOptions, ControlledSimulatedNetwork,
-    CryptoOptions, DataChannelConfiguration, DataChannelMessage, DataChannelMessageKind,
-    DataChannelSendResult, DataChannelState, DecodedImageCallbackProvider,
-    DecodedImageCallbackSink, EncodedAudioFrame, EncodedImage, EncodedImageFrameType,
-    EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer, EncodedVideoCodec,
-    EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime, NativeH264AccessUnit,
-    NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError, OpusInputFrame,
-    OutboundKind, OwnedVideoDecoderSettings, PeerConfiguration, PeerConnectionDependencies,
-    PeerStatsRecord, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples, RtcConfiguration,
-    RtpHeaderExtensionDirection, RtpTransceiverDirection, SdpAudioFormat, SdpVideoFormat, Session,
-    SessionChannelId, SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId,
-    SessionSourceId, SimulatedUdpSocket, SimulationWorld, VideoCodecFormat,
-    VideoDecoderFactoryHandle, apply_answer, explicit_offer, publish_opus, stock_av1_keyframe,
-    stock_h264_fixture_for_encoding,
+    DataChannelConfiguration, DataChannelMessage, DataChannelMessageKind, DataChannelSendResult,
+    DataChannelState, DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedAudioFrame,
+    EncodedImage, EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit,
+    EncodedVideoBuffer, EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials,
+    ManagedRuntime, NativeH264AccessUnit, NativeH264FixtureEncoding, NetworkAddress,
+    NetworkEndpoint, NetworkError, OpusInputFrame, OutboundKind, OwnedVideoDecoderSettings,
+    PeerConfiguration, PeerConnectionDependencies, PeerStatsRecord, RawVideoFrame,
+    RawVideoPlaneKind, RawVideoSamples, RtpHeaderExtensionDirection, RtpTransceiverDirection,
+    SdpAudioFormat, SdpVideoFormat, Session, SessionChannelId, SessionConfig, SessionEvent,
+    SessionPeerId, SessionReceiverId, SessionSourceId, SimulatedUdpSocket, SimulationWorld,
+    SrtpPreference, VideoCodecFormat, VideoDecoderFactoryHandle, apply_answer, explicit_offer,
+    publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
 };
 
 pub struct MediaFixture {
@@ -539,7 +538,7 @@ impl PeerFixture {
             .await_connected()
     }
 
-    pub fn connected_with_media_crypto(crypto: CryptoOptions) -> Self {
+    pub fn connected_with_media_crypto(crypto: SrtpPreference) -> Self {
         Self::build_with_trials(
             FixtureTransport::Udp,
             None,
@@ -856,7 +855,7 @@ impl<M> PeerFixture<M> {
         media: MediaKind,
         start: Instant,
         trials: Option<FieldTrials>,
-        crypto: Option<CryptoOptions>,
+        crypto: Option<SrtpPreference>,
         loopback: Option<LoopbackEndpoint>,
         accept: impl FnOnce(ConnectionConfig, SdpOffer, Instant) -> pulsebeam_rtc::AcceptedConnection,
         media_state: impl FnOnce(&[pulsebeam_rtc::SenderInfo]) -> M,
@@ -923,16 +922,15 @@ impl<M> PeerFixture<M> {
         if let Some(trials) = trials {
             dependencies = dependencies.field_trials(trials);
         }
-        let mut config: RtcConfiguration = PeerConfiguration {
+        let mut config = PeerConfiguration {
             always_negotiate_data_channels: datachannels.is_some(),
             ..PeerConfiguration::default()
-        }
-        .into();
+        };
         if let Some(crypto) = crypto {
-            config.options.crypto_options = crypto;
+            config.srtp = crypto;
         } else if video_dd || (rfc8888 && (loopback.is_some() || matches!(media, MediaKind::Video)))
         {
-            config.options.crypto_options = CryptoOptions::prefer_gcm();
+            config.srtp = SrtpPreference::GcmFirst;
         }
         let peer = session
             .create_peer_with_dependencies(config, dependencies)

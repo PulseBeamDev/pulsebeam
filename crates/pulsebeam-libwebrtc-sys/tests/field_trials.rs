@@ -1,10 +1,7 @@
 use native_test_support::{CallbackCount, Shared};
 use std::sync::atomic::Ordering;
 
-use pulsebeam_webrtc_sys::{
-    Environment, FieldTrials, FieldTrialsError, FieldTrialsView, KeyExchangeGroup,
-    KeyExchangeGroups,
-};
+use pulsebeam_webrtc_sys::{Environment, FieldTrials, FieldTrialsError, FieldTrialsView};
 
 #[test]
 fn native_parser_and_owned_edits_preserve_open_values() {
@@ -209,9 +206,6 @@ fn provider_panics_do_not_unwind_through_native_frames() {
         .field_trials(PanickingProvider)
         .build()
         .unwrap();
-    let mut groups = KeyExchangeGroups::new(Vec::new());
-    groups.update(&environment, &[]);
-    assert!(groups.enabled().contains(&KeyExchangeGroup::X25519));
     let view = environment.field_trials();
     assert_eq!(view.lookup("any"), "");
     assert!(!view.is_enabled("any"));

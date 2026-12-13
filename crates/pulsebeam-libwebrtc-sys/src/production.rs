@@ -25,10 +25,9 @@ use crate::{
     EncodedAudioFrame, EncodedAudioSink, EncodedAudioSource, EncodedReceivedVideoFrame,
     EncodedVideoAccessUnit, EncodedVideoInput, EncodedVideoSink, EncodedVideoSource, IceCandidate,
     OperationCompletion, OperationId, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
-    PeerDescriptions, PeerError, PeerErrorKind, PeerStatsSnapshot, RtcConfiguration,
-    RtpHeaderExtensionCapability, RtpReceiver, RtpSender, RtpSenderParameters, RtpTransceiver,
-    RtpTransceiverDirection, SessionDescription, VideoCodecFormat, VideoRateControl,
-    readiness::Readiness,
+    PeerDescriptions, PeerError, PeerErrorKind, PeerStatsSnapshot, RtpHeaderExtensionCapability,
+    RtpReceiver, RtpSender, RtpSenderParameters, RtpTransceiver, RtpTransceiverDirection,
+    SessionDescription, VideoCodecFormat, VideoRateControl, readiness::Readiness,
 };
 
 #[path = "production_cleanup.rs"]
@@ -324,9 +323,6 @@ impl OwnedVideoSink {
 pub enum SessionEvent {
     RenegotiationNeeded,
     IceConnectionReceivingChanged(bool),
-    InterestingUsage {
-        usage_pattern: i32,
-    },
     DataChannelMessage(crate::PeerDataChannelMessage),
     Stats(PeerStatsSnapshot),
     OperationComplete(OperationCompletion),
@@ -981,21 +977,13 @@ impl<R: SessionRuntime> Session<R> {
         &mut self,
         config: crate::PeerConfiguration,
     ) -> Result<SessionPeerId, PeerError> {
-        self.create_peer_with_configuration(config.into())
-    }
-
-    /// Actor-safe creation with complete owned native configuration values.
-    pub fn create_peer_with_configuration(
-        &mut self,
-        config: RtcConfiguration,
-    ) -> Result<SessionPeerId, PeerError> {
         self.create_peer_with_dependencies(config, crate::PeerConnectionDependencies::default())
     }
 
     /// Actor-safe creation with owned per-peer executable providers.
     pub fn create_peer_with_dependencies(
         &mut self,
-        config: RtcConfiguration,
+        config: crate::PeerConfiguration,
         mut dependencies: crate::PeerConnectionDependencies,
     ) -> Result<SessionPeerId, PeerError> {
         self.check_open()?;
@@ -1009,26 +997,6 @@ impl<R: SessionRuntime> Session<R> {
             .create_peer_connection_with_dependencies(config, dependencies)?;
         self.peers.insert(id, value);
         Ok(id)
-    }
-
-    /// Owned native snapshot. This can leave the actor, including across
-    /// migrations; it contains no peer-affine references.
-    pub fn peer_configuration(&self, peer: SessionPeerId) -> Result<RtcConfiguration, PeerError> {
-        self.check_open()?;
-        let peer = self.peer(peer)?;
-        if peer.inner.closed.get() {
-            return Err(error(PeerErrorKind::Closed, "peer is closed"));
-        }
-        Ok(peer.configuration())
-    }
-
-    pub fn set_peer_configuration(
-        &mut self,
-        peer: SessionPeerId,
-        config: RtcConfiguration,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.peer(peer)?.set_configuration(config)
     }
 
     fn peer(&self, peer: SessionPeerId) -> Result<&PeerConnection, PeerError> {
@@ -1262,9 +1230,6 @@ impl<R: SessionRuntime> Session<R> {
             PeerConnectionEvent::RenegotiationNeeded => SessionEvent::RenegotiationNeeded,
             PeerConnectionEvent::IceConnectionReceivingChanged(value) => {
                 SessionEvent::IceConnectionReceivingChanged(value)
-            }
-            PeerConnectionEvent::InterestingUsage { usage_pattern } => {
-                SessionEvent::InterestingUsage { usage_pattern }
             }
             PeerConnectionEvent::DataChannelMessage(value) => {
                 SessionEvent::DataChannelMessage(value)

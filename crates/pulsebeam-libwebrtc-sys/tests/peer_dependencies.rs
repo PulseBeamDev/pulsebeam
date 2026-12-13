@@ -63,7 +63,7 @@ fn peer_field_trials_override_native_environment_without_changing_factory_defaul
         PeerConnectionDependencies::default().field_trials(Trials { live: live.clone() });
     let mut session = std::thread::spawn(move || {
         session
-            .create_peer_with_dependencies(RtcConfiguration::default(), dependencies)
+            .create_peer_with_dependencies(PeerConfiguration::default(), dependencies)
             .unwrap();
         session.create_peer(PeerConfiguration::default()).unwrap();
         assert_eq!(

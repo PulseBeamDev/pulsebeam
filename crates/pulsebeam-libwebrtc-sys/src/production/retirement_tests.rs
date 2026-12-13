@@ -1,6 +1,6 @@
 //! Actual graph-role dispatch and reservation error/ordinary Drop regressions.
 use super::*;
-use crate::{ControlledWorld, FieldTrialsView, RtcConfiguration};
+use crate::{ControlledWorld, FieldTrialsView, PeerConfiguration};
 use native_test_support::poll_native_until;
 use std::{
     sync::{
@@ -147,11 +147,15 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
         let handoff_used = retirement.state.handoff_used.clone();
         // An ordinary binding error must not consume or detach the reserved
         // one-shot worker. It remains idle until normal owner destruction.
-        let invalid = RtcConfiguration {
-            ice_candidate_pool_size: -1,
-            ..RtcConfiguration::default()
+        let invalid = PeerConfiguration {
+            ice_servers: vec![crate::IceServer {
+                urls: vec!["not-an-ice-url".into()],
+                username: String::new(),
+                password: String::new(),
+            }],
+            ..PeerConfiguration::default()
         };
-        assert!(actor.create_peer_with_configuration(invalid).is_err());
+        assert!(actor.create_peer(invalid).is_err());
         if closed {
             actor.shutdown().unwrap();
         }
