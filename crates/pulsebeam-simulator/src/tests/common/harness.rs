@@ -530,6 +530,10 @@ pub enum Step {
         description: &'static str,
         duration: Duration,
     },
+    WaitForConvergence {
+        description: &'static str,
+        timeout: Duration,
+    },
     /// Wait in simulated time until every same-room video observer knows this publication.
     /// Does not reset the measurement window; fails if discovery exceeds the bounded budget.
     WaitForPublication {
@@ -1847,6 +1851,7 @@ fn step_name(step: &Step) -> &'static str {
     match step {
         Step::IntentHistory { .. } => "IntentHistory",
         Step::Run { .. } => "Run",
+        Step::WaitForConvergence { .. } => "WaitForConvergence",
         Step::WaitForPublication { .. } => "WaitForPublication",
         Step::WaitForVideo { .. } => "WaitForVideo",
         Step::WaitForVideoAtResolution { .. } => "WaitForVideoAtResolution",
@@ -2420,6 +2425,10 @@ async fn execute_plan(
                 }
             }
 
+            Step::WaitForConvergence {
+                description,
+                timeout,
+            } => wait_for_convergence(handles, description, *timeout).await?,
             Step::WaitForPublication {
                 description,
                 publisher,
@@ -5376,6 +5385,14 @@ fn current_audio_catalog(handle: &ParticipantHandle) -> anyhow::Result<BTreeMap<
 }
 
 async fn assert_convergence(handles: &PlanHandles, after: &str) -> anyhow::Result<()> {
+    wait_for_convergence(handles, after, Duration::from_secs(1)).await
+}
+
+async fn wait_for_convergence(
+    handles: &PlanHandles,
+    after: &str,
+    timeout: Duration,
+) -> anyhow::Result<()> {
     let check = || -> anyhow::Result<()> {
         let expected = expected_state(handles)?;
         for (name, handle) in handles.iter().filter(|(_, handle)| handle.present) {
@@ -5403,7 +5420,7 @@ async fn assert_convergence(handles: &PlanHandles, after: &str) -> anyhow::Resul
         Ok(())
     };
     let mut last = None;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(timeout, async {
         loop {
             match check() {
                 Ok(()) => break,
@@ -6435,6 +6452,7 @@ impl LocalNodeSim {
                         Some(*timeout + Duration::from_secs(2))
                     }
                     Step::BeginHeldReconnect { timeout, .. }
+                    | Step::WaitForConvergence { timeout, .. }
                     | Step::WaitForPublication { timeout, .. }
                     | Step::WaitForVideo { timeout, .. }
                     | Step::WaitForVideoAtResolution { timeout, .. }

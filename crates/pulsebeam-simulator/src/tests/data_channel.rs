@@ -597,9 +597,9 @@ fn lossy_topic_reconfiguration(publisher_first: bool) {
             });
         }
     }
-    plan.push(Step::Run {
+    plan.push(Step::WaitForConvergence {
         description: "Open the lossy paths after transport reconfiguration",
-        duration: Duration::from_secs(2),
+        timeout: Duration::from_secs(5),
     });
     for data in PREFIX {
         plan.push(Step::PublishData {
@@ -640,9 +640,9 @@ fn lossy_topic_reconfiguration(publisher_first: bool) {
             participant: "pub",
             topic: "state",
         },
-        Step::Run {
+        Step::WaitForConvergence {
             description: "Reinstall the intended receiver routes",
-            duration: Duration::from_secs(2),
+            timeout: Duration::from_secs(5),
         },
     ]);
     for data in &COMPLETE[2..] {
