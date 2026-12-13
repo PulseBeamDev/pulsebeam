@@ -675,7 +675,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
                 payload: bytes::Bytes::copy_from_slice(&packet.payload),
                 extensions: Vec::new(),
             };
-            participant.measure_incoming_dd_rtp(incoming, Mid::from("camera"), None);
+            participant.measure_incoming_rtp(incoming, Mid::from("camera"), None);
         }
         assert_eq!(
             participant.native_rtp.fabric_measurement_slot(ssrc),

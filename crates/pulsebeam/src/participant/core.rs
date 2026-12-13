@@ -1884,7 +1884,7 @@ impl Connection {
                 let Ok(rid) = rid.as_deref().map(crate::media::Rid::new).transpose() else {
                     return;
                 };
-                self.measure_incoming_dd_rtp(packet, mid, rid);
+                self.measure_incoming_rtp(packet, mid, rid);
             }
             Event::SenderReport(report) => self.handle_sender_report(now, report, events),
             Event::EncodingDiscovered(info) => {
@@ -2246,7 +2246,7 @@ impl Connection {
         });
     }
 
-    fn measure_incoming_dd_rtp(
+    fn measure_incoming_rtp(
         &mut self,
         rtp: pulsebeam_rtc::RtpPacket,
         mid: Mid,
@@ -2254,10 +2254,7 @@ impl Connection {
     ) {
         let ssrc = rtp.header.ssrc;
         let sequence = rtp.header.sequence;
-        if !self.media_ingress_authorized()
-            || self.authorization_expiry.is_none()
-            || !self.native_rtp.requires_dd_fabric(ssrc)
-        {
+        if !self.media_ingress_authorized() || self.authorization_expiry.is_none() {
             return;
         }
         if self
@@ -2271,6 +2268,7 @@ impl Connection {
             && binding.loss_measurement.admits(sequence)
             && let Some(track) = self.upstream.track_mut(route.upstream_slot)
             && track.monitor.measure_fabric(rid, &incoming)
+            && self.native_rtp.requires_dd_fabric(ssrc)
             && binding.geometry_refresh_due(incoming.arrival_ts)
         {
             self.enqueue_remote_keyframe(

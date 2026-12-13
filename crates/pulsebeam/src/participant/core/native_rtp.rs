@@ -551,7 +551,7 @@ impl Connection {
                 self.disconnect(DisconnectReason::SignalingOutput);
                 return;
             }
-            if active && source.fabric_dd_video {
+            if active && track.kind() != TrackKind::Data {
                 // The transport deliberately ignored RTP while undemanded.
                 if let Some(binding) = self.media_ingress.get_mut(&encoding.primary) {
                     binding.loss_measurement = FabricLossMeasurement::AwaitingPrimary;

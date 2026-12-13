@@ -145,16 +145,15 @@ fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
         .run(plan);
 
     let counter = pulsebeam::sim_metrics::routing_counter;
-    assert!(counter("fabric_rtp_enqueued") > 0);
-    // Run resets routing counters, so these describe only the final window.
-    if shards == 2 && !churn {
-        assert!(counter("fabric_rtp_opus_shard_enqueued") > 0);
-        assert!(counter("fabric_rtp_h264_shard_enqueued") > 0);
-        assert!(counter("fabric_rtp_shard_refresh") > 0);
+    // The last run contains a new authenticated subscription to both tracks.
+    let (expected, other) = if shards == 2 && !churn {
+        ("direct_match_split_owners", "direct_match_same_owner")
     } else {
-        assert!(counter("fabric_rtp_h264_local_enqueued") > 0);
-        assert_eq!(counter("fabric_rtp_shard_enqueued"), 0);
-    }
+        ("direct_match_same_owner", "direct_match_split_owners")
+    };
+    assert!(counter(expected) >= 2, "{expected}: {}", counter(expected));
+    assert_eq!(counter(other), 0);
+    assert_eq!(counter("fabric_rtp_enqueued"), 0);
     assert_eq!(counter("fabric_rtp_ingress_oversize"), 0);
     let submitted = pulsebeam::sim_metrics::fabric_udp_submission_peak();
     assert!(

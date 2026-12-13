@@ -966,7 +966,7 @@ impl Driver {
     )]
     fn forward(
         &mut self,
-        Ingress { source, packet }: Ingress,
+        Ingress { source, mut packet }: Ingress,
         now: Instant,
         released: Option<u64>,
     ) {
@@ -1001,16 +1001,24 @@ impl Driver {
                 return;
             }
             let frontier = next.map_or(publication.frontier, |(_, held)| held.frontier);
-            // Qualifying a descriptor across an unproved gap loses its template.
-            if publication.history.has_gap_before(packet.position)
-                && (packet.image.extensions().any(|ext| {
-                    ext.kind == pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor
-                }) || self.held.range((key, 0)..=(key, u64::MAX)).next().is_some())
-            {
+            // Advancing history makes earlier positions evidence-only. Give
+            // reordered primaries the same chance with or without descriptors.
+            if publication.history.has_gap_before(packet.position) {
+                let Some(deadline) = packet.arrival.checked_add(DD_REORDER_WAIT) else {
+                    return;
+                };
+                // A full window can still accept its missing head. Only
+                // displace a held packet if another slot is actually needed.
+                let displaced = if self.held.len() == REORDER_PACKETS {
+                    self.held
+                        .range((key, 0)..coordinate)
+                        .next()
+                        .map(|(&first, _)| first)
+                        .and_then(|first| self.held.remove(&first))
+                } else {
+                    None
+                };
                 if self.held.len() < REORDER_PACKETS {
-                    let Some(deadline) = packet.arrival.checked_add(DD_REORDER_WAIT) else {
-                        return;
-                    };
                     self.held.insert(
                         coordinate,
                         Held {
@@ -1019,10 +1027,17 @@ impl Driver {
                             deadline,
                         },
                     );
+                    let Some(first) = displaced else {
+                        return;
+                    };
+                    packet = first.ingress.packet;
+                    first.frontier
+                } else {
+                    frontier
                 }
-                return;
+            } else {
+                frontier
             }
-            frontier
         };
         publication.retain_live_matches();
         let Ok(dd) = publication

@@ -252,6 +252,32 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     publisher.publish(packet(65_538, Some(&[0xc0, 0, 14])));
     turn(&mut service);
     assert!(stable.try_receive().is_none());
+
+    // A whole stream has no metadata to signal reordering. One missing
+    // primary cannot consume the reorder budget and drop the rest of a burst.
+    let burst = u32::try_from(REORDER_PACKETS).unwrap();
+    let mut head = 65_540;
+    for fill_hole in [true, false] {
+        for position in head + 1..=head + burst {
+            publisher.publish(packet(position, None));
+        }
+        turn(&mut service);
+        turn(&mut service);
+        assert!(stable.try_receive().is_none());
+        let overflow = head + burst + 1;
+        publisher.publish(packet(if fill_hole { head } else { overflow }, None));
+        turn(&mut service);
+        turn(&mut service);
+        let first = if fill_hole { head } else { head + 1 };
+        for position in first..=first + burst {
+            assert_eq!(
+                stable.try_receive().unwrap().packet.position,
+                u64::from(position)
+            );
+        }
+        assert!(stable.try_receive().is_none());
+        head = first + burst + 1;
+    }
 }
 
 #[test]
