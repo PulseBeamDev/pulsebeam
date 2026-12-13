@@ -313,10 +313,12 @@ impl Connection {
             ?kind,
             "native RTP publication preparation"
         );
+        // Demand gates Fabric, not path receipts. Otherwise an idle publisher can
+        // fill its flight window and miss the next subscriber's refresh.
+        binding.set_active(enabled);
         let reference = work.reference;
         if let Some(source) = self.native_rtp.publications.get(&reference) {
             let active = enabled && source.demanded;
-            binding.set_active(active);
             let previous = source.binding.clone();
             let track = source.track.clone();
             if let Err(error) = self
@@ -539,20 +541,8 @@ impl Connection {
             return;
         }
         let active = source.enabled && demanded;
-        for encoding in &source.binding.description().encodings {
-            if encoding.active == active {
-                continue;
-            }
-            if self
-                .transport
-                .set_rtp_encoding_active(encoding.primary, active)
-                .is_err()
-            {
-                self.disconnect(DisconnectReason::SignalingOutput);
-                return;
-            }
-            if active && track.kind() != TrackKind::Data {
-                // The transport deliberately ignored RTP while undemanded.
+        if active && !source.demanded && track.kind() != TrackKind::Data {
+            for encoding in &source.binding.description().encodings {
                 if let Some(binding) = self.media_ingress.get_mut(&encoding.primary) {
                     binding.loss_measurement = FabricLossMeasurement::AwaitingPrimary;
                 }
@@ -566,7 +556,6 @@ impl Connection {
         }
         if let Some(source) = self.native_rtp.publications.get_mut(&reference) {
             source.demanded = demanded;
-            source.binding.set_active(active);
         }
         if active {
             self.native_rtp.active.insert(reference);

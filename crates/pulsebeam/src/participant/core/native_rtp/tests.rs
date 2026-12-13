@@ -412,13 +412,14 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             format: Some(opus())
         }))
     );
-    let (_, _, compiled) = crate::control::rtp::policy::publication(
+    let (_, _, mut compiled) = crate::control::rtp::policy::publication(
         &spec(true),
         crate::control::rtp::Admission::fixture(&capabilities()),
     )
     .unwrap();
+    compiled.set_active(true);
     assert_eq!(source.binding.description(), compiled.description());
-    assert!(!source.binding.description().encodings[0].active);
+    assert!(source.binding.description().encodings[0].active);
     receiver::check(&source.track);
     receiver::check_prebound(&source.track);
     assert_eq!(sink.publish_track_calls, vec![id]);
@@ -501,12 +502,13 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     assert_eq!(updated.rejection, rejected.rejection);
     assert_eq!(live.activity, Some(wire::MediaActivity::Idle as i32));
     assert!(
-        !participant.native_rtp.publications[&1]
+        participant.native_rtp.publications[&1]
             .binding
             .description()
             .encodings[0]
             .active
     );
+    assert!(!participant.native_rtp.admits_ingress(0, id, source_fanout));
 
     let expiry = participant.authorization_expiry;
     participant.authorization_expiry =
