@@ -1,6 +1,5 @@
 use super::*;
 use alloc::boxed::Box;
-use state::codec;
 
 use crate::tests::{
     RunReconciliation,
@@ -710,22 +709,20 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
 }
 
 #[test]
-fn payload_reservation_skips_both_bootstrap_control_identities() {
-    let (mut agent, _, _) = connected(crate::TopicRegistrations::default());
+fn payload_reservation_skips_the_bootstrap_control_identity() {
+    let (mut agent, control) = control::connected();
     let session = agent.active.legacy_fixture_mut();
-    let mut bootstrap_ids = IdGenerator::new();
-    let ordered = bootstrap_ids.channel();
-    let datagram = bootstrap_ids.channel();
-    session.signaling_channel = ordered;
-    session.web_resource_channel = Some(datagram);
-    session.next_stream = 2;
+    let mut ids = IdGenerator::new();
+    for _ in 1..control.channel.get() {
+        ids.channel();
+    }
     session.data_preparations.insert(
-        ordered,
+        control.channel,
         Ok(crate::PreparedDataChannel {
-            stream_id: 0,
+            stream_id: SCTP_RESOURCE_CHANNEL,
             negotiated: true,
-            ordered: true,
-            reliability: DataChannelReliability::Reliable,
+            ordered: false,
+            reliability: DataChannelReliability::MaxRetransmits(0),
             association_max_channels: Some(3),
         }),
     );
@@ -744,7 +741,7 @@ fn payload_reservation_skips_both_bootstrap_control_identities() {
             }),
             None,
             state::DataV1Delivery::Unreliable,
-            &mut IdGenerator::new(),
+            &mut ids,
             &mut effects,
         )
         .is_none()
@@ -757,337 +754,9 @@ fn payload_reservation_skips_both_bootstrap_control_identities() {
     else {
         panic!("payload reservation must request a carrier instance");
     };
-    assert_ne!(channel, ordered);
-    assert_ne!(channel, datagram);
+    assert_eq!(channel.get(), control.channel.get() + 1);
     assert_eq!(specification.negotiated_id, Some(2));
     assert_eq!(session.payload_resources[&resource], channel);
-}
-
-#[test]
-fn active_control_declares_only_prepared_payloads_and_retries_the_exact_serialized_frame() {
-    let publisher = crate::TopicPublisher {
-        topic: "Literal_name".into(),
-        mode: crate::DataDelivery::Reliable,
-    };
-    let (mut agent, generation, control) = connected(crate::TopicRegistrations {
-        publishers: vec![publisher.clone()],
-        subscribers: Vec::new(),
-    });
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
-            generation,
-            channel: control,
-            preparation: Ok(crate::PreparedDataChannel {
-                stream_id: 0,
-                negotiated: true,
-                ordered: true,
-                reliability: DataChannelReliability::Reliable,
-                association_max_channels: Some(2),
-            }),
-        }))
-        .unwrap();
-    let Some(Effect::Rtc(RtcEffect::CreateDataChannel {
-        generation: actual,
-        channel,
-        specification,
-    })) = agent.next_effect_after_turn()
-    else {
-        panic!("payload allocation")
-    };
-    assert_eq!(actual, generation);
-    assert_eq!(specification.negotiated_id, Some(1));
-    assert!(!specification.ordered);
-    assert!(agent.next_effect_after_turn().is_none());
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
-            generation,
-            channel,
-            preparation: Ok(crate::PreparedDataChannel {
-                stream_id: 1,
-                negotiated: true,
-                ordered: true,
-                reliability: DataChannelReliability::Reliable,
-                association_max_channels: Some(2),
-            }),
-        }))
-        .unwrap();
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "requested properties cannot override incompatible host facts"
-    );
-    assert!(
-        agent.snapshot().topics.publishers[0]
-            .publication_id
-            .is_none()
-    );
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
-            generation,
-            channel,
-            reset_complete: true,
-        }))
-        .unwrap();
-    let Some(Effect::Rtc(RtcEffect::CreateDataChannel {
-        generation: actual,
-        channel: replacement,
-        specification,
-    })) = agent.next_effect_after_turn()
-    else {
-        panic!("fresh payload after actual closure")
-    };
-    assert_eq!(actual, generation);
-    assert_ne!(replacement, channel);
-    assert_eq!(specification.negotiated_id, Some(1));
-    assert!(!specification.ordered);
-    assert_eq!(
-        specification.reliability,
-        DataChannelReliability::MaxRetransmits(0)
-    );
-    assert_eq!(agent.snapshot().generation, Some(generation));
-    assert_eq!(
-        agent.snapshot().connection,
-        crate::ConnectionState::Connected
-    );
-    let before = agent.snapshot().clone();
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
-            generation,
-            channel,
-            preparation: Ok(crate::PreparedDataChannel {
-                stream_id: 1,
-                negotiated: true,
-                ordered: false,
-                reliability: DataChannelReliability::MaxRetransmits(0),
-                association_max_channels: Some(2),
-            }),
-        }))
-        .unwrap();
-    assert_eq!(agent.snapshot(), &before);
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "late valid-looking facts cannot revive the closed physical identity"
-    );
-    let channel = replacement;
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
-            generation,
-            channel,
-            preparation: Ok(crate::PreparedDataChannel {
-                stream_id: 1,
-                negotiated: true,
-                ordered: false,
-                reliability: DataChannelReliability::MaxRetransmits(0),
-                association_max_channels: Some(2),
-            }),
-        }))
-        .unwrap();
-    let Some(Effect::DataChannel(DataChannelEffect::Send {
-        operation,
-        payload,
-        channel: sent_channel,
-        ..
-    })) = agent.next_effect_after_turn()
-    else {
-        panic!("StateBatch")
-    };
-    assert_eq!(sent_channel, control);
-    let batch = codec::decode_client(&payload).unwrap();
-    let record = &batch.records[0];
-    let reference = &record.owned;
-    let Some(desired) = &record.desired else {
-        panic!("desired")
-    };
-    let Some(state::desired_state::Value::Present(spec)) = &desired.value else {
-        panic!("present")
-    };
-    let Some(state::resource_spec::Declaration::Publication(declaration)) = &spec.declaration
-    else {
-        panic!("publication")
-    };
-    assert_eq!(declaration.track_id, publisher.topic);
-    let Some(state::publication_spec::Kind::Data(data)) = &declaration.kind else {
-        panic!("DATA publication")
-    };
-    assert!(matches!(
-        data.binding
-            .as_ref()
-            .and_then(|binding| binding.transport.as_ref()),
-        Some(state::track_binding::Transport::SctpDataV1(_))
-    ));
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
-            generation,
-            channel: control,
-            operation,
-            message: "not admitted".into(),
-        }))
-        .unwrap();
-    let Some(Effect::Timer(TimerEffect::Schedule { timer, .. })) = agent.next_effect_after_turn()
-    else {
-        panic!("retry timer")
-    };
-    let mut successor = agent.desired.clone();
-    successor.revision += 1;
-    successor.topics.publishers.clear();
-    agent
-        .command(AgentCommand::ReplaceDesired(successor))
-        .unwrap();
-    assert!(agent.next_effect_after_turn().is_none());
-    agent
-        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-        .unwrap();
-    let Some(Effect::DataChannel(DataChannelEffect::Send {
-        operation: retry,
-        payload: retried,
-        ..
-    })) = agent.next_effect_after_turn()
-    else {
-        panic!("retry")
-    };
-    assert_ne!(operation, retry);
-    assert_eq!(payload, retried);
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Sent {
-            generation,
-            channel: control,
-            operation: retry,
-        }))
-        .unwrap();
-    let Some(Effect::DataChannel(DataChannelEffect::Send {
-        payload: retirement,
-        ..
-    })) = agent.next_effect_after_turn()
-    else {
-        panic!("serialized retirement")
-    };
-    let retired = codec::decode_client(&retirement).unwrap();
-    assert_eq!(retired.records[0].owned, *reference);
-    assert!(
-        matches!(&retired.records[0].desired, Some(value) if matches!(value.value, Some(state::desired_state::Value::Absent(true))))
-    );
-    observe(
-        &mut agent,
-        generation,
-        control,
-        vec![confirmed(
-            state::resource_key::Key::Owned(*reference),
-            desired.revision,
-            state::confirmed_state::Value::Owned(Box::new(state::LiveResource {
-                data_v1_source: Some(3),
-                spec: Some(spec.as_ref().clone()),
-                participant: Some(state::Participant {
-                    participant_id: "p1".into(),
-
-                    room_id: "room".into(),
-                }),
-                track: Some(state::Track {
-                    publication_id: "server-canonical-source".into(),
-                    participant_id: "p1".into(),
-                    room_id: "room".into(),
-                    track_id: publisher.topic.clone(),
-                    kind: Some(state::track::Kind::Data(state::DataTrack {
-                        byte_record: false,
-                        capture_clock: None,
-                        delivery: state::DataDelivery::Ordered as i32,
-                        record_dd: false,
-                    })),
-                }),
-                execution: state::ExecutionStatus::Installed as i32,
-                execution_failure: None,
-                activity: None,
-            })),
-        )],
-    );
-    assert!(agent.desired.topics.publishers.is_empty());
-    assert!(agent.next_data_effect().is_none());
-    assert!(agent.snapshot.terminal_failure.is_none());
-    assert!(agent.next_effect_after_turn().is_none());
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
-            generation,
-            channel,
-            reset_complete: true,
-        }))
-        .unwrap();
-    let mut successor = agent.desired.clone();
-    successor.revision += 1;
-    successor.topics.publishers = vec![publisher];
-    agent
-        .command(AgentCommand::ReplaceDesired(successor))
-        .unwrap();
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "reset completion cannot release a stream retained by the server"
-    );
-    let Some(absent) = &retired.records[0].desired else {
-        panic!("retirement desired state")
-    };
-    observe(
-        &mut agent,
-        generation,
-        control,
-        vec![confirmed(
-            state::resource_key::Key::Owned(*reference),
-            absent.revision,
-            state::confirmed_state::Value::Absent(state::AbsentState {
-                reason: state::AbsenceReason::Removed as i32,
-            }),
-        )],
-    );
-    let Some(Effect::Rtc(RtcEffect::CreateDataChannel {
-        generation: actual,
-        channel: fresh,
-        specification,
-    })) = agent.next_effect_after_turn()
-    else {
-        panic!("reuse after both reset and authoritative cutoff")
-    };
-    assert_eq!(actual, generation);
-    assert_ne!(fresh, channel);
-    assert_eq!(specification.negotiated_id, Some(1));
-    let before = agent.snapshot().clone();
-    for event in [
-        DataChannelEvent::Opened {
-            generation,
-            channel,
-        },
-        DataChannelEvent::Message {
-            generation,
-            channel,
-            binary: true,
-            payload: vec![0xff],
-        },
-        DataChannelEvent::Sent {
-            operation,
-            generation,
-            channel,
-        },
-        DataChannelEvent::Closed {
-            generation,
-            channel,
-            reset_complete: true,
-        },
-    ] {
-        agent.handle(HostEvent::DataChannel(event)).unwrap();
-        assert_eq!(agent.snapshot(), &before);
-        assert!(agent.next_effect_after_turn().is_none());
-    }
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
-            generation,
-            channel: fresh,
-            reset_complete: false,
-        }))
-        .unwrap();
-    assert!(
-        agent.next_effect_after_turn().is_none(),
-        "generic closure without a reset barrier quarantines the only payload SID"
-    );
-    assert_eq!(agent.snapshot().generation, Some(generation));
-    assert_eq!(
-        agent.snapshot().connection,
-        crate::ConnectionState::Connected
-    );
 }
 
 fn begin_renewal(token: &str) -> (Agent, Control, OperationId, HttpRequest) {

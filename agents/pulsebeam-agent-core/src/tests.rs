@@ -3894,6 +3894,125 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
 }
 
 #[test]
+fn one_payload_stream_requires_compatible_preparation_reset_and_authoritative_cutoff() {
+    use pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL;
+    let registration = publisher("Literal_name", DataDelivery::Reliable);
+    let (mut agent, control) = control::joining(TopicRegistrations {
+        publishers: vec![registration.clone()],
+        ..Default::default()
+    });
+    control.activate(&mut agent);
+    let generation = control.generation;
+    let stream = SCTP_RESOURCE_CHANNEL + 1;
+    let prepare = |agent: &mut Agent, channel, stream_id, ordered| {
+        agent
+            .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
+                generation,
+                channel,
+                preparation: Ok(PreparedDataChannel {
+                    stream_id,
+                    negotiated: true,
+                    ordered,
+                    reliability: if ordered {
+                        DataChannelReliability::Reliable
+                    } else {
+                        DataChannelReliability::MaxRetransmits(0)
+                    },
+                    association_max_channels: Some(u32::from(stream) + 1),
+                }),
+            }))
+            .unwrap();
+    };
+    let allocate = |agent: &mut Agent| {
+        let Effect::Rtc(RtcEffect::CreateDataChannel {
+            channel,
+            specification,
+            generation: actual,
+        }) = next_without_data_timer(agent)
+        else {
+            panic!("payload channel")
+        };
+        assert_eq!(actual, generation);
+        assert_ne!(channel, control.channel);
+        assert_eq!(specification.negotiated_id, Some(stream));
+        assert!(!specification.ordered);
+        assert_eq!(
+            specification.reliability,
+            DataChannelReliability::MaxRetransmits(0)
+        );
+        channel
+    };
+    let close = |agent: &mut Agent, channel, reset_complete| {
+        agent
+            .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
+                generation,
+                channel,
+                reset_complete,
+            }))
+            .unwrap();
+    };
+    prepare(&mut agent, control.channel, SCTP_RESOURCE_CHANNEL, false);
+    let incompatible = allocate(&mut agent);
+    prepare(&mut agent, incompatible, stream, true);
+    assert_only_data_timers(&mut agent);
+    assert!(
+        agent.snapshot().topics.publishers[0]
+            .publication_id
+            .is_none()
+    );
+    close(&mut agent, incompatible, true);
+    let channel = allocate(&mut agent);
+    assert_ne!(channel, incompatible);
+    let before = agent.snapshot().clone();
+    prepare(&mut agent, incompatible, stream, false);
+    assert_eq!(agent.snapshot(), &before);
+    assert_only_data_timers(&mut agent);
+    prepare(&mut agent, channel, stream, false);
+    let request = control.installation(&mut agent, (channel, stream));
+    agent
+        .command(AgentCommand::ReplaceDesired(DesiredState {
+            revision: 2,
+            connected: true,
+            ..Default::default()
+        }))
+        .unwrap();
+    let retirement = control.retirement(&mut agent);
+    assert_eq!(
+        retirement.intent.as_ref().unwrap().resource,
+        request.intent.as_ref().unwrap().resource
+    );
+    control.install_publication(&mut agent, &request, "late");
+    close(&mut agent, channel, true);
+    agent
+        .command(AgentCommand::ReplaceDesired(DesiredState {
+            revision: 3,
+            connected: true,
+            topics: TopicRegistrations {
+                publishers: vec![registration],
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_only_data_timers(&mut agent);
+    control.retire(&mut agent, &retirement);
+    let fresh = allocate(&mut agent);
+    assert_ne!(fresh, channel);
+    let before = agent.snapshot().clone();
+    agent
+        .handle(HostEvent::DataChannel(DataChannelEvent::Opened {
+            generation,
+            channel,
+        }))
+        .unwrap();
+    close(&mut agent, channel, true);
+    assert_eq!(agent.snapshot(), &before);
+    close(&mut agent, fresh, false);
+    assert_only_data_timers(&mut agent);
+    assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
+}
+
+#[test]
 fn pending_control_fences_completion_before_a_replacement_lifetime() {
     let registrations = TopicRegistrations {
         publishers: vec![publisher("state", DataDelivery::Latest)],
@@ -4027,6 +4146,7 @@ fn failed_control_send_retries_independently_of_other_publications() {
     let (operation, Request::Resource(first)) = control.pending(&mut agent) else {
         panic!("publication")
     };
+    let before = agent.snapshot().clone();
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
             operation,
@@ -4035,6 +4155,11 @@ fn failed_control_send_retries_independently_of_other_publications() {
             message: "full".into(),
         }))
         .unwrap();
+    assert_eq!(
+        agent.snapshot(),
+        &before,
+        "a local datagram refusal is not a connection failure"
+    );
     let (timer, after) = next_data_wake(&mut agent);
     assert_eq!(after, crate::resource_control::FAST_RETRY[0]);
     agent
