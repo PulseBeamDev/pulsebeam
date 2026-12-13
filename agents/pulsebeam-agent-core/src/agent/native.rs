@@ -474,7 +474,14 @@ pub(super) fn receiver_preparation_error<'a>(
     let want = session.media_wanted.get(slot)?;
     let blocked = matching_block(session, slot, want)?;
     let (current, logical) = session.state.logical_source_offer(resource)?;
-    if want.resource != *resource || want.offer != Some(current) {
+    // A Web lookup and its physical receiver have separate resource keys.
+    let matches = if session.web_resource_channel.is_some() {
+        matches!(&want.resource, Resource::Reception(receiver) if receiver == slot)
+            && want.source.as_ref() == Some(&logical.source.as_ref()?.publication_id)
+    } else {
+        want.resource == *resource && want.offer == Some(current)
+    };
+    if !matches {
         return None;
     }
     let spec = logical.spec.as_ref()?;
@@ -2621,12 +2628,15 @@ impl Agent {
                     "RTP allocation {operation:?} for {slot:?} facts rejected: {error:?}"
                 );
             }
+            // Cold local SDP can select a codec absent from the applied
+            // envelope in this direction. Do not credit an unusable lease.
             let complete = value.is_some_and(|value| {
-                binding_matches_format(
-                    &value.binding,
-                    want.allocation.format.as_ref(),
-                    want.allocation.video_codec,
-                )
+                active.state.accepts_media(slot.direction(), &value.binding)
+                    && binding_matches_format(
+                        &value.binding,
+                        want.allocation.format.as_ref(),
+                        want.allocation.video_codec,
+                    )
             });
             let accepted = crate::session_effect::credit_preparation(
                 active.media_wanted.get(&slot) == Some(&want),

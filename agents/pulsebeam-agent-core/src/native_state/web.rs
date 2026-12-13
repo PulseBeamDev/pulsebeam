@@ -215,6 +215,22 @@ impl NativeState {
         Ok(())
     }
 
+    pub(crate) fn accepts_media(
+        &self,
+        direction: crate::MediaDirection,
+        binding: &wire::TrackBinding,
+    ) -> bool {
+        let Some(web) = &self.web else { return true };
+        let Some(wire::track_binding::Transport::Rtp(parameters)) = &binding.transport else {
+            return false;
+        };
+        let direction = match direction {
+            crate::MediaDirection::SendOnly => Direction::ClientToEdge,
+            crate::MediaDirection::ReceiveOnly => Direction::EdgeToClient,
+        };
+        web.bootstrap.select_media(direction, parameters).is_ok()
+    }
+
     pub(crate) fn web_byte_receivers(&self) -> bool {
         self.web.as_ref().is_some_and(|web| {
             web.bootstrap
