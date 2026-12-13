@@ -257,9 +257,6 @@ impl RawVideoFrame {
             _local: PhantomData,
         }
     }
-    pub(crate) fn into_native(self) -> cxx::UniquePtr<ffi::NativeRawVideoFrame> {
-        self.native
-    }
     pub(crate) fn acquired(
         native: cxx::UniquePtr<ffi::NativeRawVideoFrame>,
         source: VideoSourceView,

@@ -27,17 +27,15 @@ use pulsebeam_rtc::{
 use pulsebeam_rtc_simulation::{
     AudioDecoderFactory, AudioEncoderFactory, ControlledSimulatedNetwork, DataChannelConfiguration,
     DataChannelMessage, DataChannelMessageKind, DataChannelSendResult, DataChannelState,
-    DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedAudioFrame, EncodedImage,
-    EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer,
-    EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime,
-    NativeH264AccessUnit, NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError,
-    OpusInputFrame, OutboundKind, OwnedVideoDecoderSettings, PeerConfiguration,
-    PeerConnectionDependencies, PeerStatsRecord, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
-    RtpHeaderExtensionDirection, RtpTransceiverDirection, SdpAudioFormat, SdpVideoFormat, Session,
-    SessionChannelId, SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId,
-    SessionSourceId, SimulatedUdpSocket, SimulationWorld, SrtpPreference, VideoCodecFormat,
-    VideoDecoderFactoryHandle, apply_answer, explicit_offer, publish_opus, stock_av1_keyframe,
-    stock_h264_fixture_for_encoding,
+    EncodedAudioFrame, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoCodec,
+    EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime, NativeH264AccessUnit,
+    NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError, OpusInputFrame,
+    OutboundKind, PeerConfiguration, PeerConnectionDependencies, PeerStatsRecord,
+    RawVideoPlaneKind, RawVideoSamples, RtpHeaderExtensionDirection, RtpTransceiverDirection,
+    SdpAudioFormat, SdpVideoFormat, Session, SessionChannelId, SessionConfig, SessionEvent,
+    SessionPeerId, SessionReceiverId, SessionSourceId, SimulatedUdpSocket, SimulationWorld,
+    SrtpPreference, VideoCodecFormat, VideoDecoderFactoryHandle, apply_answer, explicit_offer,
+    publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
 };
 
 pub struct MediaFixture {
@@ -3001,53 +2999,14 @@ pub fn answer_fid(answer: &str, mid: &str) -> [u32; 2] {
 }
 
 pub fn assert_decoded_stock_keyframe(frame: &EncodedReceivedVideoFrame) {
-    assert_decoded_keyframe(frame, "H264", 4); // Native kVideoCodecH264.
+    assert_decoded_keyframe(frame, "H264");
 }
 
 pub fn assert_decoded_stock_av1_keyframe(frame: &EncodedReceivedVideoFrame) {
-    assert_decoded_keyframe(frame, "AV1", 3); // Native kVideoCodecAV1.
+    assert_decoded_keyframe(frame, "AV1");
 }
 
-fn assert_decoded_keyframe(frame: &EncodedReceivedVideoFrame, name: &str, codec_type: i32) {
-    struct Picture {
-        size: [i32; 2],
-        timestamp: u32,
-        nonconstant_luma: bool,
-    }
-
-    struct DecoderOutput(std::sync::mpsc::Sender<Picture>);
-
-    impl DecoderOutput {
-        fn capture(&self, frame: &mut RawVideoFrame) {
-            let luma = frame
-                .buffer()
-                .plane(RawVideoPlaneKind::Y)
-                .expect("decoded luma plane");
-            self.0
-                .send(Picture {
-                    size: [frame.width(), frame.height()],
-                    timestamp: frame.metadata().rtp_timestamp,
-                    nonconstant_luma: matches!(&luma.samples, RawVideoSamples::U8(samples)
-                    if samples.windows(2).any(|pair| pair[0] != pair[1])),
-                })
-                .expect("capture decoded picture");
-        }
-    }
-
-    impl DecodedImageCallbackProvider for DecoderOutput {
-        fn decoded(&self, frame: &mut RawVideoFrame) -> i32 {
-            self.capture(frame);
-            0
-        }
-        fn decoded_with_time(&self, frame: &mut RawVideoFrame, _: i64) -> i32 {
-            self.capture(frame);
-            0
-        }
-        fn decoded_with_metadata(&self, frame: &mut RawVideoFrame, _: Option<i32>, _: Option<u8>) {
-            self.capture(frame);
-        }
-    }
-
+fn assert_decoded_keyframe(frame: &EncodedReceivedVideoFrame, name: &str) {
     assert!(
         frame.key_frame
             && frame
@@ -3056,44 +3015,21 @@ fn assert_decoded_keyframe(frame: &EncodedReceivedVideoFrame, name: &str, codec_
     );
     let environment = Environment::builder().build().expect("decoder environment");
     let factory = VideoDecoderFactoryHandle::builtin().expect("stock decoder factory");
-    let (output, pictures) = std::sync::mpsc::channel();
-    let callback = DecodedImageCallbackSink::new(DecoderOutput(output));
     let mut decoder = factory
         .create_decoder(&environment, &SdpVideoFormat::new(name))
         .expect("create fresh stock decoder");
-    let mut settings = OwnedVideoDecoderSettings::default();
-    let mut fields = settings.fields();
-    fields.codec_type = codec_type;
-    fields.number_of_cores = 1;
-    fields.max_render_width = 1280;
-    fields.max_render_height = 720;
-    settings.set_fields(fields).expect("stock decoder settings");
-    assert!(decoder.configure(&settings));
-    assert_eq!(decoder.register_callback(Some(&callback)), 0);
-
-    let mut image = EncodedImage::default();
-    image.set_buffer(&EncodedVideoBuffer::from_bytes(&frame.data));
-    let mut metadata = image.metadata();
-    metadata.width = 1280;
-    metadata.height = 720;
-    metadata.rtp_timestamp = frame.rtp_timestamp;
-    metadata.frame_type = EncodedImageFrameType::Key;
-    image
-        .set_metadata(&metadata)
-        .expect("reassembled keyframe metadata");
-    let status = decoder
-        .decode(&image, 0)
-        .expect("decode reassembled keyframe");
-    assert!(
-        status >= 0,
-        "stock decoder rejected the reassembled keyframe: {status}"
-    );
-    let picture = pictures
-        .try_recv()
-        .expect("fresh decoder must output a picture");
-    assert_eq!(picture.size, [1280, 720]);
-    assert_eq!(picture.timestamp, frame.rtp_timestamp);
-    assert!(picture.nonconstant_luma);
+    let (picture, status) = decoder
+        .decode(&frame.data, frame.rtp_timestamp, true)
+        .expect("fresh stock decoder must output a picture");
+    assert!(status >= 0);
+    assert_eq!([picture.width(), picture.height()], [1280, 720]);
+    assert_eq!(picture.metadata().rtp_timestamp, frame.rtp_timestamp);
+    let luma = picture
+        .buffer()
+        .plane(RawVideoPlaneKind::Y)
+        .expect("decoded luma plane");
+    assert!(matches!(&luma.samples, RawVideoSamples::U8(samples)
+                     if samples.windows(2).any(|pair| pair[0] != pair[1])));
     assert_eq!(decoder.release(), 0);
 }
 

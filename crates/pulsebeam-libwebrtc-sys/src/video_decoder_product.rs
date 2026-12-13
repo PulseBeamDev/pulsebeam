@@ -4,7 +4,7 @@ use std::{fmt, marker::PhantomData, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoDecoderCreationError {
-    /// The actual selected SDK Create returned null. No fallback was selected.
+    /// Stock decoder creation, configuration or callback registration failed.
     NativeNotCreated,
     /// Unsupported-format logging would fatally name unknown scalability metadata.
     UnsafeNativeFormatFormatting,
@@ -67,41 +67,27 @@ impl VideoDecoderFactoryHandle {
     }
 }
 impl OwnedVideoDecoder {
-    /// Complete exact SDK configuration and its actual boolean result.
-    pub fn configure(&mut self, settings: &crate::OwnedVideoDecoderSettings) -> bool {
-        ffi::video_decoder_product_configure(self.native.pin_mut(), settings.native())
-    }
-    /// Actual native registration result, including explicit null. The product
-    /// retains the installed callback independently of this caller handle.
-    pub fn register_callback(&mut self, callback: Option<&crate::DecodedImageCallbackSink>) -> i32 {
-        let pointer = callback.map_or(std::ptr::null(), |value| value.native() as *const _);
-        // SAFETY: the optional pointer is borrowed for this synchronous call;
-        // native registration retains its own owning copy before returning.
-        unsafe { ffi::video_decoder_product_register_callback(self.native.pin_mut(), pointer) }
-    }
-    /// Complete owning EncodedImage and exact native integer result. Native
-    /// parse failures remain native statuses; unsafe storage is a bridge error.
+    /// One complete access unit for a synchronous stock software decoder.
     pub fn decode(
         &mut self,
-        frame: &crate::EncodedImage,
-        render_time_ms: i64,
-    ) -> Result<i32, crate::CodecError> {
-        let mut valid = false;
-        let status = ffi::video_decoder_product_decode(
+        data: &[u8],
+        timestamp: u32,
+        keyframe: bool,
+    ) -> Result<(crate::RawVideoFrame, i32), crate::CodecError> {
+        let mut status = 0;
+        let frame = ffi::video_decoder_product_decode(
             self.native.pin_mut(),
-            frame.native(),
-            render_time_ms,
-            &mut valid,
+            data,
+            timestamp,
+            keyframe,
+            &mut status,
         );
-        if valid {
-            Ok(status)
-        } else {
-            Err(crate::CodecError::InvalidFrame)
+        if frame.is_null() || status < 0 {
+            return Err(crate::CodecError::InvalidFrame);
         }
+        Ok((crate::RawVideoFrame::from_decoded_native(frame), status))
     }
-    /// Actual SDK Release status. Calls are forwarded, not cached or normalized;
-    /// final destruction retains normal selected SDK destructor behavior.
-    pub fn release(&mut self) -> i32 {
+    pub fn release(mut self) -> i32 {
         ffi::video_decoder_product_release(self.native.pin_mut())
     }
 }

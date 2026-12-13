@@ -27,14 +27,7 @@ pub fn replay_bwe(environment: &Environment, steps: &[ReplayStep]) -> Option<Vec
     let budgets = ffi::replay_bwe(environment.native(), clock.native(), steps);
     (budgets.len() == steps.len()).then_some(budgets)
 }
-mod data_rate;
-pub use data_rate::DataRate;
-mod video_bitrate;
-pub use video_bitrate::{
-    VideoBitrateAllocation, VideoCodecConfiguration, VideoCodecLayer, VideoCodecMode,
-    VideoCodecSpecificConfiguration, VideoCodecType, VideoEncoderComplexity,
-    VideoInterLayerPrediction,
-};
+pub use source_encoded_video::VideoCodecType;
 mod rtp_header_values;
 pub use rtp_header_values::{
     ColorSpace, HdrChromaticity, HdrMasteringMetadata, HdrMetadata, VideoPlayoutDelay,
@@ -65,24 +58,10 @@ mod video_encoder_product;
 pub use video_encoder_product::{OwnedVideoEncoder, VideoEncoderCreationError};
 mod video_codec_callbacks;
 mod video_decoder_product;
-pub use video_codec_callbacks::{
-    DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedPicture,
-    VideoCodecCallbackFailureObserver,
-};
-pub(crate) use video_codec_callbacks::{
-    RustDecodedImageSink, RustEncodedImageSink, decoded_sink_provider_invoke,
-    encoded_sink_provider_frame,
-};
+pub use ffi::StockVideoEncoding;
+pub use video_codec_callbacks::EncodedPicture;
+use video_codec_callbacks::{RustEncodedImageSink, encoded_sink_provider_frame};
 pub use video_decoder_product::{OwnedVideoDecoder, VideoDecoderCreationError};
-mod video_encoder_values;
-pub use video_encoder_values::{
-    OwnedVideoBitrateAllocation, OwnedVideoCodec, OwnedVideoRateControl, VideoEncoderSettingsValue,
-    VideoRateControlFields,
-};
-mod video_decoder_values;
-pub use video_decoder_values::{
-    OwnedVideoDecoderSettings, VideoDecoderSettingsFields, VideoDecoderSettingsValueError,
-};
 mod video_codec_values;
 use production::{RustAudioPacketObserver, audio_packet_observed};
 pub use video_codec_values::{
@@ -139,18 +118,12 @@ pub(crate) use clock::{
 mod peer;
 mod peer_dependencies;
 pub use peer_dependencies::PeerConnectionDependencies;
-mod encoded_image;
 mod production;
 mod raw_video_frame;
 mod readiness;
 mod source_encoded_video;
 mod video;
 mod video_sink_wants;
-pub use encoded_image::{
-    CorruptionDetectionFilterSettings, EncodedImage, EncodedImageError, EncodedImageFrameType,
-    EncodedImageMetadata, EncodedImagePsnr, EncodedImageRotation, EncodedImageTiming,
-    EncodedVideoBuffer, WritableEncodedVideoBuffer,
-};
 pub use raw_video_frame::{
     RawVideoBuffer, RawVideoBufferInfo, RawVideoBufferType, RawVideoError, RawVideoFrame,
     RawVideoFrameMetadata, RawVideoPlane, RawVideoPlaneKind, RawVideoSamples,
@@ -176,8 +149,6 @@ use encoded_video_observer::{
 pub use event_log::{
     EventLogEnvironment, RtcEvent, RtcEventKind, RtcEventLogFactory, RtcEventLogger,
 };
-#[cfg(test)]
-mod provider_callback_admission_tests;
 mod provider_panic;
 pub(crate) use event_log::{
     RustRtcEventLog, RustRtcEventLogFactory, rust_event_log_create, rust_event_log_log,
@@ -203,9 +174,8 @@ pub use audio_processing::{AudioProcessingConfig, GainControl, NoiseSuppression}
 pub use codec::{
     AudioDecoderFactory, AudioEncoderFactory, CodecError, CodecParameter, CodecSupport,
     DecoderStatistics, EncodedVideoCodec, EncodedVideoMetadata, Nv12Planes, VideoCodecFormat,
-    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoFrameBuffer,
-    VideoFrameType, VideoPlane, VideoRateControl, VideoResolution, VideoRotation,
-    VideoScalabilityMode,
+    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoFrameBuffer, VideoPlane,
+    VideoRateControl, VideoResolution, VideoRotation, VideoScalabilityMode,
 };
 pub use configuration::{FactoryOptions, NetworkAdapterMask, SslProtocolVersion};
 pub use data_channel::{

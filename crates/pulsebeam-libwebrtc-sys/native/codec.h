@@ -81,7 +81,6 @@ class NativeEncodedImageCallback;
 
 class NativeRawVideoFrame;
 
-class NativeVideoDecoderSettings;
 class NativeSdpVideoFormat;
 class NativeVideoDecoderProduct final {
 public:
@@ -106,28 +105,23 @@ private:
 class NativeVideoEncoderFactory;
 class NativeVideoDecoderFactory;
 struct RustEncodedImageSink;
+struct StockVideoEncoding;
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory &, const NativeEnvironment &,
-    rust::Box<Environment>, const NativeSdpVideoFormat &, rust::Box<RustEncodedImageSink>) noexcept;
-class NativeVideoCodec;
+    rust::Box<Environment>, const NativeSdpVideoFormat &, StockVideoEncoding,
+    rust::Box<RustEncodedImageSink>) noexcept;
 bool encoded_callback_dropped(const NativeEncodedImageCallback&, std::uint32_t, std::int32_t, bool) noexcept;
-class NativeVideoRateControl;
 class NativeRawVideoFrame;
-struct FfiOwnedEncoderSettings;
-std::int32_t video_encoder_product_initialize(NativeVideoEncoderProduct&, const NativeVideoCodec&, FfiOwnedEncoderSettings) noexcept;
 std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct&, const NativeRawVideoFrame&, bool) noexcept;
-void video_encoder_product_rates(NativeVideoEncoderProduct&, const NativeVideoRateControl&) noexcept;
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct &) noexcept;
 class NativeVideoDecoderFactory;
-class NativeDecodedImageSink;
-class NativeEncodedImage;
-std::int32_t video_decoder_product_register_callback(NativeVideoDecoderProduct&, const NativeDecodedImageSink*) noexcept;
-std::int32_t video_decoder_product_decode(NativeVideoDecoderProduct&, const NativeEncodedImage&, std::int64_t render_time_ms, bool& valid) noexcept;
+std::unique_ptr<NativeRawVideoFrame> video_decoder_product_decode(
+    NativeVideoDecoderProduct&, rust::Slice<const std::uint8_t>,
+    std::uint32_t timestamp, bool keyframe, std::int32_t& status) noexcept;
 std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
     const NativeVideoDecoderFactory &, const NativeEnvironment &,
     rust::Box<Environment>, const NativeSdpVideoFormat &,
     std::int32_t &status) noexcept;
-bool video_decoder_product_configure(NativeVideoDecoderProduct &, const NativeVideoDecoderSettings &) noexcept;
 std::int32_t video_decoder_product_release(NativeVideoDecoderProduct &) noexcept;
 
 class NativeVideoEncoderFactory final {

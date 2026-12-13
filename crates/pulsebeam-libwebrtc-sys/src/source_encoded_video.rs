@@ -1,7 +1,30 @@
-use crate::{
-    ColorSpace, Timestamp, VideoCodecType, VideoRotation, VideoSinkEvent, VideoSourceView, ffi,
-};
+use crate::{ColorSpace, Timestamp, VideoRotation, VideoSinkEvent, VideoSourceView, ffi};
 use std::rc::Rc;
+
+/// Native codec identity, distinct from an SDP codec name or format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VideoCodecType {
+    Generic,
+    Vp8,
+    Vp9,
+    Av1,
+    H264,
+    H265,
+    Native(i32),
+}
+impl VideoCodecType {
+    pub(crate) fn from_native(value: i32) -> Self {
+        match value {
+            0 => Self::Generic,
+            1 => Self::Vp8,
+            2 => Self::Vp9,
+            3 => Self::Av1,
+            4 => Self::H264,
+            5 => Self::H265,
+            other => Self::Native(other),
+        }
+    }
+}
 
 /// Owned recordable source output. This is not a transformable RTP frame:
 /// SSRC/RID/dependency fields unavailable on the SDK interface are not invented.

@@ -661,10 +661,11 @@ fn direct_encoded_h264_input_reaches_remote_without_decode() {
         key_frame: true,
         qp: Some(20),
     };
+    let progress = pair.realtime();
     source.push(frame.clone()).unwrap();
     let received = (0..2_000_000)
         .find_map(|_| {
-            pair.progress();
+            progress();
             sink.try_next_frame()
         })
         .unwrap_or_else(|| {
@@ -681,9 +682,11 @@ fn direct_encoded_h264_input_reaches_remote_without_decode() {
     assert_ne!(received.ssrc, 0);
     assert_eq!(source.dropped_frames(), 0);
     assert!(source.latest_rate_control().is_some());
-    transceiver.sender().request_keyframe(&[]).unwrap();
-    for _ in 0..1000 {
-        pair.progress();
+    let _ = source.take_keyframe_request();
+    transceiver.sender().generate_keyframe(&[]).unwrap();
+    let next_capture = Instant::now() + Duration::from_millis(33);
+    while Instant::now() < next_capture {
+        progress();
     }
     source
         .push(H264AccessUnit {
@@ -693,14 +696,14 @@ fn direct_encoded_h264_input_reaches_remote_without_decode() {
             ..frame.clone()
         })
         .unwrap();
-    let requested = (0..100_000).any(|_| {
-        pair.progress();
-        source.take_keyframe_request()
-    });
-    assert!(
-        requested,
-        "sender keyframe feedback did not reach encoded source"
-    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !source.take_keyframe_request() {
+        progress();
+        assert!(
+            Instant::now() < deadline,
+            "native GenerateKeyFrame did not reach the actual encoded source callback"
+        );
+    }
     source
         .push(H264AccessUnit {
             timestamp_us: 4_000_000,
@@ -709,7 +712,7 @@ fn direct_encoded_h264_input_reaches_remote_without_decode() {
         .unwrap();
     let next = (0..2_000_000)
         .find_map(|_| {
-            pair.progress();
+            progress();
             sink.try_next_frame()
         })
         .unwrap_or_else(|| {
@@ -721,42 +724,7 @@ fn direct_encoded_h264_input_reaches_remote_without_decode() {
             )
         });
     assert_eq!(next.data, frame.data);
-    // Exercise the full owning native operation separately from the older
-    // active-video convenience method, and observe the actual encoder callback.
-    let _ = source.take_keyframe_request();
-    transceiver.sender().generate_keyframe(&[]).unwrap();
-    for _ in 0..1000 {
-        pair.progress();
-    }
-    source
-        .push(H264AccessUnit {
-            data: vec![0, 0, 0, 1, 0x41, 0x88, 0x84, 0xf1],
-            key_frame: false,
-            timestamp_us: 5_000_000,
-            ..frame.clone()
-        })
-        .unwrap();
-    assert!(
-        (0..100_000).any(|_| {
-            pair.progress();
-            source.take_keyframe_request()
-        }),
-        "native GenerateKeyFrame did not reach the actual encoded source callback"
-    );
-    source
-        .push(H264AccessUnit {
-            timestamp_us: 6_000_000,
-            ..frame.clone()
-        })
-        .unwrap();
-    let native_recovery = (0..2_000_000)
-        .find_map(|_| {
-            pair.progress();
-            sink.try_next_frame()
-        })
-        .expect("native keyframe request did not resume encoded delivery");
-    assert_eq!(native_recovery.data, frame.data);
-    assert!(native_recovery.key_frame);
+    assert!(next.key_frame);
     assert_eq!(
         source.push(H264AccessUnit {
             key_frame: false,

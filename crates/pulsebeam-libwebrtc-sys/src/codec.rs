@@ -85,12 +85,6 @@ pub struct VideoResolution {
     pub height: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VideoFrameType {
-    Key,
-    Delta,
-}
-
 /// An owned plane whose buffer includes row padding, including the final row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VideoPlane {
@@ -486,22 +480,14 @@ impl fmt::Display for CodecError {
 impl std::error::Error for CodecError {}
 
 impl crate::encoded_video::InputEncoder {
-    fn initialize_value(&mut self, codec: crate::OwnedVideoCodec) -> Result<i32, CodecError> {
-        let v = codec.fields();
-        let streams = v
-            .simulcast_streams
-            .get(..usize::from(v.number_of_simulcast_streams))
-            .ok_or(CodecError::InvalidConfiguration)?;
+    fn initialize_value(&mut self, v: ffi::FfiInputEncoderSettings) -> Result<(), CodecError> {
         self.initialize(VideoEncoderSettings {
-            scalability_mode: v.scalability_mode,
-            h264_temporal_layers: match v.codec_specific {
-                Some(crate::VideoCodecSpecificConfiguration::H264 {
-                    temporal_layers, ..
-                }) => Some(temporal_layers),
-                _ => None,
-            },
-            simulcast_streams: streams
-                .iter()
+            scalability_mode: (!v.scalability_mode.is_empty())
+                .then(|| VideoScalabilityMode::from_native(v.scalability_mode)),
+            h264_temporal_layers: v.h264.then_some(v.h264_temporal_layers),
+            simulcast_streams: v
+                .simulcast_streams
+                .into_iter()
                 .map(|s| {
                     Ok(VideoSimulcastStream {
                         width: u32::try_from(s.width)
@@ -513,29 +499,27 @@ impl crate::encoded_video::InputEncoder {
                     })
                 })
                 .collect::<Result<_, CodecError>>()?,
-        })?;
-        Ok(CODEC_OK)
+        })
     }
-    fn set_rates_value(&mut self, rates: crate::OwnedVideoRateControl) -> Result<(), CodecError> {
-        let v = rates.fields();
-        let bandwidth_bps = match v.bandwidth_allocation {
-            crate::DataRate::BitsPerSecond(v) => {
-                u64::try_from(v).map_err(|_| CodecError::InvalidConfiguration)?
-            }
-            _ => return Err(CodecError::InvalidConfiguration),
+    fn set_rates_value(&mut self, v: ffi::FfiInputRates) -> Result<(), CodecError> {
+        let layers = |a: &ffi::FfiVideoBitrateAllocation| {
+            std::array::from_fn(|s| {
+                std::array::from_fn(|t| {
+                    a.has_layer_bitrate[s][t].then_some(a.layer_bitrates_bps[s][t])
+                })
+            })
         };
+        let bandwidth_bps =
+            u64::try_from(v.bandwidth_bps).map_err(|_| CodecError::InvalidConfiguration)?;
         self.set_rates(VideoRateControl {
-            bitrate_bps: v
-                .effective
-                .sum_bps()
-                .ok_or(CodecError::InvalidConfiguration)?,
-            target_bitrate_bps: v.target.sum_bps().ok_or(CodecError::InvalidConfiguration)?,
+            bitrate_bps: v.effective.sum_bps,
+            target_bitrate_bps: v.target.sum_bps,
             framerate_fps: v.framerate_fps,
             bandwidth_bps,
             bandwidth_limited: v.effective.bandwidth_limited,
             target_bandwidth_limited: v.target.bandwidth_limited,
-            layer_bitrates_bps: v.effective.layer_bitrates_bps,
-            target_layer_bitrates_bps: v.target.layer_bitrates_bps,
+            layer_bitrates_bps: layers(&v.effective),
+            target_layer_bitrates_bps: layers(&v.target),
         })
     }
 }
@@ -1228,12 +1212,6 @@ fn with_encoder(
     encoder: &mut RustVideoEncoder,
     operation: impl FnOnce(&mut crate::encoded_video::InputEncoder) -> Result<(), CodecError>,
 ) -> i32 {
-    with_encoder_status(encoder, |codec| operation(codec).map(|()| CODEC_OK))
-}
-fn with_encoder_status(
-    encoder: &mut RustVideoEncoder,
-    operation: impl FnOnce(&mut crate::encoded_video::InputEncoder) -> Result<i32, CodecError>,
-) -> i32 {
     let _callback = crate::provider_panic::ProviderCallbackScope::enter();
     if encoder.terminal.load(Ordering::Acquire) {
         return CODEC_ERROR;
@@ -1242,8 +1220,7 @@ fn with_encoder_status(
         return CODEC_UNINITIALIZED;
     };
     match catch_unwind(AssertUnwindSafe(|| operation(codec))) {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => status(Err(error)),
+        Ok(result) => status(result),
         Err(payload) => {
             discard_panic_payload(payload);
             encoder.terminal.store(true, Ordering::Release);
@@ -1253,48 +1230,22 @@ fn with_encoder_status(
 }
 pub(crate) fn encoder_init_value(
     encoder: &mut RustVideoEncoder,
-    codec: cxx::UniquePtr<ffi::NativeVideoCodec>,
+    settings: ffi::FfiInputEncoderSettings,
 ) -> i32 {
-    if codec.is_null() {
-        return CODEC_PARAMETER;
-    }
-    with_encoder_status(encoder, |c| {
-        c.initialize_value(crate::OwnedVideoCodec::from_native(codec))
-    })
+    with_encoder(encoder, |c| c.initialize_value(settings))
 }
 pub(crate) fn encoder_encode_value(
     encoder: &mut RustVideoEncoder,
-    frame: cxx::UniquePtr<ffi::NativeRawVideoFrame>,
-    has_types: bool,
-    types: Vec<i32>,
+    frame: ffi::FfiInputFrame,
     callback: &ffi::NativeEncodedImageCallback,
 ) -> i32 {
-    if frame.is_null() {
-        return CODEC_PARAMETER;
-    }
-    with_encoder_status(encoder, |c| {
-        c.encode_value(
-            crate::RawVideoFrame::from_decoded_native(frame),
-            has_types.then(|| {
-                types
-                    .into_iter()
-                    .map(crate::EncodedImageFrameType::from_native)
-                    .collect()
-            }),
-            callback,
-        )
-    })
+    with_encoder(encoder, |c| c.encode_pending(frame, callback))
 }
 pub(crate) fn encoder_set_rates_value(
     encoder: &mut RustVideoEncoder,
-    rates: cxx::UniquePtr<ffi::NativeVideoRateControl>,
+    rates: ffi::FfiInputRates,
 ) -> i32 {
-    if rates.is_null() {
-        return CODEC_PARAMETER;
-    }
-    with_encoder(encoder, |c| {
-        c.set_rates_value(crate::OwnedVideoRateControl::from_native(rates))
-    })
+    with_encoder(encoder, |c| c.set_rates_value(rates))
 }
 pub(crate) fn encoder_factory_report_feedback_failure(factory: &RustVideoEncoderFactory) {
     factory

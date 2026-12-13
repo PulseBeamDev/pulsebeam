@@ -11,9 +11,7 @@ use pulsebeam_agent_core::media::units::{
 use pulsebeam_agent_core::{DesiredState, LiteResource, MediaKind, MediaSlot, PublicationIntent};
 use pulsebeam_agent_lite::bindings::{Forwarding, RtpPayload};
 use pulsebeam_rtc_simulation::{
-    DecodedImageCallbackProvider, DecodedImageCallbackSink, EncodedImage, EncodedImageFrameType,
-    EncodedVideoBuffer, Environment, OwnedVideoDecoder, OwnedVideoDecoderSettings, RawVideoFrame,
-    SdpVideoFormat, VideoDecoderFactoryHandle,
+    Environment, OwnedVideoDecoder, SdpVideoFormat, VideoDecoderFactoryHandle,
 };
 use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
@@ -260,32 +258,14 @@ pub(in crate::tests) async fn prove_whole_video(
 
 pub(super) struct NativeDecoder {
     decoder: OwnedVideoDecoder,
-    decoded: std::sync::mpsc::Receiver<(u32, i32, i32)>,
 }
 
 impl NativeDecoder {
     pub(super) fn new(name: &str) -> Result<Self> {
         let factory = VideoDecoderFactoryHandle::builtin()?;
         let environment = Environment::builder().build()?;
-        let (tx, decoded) = std::sync::mpsc::channel();
-        let callback = DecodedImageCallbackSink::new(DecodedFrame(tx));
-        let mut decoder = factory.create_decoder(&environment, &SdpVideoFormat::new(name))?;
-        let mut settings = OwnedVideoDecoderSettings::default();
-        if name == "H264" {
-            let mut fields = settings.fields();
-            // The SDK's H264 decoder rejects the default generic codec type.
-            fields.codec_type = 4; // webrtc::kVideoCodecH264
-            fields.number_of_cores = 1;
-            fields.max_render_width = 1152;
-            fields.max_render_height = 720;
-            settings.set_fields(fields)?;
-        }
-        ensure!(
-            decoder.configure(&settings),
-            "native {name} decoder rejected {settings:?}"
-        );
-        ensure!(decoder.register_callback(Some(&callback)) == 0);
-        Ok(Self { decoder, decoded })
+        let decoder = factory.create_decoder(&environment, &SdpVideoFormat::new(name))?;
+        Ok(Self { decoder })
     }
 
     pub(super) fn decode(
@@ -294,36 +274,14 @@ impl NativeDecoder {
         access: Access,
         data: &[u8],
     ) -> Result<(i32, i32)> {
-        let mut image = EncodedImage::default();
-        image.set_buffer(&EncodedVideoBuffer::from_bytes(data));
-        let mut metadata = image.metadata();
-        metadata.rtp_timestamp = timestamp;
-        metadata.frame_type = if access == Access::IndependentVideo {
-            EncodedImageFrameType::Key
-        } else {
-            EncodedImageFrameType::Delta
-        };
-        image.set_metadata(&metadata)?;
-        ensure!(self.decoder.decode(&image, 0)? == 0, "native decode failed");
-        let (decoded_at, width, height) =
-            self.decoded.try_recv().context("missing decoded frame")?;
+        let (frame, status) =
+            self.decoder
+                .decode(data, timestamp, access == Access::IndependentVideo)?;
+        ensure!(status == 0, "native decode failed");
         ensure!(
-            decoded_at == timestamp,
+            frame.metadata().rtp_timestamp == timestamp,
             "decoder did not return the supplied picture"
         );
-        Ok((width, height))
-    }
-}
-
-struct DecodedFrame(std::sync::mpsc::Sender<(u32, i32, i32)>);
-
-impl DecodedImageCallbackProvider for DecodedFrame {
-    fn decoded(&self, frame: &mut RawVideoFrame) -> i32 {
-        let _ = self.0.send((
-            frame.metadata().rtp_timestamp,
-            frame.width(),
-            frame.height(),
-        ));
-        0
+        Ok((frame.width(), frame.height()))
     }
 }

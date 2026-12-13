@@ -13,7 +13,7 @@ use std::{
 use crate::{
     CodecError, CodecSupport, EncodedVideoCodec, EncodedVideoMetadata, PeerConnectionFactory,
     PeerError, PeerErrorKind, SdpVideoFormat, VideoCodecFormat, VideoEncoderFactoryHandle,
-    VideoFrameType, VideoRateControl, VideoSource, VideoTrack, codec::VideoEncoderSettings, ffi,
+    VideoRateControl, VideoSource, VideoTrack, codec::VideoEncoderSettings, ffi,
 };
 
 const MAX_PENDING: usize = 16;
@@ -151,7 +151,7 @@ impl Pending {
             .collect()
     }
 
-    fn reject_missing_keyframes(&self, frame_types: &[VideoFrameType], selected: &[bool]) -> bool {
+    fn reject_missing_keyframes(&self, keyframes: &[bool], selected: &[bool]) -> bool {
         let mut missing_keyframe = false;
         for (index, unit) in self
             .frames
@@ -159,7 +159,7 @@ impl Pending {
             .enumerate()
             .filter(|(index, _)| selected[*index])
         {
-            if frame_types.get(index) == Some(&VideoFrameType::Key) {
+            if keyframes.get(index) == Some(&true) {
                 missing_keyframe |= !unit.key_frame;
             }
         }
@@ -173,7 +173,7 @@ impl Pending {
                 .enumerate()
                 .filter(|(index, _)| selected[*index])
             {
-                if frame_types.get(index) == Some(&VideoFrameType::Key) {
+                if keyframes.get(index) == Some(&true) {
                     self.feedback.request_encoding_keyframe(index);
                 }
             }
@@ -966,44 +966,16 @@ pub(crate) struct InputEncoder {
     active_feedback: Weak<SourceFeedback>,
     chains: ReferenceChains,
 }
-// Encoded input carries a native presentation token, not caller raw pixels.
-// Read only the native fields this adapter consumes; never materialize I420.
-#[derive(Debug, PartialEq)]
-struct InputFrameContext {
-    width: u32,
-    height: u32,
-    rtp_timestamp: u32,
-    presentation_token: Option<i64>,
-}
-impl InputFrameContext {
-    fn from_native(frame: &crate::RawVideoFrame) -> Result<Self, CodecError> {
-        let width = u32::try_from(frame.width()).map_err(|_| CodecError::InvalidFrame)?;
-        let height = u32::try_from(frame.height()).map_err(|_| CodecError::InvalidFrame)?;
-        if width == 0 || height == 0 {
-            return Err(CodecError::InvalidFrame);
-        }
-        let metadata = frame.metadata();
-        Ok(Self {
-            width,
-            height,
-            rtp_timestamp: metadata.rtp_timestamp,
-            presentation_token: metadata
-                .presentation_timestamp
-                .and_then(|value| value.microseconds().ok()),
-        })
-    }
-}
 impl InputEncoder {
-    fn encode_pending(
+    pub(crate) fn encode_pending(
         &mut self,
-        context: InputFrameContext,
-        frame_types: &[VideoFrameType],
+        context: ffi::FfiInputFrame,
         callback: &ffi::NativeEncodedImageCallback,
     ) -> Result<(), CodecError> {
         if self.released {
             return Err(CodecError::Released);
         }
-        let token = context.presentation_token.ok_or(CodecError::InvalidFrame)?;
+        let token = context.presentation_token;
         let pending = self
             .broker
             .lock()
@@ -1016,9 +988,10 @@ impl InputEncoder {
         trace_input(
             "encode",
             format_args!(
-                "source={:p} token={token} rtp={} requested={frame_types:?}",
+                "source={:p} token={token} rtp={} requested={:?}",
                 Arc::as_ptr(&pending.feedback),
-                context.rtp_timestamp
+                context.rtp_timestamp,
+                context.keyframes
             ),
         );
         let settings = self
@@ -1105,7 +1078,7 @@ impl InputEncoder {
         let last_selected = selected.iter().rposition(|selected| *selected);
         // Validate every selected image before the first callback. Callback
         // publication is still non-atomic, exactly like the native interface.
-        if pending.reject_missing_keyframes(frame_types, &selected) {
+        if pending.reject_missing_keyframes(&context.keyframes, &selected) {
             // Report each selected capture as dropped through the real SDK
             // callback. Never emit its delta payload as a requested keyframe.
             for (index, is_selected) in selected.iter().enumerate() {
@@ -1193,27 +1166,6 @@ impl InputEncoder {
         self.chains = ReferenceChains::default();
         self.configuration = Some(settings);
         Ok(())
-    }
-    pub(crate) fn encode_value(
-        &mut self,
-        frame: crate::RawVideoFrame,
-        types: Option<Vec<crate::EncodedImageFrameType>>,
-        callback: &ffi::NativeEncodedImageCallback,
-    ) -> Result<i32, CodecError> {
-        let context = InputFrameContext::from_native(&frame);
-        trace_input("native-encode", format_args!("context={context:?}"));
-        let context = context?;
-        let types = types
-            .unwrap_or_default()
-            .into_iter()
-            .map(|value| match value {
-                crate::EncodedImageFrameType::Key => Ok(VideoFrameType::Key),
-                crate::EncodedImageFrameType::Delta => Ok(VideoFrameType::Delta),
-                _ => Err(CodecError::InvalidFrame),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.encode_pending(context, &types, callback)
-            .map(|()| crate::codec::CODEC_OK)
     }
     pub(crate) fn set_rates(&mut self, rates: VideoRateControl) -> Result<(), CodecError> {
         trace_input("rates", format_args!("encoder={self:p} rates={rates:?}"));
@@ -1438,7 +1390,7 @@ mod tests {
                 feedback: Arc::new(SourceFeedback::default()),
                 frames,
             };
-            assert!(pending.reject_missing_keyframes(&[VideoFrameType::Key; 3], &[true; 3]));
+            assert!(pending.reject_missing_keyframes(&[true; 3], &[true; 3]));
             assert_eq!(
                 pending.feedback.encoding_keyframes.load(Ordering::Acquire),
                 0b111
@@ -1466,7 +1418,7 @@ mod tests {
                 feedback: Arc::new(SourceFeedback::default()),
                 frames,
             };
-            assert!(!pending.reject_missing_keyframes(&[VideoFrameType::Key; 3], &selected));
+            assert!(!pending.reject_missing_keyframes(&[true; 3], &selected));
             assert_eq!(
                 pending.feedback.encoding_keyframes.load(Ordering::Acquire),
                 0
@@ -1545,40 +1497,6 @@ mod tests {
         assert_eq!(broker.bytes, 0);
         assert!(broker.pending.is_empty());
         assert!(broker.order.is_empty());
-    }
-
-    #[test]
-    fn encoded_input_context_reads_native_geometry_rtp_and_presentation_token() {
-        let legacy = crate::VideoFrame::i420(2, 2, vec![16; 6], 123_456, 90_000).unwrap();
-        let mut frame = crate::RawVideoFrame::from_legacy(&legacy).unwrap();
-        assert_eq!(
-            InputFrameContext::from_native(&frame).unwrap(),
-            InputFrameContext {
-                width: 2,
-                height: 2,
-                rtp_timestamp: 90_000,
-                presentation_token: None,
-            }
-        );
-        let mut metadata = frame.metadata();
-        metadata.presentation_timestamp = Some(crate::Timestamp::from_microseconds(7).unwrap());
-        frame.set_metadata(&metadata).unwrap();
-        let context = InputFrameContext::from_native(&frame).unwrap();
-        assert_eq!(context.presentation_token, Some(7));
-        assert_ne!(context.presentation_token, Some(frame.timestamp_us()));
-        assert_eq!(context.rtp_timestamp, legacy.rtp_timestamp);
-        assert_eq!(
-            (context.width, context.height),
-            (legacy.width, legacy.height)
-        );
-        metadata.presentation_timestamp = None;
-        frame.set_metadata(&metadata).unwrap();
-        assert_eq!(
-            InputFrameContext::from_native(&frame)
-                .unwrap()
-                .presentation_token,
-            None
-        );
     }
 
     #[test]

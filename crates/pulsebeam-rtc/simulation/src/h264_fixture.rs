@@ -5,10 +5,8 @@
 
 use crate::SimulationWorld;
 use pulsebeam_webrtc_sys::{
-    EncodedPicture, OwnedVideoBitrateAllocation, OwnedVideoCodec, OwnedVideoRateControl,
-    RawVideoFrame, SdpVideoFormat, SessionRuntime, VideoCodecFormat,
-    VideoCodecSpecificConfiguration, VideoCodecType, VideoEncoderFactoryHandle,
-    VideoEncoderSettingsValue, VideoFrame, VideoScalabilityMode,
+    EncodedPicture, RawVideoFrame, SdpVideoFormat, SessionRuntime, StockVideoEncoding,
+    VideoCodecFormat, VideoEncoderFactoryHandle, VideoFrame,
 };
 use std::sync::{Arc, Mutex};
 
@@ -103,47 +101,19 @@ fn encode_fixture(
     encoding: NativeH264FixtureEncoding,
     max_bitrate_kbps: u32,
 ) -> FixtureResult<Vec<NativeH264AccessUnit>> {
-    if !matches!(temporal_layers, 1..=3) || frames == 0 || frames > 120 {
-        return Err(std::io::Error::other(
-            "bounded H264 fixture needs 1..=3 layers and 1..=120 frames",
-        )
-        .into());
-    }
-    if !(16..=1280).contains(&encoding.width)
-        || !(16..=720).contains(&encoding.height)
-        || !encoding.width.is_multiple_of(2)
-        || !encoding.height.is_multiple_of(2)
-        || !(1..=1_000).contains(&encoding.bitrate_kbps)
-    {
-        return Err(std::io::Error::other(
-            "bounded H264 fixture needs even 16..=1280 by 16..=720 dimensions and 1..=1000 kbps",
-        )
-        .into());
-    }
-    let format = SdpVideoFormat::from(
-        &VideoCodecFormat::new("H264")
-            .with_parameter("packetization-mode", "1")
-            .with_parameter("profile-level-id", "42e01f"),
-    );
-    let mut codec = OwnedVideoCodec::default();
-    let mut fields = codec.fields();
-    fields.codec_type = VideoCodecType::H264;
-    fields.width = encoding.width;
-    fields.height = encoding.height;
-    fields.max_framerate = 30;
-    fields.start_bitrate_kbps = encoding.bitrate_kbps;
-    fields.min_bitrate_kbps = encoding.bitrate_kbps.min(100);
-    fields.max_bitrate_kbps = max_bitrate_kbps;
-    fields.codec_specific = Some(VideoCodecSpecificConfiguration::H264 {
-        key_frame_interval: 120,
-        temporal_layers,
-    });
-    codec.set_fields(&fields)?;
+    let format = VideoCodecFormat::new("H264")
+        .with_parameter("packetization-mode", "1")
+        .with_parameter("profile-level-id", "42e01f");
     encode_video(
         world,
         &format,
-        &codec,
-        temporal_layers,
+        StockVideoEncoding {
+            width: encoding.width,
+            height: encoding.height,
+            bitrate_kbps: encoding.bitrate_kbps,
+            max_bitrate_kbps,
+            temporal_layers,
+        },
         frames,
         solid,
         capture_h264,
@@ -152,25 +122,21 @@ fn encode_fixture(
 
 /// One fragmented 720p keyframe from pinned libaom, without a peer or worker thread.
 pub fn stock_av1_keyframe(world: &SimulationWorld) -> FixtureResult<Vec<u8>> {
-    let format = SdpVideoFormat::new("AV1");
-    let mut codec = OwnedVideoCodec::default();
-    let mut fields = codec.fields();
-    fields.codec_type = VideoCodecType::Av1;
-    fields.width = 1280;
-    fields.height = 720;
-    fields.max_framerate = 30;
-    fields.start_bitrate_kbps = 1_000;
-    fields.min_bitrate_kbps = 100;
-    fields.max_bitrate_kbps = 1_000;
-    fields.qp_max = 56;
-    fields.scalability_mode = Some(VideoScalabilityMode::parse("L1T1")?);
-    fields.codec_specific = Some(VideoCodecSpecificConfiguration::Av1 {
-        automatic_resize: false,
-    });
-    codec.set_fields(&fields)?;
-    encode_video(world, &format, &codec, 1, 1, false, |image| {
-        image.keyframe.then(|| image.data.to_vec())
-    })?
+    let encoding = StockVideoEncoding {
+        width: 1280,
+        height: 720,
+        bitrate_kbps: 1_000,
+        max_bitrate_kbps: 1_000,
+        temporal_layers: 1,
+    };
+    encode_video(
+        world,
+        &VideoCodecFormat::new("AV1"),
+        encoding,
+        1,
+        false,
+        |image| image.keyframe.then(|| image.data.to_vec()),
+    )?
     .into_iter()
     .flatten()
     .next()
@@ -179,52 +145,36 @@ pub fn stock_av1_keyframe(world: &SimulationWorld) -> FixtureResult<Vec<u8>> {
 
 fn encode_video<T: Send + 'static>(
     world: &SimulationWorld,
-    format: &SdpVideoFormat,
-    codec: &OwnedVideoCodec,
-    temporal_layers: u8,
+    format: &VideoCodecFormat,
+    fields: StockVideoEncoding,
     frames: u32,
     solid: bool,
     map: fn(EncodedPicture<'_>) -> T,
 ) -> FixtureResult<Vec<T>> {
-    let fields = codec.fields();
+    if !(1..=120).contains(&frames) {
+        return Err(std::io::Error::other("stock encoder needs 1..=120 frames").into());
+    }
     let runtime = world.controlled.runtime()?;
     let environment_factory = runtime.environment_factory()?;
     let environment = runtime.create_environment(&environment_factory)?;
     let factory = VideoEncoderFactoryHandle::builtin()?;
     let output = Arc::new(Mutex::new(Vec::new()));
     let capture = output.clone();
-    let mut encoder = factory.create_encoder(&environment, format, move |image| {
-        capture.lock().unwrap().push(map(image));
-    })?;
-    check(
-        encoder.initialize(
-            codec,
-            VideoEncoderSettingsValue {
-                loss_notification: false,
-                number_of_cores: 1,
-                max_payload_size: 1200,
-                encoder_thread_limit: None,
-            },
-        ),
-        "initialize stock encoder",
+    let mut encoder = factory.create_encoder(
+        &environment,
+        &SdpVideoFormat::from(format),
+        fields,
+        move |image| {
+            capture.lock().unwrap().push(map(image));
+        },
     )?;
-    let mut allocation = OwnedVideoBitrateAllocation::default();
-    for layer in 0..temporal_layers {
-        allocation.set_bitrate(
-            0,
-            usize::from(layer),
-            fields.start_bitrate_kbps * 1_000 / u32::from(temporal_layers),
-        )?;
-    }
-    let rates = OwnedVideoRateControl::new(allocation.fields(), 30.0, None)?;
-    encoder.set_rates(&rates);
     let width = usize::from(fields.width);
     let height = usize::from(fields.height);
     for index in 0..frames {
         let mut pixels = vec![96; width * height * 3 / 2];
         for y in 0..height {
             for x in 0..width {
-                pixels[y * width + x] = if fields.codec_type == VideoCodecType::Av1 {
+                pixels[y * width + x] = if format.name == "AV1" {
                     let tile = ((x / 8) * 173) ^ ((y / 8) * 91) ^ ((x / 64) * (y / 64) * 17);
                     32 + (tile % 192) as u8
                 } else if (solid && index == 0)

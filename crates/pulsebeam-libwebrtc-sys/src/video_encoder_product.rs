@@ -38,6 +38,7 @@ impl VideoEncoderFactoryHandle {
         &self,
         environment: &Environment,
         format: &SdpVideoFormat,
+        encoding: crate::StockVideoEncoding,
         observe: impl Fn(crate::EncodedPicture<'_>) + Send + Sync + 'static,
     ) -> Result<OwnedVideoEncoder, VideoEncoderCreationError> {
         let native = ffi::video_encoder_create_product(
@@ -45,6 +46,7 @@ impl VideoEncoderFactoryHandle {
             environment.native(),
             Box::new(environment.clone()),
             format.native(),
+            encoding,
             Box::new(crate::RustEncodedImageSink::new(observe)),
         );
         if native.is_null() {
@@ -58,22 +60,8 @@ impl VideoEncoderFactoryHandle {
     }
 }
 impl OwnedVideoEncoder {
-    pub fn initialize(
-        &mut self,
-        codec: &crate::OwnedVideoCodec,
-        settings: crate::VideoEncoderSettingsValue,
-    ) -> i32 {
-        ffi::video_encoder_product_initialize(
-            self.native.pin_mut(),
-            codec.native(),
-            settings.native(),
-        )
-    }
     pub fn encode(&mut self, frame: &crate::RawVideoFrame, keyframe: bool) -> i32 {
         ffi::video_encoder_product_encode(self.native.pin_mut(), frame.native(), keyframe)
-    }
-    pub fn set_rates(&mut self, rates: &crate::OwnedVideoRateControl) {
-        ffi::video_encoder_product_rates(self.native.pin_mut(), rates.native());
     }
     pub fn release(mut self) -> i32 {
         ffi::video_encoder_product_release(self.native.pin_mut())
