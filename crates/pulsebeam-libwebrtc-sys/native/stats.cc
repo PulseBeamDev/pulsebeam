@@ -85,6 +85,7 @@ rust::Vec<FfiStatsRecord> rtc_stats_records(const NativeRtcStatsReport& snapshot
     COPY(kind); COPY(ssrc); COPY(transport_id); COPY(mid);
     COPY(packets_received); COPY(packets_lost); COPY(bytes_received);
     COPY(jitter); COPY(frames_received); COPY(frames_decoded);
+    COPY(pli_count); COPY(fir_count);
     records.push_back(std::move(record));
   }
   for (const auto* stat :
@@ -92,6 +93,7 @@ rust::Vec<FfiStatsRecord> rtc_stats_records(const NativeRtcStatsReport& snapshot
     auto record = NewStatsRecord(*stat, 4);
     COPY(kind); COPY(ssrc); COPY(rtx_ssrc); COPY(pli_count); COPY(transport_id); COPY(mid); COPY(rid);
     COPY(packets_sent); COPY(bytes_sent); COPY(target_bitrate);
+    COPY(nack_count);
     COPY(frames_encoded); COPY(frames_sent);
     records.push_back(std::move(record));
   }
@@ -101,6 +103,12 @@ rust::Vec<FfiStatsRecord> rtc_stats_records(const NativeRtcStatsReport& snapshot
     COPY(label); COPY(protocol); COPY(state); COPY(data_channel_identifier);
     COPY(messages_sent); COPY(messages_received); COPY(bytes_sent);
     COPY(bytes_received);
+    records.push_back(std::move(record));
+  }
+  for (const auto* stat :
+       report->GetStatsOfType<webrtc::RTCRemoteInboundRtpStreamStats>()) {
+    auto record = NewStatsRecord(*stat, 6);
+    COPY(ssrc); COPY(packets_lost); COPY(jitter);
     records.push_back(std::move(record));
   }
 #undef COPY

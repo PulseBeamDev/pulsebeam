@@ -14,7 +14,7 @@ use pulsebeam_rtc::{
     SdpOffer,
 };
 
-use pulsebeam_rtc_simulation::{RtcStatsClass, RtcStatsValues};
+use pulsebeam_rtc_simulation::PeerStatsRecord;
 
 mod support;
 
@@ -41,31 +41,12 @@ fn mixed_direction_native_publisher_recovers_loss_as_primary_media() {
     fixture.drive_for(Duration::from_millis(1_100));
     // Nested feedback is encrypted in compound SRTCP; observe the native receiver.
     let publisher = fixture.publisher_stats();
-    let outbound = publisher
-        .of_class(RtcStatsClass::OutboundRtpStreamStats)
-        .into_iter()
-        .find_map(|entry| match entry.values() {
-            RtcStatsValues::OutboundRtpStreamStats(value) if value.ssrc == Some(ssrc) => {
-                Some(value)
-            }
-            _ => None,
-        })
-        .expect("native publisher outbound stats");
-    assert!(
-        outbound.nack_count.unwrap() > 0,
-        "native publisher must authenticate and receive NACK"
-    );
-    let remote = publisher
-        .of_class(RtcStatsClass::RemoteInboundRtpStreamStats)
-        .into_iter()
-        .find_map(|entry| match entry.values() {
-            RtcStatsValues::RemoteInboundRtpStreamStats(value) if value.ssrc == Some(ssrc) => {
-                Some(value)
-            }
-            _ => None,
-        })
-        .expect("native publisher must receive its source's receiver report");
-    assert!(remote.packets_lost.is_some() && remote.jitter.is_some());
+    assert!(publisher.iter().any(|record| matches!(record,
+        PeerStatsRecord::OutboundRtp(value) if value.ssrc == Some(ssrc.into()) && value.nack_count.is_some_and(|count| count > 0)
+    )), "native publisher must authenticate and receive NACK");
+    assert!(publisher.iter().any(|record| matches!(record,
+        PeerStatsRecord::RemoteInboundRtp { ssrc: Some(source), packets_lost: Some(_), jitter: Some(_) } if *source == u64::from(ssrc)
+    )), "native publisher must receive its source's receiver report");
     let stats = fixture.connection.stats();
     assert_eq!(stats.senders.len(), 1);
     assert_eq!(stats.encodings.len(), 1);

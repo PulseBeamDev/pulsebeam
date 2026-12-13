@@ -286,6 +286,11 @@ pub enum PeerStatsRecord {
     InboundRtp(InboundRtpStats),
     OutboundRtp(OutboundRtpStats),
     DataChannel(DataChannelStats),
+    RemoteInboundRtp {
+        ssrc: Option<u64>,
+        packets_lost: Option<i64>,
+        jitter: Option<f64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -333,6 +338,8 @@ pub struct InboundRtpStats {
     pub jitter: Option<f64>,
     pub frames_received: Option<u64>,
     pub frames_decoded: Option<u64>,
+    pub pli_count: Option<u32>,
+    pub fir_count: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -343,6 +350,7 @@ pub struct OutboundRtpStats {
     pub ssrc: Option<u64>,
     pub rtx_ssrc: Option<u32>,
     pub pli_count: Option<u32>,
+    pub nack_count: Option<u32>,
     pub transport_id: Option<Vec<u8>>,
     pub mid: Option<Vec<u8>>,
     pub rid: Option<Vec<u8>>,
@@ -3261,6 +3269,8 @@ fn stats_record_from_ffi(record: ffi::FfiStatsRecord) -> PeerStatsRecord {
             jitter: fields.decimal("jitter"),
             frames_received: fields.unsigned("frames_received"),
             frames_decoded: fields.unsigned("frames_decoded"),
+            pli_count: fields.unsigned("pli_count").and_then(|v| v.try_into().ok()),
+            fir_count: fields.unsigned("fir_count").and_then(|v| v.try_into().ok()),
         }),
         4 => PeerStatsRecord::OutboundRtp(OutboundRtpStats {
             id,
@@ -3269,6 +3279,9 @@ fn stats_record_from_ffi(record: ffi::FfiStatsRecord) -> PeerStatsRecord {
             ssrc: fields.unsigned("ssrc"),
             rtx_ssrc: fields.unsigned("rtx_ssrc").and_then(|v| v.try_into().ok()),
             pli_count: fields.unsigned("pli_count").and_then(|v| v.try_into().ok()),
+            nack_count: fields
+                .unsigned("nack_count")
+                .and_then(|v| v.try_into().ok()),
             transport_id: fields.text("transport_id"),
             mid: fields.text("mid"),
             rid: fields.text("rid"),
@@ -3290,6 +3303,11 @@ fn stats_record_from_ffi(record: ffi::FfiStatsRecord) -> PeerStatsRecord {
             bytes_sent: fields.unsigned("bytes_sent"),
             bytes_received: fields.unsigned("bytes_received"),
         }),
+        6 => PeerStatsRecord::RemoteInboundRtp {
+            ssrc: fields.unsigned("ssrc"),
+            packets_lost: fields.signed("packets_lost"),
+            jitter: fields.decimal("jitter"),
+        },
         _ => unreachable!("native stats record kind"),
     }
 }

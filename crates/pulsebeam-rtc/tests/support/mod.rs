@@ -30,15 +30,15 @@ use pulsebeam_rtc_simulation::{
     DataChannelSendResult, DataChannelState, DecodedImageCallbackProvider,
     DecodedImageCallbackSink, DtlsTransportState, EncodedAudioFrame, EncodedImage,
     EncodedImageFrameType, EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoBuffer,
-    EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime, MediaType,
+    EncodedVideoCodec, EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime,
     NativeH264AccessUnit, NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError,
-    OperationId, OpusInputFrame, OutboundKind, OwnedVideoDecoderSettings, PeerConfiguration,
-    PeerConnectionDependencies, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
-    RtcConfiguration, RtcStatsClass, RtcStatsReport, RtcStatsValues, RtpHeaderExtensionDirection,
-    RtpTransceiverDirection, SdpAudioFormat, SdpVideoFormat, Session, SessionChannelId,
-    SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId, SessionSourceId,
-    SimulatedUdpSocket, SimulationWorld, VideoCodecFormat, VideoDecoderFactoryHandle, apply_answer,
-    explicit_offer, publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
+    OpusInputFrame, OutboundKind, OwnedVideoDecoderSettings, PeerConfiguration,
+    PeerConnectionDependencies, PeerStatsRecord, RawVideoFrame, RawVideoPlaneKind, RawVideoSamples,
+    RtcConfiguration, RtpHeaderExtensionDirection, RtpTransceiverDirection, SdpAudioFormat,
+    SdpVideoFormat, Session, SessionChannelId, SessionConfig, SessionEvent, SessionPeerId,
+    SessionReceiverId, SessionSourceId, SimulatedUdpSocket, SimulationWorld, VideoCodecFormat,
+    VideoDecoderFactoryHandle, apply_answer, explicit_offer, publish_opus, stock_av1_keyframe,
+    stock_h264_fixture_for_encoding,
 };
 
 pub struct MediaFixture {
@@ -1326,8 +1326,8 @@ impl<M> PeerFixture<M> {
         (ssrc, sequence)
     }
 
-    pub fn publisher_stats(&mut self) -> RtcStatsReport {
-        publisher_stats(&mut self.session, self.peer, &self.world)
+    pub fn publisher_stats(&mut self) -> Vec<PeerStatsRecord> {
+        collect_stats(&mut self.session, self.peer, &self.world)
     }
 
     pub fn receive_source_sequence(&mut self, sequence: u16) -> RtpPacket {
@@ -2786,37 +2786,18 @@ fn push_stock_h264_keyframe(
         .expect("native stock H264 access unit");
 }
 
-fn publisher_stats(
-    session: &mut Session<ManagedRuntime>,
-    peer: SessionPeerId,
-    world: &SimulationWorld,
-) -> RtcStatsReport {
-    let sender = session
-        .senders(peer)
-        .expect("native senders")
-        .into_iter()
-        .find(|&sender| {
-            session.sender_media_type(sender).expect("native sender") == MediaType::Video
-        })
-        .expect("native video publisher");
-    let request = session
-        .request_sender_stats(sender)
-        .expect("native publisher stats request");
-    collect_stats(session, peer, world, request)
-}
-
 fn collect_stats(
     session: &mut Session<ManagedRuntime>,
     peer: SessionPeerId,
     world: &SimulationWorld,
-    request: OperationId,
-) -> RtcStatsReport {
+) -> Vec<PeerStatsRecord> {
+    let request = session.request_stats(peer).expect("native stats request");
     for _ in 0..2_000 {
         world.pump();
         while let Some(event) = session.try_peer_event(peer).expect("native peer") {
             if let SessionEvent::Stats(snapshot) = event {
                 assert_eq!(snapshot.operation_id, request);
-                return snapshot.report;
+                return snapshot.records();
             }
         }
     }
@@ -2847,15 +2828,10 @@ impl NativeMediaEndpoint {
     }
 
     pub fn subscriber_refresh_counts(&mut self, ssrc: u32) -> (u32, u32) {
-        let request = self
-            .session
-            .request_receiver_stats(self.video_sink.expect("native video receiver"))
-            .expect("Native subscriber stats request");
-        collect_stats(&mut self.session, self.peer, &self.world, request)
-            .of_class(RtcStatsClass::InboundRtpStreamStats)
+        collect_stats(&mut self.session, self.peer, &self.world)
             .into_iter()
-            .find_map(|entry| match entry.values() {
-                RtcStatsValues::InboundRtpStreamStats(value) if value.ssrc == Some(ssrc) => {
+            .find_map(|entry| match entry {
+                PeerStatsRecord::InboundRtp(value) if value.ssrc == Some(ssrc.into()) => {
                     Some((value.pli_count.unwrap_or(0), value.fir_count.unwrap_or(0)))
                 }
                 _ => None,
@@ -2864,11 +2840,10 @@ impl NativeMediaEndpoint {
     }
 
     pub fn publisher_pli_count(&mut self, ssrc: u32) -> u32 {
-        publisher_stats(&mut self.session, self.peer, &self.world)
-            .of_class(RtcStatsClass::OutboundRtpStreamStats)
+        collect_stats(&mut self.session, self.peer, &self.world)
             .into_iter()
-            .find_map(|entry| match entry.values() {
-                RtcStatsValues::OutboundRtpStreamStats(value) if value.ssrc == Some(ssrc) => {
+            .find_map(|entry| match entry {
+                PeerStatsRecord::OutboundRtp(value) if value.ssrc == Some(ssrc.into()) => {
                     Some(value.pli_count.unwrap_or(0))
                 }
                 _ => None,
