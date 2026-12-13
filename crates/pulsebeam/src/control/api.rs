@@ -1703,9 +1703,9 @@ mod tests {
         for body in [
             b"[]".to_vec(),
             br#"{"room":"not.a.room"}"#.to_vec(),
-            vec![b' '; 4_097],
+            vec![b' '; MAX_NATIVE_BODY_BYTES + 1],
         ] {
-            let status = if body.len() > 4_096 {
+            let status = if body.len() > MAX_NATIVE_BODY_BYTES {
                 StatusCode::PAYLOAD_TOO_LARGE
             } else {
                 StatusCode::BAD_REQUEST
@@ -1713,7 +1713,7 @@ mod tests {
             rejected.push((
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/native/quic")
+                    .uri("/api/v1/native/lite")
                     .header("Idempotency-Key", "00000000-0000-4000-8000-000000000001")
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .header(CONTENT_TYPE, "application/json")
@@ -2431,7 +2431,7 @@ mod tests {
         let (controller, _) =
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
         let app = router(controller, cfg(), auth_registry());
-        for uri in ["/api/v1/native/webrtc", "/api/v1/native/quic"] {
+        for uri in ["/api/v1/native/webrtc", "/api/v1/native/lite"] {
             let request = Request::post(uri).body(Body::empty()).unwrap();
             assert_eq!(
                 app.clone().oneshot(request).await.unwrap().status(),
@@ -2466,7 +2466,7 @@ mod tests {
         let app = router(controller, cfg(), auth_registry()).layer(cors());
         for (method, path) in [
             ("POST", "/api/v1/native/webrtc"),
-            ("POST", "/api/v1/native/quic"),
+            ("POST", "/api/v1/native/lite"),
             ("PATCH", "/api/v1/native/opaque"),
         ] {
             let request = Request::builder()

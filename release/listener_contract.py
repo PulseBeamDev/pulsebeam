@@ -44,7 +44,7 @@ def reserve_ports(count, *, regional=False):
         return nodes
 
 
-def request(port, path, *, body=None, token=None, idempotency_key=None, deadline=None):
+def request(port, path, *, method="GET", body=None, token=None, idempotency_key=None, deadline=None):
     timeout = 2 if deadline is None else min(2, deadline - time.monotonic())
     if timeout <= 0:
         raise TimeoutError("readiness deadline expired")
@@ -56,9 +56,9 @@ def request(port, path, *, body=None, token=None, idempotency_key=None, deadline
         if body is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(body)
-        conn.request("GET" if body is None else "POST", path, body=body, headers=headers)
+        conn.request(method, path, body=body, headers=headers)
         with conn.getresponse() as response:
-            return response.status, response.read()
+            return response.status, response.read(), response.getheader("Location")
     finally:
         conn.close()
 

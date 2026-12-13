@@ -11,7 +11,25 @@ use serde_json::json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let fixture = PathBuf::from(args.next().ok_or("missing fixture directory")?);
+    let target = args.next().ok_or("missing fixture directory")?;
+    if target == "--lite-offer" {
+        let address = args.next().ok_or("missing candidate")?.parse()?;
+        let (attempt, association) = lite_fixture::Client::prepare_attempt(
+            1,
+            vec![address],
+            pulsebeam_proto::state::CodecFormat::stock_h264(),
+        )?;
+        let offer = pulsebeam_proto::native_lite::Create {
+            room: args.next().ok_or("missing room")?,
+            association,
+            capabilities: attempt.capabilities().clone(),
+            successor_receipt: None,
+        };
+        offer.validate()?;
+        println!("{}", serde_json::to_string(&offer)?);
+        return Ok(());
+    }
+    let fixture = PathBuf::from(target);
     let fanouts = args
         .map(|count| count.parse::<usize>())
         .collect::<Result<Vec<_>, _>>()?;
@@ -76,8 +94,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         json!({
             "registry": registry,
             "token": token("fixture", vec![Action::Join])?,
-            "native_quic_profile": pulsebeam_proto::native_quic::PROFILE,
-            "native_quic_offer": pulsebeam_agent_quic::data_bindings::FabricOffer::CURRENT.encode(),
             "waves": waves,
             "receipts": receipts,
         })

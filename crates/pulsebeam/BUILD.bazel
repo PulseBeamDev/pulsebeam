@@ -887,7 +887,7 @@ rust_test(
         "@crates//:anyhow",
         "@crates//:reqwest",
     ],
-    visibility = ["//crates/pulsebeam-simulator:__pkg__"] if suffix else ["//agents/pulsebeam-agent-web:__pkg__"],
+    visibility = ["//crates/pulsebeam-simulator:__pkg__"] if suffix else ["//agents/pulsebeam-agent-web:__pkg__", "//release:__pkg__"],
 ) for suffix in ["", "-sim"]]
 
 rust_test(

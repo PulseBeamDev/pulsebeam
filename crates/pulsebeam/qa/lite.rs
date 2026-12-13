@@ -337,6 +337,15 @@ impl Client {
             let candidates = vec![socket.local_addr()];
             (socket, candidates)
         };
+        let (attempt, association) = Self::prepare_attempt(generation.get(), candidates, video)?;
+        Ok((socket, attempt, association))
+    }
+
+    pub fn prepare_attempt(
+        generation: u64,
+        candidates: Vec<std::net::SocketAddr>,
+        video: wire::CodecFormat,
+    ) -> Result<(ClientAttempt, pulsebeam_proto::native_lite::UdpAssociation)> {
         let mut seed = [0; 32];
         pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
         let rtp = wire::RtpCapabilities {
@@ -377,8 +386,8 @@ impl Client {
             client_to_edge: directional.clone(),
             edge_to_client: directional,
         };
-        let (attempt, association) = ClientAttempt::prepare(
-            generation.get(),
+        Ok(ClientAttempt::prepare(
+            generation,
             capabilities,
             candidates,
             pulsebeam_agent_lite::ConnectionLimits {
@@ -387,8 +396,7 @@ impl Client {
                 ..Default::default()
             },
             ConnectionEntropy::new(seed),
-        )?;
-        Ok((socket, attempt, association))
+        )?)
     }
 
     pub fn command(&mut self, command: AgentCommand) -> Result<()> {

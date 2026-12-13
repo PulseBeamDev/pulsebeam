@@ -132,7 +132,7 @@ rust_binary(
     edition = "2024",
     testonly = True,
     deps = [
-        "//agents/pulsebeam-agent-quic",
+        "//crates/pulsebeam:lite_fixture",
         "//crates/pulsebeam-auth",
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
         "//server/rust:packaged_server",

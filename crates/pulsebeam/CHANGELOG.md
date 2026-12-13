@@ -1,8 +1,6 @@
 ## Unreleased
 
-* Breaking: Native sessions now use `POST /api/v1/native/webrtc` or `POST /api/v1/native/quic`, then `PATCH` and `DELETE` at the returned session location. WHIP and WHEP are unchanged.
-* Breaking: remove `--quic-host`, `--quic-cert`, and `--quic-key`. Open the existing RTC UDP advertisement for QUIC and keep normal HTTPS verification for signaling. Each edge process generates its own QUIC identity, which the SDK pins from the HTTPS response.
-* Deploy matching Native SDKs and edges together. Drain old edge pools before switching traffic. To roll back, restore the matching previous SDK and edge images; the new edge does not accept the old Native wire protocol.
+* Breaking: WebRTC clients create sessions at `POST /api/v1/native/webrtc` and Lite clients at `POST /api/v1/native/lite`. Use the returned `Location` for renewal and close. WHIP and WHEP are unchanged.
 
 ## [pulsebeam-v0.4.9] - 2026-08-26
 

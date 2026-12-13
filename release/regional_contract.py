@@ -43,7 +43,7 @@ def loopback_received_bytes():
 def wait_for_cleanup(nodes, specs):
     for node, ports in zip(nodes, specs, strict=True):
         def participants_gone():
-            status, report = request(ports["internal"], "/metrics")
+            status, report, _ = request(ports["internal"], "/metrics")
             counts = metric_values(report, "pulsebeam_shard_participants_live")
             return status == 200 and counts and all(count == 0 for count in counts)
 
@@ -78,15 +78,6 @@ def run_profile(command, clients, nodes, specs, fanout, seconds, env):
         sample["cleanup_seconds"] = time.monotonic() - start - elapsed
     print("release profile sample:", json.dumps(sample), flush=True)
     return sample
-
-
-def bootstrap(ports, fixture, *, room="release-roster", authenticated=True):
-    return request(
-        ports["http"], "/api/v1/native/quic",
-        body={"profile": fixture["native_quic_profile"], "fabric": fixture["native_quic_offer"], "room": room},
-        token=fixture["token"] if authenticated else None,
-        idempotency_key=uuid.uuid4(),
-    )
 
 
 def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
@@ -157,7 +148,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                 print(log.read_text(errors="replace"))
                 if node.poll() is None:
                     try:
-                        _, metrics = request(ports["internal"], "/metrics")
+                        _, metrics, _ = request(ports["internal"], "/metrics")
                         print("\n".join(line for line in metrics.decode().splitlines()
                                         if line.startswith(("fabric_wan", "regional_", "fabric_rtp"))))
                     except OSError:
@@ -238,15 +229,34 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
             "--enroll-regional-boots",
         ], cwd=path, env=env, timeout=10, check=True)
 
+    def bootstrap(*, room="release-roster", authenticated=True):
+        port = specs[0]["http"]
+        token = fixture["token"] if authenticated else None
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp:
+            udp.bind(("::1", 0))
+            candidate = f"[::1]:{udp.getsockname()[1]}"
+            offer = json.loads(subprocess.check_output(
+                [fixture_tool, "--lite-offer", candidate, room], env=env, timeout=5,
+            ))
+            status, body, location = request(port, "/api/v1/native/lite", method="POST",
+                                             body=offer, token=token, idempotency_key=uuid.uuid4())
+            if status == 201:
+                answer = json.loads(body)
+                assert answer["room_id"] == room and answer["participant_id"] == "fixture"
+                assert location == "/api/v1/native/" + answer["connection_id"]
+                peer = answer["association"]
+                assert peer["role"] == "edge" and len(peer["fingerprint_sha256"]) == 32
+                assert f"[::1]:{specs[0]['rtc']}" in peer["candidates"]
+                assert request(port, location, method="DELETE", token=token)[0] == 204
+            return status
+
     def authorized():
-        status, body = bootstrap(specs[0], fixture)
+        status = bootstrap()
         assert status in {201, 503}, status
-        if status == 201:
-            assert len(json.loads(body)["attach_ticket"]) == 32
         return status == 201
 
     def peer_ready():
-        status, metrics = request(specs[0]["internal"], "/metrics")
+        status, metrics, _ = request(specs[0]["internal"], "/metrics")
         return status == 200 and b'regional_control_boot_slots{kind="direct",state="available"} 1' in metrics
 
     def peer_floor(index=0, peer=1):
@@ -255,15 +265,15 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         return (floor["generation"], floor["source"]["direct"]["media_leaf"])
 
     if recovery:
-        return active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, env, fixture)
+        return active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, env, fixture, bootstrap)
 
     with serve(0) as first:
-        assert bootstrap(specs[0], fixture, authenticated=False)[0] == 401
-        assert bootstrap(specs[0], fixture)[0] == 503
+        assert bootstrap(authenticated=False) == 401
+        assert bootstrap() == 503
         with serve(1):
             wait_for(first, authorized, "scoped admission did not become available")
             wait_for(first, peer_ready, "authenticated direct control not reported available")
-            assert bootstrap(specs[0], fixture, room="out-of-scope")[0] == 403
+            assert bootstrap(room="out-of-scope") == 403
             prior_generation, prior_pin = peer_floor()
             assert len(prior_pin) == 32
         # Use the exact same files and stable TLS credentials. Only the committed boot changes.
@@ -301,12 +311,12 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                 assert sample["exit"] == 0, f"clients failed at fanout {fanout}"
 
 
-def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, env, fixture):
+def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, env, fixture, bootstrap):
     def url(index):
         return f"http://127.0.0.1:{specs[index]['http']}"
 
     def metric_at(index, expected):
-        status, metrics = request(specs[index]["internal"], "/metrics")
+        status, metrics, _ = request(specs[index]["internal"], "/metrics")
         return status == 200 and expected.encode() in metrics.splitlines()
 
     def boot_ready():
@@ -331,15 +341,15 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
                "recovery": {"direct": url(3), "coordination": str(coordination)}}
     with ExitStack() as stack:
         affected, origin, direct = (stack.enter_context(serve(index)) for index in (0, 1, 3))
-        assert bootstrap(specs[0], fixture, authenticated=False)[0] == 401
-        assert bootstrap(specs[0], fixture)[0] == 503
+        assert bootstrap(authenticated=False) == 401
+        assert bootstrap() == 503
         relay = stack.enter_context(serve(2))
         wait_for(affected, lambda: metric_at(0, "regional_boot_discovery_clock_qualified 1"),
                  "routed boot discovery requires a synchronized kernel UTC/TAI clock on the local runner")
         wait_for(affected, boot_ready, "the only relay path and the direct control were not boot-admitted")
-        status, _ = bootstrap(specs[0], fixture)
+        status = bootstrap()
         assert status == 201, status
-        assert bootstrap(specs[0], fixture, room="out-of-scope")[0] == 403
+        assert bootstrap(room="out-of-scope") == 403
         prior = [peer_floor(index, 2) for index in (0, 1)]
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as witness:
             try:
