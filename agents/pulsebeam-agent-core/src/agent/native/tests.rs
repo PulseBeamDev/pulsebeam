@@ -1,10 +1,10 @@
 use super::*;
-use alloc::boxed::Box;
+use state::{control_source_lookup_result::Outcome, datagram::Request};
 
 use crate::tests::{
-    RunReconciliation,
+    RunReconciliation, assert_only_data_timers,
     control::{self, Control},
-    native_connection::{confirmed, connected, observe},
+    native_media, next_without_data_timer,
 };
 
 #[test]
@@ -16,7 +16,9 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
         MediaSlot::RemoteVideo(256),
         MediaSlot::RemoteAudio(256),
     ] {
-        let (mut agent, generation, _) = connected(crate::TopicRegistrations::default());
+        let (mut agent, control) = control::connected();
+        let generation = control.generation;
+        assert_only_data_timers(&mut agent);
         let format = state::CodecFormat::from(match slot.kind() {
             crate::MediaKind::Video => state::codec_format::Codec::Vp8(Default::default()),
             crate::MediaKind::Audio => state::codec_format::Codec::Opus(Default::default()),
@@ -219,37 +221,36 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
         assert!(agent.next_effect_after_turn().is_none());
     }
 
-    let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        ["a-source", "z-source"]
-            .into_iter()
-            .map(|id| {
-                confirmed(
-                    state::resource_key::Key::Publication(id.into()),
-                    0,
-                    state::confirmed_state::Value::Track(state::Track {
-                        publication_id: id.into(),
-                        participant_id: "remote".into(),
-                        room_id: "room".into(),
-                        track_id: "voice".into(),
-                        kind: Some(state::track::Kind::Audio(state::AudioTrack {
-                            format: Some(state::CodecFormat::from(
-                                state::codec_format::Codec::Opus(Default::default()),
-                            )),
-                        })),
-                    }),
-                )
-            })
-            .collect(),
-    );
+    let (mut agent, control) = control::connected();
+    let select = |id: &str| crate::TrackSelector {
+        room: "room".into(),
+        participant_id: "remote".into(),
+        track_id: id.into(),
+    };
+    let resolve = |agent: &mut Agent, id: &str| {
+        let Request::SourceLookup(query) = control.next(agent) else {
+            panic!("audio lookup")
+        };
+        assert_eq!(
+            query.source,
+            Some(select(id).address(state::TrackKind::Audio))
+        );
+        control.lookup(
+            agent,
+            query,
+            Outcome::Track(native_media::track(
+                id,
+                "remote",
+                id,
+                crate::MediaKind::Audio,
+            )),
+        );
+    };
     let mut desired = DesiredState {
         revision: agent.declared.revision + 1,
         connected: true,
         audio: crate::AudioSubscription {
-            pinned: vec!["z-source".into()],
+            selected: vec![select("z-source")],
             ..Default::default()
         },
         ..Default::default()
@@ -257,21 +258,23 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
     agent
         .command(AgentCommand::ReplaceDesired(desired.clone()))
         .unwrap();
-    let Some(Effect::Rtc(RtcEffect::AllocateMedia {
+    resolve(&mut agent, "z-source");
+    let Effect::Rtc(RtcEffect::AllocateMedia {
         operation,
         allocations,
         ..
-    })) = agent.next_effect_after_turn()
+    }) = next_without_data_timer(&mut agent)
     else {
         panic!("audio allocation")
     };
     assert_eq!(allocations[0].slot, MediaSlot::RemoteAudio(0));
     desired.revision += 1;
-    desired.audio.pinned.push("a-source".into());
+    desired.audio.selected.push(select("a-source"));
     agent
         .command(AgentCommand::ReplaceDesired(desired))
         .unwrap();
-    assert!(agent.next_effect_after_turn().is_none());
+    resolve(&mut agent, "a-source");
+    assert_only_data_timers(&mut agent);
     let active = agent.active.legacy_fixture();
     assert_eq!(
         active.media_allocation.as_ref().unwrap().operation,
@@ -331,7 +334,9 @@ fn capacity_releases_retry_in_fifo_order_and_ignore_replaced_offers() {
 
 #[test]
 fn allocation_claims_a_compatible_bootstrap_mid_without_an_offer() {
-    let (mut agent, generation, _) = connected(crate::TopicRegistrations::default());
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
+    assert_only_data_timers(&mut agent);
     let format = state::CodecFormat::from(state::codec_format::Codec::H264(Default::default()));
     let active = agent.active.legacy_fixture_mut();
     let kind = crate::MediaKind::Video;
@@ -410,7 +415,7 @@ fn allocation_claims_a_compatible_bootstrap_mid_without_an_offer() {
 
 #[test]
 fn bootstrap_receiver_checks_the_effective_source_format_before_claiming() {
-    let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
+    let (mut agent, control) = control::connected();
     let h264 = state::CodecFormat::from(state::codec_format::Codec::H264(Default::default()));
     let av1 = state::CodecFormat {
         mime_type: "video/av1".into(),
@@ -418,31 +423,36 @@ fn bootstrap_receiver_checks_the_effective_source_format_before_claiming() {
         channels: None,
         parameters: Vec::new(),
     };
-    observe(
-        &mut agent,
-        generation,
-        channel,
-        [("camera", h264.clone()), ("screen", av1)]
-            .into_iter()
-            .map(|(id, format)| {
-                confirmed(
-                    state::resource_key::Key::Publication(id.into()),
-                    0,
-                    state::confirmed_state::Value::Track(state::Track {
-                        publication_id: id.into(),
-                        participant_id: "remote".into(),
-                        room_id: "room".into(),
-                        track_id: id.into(),
-                        kind: Some(state::track::Kind::Video(state::VideoTrack {
-                            av1_whole_source: false,
-                            guarantees_video_dd: false,
-                            format: Some(format),
-                        })),
-                    }),
-                )
-            })
-            .collect(),
-    );
+    let mut desired = native_media::scoped_desired(2);
+    desired.publications.clear();
+    desired.audio = Default::default();
+    let mut screen = desired.video[0].clone();
+    screen.slot = 1;
+    screen.selector.as_mut().unwrap().track_id = "screen".into();
+    desired.video.push(screen);
+    agent
+        .command(AgentCommand::ReplaceDesired(desired))
+        .unwrap();
+    let queries = [control.next(&mut agent), control.next(&mut agent)];
+    for query in queries {
+        let Request::SourceLookup(query) = query else {
+            panic!("video lookup")
+        };
+        let id = &query.source.as_ref().unwrap().track_id;
+        let format = match id.as_str() {
+            "camera" => h264.clone(),
+            "screen" => av1.clone(),
+            _ => panic!("unexpected source"),
+        };
+        let track = state::Track {
+            kind: Some(state::track::Kind::Video(state::VideoTrack {
+                format: Some(format),
+                ..Default::default()
+            })),
+            ..native_media::track(id, "publisher", id, crate::MediaKind::Video)
+        };
+        control.lookup(&mut agent, query, Outcome::Track(track));
+    }
     let active = agent.active.legacy_fixture_mut();
     for (index, source, compatible) in [(0, "camera", true), (1, "screen", false)] {
         let slot = MediaSlot::RemoteVideo(index);
@@ -483,7 +493,9 @@ fn bootstrap_receiver_checks_the_effective_source_format_before_claiming() {
 #[test]
 fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
     use crate::client_sdp::{ApplyOutcome, Bindings, Error};
-    let (mut agent, generation, _) = connected(crate::TopicRegistrations::default());
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
+    assert_only_data_timers(&mut agent);
     let slot = MediaSlot::LocalVideo("v0".into());
     let resource = Resource::Publication {
         kind: state::TrackKind::Video,
@@ -705,7 +717,7 @@ fn media_retirement_is_correlated_and_cannot_clear_replacement_facts() {
         agent.active.legacy_fixture().media_leases[&slot].mid,
         "fenced"
     );
-    assert!(agent.next_effect_after_turn().is_none());
+    assert_only_data_timers(&mut agent);
 }
 
 #[test]
@@ -1222,81 +1234,44 @@ fn received_resource_state_projects_prejoin_and_owner_local_intent() {
 }
 
 #[test]
-fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disabled() {
-    let (mut agent, generation, control) = connected(Default::default());
+fn lookup_selects_exact_source_and_allocation_retries_only_after_release() {
+    let (mut agent, control) = control::connected();
+    let generation = control.generation;
     let selector = crate::TrackSelector {
         room: "room".into(),
         participant_id: "external".into(),
         track_id: "camera".into(),
     };
-    let resource = Resource::LogicalReception(MediaSlot::RemoteVideo(0));
-    let spec = |enabled| {
-        let mut spec = logical_subscription(
-            &selector,
-            state::TrackKind::Video,
-            Some(state::resource_settings::Receive::Video(Default::default())),
-        );
-        spec.settings.as_mut().unwrap().enabled = Some(enabled);
-        spec
+    let crate::ResourceResult::Owned { owner } = agent
+        .resource(crate::ResourceCommand::ClaimVideo {
+            selector: selector.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("video owner")
     };
-    let track = state::Track {
-        publication_id: "lookup-only-source".into(),
-        participant_id: selector.participant_id.clone(),
-        room_id: selector.room.clone(),
-        track_id: selector.track_id.clone(),
-        kind: Some(state::track::Kind::Video(state::VideoTrack {
-            av1_whole_source: false,
-            guarantees_video_dd: false,
-            format: Some(state::CodecFormat::from(state::codec_format::Codec::Vp8(
-                state::Vp8Parameters {},
-            ))),
-        })),
-    };
-
-    let stage = |agent: &mut Agent, enabled| {
-        agent
-            .active
-            .legacy_fixture_mut()
-            .state
-            .stage(resource.clone(), Some(spec(enabled)))
-            .unwrap();
-        let batch = state::codec::decode_client(
-            &agent
-                .active
-                .legacy_fixture_mut()
-                .state
-                .next_frame()
-                .unwrap()
-                .unwrap(),
-        )
+    agent
+        .resource(crate::ResourceCommand::ObserveVideo {
+            owner,
+            observation: crate::VideoObservation {
+                visible: true,
+                ..Default::default()
+            },
+        })
         .unwrap();
-        (
-            batch.records[0].owned,
-            batch.records[0].desired.as_ref().unwrap().revision,
-        )
+    let Request::SourceLookup(query) = control.next(&mut agent) else {
+        panic!("lookup")
     };
-    let confirm_offer = |agent: &mut Agent, reference, revision, enabled| {
-        observe(
-            agent,
-            generation,
-            control,
-            vec![confirmed(
-                state::resource_key::Key::Owned(reference),
-                revision,
-                state::confirmed_state::Value::LogicalSubscription(Box::new(
-                    state::LogicalSubscriptionState {
-                        data_v1: None,
-                        spec: Some(spec(enabled)),
-                        source_revision: if enabled { 1 } else { 2 },
-                        source: enabled.then(|| track.clone()),
-                        execution: None,
-                    },
-                )),
-            )],
-        );
-    };
-
-    let (reference, revision) = stage(&mut agent, true);
+    assert_eq!(
+        query.source,
+        Some(selector.address(state::TrackKind::Video))
+    );
+    let track = native_media::track(
+        "lookup-only-source",
+        &selector.participant_id,
+        &selector.track_id,
+        crate::MediaKind::Video,
+    );
     assert_eq!(
         selected(
             agent.active.legacy_fixture(),
@@ -1305,7 +1280,17 @@ fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disa
         ),
         None
     );
-    confirm_offer(&mut agent, reference, revision, true);
+    control.lookup(&mut agent, query, Outcome::Track(track.clone()));
+    let Effect::Rtc(RtcEffect::AllocateMedia {
+        operation,
+        allocations,
+        ..
+    }) = next_without_data_timer(&mut agent)
+    else {
+        panic!("receiver allocation")
+    };
+    let slot = allocations[0].slot.clone();
+    let resource = Resource::LogicalReception(slot.clone());
     let active = agent.active.legacy_fixture();
     assert!(active.state.tracks().is_empty());
     assert!(active.state.participants().is_empty());
@@ -1313,30 +1298,9 @@ fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disa
         selected(active, &selector, state::TrackKind::Video),
         Some(track.publication_id.as_str())
     );
-    let desired = crate::DesiredState {
-        video: vec![crate::VideoSubscription {
-            decode_target: None,
-            slot: 0,
-            publication_id: track.publication_id.clone(),
-            selector: Some(selector.clone()),
-            height: 0,
-            min_height: 0,
-            min_fps: 0,
-            priority: 0,
-        }],
-        ..Default::default()
-    };
     assert_eq!(
-        source_room_for_track(active, &desired, &track.publication_id),
+        source_room_for_track(active, &agent.desired, &track.publication_id),
         Some(selector.room.clone())
-    );
-    assert_eq!(
-        source_room_for_track(
-            active,
-            &crate::DesiredState::default(),
-            &track.publication_id
-        ),
-        None
     );
     assert_eq!(
         selected(
@@ -1361,20 +1325,7 @@ fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disa
         None
     );
 
-    // An unapplied capacity refusal must leave the logical offer reusable.
-    agent.desired = desired;
-    let slot = MediaSlot::RemoteVideo(0);
-    let active = agent.active.legacy_fixture_mut();
-    let mut want =
-        media_want(active, resource.clone(), &slot, Some(&track.publication_id)).unwrap();
-    want.offer = active
-        .state
-        .logical_offer(&resource)
-        .map(|(offer, _)| offer);
-    assert!(want.offer.is_some());
-    active.media_wanted.insert(slot.clone(), want.clone());
-    allocate_media(active, &mut agent.ids, &mut agent.effects);
-    let operation = active.media_allocation.as_ref().unwrap().operation;
+    let want = active.media_wanted[&slot].clone();
     assert!(agent.media_allocated(
         generation,
         operation,
@@ -1386,21 +1337,21 @@ fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disa
     assert!(active.media_capacity.contains(&slot));
     assert!(!active.media_blocked.contains_key(&slot));
     assert_eq!(
-        active.state.logical_offer(&resource).unwrap().0,
-        want.offer.unwrap()
+        selected(active, &selector, state::TrackKind::Video),
+        Some(track.publication_id.as_str())
     );
     allocate_media(active, &mut agent.ids, &mut agent.effects);
     assert!(
         active.media_allocation.is_none(),
         "no retry without release"
     );
-    let retiring = MediaSlot::RemoteVideo(1);
-    let healthy = MediaSlot::RemoteVideo(2);
+    let retiring = MediaSlot::RemoteVideo(u32::MAX - 1);
+    let healthy = MediaSlot::RemoteVideo(u32::MAX);
     for (slot, retired, mid) in [(&retiring, true, "retiring"), (&healthy, false, "healthy")] {
         active.media_leases.insert(
             slot.clone(),
             MediaLease {
-                resource: Resource::LogicalReception(slot.clone()),
+                resource: Resource::Reception(slot.clone()),
                 mid: mid.into(),
                 identity_pending: false,
                 retired,
@@ -1450,14 +1401,6 @@ fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disa
         crate::client_sdp::ApplyOutcome::NotApplied,
         rejected_format(),
     ));
-    let crate::ResourceResult::Owned { owner } = agent
-        .resource(crate::ResourceCommand::ClaimVideo {
-            selector: selector.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("video subscription owner");
-    };
     let failed = agent.video_subscription_state(owner).unwrap();
     assert_eq!(
         failed.admission,
@@ -1469,9 +1412,9 @@ fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disa
     assert_eq!(error.code, crate::ffi::ErrorCode::Unsupported);
     assert!(!error.message.contains("private MID"));
     let matched = super::super::SelectorMatch {
-        room: selector.room.clone(),
-        participant_id: selector.participant_id.clone(),
-        track_id: selector.track_id.clone(),
+        room: selector.room,
+        participant_id: selector.participant_id,
+        track_id: selector.track_id,
         kind: super::super::SelectorTrackKind::Video,
     };
     assert_eq!(
@@ -1488,31 +1431,8 @@ fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disa
         )
         .is_none()
     );
-
-    let (disabled_reference, disabled_revision) = stage(&mut agent, false);
-    assert!(
-        agent
-            .video_subscription_state(owner)
-            .unwrap()
-            .execution_error
-            .is_none()
-    );
-    assert_eq!(
-        selected(
-            agent.active.legacy_fixture(),
-            &selector,
-            state::TrackKind::Video
-        ),
-        None
-    );
-    assert_eq!(disabled_reference, reference);
-    confirm_offer(&mut agent, disabled_reference, disabled_revision, false);
-    assert_eq!(
-        selected(
-            agent.active.legacy_fixture(),
-            &selector,
-            state::TrackKind::Video
-        ),
-        None
-    );
+    agent
+        .resource(crate::ResourceCommand::Release { owner })
+        .unwrap();
+    assert!(agent.video_subscription_state(owner).is_err());
 }

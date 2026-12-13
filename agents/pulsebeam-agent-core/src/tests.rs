@@ -11,7 +11,7 @@ use crate::*;
 pub(crate) mod control;
 mod data_send;
 pub(crate) mod native_connection;
-mod native_media;
+pub(crate) mod native_media;
 mod reconciliation;
 mod room_intent;
 

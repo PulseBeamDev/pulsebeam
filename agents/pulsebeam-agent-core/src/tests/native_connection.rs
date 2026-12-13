@@ -1,26 +1,6 @@
 use super::*;
 use crate::ffi::{AgentState, AgentStatus, ErrorCode, ErrorInfo};
-use pulsebeam_proto::state::{self, codec};
-
-pub(crate) fn observe(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-    records: Vec<state::ServerStateRecord>,
-) {
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel,
-            binary: true,
-            payload: codec::encode_server(&state::ServerStateBatch {
-                records,
-                initial_complete: false,
-            })
-            .unwrap(),
-        }))
-        .unwrap();
-}
+use pulsebeam_proto::state;
 
 pub(crate) fn catalog_requests(
     agent: &mut Agent,
@@ -209,27 +189,6 @@ pub(super) fn joining_with_response(
     (agent, generation, channel)
 }
 
-pub(super) fn complete_initial_state(
-    agent: &mut Agent,
-    generation: Generation,
-    channel: ChannelId,
-) {
-    activate(agent, generation, channel);
-    observe(agent, generation, channel, vec![grant(1)]);
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel,
-            binary: true,
-            payload: codec::encode_server(&state::ServerStateBatch {
-                records: Vec::new(),
-                initial_complete: true,
-            })
-            .unwrap(),
-        }))
-        .unwrap();
-}
-
 pub(super) fn activate(agent: &mut Agent, generation: Generation, channel: ChannelId) {
     agent
         .handle(HostEvent::Rtc(RtcEvent::Connected { generation }))
@@ -246,13 +205,6 @@ pub(super) fn activate(agent: &mut Agent, generation: Generation, channel: Chann
             preparation: Ok(Default::default()),
         }))
         .unwrap();
-}
-
-pub(crate) fn connected(topics: crate::TopicRegistrations) -> (Agent, Generation, ChannelId) {
-    let (mut agent, generation, channel) = joining(topics);
-    complete_initial_state(&mut agent, generation, channel);
-    assert!(agent.next_effect_after_turn().is_none());
-    (agent, generation, channel)
 }
 
 #[test]

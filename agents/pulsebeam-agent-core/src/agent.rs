@@ -4327,14 +4327,14 @@ fn unique_header<'a>(response: &'a HttpResponse, name: &str) -> Result<Option<&'
 #[cfg(test)]
 mod preparation_tests {
     use super::*;
-    use crate::{DataChannelReliability, PreparedDataChannel, tests::RunReconciliation};
+    use crate::{DataChannelReliability, PreparedDataChannel};
 
     fn facts() -> PreparedDataChannel {
         PreparedDataChannel {
-            stream_id: 0,
+            stream_id: SCTP_RESOURCE_CHANNEL,
             negotiated: true,
-            ordered: true,
-            reliability: DataChannelReliability::Reliable,
+            ordered: false,
+            reliability: DataChannelReliability::MaxRetransmits(0),
             association_max_channels: None,
         }
     }
@@ -4356,8 +4356,13 @@ mod preparation_tests {
 
     #[test]
     fn preparation_is_generation_scoped_and_does_not_invent_capacity() {
-        let (mut agent, generation, channel) =
-            crate::tests::native_connection::connected(Default::default());
+        let (
+            mut agent,
+            crate::tests::control::Control {
+                generation,
+                channel,
+            },
+        ) = crate::tests::control::connected();
         let stale = agent.ids.generation();
         prepare(&mut agent, stale, channel, facts());
         prepare(
@@ -4381,16 +4386,21 @@ mod preparation_tests {
             Ok(known)
         );
         assert!(agent.attempt.is_none());
-        assert!(agent.next_effect_after_turn().is_none());
+        crate::tests::assert_only_data_timers(&mut agent);
     }
 
     #[test]
     fn changed_identity_is_latched_until_the_channel_is_retired() {
-        let (mut agent, generation, channel) =
-            crate::tests::native_connection::connected(Default::default());
+        let (
+            mut agent,
+            crate::tests::control::Control {
+                generation,
+                channel,
+            },
+        ) = crate::tests::control::connected();
         prepare(&mut agent, generation, channel, facts());
         let mut changed = facts();
-        changed.stream_id = 1;
+        changed.stream_id += 1;
         prepare(&mut agent, generation, channel, changed);
         prepare(&mut agent, generation, channel, facts());
         assert!(agent.active.legacy_fixture().data_preparations[&channel].is_err());
@@ -4409,8 +4419,8 @@ mod preparation_tests {
 
     #[test]
     fn bootstrap_rtp_callbacks_cannot_retarget_an_active_or_future_generation() {
-        let (mut agent, generation, _) =
-            crate::tests::native_connection::connected(Default::default());
+        let (mut agent, control) = crate::tests::control::connected();
+        let generation = control.generation;
         let applied = agent.active.legacy_fixture().media_preparation.clone();
         assert!(matches!(applied, Some(Ok(_))));
         agent

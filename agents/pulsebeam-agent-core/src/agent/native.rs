@@ -2034,11 +2034,11 @@ impl Agent {
         let demand = self.selectors.receiver_demand(&active.state, &self.desired);
         for (slot, want) in pending.wanted {
             if capacity_wait
-                && want.offer.is_some()
+                && slot.direction() == crate::MediaDirection::ReceiveOnly
                 && active.media_wanted.get(&slot) == Some(&want)
                 && media_needed(active, &demand, &slot, &want)
             {
-                // Only a confirmed release retries the same unmodified offer.
+                // A release may retry only this exact, still wanted receiver.
                 active.media_capacity.wait(slot, want);
                 continue;
             }

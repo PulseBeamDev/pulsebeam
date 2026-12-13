@@ -81,7 +81,7 @@ fn format(kind: MediaKind, direction: MediaDirection) -> state::CodecFormat {
     })
 }
 
-pub(super) fn track(id: &str, participant: &str, track_id: &str, kind: MediaKind) -> state::Track {
+pub(crate) fn track(id: &str, participant: &str, track_id: &str, kind: MediaKind) -> state::Track {
     media_track(id, participant, track_id, kind, MediaDirection::ReceiveOnly)
 }
 fn media_track(
@@ -247,7 +247,7 @@ pub(super) fn prepared_media(
     (bindings, capabilities)
 }
 
-pub(super) fn scoped_desired(revision: u64) -> DesiredState {
+pub(crate) fn scoped_desired(revision: u64) -> DesiredState {
     let mut state = desired(revision);
     state.video[0].publication_id.clear();
     state.video[0].selector = Some(TrackSelector {
