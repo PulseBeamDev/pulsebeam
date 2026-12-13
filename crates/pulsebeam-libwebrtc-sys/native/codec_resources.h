@@ -13,22 +13,21 @@
 
 namespace pulsebeam::webrtc_sys {
 
-class CoreBudgetEncoder final : public webrtc::VideoEncoder {
+class ControlledEncoder final : public webrtc::VideoEncoder {
  public:
-  CoreBudgetEncoder(std::unique_ptr<webrtc::VideoEncoder> encoder, int cores)
-      : encoder_(std::move(encoder)), cores_(cores) {}
+  explicit ControlledEncoder(std::unique_ptr<webrtc::VideoEncoder> encoder)
+      : encoder_(std::move(encoder)) {}
 
   void SetFecControllerOverride(webrtc::FecControllerOverride* controller) override {
     encoder_->SetFecControllerOverride(controller);
   }
   int32_t InitEncode(const webrtc::VideoCodec* codec, int32_t, size_t payload) override {
-    return encoder_->InitEncode(codec, cores_, payload);
+    return encoder_->InitEncode(codec, 1, payload);
   }
   int InitEncode(const webrtc::VideoCodec* codec, const Settings& settings) override {
     auto bounded = settings;
-    bounded.number_of_cores = cores_;
-    bounded.encoder_thread_limit = std::min(
-        bounded.encoder_thread_limit.value_or(cores_), cores_);
+    bounded.number_of_cores = 1;
+    bounded.encoder_thread_limit = std::min(bounded.encoder_thread_limit.value_or(1), 1);
     return encoder_->InitEncode(codec, bounded);
   }
   int32_t RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* callback) override {
@@ -57,17 +56,16 @@ class CoreBudgetEncoder final : public webrtc::VideoEncoder {
 
  private:
   std::unique_ptr<webrtc::VideoEncoder> encoder_;
-  const int cores_;
 };
 
-class CoreBudgetDecoder final : public webrtc::VideoDecoder {
+class ControlledDecoder final : public webrtc::VideoDecoder {
  public:
-  CoreBudgetDecoder(std::unique_ptr<webrtc::VideoDecoder> decoder, int cores)
-      : decoder_(std::move(decoder)), cores_(cores) {}
+  explicit ControlledDecoder(std::unique_ptr<webrtc::VideoDecoder> decoder)
+      : decoder_(std::move(decoder)) {}
 
   bool Configure(const Settings& settings) override {
     auto bounded = settings;
-    bounded.set_number_of_cores(cores_);
+    bounded.set_number_of_cores(1);
     return decoder_->Configure(bounded);
   }
   int32_t Decode(const webrtc::EncodedImage& image, int64_t render_ms) override {
@@ -88,14 +86,12 @@ class CoreBudgetDecoder final : public webrtc::VideoDecoder {
 
  private:
   std::unique_ptr<webrtc::VideoDecoder> decoder_;
-  const int cores_;
 };
 
-class CoreBudgetEncoderFactory final : public webrtc::VideoEncoderFactory {
+class ControlledEncoderFactory final : public webrtc::VideoEncoderFactory {
  public:
-  CoreBudgetEncoderFactory(std::unique_ptr<webrtc::VideoEncoderFactory> factory,
-                           int cores)
-      : factory_(std::move(factory)), cores_(cores) {}
+  explicit ControlledEncoderFactory(std::unique_ptr<webrtc::VideoEncoderFactory> factory)
+      : factory_(std::move(factory)) {}
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
     return factory_->GetSupportedFormats();
@@ -119,7 +115,7 @@ class CoreBudgetEncoderFactory final : public webrtc::VideoEncoderFactory {
       const webrtc::SdpVideoFormat& format) override {
     auto encoder = factory_->Create(environment, format);
     if (!encoder) return nullptr;
-    return std::make_unique<CoreBudgetEncoder>(std::move(encoder), cores_);
+    return std::make_unique<ControlledEncoder>(std::move(encoder));
   }
   std::unique_ptr<EncoderSelectorInterface> GetEncoderSelector() const override {
     return factory_->GetEncoderSelector();
@@ -127,14 +123,12 @@ class CoreBudgetEncoderFactory final : public webrtc::VideoEncoderFactory {
 
  private:
   std::unique_ptr<webrtc::VideoEncoderFactory> factory_;
-  const int cores_;
 };
 
-class CoreBudgetDecoderFactory final : public webrtc::VideoDecoderFactory {
+class ControlledDecoderFactory final : public webrtc::VideoDecoderFactory {
  public:
-  CoreBudgetDecoderFactory(std::unique_ptr<webrtc::VideoDecoderFactory> factory,
-                           int cores)
-      : factory_(std::move(factory)), cores_(cores) {}
+  explicit ControlledDecoderFactory(std::unique_ptr<webrtc::VideoDecoderFactory> factory)
+      : factory_(std::move(factory)) {}
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
     return factory_->GetSupportedFormats();
@@ -153,12 +147,11 @@ class CoreBudgetDecoderFactory final : public webrtc::VideoDecoderFactory {
       const webrtc::SdpVideoFormat& format) override {
     auto decoder = factory_->Create(environment, format);
     if (!decoder) return nullptr;
-    return std::make_unique<CoreBudgetDecoder>(std::move(decoder), cores_);
+    return std::make_unique<ControlledDecoder>(std::move(decoder));
   }
 
  private:
   std::unique_ptr<webrtc::VideoDecoderFactory> factory_;
-  const int cores_;
 };
 
 }  // namespace pulsebeam::webrtc_sys

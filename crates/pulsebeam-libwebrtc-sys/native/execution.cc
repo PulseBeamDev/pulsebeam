@@ -75,13 +75,11 @@ class CooperativeTaskQueue final : public webrtc::TaskQueueBase {
   using WorkerScope = CurrentTaskQueueSetter;
   CooperativeTaskQueue(std::shared_ptr<NativeTaskQueueFactory::State> state,
                        std::string name,
-                       webrtc::TaskQueueBase* identity = nullptr,
-                       bool lifecycle = true) noexcept
+                       webrtc::TaskQueueBase* identity = nullptr) noexcept
       : state_(std::move(state)), name_(std::move(name)),
-        identity_(identity ? identity : this), lifecycle_(lifecycle) {}
+        identity_(identity ? identity : this) {}
 
   webrtc::TaskQueueBase* identity() const { return identity_; }
-  bool lifecycle() const { return lifecycle_; }
 
   absl::string_view queue_name() const override { return name_; }
   void Delete() override;
@@ -100,7 +98,6 @@ class CooperativeTaskQueue final : public webrtc::TaskQueueBase {
   std::shared_ptr<NativeTaskQueueFactory::State> state_;
   std::string name_;
   webrtc::TaskQueueBase* identity_;
-  bool lifecycle_;
 };
 
 class CooperativeTaskQueueFactory final : public webrtc::TaskQueueFactory {
@@ -159,21 +156,6 @@ class SeededRandom final : public webrtc::RandomGenerator {
   std::uint64_t state_;
 };
 
-webrtc::TaskQueueFactory::Priority ToPriority(std::uint8_t priority) noexcept {
-  switch (priority) {
-    case 1:
-      return webrtc::TaskQueueFactory::Priority::kHigh;
-    case 2:
-      return webrtc::TaskQueueFactory::Priority::kVideo;
-    case 3:
-      return webrtc::TaskQueueFactory::Priority::kAudio;
-    case 4:
-      return webrtc::TaskQueueFactory::Priority::kLow;
-    default:
-      return webrtc::TaskQueueFactory::Priority::kNormal;
-  }
-}
-
 }  // namespace
 
 struct NativeManualClock::State {
@@ -215,17 +197,6 @@ struct NativeTaskQueueFactory::State {
   std::map<TaskKey, ScheduledTask> tasks;
   std::map<CooperativeTaskQueue*, std::size_t> running;
   std::map<CooperativeTaskQueue*, bool> deleted;
-};
-
-struct NativeTaskQueue::State {
-  explicit State(std::unique_ptr<webrtc::TaskQueueBase,
-                                 webrtc::TaskQueueDeleter> queue,
-                 std::unique_ptr<NativeProductionLease> production) noexcept
-      : production(std::move(production)), queue(std::move(queue)) {}
-
-  // Outlive queue deletion and task retirement.
-  std::unique_ptr<NativeProductionLease> production;
-  std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter> queue;
 };
 
 struct NativeEnvironment::State {
@@ -309,9 +280,7 @@ std::shared_ptr<NativeTaskQueueFactory::State> MakeCooperativeState(
 }
 
 std::size_t PumpClock(const std::shared_ptr<NativeManualClock::State>& clock,
-                      std::size_t budget,
-                      webrtc::TaskQueueBase* excluded = nullptr,
-                      bool lifecycle_only = false);
+                      std::size_t budget);
 std::int64_t ClockDeadline(
     const std::shared_ptr<NativeManualClock::State>& clock);
 
@@ -388,12 +357,9 @@ struct NativeDriverThread::State : webrtc::YieldInterface {
   }
   void YieldExecution() override {
     // Supported Event waits have finite engine-owned ready dependencies.
-    // Caller queues are never native lifecycle dependencies: pumping them
-    // here could hang even after the event was signaled if they self-repost.
     // Never move time or reenter a suspended queue.
     suspended_queues.push_back(webrtc::TaskQueueBase::Current());
-    PumpClock(clock.state, std::numeric_limits<std::size_t>::max(),
-              webrtc::TaskQueueBase::Current(), true);
+    PumpClock(clock.state, std::numeric_limits<std::size_t>::max());
     suspended_queues.pop_back();
   }
   ~State() {
@@ -410,7 +376,7 @@ struct NativeDriverThread::State : webrtc::YieldInterface {
       retirement->Drain();
       if (retirement->empty()) break;
       const auto progress = PumpClock(clock.state,
-          std::numeric_limits<std::size_t>::max(), nullptr, true);
+          std::numeric_limits<std::size_t>::max());
       retirement->Drain();
       if (retirement->empty()) break;
       if (progress == 0) retirement->Wait(generation);
@@ -550,14 +516,6 @@ NativeTaskQueueFactory::state() const noexcept {
   return state_;
 }
 
-NativeTaskQueue::NativeTaskQueue(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeTaskQueue::~NativeTaskQueue() = default;
-const std::unique_ptr<NativeTaskQueue::State>& NativeTaskQueue::state()
-    const noexcept {
-  return state_;
-}
-
 NativeEnvironment::NativeEnvironment(std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
 NativeEnvironment::~NativeEnvironment() = default;
@@ -659,63 +617,6 @@ bool task_queue_factory_uses_clock(const NativeTaskQueueFactory& factory,
   return factory.state()->clock == clock.state();
 }
 
-std::unique_ptr<NativeTaskQueue> create_task_queue(
-    const NativeTaskQueueFactory& factory,
-    rust::Slice<const std::uint8_t> name,
-    std::uint8_t priority) noexcept {
-  if (!task_queue_factory_is_current(factory)) return nullptr;
-  std::unique_ptr<NativeProductionLease> production;
-  if (!factory.state()->cooperative()) {
-    production = new_production_lease();
-    if (!production) return nullptr;
-  }
-  const absl::string_view queue_name(reinterpret_cast<const char*>(name.data()), name.size());
-  std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter> queue;
-  if (factory.state()->cooperative()) {
-    // This entry point creates public caller queues, unlike the factory
-    // installed into a native Environment for engine-owned media work.
-    queue.reset(new CooperativeTaskQueue(
-        factory.state(), std::string(queue_name), nullptr, false));
-  } else {
-    queue = factory.state()->default_factory->CreateTaskQueue(
-        queue_name, ToPriority(priority));
-  }
-  if (!queue) {
-    return nullptr;
-  }
-  return std::make_unique<NativeTaskQueue>(
-      std::make_unique<NativeTaskQueue::State>(std::move(queue), std::move(production)));
-}
-
-bool post_task(const NativeTaskQueue& queue,
-               rust::Box<RustTask> task) noexcept {
-  if (!queue.state() || !queue.state()->queue) {
-    return false;
-  }
-  queue.state()->queue->PostTask(
-      [task = std::move(task)]() mutable { run_task(std::move(task)); });
-  return true;
-}
-
-bool post_delayed_task(const NativeTaskQueue& queue,
-                       std::int64_t delay_us,
-                       rust::Box<RustTask> task) noexcept {
-  if (!queue.state() || !queue.state()->queue || delay_us < 0) {
-    return false;
-  }
-  if (delay_us == INT64_MAX) return false; // Duration is finite, not infinity.
-  queue.state()->queue->PostDelayedTask(
-      [task = std::move(task)]() mutable { run_task(std::move(task)); },
-      webrtc::TimeDelta::Micros(delay_us));
-  return true;
-}
-
-bool task_queue_is_current(const NativeTaskQueue& queue) noexcept { return queue.state()->queue->IsCurrent(); }
-rust::Vec<std::uint8_t> task_queue_name(const NativeTaskQueue& queue) noexcept {
-  rust::Vec<std::uint8_t> result;
-  for (auto byte : queue.state()->queue->queue_name()) result.push_back(static_cast<std::uint8_t>(byte));
-  return result;
-}
 namespace {
 using QueueState = NativeTaskQueueFactory::State;
 
@@ -734,10 +635,9 @@ std::vector<std::shared_ptr<QueueState>> ClockFactories(
   return result;
 }
 
-std::size_t PumpStates(const std::vector<std::shared_ptr<QueueState>>& states,
-                       std::size_t budget,
-                       webrtc::TaskQueueBase* excluded = nullptr,
-                       bool lifecycle_only = false) {
+std::size_t PumpClock(const std::shared_ptr<NativeManualClock::State>& clock,
+                      std::size_t budget) {
+  const auto states = ClockFactories(clock);
   for (const auto& state : states) {
     if (state->creator != std::this_thread::get_id()) return 0;
   }
@@ -752,8 +652,7 @@ std::size_t PumpStates(const std::vector<std::shared_ptr<QueueState>>& states,
       for (auto it = state->tasks.begin();
            it != state->tasks.end() && it->first.first <= now; ++it) {
         auto* queue = it->second.queue;
-        if ((lifecycle_only && !queue->lifecycle()) ||
-            state->running[queue] != 0 || queue->identity() == excluded ||
+        if (state->running[queue] != 0 ||
             std::find(suspended_queues.begin(), suspended_queues.end(),
                       queue->identity()) != suspended_queues.end()) continue;
         if (it->first < key) {
@@ -790,12 +689,6 @@ std::size_t PumpStates(const std::vector<std::shared_ptr<QueueState>>& states,
   return count;
 }
 
-std::size_t PumpClock(const std::shared_ptr<NativeManualClock::State>& clock,
-                      std::size_t budget, webrtc::TaskQueueBase* excluded,
-                      bool lifecycle_only) {
-  return PumpStates(ClockFactories(clock), budget, excluded, lifecycle_only);
-}
-
 std::int64_t ClockDeadline(
     const std::shared_ptr<NativeManualClock::State>& clock) {
   std::int64_t deadline = kNoDeadline;
@@ -814,26 +707,6 @@ bool task_queue_factory_is_current(
     const NativeTaskQueueFactory& factory) noexcept {
   return !factory.state()->cooperative() ||
          factory.state()->creator == std::this_thread::get_id();
-}
-
-std::size_t pump_ready_tasks(const NativeTaskQueueFactory& factory,
-                            std::size_t budget) noexcept {
-  if (!factory.state()->cooperative()) return 0;
-  return PumpStates({factory.state()}, budget);
-}
-
-std::size_t run_ready_tasks(const NativeTaskQueueFactory& factory) noexcept {
-  return pump_ready_tasks(factory, 1024);
-}
-
-std::int64_t next_task_deadline_us(
-    const NativeTaskQueueFactory& factory) noexcept {
-  const auto& state = factory.state();
-  if (!state->cooperative()) {
-    return kNoDeadline;
-  }
-  std::lock_guard lock(state->mutex);
-  return state->tasks.empty() ? kNoDeadline : state->tasks.begin()->first.first;
 }
 
 std::unique_ptr<NativeFieldTrials> parse_field_trials(rust::Str configuration) noexcept {

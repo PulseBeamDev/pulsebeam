@@ -1,23 +1,17 @@
-//! Actual graph-role dispatch and reservation error/ordinary Drop regressions.
+//! Reservation failure, ordinary Drop and nested retirement.
 use super::*;
 use crate::{ControlledWorld, PeerConfiguration, RtcEvent, RtcEventLogFactory, RtcEventLogger};
 use native_test_support::poll_native_until;
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread::ThreadId,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 struct Marker {
     released: Arc<AtomicBool>,
-    thread: Arc<Mutex<Option<ThreadId>>>,
 }
 impl Drop for Marker {
     fn drop(&mut self) {
-        *self.thread.lock().unwrap() = Some(std::thread::current().id());
         self.released.store(true, Ordering::SeqCst);
     }
 }
@@ -30,16 +24,13 @@ impl RtcEventLogFactory for Marker {
         Box::new(Quiet)
     }
 }
-fn new_marker() -> (Arc<Marker>, Arc<AtomicBool>, Arc<Mutex<Option<ThreadId>>>) {
+fn new_marker() -> (Arc<Marker>, Arc<AtomicBool>) {
     let released = Arc::new(AtomicBool::new(false));
-    let thread = Arc::new(Mutex::new(None));
     (
         Arc::new(Marker {
             released: released.clone(),
-            thread: thread.clone(),
         }),
         released,
-        thread,
     )
 }
 fn await_release(released: &AtomicBool) {
@@ -55,70 +46,8 @@ fn await_release(released: &AtomicBool) {
 }
 
 #[test]
-fn actual_owned_network_worker_and_signaling_tasks_cannot_self_join_or_release_lease_early() {
-    // Run this and other process clock/runtime tests with --test-threads=1.
-    for signaling in [false, true] {
-        for with_peer in [false, true] {
-            let (marker, released, _) = new_marker();
-            let weak = Arc::downgrade(&marker);
-            let actor = Session::builder(Default::default())
-                .event_log_factory(marker)
-                .build()
-                .unwrap();
-            let mut actor = std::thread::spawn(move || {
-                let mut actor = actor;
-                actor.create_raw_video_source().unwrap();
-                actor
-            })
-            .join()
-            .unwrap();
-            if with_peer {
-                let peer = actor.create_peer(Default::default()).unwrap();
-                // Leave an actual SDP operation pending for shutdown fencing.
-                actor.create_offer(peer).unwrap();
-            }
-            let owner = Arc::new(Mutex::new(Some(actor)));
-            let callback_owner = owner.clone();
-            let (dropped_tx, dropped_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel();
-            let (returned_tx, returned_rx) = mpsc::channel();
-            let caller = std::thread::current().id();
-            {
-                let guard = owner.lock().unwrap();
-                assert!(guard.as_ref().unwrap().factory.post_owned_role_for_test(
-                    signaling,
-                    move || {
-                        assert_ne!(std::thread::current().id(), caller);
-                        let actor = callback_owner.lock().unwrap().take().unwrap();
-                        drop(actor);
-                        dropped_tx.send(()).unwrap();
-                        // Keep this real graph-owned native task alive after
-                        // handoff. Its role/production lease must not be released
-                        // until the caller permits this callback to return.
-                        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                        returned_tx.send(()).unwrap();
-                    }
-                ));
-            }
-            dropped_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("final actor Drop blocked on its own SDK role");
-            assert!(owner.lock().unwrap().is_none());
-            assert!(
-                ControlledWorld::acquire(948, Duration::from_secs(3)).is_err(),
-                "production lease released while its actual owned-role task was still running"
-            );
-            release_tx.send(()).unwrap();
-            returned_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            await_release(&released);
-            assert!(weak.upgrade().is_none());
-        }
-    }
-}
-
-#[test]
 fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unused_worker() {
-    let (marker, released, _) = new_marker();
+    let (marker, released) = new_marker();
     let weak = Arc::downgrade(&marker);
     FAIL_NEXT_RESERVATION.with(|flag| flag.set(true));
     let error = Session::builder(Default::default())
@@ -134,7 +63,7 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
     );
     await_release(&released);
     for closed in [false, true] {
-        let (marker, released, _) = new_marker();
+        let (marker, released) = new_marker();
         let weak = Arc::downgrade(&marker);
         let mut actor = Session::builder(Default::default())
             .event_log_factory(marker)
@@ -171,46 +100,6 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
     }
 }
 
-#[test]
-fn caller_owned_native_queue_survives_migrated_actor_final_drop() {
-    let factory = crate::TaskQueueFactory::default_threaded().unwrap();
-    let mut queue = factory
-        .create_queue("caller-owned-retirement", crate::QueuePriority::Normal)
-        .unwrap();
-    let (marker, released, _) = new_marker();
-    let weak = Arc::downgrade(&marker);
-    let mut actor = Session::builder(Default::default())
-        .environment(crate::Environment::builder().task_queue_factory(&factory))
-        .event_log_factory(marker)
-        .build()
-        .unwrap();
-    actor.create_raw_video_source().unwrap();
-    let actor = std::thread::spawn(move || actor).join().unwrap();
-    let (dropped_tx, dropped_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    assert!(queue.post(move || {
-        drop(actor);
-        dropped_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    }));
-    dropped_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("actor final Drop blocked on a disjoint caller-owned queue");
-    release_tx.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    poll_native_until(deadline, || released.load(Ordering::SeqCst).then_some(()))
-        .expect("caller queue retained the actor environment after its final Drop");
-    assert!(weak.upgrade().is_none());
-    let (alive_tx, alive_rx) = mpsc::channel();
-    assert!(queue.post(move || alive_tx.send(()).unwrap()));
-    alive_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("actor teardown closed the caller-owned native queue");
-    queue.close();
-    drop((queue, factory));
-    await_release(&released);
-}
-
 struct NestedOwner {
     child: Mutex<Option<Session>>,
     callback_finished: Arc<AtomicBool>,
@@ -232,7 +121,7 @@ impl RtcEventLogFactory for NestedOwner {
 
 #[test]
 fn selected_native_provider_final_drop_can_retire_a_nested_migrated_actor() {
-    let (marker, released, _) = new_marker();
+    let (marker, released) = new_marker();
     let weak = Arc::downgrade(&marker);
     let child = Session::builder(Default::default())
         .event_log_factory(marker)

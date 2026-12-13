@@ -127,7 +127,14 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
         session.try_channel_event(channel).unwrap(),
         Some(DataChannelEvent::SendComplete(_))
     ));
+    let before_pump = world.now();
+    assert_eq!(world.pump(0).dispatched, 0);
+    let partial = world.pump(7);
+    assert_eq!(partial.dispatched, 7);
+    assert!(partial.ready);
+    assert_eq!(partial.next_deadline, Some(before_pump));
     assert!(!world.pump(1024).blocked);
+    assert_eq!(world.now(), before_pump);
     while let Some(event) = session.try_channel_event(channel).unwrap() {
         if let DataChannelEvent::SendComplete(done) = event {
             assert!(admitted.remove(&done.send_id.get()));

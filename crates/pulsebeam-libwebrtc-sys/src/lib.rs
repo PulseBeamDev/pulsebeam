@@ -46,7 +46,6 @@ mod event_log;
 mod event_log_values;
 pub use event_log_values::*;
 mod execution;
-mod execution_resources;
 mod field_trials;
 mod network;
 mod timestamp;
@@ -76,7 +75,7 @@ pub(crate) use event_log::{
     RustRtcEventLog, RustRtcEventLogFactory, rust_event_log_create, rust_event_log_log,
     rust_event_log_present,
 };
-pub(crate) use execution::{RustRuntimeEnvironmentRetention, RustTask, run_task};
+pub(crate) use execution::RustRuntimeEnvironmentRetention;
 pub use field_trials::{FieldTrials, FieldTrialsError};
 pub(crate) use readiness::{RustReadiness, notify_readiness};
 
@@ -104,10 +103,8 @@ pub use encoded_video::{EncodedVideoAccessUnit, EncodedVideoProfile};
 use encoded_video::{EncodedVideoInput, EncodedVideoSource};
 pub use execution::{
     BuildEnvironmentError, ControlledPeerDriver, ControlledWorld, Environment, EnvironmentBuilder,
-    MAX_CONTROLLED_TIME, ManualClock, PumpResult, QueuePriority, TaskQueue, TaskQueueFactory,
-    WorldAcquireError,
+    MAX_CONTROLLED_TIME, ManualClock, PumpResult, TaskQueueFactory, WorldAcquireError,
 };
-pub use execution_resources::{CodecCoreBudget, ExecutionResources, InvalidCodecCoreBudget};
 #[cfg(feature = "native")]
 pub use ffi::AudioDeviceLayer;
 pub use ffi::SrtpPreference;

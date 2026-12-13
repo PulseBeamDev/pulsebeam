@@ -378,7 +378,6 @@ pub(crate) struct FactorySettings {
     pub(crate) audio_layer: ffi::AudioDeviceLayer,
     pub(crate) event_log_factory: Option<std::sync::Arc<dyn crate::RtcEventLogFactory>>,
     pub(crate) audio_processing: Option<crate::AudioProcessingConfig>,
-    pub(crate) execution_resources: Option<crate::ExecutionResources>,
 }
 
 pub(crate) struct ControlledBinding {
@@ -473,8 +472,6 @@ impl FactorySettings {
                         .and_then(|factory| factory.as_ref()),
                 ),
                 optional_ptr(readiness.as_ref()),
-                crate::ExecutionResources::resolve(self.execution_resources, driver.is_some())
-                    .codec_core_budget_bits(),
                 &self.audio_processing.map_or(
                     ffi::FfiAudioProcessingConfig {
                         enabled: false,
@@ -572,18 +569,6 @@ impl FactoryInner {
 pub struct PeerConnectionFactory(Rc<FactoryInner>);
 
 impl PeerConnectionFactory {
-    #[cfg(test)]
-    pub(crate) fn post_owned_role_for_test(
-        &self,
-        signaling: bool,
-        task: impl FnOnce() + Send + 'static,
-    ) -> bool {
-        ffi::factory_post_role_for_test(
-            self.native(),
-            signaling,
-            crate::execution::boxed_task(task),
-        )
-    }
     pub(crate) fn requires_deferred_teardown(&self) -> bool {
         ffi::factory_requires_deferred_teardown(self.native())
     }

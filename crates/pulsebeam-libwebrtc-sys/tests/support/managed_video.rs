@@ -20,13 +20,11 @@ struct Call<R: SessionRuntime> {
     events: Vec<String>,
 }
 impl<R: SessionRuntime> Call<R> {
-    fn new(runtimes: [R; 2], resources: Option<ExecutionResources>) -> Self {
+    fn new(runtimes: [R; 2]) -> Self {
         let mut sessions = runtimes.map(|runtime| {
-            let mut builder = Session::with_runtime(runtime, SessionConfig::default());
-            if let Some(resources) = resources {
-                builder = builder.execution_resources(resources);
-            }
-            builder.build().unwrap()
+            Session::with_runtime(runtime, SessionConfig::default())
+                .build()
+                .unwrap()
         });
         let peers = sessions
             .each_mut()
@@ -196,7 +194,6 @@ struct Observation {
 struct VideoCase<'a> {
     codec_name: &'a str,
     parameters: &'a [(&'a str, &'a str)],
-    resources: Option<ExecutionResources>,
     mode: ObservationMode,
 }
 
@@ -210,7 +207,6 @@ fn application<R: SessionRuntime>(
     let VideoCase {
         codec_name,
         parameters,
-        resources,
         mode,
     } = case;
     let dual_observation = mode != ObservationMode::RawOnly;
@@ -238,7 +234,7 @@ fn application<R: SessionRuntime>(
     let encoded_callbacks = Shared::<CallbackState<Vec<_>>>::default();
     let observer_dropped = Shared::<CallbackFlag>::default();
     let encoded_observer_dropped = Shared::<CallbackFlag>::default();
-    let mut call = Call::new(runtimes, resources);
+    let mut call = Call::new(runtimes);
     let source = call.sessions[0].create_raw_video_source().unwrap();
     let transceiver = call.sessions[0]
         .publish_video(
@@ -598,7 +594,6 @@ fn application<R: SessionRuntime>(
 fn run_observed(
     codec_name: &str,
     parameters: &[(&str, &str)],
-    resources: Option<ExecutionResources>,
     mode: ObservationMode,
 ) -> Observation {
     eprintln!("CONTROLLED_MEDIA_BEGIN");
@@ -618,7 +613,6 @@ fn run_observed(
             VideoCase {
                 codec_name,
                 parameters,
-                resources,
                 mode,
             },
             || {
@@ -645,14 +639,6 @@ fn run_observed(
     observation
 }
 
-fn run(
-    codec_name: &str,
-    parameters: &[(&str, &str)],
-    resources: Option<ExecutionResources>,
-) -> Observation {
-    run_observed(codec_name, parameters, resources, ObservationMode::RawOnly)
-}
-
 /// Composition proof for the existing native encoder, ordered encoded
 /// observation, and native I420 decoder. Prerecorded input is separately
 /// retained and qualified by the consumer's encoded-source scenarios.
@@ -664,8 +650,8 @@ pub fn check_dual_observation() {
         ObservationMode::DualClosePeer,
         ObservationMode::DualShutdown,
     ] {
-        let first = run_observed("H264", parameters, None, mode);
-        let second = run_observed("H264", parameters, None, mode);
+        let first = run_observed("H264", parameters, mode);
+        let second = run_observed("H264", parameters, mode);
         assert_eq!(
             first, second,
             "same-receiver dual native observation must replay: {mode:?}"
@@ -683,8 +669,8 @@ pub fn check_decoded_callbacks() {
         ObservationMode::CallbackOverflow,
         ObservationMode::CallbackPanic,
     ] {
-        let first = run_observed("H264", parameters, None, mode);
-        let second = run_observed("H264", parameters, None, mode);
+        let first = run_observed("H264", parameters, mode);
+        let second = run_observed("H264", parameters, mode);
         assert_eq!(
             first, second,
             "actual decoded callback observation must replay: {mode:?}"
@@ -702,8 +688,8 @@ pub fn check_encoded_callbacks() {
         ObservationMode::EncodedCallbackOverflow,
         ObservationMode::EncodedCallbackPanic,
     ] {
-        let first = run_observed("H264", parameters, None, mode);
-        let second = run_observed("H264", parameters, None, mode);
+        let first = run_observed("H264", parameters, mode);
+        let second = run_observed("H264", parameters, mode);
         assert_eq!(
             first, second,
             "native encoded callbacks must replay: {mode:?}"
@@ -712,76 +698,45 @@ pub fn check_encoded_callbacks() {
 }
 
 #[allow(dead_code)]
-pub fn check_multicore_replay(trace_path_variable: &str) {
-    let resources = ExecutionResources {
-        codec_core_budget: Some(pulsebeam_webrtc_sys::CodecCoreBudget::new(8).unwrap()),
-    };
-    let first = run("VP8", &[], Some(resources));
-    let second = run("VP8", &[], Some(resources));
+pub fn check_replay(codec_name: &str, parameters: &[(&str, &str)], trace_path_variable: &str) {
+    let first = run_observed(codec_name, parameters, ObservationMode::RawOnly);
+    let second = run_observed(codec_name, parameters, ObservationMode::RawOnly);
     assert!(
         first == second,
-        "stock VP8 cores8 native replay differs: events_equal={}, frames_equal={}, observed_us={:?}",
+        "native {codec_name} replay differs: events_equal={}, frames_equal={}, capture_us={:?}, observed_us={:?}, rtp={:?}",
         first.events == second.events,
         first.frames == second.frames,
-        [first.observed_at_us, second.observed_at_us],
+        [
+            first
+                .frames
+                .iter()
+                .map(|frame| frame.timestamp_us)
+                .collect::<Vec<_>>(),
+            second
+                .frames
+                .iter()
+                .map(|frame| frame.timestamp_us)
+                .collect::<Vec<_>>(),
+        ],
+        [
+            (first.observed_at_us, first.media_elapsed_us),
+            (second.observed_at_us, second.media_elapsed_us),
+        ],
+        [
+            first
+                .frames
+                .iter()
+                .map(|frame| frame.rtp_timestamp)
+                .collect::<Vec<_>>(),
+            second
+                .frames
+                .iter()
+                .map(|frame| frame.rtp_timestamp)
+                .collect::<Vec<_>>(),
+        ],
     );
     if let Some(path) = std::env::var_os(trace_path_variable) {
-        std::fs::write(path, serde_json::to_vec(&first).unwrap()).unwrap();
-    }
-}
-
-#[allow(dead_code)]
-pub fn check_replay(
-    codec_name: &str,
-    parameters: &[(&str, &str)],
-    host_probe_variable: &str,
-    trace_path_variable: &str,
-) {
-    // Optional diagnostic negative control deliberately selects native host
-    // resources, whose worker behavior is NOT qualified by this default policy.
-    let observation = if std::env::var_os(host_probe_variable).is_some() {
-        run(codec_name, parameters, Some(ExecutionResources::default()))
-    } else {
-        let first = run(codec_name, parameters, None);
-        let second = run(codec_name, parameters, None);
-        assert!(
-            first == second,
-            "native {codec_name} replay differs: events_equal={}, frames_equal={}, capture_us={:?}, observed_us={:?}, rtp={:?}",
-            first.events == second.events,
-            first.frames == second.frames,
-            [
-                first
-                    .frames
-                    .iter()
-                    .map(|frame| frame.timestamp_us)
-                    .collect::<Vec<_>>(),
-                second
-                    .frames
-                    .iter()
-                    .map(|frame| frame.timestamp_us)
-                    .collect::<Vec<_>>(),
-            ],
-            [
-                (first.observed_at_us, first.media_elapsed_us),
-                (second.observed_at_us, second.media_elapsed_us),
-            ],
-            [
-                first
-                    .frames
-                    .iter()
-                    .map(|frame| frame.rtp_timestamp)
-                    .collect::<Vec<_>>(),
-                second
-                    .frames
-                    .iter()
-                    .map(|frame| frame.rtp_timestamp)
-                    .collect::<Vec<_>>(),
-            ],
-        );
-        first
-    };
-    if let Some(path) = std::env::var_os(trace_path_variable) {
         // File I/O is outside native lifecycle markers, never native progress.
-        std::fs::write(path, serde_json::to_vec(&observation).unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&first).unwrap()).unwrap();
     }
 }

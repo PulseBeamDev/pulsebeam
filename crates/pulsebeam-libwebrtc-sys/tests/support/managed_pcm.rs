@@ -2,7 +2,7 @@
 use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use serde::Serialize;
-use std::{cell::RefCell, collections::HashMap, net::IpAddr, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, net::IpAddr, time::Duration};
 
 #[path = "pcm_periodic.rs"]
 mod periodic;
@@ -147,13 +147,27 @@ impl Call {
 
     fn retire_graph(mut self) -> Vec<String> {
         for (index, receiver) in self.receivers.map(Option::unwrap).iter().enumerate() {
-            self.sessions[index].close_media_sink(*receiver).unwrap();
-            self.sessions[index].close_peer(self.peers[index]).unwrap();
-            self.sessions[index].shutdown().unwrap();
+            let session = &mut self.sessions[index];
+            let peer = self.peers[index];
+            let pending = session.request_stats(peer).unwrap();
+            session.close_media_sink(*receiver).unwrap();
+            session.close_peer(peer).unwrap();
+            let mut settled = false;
+            while let Some(event) = session.try_peer_event(peer).unwrap() {
+                match event {
+                    SessionEvent::OperationComplete(done) if done.operation_id == pending => {
+                        assert!(done.result.is_err())
+                    }
+                    SessionEvent::Stats(stats) if stats.operation_id == pending => (),
+                    _ => continue,
+                }
+                assert!(!settled);
+                settled = true;
+            }
+            assert!(settled);
+            session.shutdown().unwrap();
         }
         let events = std::mem::take(&mut self.events);
-        // Final native peer/factory/Call destruction is part of this operation,
-        // not deferred to the caller after the execution context is restored.
         drop(self);
         events
     }
@@ -308,17 +322,6 @@ struct Trace {
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
-struct QueueTeardown {
-    queue_name: Vec<u8>,
-    started_at_us: u128,
-    returned_at_us: u128,
-    entered_current: bool,
-    exited_current: bool,
-    caller_current_after: bool,
-    pumps: usize,
-}
-
-#[derive(Debug, Eq, PartialEq, Serialize)]
 struct Observation {
     events: Vec<String>,
     codec_rtpmap: String,
@@ -332,8 +335,6 @@ struct Observation {
     rtp_packets: [usize; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     periodic: Option<periodic::Observation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    queue_teardown: Option<QueueTeardown>,
 }
 
 fn has_tone(samples: &[i16], period: usize) -> bool {
@@ -364,7 +365,6 @@ fn application(
     runtimes: [ManagedRuntime; 2],
     case: PcmCase<'_>,
     reports: Option<&Shared<periodic::Audit>>,
-    finish: impl FnOnce(Call) -> Vec<String>,
     mut progress: impl FnMut(Duration),
     mut now: impl FnMut() -> Duration,
 ) -> Observation {
@@ -496,7 +496,7 @@ fn application(
     });
     let before_close = now();
     let encoded = call.encoded.clone();
-    let events = finish(call);
+    let events = call.retire_graph();
     assert_eq!(now(), before_close, "teardown advanced virtual time");
     let encoded = encoded.map(|audit| audit.read(Clone::clone));
     for frames in &encoded {
@@ -519,7 +519,6 @@ fn application(
         packets: Vec::new(),
         rtp_packets: [0; 2],
         periodic,
-        queue_teardown: None,
     }
 }
 
@@ -544,24 +543,6 @@ fn audio_rtp_header(bytes: &[u8], payload_type: u8) -> Option<Vec<u8>> {
     Some(bytes[..length].to_vec())
 }
 
-fn run_case(
-    processing: Option<&AudioProcessingConfig>,
-    capture_blocks: usize,
-    observe_periodic: bool,
-    impaired: bool,
-    queued_teardown: bool,
-) -> Trace {
-    run_codec_case(
-        "opus",
-        48000,
-        processing,
-        capture_blocks,
-        observe_periodic,
-        impaired,
-        queued_teardown,
-    )
-}
-
 fn run_codec_case(
     codec_name: &str,
     decoded_sample_rate_hz: u32,
@@ -569,7 +550,6 @@ fn run_codec_case(
     capture_blocks: usize,
     observe_periodic: bool,
     impaired: bool,
-    queued_teardown: bool,
 ) -> Trace {
     eprintln!("CONTROLLED_MEDIA_BEGIN");
     let observation = {
@@ -583,14 +563,6 @@ fn run_codec_case(
         let packets = RefCell::new(Vec::new());
         let mut sent_rtp = [0usize; 2];
         let reports = observe_periodic.then(Shared::default);
-        let queue = queued_teardown.then(|| {
-            Rc::new(
-                world
-                    .create_queue("stock-audio-close", QueuePriority::Normal)
-                    .unwrap(),
-            )
-        });
-        let mut queue_teardown = None;
         let mut observation = application(
             runtimes,
             PcmCase {
@@ -600,48 +572,6 @@ fn run_codec_case(
                 capture_blocks,
             },
             reports.as_ref(),
-            |call| {
-                let Some(queue) = queue else {
-                    return call.retire_graph();
-                };
-                assert!(!queue.is_current());
-                let started_at_us = world.now().as_micros();
-                let result = Rc::new(RefCell::new(None));
-                let completed = result.clone();
-                let callback_queue = queue.clone();
-                assert!(
-                    queue
-                        .post_local(move || {
-                            let entered_current = callback_queue.is_current();
-                            assert!(entered_current);
-                            let events = call.retire_graph();
-                            let exited_current = callback_queue.is_current();
-                            assert!(exited_current);
-                            *completed.borrow_mut() =
-                                Some((events, entered_current, exited_current));
-                        })
-                        .unwrap()
-                );
-                for pumps in 1..=10_000 {
-                    assert!(!world.pump(256).blocked);
-                    if let Some((events, entered_current, exited_current)) =
-                        result.borrow_mut().take()
-                    {
-                        assert!(!queue.is_current());
-                        queue_teardown = Some(QueueTeardown {
-                            queue_name: queue.name_bytes(),
-                            started_at_us,
-                            returned_at_us: world.now().as_micros(),
-                            entered_current,
-                            exited_current,
-                            caller_current_after: queue.is_current(),
-                            pumps,
-                        });
-                        return events;
-                    }
-                }
-                panic!("stock audio teardown from caller queue stalled");
-            },
             |step| {
                 assert!(!world.pump(256).blocked);
                 while let Some(packet) = network.next_packet() {
@@ -683,7 +613,6 @@ fn run_codec_case(
         if let Some(audit) = reports {
             observation.periodic.as_mut().unwrap().reports = audit.snapshot();
         }
-        observation.queue_teardown = queue_teardown;
         let wire = packets.into_inner();
         let emitted = observation.encoded.each_ref().map(|frames| {
             frames
@@ -732,25 +661,12 @@ fn run_codec_case(
     reason = "only the short PCM and processing test crates use this entry point"
 )]
 pub fn check_replay(processing: Option<&AudioProcessingConfig>, trace_variable: &str) {
-    check_short_replay(processing, trace_variable, false);
-}
-
-#[allow(
-    dead_code,
-    reason = "only the queued PCM teardown test crate uses this entry point"
-)]
-pub fn check_queued_teardown_replay(trace_variable: &str) {
-    check_short_replay(None, trace_variable, true);
-}
-
-fn check_short_replay(
-    processing: Option<&AudioProcessingConfig>,
-    trace_variable: &str,
-    queued_teardown: bool,
-) {
-    let reference = processing.map(|_| run_case(None, 6, false, false, false));
-    let first_trace = run_case(processing, 6, false, false, queued_teardown);
-    let second_trace = run_case(processing, 6, false, false, queued_teardown);
+    let run = |processing: Option<&AudioProcessingConfig>| {
+        run_codec_case("opus", 48000, processing, 6, false, false)
+    };
+    let reference = processing.map(|_| run(None));
+    let first_trace = run(processing);
+    let second_trace = run(processing);
     // Write only after every complete native lifecycle, including on replay
     // failure. Retain each run's unmodified wire, not only the replay subset.
     if let Some(path) = std::env::var_os(trace_variable) {
@@ -767,15 +683,6 @@ fn check_short_replay(
                 serde_json::to_vec(reference).unwrap(),
             )
             .unwrap();
-        }
-    }
-    if queued_teardown {
-        for trace in [&first_trace, &second_trace] {
-            let q = trace.observation.queue_teardown.as_ref().unwrap();
-            assert_eq!(q.queue_name, b"stock-audio-close");
-            assert!(q.entered_current && q.exited_current && !q.caller_current_after);
-            assert_eq!(q.started_at_us, q.returned_at_us);
-            assert!(q.pumps > 0);
         }
     }
     if let Some(reference) = reference {
@@ -859,7 +766,6 @@ pub fn check_codec_sustained_replay(
         300,
         true,
         impaired,
-        false,
     );
     let second = run_codec_case(
         codec_name,
@@ -868,7 +774,6 @@ pub fn check_codec_sustained_replay(
         300,
         true,
         impaired,
-        false,
     );
     if let Some(path) = std::env::var_os(trace_variable) {
         let path = std::path::PathBuf::from(path);

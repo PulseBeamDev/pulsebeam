@@ -3,7 +3,8 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
 
 LIFETIME_TESTS = [
-    "managed_pcm_teardown",
+    "managed_pcm",
+    "production_connectivity",
     "production_sdk_wake_drop",
     "provider_environment_retention",
     "provider_panic_boundaries",

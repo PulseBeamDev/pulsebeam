@@ -336,15 +336,6 @@ pub struct SessionBuilder<R: SessionRuntime = ThreadedRuntime> {
 }
 
 impl<R: SessionRuntime> SessionBuilder<R> {
-    /// Explicit native Call resources, independent of media selection.
-    /// Without registration, the selected runtime supplies its factory default:
-    /// one core for caller-driven execution, native host detection for threaded.
-    /// An explicit unset budget still requests native host detection.
-    pub fn execution_resources(mut self, resources: crate::ExecutionResources) -> Self {
-        self.factory.execution_resources = Some(resources);
-        self
-    }
-
     /// Select stock PCM encoding, which is also the headless default.
     pub fn pcm_audio(mut self) -> Self {
         self.pcm_audio = true;
@@ -2042,7 +2033,6 @@ impl<R: SessionRuntime> Drop for Session<R> {
 mod retention_tests {
     use super::*;
     use crate::{SignalingState, ffi};
-    use std::rc::Rc;
 
     fn threaded_peer() -> (Session, SessionPeerId) {
         let mut session = Session::new(SessionConfig::default()).unwrap();
@@ -2091,14 +2081,7 @@ mod retention_tests {
             1
         );
         assert_eq!(world.now(), std::time::Duration::from_secs(3));
-        let caller = world
-            .create_queue("caller", crate::QueuePriority::Normal)
-            .unwrap();
-        let ran = Rc::new(Cell::new(false));
-        let flag = ran.clone();
-        assert!(caller.post_local(move || flag.set(true)).unwrap());
         session.close_peer(peer).unwrap();
-        assert!(!ran.get(), "close dispatched a caller-owned queue");
         let mut terminals = 0;
         while let Some(event) = session.try_peer_event(peer).unwrap() {
             match event {
@@ -2112,7 +2095,7 @@ mod retention_tests {
         }
         assert_eq!(terminals, 1);
         world.pump(256);
-        assert!(ran.get());
+        assert!(session.try_peer_event(peer).unwrap().is_none());
         assert_eq!(world.now(), std::time::Duration::from_secs(3));
     }
     #[test]

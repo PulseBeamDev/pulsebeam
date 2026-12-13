@@ -451,13 +451,10 @@ pub(super) mod ffi {
         fn rust_event_log_log(logger: &RustRtcEventLog, event: &NativeRtcEvent);
         type RustReadiness;
         fn notify_readiness(readiness: &RustReadiness);
-        type RustTask;
         type RustRuntimeEnvironmentRetention;
         type RustVideoEncoderFactory;
         type Environment;
         type RustVideoEncoder;
-
-        fn run_task(task: Box<RustTask>);
 
         fn encoder_factory_create(factory: &RustVideoEncoderFactory) -> Box<RustVideoEncoder>;
         fn encoder_init_value(
@@ -569,7 +566,6 @@ pub(super) mod ffi {
         ) -> UniquePtr<NativeRtcEventLogFactory>;
         type NativeEnvironment;
         type NativeManualClock;
-        type NativeTaskQueue;
         type NativeTaskQueueFactory;
         type NativeDriverThread;
         type NativeSimulatedNetwork;
@@ -620,11 +616,6 @@ pub(super) mod ffi {
         type NativeEncodedImageCallback;
         type NativePeerConnectionFactory;
         fn factory_requires_deferred_teardown(factory: &NativePeerConnectionFactory) -> bool;
-        fn factory_post_role_for_test(
-            factory: &NativePeerConnectionFactory,
-            signaling: bool,
-            task: Box<RustTask>,
-        ) -> bool;
         type NativePeerConnection;
         type NativeDataChannel;
         type NativeScreenCapture;
@@ -761,23 +752,10 @@ pub(super) mod ffi {
             factory: &NativeTaskQueueFactory,
             clock: &NativeManualClock,
         ) -> bool;
-        fn create_task_queue(
-            factory: &NativeTaskQueueFactory,
-            name: &[u8],
-            priority: u8,
-        ) -> UniquePtr<NativeTaskQueue>;
         type NativeProductionLease;
         fn new_production_lease() -> UniquePtr<NativeProductionLease>;
         type NativeReadiness;
         fn new_readiness(readiness: Box<RustReadiness>) -> UniquePtr<NativeReadiness>;
-        fn post_task(queue: &NativeTaskQueue, task: Box<RustTask>) -> bool;
-        fn post_delayed_task(queue: &NativeTaskQueue, delay_us: i64, task: Box<RustTask>) -> bool;
-        fn task_queue_is_current(queue: &NativeTaskQueue) -> bool;
-        fn task_queue_name(queue: &NativeTaskQueue) -> Vec<u8>;
-        fn run_ready_tasks(factory: &NativeTaskQueueFactory) -> usize;
-        fn pump_ready_tasks(factory: &NativeTaskQueueFactory, budget: usize) -> usize;
-        fn next_task_deadline_us(factory: &NativeTaskQueueFactory) -> i64;
-
         unsafe fn create_environment(
             clock: *const NativeManualClock,
             factory: &NativeTaskQueueFactory,
@@ -917,7 +895,6 @@ pub(super) mod ffi {
             audio_layer: AudioDeviceLayer,
             event_log_factory: *const NativeRtcEventLogFactory,
             readiness: *const NativeReadiness,
-            codec_core_budget: i32,
             processing: &FfiAudioProcessingConfig,
             error: &mut String,
         ) -> UniquePtr<NativePeerConnectionFactory>;

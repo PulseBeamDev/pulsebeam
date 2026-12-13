@@ -1,12 +1,13 @@
 #[path = "support/native_wake.rs"]
 mod native_wake;
 
-use native_test_support::{CallbackFlag, CallbackState, Shared};
+#[path = "support/retirement.rs"]
+mod retirement;
+use native_test_support::{CallbackState, Shared};
 use native_wake::wait_for_readiness;
 use pulsebeam_webrtc_sys::*;
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::Ordering,
     task::{Context, Wake, Waker},
     thread,
     time::{Duration, Instant},
@@ -95,7 +96,7 @@ impl Events {
 
 struct NetworkDrop {
     owner: Shared<CallbackState<Option<Session>>>,
-    finished: Shared<CallbackFlag>,
+    fence: Shared<retirement::Fence>,
     rejected: Shared<CallbackState<Option<PeerErrorKind>>>,
     peer: SessionPeerId,
 }
@@ -105,15 +106,13 @@ impl Wake for NetworkDrop {
         reason = "the standard Wake interface gives the native callback shared ownership"
     )]
     fn wake(self: std::sync::Arc<Self>) {
-        self.owner.update(|owner| {
-            if let Some(mut session) = owner.take() {
-                self.rejected.update(|rejected| {
-                    *rejected = session.close_peer(self.peer).err().map(|error| error.kind);
-                });
-                drop(session);
-                self.finished.set(true, Ordering::SeqCst);
-            }
-        });
+        if let Some(mut session) = self.owner.update(Option::take) {
+            self.rejected.update(|rejected| {
+                *rejected = session.close_peer(self.peer).err().map(|error| error.kind);
+            });
+            drop(session);
+            self.fence.hold_callback();
+        }
     }
 }
 #[test]
@@ -239,12 +238,12 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         for channel in [outgoing, incoming] { while session.try_channel_event(channel).unwrap().is_some() {} }
         let owner = Shared::new(CallbackState::default());
         owner.update(|owner| *owner = Some(session));
-        let finished = Shared::<CallbackFlag>::default();
+        let fence = Shared::new(retirement::Fence::new());
         let rejected = Shared::<CallbackState<Option<PeerErrorKind>>>::default();
         let waker = Waker::from(
             Shared::new(NetworkDrop {
                 owner: owner.clone(),
-                finished: finished.clone(),
+                fence: fence.clone(),
                 rejected: rejected.clone(),
                 peer: peers[0],
             })
@@ -260,31 +259,13 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
                 )
                 .unwrap();
         });
-        while !finished.get(Ordering::SeqCst) {
-            assert!(
-                Instant::now() < deadline,
-                "network callback did not retire final actor"
-            );
-            wait_native_tick();
-        }
+        fence.verify();
         assert_eq!(
             rejected.read(|kind| *kind),
             Some(PeerErrorKind::InvalidState),
             "callback attempted synchronous native teardown"
         );
         assert!(owner.read(Option::is_none));
-        loop {
-            match ControlledWorld::acquire(1337, Duration::from_secs(2)) {
-                Ok(world) => { drop(world); break; }
-                Err(_) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "network-role deferred graph did not retire"
-                    );
-                    wait_native_tick();
-                }
-            }
-        }
         snapshot
     }).join().unwrap();
     assert!(

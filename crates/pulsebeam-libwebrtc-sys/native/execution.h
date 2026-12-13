@@ -18,7 +18,6 @@ class TaskQueueBase;
 
 namespace pulsebeam::webrtc_sys {
 
-struct RustTask;
 struct RustRuntimeEnvironmentRetention;
 struct RustReadiness;
 using NativeFieldTrials = webrtc::FieldTrialsView;
@@ -99,22 +98,6 @@ class NativeTaskQueueFactory final {
   std::shared_ptr<State> state_;
 };
 
-class NativeTaskQueue final {
- public:
-  struct State;
-
-  explicit NativeTaskQueue(std::unique_ptr<State> state) noexcept;
-  ~NativeTaskQueue();
-
-  NativeTaskQueue(const NativeTaskQueue&) = delete;
-  NativeTaskQueue& operator=(const NativeTaskQueue&) = delete;
-
-  const std::unique_ptr<State>& state() const noexcept;
-
- private:
-  std::unique_ptr<State> state_;
-};
-
 class NativeEnvironment final {
  public:
   struct State;
@@ -193,22 +176,6 @@ bool task_queue_factory_is_current(
     const NativeTaskQueueFactory& factory) noexcept;
 bool task_queue_factory_uses_clock(const NativeTaskQueueFactory& factory,
                                    const NativeManualClock& clock) noexcept;
-std::unique_ptr<NativeTaskQueue> create_task_queue(
-    const NativeTaskQueueFactory& factory,
-    rust::Slice<const std::uint8_t> name,
-    std::uint8_t priority) noexcept;
-bool post_task(const NativeTaskQueue& queue, rust::Box<RustTask> task) noexcept;
-bool post_delayed_task(const NativeTaskQueue& queue,
-                       std::int64_t delay_us,
-                       rust::Box<RustTask> task) noexcept;
-bool task_queue_is_current(const NativeTaskQueue& queue) noexcept;
-rust::Vec<std::uint8_t> task_queue_name(const NativeTaskQueue& queue) noexcept;
-std::size_t run_ready_tasks(const NativeTaskQueueFactory& factory) noexcept;
-std::size_t pump_ready_tasks(const NativeTaskQueueFactory& factory,
-                            std::size_t budget) noexcept;
-std::int64_t next_task_deadline_us(
-    const NativeTaskQueueFactory& factory) noexcept;
-
 std::unique_ptr<NativeFieldTrials> parse_field_trials(rust::Str configuration) noexcept;
 std::unique_ptr<NativeFieldTrials> environment_field_trials(const NativeEnvironment& environment) noexcept;
 std::unique_ptr<NativeFieldTrials> field_trials_copy(const NativeFieldTrials& view) noexcept;

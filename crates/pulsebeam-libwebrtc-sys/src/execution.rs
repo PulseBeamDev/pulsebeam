@@ -7,10 +7,6 @@ const NO_DEADLINE: i64 = i64::MIN;
 pub const MAX_CONTROLLED_TIME: Duration =
     Duration::from_micros((u32::MAX as u64 - 2_208_988_800) * 1_000_000 + 999_999);
 
-// Non-Send closures enter native code only through creator-thread cooperative
-// queues. Threaded posting methods continue to require Send closures.
-pub(crate) struct RustTask(Option<Box<dyn FnOnce() + 'static>>);
-
 // This box owns only Environment dependencies, never the Rc driver. The native
 // creator table retains it until all SDK copies release their scope ticket.
 pub(crate) struct RustRuntimeEnvironmentRetention {
@@ -22,27 +18,6 @@ impl Drop for RustRuntimeEnvironmentRetention {
         let _ = crate::provider_panic::catch_provider(|| drop(environment));
     }
 }
-impl Drop for RustTask {
-    fn drop(&mut self) {
-        let task = self.0.take();
-        let _ = crate::provider_panic::catch_provider(|| drop(task));
-    }
-}
-
-#[allow(
-    clippy::boxed_local,
-    reason = "CXX transfers ownership through this fixed Box ABI."
-)]
-pub(crate) fn run_task(mut task: Box<RustTask>) {
-    if let Some(task) = task.0.take() {
-        let _ = crate::provider_panic::catch_task(task);
-    }
-}
-
-pub(crate) fn boxed_task(task: impl FnOnce() + Send + 'static) -> Box<RustTask> {
-    Box::new(RustTask(Some(Box::new(task))))
-}
-
 fn duration_micros(duration: Duration) -> Option<i64> {
     i64::try_from(duration.as_micros()).ok()
 }
@@ -93,18 +68,6 @@ impl ManualClock {
     }
 }
 
-/// WebRTC task queue priority.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(u8)]
-pub enum QueuePriority {
-    #[default]
-    Normal = 0,
-    High = 1,
-    Video = 2,
-    Audio = 3,
-    Low = 4,
-}
-
 /// Thread-safe factory for either WebRTC's default queues or caller-driven queues.
 #[derive(Clone)]
 pub struct TaskQueueFactory(Arc<TaskQueueFactoryInner>);
@@ -144,84 +107,12 @@ impl TaskQueueFactory {
         }
     }
 
-    pub fn create_queue(
-        &self,
-        name: &str,
-        priority: QueuePriority,
-    ) -> Result<TaskQueue, BuildEnvironmentError> {
-        self.check_current()?;
-        if name.as_bytes().contains(&0) {
-            return Err(BuildEnvironmentError::InvalidQueueName);
-        }
-        self.create_queue_bytes(name.as_bytes(), priority)
-    }
-
-    /// Exact native name, including NUL and non-UTF-8 bytes.
-    pub fn create_queue_bytes(
-        &self,
-        name: &[u8],
-        priority: QueuePriority,
-    ) -> Result<TaskQueue, BuildEnvironmentError> {
-        self.check_current()?;
-        let native = ffi::create_task_queue(self.native(), name, priority as u8);
-        if native.is_null() {
-            Err(BuildEnvironmentError::NativeConstructionFailed)
-        } else {
-            Ok(TaskQueue {
-                native,
-                factory: self.clone(),
-                driver: None,
-                _creator_sequence: PhantomData,
-            })
-        }
-    }
-
-    /// Dispatch up to 1,024 ready cooperative tasks without moving time.
-    /// Returns zero for a default threaded factory or off the cooperative
-    /// factory's creator thread. Work may remain ready; use `pump` for a
-    /// caller-selected budget and a remaining-work snapshot.
-    pub fn run_ready(&self) -> usize {
-        self.pump(1_024).map_or(0, |result| result.dispatched)
-    }
-
-    /// Dispatch at most `budget` top-level tasks. Nested lifecycle yields do
-    /// not count against it. A zero budget never dispatches work.
-    pub fn pump(&self, budget: usize) -> Result<PumpResult, BuildEnvironmentError> {
-        self.check_current()?;
-        let blocked = controlled_dispatch_blocked();
-        let turn = (!blocked).then(controlled_owner_turn).flatten();
-        let dispatched = if blocked {
-            0
-        } else {
-            ffi::pump_ready_tasks(self.native(), budget)
-        };
-        drop(turn);
-        let next_deadline = self.next_deadline();
-        let ready = self
-            .0
-            .clock
-            .as_ref()
-            .is_some_and(|clock| next_deadline.is_some_and(|deadline| deadline <= clock.now()));
-        Ok(PumpResult {
-            dispatched,
-            blocked,
-            ready,
-            next_deadline,
-        })
-    }
-
     fn check_current(&self) -> Result<(), BuildEnvironmentError> {
         if ffi::task_queue_factory_is_current(self.native()) {
             Ok(())
         } else {
             Err(BuildEnvironmentError::WrongThread)
         }
-    }
-
-    /// Returns the next cooperative deadline, or `None` when no work is queued.
-    pub fn next_deadline(&self) -> Option<Duration> {
-        let deadline = ffi::next_task_deadline_us(self.native());
-        (deadline != NO_DEADLINE).then(|| Duration::from_micros(deadline as u64))
     }
 
     pub fn is_cooperative(&self) -> bool {
@@ -233,79 +124,6 @@ impl TaskQueueFactory {
             .native
             .as_ref()
             .expect("validated task queue factory")
-    }
-}
-
-/// A sequence-bound WebRTC task queue.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<pulsebeam_webrtc_sys::TaskQueue>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<pulsebeam_webrtc_sys::TaskQueue>();
-/// ```
-pub struct TaskQueue {
-    native: cxx::UniquePtr<ffi::NativeTaskQueue>,
-    factory: TaskQueueFactory,
-    driver: Option<ControlledPeerDriver>,
-    _creator_sequence: PhantomData<Rc<()>>,
-}
-
-impl TaskQueue {
-    pub fn name_bytes(&self) -> Vec<u8> {
-        self.native
-            .as_ref()
-            .map_or_else(Vec::new, ffi::task_queue_name)
-    }
-    pub fn is_current(&self) -> bool {
-        self.native.as_ref().is_some_and(ffi::task_queue_is_current)
-    }
-    /// Post caller-thread work. Reject threaded factories before retaining the
-    /// closure; the native cooperative queue only runs/destroys it on this
-    /// queue's creator thread. This permits cooperative self-reposting work.
-    pub fn post_local(&self, task: impl FnOnce() + 'static) -> Result<bool, BuildEnvironmentError> {
-        if !self.factory.is_cooperative() {
-            return Err(BuildEnvironmentError::NotCooperative);
-        }
-        self.factory.check_current()?;
-        Ok(self
-            .native
-            .as_ref()
-            .is_some_and(|native| ffi::post_task(native, Box::new(RustTask(Some(Box::new(task)))))))
-    }
-
-    pub fn post(&self, task: impl FnOnce() + Send + 'static) -> bool {
-        self.native
-            .as_ref()
-            .is_some_and(|native| ffi::post_task(native, boxed_task(task)))
-    }
-
-    pub fn post_delayed(
-        &self,
-        delay: Duration,
-        task: impl FnOnce() + Send + 'static,
-    ) -> Result<bool, BuildEnvironmentError> {
-        let delay_us = duration_micros(delay).ok_or(BuildEnvironmentError::TimestampOutOfRange)?;
-        if self.factory.0.clock.as_ref().is_some_and(|clock| {
-            clock
-                .now()
-                .checked_add(delay)
-                .is_none_or(|deadline| deadline > MAX_CONTROLLED_TIME)
-        }) {
-            return Err(BuildEnvironmentError::TimestampOutOfRange);
-        }
-        self.factory.check_current()?;
-        Ok(self
-            .native
-            .as_ref()
-            .is_some_and(|native| ffi::post_delayed_task(native, delay_us, boxed_task(task))))
-    }
-
-    pub fn close(&mut self) {
-        drop(std::mem::replace(&mut self.native, cxx::UniquePtr::null()));
     }
 }
 
@@ -478,18 +296,15 @@ impl EnvironmentBuilder {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildEnvironmentError {
-    InvalidQueueName,
     MismatchedCooperativeClock,
     NativeConstructionFailed,
     TimestampOutOfRange,
     WrongThread,
-    NotCooperative,
 }
 
 impl fmt::Display for BuildEnvironmentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::InvalidQueueName => "task queue names cannot contain a NUL byte",
             Self::MismatchedCooperativeClock => {
                 "the environment clock differs from the cooperative factory clock"
             }
@@ -498,7 +313,6 @@ impl fmt::Display for BuildEnvironmentError {
                 "timestamp is outside the controlled clock's NTP-era-zero range"
             }
             Self::WrongThread => "cooperative execution requires the factory's creator thread",
-            Self::NotCooperative => "local tasks require a cooperative queue",
         })
     }
 }
@@ -536,9 +350,6 @@ impl DriverOwners {
         self.factories.retain(|owner| owner.strong_count() != 0);
         self.peers.retain(|owner| owner.strong_count() != 0);
     }
-}
-thread_local! {
-    static CURRENT_DRIVER: std::cell::RefCell<std::rc::Weak<DriverInner>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
 }
 pub(crate) struct ControlledOwnerTurn {
     driver: ControlledPeerDriver,
@@ -579,19 +390,6 @@ impl Drop for ControlledOwnerTurn {
         }
     }
 }
-fn controlled_dispatch_blocked() -> bool {
-    CURRENT_DRIVER
-        .with(|current| current.borrow().upgrade())
-        .is_some_and(|driver| {
-            driver.owners.borrow().retiring || crate::provider_panic::callback_active()
-        })
-}
-pub(crate) fn controlled_owner_turn() -> Option<ControlledOwnerTurn> {
-    CURRENT_DRIVER
-        .with(|current| current.borrow().upgrade())
-        .map(|inner| ControlledPeerDriver(inner).owner_turn())
-}
-
 struct DriverInner {
     owners: std::cell::RefCell<DriverOwners>,
     native: cxx::UniquePtr<ffi::NativeDriverThread>,
@@ -600,11 +398,6 @@ struct DriverInner {
 }
 
 impl ControlledPeerDriver {
-    fn from_inner(inner: DriverInner) -> Self {
-        let value = Self(Rc::new(inner));
-        CURRENT_DRIVER.with(|current| *current.borrow_mut() = Rc::downgrade(&value.0));
-        value
-    }
     pub(crate) fn owner_turn(&self) -> ControlledOwnerTurn {
         {
             let mut owners = self.0.owners.borrow_mut();
@@ -650,12 +443,12 @@ impl ControlledPeerDriver {
         if native.is_null() {
             Err(WorldAcquireError::HooksUnavailable)
         } else {
-            Ok(Self::from_inner(DriverInner {
+            Ok(Self(Rc::new(DriverInner {
                 owners: std::cell::RefCell::new(DriverOwners::default()),
                 native,
                 clock: clock.clone(),
                 _creator_sequence: PhantomData,
-            }))
+            })))
         }
     }
 
@@ -721,8 +514,8 @@ pub struct PumpResult {
 /// Exclusive seeded, caller-thread-controlled execution domain.
 ///
 /// Acquisition installs the process clock and non-cryptographic random hook
-/// atomically, or leaves existing hooks untouched. Peer factories, networks
-/// and queues retain the driver until their caller-thread teardown finishes.
+/// atomically, or leaves existing hooks untouched. Peer factories and networks
+/// retain the driver until their caller-thread teardown finishes.
 /// Production peers and independent parallel worlds must not coexist with it.
 ///
 /// ```compile_fail
@@ -773,16 +566,6 @@ impl ControlledWorld {
 
     pub fn driver(&self) -> &ControlledPeerDriver {
         &self.driver
-    }
-
-    pub fn create_queue(
-        &self,
-        name: &str,
-        priority: QueuePriority,
-    ) -> Result<TaskQueue, BuildEnvironmentError> {
-        let mut queue = self.factory.create_queue(name, priority)?;
-        queue.driver = Some(self.driver.clone());
-        Ok(queue)
     }
 
     /// Create a packet network on this world's timeline without exposing a

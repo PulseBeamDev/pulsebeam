@@ -29,9 +29,7 @@ pub(crate) fn catch_provider<T>(call: impl FnOnce() -> T) -> Result<T, ()> {
     catch_task(call)
 }
 
-/// Tasks on caller-owned queues are dispatch roots, not native callback loans.
-/// They retain panic containment without forbidding ordinary peer control.
-/// Current()-snapshot posts may target private SDK queues and use catch_provider.
+/// The retirement worker is a teardown owner, not a native callback loan.
 pub(crate) fn catch_task<T>(call: impl FnOnce() -> T) -> Result<T, ()> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
         Ok(value) => Ok(value),

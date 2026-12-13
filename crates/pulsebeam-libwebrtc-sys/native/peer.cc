@@ -781,23 +781,11 @@ class ObservedCall final : public webrtc::Call {
 class ObservedMediaFactory final : public webrtc::MediaFactory {
  public:
   ObservedMediaFactory(std::unique_ptr<webrtc::MediaFactory> selected,
-                       std::shared_ptr<PeerCallCreationContext> context,
-                       std::optional<int> codec_core_budget)
-      : codec_core_budget_(codec_core_budget),
-        selected_(std::move(selected)), context_(std::move(context)) {}
+                       std::shared_ptr<PeerCallCreationContext> context)
+      : selected_(std::move(selected)), context_(std::move(context)) {}
   std::unique_ptr<webrtc::MediaEngineInterface> CreateMediaEngine(
       const webrtc::Environment& environment,
       webrtc::PeerConnectionFactoryDependencies& dependencies) override {
-    if (codec_core_budget_) {
-      if (dependencies.video_encoder_factory) {
-        dependencies.video_encoder_factory = std::make_unique<CoreBudgetEncoderFactory>(
-            std::move(dependencies.video_encoder_factory), *codec_core_budget_);
-      }
-      if (dependencies.video_decoder_factory) {
-        dependencies.video_decoder_factory = std::make_unique<CoreBudgetDecoderFactory>(
-            std::move(dependencies.video_decoder_factory), *codec_core_budget_);
-      }
-    }
     return selected_->CreateMediaEngine(environment, dependencies);
   }
   std::unique_ptr<webrtc::Call> CreateCall(webrtc::CallConfig config) override {
@@ -812,7 +800,6 @@ class ObservedMediaFactory final : public webrtc::MediaFactory {
   }
 
  private:
-  const std::optional<int> codec_core_budget_;
   std::unique_ptr<webrtc::MediaFactory> selected_;
   std::shared_ptr<PeerCallCreationContext> context_;
 };
@@ -892,13 +879,6 @@ NativePeerConnectionFactory::state() const noexcept {
 webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface>
 NativePeerConnectionFactory::factory() const noexcept {
   return state_->factory;
-}
-bool factory_post_role_for_test(const NativePeerConnectionFactory& factory,
-                                bool signaling, rust::Box<RustTask> task) noexcept {
-  auto* role = signaling ? factory.signaling_thread() : factory.worker_thread();
-  if (!role || role->IsQuitting()) return false;
-  role->PostTask([task = std::move(task)]() mutable { run_task(std::move(task)); });
-  return true;
 }
 bool factory_requires_deferred_teardown(const NativePeerConnectionFactory& factory) noexcept {
   auto* thread = webrtc::Thread::Current();
@@ -1004,10 +984,8 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory* event_log_factory,
     const NativeReadiness* readiness,
-    std::int32_t codec_core_budget,
     const FfiAudioProcessingConfig& processing,
     rust::String& error) noexcept {
-  if (codec_core_budget < 0) { error = "codec-core budget must be positive or absent"; return nullptr; }
   auto state = std::make_unique<NativePeerConnectionFactory::State>();
   if (driver) {
     if (!driver->thread() || !driver->thread()->IsCurrent()) {
@@ -1111,6 +1089,13 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   dependencies.video_encoder_factory =
       std::make_unique<BorrowedVideoEncoderFactory>(video_encoder, environment);
   dependencies.video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
+  if (driver) {
+    // Controlled Calls must not select a different codec worker count per host.
+    dependencies.video_encoder_factory = std::make_unique<ControlledEncoderFactory>(
+        std::move(dependencies.video_encoder_factory));
+    dependencies.video_decoder_factory = std::make_unique<ControlledDecoderFactory>(
+        std::move(dependencies.video_decoder_factory));
+  }
   auto processing_selection = std::make_shared<AudioProcessingSelection>();
   std::optional<webrtc::AudioProcessing::Config> requested_processing;
   if (processing.enabled) {
@@ -1129,8 +1114,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   // Wrap the actual selected instance. Do not substitute engines, encoder stream
   // factories, default providers, or a newly constructed stock Call.
   dependencies.media_factory = std::make_unique<ObservedMediaFactory>(
-      std::move(dependencies.media_factory), call_creation,
-      codec_core_budget == 0 ? std::nullopt : std::optional<int>(codec_core_budget));
+      std::move(dependencies.media_factory), call_creation);
   auto factory =
       webrtc::CreateModularPeerConnectionFactory(std::move(dependencies));
   if (!factory) {

@@ -38,7 +38,6 @@ class NativeEnvironment;
 class NativeRtcEventLogFactory;
 class NativeNetworkEndpoint;
 class NativeDriverThread;
-struct RustTask;
 class NativeVideoEncoderFactory;
 
 class NativeReadiness;
@@ -71,8 +70,6 @@ private:
 };
 
 bool factory_requires_deferred_teardown(const NativePeerConnectionFactory&) noexcept;
-bool factory_post_role_for_test(const NativePeerConnectionFactory&, bool signaling,
-                                rust::Box<RustTask> task) noexcept;
 
 struct AudioReceiverBinding;
 class NativePeerConnection final {
@@ -112,7 +109,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory *event_log_factory,
     const NativeReadiness *readiness,
-    std::int32_t codec_core_budget, const FfiAudioProcessingConfig &processing,
+    const FfiAudioProcessingConfig &processing,
     rust::String &error) noexcept;
 rust::Vec<std::uint16_t> srtp_profiles(SrtpPreference preference) noexcept;
 bool factory_audio_devices(const NativePeerConnectionFactory &factory,

@@ -1,9 +1,10 @@
-use native_test_support::{CallbackFlag, CallbackState, Shared, pause_for_native_callback};
+#[path = "support/retirement.rs"]
+mod retirement;
+use native_test_support::{CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
     sync::{Weak, atomic::Ordering},
     task::{Context, Wake, Waker},
-    thread::ThreadId,
     time::{Duration, Instant},
 };
 struct Marker(Shared<CallbackFlag>);
@@ -35,21 +36,15 @@ impl RtcEventLogFactory for Capture {
 }
 struct DropOwner {
     owner: Shared<CallbackState<Option<Session>>>,
-    caller: ThreadId,
-    sdk_wake: Shared<CallbackFlag>,
-    finished: Shared<CallbackFlag>,
+    fence: Shared<retirement::Fence>,
 }
 impl Wake for DropOwner {
     #[allow(clippy::disallowed_types, reason = "Wake requires an Arc receiver")]
     fn wake(self: std::sync::Arc<Self>) {
-        self.owner.update(|slot| {
-            if let Some(owner) = slot.take() {
-                self.sdk_wake
-                    .set(std::thread::current().id() != self.caller, Ordering::SeqCst);
-                drop(owner);
-                self.finished.set(true, Ordering::SeqCst);
-            }
-        });
+        if let Some(owner) = self.owner.update(Option::take) {
+            drop(owner);
+            self.fence.hold_callback();
+        }
     }
 }
 
@@ -98,14 +93,11 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
     while session.try_peer_event(peer).unwrap().is_some() {}
     let owner = Shared::new(CallbackState::default());
     owner.update(|slot| *slot = Some(session));
-    let finished = Shared::<CallbackFlag>::default();
-    let sdk_wake = Shared::<CallbackFlag>::default();
+    let fence = Shared::new(retirement::Fence::new());
     let waker = Waker::from(
         Shared::new(DropOwner {
             owner: owner.clone(),
-            caller: std::thread::current().id(),
-            sdk_wake: sdk_wake.clone(),
-            finished: finished.clone(),
+            fence: fence.clone(),
         })
         .into_arc(),
     );
@@ -117,34 +109,8 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
         {}
         session.request_stats(peer).unwrap();
     });
-    while !finished.get(Ordering::SeqCst) || !released.get(Ordering::SeqCst) {
-        assert!(
-            Instant::now() < deadline,
-            "SDK-callback cleanup did not release its origin environment"
-        );
-        pause_for_native_callback();
-    }
-    assert!(
-        sdk_wake.get(Ordering::SeqCst),
-        "fixture did not enter the SDK callback thread"
-    );
+    fence.verify();
+    assert!(released.get(Ordering::SeqCst));
     assert!(owner.read(Option::is_none));
     assert!(weak.upgrade().is_none());
-    // The production lease drops after native factory, role threads and
-    // providers. Reacquisition proves deferred teardown actually finished.
-    loop {
-        match ControlledWorld::acquire(944, Duration::from_secs(4)) {
-            Ok(world) => {
-                assert_eq!(world.now(), Duration::from_secs(4));
-                break;
-            }
-            Err(_) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "owned SDK roles were retained after cleanup"
-                );
-                pause_for_native_callback();
-            }
-        }
-    }
 }
