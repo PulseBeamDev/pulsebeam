@@ -739,6 +739,10 @@ pub enum Step {
         data: &'static [u8],
     },
 
+    CheckDirectDelivery {
+        split: bool,
+    },
+
     /// Explicit measurement boundary, not a wait. Only an intentional absence
     /// may exclude the gap before the first resumed frame.
     BeginNativePlayback {
@@ -1888,6 +1892,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::DeclarePublishTopic { .. } => "DeclarePublishTopic",
         Step::DeclareSubscribeTopic { .. } => "DeclareSubscribeTopic",
         Step::PublishData { .. } => "PublishData",
+        Step::CheckDirectDelivery { .. } => "CheckDirectDelivery",
         Step::BeginNativePlayback { .. } => "BeginNativePlayback",
         Step::WaitForNativeVideo { .. } => "WaitForNativeVideo",
         Step::MeasureJoinToDecode { .. } => "MeasureJoinToDecode",
@@ -3494,6 +3499,9 @@ async fn execute_plan(
                     .finish_source_window(&ledger.lock().unwrap(), Instant::now())
                     .with_context(|| format!("{description}: supplied/native source window"))?;
                 tracing::info!(?proof, ?phase, deadline = ?phase.timing.deadline()?, "native source service verified");
+            }
+            Step::CheckDirectDelivery { split } => {
+                super::media_claims::assert_direct_delivery(*split, 0);
             }
             Step::BeginNativePlayback {
                 description,

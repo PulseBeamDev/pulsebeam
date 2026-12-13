@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc_simulation::{
-    MediaType, RtpHeaderExtensionDirection, RtpTransceiverDirection, VideoSink,
+    MediaType, RtpHeaderExtensionDirection, RtpTransceiverDirection, VideoFrame,
 };
 
 use super::*;
@@ -45,25 +45,47 @@ pub(in crate::tests) enum CapacityTracking {
     Oscillation,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::tests) struct Playback<'a> {
+    session: &'a Native,
+    receiver: SessionReceiverId,
+}
+
+impl Playback<'_> {
+    pub(in crate::tests) fn try_next_frame(self) -> Option<VideoFrame> {
+        self.session
+            .try_raw_video_frame(self.receiver)
+            .expect("attached video receiver")
+    }
+}
+
+impl WirePeer {
+    pub(in crate::tests) fn playback(&self, receiver: SessionReceiverId) -> Playback<'_> {
+        Playback {
+            session: &self.session,
+            receiver,
+        }
+    }
+}
+
 async fn connect_viewer(
     address: SocketAddr,
     host: NativeHost,
     subject: &str,
     codec_names: &[&str],
-) -> anyhow::Result<(WirePeer, Vec<(wire::TrackBinding, VideoSink)>)> {
+) -> anyhow::Result<(WirePeer, Vec<(wire::TrackBinding, SessionReceiverId)>)> {
     let mut transceivers = Vec::with_capacity(codec_names.len());
     let (mut viewer, _) = WirePeer::connect_with_peer(
         host,
         address,
         subject,
         "stage",
-        (true, None),
-        Some(MediaBootstrap::Vp9Receiver),
-        |factory, peer| {
-            let source = factory.create_video_source()?;
-            let track = factory.create_video_track("vp9", &source)?;
-            let codecs = factory
-                .get_rtp_sender_capabilities(MediaType::Video)
+        None,
+        MediaBootstrap::Vp9Receiver,
+        |session, peer| {
+            let source = session.create_raw_video_source()?;
+            let codecs = session
+                .get_rtp_sender_capabilities(MediaType::Video)?
                 .codecs();
             let codec = |name: &[u8]| {
                 codecs
@@ -87,16 +109,21 @@ async fn connect_viewer(
             for name in codec_names {
                 let rtp_name: &[u8] = if *name == "vp9" { b"VP9" } else { b"H264" };
                 let codecs = [codec(rtp_name)?, rtx.clone()];
-                let receiver =
-                    peer.add_video_transceiver(&track, RtpTransceiverDirection::ReceiveOnly)?;
-                receiver.set_rtp_codec_preferences(&codecs)?;
-                let mut extensions = receiver.header_extensions_to_negotiate()?;
+                let receiver = session.publish_video(
+                    peer,
+                    source,
+                    "vp9",
+                    RtpTransceiverDirection::ReceiveOnly,
+                    &[],
+                )?;
+                session.set_rtp_codec_preferences(receiver, &codecs)?;
+                let mut extensions = session.header_extensions_to_negotiate(receiver)?;
                 for extension in &mut extensions {
                     if extension.uri() == pulsebeam_core::dd::URI {
                         extension.direction = RtpHeaderExtensionDirection::ReceiveOnly;
                     }
                 }
-                receiver.set_header_extensions_to_negotiate(&extensions)?;
+                session.set_header_extensions_to_negotiate(receiver, &extensions)?;
                 transceivers.push(receiver);
             }
             Ok(())
@@ -104,8 +131,8 @@ async fn connect_viewer(
     )
     .await?;
     let answer = viewer
-        .peer
-        .descriptions()?
+        .session
+        .descriptions(viewer.peer)?
         .current_remote
         .context("applied VP9 answer")?;
     let requests = client::inspect(&answer.sdp)?
@@ -140,7 +167,7 @@ async fn connect_viewer(
         "missing negotiated VP9 receive slots"
     );
     let outputs = transceivers
-        .iter()
+        .into_iter()
         .zip(&adopted.receptions)
         .zip(codec_names)
         .map(|((transceiver, binding), name)| {
@@ -153,17 +180,15 @@ async fn connect_viewer(
                             .any(|extension| extension.uri == pulsebeam_core::dd::URI)),
                 "incomplete negotiated video binding: {binding:?}"
             );
-            let remote = transceiver
-                .receiver()
-                .track()
-                .context("VP9 receive track")?;
+            let sink = viewer.session.receiver(transceiver)?;
+            viewer.session.attach_raw_video(sink)?;
             Ok((
                 wire::TrackBinding {
                     transport: Some(wire::track_binding::Transport::Rtp(av1::video_parameters(
                         binding,
                     )?)),
                 },
-                remote.attach_sink()?,
+                sink,
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -172,7 +197,7 @@ async fn connect_viewer(
 
 async fn prove_wan_impairment(
     (from, to): (std::net::SocketAddr, std::net::SocketAddr),
-    sink: &VideoSink,
+    sink: Playback<'_>,
     wait: Duration,
 ) -> anyhow::Result<()> {
     use pulsebeam_runtime::net::shaper::{
@@ -238,7 +263,7 @@ async fn prove_wan_impairment(
 const SUSTAINED_HEIGHT_MIN_FRAMES: usize = 10;
 
 pub(in crate::tests) async fn expect_height(
-    sink: &VideoSink,
+    sink: Playback<'_>,
     label: &str,
     height: u32,
     wait: Duration,
@@ -347,7 +372,7 @@ pub(in crate::tests) async fn receive(
         } => {
             use pulsebeam::sim_metrics::wan_repair;
             let wait = Duration::from_secs(5);
-            expect_height(&sink, "WAN delivery", 720, wait, false).await?;
+            expect_height(viewer.playback(sink), "WAN delivery", 720, wait, false).await?;
             wan_repair::arm_vp9(edge.0, edge.1);
             tokio::time::timeout(wait, async {
                 while !wan_repair::report()
@@ -364,8 +389,15 @@ pub(in crate::tests) async fn receive(
                 )
             })?;
             // Do not count decoded frames buffered before the recovery check.
-            while sink.try_next_frame().is_some() {}
-            expect_height(&sink, "WAN recovery after loss", 720, wait, false).await?;
+            while viewer.playback(sink).try_next_frame().is_some() {}
+            expect_height(
+                viewer.playback(sink),
+                "WAN recovery after loss",
+                720,
+                wait,
+                false,
+            )
+            .await?;
             let report = wan_repair::report().context("missing WAN VP9 repair report")?;
             anyhow::ensure!(
                 report
@@ -391,7 +423,7 @@ pub(in crate::tests) async fn receive(
                 );
             }
 
-            prove_wan_impairment(edge, &sink, wait).await?;
+            prove_wan_impairment(edge, viewer.playback(sink), wait).await?;
 
             // Cut only publisher-node to viewer-node traffic. Both RTC legs and
             // the reverse inter-node direction remain reachable.
@@ -401,16 +433,14 @@ pub(in crate::tests) async fn receive(
                 pulsebeam_sim_net::Path::Partitioned,
             )?;
             tokio::time::sleep(Duration::from_millis(500)).await;
-            while sink.try_next_frame().is_some() {}
+            while viewer.playback(sink).try_next_frame().is_some() {}
             tokio::time::sleep(Duration::from_millis(400)).await;
             anyhow::ensure!(
-                sink.try_next_frame().is_none(),
+                viewer.playback(sink).try_next_frame().is_none(),
                 "viewer decoded during the inter-node cut"
             );
-            pulsebeam_sim_net::set_path(edge.0.ip(), edge.1.ip(), pulsebeam_sim_net::Path::Open)?;
-            // A new association can withdraw and re-present the same publication.
-            // Keep the PeerConnection. Wait for cutoff of the original binding
-            // before resolving the source again and installing the spare slot.
+            // A short outage can recover on the same association without a
+            // withdrawal. Hold this cut through the original binding's cutoff.
             let (binding, replacement_sink) =
                 outputs.next().context("missing replacement VP9 slot")?;
             tokio::time::timeout(Duration::from_secs(21), async {
@@ -419,6 +449,11 @@ pub(in crate::tests) async fn receive(
                     matches!(retired, wire::control_result::Outcome::Gone(_)),
                     "original binding not fenced: {retired:?}"
                 );
+                pulsebeam_sim_net::set_path(
+                    edge.0.ip(),
+                    edge.1.ip(),
+                    pulsebeam_sim_net::Path::Open,
+                )?;
                 viewer
                     .lookup_video("stage", publisher, track, publication)
                     .await?;
@@ -430,7 +465,7 @@ pub(in crate::tests) async fn receive(
                 )
                 .await?;
                 expect_height(
-                    &replacement_sink,
+                    viewer.playback(replacement_sink),
                     "WAN recovery after directed partition",
                     720,
                     wait,
@@ -453,7 +488,14 @@ pub(in crate::tests) async fn receive(
                     || pulsebeam::sim_metrics::routing_counter("fabric_wan_relay_projected_runs");
                 let before = counter();
                 let wait = Duration::from_secs(8);
-                expect_height(&sink, "regional cold VP9 at base", 180, wait, true).await?;
+                expect_height(
+                    viewer.playback(sink),
+                    "regional cold VP9 at base",
+                    180,
+                    wait,
+                    true,
+                )
+                .await?;
                 tokio::time::timeout(wait, async {
                     while counter() == before {
                         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -461,7 +503,14 @@ pub(in crate::tests) async fn receive(
                 })
                 .await
                 .context("regional egress never projected the authorized base demand")?;
-                expect_height(&sink, "projected regional VP9 base", 180, wait, true).await?;
+                expect_height(
+                    viewer.playback(sink),
+                    "projected regional VP9 base",
+                    180,
+                    wait,
+                    true,
+                )
+                .await?;
                 spec.settings = Some(wire::ResourceSettings {
                     enabled: Some(true),
                     receive: Some(wire::resource_settings::Receive::Video(
@@ -476,7 +525,7 @@ pub(in crate::tests) async fn receive(
                     .context("regional VP9 promotion did not retain its original binding")??;
             }
             expect_height(
-                &sink,
+                viewer.playback(sink),
                 "remote-only VP9 startup",
                 720,
                 Duration::from_secs(10),
@@ -503,9 +552,9 @@ pub(in crate::tests) async fn receive(
                 }
             }
             if let Some(edge) = shared_hop {
-                let worst_gap = check_shared_hop_squeeze(&sink, edge).await?;
+                let worst_gap = check_shared_hop_squeeze(viewer.playback(sink), edge).await?;
                 expect_height(
-                    &sink,
+                    viewer.playback(sink),
                     "shared-hop recovery",
                     720,
                     Duration::from_secs(20),
@@ -524,11 +573,25 @@ pub(in crate::tests) async fn receive(
         }
         Check::HeightChanges { sustained } => {
             let wait = Duration::from_secs(3);
-            expect_height(&sink, "initial height ceiling", 180, wait, true).await?;
+            expect_height(
+                viewer.playback(sink),
+                "initial height ceiling",
+                180,
+                wait,
+                true,
+            )
+            .await?;
             if sustained {
                 let low = tokio::time::Instant::now() + Duration::from_secs(60);
                 while tokio::time::Instant::now() < low {
-                    expect_height(&sink, "sustained low target", 180, wait, true).await?;
+                    expect_height(
+                        viewer.playback(sink),
+                        "sustained low target",
+                        180,
+                        wait,
+                        true,
+                    )
+                    .await?;
                 }
             }
             for (revision, ceiling, height) in [
@@ -548,13 +611,34 @@ pub(in crate::tests) async fn receive(
                     )),
                 });
                 install(&mut viewer, reference, revision, &spec).await?;
-                expect_height(&sink, "updated height ceiling", height, wait, false).await?;
+                expect_height(
+                    viewer.playback(sink),
+                    "updated height ceiling",
+                    height,
+                    wait,
+                    false,
+                )
+                .await?;
                 if ceiling != height {
-                    expect_height(&sink, "between-layer ceiling", height, wait, true).await?;
+                    expect_height(
+                        viewer.playback(sink),
+                        "between-layer ceiling",
+                        height,
+                        wait,
+                        true,
+                    )
+                    .await?;
                 }
             }
             if !sustained {
-                expect_height(&sink, "independent top target holds", 720, wait, true).await?;
+                expect_height(
+                    viewer.playback(sink),
+                    "independent top target holds",
+                    720,
+                    wait,
+                    true,
+                )
+                .await?;
                 return Ok(());
             }
             let mut frames = 0;
@@ -562,7 +646,7 @@ pub(in crate::tests) async fn receive(
                 let mut batch = 0;
                 let window = tokio::time::Instant::now() + Duration::from_secs(3);
                 while tokio::time::Instant::now() < window {
-                    while let Some(frame) = sink.try_next_frame() {
+                    while let Some(frame) = viewer.playback(sink).try_next_frame() {
                         anyhow::ensure!(
                             frame.height == 720,
                             "top target did not hold after upgrade"
@@ -582,9 +666,23 @@ pub(in crate::tests) async fn receive(
             let wait = Duration::from_secs(9);
             const TOP_BPS: u64 = 3_000_000;
             set_downlink(receiver_ip, TOP_BPS);
-            expect_height(&sink, "cold top target at 3 Mbps", 720, wait, false).await?;
+            expect_height(
+                viewer.playback(sink),
+                "cold top target at 3 Mbps",
+                720,
+                wait,
+                false,
+            )
+            .await?;
             reset_stats_for([receiver_ip]);
-            expect_height(&sink, "sustained top target at 3 Mbps", 720, wait, true).await?;
+            expect_height(
+                viewer.playback(sink),
+                "sustained top target at 3 Mbps",
+                720,
+                wait,
+                true,
+            )
+            .await?;
             let top = stats(receiver_ip);
             anyhow::ensure!(
                 top.admitted_udp_bytes > 0 && top.mean_backlog() < Duration::from_millis(100),
@@ -592,7 +690,7 @@ pub(in crate::tests) async fn receive(
             );
             set_downlink(receiver_ip, 650_000);
             let before = stats(receiver_ip);
-            expect_height(&sink, "constrained", 180, wait, false)
+            expect_height(viewer.playback(sink), "constrained", 180, wait, false)
                 .await
                 .with_context(|| {
                     let after = stats(receiver_ip);
@@ -604,24 +702,38 @@ pub(in crate::tests) async fn receive(
                 stats(receiver_ip).delivered > before.delivered,
                 "RTC traffic did not traverse the constrained downlink"
             );
-            expect_height(&sink, "sustained constrained target", 180, wait, true).await?;
+            expect_height(
+                viewer.playback(sink),
+                "sustained constrained target",
+                180,
+                wait,
+                true,
+            )
+            .await?;
             set_downlink(receiver_ip, TOP_BPS);
             // RTC probes upward from the constrained rate instead of jumping
             // straight to the full encoding cost when capacity returns.
             expect_height(
-                &sink,
+                viewer.playback(sink),
                 "back to 720p at 3 Mbps",
                 720,
                 Duration::from_secs(22),
                 false,
             )
             .await?;
-            expect_height(&sink, "sustained 720p after recovery", 720, wait, true).await
+            expect_height(
+                viewer.playback(sink),
+                "sustained 720p after recovery",
+                720,
+                wait,
+                true,
+            )
+            .await
         }
         Check::CapacityTracking {
             receiver_ip,
             profile,
-        } => track_capacity(&sink, receiver_ip, profile).await,
+        } => track_capacity(viewer.playback(sink), receiver_ip, profile).await,
         Check::Contention { .. } | Check::ResizeWithScreen { .. } => {
             unreachable!("two-source scenarios bind independent slots")
         }
@@ -652,41 +764,56 @@ async fn check_resize_with_screen(
     start_replay()?;
 
     let wait = Duration::from_secs(12);
-    let screen_progress = |phase| {
-        let screen_sink = &screen_sink;
-        async move {
-            let mut frames = 0;
-            let progress = tokio::time::timeout(wait, async {
-                while frames < 3 {
-                    while let Some(frame) = screen_sink.try_next_frame() {
-                        anyhow::ensure!(
-                            frame.width >= 1280 && frame.height >= 720,
-                            "screen lost full-size playback: {}x{}",
-                            frame.width,
-                            frame.height,
-                        );
-                        frames += 1;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+    let screen_progress = async |screen_sink: Playback<'_>, phase: &'static str| {
+        let mut frames = 0;
+        let progress = tokio::time::timeout(wait, async {
+            while frames < 3 {
+                while let Some(frame) = screen_sink.try_next_frame() {
+                    anyhow::ensure!(
+                        frame.width >= 1280 && frame.height >= 720,
+                        "screen lost full-size playback: {}x{}",
+                        frame.width,
+                        frame.height,
+                    );
+                    frames += 1;
                 }
-                Ok(())
-            })
-            .await;
-            progress
-                .with_context(|| format!("only {frames} fresh full-size screen frames {phase}"))?
-        }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        })
+        .await;
+        progress.with_context(|| format!("only {frames} fresh full-size screen frames {phase}"))?
     };
     tokio::try_join!(
-        expect_height(&camera_sink, "camera before resize", 720, wait, false),
-        screen_progress("before resize"),
+        expect_height(
+            viewer.playback(camera_sink),
+            "camera before resize",
+            720,
+            wait,
+            false
+        ),
+        screen_progress(viewer.playback(screen_sink), "before resize"),
     )?;
 
     install(&mut viewer, 1, 3, &video(camera, camera_binding, 360)).await?;
-    expect_height(&camera_sink, "resized camera", 360, wait, false).await?;
-    while screen_sink.try_next_frame().is_some() {}
+    expect_height(
+        viewer.playback(camera_sink),
+        "resized camera",
+        360,
+        wait,
+        false,
+    )
+    .await?;
+    while viewer.playback(screen_sink).try_next_frame().is_some() {}
     tokio::try_join!(
-        expect_height(&camera_sink, "camera holds resized height", 360, wait, true),
-        screen_progress("after resize"),
+        expect_height(
+            viewer.playback(camera_sink),
+            "camera holds resized height",
+            360,
+            wait,
+            true
+        ),
+        screen_progress(viewer.playback(screen_sink), "after resize"),
     )?;
     Ok(())
 }
@@ -743,15 +870,33 @@ async fn check_contention(
     start_replay()?;
     let wait = Duration::from_secs(10);
     tokio::try_join!(
-        expect_height(&focused, "focused before squeeze", 720, wait, false),
-        expect_height(&protected, "protected before squeeze", 720, wait, false),
+        expect_height(
+            viewer.playback(focused),
+            "focused before squeeze",
+            720,
+            wait,
+            false
+        ),
+        expect_height(
+            viewer.playback(protected),
+            "protected before squeeze",
+            720,
+            wait,
+            false
+        ),
     )?;
     reset_stats_for([receiver_ip]);
     set_downlink(receiver_ip, 650_000);
     tokio::try_join!(
-        expect_height(&focused, "focused floor under contention", 180, wait, false),
         expect_height(
-            &protected,
+            viewer.playback(focused),
+            "focused floor under contention",
+            180,
+            wait,
+            false
+        ),
+        expect_height(
+            viewer.playback(protected),
             "lower-priority floor under contention",
             180,
             wait,
@@ -775,25 +920,31 @@ async fn check_contention(
         &subscription(publications[1], protected_binding.clone(), 10, 360),
     )
     .await?;
-    while protected.try_next_frame().is_some() {}
+    while viewer.playback(protected).try_next_frame().is_some() {}
     expect_height(
-        &protected,
+        viewer.playback(protected),
         "lower-priority 360p reservation",
         360,
         Duration::from_secs(14),
         false,
     )
     .await?;
-    while focused.try_next_frame().is_some() {}
+    while viewer.playback(focused).try_next_frame().is_some() {}
     tokio::try_join!(
         expect_height(
-            &focused,
+            viewer.playback(focused),
             "high-priority upgrade yields to the floor",
             180,
             wait,
             true
         ),
-        expect_height(&protected, "360p reservation holds", 360, wait, true),
+        expect_height(
+            viewer.playback(protected),
+            "360p reservation holds",
+            360,
+            wait,
+            true
+        ),
     )?;
 
     // At the same bottleneck, both now reserve 360p. Only the priority
@@ -805,9 +956,23 @@ async fn check_contention(
         &subscription(publications[0], focused_binding.clone(), 200, 360),
     )
     .await?;
-    expect_height(&focused, "higher-priority 360p minimum", 360, wait, false).await?;
-    while protected.try_next_frame().is_some() {}
-    expect_height(&protected, "lower-priority fallback", 180, wait, false).await?;
+    expect_height(
+        viewer.playback(focused),
+        "higher-priority 360p minimum",
+        360,
+        wait,
+        false,
+    )
+    .await?;
+    while viewer.playback(protected).try_next_frame().is_some() {}
+    expect_height(
+        viewer.playback(protected),
+        "lower-priority fallback",
+        180,
+        wait,
+        false,
+    )
+    .await?;
 
     install(
         &mut viewer,
@@ -824,23 +989,29 @@ async fn check_contention(
     )
     .await?;
     expect_height(
-        &protected,
+        viewer.playback(protected),
         "360p minimum after priority reversal",
         360,
         wait,
         false,
     )
     .await?;
-    while focused.try_next_frame().is_some() {}
+    while viewer.playback(focused).try_next_frame().is_some() {}
     tokio::try_join!(
         expect_height(
-            &focused,
+            viewer.playback(focused),
             "fallback after priority reversal",
             180,
             wait,
             false
         ),
-        expect_height(&protected, "new winner sustains 360p", 360, wait, true),
+        expect_height(
+            viewer.playback(protected),
+            "new winner sustains 360p",
+            360,
+            wait,
+            true
+        ),
     )?;
 
     // One 720p target fits here. Removing the background reservation must
@@ -854,7 +1025,7 @@ async fn check_contention(
     )
     .await?;
     expect_height(
-        &protected,
+        viewer.playback(protected),
         "background holds the only top rung",
         720,
         wait,
@@ -875,28 +1046,35 @@ async fn check_contention(
         &subscription(publications[0], focused_binding, 200, 360),
     )
     .await?;
-    while focused.try_next_frame().is_some() {}
+    while viewer.playback(focused).try_next_frame().is_some() {}
     expect_height(
-        &focused,
+        viewer.playback(focused),
         "focus reclaims the only top rung",
         720,
         wait,
         false,
     )
     .await?;
-    expect_height(&focused, "focused top rung holds", 720, wait, true).await?;
+    expect_height(
+        viewer.playback(focused),
+        "focused top rung holds",
+        720,
+        wait,
+        true,
+    )
+    .await?;
 
     set_downlink(receiver_ip, 7_000_000);
     tokio::try_join!(
         expect_height(
-            &focused,
+            viewer.playback(focused),
             "focused after recovery",
             720,
             Duration::from_secs(22),
             false
         ),
         expect_height(
-            &protected,
+            viewer.playback(protected),
             "protected after recovery",
             720,
             Duration::from_secs(22),
@@ -907,7 +1085,7 @@ async fn check_contention(
 }
 
 async fn track_capacity(
-    sink: &VideoSink,
+    sink: Playback<'_>,
     receiver_ip: IpAddr,
     profile: CapacityTracking,
 ) -> anyhow::Result<()> {
@@ -1027,7 +1205,7 @@ pub(in crate::tests) async fn check_viewer_isolation(
         Ok::<_, anyhow::Error>((viewer, sink, ssrc))
     };
     let wait = Duration::from_secs(10);
-    let ((_low, low_sink, low_ssrc), (_high, high_sink, high_ssrc)) =
+    let ((low, low_sink, low_ssrc), (high, high_sink, high_ssrc)) =
         tokio::time::timeout(wait, async {
             tokio::try_join!(
                 connect("vp9-viewer-low", 180),
@@ -1037,8 +1215,20 @@ pub(in crate::tests) async fn check_viewer_isolation(
         .await
         .context("install two logical VP9 viewers")??;
     tokio::try_join!(
-        expect_height(&low_sink, "initial low ceiling", 180, wait, true),
-        expect_height(&high_sink, "initial high ceiling", 720, wait, false),
+        expect_height(
+            low.playback(low_sink),
+            "initial low ceiling",
+            180,
+            wait,
+            true
+        ),
+        expect_height(
+            high.playback(high_sink),
+            "initial high ceiling",
+            720,
+            wait,
+            false
+        ),
     )?;
     let low_edge = udp.receive_edge(low_ssrc).context("low VP9 socket edge")?;
     let high_edge = udp
@@ -1052,7 +1242,7 @@ pub(in crate::tests) async fn check_viewer_isolation(
     let check_low = async {
         let mut last = Instant::now();
         loop {
-            while let Some(frame) = low_sink.try_next_frame() {
+            while let Some(frame) = low.playback(low_sink).try_next_frame() {
                 anyhow::ensure!(frame.height == 180, "unshaped viewer exceeded its ceiling");
                 last = Instant::now();
                 low_frames.set(low_frames.get() + 1);
@@ -1066,20 +1256,20 @@ pub(in crate::tests) async fn check_viewer_isolation(
         }
     };
     let phases = async {
-        let gap = check_shared_hop_squeeze(&high_sink, wan).await?;
+        let gap = check_shared_hop_squeeze(high.playback(high_sink), wan).await?;
         anyhow::ensure!(
             gap < Duration::from_millis(450),
             "shared-hop high viewer stalled: {gap:?}"
         );
         expect_height(
-            &high_sink,
+            high.playback(high_sink),
             "shared-hop recovery",
             720,
             Duration::from_secs(20),
             false,
         )
         .await?;
-        while high_sink.try_next_frame().is_some() {}
+        while high.playback(high_sink).try_next_frame().is_some() {}
         let before = directed_stats(high_edge.0, high_edge.1);
         let low_before = directed_stats(low_edge.0, low_edge.1);
         let wan_before = directed_stats(wan.0, wan.1);
@@ -1090,14 +1280,20 @@ pub(in crate::tests) async fn check_viewer_isolation(
             Capacity::Fixed(650_000),
             Duration::from_millis(100),
         );
-        expect_height(&high_sink, "isolated high viewer squeeze", 180, wait, false)
-            .await
-            .with_context(|| {
-                format!(
-                    "endpoint {high_edge:?}: {before:?} -> {:?}",
-                    directed_stats(high_edge.0, high_edge.1)
-                )
-            })?;
+        expect_height(
+            high.playback(high_sink),
+            "isolated high viewer squeeze",
+            180,
+            wait,
+            false,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "endpoint {high_edge:?}: {before:?} -> {:?}",
+                directed_stats(high_edge.0, high_edge.1)
+            )
+        })?;
         let after = directed_stats(high_edge.0, high_edge.1);
         anyhow::ensure!(
             after.delivered > before.delivered
@@ -1109,7 +1305,7 @@ pub(in crate::tests) async fn check_viewer_isolation(
         );
         remove_directed_link(high_edge.0, high_edge.1);
         expect_height(
-            &high_sink,
+            high.playback(high_sink),
             "isolated viewer recovery",
             720,
             Duration::from_secs(22),
@@ -1130,7 +1326,7 @@ pub(in crate::tests) async fn check_viewer_isolation(
 }
 
 async fn check_shared_hop_squeeze(
-    sink: &VideoSink,
+    sink: Playback<'_>,
     (from, to): (SocketAddr, SocketAddr),
 ) -> anyhow::Result<Duration> {
     use pulsebeam_runtime::net::shaper::{
@@ -1236,7 +1432,7 @@ pub(in crate::tests) async fn open_logical_h264(
     publisher: &str,
     track: &str,
     publication: &str,
-) -> anyhow::Result<(WirePeer, VideoSink)> {
+) -> anyhow::Result<(WirePeer, SessionReceiverId)> {
     let (mut viewer, mut outputs) = connect_viewer(server, host, subject, &["h264"]).await?;
     let (binding, sink) = outputs.pop().context("missing H264 receive slot")?;
     tokio::time::timeout(Duration::from_secs(8), async {

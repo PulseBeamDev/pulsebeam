@@ -6152,7 +6152,7 @@ impl<R: SessionRuntime> Session<R> {
             .transpose()
     }
     pub fn try_raw_video_frame(
-        &mut self,
+        &self,
         receiver: SessionReceiverId,
     ) -> Result<Option<crate::VideoFrame>, PeerError> {
         let sink = self.raw_video_sink(receiver)?;

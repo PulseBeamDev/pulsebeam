@@ -732,11 +732,11 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                 id,
             )
             .await?;
-            expect_height(&sink, "H264 primary", 720, Duration::from_secs(4), true).await?;
+            expect_height(viewer.playback(sink), "H264 primary", 720, Duration::from_secs(4), true).await?;
             if matches!(scenario, ProtectionCase::LateViewer) {
                 let refreshes = || pulsebeam::sim_metrics::routing_counter("fabric_wan_h264_refresh");
                 let before = refreshes();
-                let (_late, late_sink) = open_logical_h264(
+                let (late, late_sink) = open_logical_h264(
                     (ips[3], 7070).into(),
                     NativeHost::bind(client)?,
                     "late-video-viewer",
@@ -745,7 +745,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     id,
                 )
                 .await?;
-                expect_height(&late_sink, "feedback-only H264 late viewer", 720, Duration::from_secs(4), true).await?;
+                expect_height(late.playback(late_sink), "feedback-only H264 late viewer", 720, Duration::from_secs(4), true).await?;
                 anyhow::ensure!(refreshes() > before, "late viewer did not refresh the remote publisher");
                 return Ok(());
             }
@@ -772,7 +772,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             }
             let frame = || timeout(Duration::from_millis(350), async {
                 loop {
-                    if let Some(frame) = sink.try_next_frame() {
+                    if let Some(frame) = viewer.playback(sink).try_next_frame() {
                         return frame;
                     }
                     sleep(Duration::from_millis(5)).await;
@@ -840,9 +840,9 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     }
                     timeout(Duration::from_secs(2), wait(false))
                         .await.context("protection remained admitted in isolation")??;
-                    while sink.try_next_frame().is_some() {}
+                    while viewer.playback(sink).try_next_frame().is_some() {}
                     sleep(Duration::from_millis(400)).await;
-                    anyhow::ensure!(sink.try_next_frame().is_none(), "viewer decoded during total WAN isolation");
+                    anyhow::ensure!(viewer.playback(sink).try_next_frame().is_none(), "viewer decoded during total WAN isolation");
                     // Restore only the primary. Playback may recover, but the
                     // still-isolated standby cannot justify protection again.
                     pulsebeam_sim_net::set_pair(ips[1], ips[3],pulsebeam_sim_net::Path::Open)?;
@@ -850,7 +850,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     anyhow::ensure!(!inspect.media_protection(room, publication).await.map_err(relay_error)?,
                         "a single restored path readmitted protection");
                     let mut watermark = degraded;
-                    while let Some(picture) = sink.try_next_frame() {
+                    while let Some(picture) = viewer.playback(sink).try_next_frame() {
                         watermark = picture.rtp_timestamp;
                     }
                     // Packet delivery can return even when feedback timeout has
@@ -859,7 +859,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     fresh_picture(watermark).await?;
                 }
                 ProtectionCase::StandbyLoss => {
-                    while sink.try_next_frame().is_some() {}
+                    while viewer.playback(sink).try_next_frame().is_some() {}
                     let mut previous = frame().await.context("no H264 picture before churn")?.rtp_timestamp;
                     for control_cut in [true, false, false] {
                         let transition = async {
@@ -892,9 +892,9 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     }
                 }
             }
-            while sink.try_next_frame().is_some() {}
+            while viewer.playback(sink).try_next_frame().is_some() {}
             expect_height(
-                &sink,
+                viewer.playback(sink),
                 "H264 playback after the protection scenario",
                 720,
                 Duration::from_secs(3),

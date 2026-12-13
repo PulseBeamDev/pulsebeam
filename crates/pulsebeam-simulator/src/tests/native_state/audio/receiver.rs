@@ -1,9 +1,8 @@
 use super::*;
-use pulsebeam_rtc_simulation::EncodedAudioSink;
 
 pub(super) struct NativeAudioReceiver {
     pub(super) peer: WirePeer,
-    pub(super) sink: EncodedAudioSink,
+    sink: SessionReceiverId,
     spec: wire::ResourceSpec,
     source: wire::Track,
     ssrc: u32,
@@ -22,32 +21,29 @@ impl NativeAudioReceiver {
             "native-state-receiver",
         )
         .await?;
-        let input = peer._factory.create_encoded_audio_source(1)?;
-        let track = peer
-            ._factory
-            .create_encoded_audio_track("untransmitted-native-listener", &input)?;
-        let transceiver = peer
-            .peer
-            .add_audio_transceiver(&track, RtpTransceiverDirection::ReceiveOnly)?;
+        let input = peer.session.create_opus_source(1)?;
+        let transceiver = peer.session.publish_opus(
+            peer.peer,
+            input,
+            "untransmitted-native-listener",
+            RtpTransceiverDirection::ReceiveOnly,
+        )?;
         let opus = peer
-            .peer
-            .audio_receiver_capabilities()?
+            .session
+            .get_rtp_receiver_capabilities(pulsebeam_rtc_simulation::MediaType::Audio)?
+            .codecs()
             .into_iter()
-            .find(|codec| codec.name().eq_ignore_ascii_case("opus"))
+            .find(|codec| {
+                codec
+                    .base_codec()
+                    .name_bytes()
+                    .eq_ignore_ascii_case(b"opus")
+            })
             .context("native Opus decoder capability")?;
-        transceiver.set_audio_codec_preferences(&[opus])?;
-        let offer = peer
-            .operation(peer.peer.create_offer()?)
-            .await?
-            .context("Native receive offer")?;
-        peer.operation(peer.peer.set_local_description(offer)?)
-            .await?;
-        let offer = peer
-            .peer
-            .descriptions()?
-            .pending_local
-            .context("applied Native receive offer")?;
-        let media = client::inspect(&offer.sdp)?
+        peer.session
+            .set_rtp_codec_preferences(transceiver, &[opus])?;
+        let offer = sdp::offer(&mut peer.session, peer.peer, false).await?;
+        let media = client::inspect(&offer)?
             .into_iter()
             .find(|media| {
                 media.kind == client::Kind::Audio && media.direction == client::Direction::RecvOnly
@@ -63,7 +59,7 @@ impl NativeAudioReceiver {
             .as_mut()
             .context("persistent receive context")?
             .prepare(
-                &offer.sdp,
+                &offer,
                 &[client::Preparation {
                     mid: media.mid.clone(),
                     payload_type: codec.payload_type,
@@ -74,11 +70,7 @@ impl NativeAudioReceiver {
                     }),
                 }],
             )?;
-        peer.operation(peer.peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: candidate.answer().into(),
-        })?)
-        .await?;
+        sdp::apply_answer(&mut peer.session, peer.peer, candidate.answer().into()).await?;
         peer.media
             .as_mut()
             .unwrap()
@@ -117,8 +109,9 @@ impl NativeAudioReceiver {
         };
         validation::validate_spec(&spec)
             .map_err(|error| anyhow::anyhow!("actual Native receive spec: {error:?}"))?;
-        assert_opus_gcm(&peer.peer, &media.mid)?;
-        let sink = transceiver.receiver().attach_encoded_audio_sink()?;
+        assert_opus_gcm(&mut peer.session, peer.peer, &media.mid)?;
+        let sink = peer.session.receiver(transceiver)?;
+        peer.session.attach_encoded_audio(sink)?;
         peer.desire(30, 30, Some(&spec))?;
         let mut receiver = Self {
             peer,
@@ -151,21 +144,25 @@ impl NativeAudioReceiver {
         self.state().await
     }
 
+    pub(super) fn received(&mut self) -> anyhow::Result<bool> {
+        Ok(self.peer.session.try_audio_frame(self.sink)?.is_some())
+    }
+
     pub(super) fn frames(
-        &self,
+        &mut self,
         minimum: usize,
     ) -> anyhow::Result<pulsebeam_rtc_simulation::EncodedAudioFrame> {
         self.frames_with_payload(minimum, super::SILENCE_OPUS)
     }
 
     pub(super) fn frames_with_payload(
-        &self,
+        &mut self,
         minimum: usize,
         payload: &[u8],
     ) -> anyhow::Result<pulsebeam_rtc_simulation::EncodedAudioFrame> {
         let mut count = 0;
         let mut first = None;
-        while let Some(frame) = self.sink.try_next_frame() {
+        while let Some(frame) = self.peer.session.try_audio_frame(self.sink)? {
             anyhow::ensure!(
                 frame.data == payload
                     && frame.ssrc == self.ssrc

@@ -2432,8 +2432,7 @@ impl ControllerActor {
                 {
                     #[cfg(feature = "sim")]
                     if report.state == crate::fabric::InstallState::Installed
-                        && let Some(room) = owner.scope.joined_room()
-                        && let Some(source) = self.lifecycle.source_exact(room, grant.publication())
+                        && let Some(source) = self.lifecycle.matched_source(&report.authority)
                         && let Some((_, publisher)) = self
                             .core
                             .registry

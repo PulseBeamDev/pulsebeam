@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::native_state::{DATA_ROOM, sdp};
-use pulsebeam_rtc_simulation::{RtpTransceiverDirection::SendOnly, VideoEncoderFactoryHandle};
+use pulsebeam_rtc_simulation::RtpTransceiverDirection::SendOnly;
 
 #[test]
 fn public_rtc_regional() -> anyhow::Result<()> {
@@ -27,7 +27,6 @@ fn public_rtc_regional() -> anyhow::Result<()> {
 
 async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> anyhow::Result<()> {
     let host = NativeHost::bind(client)?;
-    let (_, _lease) = host.runtime()?;
     // A joined SDK session at the publishing edge crosses the provisioned
     // ownership gate. A successful roomless connection does not check that gate.
     let (probe, _) = sdk_agent(&host, ingress, "regional-admission-probe", &["join"])?;
@@ -39,19 +38,20 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
     .context("regional ingress did not admit a joined SDK session")?;
     probe.close().await?;
 
-    let factory = host.raw_peer_factory(Some(VideoEncoderFactoryHandle::builtin()?))?;
+    let (_lease, mut session) = host.media_session(None)?;
     // The public SDK installs the exact format, not any H.264 profile with
     // the same packetization mode. Use its Constrained Baseline envelope.
-    let (mut publisher, source, sender) = sdp::camera(&factory, SendOnly, b"1", b"42e01f")?;
+    let (publisher, source, sender) = sdp::camera(&mut session, SendOnly, b"1", b"42e01f")?;
     let whip = sdp::connect_sdp_peer(
-        &publisher,
+        &mut session,
+        publisher,
         ingress,
         sdp::WHIP_CAMERA,
         sdp::CAMERA_OWNER,
         &["join", "publish"],
     )
     .await?;
-    sdp::require_camera_sdp(&publisher, &sender, &whip, SendOnly).await?;
+    sdp::require_camera_sdp(&mut session, publisher, sender, &whip, SendOnly).await?;
 
     let observer = host.observe_udp_rtp_pair(ingress, egress);
     let (viewer, runtime) = sdk_agent(
@@ -74,7 +74,7 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
             tokio::select! {
                 _ = tick.tick() => {
                     frame += 1;
-                    sdp::push_camera(&source, frame, 40)?;
+                    sdp::push_camera(&mut session, source, frame, 40)?;
                 }
                 state = updates.next() => {
                     let state = state?.context("regional public catalog closed")?;
@@ -100,7 +100,7 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
         tokio::select! {
             _ = tick.tick() => {
                 frame += 1;
-                sdp::push_camera(&source, frame, 170)?;
+                sdp::push_camera(&mut session, source, frame, 170)?;
             }
             result = &mut install => {
                 result.with_context(|| format!("regional SDK did not install WHIP source {publication}: {:?}; endpoint RTP={:?}", subscription.state(), observer.peaks()))?;
@@ -119,7 +119,7 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
             tokio::select! {
                 _ = tick.tick() => {
                     frame += 1;
-                    sdp::push_camera(&source, frame, 170)?;
+                    sdp::push_camera(&mut session, source, frame, 170)?;
                 }
                 first = output.next() => break first?.context("regional public video receiver closed"),
             }
@@ -159,7 +159,7 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
     watch.close().await;
     viewer.close().await?;
     whip.delete().await?;
-    publisher.close()?;
+    session.close_peer(publisher)?;
     Ok(())
 }
 

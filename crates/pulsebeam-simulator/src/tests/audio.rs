@@ -106,8 +106,7 @@ fn each_listener_must_count_only_decoded_opus_as_heard_test() {
                 max_silence: None,
             },
         ]);
-    assert!(pulsebeam::sim_metrics::routing_counter("fabric_rtp_enqueued") > 0);
-    assert!(pulsebeam::sim_metrics::routing_counter("fabric_rtp_shard_enqueued") > 0);
+    super::common::media_claims::assert_direct_delivery(true, 0);
 }
 
 #[test]

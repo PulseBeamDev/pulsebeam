@@ -3,10 +3,11 @@ use std::{net::IpAddr, rc::Rc, time::Duration};
 use anyhow::Context;
 use pulsebeam_proto::state::{self as wire, validation};
 use pulsebeam_rtc_simulation::{
-    DataChannel, DataChannelConfiguration, DataChannelEvent, DataChannelMessage,
-    DataChannelMessageKind, DataChannelSendResult, DataChannelState, IceGatheringState,
-    OperationId, PeerConfiguration, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
-    SessionDescription, SessionDescriptionType,
+    DataChannelConfiguration, DataChannelEvent, DataChannelMessage, DataChannelMessageKind,
+    DataChannelSendResult, DataChannelState, IceGatheringState, ManagedRuntime, OperationId,
+    PeerConfiguration, Session, SessionChannelId, SessionDescription, SessionDescriptionType,
+    SessionEvent, SessionPeerId, SessionReceiverId, SessionSourceId, SessionTransceiverId,
+    VideoCodecFormat,
 };
 
 use super::common::{
@@ -23,29 +24,27 @@ mod control;
 pub(in crate::tests) mod sdp;
 pub(super) mod spatial_vp9;
 
+type Native = Session<ManagedRuntime>;
+
 pub(in crate::tests) struct WirePeer {
     media: Option<pulsebeam_agent_core::client_sdp::Context>,
-    peer: PeerConnection,
-    control: DataChannel,
+    session: Native,
+    peer: SessionPeerId,
+    control: SessionChannelId,
     resources: Option<control::Resources>,
     sequence: u16,
-    gathered: bool,
     connection: String,
     successor_receipt: Option<Vec<u8>>,
-    _factory: PeerConnectionFactory,
     _lease: Rc<RuntimeLease>,
     _host: NativeHost,
 }
 
 pub(in crate::tests) const DATA_ROOM: &str = "native-state-wire";
 
-enum MediaBootstrap<'a> {
+enum MediaBootstrap {
     AudioResources,
     Ownership,
-    External {
-        input: &'a pulsebeam_rtc_simulation::EncodedVideoInput,
-        remap_payload_types: bool,
-    },
+    EncodedAv1 { remap_payload_types: bool },
     Stock,
     Vp9Receiver,
 }
@@ -70,8 +69,8 @@ impl WirePeer {
             (server, 7070).into(),
             subject,
             room,
-            (false, receipt),
-            Some(MediaBootstrap::Ownership),
+            receipt,
+            MediaBootstrap::Ownership,
             |_, _| Ok(()),
         )
         .await?;
@@ -93,15 +92,15 @@ impl WirePeer {
             (server, 7070).into(),
             subject,
             room,
-            (true, None),
-            Some(MediaBootstrap::AudioResources),
-            |_, peer| {
+            None,
+            MediaBootstrap::AudioResources,
+            |session, peer| {
                 use pulsebeam_rtc_simulation::{
                     MediaType, RtpTransceiverDirectionValue, RtpTransceiverInit,
                 };
                 let mut init = RtpTransceiverInit::default();
                 init.set_direction(RtpTransceiverDirectionValue::Inactive);
-                peer.add_transceiver(MediaType::Audio, &init)?;
+                session.add_transceiver(peer, MediaType::Audio, &init)?;
                 Ok(())
             },
         )
@@ -113,18 +112,14 @@ impl WirePeer {
         server: std::net::SocketAddr,
         subject: &str,
         room: &str,
-        (media, successor): (bool, Option<&[u8]>),
-        bootstrap: Option<MediaBootstrap<'_>>,
-        prepare: impl FnOnce(&PeerConnectionFactory, &PeerConnection) -> anyhow::Result<()>,
+        successor: Option<&[u8]>,
+        bootstrap: MediaBootstrap,
+        prepare: impl FnOnce(&mut Native, SessionPeerId) -> anyhow::Result<()>,
     ) -> anyhow::Result<(Self, String)> {
-        let (_runtime, lease) = host.runtime()?;
-        let factory = host.raw_peer_factory(match &bootstrap {
-            Some(MediaBootstrap::External { input, .. }) => Some(input.encoder_factory()),
-            Some(MediaBootstrap::Stock | MediaBootstrap::Vp9Receiver) => {
-                Some(pulsebeam_rtc_simulation::VideoEncoderFactoryHandle::builtin()?)
-            }
-            Some(MediaBootstrap::AudioResources | MediaBootstrap::Ownership) | None => None,
-        })?;
+        let media = !matches!(bootstrap, MediaBootstrap::Ownership);
+        let format = matches!(bootstrap, MediaBootstrap::EncodedAv1 { .. })
+            .then(|| VideoCodecFormat::new("AV1"));
+        let (lease, mut session) = host.media_session(format)?;
         let mut configuration: pulsebeam_rtc_simulation::RtcConfiguration = PeerConfiguration {
             always_negotiate_data_channels: true,
             ..Default::default()
@@ -134,25 +129,23 @@ impl WirePeer {
             configuration.options.crypto_options =
                 pulsebeam_rtc_simulation::CryptoOptions::prefer_gcm();
         }
-        let mut dependencies = pulsebeam_rtc_simulation::PeerConnectionDependencies::default();
-        if let Some(bootstrap) = &bootstrap {
-            let trials = match bootstrap {
-                MediaBootstrap::AudioResources | MediaBootstrap::Ownership => "",
-                MediaBootstrap::Vp9Receiver => "WebRTC-DependencyDescriptorAdvertised/Enabled/",
-                MediaBootstrap::External { .. } => {
-                    "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/"
-                }
-                MediaBootstrap::Stock => concat!(
-                    "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/",
-                    "WebRTC-DependencyDescriptorAdvertised/Enabled/",
-                ),
-            };
-            dependencies =
-                dependencies.field_trials(pulsebeam_rtc_simulation::FieldTrials::parse(trials)?);
-        }
-        let peer = factory.create_peer_connection_with_dependencies(configuration, dependencies)?;
+        let trials = match bootstrap {
+            MediaBootstrap::AudioResources | MediaBootstrap::Ownership => "",
+            MediaBootstrap::Vp9Receiver => "WebRTC-DependencyDescriptorAdvertised/Enabled/",
+            MediaBootstrap::EncodedAv1 { .. } => {
+                "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/"
+            }
+            MediaBootstrap::Stock => concat!(
+                "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/",
+                "WebRTC-DependencyDescriptorAdvertised/Enabled/",
+            ),
+        };
+        let dependencies = pulsebeam_rtc_simulation::PeerConnectionDependencies::default()
+            .field_trials(pulsebeam_rtc_simulation::FieldTrials::parse(trials)?);
+        let peer = session.create_peer_with_dependencies(configuration, dependencies)?;
         use pulsebeam_core::rtp_wire::resource::{SCTP_RESOURCE_CHANNEL, SCTP_RESOURCE_LABEL};
-        let control = peer.create_data_channel(
+        let control = session.create_channel(
+            peer,
             SCTP_RESOURCE_LABEL,
             DataChannelConfiguration {
                 negotiated: true,
@@ -164,48 +157,24 @@ impl WirePeer {
         )?;
         let mut result = Self {
             media: None,
+            session,
             peer,
             control,
             resources: None,
             sequence: 0,
-            gathered: false,
             connection: String::new(),
             successor_receipt: None,
-            _factory: factory,
             _lease: lease,
             _host: host,
         };
-        prepare(&result._factory, &result.peer)?;
-        let mut offer = result
-            .operation(result.peer.create_offer()?)
-            .await?
-            .context("native offer")?;
-        if matches!(
+        prepare(&mut result.session, peer)?;
+        let remap = matches!(
             bootstrap,
-            Some(MediaBootstrap::External {
-                remap_payload_types: true,
-                ..
-            })
-        ) {
-            av1::remap_offer_payload_types(&mut offer.sdp)?;
-        }
-        result
-            .operation(result.peer.set_local_description(offer)?)
-            .await?;
-        while !result.gathered {
-            while let Some(event) = result.peer.try_next_event() {
-                result.observe(event);
+            MediaBootstrap::EncodedAv1 {
+                remap_payload_types: true
             }
-            if !result.gathered {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-        let offer = result
-            .peer
-            .descriptions()?
-            .pending_local
-            .context("gathered local offer")?
-            .sdp;
+        );
+        let offer = sdp::offer(&mut result.session, peer, remap).await?;
         let expiry = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs()
@@ -294,14 +263,10 @@ impl WirePeer {
                 Default::default(),
             )?);
         }
-        result
-            .operation(result.peer.set_remote_description(SessionDescription {
-                kind: SessionDescriptionType::Answer,
-                sdp: answer,
-            })?)
-            .await?;
-        sdp::require_applied_answer(&result.peer).context("public native bootstrap")?;
-        while result.control.state() != DataChannelState::Open {
+        sdp::apply_answer(&mut result.session, peer, answer)
+            .await
+            .context("public native bootstrap")?;
+        while result.session.channel_state(control)? != DataChannelState::Open {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         if media {
@@ -322,35 +287,6 @@ impl WirePeer {
         );
         result.successor_receipt = ownership.successor.map(|receipt| receipt.proof);
         Ok((result, participant))
-    }
-
-    fn observe(&mut self, event: PeerConnectionEvent) {
-        if matches!(
-            event,
-            PeerConnectionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
-        ) {
-            self.gathered = true;
-        }
-    }
-
-    async fn operation(
-        &mut self,
-        operation: OperationId,
-    ) -> anyhow::Result<Option<SessionDescription>> {
-        loop {
-            while let Some(event) = self.peer.try_next_event() {
-                if let PeerConnectionEvent::OperationComplete(completion) = event {
-                    anyhow::ensure!(
-                        completion.operation_id == operation,
-                        "unexpected native operation"
-                    );
-                    return Ok(completion.result?);
-                }
-                self.observe(event);
-            }
-            // The common NativeHost step owns native time and packet pumping.
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
     }
 }
 
@@ -404,8 +340,8 @@ fn prove_native_opus_resource_lifetime(shards: usize) {
             .await?;
             peer.prove_audio_publication(server, &participant, shards > 1)
                 .await?;
-            anyhow::ensure!(peer.control.state() == DataChannelState::Open);
-            peer.peer.close()?;
+            anyhow::ensure!(peer.session.channel_state(peer.control)? == DataChannelState::Open);
+            peer.session.close_peer(peer.peer)?;
             anyhow::Ok(())
         })
         .await

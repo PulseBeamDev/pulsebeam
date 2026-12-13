@@ -40,12 +40,13 @@ impl WirePeer {
                 .context("control RTP packet")?;
             self.sequence = self.sequence.wrapping_add(1);
             anyhow::ensure!(
-                self.control.send(DataChannelMessage::binary(packet))
+                self.session
+                    .send(self.control, DataChannelMessage::binary(packet))?
                     == DataChannelSendResult::Sent
             );
             let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
             while tokio::time::Instant::now() < deadline {
-                while let Some(event) = self.control.try_next_event() {
+                while let Some(event) = self.session.try_channel_event(self.control)? {
                     let DataChannelEvent::Message(message) = event else {
                         continue;
                     };
@@ -57,7 +58,9 @@ impl WirePeer {
                         return Ok(result);
                     }
                 }
-                anyhow::ensure!(self.control.state() == DataChannelState::Open);
+                anyhow::ensure!(
+                    self.session.channel_state(self.control)? == DataChannelState::Open
+                );
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }

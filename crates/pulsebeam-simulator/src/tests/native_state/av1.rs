@@ -1,11 +1,11 @@
 use std::net::SocketAddr;
 
 use super::*;
+use crate::tests::common::media_claims;
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc_simulation::{
-    EncodedH264Source, EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoInput,
-    EncodedVideoMetadata, MediaType, RtcStatsClass, RtcStatsValues, RtpHeaderExtensionDirection,
-    RtpTransceiver, RtpTransceiverDirection, VideoCodecFormat, VideoFrame, VideoSource,
+    EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoMetadata, MediaType, RtcStatsClass,
+    RtcStatsValues, RtpHeaderExtensionDirection, RtpTransceiverDirection, VideoFrame,
 };
 
 const ROOM: &str = "native-state-av1";
@@ -13,8 +13,8 @@ const MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 const DD: &str = pulsebeam_core::dd::URI;
 
 enum Source {
-    Encoded(EncodedH264Source),
-    Stock(VideoSource),
+    Encoded(SessionSourceId),
+    Stock(SessionSourceId),
 }
 
 async fn connect(
@@ -23,7 +23,7 @@ async fn connect(
     subject: &str,
     publish: bool,
     dd: bool,
-) -> anyhow::Result<(WirePeer, RtpTransceiver, Source, wire::RtpParameters)> {
+) -> anyhow::Result<(WirePeer, SessionTransceiverId, Source, wire::RtpParameters)> {
     connect_in_room(host, (server, 7070).into(), subject, ROOM, publish, dd).await
 }
 
@@ -34,17 +34,14 @@ async fn connect_in_room(
     room: &str,
     publish: bool,
     dd: bool,
-) -> anyhow::Result<(WirePeer, RtpTransceiver, Source, wire::RtpParameters)> {
-    let input = (!dd)
-        .then(|| EncodedVideoInput::new_for_format(VideoCodecFormat::new("AV1")))
-        .transpose()?;
-    let bootstrap =
-        input
-            .as_ref()
-            .map_or(MediaBootstrap::Stock, |input| MediaBootstrap::External {
-                input,
-                remap_payload_types: !publish,
-            });
+) -> anyhow::Result<(WirePeer, SessionTransceiverId, Source, wire::RtpParameters)> {
+    let bootstrap = if dd {
+        MediaBootstrap::Stock
+    } else {
+        MediaBootstrap::EncodedAv1 {
+            remap_payload_types: !publish,
+        }
+    };
     let mut created = None;
     let direction = if publish {
         RtpTransceiverDirection::SendOnly
@@ -56,22 +53,23 @@ async fn connect_in_room(
         address,
         subject,
         room,
-        (true, None),
-        Some(bootstrap),
-        |factory, peer| {
-            let (source, track) = if let Some(input) = &input {
-                let source = input.create_source(factory)?;
-                let track = source.create_track(factory, "av1")?;
-                (Source::Encoded(source), track)
+        None,
+        bootstrap,
+        |session, peer| {
+            let id = if dd {
+                session.create_raw_video_source()?
             } else {
-                let source = factory.create_video_source()?;
-                let track = factory.create_video_track("av1", &source)?;
-                (Source::Stock(source), track)
+                session.create_video_source()?
             };
-            let transceiver = peer.add_video_transceiver(&track, direction)?;
+            let source = if dd {
+                Source::Stock(id)
+            } else {
+                Source::Encoded(id)
+            };
+            let transceiver = session.publish_video(peer, id, "av1", direction, &[])?;
             if dd {
-                let capabilities = factory
-                    .get_rtp_sender_capabilities(MediaType::Video)
+                let capabilities = session
+                    .get_rtp_sender_capabilities(MediaType::Video)?
                     .codecs();
                 let codec = |name: &[u8]| {
                     capabilities
@@ -82,9 +80,10 @@ async fn connect_in_room(
                             format!("stock capability {}", String::from_utf8_lossy(name))
                         })
                 };
-                transceiver.set_rtp_codec_preferences(&[codec(b"AV1")?, codec(b"rtx")?])?;
+                session
+                    .set_rtp_codec_preferences(transceiver, &[codec(b"AV1")?, codec(b"rtx")?])?;
             }
-            let mut extensions = transceiver.header_extensions_to_negotiate()?;
+            let mut extensions = session.header_extensions_to_negotiate(transceiver)?;
             for extension in &mut extensions {
                 match extension.uri() {
                     MID => {}
@@ -98,14 +97,14 @@ async fn connect_in_room(
                     _ => extension.direction = RtpHeaderExtensionDirection::Stopped,
                 }
             }
-            transceiver.set_header_extensions_to_negotiate(&extensions)?;
+            session.set_header_extensions_to_negotiate(transceiver, &extensions)?;
             created = Some((transceiver, source));
             Ok(())
         },
     )
     .await?;
     let (transceiver, source) = created.context("stock AV1 transceiver")?;
-    let descriptions = wire.peer.descriptions()?;
+    let descriptions = wire.session.descriptions(wire.peer)?;
     let answer = descriptions.current_remote.context("applied AV1 answer")?;
     let section = client::inspect(&answer.sdp)?
         .into_iter()
@@ -313,12 +312,12 @@ async fn install(
     peer.install(reference, reference, &spec).await
 }
 
-async fn publisher_pli_count(peer: &PeerConnection, ssrc: u32) -> anyhow::Result<u32> {
-    let request = peer.request_stats()?;
+async fn publisher_pli_count(peer: &mut WirePeer, ssrc: u32) -> anyhow::Result<u32> {
+    let request = peer.session.request_stats(peer.peer)?;
     tokio::time::timeout(Duration::from_millis(250), async {
         loop {
-            while let Some(event) = peer.try_next_event() {
-                if let PeerConnectionEvent::Stats(snapshot) = event
+            while let Some(event) = peer.session.try_peer_event(peer.peer)? {
+                if let SessionEvent::Stats(snapshot) = event
                     && snapshot.operation_id == request
                 {
                     return snapshot
@@ -370,7 +369,7 @@ fn subscription(
     })
 }
 
-fn push_stock(source: &VideoSource, frame: u32) -> anyhow::Result<()> {
+fn push_stock(session: &mut Native, source: SessionSourceId, frame: u32) -> anyhow::Result<()> {
     const WIDTH: usize = 1280;
     const HEIGHT: usize = 720;
     let mut pixels = vec![128; WIDTH * HEIGHT * 3 / 2];
@@ -384,13 +383,16 @@ fn push_stock(source: &VideoSource, frame: u32) -> anyhow::Result<()> {
             };
         }
     }
-    source.push_frame(&VideoFrame::i420(
-        1280,
-        720,
-        pixels,
-        super::super::common::native::now_us()?,
-        frame.wrapping_mul(3000),
-    )?)?;
+    session.push_raw_video(
+        source,
+        &VideoFrame::i420(
+            1280,
+            720,
+            pixels,
+            super::super::common::native::now_us()?,
+            frame.wrapping_mul(3000),
+        )?,
+    )?;
     Ok(())
 }
 
@@ -407,7 +409,7 @@ pub(in crate::tests) async fn prove_stock_av1_dd_to_lite(
     let Source::Stock(source) = source else {
         anyhow::bail!("AV1 DD must come from the stock encoder");
     };
-    let sender = transceiver.sender();
+    let sender = publisher.session.sender(transceiver)?;
     let [encoding] = parameters.encodings.as_mut_slice() else {
         anyhow::bail!("AV1 DD requires one adopted encoding");
     };
@@ -418,9 +420,9 @@ pub(in crate::tests) async fn prove_stock_av1_dd_to_lite(
         for frame in 0.. {
             tokio::time::sleep_until(at).await;
             if frame % 32 == 0 {
-                sender.generate_keyframe(&[])?;
+                publisher.session.generate_sender_keyframe(sender, &[])?;
             }
-            push_stock(&source, frame)?;
+            push_stock(&mut publisher.session, source, frame)?;
             at += Duration::from_millis(34);
         }
         Ok(())
@@ -477,15 +479,14 @@ async fn session(
             "applied repair PTs did not differ"
         );
     }
-    let remote_track = receiver.receiver().track().context("AV1 video track")?;
-    let sink = remote_track.attach_sink()?;
+    let sink = viewer.session.receiver(receiver)?;
+    viewer.session.attach_raw_video(sink)?;
+    let before = media_claims::direct_matches(cross_shard);
     assert_eq!(
         install(&mut viewer, 1, subscription(&track, parameters)).await?,
         track
     );
     let counter = pulsebeam::sim_metrics::routing_counter;
-    let enqueued = counter("fabric_rtp_enqueued");
-    let shard_enqueued = counter("fabric_rtp_shard_enqueued");
     let source = match source {
         Source::Encoded(source) => source,
         Source::Stock(source) => {
@@ -493,9 +494,9 @@ async fn session(
             let mut decoded = 0;
             let mut last_timestamp = None;
             for frame in 0..12_u32 {
-                push_stock(&source, frame)?;
+                push_stock(&mut publisher.session, source, frame)?;
                 tokio::time::sleep(Duration::from_millis(34)).await;
-                while let Some(picture) = sink.try_next_frame() {
+                while let Some(picture) = viewer.session.try_raw_video_frame(sink)? {
                     assert_eq!((picture.width, picture.height), (1280, 720));
                     assert_ne!(last_timestamp, Some(picture.rtp_timestamp));
                     last_timestamp = Some(picture.rtp_timestamp);
@@ -510,74 +511,71 @@ async fn session(
                 counter("fabric_rtp_av1_dd_enqueued") > carried_dd,
                 "no AV1 DD was admitted to the bounded RTP writer"
             );
-            assert_eq!(
-                counter("fabric_rtp_shard_enqueued") > shard_enqueued,
-                cross_shard
-            );
+            media_claims::assert_direct_delivery(cross_shard, before);
             return Ok(());
         }
     };
     let keyframe = host.av1_keyframe()?;
-    let push = || -> anyhow::Result<()> {
-        source.push_encoded(EncodedVideoAccessUnit {
-            data: keyframe.clone(),
-            width: 1280,
-            height: 720,
-            timestamp_us: super::super::common::native::now_us()?,
-            key_frame: true,
-            qp: None,
-            metadata: EncodedVideoMetadata {
-                codec: EncodedVideoCodec::Av1,
-                simulcast_index: None,
-                spatial_index: None,
-                temporal_index: None,
-                end_of_picture: true,
+    let push = |session: &mut Native| -> anyhow::Result<()> {
+        session.push_video(
+            source,
+            EncodedVideoAccessUnit {
+                data: keyframe.clone(),
+                width: 1280,
+                height: 720,
+                timestamp_us: super::super::common::native::now_us()?,
+                key_frame: true,
+                qp: None,
+                metadata: EncodedVideoMetadata {
+                    codec: EncodedVideoCodec::Av1,
+                    simulcast_index: None,
+                    spatial_index: None,
+                    temporal_index: None,
+                    end_of_picture: true,
+                },
             },
-        })?;
+        )?;
         Ok(())
     };
     // Send only one warmup frame so a delayed capture cannot satisfy the
     // next phase or interleave with its single-frame packet witness.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    push()?;
+    push(&mut publisher.session)?;
     let warmup = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Some(frame) = sink.try_next_frame() {
-                return frame;
+            if let Some(frame) = viewer.session.try_raw_video_frame(sink)? {
+                return Ok::<_, anyhow::Error>(frame);
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .context("no decoded Native AV1 after State FID adoption")?;
+    .context("no decoded Native AV1 after State FID adoption")??;
     assert_eq!((warmup.width, warmup.height), (1280, 720));
     let before_refresh = warmup.rtp_timestamp;
-    assert!(counter("fabric_rtp_enqueued") > enqueued);
-    assert_eq!(
-        counter("fabric_rtp_shard_enqueued") > shard_enqueued,
-        cross_shard
-    );
+    media_claims::assert_direct_delivery(cross_shard, before);
 
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let last = std::iter::from_fn(|| sink.try_next_frame())
-        .last()
-        .map_or(before_refresh, |frame| frame.rtp_timestamp);
-    let before = publisher_pli_count(&publisher.peer, publisher_ssrc).await?;
-    receiver.receiver().request_keyframe()?;
+    let mut last = before_refresh;
+    while let Some(frame) = viewer.session.try_raw_video_frame(sink)? {
+        last = frame.rtp_timestamp;
+    }
+    let before = publisher_pli_count(&mut publisher, publisher_ssrc).await?;
+    viewer.session.request_keyframe(sink)?;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let after = publisher_pli_count(&publisher.peer, publisher_ssrc).await?;
+    let after = publisher_pli_count(&mut publisher, publisher_ssrc).await?;
     anyhow::ensure!(
         after > before,
         "Native AV1 publisher PLI count did not increase: {before} -> {after}"
     );
     let udp = host.observe_udp_rtp(server);
     udp.drop_second_primary(publisher_ssrc, receiver_fid);
-    push()?;
+    push(&mut publisher.session)?;
     let refreshed = tokio::time::timeout(Duration::from_secs(1), async {
         let mut decoded = None;
         loop {
             if let Some(timestamp) = udp.repaired_timestamp() {
-                while let Some(frame) = sink.try_next_frame() {
+                while let Some(frame) = viewer.session.try_raw_video_frame(sink)? {
                     if frame.rtp_timestamp == timestamp {
                         decoded = Some(frame);
                     }
@@ -588,7 +586,7 @@ async fn session(
             if udp.saw_all_primary_fragments()
                 && let Some(frame) = decoded.take()
             {
-                return frame;
+                return Ok::<_, anyhow::Error>(frame);
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -602,7 +600,7 @@ async fn session(
             "Native AV1 did not complete repaired decode and primary packet witness: {proof:?}, UDP peaks={:?}",
             udp.peaks()
         )
-    })?;
+    })??;
     assert_ne!(refreshed.rtp_timestamp, last);
     assert_eq!((refreshed.width, refreshed.height), (1280, 720));
     assert!(
@@ -679,7 +677,7 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
 ) -> anyhow::Result<()> {
     let (mut publisher, transceiver, source, parameters) =
         connect(host.clone(), ingress, "av1-source", true, dd).await?;
-    let sender = transceiver.sender();
+    let sender = publisher.session.sender(transceiver)?;
     let track = install(&mut publisher, 1, publication(parameters)).await?;
     // RTC media ingress is demand-gated. This case qualifies a live source,
     // not a remote-only cold start before a publisher window exists.
@@ -697,28 +695,31 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
                     // Periodic entry frames exercise late join without assuming
                     // the WAN path already relays picture-loss feedback.
                     if frame % 30 == 0 {
-                        sender.generate_keyframe(&[])?;
+                        publisher.session.generate_sender_keyframe(sender, &[])?;
                     }
-                    push_stock(source, frame)?;
+                    push_stock(&mut publisher.session, *source, frame)?;
                 }
-                Source::Encoded(source) => source.push_encoded(EncodedVideoAccessUnit {
-                    data: keyframe
-                        .as_ref()
-                        .context("missing encoded AV1 fixture")?
-                        .clone(),
-                    width: 1280,
-                    height: 720,
-                    timestamp_us: super::super::common::native::now_us()?,
-                    key_frame: true,
-                    qp: None,
-                    metadata: EncodedVideoMetadata {
-                        codec: EncodedVideoCodec::Av1,
-                        simulcast_index: None,
-                        spatial_index: None,
-                        temporal_index: None,
-                        end_of_picture: true,
+                Source::Encoded(source) => publisher.session.push_video(
+                    *source,
+                    EncodedVideoAccessUnit {
+                        data: keyframe
+                            .as_ref()
+                            .context("missing encoded AV1 fixture")?
+                            .clone(),
+                        width: 1280,
+                        height: 720,
+                        timestamp_us: super::super::common::native::now_us()?,
+                        key_frame: true,
+                        qp: None,
+                        metadata: EncodedVideoMetadata {
+                            codec: EncodedVideoCodec::Av1,
+                            simulcast_index: None,
+                            spatial_index: None,
+                            temporal_index: None,
+                            end_of_picture: true,
+                        },
                     },
-                })?,
+                )?,
             }
             tokio::time::sleep(Duration::from_millis(if dd { 34 } else { 100 })).await;
         }
@@ -727,8 +728,8 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
     let view = async {
         let (mut viewer, receiver, _, parameters) =
             connect(host, egress, "av1-viewer", false, dd).await?;
-        let remote = receiver.receiver().track().context("remote AV1 track")?;
-        let sink = remote.attach_sink()?;
+        let sink = viewer.session.receiver(receiver)?;
+        viewer.session.attach_raw_video(sink)?;
         viewer
             .lookup_video(ROOM, "av1-source", "camera", &track.publication_id)
             .await?;
@@ -736,7 +737,7 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
         let mut previous = None;
         for _ in 0..3 {
             let picture = loop {
-                if let Some(picture) = sink.try_next_frame() {
+                if let Some(picture) = viewer.session.try_raw_video_frame(sink)? {
                     break picture;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -808,6 +809,10 @@ fn prove_native_state_av1(shards: usize, dd: bool) {
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(8))
         .hosts([server, client])
         .expect("valid simulation topology");
+    // Isolate downstream reordering and RTX. The first upstream sequence has
+    // no predecessor from which to infer an earlier missing fragment.
+    let uplink = Duration::from_millis(5);
+    sim.latency(client, server, uplink..=uplink).unwrap();
     sim.serve(server, move || async move {
         sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
             .run(tokio_util::sync::CancellationToken::new())

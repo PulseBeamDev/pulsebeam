@@ -5,7 +5,8 @@ use super::{
 use crate::tests::common::media_claims::{self, MediaClaim};
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc_simulation::{
-    AudioSink, EncodedAudioSource, OpusAudioLevel, OpusInputFrame, RtpTransceiverDirection,
+    OpusAudioLevel, OpusInputFrame, RtpTransceiverDirection, RtpTransceiverDirectionValue,
+    publish_opus,
 };
 use pulsebeam_testdata::{QualityAudioSource, quality_corpus_audio};
 use std::collections::{BTreeMap, BTreeSet};
@@ -132,9 +133,10 @@ fn declaration(binding: &client::Binding) -> anyhow::Result<wire::ResourceSpec> 
 
 const SILENCE_OPUS: &[u8] = &[0xf8, 0xff, 0xfe];
 
-fn send_frame(source: &EncodedAudioSource, payload: &[u8]) -> anyhow::Result<()> {
+fn send_frame(session: &mut Native, source: SessionSourceId, payload: &[u8]) -> anyhow::Result<()> {
     let now = u64::try_from(super::super::common::native::now_us()?)?;
-    source.push_opus_at_with_audio_level(
+    session.push_opus_at_with_audio_level(
+        source,
         &OpusInputFrame {
             data: payload.to_vec(),
             rtp_timestamp: u32::try_from(now / 1000)?.wrapping_mul(48),
@@ -146,17 +148,18 @@ fn send_frame(source: &EncodedAudioSource, payload: &[u8]) -> anyhow::Result<()>
     Ok(())
 }
 
-async fn push(source: &EncodedAudioSource, count: u32) -> anyhow::Result<()> {
-    push_payload(source, count, SILENCE_OPUS).await
+async fn push(session: &mut Native, source: SessionSourceId, count: u32) -> anyhow::Result<()> {
+    push_payload(session, source, count, SILENCE_OPUS).await
 }
 
 async fn push_payload(
-    source: &EncodedAudioSource,
+    session: &mut Native,
+    source: SessionSourceId,
     count: u32,
     payload: &[u8],
 ) -> anyhow::Result<()> {
     for _ in 0..count {
-        send_frame(source, payload)?;
+        send_frame(session, source, payload)?;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -180,10 +183,11 @@ const MEASURED_PCM_BLOCKS: usize = 40;
 const MIN_MATCHING_PCM_BLOCKS: usize = MEASURED_PCM_BLOCKS - 4;
 
 async fn prove_source_pcm(
-    source: &EncodedAudioSource,
-    sink: &AudioSink,
-    receiver_id: &str,
+    session: &mut Native,
+    source: SessionSourceId,
+    sink: SessionReceiverId,
 ) -> anyhow::Result<()> {
+    let receiver_id = session.receiver_native_id(sink)?;
     const BLOCK: Duration = Duration::from_millis(10);
     // Poll at the declared playout block size, feed one 20 ms Opus packet every two blocks.
     // Allow 240 ms of receive buffering before judging a source's new signature.
@@ -200,6 +204,7 @@ async fn prove_source_pcm(
             clock.tick().await;
             if tick % 2 == 0 {
                 send_frame(
+                    session,
                     source,
                     corpus
                         .frame(tick / 2)
@@ -207,14 +212,13 @@ async fn prove_source_pcm(
                         .opus_packet,
                 )?;
             }
-            let Some(received) = sink.try_next_received_frame() else {
+            let Some(frame) = session.try_pcm_frame(sink)? else {
                 continue;
             };
             anyhow::ensure!(
-                received.receiver_id == receiver_id,
+                session.receiver_native_id(sink)? == receiver_id,
                 "decoded PCM changed receiver"
             );
-            let frame = received.frame;
             let block_size = usize::try_from(frame.sample_rate_hz / 100)?;
             anyhow::ensure!(
                 frame.sample_rate_hz == 48_000
@@ -254,36 +258,50 @@ async fn prove_source_pcm(
         );
     }
     anyhow::ensure!(
-        sink.dropped_frames() == 0,
+        session.dropped_frames(sink)? == 0,
         "native PCM collector lost output"
     );
     Ok(())
 }
 
-async fn drain_in_flight(mut received: impl FnMut() -> bool) {
+async fn drain_in_flight(
+    session: &mut Native,
+    native: &mut receiver::NativeAudioReceiver,
+    whep: Option<SessionReceiverId>,
+) -> anyhow::Result<()> {
     // The control ACK fences server egress, not media already queued for playback.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    while received() {}
+    while native.received()? {}
+    if let Some(sink) = whep {
+        while session.try_audio_frame(sink)?.is_some() {}
+    }
+    Ok(())
 }
 
 async fn silence(
-    source: &EncodedAudioSource,
-    mut received: impl FnMut() -> bool,
+    session: &mut Native,
+    source: SessionSourceId,
+    native: &mut receiver::NativeAudioReceiver,
+    whep: Option<SessionReceiverId>,
 ) -> anyhow::Result<()> {
-    for tick in 0..300 {
+    for tick in 0..=300 {
         if tick < 100 && tick % 20 == 0 {
-            send_frame(source, SILENCE_OPUS)?;
+            send_frame(session, source, SILENCE_OPUS)?;
         }
         anyhow::ensure!(
-            !received(),
-            "gated source forwarded media at silence tick {tick}"
+            !native.received()?,
+            "gated Native receiver forwarded media at silence tick {tick}"
         );
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        if let Some(sink) = whep {
+            anyhow::ensure!(
+                session.try_audio_frame(sink)?.is_none(),
+                "gated WHEP receiver forwarded media at silence tick {tick}"
+            );
+        }
+        if tick < 300 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
-    anyhow::ensure!(
-        !received(),
-        "gated source delivered at end of receive window"
-    );
     Ok(())
 }
 
@@ -308,38 +326,14 @@ impl WirePeer {
         participant: &str,
         cross_shard: bool,
     ) -> anyhow::Result<()> {
-        let source = self._factory.create_encoded_audio_source(1)?;
-        let track = self
-            ._factory
-            .create_encoded_audio_track("native-opus", &source)?;
-        let transceiver = self
-            .peer
-            .add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)?;
-        let mono = self
-            .peer
-            .audio_sender_capabilities()?
-            .into_iter()
-            .find(|codec| {
-                codec.name().eq_ignore_ascii_case("opus")
-                    && codec
-                        .parameters()
-                        .iter()
-                        .any(|parameter| parameter.key == "stereo" && parameter.value == "0")
-            })
-            .context("native mono Opus capability")?;
-        transceiver.set_audio_codec_preferences(&[mono])?;
-        let offer = self
-            .operation(self.peer.create_offer()?)
-            .await?
-            .context("audio offer")?;
-        self.operation(self.peer.set_local_description(offer)?)
-            .await?;
-        let offer = self
-            .peer
-            .descriptions()?
-            .pending_local
-            .context("applied audio offer")?;
-        let media = client::inspect(&offer.sdp)?
+        let (source, transceiver) = publish_opus(
+            &mut self.session,
+            self.peer,
+            "native-opus",
+            RtpTransceiverDirection::SendOnly,
+        );
+        let offer = sdp::offer(&mut self.session, self.peer, false).await?;
+        let media = client::inspect(&offer)?
             .into_iter()
             .find(|media| {
                 media.kind == client::Kind::Audio && media.direction == client::Direction::SendOnly
@@ -355,7 +349,7 @@ impl WirePeer {
             .as_mut()
             .context("persistent media context")?
             .prepare(
-                &offer.sdp,
+                &offer,
                 &[client::Preparation {
                     mid: media.mid.clone(),
                     payload_type: selected.payload_type,
@@ -366,16 +360,12 @@ impl WirePeer {
                     reception: None,
                 }],
             )?;
-        self.operation(self.peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: candidate.answer().into(),
-        })?)
-        .await?;
+        sdp::apply_answer(&mut self.session, self.peer, candidate.answer().into()).await?;
         self.media
             .as_mut()
             .unwrap()
             .finish(candidate.id(), client::ApplyOutcome::Applied)?;
-        push(&source, 3).await?;
+        push(&mut self.session, source, 3).await?;
         let mut observed = self
             .media
             .as_ref()
@@ -385,12 +375,14 @@ impl WirePeer {
             .publications[0]
             .encodings
             .clone();
-        observed[0].primary = transceiver.sender().get_parameters().encodings()[0].ssrc();
-        let actual = transceiver.sender().get_parameters().rtcp();
+        let sender = self.session.sender(transceiver)?;
+        let params = self.session.get_sender_parameters(sender)?;
+        observed[0].primary = params.encodings()[0].ssrc();
+        let actual = params.rtcp();
         anyhow::ensure!(actual.mux(), "actual RTCP mux");
         let cname = actual.cname_bytes();
         let cname = if cname.is_empty() {
-            transceiver.applied_local_cname_bytes()
+            self.session.transceiver_applied_local_cname(transceiver)?
         } else {
             Some(cname)
         }
@@ -429,7 +421,7 @@ impl WirePeer {
             self.audio_state(wire::MediaActivity::Active).await? == id,
             "Native demand changed source"
         );
-        assert_opus_gcm(&self.peer, &media.mid)?;
+        assert_opus_gcm(&mut self.session, self.peer, &media.mid)?;
         let legacy_enqueues = || {
             [
                 "fabric_rtp_opus_shard_enqueued",
@@ -443,7 +435,7 @@ impl WirePeer {
         const UDP_PAYLOAD_CAP: usize = 1_232;
         let mut payload = vec![0xfb, 0x41, 255, 255, 255, 255, 167, 0xff, 0xfe];
         payload.resize(UDP_PAYLOAD_CAP - 40, 0);
-        push_payload(&source, 20, &payload).await?;
+        push_payload(&mut self.session, source, 20, &payload).await?;
         let first = native.frames_with_payload(5, &payload)?;
         let peaks = udp.peaks();
         drop(udp);
@@ -463,8 +455,8 @@ impl WirePeer {
             self.audio_state(wire::MediaActivity::Idle).await? == id,
             "last Native receiver did not remove demand"
         );
-        drain_in_flight(|| native.sink.try_next_frame().is_some()).await;
-        silence(&source, || native.sink.try_next_frame().is_some())
+        drain_in_flight(&mut self.session, &mut native, None).await?;
+        silence(&mut self.session, source, &mut native, None)
             .await
             .context("Native demand-off receive window")?;
         native.enabled(32, true).await?;
@@ -473,31 +465,34 @@ impl WirePeer {
             "Native receive resume changed source"
         );
 
-        let mut receiver = self
-            ._factory
-            .create_peer_connection(PeerConfiguration::default())?;
-        let receiver_source = self._factory.create_encoded_audio_source(1)?;
-        let receiver_track = self
-            ._factory
-            .create_encoded_audio_track("untransmitted-listener", &receiver_source)?;
-        let receive = receiver
-            .add_audio_transceiver(&receiver_track, RtpTransceiverDirection::ReceiveOnly)?;
+        let receiver = self.session.create_peer(PeerConfiguration::default())?;
+        let receiver_source = self.session.create_opus_source(1)?;
+        let receive = self.session.publish_opus(
+            receiver,
+            receiver_source,
+            "untransmitted-listener",
+            RtpTransceiverDirection::ReceiveOnly,
+        )?;
         connect_sdp_peer(
-            &receiver,
+            &mut self.session,
+            receiver,
             server,
             &format!("whep?track=native-state-wire.{participant}.audio.microphone"),
             "rtp-listener",
             &["subscribe"],
         )
         .await?;
-        let rtp_receiver = receive.receiver();
-        let mut sink = rtp_receiver.attach_encoded_audio_sink()?;
-        let whep_mid = receive.mid().context("WHEP receive MID")?;
-        wait_sdp_dtls(&receiver, whep_mid.as_bytes()).await?;
+        let sink = self.session.receiver(receive)?;
+        self.session.attach_encoded_audio(sink)?;
+        let whep_mid = self
+            .session
+            .transceiver_mid(receive)?
+            .context("WHEP receive MID")?;
+        wait_sdp_dtls(&mut self.session, receiver, whep_mid.as_bytes()).await?;
         // The explicit WHEP binding selects an already-active source.
-        push(&source, 20).await?;
+        push(&mut self.session, source, 20).await?;
         let mut frames = 0;
-        while let Some(frame) = sink.try_next_frame() {
+        while let Some(frame) = self.session.try_audio_frame(sink)? {
             anyhow::ensure!(
                 frame.data == [0xf8, 0xff, 0xfe],
                 "received encoded Opus payload"
@@ -516,9 +511,9 @@ impl WirePeer {
         );
 
         native.frames(5)?;
-        sink.close()?;
-        let pcm = rtp_receiver.attach_audio_sink()?;
-        prove_source_pcm(&source, &pcm, &rtp_receiver.id()).await?;
+        self.session.detach_audio(sink)?;
+        self.session.attach_pcm(sink)?;
+        prove_source_pcm(&mut self.session, source, sink).await?;
         media_claims::emit(MediaClaim {
             predicate: "source-pcm-identified",
             source_endpoint: "rtc-wire",
@@ -534,25 +529,22 @@ impl WirePeer {
             fault: "none",
             sample_min_frames: MIN_MATCHING_PCM_BLOCKS,
         })?;
-        drop(pcm);
-        let sink = rtp_receiver.attach_encoded_audio_sink()?;
+        self.session.detach_audio(sink)?;
+        self.session.attach_encoded_audio(sink)?;
         native.enabled(33, false).await?;
-        drain_in_flight(|| {
-            sink.try_next_frame().is_some() || native.sink.try_next_frame().is_some()
-        })
-        .await;
-        silence(&source, || native.sink.try_next_frame().is_some())
+        drain_in_flight(&mut self.session, &mut native, Some(sink)).await?;
+        silence(&mut self.session, source, &mut native, None)
             .await
             .context("Native receive disabled with live WHEP demand")?;
         anyhow::ensure!(
-            sink.try_next_frame().is_some(),
+            self.session.try_audio_frame(sink)?.is_some(),
             "WHEP stopped with an unrelated Native receiver"
         );
-        while sink.try_next_frame().is_some() {}
+        while self.session.try_audio_frame(sink)?.is_some() {}
         native.enabled(34, true).await?;
-        push(&source, 10).await?;
+        push(&mut self.session, source, 10).await?;
         native.frames(1)?;
-        while sink.try_next_frame().is_some() {}
+        while self.session.try_audio_frame(sink)?.is_some() {}
 
         let mut disabled = spec.clone();
         disabled.settings.as_mut().unwrap().enabled = Some(false);
@@ -561,23 +553,18 @@ impl WirePeer {
             self.audio_state(wire::MediaActivity::Idle).await? == id,
             "disable changed identity"
         );
-        drain_in_flight(|| {
-            sink.try_next_frame().is_some() || native.sink.try_next_frame().is_some()
-        })
-        .await;
-        silence(&source, || {
-            sink.try_next_frame().is_some() || native.sink.try_next_frame().is_some()
-        })
-        .await
-        .context("disabled source receive window")?;
+        drain_in_flight(&mut self.session, &mut native, Some(sink)).await?;
+        silence(&mut self.session, source, &mut native, Some(sink))
+            .await
+            .context("disabled source receive window")?;
         self.desire(20, 22, Some(&spec))?;
         anyhow::ensure!(
             self.audio_state(wire::MediaActivity::Active).await? == id,
             "resume changed identity"
         );
-        push(&source, 10).await?;
+        push(&mut self.session, source, 10).await?;
         anyhow::ensure!(
-            sink.try_next_frame().is_some(),
+            self.session.try_audio_frame(sink)?.is_some(),
             "resumed source did not deliver"
         );
         native.frames(1)?;
@@ -589,22 +576,17 @@ impl WirePeer {
             ),
             "audio cutoff did not complete"
         );
-        drain_in_flight(|| {
-            sink.try_next_frame().is_some() || native.sink.try_next_frame().is_some()
-        })
-        .await;
-        silence(&source, || {
-            sink.try_next_frame().is_some() || native.sink.try_next_frame().is_some()
-        })
-        .await
-        .context("retired source receive window")?;
+        drain_in_flight(&mut self.session, &mut native, Some(sink)).await?;
+        silence(&mut self.session, source, &mut native, Some(sink))
+            .await
+            .context("retired source receive window")?;
         native.absent().await?;
         anyhow::ensure!(
             legacy_enqueues() == before,
             "Native Opus to WHEP used a compiled local route"
         );
-        native.peer.peer.close()?;
-        receiver.close()?;
+        native.peer.session.close_peer(native.peer.peer)?;
+        self.session.close_peer(receiver)?;
         Ok(())
     }
 }
@@ -615,87 +597,77 @@ pub(super) async fn prove_whip_whep_opus(
     cross_shard: bool,
 ) -> anyhow::Result<()> {
     use pulsebeam_rtc_simulation::{CryptoOptions, RtcConfiguration};
-    let factory = host.raw_peer_factory(None)?;
+    let (_lease, mut session) = host.media_session(None)?;
 
     let peer_config = || {
         let mut config: RtcConfiguration = PeerConfiguration::default().into();
         config.options.crypto_options = CryptoOptions::prefer_gcm();
         config
     };
-    let mut publisher = factory.create_peer_connection_with_configuration(peer_config())?;
-    let source = factory.create_encoded_audio_source(1)?;
-    let track = factory.create_encoded_audio_track("whip-opus", &source)?;
-    let sender = publisher.add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)?;
-    let opus = publisher
-        .audio_sender_capabilities()?
-        .into_iter()
-        .find(|codec| {
-            codec.name().eq_ignore_ascii_case("opus")
-                && codec
-                    .parameters()
-                    .iter()
-                    .any(|param| param.key == "stereo" && param.value == "0")
-        })
-        .context("WHIP Opus capability")?;
-    sender.set_audio_codec_preferences(&[opus])?;
+    let publisher = session.create_peer_with_configuration(peer_config())?;
+    let (source, sender) = publish_opus(
+        &mut session,
+        publisher,
+        "whip-opus",
+        RtpTransceiverDirection::SendOnly,
+    );
     let whip = connect_sdp_peer(
-        &publisher,
+        &mut session,
+        publisher,
         server,
         "whip?room=native-state-wire&track=audio.whip-opus",
         "whip-speaker",
         &["join", "publish"],
     )
     .await?;
-    wait_sdp_dtls(
-        &publisher,
-        sender.mid().context("WHIP negotiated MID")?.as_bytes(),
-    )
-    .await?;
-    push(&source, 20).await?;
+    let mid = session
+        .transceiver_mid(sender)?
+        .context("WHIP negotiated MID")?;
+    wait_sdp_dtls(&mut session, publisher, mid.as_bytes()).await?;
+    push(&mut session, source, 20).await?;
 
-    let mut receiver = factory.create_peer_connection_with_configuration(peer_config())?;
-    let receiver_source = factory.create_encoded_audio_source(1)?;
-    let receiver_track = factory.create_encoded_audio_track("whep-opus", &receiver_source)?;
-    let receive =
-        receiver.add_audio_transceiver(&receiver_track, RtpTransceiverDirection::ReceiveOnly)?;
-    let counter = pulsebeam::sim_metrics::routing_counter;
-    let route = if cross_shard {
-        "fabric_rtp_opus_shard_enqueued"
-    } else {
-        "fabric_rtp_opus_local_enqueued"
-    };
-    let before = counter("fabric_whep_rtp_enqueued");
-    let before_route = counter(route);
+    let receiver = session.create_peer_with_configuration(peer_config())?;
+    let receiver_source = session.create_opus_source(1)?;
+    let receive = session.publish_opus(
+        receiver,
+        receiver_source,
+        "whep-opus",
+        RtpTransceiverDirection::ReceiveOnly,
+    )?;
+    let before = media_claims::direct_matches(cross_shard);
     let whep = connect_sdp_peer(
-        &receiver,
+        &mut session,
+        receiver,
         server,
         "whep?track=native-state-wire.whip-speaker.audio.whip-opus",
         "whep-whip-listener",
         &["subscribe"],
     )
     .await?;
-    let sink = receive.receiver().attach_encoded_audio_sink()?;
-    wait_sdp_dtls(
-        &receiver,
-        receive.mid().context("WHEP negotiated MID")?.as_bytes(),
-    )
-    .await?;
+    let sink = session.receiver(receive)?;
+    session.attach_encoded_audio(sink)?;
+    let mid = session
+        .transceiver_mid(receive)?
+        .context("WHEP negotiated MID")?;
+    wait_sdp_dtls(&mut session, receiver, mid.as_bytes()).await?;
     for (peer, media, resource, direction) in [
         (
-            &publisher,
-            &sender,
+            publisher,
+            sender,
             &whip,
-            RtpTransceiverDirection::SendOnly,
+            RtpTransceiverDirectionValue::SendOnly,
         ),
         (
-            &receiver,
-            &receive,
+            receiver,
+            receive,
             &whep,
-            RtpTransceiverDirection::ReceiveOnly,
+            RtpTransceiverDirectionValue::ReceiveOnly,
         ),
     ] {
-        let mid = media.mid().context("WHIP/WHEP negotiated MID")?;
-        anyhow::ensure!(media.current_direction() == Some(direction));
+        let mid = session
+            .transceiver_mid(media)?
+            .context("WHIP/WHEP negotiated MID")?;
+        anyhow::ensure!(session.current_direction_value(media)? == Some(direction));
         let section = client::inspect(&resource.answer)?
             .into_iter()
             .find(|section| section.mid == mid && section.kind == client::Kind::Audio)
@@ -704,17 +676,17 @@ pub(super) async fn prove_whip_whep_opus(
             matches!(section.codecs.as_slice(), [codec] if codec.parameters.name == "opus" && codec.parameters.clock_rate == 48_000),
             "wrong Opus answer: {section:?}"
         );
-        assert_opus_gcm(peer, &mid)?;
+        assert_opus_gcm(&mut session, peer, &mid)?;
     }
     let udp = host.observe_udp_rtp(server);
     let corpus = quality_corpus_audio(QualityAudioSource::One);
     const MIN_ENCODED_FRAMES: usize = 5;
     let expected = corpus.frame(0).context("current Opus fixture")?.opus_packet;
-    push_payload(&source, 20, expected).await?;
+    push_payload(&mut session, source, 20, expected).await?;
     let udp = udp.peaks();
     let mut first = None;
     let mut frames = 0;
-    while let Some(frame) = sink.try_next_frame() {
+    while let Some(frame) = session.try_audio_frame(sink)? {
         anyhow::ensure!(
             frame.data == expected && frame.samples_per_channel == 960,
             "WHIP-to-WHEP Opus contents"
@@ -727,12 +699,10 @@ pub(super) async fn prove_whip_whep_opus(
         frames += 1;
     }
     anyhow::ensure!(
-        frames >= MIN_ENCODED_FRAMES
-            && counter("fabric_whep_rtp_enqueued") > before
-            && counter(route) > before_route,
-        "WHIP-to-WHEP Fabric route {route}: {frames} frames, {} Fabric enqueues, UDP {udp:?}",
-        counter("fabric_whep_rtp_enqueued").saturating_sub(before)
+        frames >= MIN_ENCODED_FRAMES,
+        "WHIP-to-WHEP Opus: {frames} frames, UDP {udp:?}"
     );
+    media_claims::assert_direct_delivery(cross_shard, before);
     anyhow::ensure!(
         [udp.sent, udp.received]
             .into_iter()
@@ -758,18 +728,18 @@ pub(super) async fn prove_whip_whep_opus(
     })?;
     whep.delete().await?;
     whip.delete().await?;
-    receiver.close()?;
-    publisher.close()?;
+    session.close_peer(receiver)?;
+    session.close_peer(publisher)?;
     Ok(())
 }
 
-fn assert_opus_gcm(peer: &PeerConnection, mid: &str) -> anyhow::Result<()> {
-    let transport = peer
-        .dtls_transport_by_mid(mid.as_bytes())
+fn assert_opus_gcm(session: &mut Native, peer: SessionPeerId, mid: &str) -> anyhow::Result<()> {
+    let transport = session
+        .peer_dtls_transport_by_mid(peer, mid.as_bytes())?
         .context("installed Opus transport")?;
     anyhow::ensure!(
         matches!(
-            transport.information().srtp_cipher_suite(),
+            session.dtls_information(transport)?.srtp_cipher_suite(),
             Some(0x0007 | 0x0008)
         ),
         "Opus did not negotiate full-tag GCM"

@@ -446,6 +446,23 @@ impl TrackLifecycle {
                 .is_some_and(|current| current.same_grant(grant))
     }
 
+    #[cfg(feature = "sim")]
+    pub(super) fn matched_source(&self, authority: &crate::fabric::Match) -> Option<&Track> {
+        // Placement is observed at settlement, not on packet turns. WHEP need not
+        // join the source room, so identify the installed source by its capability.
+        let grant = authority.grant();
+        let (identity, _) = self.local_rtp_sources.iter().find(|(identity, sources)| {
+            identity.publication_id == grant.publication()
+                && sources.iter().any(|source| {
+                    source
+                        .direct
+                        .as_ref()
+                        .is_some_and(|source| authority.covers(source, grant))
+                })
+        })?;
+        self.topology.track(*identity)
+    }
+
     pub(super) fn set_local_rtp_source_ready(
         &mut self,
         meta: &crate::track::TrackMeta,

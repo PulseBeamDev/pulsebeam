@@ -19,6 +19,29 @@ pub(in crate::tests) struct MediaClaim {
     pub sample_min_frames: usize,
 }
 
+pub(in crate::tests) fn direct_matches(split: bool) -> u64 {
+    pulsebeam::sim_metrics::routing_counter(if split {
+        "direct_match_split_owners"
+    } else {
+        "direct_match_same_owner"
+    })
+}
+
+pub(in crate::tests) fn assert_direct_delivery(split: bool, before: u64) {
+    let installed = direct_matches(split);
+    assert!(
+        installed > before,
+        "no new {} match: {installed} vs {before}",
+        local_path(split)
+    );
+    assert_eq!(
+        pulsebeam::sim_metrics::routing_counter("fabric_rtp_enqueued"),
+        0,
+        "media went through the compiled route"
+    );
+    assert!((1..=1_232).contains(&pulsebeam::sim_metrics::fabric_udp_submission_peak()));
+}
+
 pub(in crate::tests) const fn local_path(cross_shard: bool) -> &'static str {
     if cross_shard {
         "cross-shard"

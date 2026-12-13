@@ -216,6 +216,7 @@ fn prove_selected_fabric_temporal_dd(shards: usize) {
                 description: "Settle the receiver bandwidth and qualify the temporal ladder",
                 duration: Duration::from_secs(15),
             },
+            Step::CheckDirectDelivery { split: shards > 1 },
             Step::BeginNativePlayback {
                 description: "Start measuring only the settled 15 fps window",
                 participant: "viewer",
@@ -264,13 +265,6 @@ fn prove_selected_fabric_temporal_dd(shards: usize) {
                 rtp_ticks: 3000,
             },
         ]);
-    let counter = pulsebeam::sim_metrics::routing_counter;
-    if shards > 1 {
-        assert!(counter("fabric_rtp_h264_shard_enqueued") > 0);
-    } else {
-        assert!(counter("fabric_rtp_h264_local_enqueued") > 0);
-        assert_eq!(counter("fabric_rtp_shard_enqueued"), 0);
-    }
     let submitted = pulsebeam::sim_metrics::fabric_udp_submission_peak();
     assert!((1..=1_216).contains(&submitted));
 }
@@ -963,15 +957,7 @@ fn prove_fabric_l1t3(shards: usize) {
                     .require_native_temporal_indices(&[0, 1, 2]),
             },
         ]);
-    let counter = if shards == 1 {
-        "fabric_rtp_h264_local_enqueued"
-    } else {
-        "fabric_rtp_h264_shard_enqueued"
-    };
-    assert!(
-        pulsebeam::sim_metrics::routing_counter(counter) > 0,
-        "L1T3 decoder proof must use Fabric at this placement"
-    );
+    super::common::media_claims::assert_direct_delivery(shards > 1, 0);
 }
 
 /// A single scalable (DD) encoding keeps delivering frames through a downlink

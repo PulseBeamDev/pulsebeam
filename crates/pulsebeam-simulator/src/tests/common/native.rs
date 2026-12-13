@@ -404,27 +404,20 @@ impl NativeHost {
         window
     }
 
-    pub fn raw_peer_factory(
+    pub fn media_session(
         &self,
-        video_encoder: Option<pulsebeam_rtc_simulation::VideoEncoderFactoryHandle>,
-    ) -> anyhow::Result<pulsebeam_rtc_simulation::PeerConnectionFactory> {
-        use pulsebeam_rtc_simulation::{AudioDecoderFactory, AudioEncoderFactory};
-        let services = self.0.io.services.borrow();
-        let builder = services
-            .bridge
-            .world
-            .controlled
-            .peer_factory_builder()?
-            .network_manager(self.0.interface.network_manager()?)
-            .packet_socket_factory(self.0.interface.packet_socket_factory()?)
-            .audio_encoder_factory(AudioEncoderFactory::with_opus_frames()?)
-            .audio_decoder_factory(AudioDecoderFactory::builtin_opus()?);
-        let builder = if let Some(encoder) = video_encoder {
-            builder.video_encoder_factory(encoder)
-        } else {
-            builder
-        };
-        Ok(builder.build()?)
+        video_format: Option<pulsebeam_rtc_simulation::VideoCodecFormat>,
+    ) -> anyhow::Result<(
+        Rc<RuntimeLease>,
+        pulsebeam_rtc_simulation::Session<ManagedRuntime>,
+    )> {
+        use pulsebeam_rtc_simulation::{Session, SessionConfig};
+        let (runtime, lease) = self.runtime()?;
+        let session = Session::with_runtime(runtime, SessionConfig { video_format })
+            .encoded_audio()
+            .video_decoder_factory(&pulsebeam_rtc_simulation::VideoDecoderFactoryHandle::builtin()?)
+            .build()?;
+        Ok((lease, session))
     }
 
     pub fn av1_keyframe(&self) -> anyhow::Result<Vec<u8>> {
