@@ -5,8 +5,8 @@
 
 use crate::SimulationWorld;
 use pulsebeam_webrtc_sys::{
-    EncodedPicture, RawVideoFrame, SdpVideoFormat, SessionRuntime, StockVideoEncoding,
-    VideoCodecFormat, VideoEncoderFactoryHandle, VideoFrame,
+    EncodedPicture, SessionRuntime, StockVideoEncoding, VideoCodecFormat,
+    VideoEncoderFactoryHandle, VideoFrame,
 };
 use std::sync::{Arc, Mutex};
 
@@ -160,14 +160,9 @@ fn encode_video<T: Send + 'static>(
     let factory = VideoEncoderFactoryHandle::builtin()?;
     let output = Arc::new(Mutex::new(Vec::new()));
     let capture = output.clone();
-    let mut encoder = factory.create_encoder(
-        &environment,
-        &SdpVideoFormat::from(format),
-        fields,
-        move |image| {
-            capture.lock().unwrap().push(map(image));
-        },
-    )?;
+    let mut encoder = factory.create_encoder(&environment, format, fields, move |image| {
+        capture.lock().unwrap().push(map(image));
+    })?;
     let width = usize::from(fields.width);
     let height = usize::from(fields.height);
     for index in 0..frames {
@@ -186,16 +181,15 @@ fn encode_video<T: Send + 'static>(
                 };
             }
         }
-        let legacy = VideoFrame::i420(
+        let frame = VideoFrame::i420(
             u32::from(fields.width),
             u32::from(fields.height),
             pixels,
             i64::from(index) * 33_333,
             index * 3_000,
         )?;
-        let frame = RawVideoFrame::from_legacy(&legacy)?;
         check(
-            encoder.encode(&frame, index == 0 || solid),
+            encoder.encode(&frame, index == 0 || solid)?,
             "encode stock picture",
         )?;
         world.pump();

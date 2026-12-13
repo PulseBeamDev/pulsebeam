@@ -32,8 +32,7 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
     // Optional synchronous facts precede retention loss. This is the SAME sink:
     // no extra VideoSinkWants, decoder, timing, or delivery policy is installed.
     if (observer_) {
-      decoded_video_frame_observed(**observer_, std::make_unique<NativeRawVideoFrame>(frame),
-                                   webrtc::TimeMicros());
+      decoded_video_frame_observed(**observer_, NativeVideoFrame(frame), webrtc::TimeMicros());
     }
     // Keep the existing four-frame/16 MiB decoded-frame retention policy.
     if (frame.width() <= 0 || frame.height() <= 0) {
@@ -50,7 +49,7 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
       frames_.pop_front();
       Lost();
     }
-    frames_.push_back({std::make_unique<NativeRawVideoFrame>(frame), static_cast<std::size_t>(bytes)});
+    frames_.push_back({std::make_unique<NativeVideoFrame>(frame), static_cast<std::size_t>(bytes)});
     queued_bytes_ += static_cast<std::size_t>(bytes);
   }
 
@@ -78,11 +77,6 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
   }
 
   std::unique_ptr<NativeVideoFrame> Take() {
-    auto frame = TakeNative();
-    return frame ? raw_frame_legacy(*frame) : nullptr;
-  }
-
-  std::unique_ptr<NativeRawVideoFrame> TakeNative() {
     std::lock_guard lock(mutex_);
     if (frames_.empty()) return nullptr;
     auto frame = std::move(frames_.front());
@@ -145,7 +139,7 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
   }
 
   struct QueuedFrame {
-    std::unique_ptr<NativeRawVideoFrame> frame;
+    std::unique_ptr<NativeVideoFrame> frame;
     std::size_t bytes;
   };
   static constexpr std::size_t kMaxFrames = 4;

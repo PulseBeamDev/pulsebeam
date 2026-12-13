@@ -65,7 +65,6 @@ rtc_static_library("pulsebeam") {
     "pulsebeam-webrtc-sys/native/stats.cc",
     "pulsebeam-webrtc-sys/native/task_queue_provider.cc",
     "pulsebeam-webrtc-sys/native/video.cc",
-    "pulsebeam-webrtc-sys/native/video_codec_values.cc",
     _implementation,
   ]
   deps = [

@@ -1,6 +1,6 @@
 //! Synchronous observations of actual decoded track callbacks, before the
 //! independent best-effort polling queue. This is not UI presentation feedback.
-use crate::{RawVideoError, RawVideoFrame, VideoFrame, provider_panic::catch_provider};
+use crate::{CodecError, VideoFrame, provider_panic::catch_provider};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -15,7 +15,7 @@ pub struct DecodedVideoFrameObservation {
     /// host runtime/thread clock shims. Not a capture or presentation time.
     pub native_observed_at_us: i64,
     /// Conversion/geometry failures remain explicit observations, never frames.
-    pub frame: Result<VideoFrame, RawVideoError>,
+    pub frame: Result<VideoFrame, CodecError>,
 }
 
 /// Runs synchronously on the native callback sequence. Do not block, await, or
@@ -71,7 +71,7 @@ impl Drop for RustDecodedVideoObserver {
 
 pub(crate) fn decoded_video_frame_observed(
     source: &RustDecodedVideoObserver,
-    frame: cxx::UniquePtr<crate::ffi::NativeRawVideoFrame>,
+    frame: &crate::ffi::NativeVideoFrame,
     native_observed_at_us: i64,
 ) {
     let observed_at = std::time::Instant::now();
@@ -83,33 +83,10 @@ pub(crate) fn decoded_video_frame_observed(
         return;
     };
     let result = catch_provider(|| {
-        let snapshot = if frame.is_null() {
-            Err(RawVideoError::Uninitialized)
-        } else {
-            let frame = RawVideoFrame::from_decoded_native(frame);
-            // Bound callback conversion independently; do not change the
-            // existing polling queue or allocate unbounded native images.
-            let width = i64::from(frame.width());
-            let height = i64::from(frame.height());
-            let bytes = (width > 0 && height > 0)
-                .then(|| {
-                    width.checked_mul(height)?.checked_add(
-                        ((width + 1) / 2)
-                            .checked_mul((height + 1) / 2)?
-                            .checked_mul(2)?,
-                    )
-                })
-                .flatten();
-            if bytes.is_some_and(|bytes| bytes <= 16 * 1024 * 1024) {
-                frame.to_legacy()
-            } else {
-                Err(RawVideoError::InvalidGeometry)
-            }
-        };
         observer.on_frame(DecodedVideoFrameObservation {
             observed_at,
             native_observed_at_us,
-            frame: snapshot,
+            frame: VideoFrame::from_native(frame),
         });
     });
     if result.is_err() {

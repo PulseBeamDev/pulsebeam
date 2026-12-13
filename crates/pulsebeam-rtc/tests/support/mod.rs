@@ -31,11 +31,11 @@ use pulsebeam_rtc_simulation::{
     EncodedVideoMetadata, Environment, FieldTrials, ManagedRuntime, NativeH264AccessUnit,
     NativeH264FixtureEncoding, NetworkAddress, NetworkEndpoint, NetworkError, OpusInputFrame,
     OutboundKind, PeerConfiguration, PeerConnectionDependencies, PeerStatsRecord,
-    RawVideoPlaneKind, RawVideoSamples, RtpHeaderExtensionDirection, RtpTransceiverDirection,
-    SdpAudioFormat, SdpVideoFormat, Session, SessionChannelId, SessionConfig, SessionEvent,
-    SessionPeerId, SessionReceiverId, SessionSourceId, SimulatedUdpSocket, SimulationWorld,
-    SrtpPreference, VideoCodecFormat, VideoDecoderFactoryHandle, apply_answer, explicit_offer,
-    publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
+    RtpHeaderExtensionDirection, RtpTransceiverDirection, SdpAudioFormat, Session,
+    SessionChannelId, SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId,
+    SessionSourceId, SimulatedUdpSocket, SimulationWorld, SrtpPreference, VideoCodecFormat,
+    VideoDecoderFactoryHandle, apply_answer, explicit_offer, publish_opus, stock_av1_keyframe,
+    stock_h264_fixture_for_encoding,
 };
 
 pub struct MediaFixture {
@@ -3016,20 +3016,16 @@ fn assert_decoded_keyframe(frame: &EncodedReceivedVideoFrame, name: &str) {
     let environment = Environment::builder().build().expect("decoder environment");
     let factory = VideoDecoderFactoryHandle::builtin().expect("stock decoder factory");
     let mut decoder = factory
-        .create_decoder(&environment, &SdpVideoFormat::new(name))
+        .create_decoder(&environment, &VideoCodecFormat::new(name))
         .expect("create fresh stock decoder");
     let (picture, status) = decoder
         .decode(&frame.data, frame.rtp_timestamp, true)
         .expect("fresh stock decoder must output a picture");
     assert!(status >= 0);
-    assert_eq!([picture.width(), picture.height()], [1280, 720]);
-    assert_eq!(picture.metadata().rtp_timestamp, frame.rtp_timestamp);
-    let luma = picture
-        .buffer()
-        .plane(RawVideoPlaneKind::Y)
-        .expect("decoded luma plane");
-    assert!(matches!(&luma.samples, RawVideoSamples::U8(samples)
-                     if samples.windows(2).any(|pair| pair[0] != pair[1])));
+    assert_eq!([picture.width, picture.height], [1280, 720]);
+    assert_eq!(picture.rtp_timestamp, frame.rtp_timestamp);
+    let luma = &picture.buffer.as_bytes()[..1280 * 720];
+    assert!(luma.windows(2).any(|pair| pair[0] != pair[1]));
     assert_eq!(decoder.release(), 0);
 }
 

@@ -7,7 +7,6 @@
 #include "pc/video_rtp_track_source.h"
 #include "pc/video_track_source_proxy.h"
 #include "pc/session_description.h"
-#include "pulsebeam-webrtc-sys/native/video_codec_values.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/rtc_error.h"
 
@@ -1330,61 +1329,11 @@ bool video_source_push_encoded_trigger(
   return true;
 }
 
-std::size_t video_source_i420_allocation_size(std::uint32_t width,
-                                             std::uint32_t height) noexcept {
-  static_assert(std::numeric_limits<int>::max() == INT32_MAX);
-  if (width == 0 || height == 0 || width > INT32_MAX || height > INT32_MAX) return 0;
-  // I420Buffer::I420DataSize narrows this exact packed allocation to int.
-  // Widen first. For int32 dimensions the products and sum fit uint64_t.
-  const std::uint64_t w = width, h = height;
-  const auto size = w * h + 2 * ((w + 1) / 2) * ((h + 1) / 2);
-  if (size > INT32_MAX) return 0;
-  // This bound also proves width+1 and height+1 in the SDK constructors
-  // cannot overflow int, including their odd-dimension chroma rounding.
-  return static_cast<std::size_t>(size);
-}
-
-bool video_source_push_frame(const NativeVideoSource& source,
-                             rust::Slice<const std::uint8_t> data,
-                             std::uint32_t width, std::uint32_t height,
-                             std::int64_t timestamp_us,
-                             std::uint32_t rtp_timestamp,
-                             std::uint16_t rotation) noexcept {
-  const auto allocation_size = video_source_i420_allocation_size(width, height);
-  if (source.state()->closed.load() || allocation_size == 0 ||
-      timestamp_us == INT64_MIN || timestamp_us == INT64_MAX ||
-      data.size() != allocation_size ||
-      (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270)) {
-    return false;
-  }
-  const std::size_t chroma_width = (static_cast<std::size_t>(width) + 1) / 2;
-  const std::size_t chroma_height = (static_cast<std::size_t>(height) + 1) / 2;
-  const std::size_t y_size = static_cast<std::size_t>(width) * height;
-  const std::size_t chroma_size = chroma_width * chroma_height;
-  auto buffer = webrtc::I420Buffer::Create(static_cast<int>(width),
-                                           static_cast<int>(height));
-  std::memcpy(buffer->MutableDataY(), data.data(), y_size);
-  std::memcpy(buffer->MutableDataU(), data.data() + y_size, chroma_size);
-  std::memcpy(buffer->MutableDataV(), data.data() + y_size + chroma_size,
-              chroma_size);
-  source.state()->source->Push(
-      webrtc::VideoFrame::Builder()
-          .set_video_frame_buffer(std::move(buffer))
-          .set_timestamp_us(timestamp_us)
-          .set_rtp_timestamp(rtp_timestamp)
-          .set_rotation(static_cast<webrtc::VideoRotation>(rotation))
-          .build());
+bool video_source_push_frame(const NativeVideoSource& source, const NativeVideoFrame& frame) noexcept {
+  if (source.state()->closed.load()) return false;
+  source.state()->source->Push(frame.value);
   return true;
 }
-
-bool video_source_push_native_frame(const NativeVideoSource& source, const NativeRawVideoFrame& frame) noexcept {
-  if (source.state()->closed.load() || frame.value().width() <= 0 || frame.value().height() <= 0 ||
-      frame.value().timestamp_us() == INT64_MIN || frame.value().timestamp_us() == INT64_MAX ||
-      video_source_i420_allocation_size(frame.value().width(), frame.value().height()) == 0) return false;
-  source.state()->source->Push(frame.value());
-  return true;
-}
-
 std::unique_ptr<NativeVideoTrack> create_video_track(
     const NativePeerConnectionFactory& factory,
     const NativeVideoSource& source, rust::Str id) noexcept {
@@ -1517,10 +1466,6 @@ FfiVideoSinkWants video_sink_wants(const NativeVideoSink& sink) noexcept {
         : RemoteBroadcasterObservation::WantsForSink(*state.remote_broadcaster, state.sink.get());
     return wants ? FromVideoSinkWants(*wants) : FfiVideoSinkWants{};
   });
-}
-
-std::unique_ptr<NativeRawVideoFrame> video_sink_take_native_frame(const NativeVideoSink& sink) noexcept {
-  return sink.state()->sink ? sink.state()->sink->TakeNative() : nullptr;
 }
 
 std::unique_ptr<NativeVideoFrame> video_sink_take_frame(
@@ -2021,31 +1966,6 @@ std::unique_ptr<NativeRtcError> rtp_sender_generate_keyframe(
   // peer/factory graph keeps that role alive for the complete native call.
   return std::make_unique<NativeRtcError>(sender.sender()->GenerateKeyFrame(names));
 }
-bool rtp_sender_request_keyframe(const NativeRtpSender& sender,
-                                 const NativePeerConnection& peer,
-                                 rust::Slice<const rust::String> rids,
-                                 std::uint8_t& error_type,
-                                 rust::String& error) noexcept {
-  if (!peer.peer() || !peer.signaling_thread()) {
-    error_type = static_cast<std::uint8_t>(webrtc::RTCErrorType::INVALID_STATE);
-    error = "peer is unavailable";
-    return false;
-  }
-  std::vector<std::string> names;
-  names.reserve(rids.size());
-  for (const auto& rid : rids) {
-    names.emplace_back(std::string(rid));
-  }
-  const auto result = peer.signaling_thread()->BlockingCall([&] {
-    return sender.state()->sender->GenerateKeyFrame(names);
-  });
-  if (!result.ok()) {
-    SetError(result, error_type, error);
-    return false;
-  }
-  return true;
-}
-
 std::unique_ptr<NativeVideoTrack> rtp_sender_track(
     const NativeRtpSender& sender) noexcept {
   auto track = VideoTrack(sender.state()->sender->track());

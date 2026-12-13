@@ -1,5 +1,5 @@
 #include "pulsebeam-webrtc-sys/native/codec.h"
-#include "pulsebeam-webrtc-sys/native/video_codec_values.h"
+#include "api/video/render_resolution.h"
 #include "pulsebeam-webrtc-sys/native/rtp_values.h"
 #include "pulsebeam-webrtc-sys/native/raw_video_frame.h"
 #include "pulsebeam-webrtc-sys/native/video.h"
@@ -333,12 +333,6 @@ class ObservedOpusFactory : public webrtc::AudioDecoderFactory {
 };
 } // namespace
 
-struct NativeVideoFrame::State {
-  std::uint32_t width = 0, height = 0, rtp_timestamp = 0;
-  std::int64_t timestamp_us = 0;
-  std::uint16_t rotation = 0;
-  std::vector<std::uint8_t> i420;
-};
 struct NativeEncodedVideoFrame::State {
   std::uint32_t width = 0, height = 0, rtp_timestamp = 0;
   bool key_frame = false;
@@ -430,54 +424,17 @@ webrtc::SdpVideoFormat ToNative(const FfiCodecFormat &format) {
   return webrtc::SdpVideoFormat(std::string(format.name), parameters, modes);
 }
 
-FfiCodecFormat FromNative(const webrtc::SdpVideoFormat &format) {
-  FfiCodecFormat result;
-  result.name = format.name;
-  for (const auto mode : format.scalability_modes) {
-    result.scalability_modes.push_back(
-        std::string(webrtc::ScalabilityModeToString(mode)));
-  }
-  result.parameters.reserve(format.parameters.size());
-  for (const auto &[key, value] : format.parameters) {
-    result.parameters.push_back(FfiCodecParameter{key, value});
-  }
-  return result;
+// SDP does not echo the capability mode list. H264 profile aliases and
+// level asymmetry are SDK identity rules; other formats require exact parameters.
+bool Matches(const webrtc::SdpVideoFormat& offer, const webrtc::SdpVideoFormat& request) {
+  if (request.packetization || request.tx_mode) return false;
+  if (offer.name == "H264") return offer.IsSameCodec(request);
+  return absl::EqualsIgnoreCase(offer.name, request.name) && offer.parameters == request.parameters;
 }
-
-std::optional<webrtc::Resolution> Resolution(bool present, std::uint32_t width,
-                                             std::uint32_t height) {
-  if (!present || width == 0 || height == 0) {
-    return std::nullopt;
-  }
-  return webrtc::Resolution{static_cast<int>(width), static_cast<int>(height)};
-}
-
 rust::Vec<std::uint8_t> ToRust(const std::vector<std::uint8_t> &data) {
   // Copy in Rust so a frame does not make per-byte vector ABI calls.
   return copy_native_bytes(
       rust::Slice<const std::uint8_t>(data.data(), data.size()));
-}
-
-std::vector<std::uint8_t> CopyI420(const webrtc::VideoFrame &frame) {
-  auto buffer = frame.video_frame_buffer()->ToI420();
-  const int width = buffer->width();
-  const int height = buffer->height();
-  const int chroma_width = (width + 1) / 2;
-  const int chroma_height = (height + 1) / 2;
-  std::vector<std::uint8_t> result;
-  result.reserve(static_cast<std::size_t>(width) * height +
-                 2 * static_cast<std::size_t>(chroma_width) * chroma_height);
-  auto append_plane = [&](const std::uint8_t *source, int stride, int row_size,
-                          int rows) {
-    for (int row = 0; row < rows; ++row) {
-      result.insert(result.end(), source + row * stride,
-                    source + row * stride + row_size);
-    }
-  };
-  append_plane(buffer->DataY(), buffer->StrideY(), width, height);
-  append_plane(buffer->DataU(), buffer->StrideU(), chroma_width, chroma_height);
-  append_plane(buffer->DataV(), buffer->StrideV(), chroma_width, chroma_height);
-  return result;
 }
 
 static_assert(webrtc::kMaxSpatialLayers == 5 && webrtc::kMaxTemporalStreams == 4);
@@ -511,9 +468,8 @@ class RustEncoder final : public webrtc::VideoEncoder {
   };
 public:
   RustEncoder(rust::Box<RustVideoEncoder> encoder,
-              const webrtc::SdpVideoFormat &format,
-              rust::Box<RustVideoEncoderFactory> factory) noexcept
-      : factory_(std::move(factory)), encoder_(std::move(encoder)) {
+              const webrtc::SdpVideoFormat &format) noexcept
+      : encoder_(std::move(encoder)) {
     if (absl::EqualsIgnoreCase(format.name, "H264")) callback_.codec_type = webrtc::kVideoCodecH264;
     else if (absl::EqualsIgnoreCase(format.name, "VP8")) callback_.codec_type = webrtc::kVideoCodecVP8;
     else if (absl::EqualsIgnoreCase(format.name, "VP9")) callback_.codec_type = webrtc::kVideoCodecVP9;
@@ -578,11 +534,10 @@ public:
   }
   void SetRates(const RateControlParameters &parameters) override {
     Call call(*this);
-    if (!call || !parameters.bandwidth_allocation.IsFinite() ||
-        encoder_set_rates_value(*encoder_, FfiInputRates{
-            AllocationFields(parameters.target_bitrate), AllocationFields(parameters.bitrate),
-            parameters.framerate_fps, parameters.bandwidth_allocation.bps()}) != WEBRTC_VIDEO_CODEC_OK)
-      encoder_factory_report_feedback_failure(*factory_);
+    if (!call || !parameters.bandwidth_allocation.IsFinite()) return;
+    encoder_set_rates_value(*encoder_, FfiInputRates{
+        AllocationFields(parameters.target_bitrate), AllocationFields(parameters.bitrate),
+        parameters.framerate_fps, parameters.bandwidth_allocation.bps()});
   }
 
   EncoderInfo GetEncoderInfo() const override {
@@ -590,7 +545,6 @@ public:
     if (!call) return EncoderInfo{};
     const auto input = encoder_get_info_value(*encoder_);
     if (input.streams == 0 || input.streams > webrtc::kMaxSpatialLayers) {
-      encoder_factory_report_codec_info_failure(*factory_);
       return EncoderInfo{};
     }
     EncoderInfo info;
@@ -612,7 +566,6 @@ public:
 private:
   mutable std::mutex mutex_;
   mutable bool call_active_ = false;
-  rust::Box<RustVideoEncoderFactory> factory_;
   rust::Box<RustVideoEncoder> encoder_;
   // Call serializes registration and release with the synchronous Encode borrow.
   NativeEncodedImageCallback callback_;
@@ -621,11 +574,11 @@ private:
 
 class RustPlainEncoderFactory final : public webrtc::VideoEncoderFactory {
 public:
-  explicit RustPlainEncoderFactory(rust::Box<RustVideoEncoderFactory> factory)
-      : factory_(std::move(factory)) {}
+  RustPlainEncoderFactory(rust::Box<RustVideoEncoderFactory> factory,
+                          webrtc::SdpVideoFormat format, bool temporal)
+      : factory_(std::move(factory)), format_(std::move(format)), temporal_(temporal) {}
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
-    auto result = encoder_factory_formats(*factory_);
-    return std::move(result->values);
+    return {format_};
   }
   CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format, std::optional<std::string> mode) const override {
     return QueryCodecSupport(format, std::move(mode), std::nullopt);
@@ -634,29 +587,28 @@ public:
       const webrtc::SdpVideoFormat &format,
       std::optional<std::string> mode,
       std::optional<webrtc::Resolution>) const override {
-    const auto& bytes = mode.value_or("");
-    const auto result = encoder_factory_query(*factory_,
-        std::make_unique<NativeSdpVideoFormat>(format), mode.has_value(),
-        rust::Slice<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()));
-    return {result.support.supported, result.support.power_efficient};
+    return {Matches(format_, format) &&
+            (!mode || *mode == "L1T1" || (temporal_ && *mode == "L1T3")), false};
   }
   std::unique_ptr<webrtc::VideoEncoder>
   Create(const webrtc::Environment &, const webrtc::SdpVideoFormat &format) override {
-    auto encoder = encoder_factory_create(*factory_, std::make_unique<NativeSdpVideoFormat>(format));
-    if (!encoder_is_valid(*encoder)) return nullptr;
-    return std::make_unique<RustEncoder>(std::move(encoder), format, encoder_factory_clone(*factory_));
+    if (!Matches(format_, format)) return nullptr;
+    return std::make_unique<RustEncoder>(encoder_factory_create(*factory_), format);
   }
 
 private:
   rust::Box<RustVideoEncoderFactory> factory_;
+  const webrtc::SdpVideoFormat format_;
+  const bool temporal_;
 };
 
 // The session and standalone products retain the selected factory until
 // after the SDK adapter and its deferred encoder creations are destroyed.
 class RustEncoderFactory final : public webrtc::VideoEncoderFactory {
  public:
-  explicit RustEncoderFactory(rust::Box<RustVideoEncoderFactory> factory)
-      : plain_(std::move(factory)) {}
+  RustEncoderFactory(rust::Box<RustVideoEncoderFactory> factory,
+                     webrtc::SdpVideoFormat format, bool temporal)
+      : plain_(std::move(factory), std::move(format), temporal) {}
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
     return plain_.GetSupportedFormats();
   }
@@ -705,7 +657,7 @@ class EncodedReceiveFactory final : public webrtc::VideoDecoderFactory {
   }
   CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format,
                                  bool reference_scaling) const override {
-    return {Matches(format) && !reference_scaling, false};
+    return {Matches(format_, format) && !reference_scaling, false};
   }
   CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format,
       bool reference_scaling, std::optional<webrtc::Resolution>) const override {
@@ -713,36 +665,15 @@ class EncodedReceiveFactory final : public webrtc::VideoDecoderFactory {
   }
   std::unique_ptr<webrtc::VideoDecoder> Create(
       const webrtc::Environment&, const webrtc::SdpVideoFormat& format) override {
-    if (!Matches(format)) return nullptr;
+    if (!Matches(format_, format)) return nullptr;
     return std::make_unique<EncodedReceiveSink>();
   }
 
  private:
-  bool Matches(const webrtc::SdpVideoFormat& format) const {
-    if (format_.name == "H264") return format_.IsSameCodec(format);
-    return format_.name == format.name && format_.parameters == format.parameters;
-  }
   const webrtc::SdpVideoFormat format_;
 };
 } // namespace
 
-NativeVideoFrame::NativeVideoFrame(std::unique_ptr<State> state) noexcept
-    : state_(std::move(state)) {}
-NativeVideoFrame::~NativeVideoFrame() = default;
-const NativeVideoFrame::State &NativeVideoFrame::state() const noexcept {
-  return *state_;
-}
-std::unique_ptr<NativeVideoFrame>
-wrap_video_frame(const webrtc::VideoFrame &frame) noexcept {
-  auto state = std::make_unique<NativeVideoFrame::State>();
-  state->width = static_cast<std::uint32_t>(frame.width());
-  state->height = static_cast<std::uint32_t>(frame.height());
-  state->timestamp_us = frame.timestamp_us();
-  state->rtp_timestamp = frame.rtp_timestamp();
-  state->rotation = static_cast<std::uint16_t>(frame.rotation());
-  state->i420 = CopyI420(frame);
-  return std::make_unique<NativeVideoFrame>(std::move(state));
-}
 NativeEncodedVideoFrame::NativeEncodedVideoFrame(
     std::unique_ptr<State> state) noexcept
     : state_(std::move(state)) {}
@@ -903,18 +834,19 @@ const NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() const
 NativeVideoEncoderProduct::State& NativeVideoEncoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory& factory, const NativeEnvironment& environment,
-    rust::Box<Environment> retained, const NativeSdpVideoFormat& format,
+    rust::Box<Environment> retained, const FfiCodecFormat& input,
     StockVideoEncoding config, rust::Box<RustEncodedImageSink> sink) noexcept {
+  const auto format = ToNative(input);
   if (config.width < 16 || config.width > 1280 || config.width % 2 ||
       config.height < 16 || config.height > 720 || config.height % 2 ||
       !config.bitrate_kbps || config.bitrate_kbps > config.max_bitrate_kbps ||
       config.max_bitrate_kbps > 1000 || !config.temporal_layers ||
       config.temporal_layers > 3) return nullptr;
   webrtc::VideoCodec codec;
-  if (format.value().name == "H264") {
+  if (format.name == "H264") {
     codec.codecType = webrtc::kVideoCodecH264;
     *codec.H264() = {120, config.temporal_layers};
-  } else if (format.value().name == "AV1" && config.temporal_layers == 1) {
+  } else if (format.name == "AV1" && config.temporal_layers == 1) {
     codec.codecType = webrtc::kVideoCodecAV1;
     codec.qpMax = 56;
     codec.SetScalabilityMode(webrtc::ScalabilityMode::kL1T1);
@@ -934,7 +866,7 @@ std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
   // The builtin Create checks codec membership and constructs its adapter.
   // Unlike Query/Init, it does not invoke FuzzyMatch's format diagnostics.
   state->encoder = retain_builtin_encoder_execution(factory, *state->environment_owner,
-      state->environment, format.value(), factory.factory().Create(state->environment, format.value()));
+      state->environment, format, factory.factory().Create(state->environment, format));
   if (!state->encoder || state->encoder->RegisterEncodeCompleteCallback(state.get()) != WEBRTC_VIDEO_CODEC_OK)
     return nullptr;
   state->registered = true;
@@ -949,9 +881,9 @@ std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
   state->encoder->SetRates(webrtc::VideoEncoder::RateControlParameters(allocation, codec.maxFramerate));
   return std::make_unique<NativeVideoEncoderProduct>(std::move(state));
 }
-std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct& product, const NativeRawVideoFrame& frame, bool keyframe) noexcept {
+std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct& product, const NativeVideoFrame& frame, bool keyframe) noexcept {
   const std::vector<webrtc::VideoFrameType> types{keyframe ? webrtc::VideoFrameType::kVideoFrameKey : webrtc::VideoFrameType::kVideoFrameDelta};
-  return product.state().encoder->Encode(frame.value(), &types);
+  return product.state().encoder->Encode(frame.value, &types);
 }
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct& product) noexcept {
   return product.state().Release();
@@ -961,12 +893,12 @@ struct NativeVideoDecoderProduct::State final : webrtc::DecodedImageCallback {
   VideoCreationRetention retention;
   std::unique_ptr<NativeEnvironment> environment_owner;
   webrtc::Environment environment;
-  std::unique_ptr<NativeRawVideoFrame> picture;
+  std::unique_ptr<NativeVideoFrame> picture;
   std::unique_ptr<webrtc::VideoDecoder> decoder;
   bool registered = false;
 
   std::int32_t Decoded(webrtc::VideoFrame& frame) override {
-    picture = std::make_unique<NativeRawVideoFrame>(frame);
+    picture = std::make_unique<NativeVideoFrame>(frame);
     return WEBRTC_VIDEO_CODEC_OK;
   }
   std::int32_t Release() {
@@ -987,24 +919,14 @@ const NativeVideoDecoderProduct::State &NativeVideoDecoderProduct::state() const
 NativeVideoDecoderProduct::State &NativeVideoDecoderProduct::state() noexcept { return *state_; }
 std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
     const NativeVideoDecoderFactory &factory, const NativeEnvironment &environment,
-    rust::Box<Environment> retained, const NativeSdpVideoFormat &format,
-    std::int32_t &status) noexcept {
-  status = 0;
-  // Only the selected general builtin has unsupported-format logging. Its
-  // stateless query is a precise witness for that reached diagnostic path;
-  // supported formats never have unrelated scalability metadata rejected.
-  if (!factory.observations() &&
-      !SdpVideoFormatStringSafe(format.value()) &&
-      !factory.factory().QueryCodecSupport(format.value(), false, std::nullopt).is_supported) {
-    status = 1;
-    return nullptr;
-  }
-  const auto type = webrtc::PayloadStringToCodecType(format.value().name);
+    rust::Box<Environment> retained, const FfiCodecFormat &input) noexcept {
+  const auto format = ToNative(input);
+  const auto type = webrtc::PayloadStringToCodecType(format.name);
   if (type != webrtc::kVideoCodecH264 && type != webrtc::kVideoCodecAV1 &&
       type != webrtc::kVideoCodecVP8 && type != webrtc::kVideoCodecVP9) return nullptr;
   auto retention = std::make_shared<rust::Box<Environment>>(std::move(retained));
   auto state = std::make_unique<NativeVideoDecoderProduct::State>(retention, clone_environment(environment));
-  state->decoder = factory.factory().Create(state->environment, format.value());
+  state->decoder = factory.factory().Create(state->environment, format);
   webrtc::VideoDecoder::Settings settings;
   settings.set_codec_type(type);
   settings.set_number_of_cores(1);
@@ -1015,7 +937,7 @@ std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
   state->registered = true;
   return std::make_unique<NativeVideoDecoderProduct>(std::move(state));
 }
-std::unique_ptr<NativeRawVideoFrame> video_decoder_product_decode(
+std::unique_ptr<NativeVideoFrame> video_decoder_product_decode(
     NativeVideoDecoderProduct& product, rust::Slice<const std::uint8_t> data,
     std::uint32_t timestamp, bool keyframe, std::int32_t& status) noexcept {
   if (data.empty() || data.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return nullptr;
@@ -1088,14 +1010,15 @@ NativeAudioDecoderFactory::factory() const noexcept {
 }
 
 std::unique_ptr<NativeVideoEncoderFactory>
-new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory) noexcept {
+new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory,
+                          const FfiCodecFormat& format, bool temporal) noexcept {
   return std::make_unique<NativeVideoEncoderFactory>(
-      std::make_unique<RustEncoderFactory>(std::move(factory)), false);
+      std::make_unique<RustEncoderFactory>(std::move(factory), ToNative(format), temporal), false);
 }
 std::unique_ptr<NativeVideoDecoderFactory>
-new_encoded_receive_factory(const NativeSdpVideoFormat& format) noexcept {
+new_encoded_receive_factory(const FfiCodecFormat& format) noexcept {
   return std::make_unique<NativeVideoDecoderFactory>(
-      std::make_unique<EncodedReceiveFactory>(format.value()));
+      std::make_unique<EncodedReceiveFactory>(ToNative(format)));
 }
 namespace {
 // One completed emission, including legacy emissions without a declared level.
@@ -2163,96 +2086,8 @@ bool video_scalability_mode_valid(rust::Str name) noexcept {
   return webrtc::ScalabilityModeStringToEnum(std::string(name)).has_value();
 }
 
-std::unique_ptr<NativeSdpVideoFormatList> video_encoder_formats_value(const NativeVideoEncoderFactory& factory) noexcept {
-  auto result = std::make_unique<NativeSdpVideoFormatList>(); result->values = factory.factory().GetSupportedFormats(); return result;
-}
-std::unique_ptr<NativeSdpVideoFormatList> video_encoder_implementations_value(const NativeVideoEncoderFactory& factory) noexcept {
-  auto result = std::make_unique<NativeSdpVideoFormatList>(); result->values = factory.factory().GetImplementations(); return result;
-}
-std::unique_ptr<NativeSdpVideoFormatList> video_decoder_formats_value(const NativeVideoDecoderFactory& factory) noexcept {
-  auto result = std::make_unique<NativeSdpVideoFormatList>(); result->values = factory.factory().GetSupportedFormats(); return result;
-}
-FfiVideoFactorySupport video_encoder_query_value(
-    const NativeVideoEncoderFactory &factory, const NativeSdpVideoFormat &format,
-    bool has_mode, rust::Slice<const std::uint8_t> mode,
-    const NativeRtpResolution *resolution, bool legacy) noexcept {
-  auto optional_resolution = resolution ? std::optional<webrtc::Resolution>(resolution->value()) : std::nullopt;
-  auto optional_mode = has_mode ? std::optional<std::string>(
-      std::string(reinterpret_cast<const char *>(mode.data()), mode.size())) : std::nullopt;
-  // Actual selected builtin's query uses this same pure supported-format list.
-  // Guard its reached fuzzy-match arithmetic/diagnostic sinks without invoking
-  // the helper twice or replacing its result. Signed resolution is unused.
-  const auto status = SdpVideoFormatFuzzyMatchStatus(
-      factory.factory().GetSupportedFormats(), format.value());
-  if (status != 0) return {{false, false}, static_cast<std::uint8_t>(status == 1 ? 7 : 8)};
-  auto support = legacy ? factory.factory().QueryCodecSupport(format.value(), std::move(optional_mode))
-                        : factory.factory().QueryCodecSupport(format.value(), std::move(optional_mode), optional_resolution);
-  return {{support.is_supported, support.is_power_efficient}, 0};
-}
-FfiVideoFactorySupport video_decoder_query_value(
-    const NativeVideoDecoderFactory &factory, const NativeSdpVideoFormat &format,
-    bool reference_scaling, const NativeRtpResolution *resolution, bool legacy) noexcept {
-  auto optional_resolution = resolution ? std::optional<webrtc::Resolution>(resolution->value()) : std::nullopt;
-  auto support = legacy ? factory.factory().QueryCodecSupport(format.value(), reference_scaling)
-                        : factory.factory().QueryCodecSupport(format.value(), reference_scaling, optional_resolution);
-  return {{support.is_supported, support.is_power_efficient}, 0};
-}
-rust::Vec<FfiCodecFormat>
-video_encoder_formats(const NativeVideoEncoderFactory &factory) noexcept {
-  rust::Vec<FfiCodecFormat> result;
-  for (const auto &f : factory.factory().GetSupportedFormats())
-    result.push_back(FromNative(f));
-  return result;
-}
-FfiCodecSupport video_encoder_query(const NativeVideoEncoderFactory &factory,
-                                    const FfiCodecFormat &format,
-                                    bool has_mode, rust::Str mode, bool has,
-                                    std::uint32_t width,
-                                    std::uint32_t height) noexcept {
-  auto support = factory.factory().QueryCodecSupport(
-      ToNative(format),
-      has_mode ? std::optional<std::string>(std::string(mode)) : std::nullopt,
-      Resolution(has, width, height));
-  return {support.is_supported, support.is_power_efficient};
-}
-rust::Vec<FfiCodecFormat>
-video_decoder_formats(const NativeVideoDecoderFactory &factory) noexcept {
-  rust::Vec<FfiCodecFormat> result;
-  for (const auto &f : factory.factory().GetSupportedFormats())
-    result.push_back(FromNative(f));
-  return result;
-}
-FfiCodecSupport video_decoder_query(const NativeVideoDecoderFactory &factory,
-                                    const FfiCodecFormat &format,
-                                    bool reference_scaling, bool has,
-                                    std::uint32_t width,
-                                    std::uint32_t height) noexcept {
-  auto support = factory.factory().QueryCodecSupport(
-      ToNative(format), reference_scaling, Resolution(has, width, height));
-  return {support.is_supported, support.is_power_efficient};
-}
-
-std::uint32_t native_video_frame_width(const NativeVideoFrame &frame) noexcept {
-  return frame.state().width;
-}
-std::uint32_t
-native_video_frame_height(const NativeVideoFrame &frame) noexcept {
-  return frame.state().height;
-}
-std::int64_t
-native_video_frame_timestamp_us(const NativeVideoFrame &frame) noexcept {
-  return frame.state().timestamp_us;
-}
-std::uint32_t
-native_video_frame_rtp_timestamp(const NativeVideoFrame &frame) noexcept {
-  return frame.state().rtp_timestamp;
-}
-std::uint16_t native_video_frame_rotation(const NativeVideoFrame &frame) noexcept {
-  return frame.state().rotation;
-}
-rust::Vec<std::uint8_t>
-native_video_frame_i420(const NativeVideoFrame &frame) noexcept {
-  return ToRust(frame.state().i420);
+bool same_video_codec(const FfiCodecFormat& offer, const FfiCodecFormat& requested) noexcept {
+  return Matches(ToNative(offer), ToNative(requested));
 }
 std::uint32_t
 native_encoded_frame_width(const NativeEncodedVideoFrame &frame) noexcept {

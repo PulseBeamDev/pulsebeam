@@ -80,7 +80,6 @@ fn final_session_owner_can_drop_from_the_actual_sdk_readiness_callback() {
     let video_view = session.video_source_view(raw).unwrap();
     let _source_sink = session.attach_video_source_sink(video_view).unwrap();
     let _track_sink = session.attach_video_track_sink(video_track).unwrap();
-    let _buffer = session.create_writable_i420_buffer(2, 2).unwrap();
     // Drain setup before arming the final-owner waker for the SDK stats callback.
     let warmup = session.request_stats(peer).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

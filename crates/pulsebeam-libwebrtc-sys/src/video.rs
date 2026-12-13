@@ -485,45 +485,14 @@ impl VideoSource {
         ffi::video_source_rejected_sink_requests(self.native())
     }
 
-    /// Publish a complete immutable SDK frame without discarding metadata or
-    /// normalizing its buffer to packed I420.
-    pub fn push_native_frame(&self, frame: &crate::RawVideoFrame) -> Result<(), CodecError> {
-        if self.state() == VideoSourceState::Ended {
-            return Err(CodecError::Released);
-        }
-        let timestamp = frame.timestamp_us();
-        if timestamp == i64::MIN
-            || timestamp == i64::MAX
-            || ffi::video_source_i420_allocation_size(frame.width() as u32, frame.height() as u32)
-                == 0
-        {
-            return Err(CodecError::InvalidFrame);
-        }
-        ffi::video_source_push_native_frame(self.native(), frame.native())
-            .then_some(())
-            .ok_or(CodecError::Released)
-    }
-
     pub fn push_frame(&self, frame: &VideoFrame) -> Result<(), CodecError> {
         if self.state() == VideoSourceState::Ended {
             return Err(CodecError::Released);
         }
-        let allocation_size = ffi::video_source_i420_allocation_size(frame.width, frame.height);
-        if allocation_size == 0
-            || allocation_size != frame.buffer.as_bytes().len()
-            || frame.timestamp_us == i64::MIN
-            || frame.timestamp_us == i64::MAX
-        {
-            return Err(CodecError::InvalidFrame);
-        }
+        let native = frame.to_native()?;
         ffi::video_source_push_frame(
             self.native(),
-            frame.buffer.as_bytes(),
-            frame.width,
-            frame.height,
-            frame.timestamp_us,
-            frame.rtp_timestamp,
-            frame.rotation as u16,
+            native.as_ref().ok_or(CodecError::InvalidFrame)?,
         )
         .then_some(())
         .ok_or(CodecError::Released)
@@ -1204,21 +1173,7 @@ fn registered_sink_wants(native: &ffi::NativeVideoSink) -> Option<crate::VideoSi
         .then(|| crate::VideoSinkWants::from_native(wants))
 }
 fn poll_raw_video_frame(native: &ffi::NativeVideoSink) -> Option<VideoFrame> {
-    let frame = ffi::video_sink_take_frame(native);
-    let frame = frame.as_ref()?;
-    Some(
-        VideoFrame::i420(
-            ffi::native_video_frame_width(frame),
-            ffi::native_video_frame_height(frame),
-            ffi::native_video_frame_i420(frame),
-            ffi::native_video_frame_timestamp_us(frame),
-            ffi::native_video_frame_rtp_timestamp(frame),
-        )
-        .expect("native adapter returned an invalid I420 frame")
-        .with_rotation(crate::VideoRotation::from_degrees(
-            ffi::native_video_frame_rotation(frame),
-        )),
-    )
+    VideoFrame::from_native(ffi::video_sink_take_frame(native).as_ref()?).ok()
 }
 macro_rules! raw_video_sink_controls {
     () => {
@@ -1345,30 +1300,6 @@ impl VideoSink {
         }
         poll_raw_video_frame(self.native())
     }
-    /// Pop the same callback queue as the legacy value API, retaining the full
-    /// SDK frame/buffer graph and acquisition source.
-    pub fn try_next_native_frame(&self) -> Option<crate::RawVideoFrame> {
-        if self
-            .inner
-            ._track
-            ._peer
-            .as_ref()
-            .is_some_and(|peer| peer.closed.get())
-            || ffi::video_track_state(
-                self.inner
-                    ._track
-                    .native
-                    .as_ref()
-                    .expect("validated video track"),
-            ) == 1
-        {
-            return None;
-        }
-        crate::RawVideoFrame::acquired(
-            ffi::video_sink_take_native_frame(self.native()),
-            self.inner._source.clone(),
-        )
-    }
 }
 
 /// A source-interface registration, not a track registration. Track enabled
@@ -1389,12 +1320,6 @@ impl VideoSourceSink {
     raw_video_sink_controls!();
     pub fn try_next_frame(&self) -> Option<VideoFrame> {
         poll_raw_video_frame(self.native())
-    }
-    pub fn try_next_native_frame(&self) -> Option<crate::RawVideoFrame> {
-        crate::RawVideoFrame::acquired(
-            ffi::video_sink_take_native_frame(self.native()),
-            self.inner._source.clone(),
-        )
     }
 }
 
@@ -1644,39 +1569,6 @@ impl RtpSender {
         } else {
             Err(RtpSenderOperationError::Native(error))
         }
-    }
-
-    /// Ask the active video sender to produce a keyframe for the listed RIDs.
-    /// An empty slice targets all configured encodings. Successful submission
-    /// is not proof that a frame was produced: the sender must have a live
-    /// sending media channel and an encoder that honors keyframe requests.
-    pub fn request_keyframe(&self, rids: &[String]) -> Result<(), PeerError> {
-        if self.peer.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer is closed".into(),
-            });
-        }
-        if self.track().is_none() {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidState,
-                message: "video sender has no track".into(),
-            });
-        }
-        let mut error_type = 0;
-        let mut message = String::new();
-        ffi::rtp_sender_request_keyframe(
-            self.native(),
-            self.peer.native(),
-            rids,
-            &mut error_type,
-            &mut message,
-        )
-        .then_some(())
-        .ok_or_else(|| PeerError {
-            kind: error_kind(error_type),
-            message,
-        })
     }
 
     pub(crate) fn has_negotiated_dependency_descriptor(&self) -> bool {

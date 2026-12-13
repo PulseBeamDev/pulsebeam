@@ -21,7 +21,6 @@ class NativePeerConnection;
 struct FfiRtpCodecRef;
 class NativeRtcError;
 class NativeVideoFrame;
-class NativeRawVideoFrame;
 struct FfiVideoSourceStats;
 struct FfiVideoSinkEvent;
 struct FfiVideoSinkWants;
@@ -256,14 +255,7 @@ bool video_source_push_encoded_trigger(
     const NativeVideoSource& source, std::uint32_t width,
     std::uint32_t height, std::int64_t timestamp_us,
     std::int64_t token) noexcept;
-std::size_t video_source_i420_allocation_size(std::uint32_t width,
-                                             std::uint32_t height) noexcept;
-bool video_source_push_frame(const NativeVideoSource& source,
-                             rust::Slice<const std::uint8_t> data,
-                             std::uint32_t width, std::uint32_t height,
-                             std::int64_t timestamp_us,
-                             std::uint32_t rtp_timestamp,
-                             std::uint16_t rotation) noexcept;
+bool video_source_push_frame(const NativeVideoSource&, const NativeVideoFrame&) noexcept;
 std::unique_ptr<NativeVideoTrack> create_video_track(
     const NativePeerConnectionFactory& factory,
     const NativeVideoSource& source, rust::Str id) noexcept;
@@ -287,8 +279,6 @@ std::unique_ptr<NativeVideoSink> video_source_attach_sink(
     const NativeVideoSourceView&, const FfiVideoSinkWants&, std::uint8_t&) noexcept;
 std::uint8_t video_sink_update_wants(const NativeVideoSink&, const FfiVideoSinkWants&) noexcept;
 FfiVideoSinkWants video_sink_wants(const NativeVideoSink&) noexcept;
-bool video_source_push_native_frame(const NativeVideoSource&, const NativeRawVideoFrame&) noexcept;
-std::unique_ptr<NativeRawVideoFrame> video_sink_take_native_frame(const NativeVideoSink&) noexcept;
 std::unique_ptr<NativeVideoFrame> video_sink_take_frame(
     const NativeVideoSink& sink) noexcept;
 std::uint64_t video_sink_dropped_frames(const NativeVideoSink& sink) noexcept;
@@ -392,11 +382,6 @@ rust::String rtp_sender_id(const NativeRtpSender& sender) noexcept;
 std::unique_ptr<NativeRtcError> rtp_sender_generate_keyframe(
     const NativeRtpSender& sender, const NativePeerConnection& peer,
     rust::Slice<const FfiRtpByteString> rids) noexcept;
-bool rtp_sender_request_keyframe(const NativeRtpSender& sender,
-                                 const NativePeerConnection& peer,
-                                 rust::Slice<const rust::String> rids,
-                                 std::uint8_t& error_type,
-                                 rust::String& error) noexcept;
 std::unique_ptr<NativeVideoTrack> rtp_sender_track(
     const NativeRtpSender& sender) noexcept;
 bool rtp_sender_set_video_track(const NativeRtpSender& sender,

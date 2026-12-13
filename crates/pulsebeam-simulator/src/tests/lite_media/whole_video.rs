@@ -11,7 +11,7 @@ use pulsebeam_agent_core::media::units::{
 use pulsebeam_agent_core::{DesiredState, LiteResource, MediaKind, MediaSlot, PublicationIntent};
 use pulsebeam_agent_lite::bindings::{Forwarding, RtpPayload};
 use pulsebeam_rtc_simulation::{
-    Environment, OwnedVideoDecoder, SdpVideoFormat, VideoDecoderFactoryHandle,
+    Environment, OwnedVideoDecoder, VideoCodecFormat, VideoDecoderFactoryHandle,
 };
 use pulsebeam_runtime::time::{Instant, timeout, timeout_at};
 use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
@@ -264,7 +264,7 @@ impl NativeDecoder {
     pub(super) fn new(name: &str) -> Result<Self> {
         let factory = VideoDecoderFactoryHandle::builtin()?;
         let environment = Environment::builder().build()?;
-        let decoder = factory.create_decoder(&environment, &SdpVideoFormat::new(name))?;
+        let decoder = factory.create_decoder(&environment, &VideoCodecFormat::new(name))?;
         Ok(Self { decoder })
     }
 
@@ -279,9 +279,9 @@ impl NativeDecoder {
                 .decode(data, timestamp, access == Access::IndependentVideo)?;
         ensure!(status == 0, "native decode failed");
         ensure!(
-            frame.metadata().rtp_timestamp == timestamp,
+            frame.rtp_timestamp == timestamp,
             "decoder did not return the supplied picture"
         );
-        Ok((frame.width(), frame.height()))
+        Ok((frame.width.try_into()?, frame.height.try_into()?))
     }
 }

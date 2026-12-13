@@ -73,33 +73,6 @@ impl VideoCodecFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CodecSupport {
-    pub supported: bool,
-    pub power_efficient: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VideoResolution {
-    pub width: u32,
-    pub height: u32,
-}
-
-/// An owned plane whose buffer includes row padding, including the final row.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VideoPlane {
-    pub stride: usize,
-    pub data: Vec<u8>,
-}
-
-/// Owned NV12 planes. The UV plane stores interleaved U,V bytes at half
-/// resolution, rounding odd dimensions up.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Nv12Planes {
-    pub y: VideoPlane,
-    pub uv: VideoPlane,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VideoFrameBuffer {
     data: Vec<u8>,
@@ -111,87 +84,6 @@ impl VideoFrameBuffer {
             return Err(CodecError::InvalidFrame);
         }
         Ok(Self { data })
-    }
-
-    /// Convert strided I420 planes to tightly packed I420. Strides must be at
-    /// least the visible row width and each plane must have exactly
-    /// `stride * rows` bytes, including final-row padding.
-    pub fn i420_strided(
-        width: u32,
-        height: u32,
-        y: VideoPlane,
-        u: VideoPlane,
-        v: VideoPlane,
-    ) -> Result<Self, CodecError> {
-        let (w, h) = dimensions(width, height)?;
-        let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
-        let mut data = Vec::new();
-        data.try_reserve_exact(i420_len(width, height)?)
-            .map_err(|_| CodecError::InvalidFrame)?;
-        append_plane(&mut data, &y, w, h)?;
-        append_plane(&mut data, &u, cw, ch)?;
-        append_plane(&mut data, &v, cw, ch)?;
-        Ok(Self { data })
-    }
-
-    /// Convert owned, strided NV12 planes into tightly packed I420 for the
-    /// native WebRTC encoder. U and V samples are deinterleaved without
-    /// scaling or color conversion.
-    pub fn nv12_strided(
-        width: u32,
-        height: u32,
-        y: VideoPlane,
-        uv: VideoPlane,
-    ) -> Result<Self, CodecError> {
-        let (w, h) = dimensions(width, height)?;
-        let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
-        check_plane(&y, w, h)?;
-        check_plane(&uv, cw.checked_mul(2).ok_or(CodecError::InvalidFrame)?, ch)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(i420_len(width, height)?)
-            .map_err(|_| CodecError::InvalidFrame)?;
-        append_plane(&mut data, &y, w, h)?;
-        for channel in 0..2 {
-            for row in uv.data.chunks_exact(uv.stride) {
-                for col in 0..cw {
-                    data.push(row[2 * col + channel]);
-                }
-            }
-        }
-        Ok(Self { data })
-    }
-
-    /// Convert the packed I420 buffer to packed NV12 planes. The returned
-    /// buffers own their data and may be retained independently of the frame.
-    pub fn to_nv12(&self, width: u32, height: u32) -> Result<Nv12Planes, CodecError> {
-        let (w, h) = dimensions(width, height)?;
-        if self.data.len() != i420_len(width, height)? {
-            return Err(CodecError::InvalidFrame);
-        }
-        let y_len = w.checked_mul(h).ok_or(CodecError::InvalidFrame)?;
-        let chroma_len = w
-            .div_ceil(2)
-            .checked_mul(h.div_ceil(2))
-            .ok_or(CodecError::InvalidFrame)?;
-        let mut uv = Vec::new();
-        uv.try_reserve_exact(chroma_len.checked_mul(2).ok_or(CodecError::InvalidFrame)?)
-            .map_err(|_| CodecError::InvalidFrame)?;
-        for col in 0..chroma_len {
-            uv.push(self.data[y_len + col]);
-            uv.push(self.data[y_len + chroma_len + col]);
-        }
-        Ok(Nv12Planes {
-            y: VideoPlane {
-                stride: w,
-                data: self.data[..y_len].to_vec(),
-            },
-            uv: VideoPlane {
-                stride: w.div_ceil(2) * 2,
-                data: uv,
-            },
-        })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -252,29 +144,41 @@ impl VideoFrame {
         })
     }
 
-    /// Construct an owned NV12 frame, converting to the packed I420 format
-    /// used by the injected-video source and decoder callback.
-    pub fn nv12(
-        width: u32,
-        height: u32,
-        planes: Nv12Planes,
-        timestamp_us: i64,
-        rtp_timestamp: u32,
-    ) -> Result<Self, CodecError> {
-        Ok(Self {
-            width,
-            height,
-            timestamp_us,
-            rtp_timestamp,
-            rotation: VideoRotation::None,
-            buffer: VideoFrameBuffer::nv12_strided(width, height, planes.y, planes.uv)?,
-        })
+    pub(crate) fn to_native(&self) -> Result<cxx::UniquePtr<ffi::NativeVideoFrame>, CodecError> {
+        let info = ffi::FfiVideoFrameInfo {
+            width: self.width,
+            height: self.height,
+            timestamp_us: self.timestamp_us,
+            rtp_timestamp: self.rtp_timestamp,
+            rotation: self.rotation as u16,
+        };
+        let frame = ffi::video_frame_from_i420(info, self.buffer.as_bytes());
+        if frame.is_null() {
+            Err(CodecError::InvalidFrame)
+        } else {
+            Ok(frame)
+        }
     }
 
-    pub fn to_nv12(&self) -> Result<Nv12Planes, CodecError> {
-        self.buffer.to_nv12(self.width, self.height)
+    pub(crate) fn from_native(frame: &ffi::NativeVideoFrame) -> Result<Self, CodecError> {
+        let info = ffi::video_frame_info(frame);
+        let len = ffi::video_source_i420_allocation_size(info.width, info.height);
+        if len == 0 || len > 16 * 1024 * 1024 {
+            return Err(CodecError::InvalidFrame);
+        }
+        let mut data = vec![0; len];
+        if !ffi::video_frame_copy_i420(frame, &mut data) {
+            return Err(CodecError::InvalidFrame);
+        }
+        Ok(Self::i420(
+            info.width,
+            info.height,
+            data,
+            info.timestamp_us,
+            info.rtp_timestamp,
+        )?
+        .with_rotation(VideoRotation::from_degrees(info.rotation)))
     }
-
     pub fn with_rotation(mut self, rotation: VideoRotation) -> Self {
         self.rotation = rotation;
         self
@@ -453,8 +357,6 @@ pub enum CodecError {
     InvalidFrame,
     CallbackUnavailable,
     Released,
-    ProviderPanicked,
-    FormatProjection(crate::VideoFactoryQueryError),
 }
 
 impl fmt::Display for CodecError {
@@ -469,9 +371,6 @@ impl fmt::Display for CodecError {
                 Self::InvalidFrame => "invalid video frame",
                 Self::CallbackUnavailable => "codec output callback is unavailable",
                 Self::Released => "codec has been released",
-                Self::ProviderPanicked => "codec provider panicked",
-                Self::FormatProjection(_) =>
-                    "complete native format is not representable by the legacy codec provider",
             }
         )
     }
@@ -557,36 +456,14 @@ impl ffi::NativeEncodedImageCallback {
     }
 }
 
-pub struct RustVideoEncoderFactory {
-    state: Arc<RustVideoEncoderFactoryState>,
-}
-pub struct RustVideoEncoderFactoryState {
-    input: crate::encoded_video::InputFactory,
-    terminal: AtomicBool,
-    failure: crate::VideoFactoryFailureObserver,
-}
-impl std::ops::Deref for RustVideoEncoderFactory {
-    type Target = RustVideoEncoderFactoryState;
-    fn deref(&self) -> &Self::Target {
-        &self.state
-    }
-}
-pub(crate) fn encoder_factory_clone(
-    source: &RustVideoEncoderFactory,
-) -> Box<RustVideoEncoderFactory> {
-    Box::new(RustVideoEncoderFactory {
-        state: source.state.clone(),
-    })
-}
 pub struct RustVideoEncoder {
-    codec: Option<crate::encoded_video::InputEncoder>,
+    codec: crate::encoded_video::InputEncoder,
     terminal: AtomicBool,
 }
 
 pub(crate) use crate::panic_payload::discard as discard_panic_payload;
 struct EncoderFactoryInner {
     native: cxx::UniquePtr<ffi::NativeVideoEncoderFactory>,
-    failure: Option<crate::VideoFactoryFailureObserver>,
 }
 enum DecoderSelection {
     Stock,
@@ -613,86 +490,28 @@ pub struct VideoEncoderFactoryHandle(Arc<EncoderFactoryInner>);
 pub struct VideoDecoderFactoryHandle(Arc<DecoderFactoryInner>);
 
 impl VideoEncoderFactoryHandle {
-    /// Select the pinned artifact's built-in video encoders. Discovery and
-    /// support queries report native capabilities; no codec is substituted.
-    /// Absence of a factory selection on a peer builder remains distinct and
-    /// does not implicitly enable video codecs.
+    /// Select the pinned artifact's built-in video encoders.
     pub fn builtin() -> Result<Self, CodecError> {
         let native = ffi::new_builtin_video_encoder_factory();
         if native.is_null() {
             Err(CodecError::ConstructionFailed)
         } else {
-            Ok(Self(Arc::new(EncoderFactoryInner {
-                native,
-                failure: None,
-            })))
+            Ok(Self(Arc::new(EncoderFactoryInner { native })))
         }
     }
 
     pub(crate) fn new_direct_encoded(
         input: crate::encoded_video::InputFactory,
+        format: &VideoCodecFormat,
+        temporal: bool,
     ) -> Result<Self, CodecError> {
-        let failure = crate::VideoFactoryFailureObserver::default();
-        let native = ffi::new_video_encoder_factory(Box::new(RustVideoEncoderFactory {
-            state: Arc::new(RustVideoEncoderFactoryState {
-                input,
-                terminal: AtomicBool::new(false),
-                failure: failure.clone(),
-            }),
-        }));
+        let native =
+            ffi::new_video_encoder_factory(Box::new(input), &to_ffi_format(format), temporal);
         if native.is_null() {
             Err(CodecError::ConstructionFailed)
         } else {
-            Ok(Self(Arc::new(EncoderFactoryInner {
-                native,
-                failure: Some(failure),
-            })))
+            Ok(Self(Arc::new(EncoderFactoryInner { native })))
         }
-    }
-    /// Complete owning SDK values, including optional packetization/tx_mode.
-    pub fn supported_format_values(&self) -> Vec<crate::SdpVideoFormat> {
-        crate::video_codec_values::sdp_video_formats_from_list(ffi::video_encoder_formats_value(
-            self.native(),
-        ))
-    }
-    /// Actual selected factory GetImplementations, not a substituted discovery
-    /// list. The native default may delegate to GetSupportedFormats.
-    pub fn implementation_values(&self) -> Vec<crate::SdpVideoFormat> {
-        crate::video_codec_values::sdp_video_formats_from_list(
-            ffi::video_encoder_implementations_value(self.native()),
-        )
-    }
-    pub fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-        self.try_supported_formats().expect(
-            "legacy format projection; use supported_format_values for complete native fields",
-        )
-    }
-    pub fn query_support(
-        &self,
-        format: &VideoCodecFormat,
-        scalability_mode: Option<&str>,
-        resolution: Option<VideoResolution>,
-    ) -> CodecSupport {
-        let resolution = resolution.unwrap_or(VideoResolution {
-            width: 0,
-            height: 0,
-        });
-        let result = ffi::video_encoder_query(
-            self.native(),
-            &to_ffi_format(format),
-            scalability_mode.is_some(),
-            scalability_mode.unwrap_or(""),
-            resolution.width != 0 && resolution.height != 0,
-            resolution.width,
-            resolution.height,
-        );
-        CodecSupport {
-            supported: result.supported,
-            power_efficient: result.power_efficient,
-        }
-    }
-    pub fn failure_observer(&self) -> Option<crate::VideoFactoryFailureObserver> {
-        self.0.failure.clone()
     }
     pub(crate) fn native(&self) -> &ffi::NativeVideoEncoderFactory {
         self.0.native.as_ref().expect("validated encoder factory")
@@ -725,7 +544,7 @@ impl VideoDecoderFactoryHandle {
 
     pub(crate) fn encoded_receive(format: &VideoCodecFormat) -> Result<Self, CodecError> {
         Self::from_native(
-            ffi::new_encoded_receive_factory(crate::SdpVideoFormat::from(format).native()),
+            ffi::new_encoded_receive_factory(&to_ffi_format(format)),
             DecoderSelection::Encoded,
         )
     }
@@ -746,39 +565,6 @@ impl VideoDecoderFactoryHandle {
     pub fn decoder_statistics(&self) -> Option<DecoderStatistics> {
         matches!(self.0.selection, DecoderSelection::ObservedVp8)
             .then(|| DecoderStatistics::from(ffi::video_decoder_statistics(self.native())))
-    }
-    pub fn supported_format_values(&self) -> Vec<crate::SdpVideoFormat> {
-        crate::video_codec_values::sdp_video_formats_from_list(ffi::video_decoder_formats_value(
-            self.native(),
-        ))
-    }
-    pub fn supported_formats(&self) -> Vec<VideoCodecFormat> {
-        self.try_supported_formats().expect(
-            "legacy format projection; use supported_format_values for complete native fields",
-        )
-    }
-    pub fn query_support(
-        &self,
-        format: &VideoCodecFormat,
-        reference_scaling: bool,
-        resolution: Option<VideoResolution>,
-    ) -> CodecSupport {
-        let resolution = resolution.unwrap_or(VideoResolution {
-            width: 0,
-            height: 0,
-        });
-        let result = ffi::video_decoder_query(
-            self.native(),
-            &to_ffi_format(format),
-            reference_scaling,
-            resolution.width != 0 && resolution.height != 0,
-            resolution.width,
-            resolution.height,
-        );
-        CodecSupport {
-            supported: result.supported,
-            power_efficient: result.power_efficient,
-        }
     }
     pub(crate) fn native(&self) -> &ffi::NativeVideoDecoderFactory {
         self.0.native.as_ref().expect("validated decoder factory")
@@ -1032,36 +818,6 @@ impl From<ffi::FfiDecoderStatistics> for DecoderStatistics {
     }
 }
 
-fn dimensions(width: u32, height: u32) -> Result<(usize, usize), CodecError> {
-    if width == 0 || height == 0 {
-        return Err(CodecError::InvalidFrame);
-    }
-    Ok((
-        usize::try_from(width).map_err(|_| CodecError::InvalidFrame)?,
-        usize::try_from(height).map_err(|_| CodecError::InvalidFrame)?,
-    ))
-}
-
-fn check_plane(plane: &VideoPlane, row_bytes: usize, rows: usize) -> Result<(), CodecError> {
-    if plane.stride < row_bytes || plane.stride.checked_mul(rows) != Some(plane.data.len()) {
-        return Err(CodecError::InvalidFrame);
-    }
-    Ok(())
-}
-
-fn append_plane(
-    result: &mut Vec<u8>,
-    plane: &VideoPlane,
-    row_bytes: usize,
-    rows: usize,
-) -> Result<(), CodecError> {
-    check_plane(plane, row_bytes, rows)?;
-    for row in plane.data.chunks_exact(plane.stride) {
-        result.extend_from_slice(&row[..row_bytes]);
-    }
-    Ok(())
-}
-
 fn i420_len(width: u32, height: u32) -> Result<usize, CodecError> {
     let y = usize::try_from(width)
         .ok()
@@ -1077,7 +833,7 @@ fn i420_len(width: u32, height: u32) -> Result<usize, CodecError> {
     .ok_or(CodecError::InvalidFrame)
 }
 
-fn to_ffi_format(format: &VideoCodecFormat) -> ffi::FfiCodecFormat {
+pub(crate) fn to_ffi_format(format: &VideoCodecFormat) -> ffi::FfiCodecFormat {
     ffi::FfiCodecFormat {
         name: format.name.clone(),
         scalability_modes: format
@@ -1104,109 +860,13 @@ fn status(result: Result<(), CodecError>) -> i32 {
     }
 }
 
-pub(crate) fn encoder_factory_formats(
-    factory: &RustVideoEncoderFactory,
-) -> cxx::UniquePtr<ffi::NativeSdpVideoFormatList> {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    if factory.terminal.load(Ordering::Acquire) {
-        return crate::video_factory_values::native_failed_formats();
-    }
-    match catch_unwind(AssertUnwindSafe(|| {
-        vec![crate::SdpVideoFormat::from(&factory.input.format)]
-    })) {
-        Ok(formats) => crate::video_factory_values::native_formats(formats),
-        Err(payload) => {
-            factory.terminal.store(true, Ordering::Release);
-            factory
-                .failure
-                .report(crate::VideoFactoryQueryError::ProviderPanicked);
-            discard_panic_payload(payload);
-            crate::video_factory_values::native_failed_formats()
-        }
-    }
-}
-pub(crate) fn encoder_factory_query(
-    factory: &RustVideoEncoderFactory,
-    format: cxx::UniquePtr<ffi::NativeSdpVideoFormat>,
-    has_scalability_mode: bool,
-    scalability_mode: &[u8],
-) -> ffi::FfiVideoFactorySupport {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    use crate::VideoFactoryQueryError;
-    if factory.terminal.load(Ordering::Acquire) {
-        return crate::video_factory_values::ffi_support(Err(
-            VideoFactoryQueryError::ProviderPanicked,
-        ));
-    }
-    let format = crate::SdpVideoFormat::from_native(format);
-    let result = match catch_unwind(AssertUnwindSafe(|| {
-        let format = VideoCodecFormat::try_from(&format)?;
-        let mode = has_scalability_mode
-            .then(|| std::str::from_utf8(scalability_mode))
-            .transpose()
-            .map_err(|_| VideoFactoryQueryError::LegacyModeBytes)?;
-        Ok(factory.input.query_support(&format, mode))
-    })) {
-        Ok(result) => result,
-        Err(payload) => {
-            factory.terminal.store(true, Ordering::Release);
-            discard_panic_payload(payload);
-            Err(VideoFactoryQueryError::ProviderPanicked)
-        }
-    };
-    if let Err(error) = result {
-        factory.failure.report(error);
-    }
-    crate::video_factory_values::ffi_support(result)
-}
 pub(crate) fn encoder_factory_create(
-    factory: &RustVideoEncoderFactory,
-    format: cxx::UniquePtr<ffi::NativeSdpVideoFormat>,
+    factory: &crate::RustVideoEncoderFactory,
 ) -> Box<RustVideoEncoder> {
-    let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    if factory.terminal.load(Ordering::Acquire) {
-        return Box::new(RustVideoEncoder {
-            codec: None,
-            terminal: AtomicBool::new(true),
-        });
-    }
-    let format = crate::SdpVideoFormat::from_native(format);
-    match catch_unwind(AssertUnwindSafe(|| {
-        let format = VideoCodecFormat::try_from(&format).map_err(CodecError::FormatProjection)?;
-        factory.input.create(&format)
-    })) {
-        Ok(Ok(codec)) => Box::new(RustVideoEncoder {
-            codec: Some(codec),
-            terminal: AtomicBool::new(false),
-        }),
-        Ok(Err(error)) => {
-            match error {
-                CodecError::UnsupportedFormat => {}
-                CodecError::FormatProjection(error) => factory.failure.report(error),
-                _ => factory
-                    .failure
-                    .report(crate::VideoFactoryQueryError::CodecCreationFailed),
-            }
-            Box::new(RustVideoEncoder {
-                codec: None,
-                terminal: AtomicBool::new(false),
-            })
-        }
-        Err(payload) => {
-            discard_panic_payload(payload);
-            factory.terminal.store(true, Ordering::Release);
-            factory
-                .failure
-                .report(crate::VideoFactoryQueryError::ProviderPanicked);
-            Box::new(RustVideoEncoder {
-                codec: None,
-                terminal: AtomicBool::new(true),
-            })
-        }
-    }
-}
-pub(crate) fn encoder_is_valid(encoder: &RustVideoEncoder) -> bool {
-    encoder.codec.is_some() && !encoder.terminal.load(Ordering::Acquire)
+    Box::new(RustVideoEncoder {
+        codec: factory.create(),
+        terminal: AtomicBool::new(false),
+    })
 }
 fn with_encoder(
     encoder: &mut RustVideoEncoder,
@@ -1216,10 +876,7 @@ fn with_encoder(
     if encoder.terminal.load(Ordering::Acquire) {
         return CODEC_ERROR;
     }
-    let Some(codec) = encoder.codec.as_mut() else {
-        return CODEC_UNINITIALIZED;
-    };
-    match catch_unwind(AssertUnwindSafe(|| operation(codec))) {
+    match catch_unwind(AssertUnwindSafe(|| operation(&mut encoder.codec))) {
         Ok(result) => status(result),
         Err(payload) => {
             discard_panic_payload(payload);
@@ -1247,24 +904,15 @@ pub(crate) fn encoder_set_rates_value(
 ) -> i32 {
     with_encoder(encoder, |c| c.set_rates_value(rates))
 }
-pub(crate) fn encoder_factory_report_feedback_failure(factory: &RustVideoEncoderFactory) {
-    factory
-        .failure
-        .report(crate::VideoFactoryQueryError::CodecFeedbackFailed);
-}
 pub(crate) fn encoder_release(encoder: &mut RustVideoEncoder) -> i32 {
     with_encoder(encoder, |codec| codec.release())
 }
 pub(crate) fn encoder_get_info_value(encoder: &RustVideoEncoder) -> ffi::FfiEncodedInputInfo {
     let _callback = crate::provider_panic::ProviderCallbackScope::enter();
-    let Some(codec) = encoder
-        .codec
-        .as_ref()
-        .filter(|_| !encoder.terminal.load(Ordering::Acquire))
-    else {
+    if encoder.terminal.load(Ordering::Acquire) {
         return ffi::FfiEncodedInputInfo::default();
-    };
-    match catch_unwind(AssertUnwindSafe(|| codec.info())) {
+    }
+    match catch_unwind(AssertUnwindSafe(|| encoder.codec.info())) {
         Ok(info) => info,
         Err(payload) => {
             discard_panic_payload(payload);
@@ -1272,11 +920,6 @@ pub(crate) fn encoder_get_info_value(encoder: &RustVideoEncoder) -> ffi::FfiEnco
             ffi::FfiEncodedInputInfo::default()
         }
     }
-}
-pub(crate) fn encoder_factory_report_codec_info_failure(factory: &RustVideoEncoderFactory) {
-    factory
-        .failure
-        .report(crate::VideoFactoryQueryError::CodecInfoFailed);
 }
 #[cfg(test)]
 mod tests {
@@ -1315,8 +958,8 @@ mod tests {
         let original = VideoFrame::i420(19, 11, data, 12_345, 0xFEDC_BA98)
             .unwrap()
             .with_rotation(VideoRotation::Clockwise90);
-        let native = crate::RawVideoFrame::from_legacy(&original).unwrap();
-        let copied = native.to_legacy().unwrap();
+        let native = original.to_native().unwrap();
+        let copied = VideoFrame::from_native(native.as_ref().unwrap()).unwrap();
         drop(native);
         assert_eq!(copied, original);
     }

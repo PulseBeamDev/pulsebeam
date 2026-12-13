@@ -21,15 +21,6 @@ pub(super) mod ffi {
         streams: u8,
         fractions: Vec<u8>,
     }
-    struct FfiSdpVideoFormatFields {
-        name: Vec<u8>,
-        parameters: Vec<FfiRtpCodecParameter>,
-        scalability_modes: Vec<u8>,
-        has_packetization: bool,
-        packetization: Vec<u8>,
-        has_tx_mode: bool,
-        tx_mode: Vec<u8>,
-    }
     struct FfiRtpByteString {
         bytes: Vec<u8>,
     }
@@ -144,10 +135,6 @@ pub(super) mod ffi {
         template_id: i32,
     }
 
-    struct FfiMediaPlayoutDelay {
-        minimum_us: i64,
-        maximum_us: i64,
-    }
     struct FfiMediaHdrMetadata {
         primary_r_x: f32,
         primary_r_y: f32,
@@ -171,33 +158,6 @@ pub(super) mod ffi {
         chroma_siting_vertical: i32,
         has_hdr_metadata: bool,
         hdr_metadata: FfiMediaHdrMetadata,
-    }
-    struct FfiMediaVideoSendTiming {
-        encode_start_delta_ms: u16,
-        encode_finish_delta_ms: u16,
-        packetization_finish_delta_ms: u16,
-        pacer_exit_delta_ms: u16,
-        network_timestamp_delta_ms: u16,
-        network2_timestamp_delta_ms: u16,
-        flags: u8,
-    }
-    struct FfiAbsoluteCaptureTime {
-        absolute_capture_timestamp: u64,
-        has_estimated_capture_clock_offset: bool,
-        estimated_capture_clock_offset: i64,
-    }
-    struct FfiRtpReceivedPacketInfo {
-        sequence_number: u16,
-        ssrc: u32,
-        csrcs: Vec<u32>,
-        rtp_timestamp: u32,
-        receive_time_us: i64,
-        has_audio_level: bool,
-        audio_level: u8,
-        has_absolute_capture_time: bool,
-        absolute_capture_time: FfiAbsoluteCaptureTime,
-        has_local_capture_clock_offset: bool,
-        local_capture_clock_offset_us: i64,
     }
 
     struct FfiAudioCodecParameter {
@@ -343,15 +303,6 @@ pub(super) mod ffi {
         has_layer_bitrate: [[bool; 4]; 5],
         sum_bps: u32,
         bandwidth_limited: bool,
-    }
-
-    struct FfiCodecSupport {
-        supported: bool,
-        power_efficient: bool,
-    }
-    struct FfiVideoFactorySupport {
-        support: FfiCodecSupport,
-        error: u8,
     }
 
     struct FfiRtpHeaderExtension {
@@ -633,7 +584,7 @@ pub(super) mod ffi {
         type RustDecodedVideoObserver;
         fn decoded_video_frame_observed(
             source: &RustDecodedVideoObserver,
-            frame: UniquePtr<NativeRawVideoFrame>,
+            frame: &NativeVideoFrame,
             native_observed_at_us: i64,
         );
         type RustAudioPacketObserver;
@@ -689,25 +640,11 @@ pub(super) mod ffi {
         fn rust_field_trials_copy(view: &RustFieldTrials) -> Box<RustFieldTrials>;
         type RustVideoEncoderFactory;
         type Environment;
-        fn encoder_factory_clone(source: &RustVideoEncoderFactory) -> Box<RustVideoEncoderFactory>;
         type RustVideoEncoder;
 
         fn run_task(task: Box<RustTask>);
 
-        fn encoder_factory_formats(
-            factory: &RustVideoEncoderFactory,
-        ) -> UniquePtr<NativeSdpVideoFormatList>;
-        fn encoder_factory_query(
-            factory: &RustVideoEncoderFactory,
-            format: UniquePtr<NativeSdpVideoFormat>,
-            has_scalability_mode: bool,
-            scalability_mode: &[u8],
-        ) -> FfiVideoFactorySupport;
-        fn encoder_factory_create(
-            factory: &RustVideoEncoderFactory,
-            format: UniquePtr<NativeSdpVideoFormat>,
-        ) -> Box<RustVideoEncoder>;
-        fn encoder_is_valid(encoder: &RustVideoEncoder) -> bool;
+        fn encoder_factory_create(factory: &RustVideoEncoderFactory) -> Box<RustVideoEncoder>;
         fn encoder_init_value(
             encoder: &mut RustVideoEncoder,
             settings: FfiInputEncoderSettings,
@@ -718,10 +655,8 @@ pub(super) mod ffi {
             callback: &NativeEncodedImageCallback,
         ) -> i32;
         fn encoder_set_rates_value(encoder: &mut RustVideoEncoder, rates: FfiInputRates) -> i32;
-        fn encoder_factory_report_feedback_failure(factory: &RustVideoEncoderFactory);
         fn encoder_release(encoder: &mut RustVideoEncoder) -> i32;
         fn encoder_get_info_value(encoder: &RustVideoEncoder) -> FfiEncodedInputInfo;
-        fn encoder_factory_report_codec_info_failure(factory: &RustVideoEncoderFactory);
 
         type RustEncodedImageSink;
         fn encoded_sink_provider_frame(
@@ -769,57 +704,12 @@ pub(super) mod ffi {
         signal_level: FfiOptionalI32,
     }
 
-    struct FfiRawUpdateRect {
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    }
-    struct FfiRawFrameMetadata {
-        id: u16,
+    struct FfiVideoFrameInfo {
+        width: u32,
+        height: u32,
         timestamp_us: i64,
         rtp_timestamp: u32,
-        ntp_time_ms: i64,
-        has_presentation_timestamp: bool,
-        presentation_timestamp_us: i64,
-        has_reference_time: bool,
-        reference_time_us: i64,
         rotation: u16,
-        has_color_space: bool,
-        color_space: FfiMediaColorSpace,
-        low_latency: bool,
-        has_max_composition_delay: bool,
-        max_composition_delay: i32,
-        has_update_rect: bool,
-        update_rect: FfiRawUpdateRect,
-        packet_infos: Vec<FfiRtpReceivedPacketInfo>,
-        has_processing_time: bool,
-        processing_start_us: i64,
-        processing_finish_us: i64,
-        repeat_frame: bool,
-        has_content_type: bool,
-        content_type: u8,
-    }
-    struct FfiRawBufferInfo {
-        buffer_type: u8,
-        width: i32,
-        height: i32,
-        chroma_width: i32,
-        chroma_height: i32,
-        stride_y: i32,
-        stride_u: i32,
-        stride_v: i32,
-        stride_a: i32,
-        stride_uv: i32,
-    }
-    struct FfiRawVideoPlane {
-        valid: bool,
-        width: i32,
-        height: i32,
-        stride: i32,
-        bits: u8,
-        data8: Vec<u8>,
-        data16: Vec<u16>,
     }
 
     struct FfiRecordableVideoFrame {
@@ -1008,12 +898,6 @@ pub(super) mod ffi {
         include!("pulsebeam-webrtc-sys/native/codec.h");
         include!("pulsebeam-webrtc-sys/native/raw_video_frame.h");
         include!("pulsebeam-webrtc-sys/native/media_values.h");
-        fn media_playout_delay_new(minimum_us: i64, maximum_us: i64) -> FfiMediaPlayoutDelay;
-        fn media_playout_delay_set(
-            value: &mut FfiMediaPlayoutDelay,
-            minimum_us: i64,
-            maximum_us: i64,
-        ) -> bool;
         fn media_hdr_validate(value: &FfiMediaHdrMetadata) -> bool;
         fn media_color_space_string(value: &FfiMediaColorSpace) -> String;
         fn media_color_space_set(value: &mut FfiMediaColorSpace, field: u8, candidate: u8) -> bool;
@@ -1057,13 +941,13 @@ pub(super) mod ffi {
             factory: &NativeVideoEncoderFactory,
             environment: &NativeEnvironment,
             retention: Box<Environment>,
-            format: &NativeSdpVideoFormat,
+            format: &FfiCodecFormat,
             encoding: StockVideoEncoding,
             sink: Box<RustEncodedImageSink>,
         ) -> UniquePtr<NativeVideoEncoderProduct>;
         fn video_encoder_product_encode(
             product: Pin<&mut NativeVideoEncoderProduct>,
-            frame: &NativeRawVideoFrame,
+            frame: &NativeVideoFrame,
             keyframe: bool,
         ) -> i32;
         fn video_encoder_product_release(product: Pin<&mut NativeVideoEncoderProduct>) -> i32;
@@ -1072,8 +956,7 @@ pub(super) mod ffi {
             factory: &NativeVideoDecoderFactory,
             environment: &NativeEnvironment,
             retention: Box<Environment>,
-            format: &NativeSdpVideoFormat,
-            status: &mut i32,
+            format: &FfiCodecFormat,
         ) -> UniquePtr<NativeVideoDecoderProduct>;
         fn video_decoder_product_decode(
             product: Pin<&mut NativeVideoDecoderProduct>,
@@ -1081,119 +964,19 @@ pub(super) mod ffi {
             timestamp: u32,
             keyframe: bool,
             status: &mut i32,
-        ) -> UniquePtr<NativeRawVideoFrame>;
+        ) -> UniquePtr<NativeVideoFrame>;
         fn video_decoder_product_release(product: Pin<&mut NativeVideoDecoderProduct>) -> i32;
         type NativeAudioEncoderFactory;
         type NativeAudioEncoder;
         type NativeAudioDecoderFactory;
         type NativeAudioDecoder;
         type NativeDecodableAudioFrame;
-        type NativeRawVideoFrame;
-        type NativeRawVideoBuffer;
-        type NativeWritableI420;
-        type NativeVideoBufferPreparation;
-        fn raw_buffer_type_name(buffer_type: u8) -> String;
-        fn raw_frame_from_render_time(
-            buffer: &NativeRawVideoBuffer,
-            rtp_timestamp: u32,
-            milliseconds: i64,
-            rotation: u16,
-        ) -> UniquePtr<NativeRawVideoFrame>;
-        fn raw_frame_clone(frame: &NativeRawVideoFrame) -> UniquePtr<NativeRawVideoFrame>;
-        fn raw_frame_from_buffer(buffer: &NativeRawVideoBuffer) -> UniquePtr<NativeRawVideoFrame>;
-        fn raw_frame_metadata(frame: &NativeRawVideoFrame) -> FfiRawFrameMetadata;
-        fn raw_frame_set_metadata(
-            frame: Pin<&mut NativeRawVideoFrame>,
-            metadata: &FfiRawFrameMetadata,
-        ) -> bool;
-        fn raw_frame_buffer(frame: &NativeRawVideoFrame) -> UniquePtr<NativeRawVideoBuffer>;
-        fn raw_frame_set_buffer(
-            frame: Pin<&mut NativeRawVideoFrame>,
-            buffer: &NativeRawVideoBuffer,
-        ) -> bool;
-        fn raw_frame_timestamp_us(frame: &NativeRawVideoFrame) -> i64;
-        fn raw_frame_width(frame: &NativeRawVideoFrame) -> i32;
-        fn raw_frame_height(frame: &NativeRawVideoFrame) -> i32;
-        fn raw_frame_is_texture(frame: &NativeRawVideoFrame) -> bool;
-        fn raw_frame_update_rect(frame: &NativeRawVideoFrame) -> FfiRawUpdateRect;
-        fn raw_frame_size(frame: &NativeRawVideoFrame) -> u32;
-        fn raw_frame_render_time_ms(frame: &NativeRawVideoFrame) -> i64;
-        fn raw_frame_legacy(frame: &NativeRawVideoFrame) -> UniquePtr<NativeVideoFrame>;
-        fn raw_buffer_clone(buffer: &NativeRawVideoBuffer) -> UniquePtr<NativeRawVideoBuffer>;
-        fn raw_buffer_info(buffer: &NativeRawVideoBuffer) -> FfiRawBufferInfo;
-        fn raw_buffer_storage(buffer: &NativeRawVideoBuffer) -> Vec<u8>;
-        fn raw_buffer_to_i420(buffer: &NativeRawVideoBuffer) -> UniquePtr<NativeRawVideoBuffer>;
-        fn raw_buffer_get_i420(buffer: &NativeRawVideoBuffer) -> UniquePtr<NativeRawVideoBuffer>;
-        fn raw_buffer_crop_scale(
-            buffer: &NativeRawVideoBuffer,
-            x: i32,
-            y: i32,
-            crop_width: i32,
-            crop_height: i32,
-            width: i32,
-            height: i32,
-        ) -> UniquePtr<NativeRawVideoBuffer>;
-        fn raw_buffer_mapped(
-            buffer: &NativeRawVideoBuffer,
-            types: &[u8],
-        ) -> UniquePtr<NativeRawVideoBuffer>;
-        fn raw_buffer_prepare(
-            buffer: &NativeRawVideoBuffer,
-            width: usize,
-            height: usize,
-            identifier: usize,
-        ) -> UniquePtr<NativeVideoBufferPreparation>;
-        fn raw_buffer_prepared(
-            request: &NativeVideoBufferPreparation,
-            identifier: &mut usize,
-        ) -> bool;
-        fn raw_buffer_preparation_close(request: &NativeVideoBufferPreparation);
-        fn raw_buffer_plane(buffer: &NativeRawVideoBuffer, plane: u8) -> FfiRawVideoPlane;
-        fn raw_i420_create(
-            width: i32,
-            height: i32,
-            stride_y: i32,
-            stride_u: i32,
-            stride_v: i32,
-        ) -> UniquePtr<NativeWritableI420>;
-        fn raw_i420_copy(buffer: &NativeRawVideoBuffer) -> UniquePtr<NativeWritableI420>;
-        fn raw_i420_rotate(
-            buffer: &NativeRawVideoBuffer,
-            rotation: u16,
-        ) -> UniquePtr<NativeWritableI420>;
-        fn raw_i420_freeze(
-            buffer: UniquePtr<NativeWritableI420>,
-        ) -> UniquePtr<NativeRawVideoBuffer>;
-        fn raw_i420_info(buffer: &NativeWritableI420) -> FfiRawBufferInfo;
-        fn raw_i420_initialized(buffer: &NativeWritableI420) -> bool;
-        fn raw_i420_plane(buffer: &NativeWritableI420, plane: u8) -> FfiRawVideoPlane;
-        fn raw_i420_write_plane(
-            buffer: Pin<&mut NativeWritableI420>,
-            plane: u8,
+        fn video_frame_from_i420(
+            info: FfiVideoFrameInfo,
             data: &[u8],
-            stride: i32,
-        ) -> bool;
-        fn raw_i420_initialize(buffer: Pin<&mut NativeWritableI420>, black: bool);
-        fn raw_i420_crop_from(
-            target: Pin<&mut NativeWritableI420>,
-            source: &NativeRawVideoBuffer,
-            x: i32,
-            y: i32,
-            width: i32,
-            height: i32,
-        ) -> bool;
-        fn raw_i420_scale_from(
-            target: Pin<&mut NativeWritableI420>,
-            source: &NativeRawVideoBuffer,
-            center_crop: bool,
-        ) -> bool;
-        fn raw_update_rect_operation(
-            a: FfiRawUpdateRect,
-            b: FfiRawUpdateRect,
-            operation: u8,
-            geometry: &[i32],
-            valid: &mut bool,
-        ) -> FfiRawUpdateRect;
+        ) -> UniquePtr<NativeVideoFrame>;
+        fn video_frame_info(frame: &NativeVideoFrame) -> FfiVideoFrameInfo;
+        fn video_frame_copy_i420(frame: &NativeVideoFrame, output: &mut [u8]) -> bool;
         type NativeVideoFrame;
         type NativeEncodedVideoFrame;
         type NativeEncodedImageCallback;
@@ -1221,95 +1004,6 @@ pub(super) mod ffi {
         type NativeVideoSink;
         type NativeEncodedVideoSink;
         include!("pulsebeam-webrtc-sys/native/rtp_values.h");
-        include!("pulsebeam-webrtc-sys/native/video_codec_values.h");
-        type NativeSdpVideoFormat;
-        type NativeSdpVideoFormatList;
-        fn sdp_video_format_new(name: &[u8]) -> UniquePtr<NativeSdpVideoFormat>;
-        fn sdp_video_format_with_parameters(
-            name: &[u8],
-            parameters: &[FfiRtpCodecParameter],
-            modes: &[u8],
-            with_modes: bool,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn sdp_video_format_with_modes(
-            source: &NativeSdpVideoFormat,
-            modes: &[u8],
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn sdp_video_format_clone(source: &NativeSdpVideoFormat)
-        -> UniquePtr<NativeSdpVideoFormat>;
-        fn sdp_video_format_move(
-            source: UniquePtr<NativeSdpVideoFormat>,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn sdp_video_format_assign(
-            target: Pin<&mut NativeSdpVideoFormat>,
-            source: &NativeSdpVideoFormat,
-        );
-        fn sdp_video_format_move_assign(
-            target: Pin<&mut NativeSdpVideoFormat>,
-            source: UniquePtr<NativeSdpVideoFormat>,
-        );
-        fn sdp_video_format_fields(value: &NativeSdpVideoFormat) -> FfiSdpVideoFormatFields;
-        fn sdp_video_format_set_fields(
-            value: Pin<&mut NativeSdpVideoFormat>,
-            fields: FfiSdpVideoFormatFields,
-        );
-        fn sdp_video_format_equal(
-            left: &NativeSdpVideoFormat,
-            right: &NativeSdpVideoFormat,
-        ) -> bool;
-        fn sdp_video_format_same_codec(
-            left: &NativeSdpVideoFormat,
-            right: &NativeSdpVideoFormat,
-        ) -> bool;
-        fn sdp_video_format_string(value: &NativeSdpVideoFormat, valid: &mut bool) -> Vec<u8>;
-        fn sdp_video_format_named(kind: u8) -> UniquePtr<NativeSdpVideoFormat>;
-        fn sdp_video_format_list_valid(list: &NativeSdpVideoFormatList) -> bool;
-        fn sdp_video_format_list_set_valid(list: Pin<&mut NativeSdpVideoFormatList>, valid: bool);
-        fn sdp_video_format_list_new() -> UniquePtr<NativeSdpVideoFormatList>;
-        fn sdp_video_format_list_len(list: &NativeSdpVideoFormatList) -> usize;
-        fn sdp_video_format_list_get(
-            list: &NativeSdpVideoFormatList,
-            index: usize,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        fn video_encoder_formats_value(
-            factory: &NativeVideoEncoderFactory,
-        ) -> UniquePtr<NativeSdpVideoFormatList>;
-        fn video_encoder_implementations_value(
-            factory: &NativeVideoEncoderFactory,
-        ) -> UniquePtr<NativeSdpVideoFormatList>;
-        fn video_decoder_formats_value(
-            factory: &NativeVideoDecoderFactory,
-        ) -> UniquePtr<NativeSdpVideoFormatList>;
-        fn sdp_video_format_list_add(
-            list: Pin<&mut NativeSdpVideoFormatList>,
-            value: &NativeSdpVideoFormat,
-        );
-        fn sdp_video_format_in_list(
-            value: &NativeSdpVideoFormat,
-            list: &NativeSdpVideoFormatList,
-        ) -> bool;
-        fn sdp_video_format_fuzzy_match(
-            list: &NativeSdpVideoFormatList,
-            request: &NativeSdpVideoFormat,
-            status: &mut i32,
-        ) -> UniquePtr<NativeSdpVideoFormat>;
-        type NativeRenderResolution;
-        fn render_resolution_default() -> UniquePtr<NativeRenderResolution>;
-        fn render_resolution_new(width: i32, height: i32) -> UniquePtr<NativeRenderResolution>;
-        fn render_resolution_clone(
-            value: &NativeRenderResolution,
-        ) -> UniquePtr<NativeRenderResolution>;
-        fn render_resolution_assign(
-            target: Pin<&mut NativeRenderResolution>,
-            source: &NativeRenderResolution,
-        );
-        fn render_resolution_width(value: &NativeRenderResolution) -> i32;
-        fn render_resolution_height(value: &NativeRenderResolution) -> i32;
-        fn render_resolution_valid(value: &NativeRenderResolution) -> bool;
-        fn render_resolution_equal(
-            left: &NativeRenderResolution,
-            right: &NativeRenderResolution,
-        ) -> bool;
         type NativeRtpCodecCapability;
         fn factory_rtp_capabilities_value(
             factory: &NativePeerConnectionFactory,
@@ -1697,9 +1391,11 @@ pub(super) mod ffi {
 
         fn new_video_encoder_factory(
             factory: Box<RustVideoEncoderFactory>,
+            format: &FfiCodecFormat,
+            temporal: bool,
         ) -> UniquePtr<NativeVideoEncoderFactory>;
         fn new_encoded_receive_factory(
-            format: &NativeSdpVideoFormat,
+            format: &FfiCodecFormat,
         ) -> UniquePtr<NativeVideoDecoderFactory>;
         fn new_builtin_audio_encoder_factory() -> UniquePtr<NativeAudioEncoderFactory>;
         fn new_opus_carrier_audio_encoder_factory() -> UniquePtr<NativeAudioEncoderFactory>;
@@ -1771,46 +1467,7 @@ pub(super) mod ffi {
         fn audio_frame_decode(frame: &NativeDecodableAudioFrame) -> FfiDecodedAudio;
         fn native_codec_thread_token() -> u64;
         fn video_scalability_mode_valid(name: &str) -> bool;
-        unsafe fn video_encoder_query_value(
-            factory: &NativeVideoEncoderFactory,
-            format: &NativeSdpVideoFormat,
-            has_mode: bool,
-            mode: &[u8],
-            resolution: *const NativeRtpResolution,
-            legacy: bool,
-        ) -> FfiVideoFactorySupport;
-        unsafe fn video_decoder_query_value(
-            factory: &NativeVideoDecoderFactory,
-            format: &NativeSdpVideoFormat,
-            reference_scaling: bool,
-            resolution: *const NativeRtpResolution,
-            legacy: bool,
-        ) -> FfiVideoFactorySupport;
-        fn video_encoder_formats(factory: &NativeVideoEncoderFactory) -> Vec<FfiCodecFormat>;
-        fn video_encoder_query(
-            factory: &NativeVideoEncoderFactory,
-            format: &FfiCodecFormat,
-            has_scalability_mode: bool,
-            scalability_mode: &str,
-            has_resolution: bool,
-            width: u32,
-            height: u32,
-        ) -> FfiCodecSupport;
-        fn video_decoder_formats(factory: &NativeVideoDecoderFactory) -> Vec<FfiCodecFormat>;
-        fn video_decoder_query(
-            factory: &NativeVideoDecoderFactory,
-            format: &FfiCodecFormat,
-            reference_scaling: bool,
-            has_resolution: bool,
-            width: u32,
-            height: u32,
-        ) -> FfiCodecSupport;
-        fn native_video_frame_width(frame: &NativeVideoFrame) -> u32;
-        fn native_video_frame_height(frame: &NativeVideoFrame) -> u32;
-        fn native_video_frame_timestamp_us(frame: &NativeVideoFrame) -> i64;
-        fn native_video_frame_rtp_timestamp(frame: &NativeVideoFrame) -> u32;
-        fn native_video_frame_rotation(frame: &NativeVideoFrame) -> u16;
-        fn native_video_frame_i420(frame: &NativeVideoFrame) -> Vec<u8>;
+        fn same_video_codec(offer: &FfiCodecFormat, requested: &FfiCodecFormat) -> bool;
         fn native_encoded_frame_width(frame: &NativeEncodedVideoFrame) -> u32;
         fn native_encoded_frame_height(frame: &NativeEncodedVideoFrame) -> u32;
         fn native_encoded_frame_rtp_timestamp(frame: &NativeEncodedVideoFrame) -> u32;
@@ -2202,20 +1859,7 @@ pub(super) mod ffi {
             token: i64,
         ) -> bool;
         fn video_source_i420_allocation_size(width: u32, height: u32) -> usize;
-        fn video_source_push_native_frame(
-            source: &NativeVideoSource,
-            frame: &NativeRawVideoFrame,
-        ) -> bool;
-        fn video_sink_take_native_frame(sink: &NativeVideoSink) -> UniquePtr<NativeRawVideoFrame>;
-        fn video_source_push_frame(
-            source: &NativeVideoSource,
-            data: &[u8],
-            width: u32,
-            height: u32,
-            timestamp_us: i64,
-            rtp_timestamp: u32,
-            rotation: u16,
-        ) -> bool;
+        fn video_source_push_frame(source: &NativeVideoSource, frame: &NativeVideoFrame) -> bool;
         fn create_video_track(
             factory: &NativePeerConnectionFactory,
             source: &NativeVideoSource,
@@ -2395,13 +2039,6 @@ pub(super) mod ffi {
             rids: &[FfiRtpByteString],
         ) -> UniquePtr<NativeRtcError>;
         fn rtp_sender_id(sender: &NativeRtpSender) -> String;
-        fn rtp_sender_request_keyframe(
-            sender: &NativeRtpSender,
-            peer: &NativePeerConnection,
-            rids: &[String],
-            error_type: &mut u8,
-            error: &mut String,
-        ) -> bool;
         fn rtp_sender_track(sender: &NativeRtpSender) -> UniquePtr<NativeVideoTrack>;
         fn rtp_sender_set_video_track(sender: &NativeRtpSender, track: &NativeVideoTrack) -> bool;
         fn observe_pcm_encoder(

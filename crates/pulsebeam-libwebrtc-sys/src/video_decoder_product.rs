@@ -1,20 +1,6 @@
 //! Caller-sequence owning products returned by the actual selected SDK factory.
-use crate::{Environment, SdpVideoFormat, VideoDecoderFactoryHandle, ffi};
+use crate::{Environment, VideoCodecFormat, VideoDecoderFactoryHandle, ffi};
 use std::{fmt, marker::PhantomData, rc::Rc};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VideoDecoderCreationError {
-    /// Stock decoder creation, configuration or callback registration failed.
-    NativeNotCreated,
-    /// Unsupported-format logging would fatally name unknown scalability metadata.
-    UnsafeNativeFormatFormatting,
-}
-impl fmt::Display for VideoDecoderCreationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-impl std::error::Error for VideoDecoderCreationError {}
 
 /// Move-only, caller-sequence SDK decoder. Creation, methods and final release
 /// stay on the construction thread. This is not an actor-importable local handle.
@@ -41,23 +27,16 @@ impl VideoDecoderFactoryHandle {
     pub fn create_decoder(
         &self,
         environment: &Environment,
-        format: &SdpVideoFormat,
-    ) -> Result<OwnedVideoDecoder, VideoDecoderCreationError> {
-        let mut status = 0;
+        format: &VideoCodecFormat,
+    ) -> Result<OwnedVideoDecoder, crate::CodecError> {
         let native = ffi::video_decoder_create_product(
             self.native(),
             environment.native(),
             Box::new(environment.clone()),
-            format.native(),
-            &mut status,
+            &crate::codec::to_ffi_format(format),
         );
-        match status {
-            1 => return Err(VideoDecoderCreationError::UnsafeNativeFormatFormatting),
-            0 => {}
-            _ => unreachable!("closed decoder creation admission status"),
-        }
         if native.is_null() {
-            return Err(VideoDecoderCreationError::NativeNotCreated);
+            return Err(crate::CodecError::ConstructionFailed);
         }
         Ok(OwnedVideoDecoder {
             native,
@@ -73,7 +52,7 @@ impl OwnedVideoDecoder {
         data: &[u8],
         timestamp: u32,
         keyframe: bool,
-    ) -> Result<(crate::RawVideoFrame, i32), crate::CodecError> {
+    ) -> Result<(crate::VideoFrame, i32), crate::CodecError> {
         let mut status = 0;
         let frame = ffi::video_decoder_product_decode(
             self.native.pin_mut(),
@@ -82,10 +61,11 @@ impl OwnedVideoDecoder {
             keyframe,
             &mut status,
         );
-        if frame.is_null() || status < 0 {
+        if status < 0 {
             return Err(crate::CodecError::InvalidFrame);
         }
-        Ok((crate::RawVideoFrame::from_decoded_native(frame), status))
+        let picture = frame.as_ref().ok_or(crate::CodecError::InvalidFrame)?;
+        Ok((crate::VideoFrame::from_native(picture)?, status))
     }
     pub fn release(mut self) -> i32 {
         ffi::video_decoder_product_release(self.native.pin_mut())

@@ -169,8 +169,6 @@ pub enum VideoEncoderError {
     InvalidFrame,
     CallbackUnavailable,
     Released,
-    ProviderPanicked,
-    FormatProjection { detail: String },
 }
 
 impl From<rtc::CodecError> for VideoEncoderError {
@@ -182,10 +180,6 @@ impl From<rtc::CodecError> for VideoEncoderError {
             rtc::CodecError::InvalidFrame => Self::InvalidFrame,
             rtc::CodecError::CallbackUnavailable => Self::CallbackUnavailable,
             rtc::CodecError::Released => Self::Released,
-            rtc::CodecError::ProviderPanicked => Self::ProviderPanicked,
-            rtc::CodecError::FormatProjection(detail) => Self::FormatProjection {
-                detail: format!("{detail:?}"),
-            },
         }
     }
 }

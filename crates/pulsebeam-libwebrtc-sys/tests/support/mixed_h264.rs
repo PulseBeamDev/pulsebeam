@@ -264,14 +264,10 @@ fn run_pair_inner(profiles: [H264SourceProfile; 2], impaired: bool) -> Trace {
     }
     assert!(
         delivered,
-        "cross-profile replacement {profiles:?} -> {replacement_profile:?} did not deliver; drops={}, rates={:?}, factory={:?}",
+        "cross-profile replacement {profiles:?} -> {replacement_profile:?} did not deliver; drops={}, rates={:?}, encoder_error={:?}",
         replacement.dropped_frames(),
         replacement.latest_rate_control(),
-        input
-            .encoder_factory()
-            .failure_observer()
-            .unwrap()
-            .failure()
+        replacement.take_encoder_error()
     );
     replacement.close().unwrap();
     for source in &mut sources {

@@ -15,10 +15,7 @@ pub use audio_source_view::{AudioObserver, AudioObserverEvent, AudioSourceView};
 mod audio_processing;
 mod codec;
 mod panic_payload;
-mod video_factory_values;
-pub(crate) use codec::encoder_factory_clone;
 pub use ffi::{ReplayAction, ReplayBudget, ReplayStep};
-pub use video_factory_values::{VideoFactoryFailureObserver, VideoFactoryQueryError};
 
 /// Controlled comparison with the SDK's own controller. Each feedback step
 /// reports one 1200-byte receipt and optionally one earlier first-time loss.
@@ -29,12 +26,7 @@ pub fn replay_bwe(environment: &Environment, steps: &[ReplayStep]) -> Option<Vec
 }
 pub use source_encoded_video::VideoCodecType;
 mod rtp_header_values;
-pub use rtp_header_values::{
-    ColorSpace, HdrChromaticity, HdrMasteringMetadata, HdrMetadata, VideoPlayoutDelay,
-    VideoSendTiming,
-};
-mod rtp_packet_values;
-pub use rtp_packet_values::{AbsoluteCaptureTime, RtpReceivedPacketInfo, RtpReceivedPacketInfos};
+pub use rtp_header_values::{ColorSpace, HdrChromaticity, HdrMasteringMetadata, HdrMetadata};
 mod audio_codec_values;
 pub use audio_codec_values::{AudioCodecInfo, AudioCodecSpec, SdpAudioFormat};
 mod audio_encoder_values;
@@ -55,19 +47,14 @@ pub use audio_decoder::{
 mod configuration;
 mod data_channel;
 mod video_encoder_product;
-pub use video_encoder_product::{OwnedVideoEncoder, VideoEncoderCreationError};
+pub use video_encoder_product::OwnedVideoEncoder;
 mod video_codec_callbacks;
 mod video_decoder_product;
 pub use ffi::StockVideoEncoding;
+use production::{RustAudioPacketObserver, audio_packet_observed};
 pub use video_codec_callbacks::EncodedPicture;
 use video_codec_callbacks::{RustEncodedImageSink, encoded_sink_provider_frame};
-pub use video_decoder_product::{OwnedVideoDecoder, VideoDecoderCreationError};
-mod video_codec_values;
-use production::{RustAudioPacketObserver, audio_packet_observed};
-pub use video_codec_values::{
-    RenderResolution, SdpVideoFormat, SdpVideoFormatError, SdpVideoFormatFields,
-    WellKnownSdpVideoFormat,
-};
+pub use video_decoder_product::OwnedVideoDecoder;
 mod rtp_capabilities;
 pub use rtp_capabilities::{
     RtpCapabilityInstallError, RtpCodecCapability, RtpTransceiverDirectionValue,
@@ -119,17 +106,10 @@ mod peer;
 mod peer_dependencies;
 pub use peer_dependencies::PeerConnectionDependencies;
 mod production;
-mod raw_video_frame;
 mod readiness;
 mod source_encoded_video;
 mod video;
 mod video_sink_wants;
-pub use raw_video_frame::{
-    RawVideoBuffer, RawVideoBufferInfo, RawVideoBufferType, RawVideoError, RawVideoFrame,
-    RawVideoFrameMetadata, RawVideoPlane, RawVideoPlaneKind, RawVideoSamples,
-    VideoBufferPreparation, VideoFrameContentType, VideoFrameProcessingTime,
-    VideoFrameRenderParameters, VideoUpdateRect, WritableI420Buffer,
-};
 pub use source_encoded_video::{RecordableVideoFrame, VideoSourceEncodedSink};
 pub use video_sink_wants::{VideoSinkAggregates, VideoSinkFrameSize, VideoSinkWants};
 mod decoded_video_observer;
@@ -137,11 +117,10 @@ pub use decoded_video_observer::{DecodedVideoFrameObservation, DecodedVideoFrame
 use decoded_video_observer::{RustDecodedVideoObserver, decoded_video_frame_observed};
 mod encoded_video_observer;
 pub(crate) use codec::{
-    RustVideoEncoder, RustVideoEncoderFactory, encoder_encode_value, encoder_factory_create,
-    encoder_factory_formats, encoder_factory_query, encoder_factory_report_codec_info_failure,
-    encoder_factory_report_feedback_failure, encoder_get_info_value, encoder_init_value,
-    encoder_is_valid, encoder_release, encoder_set_rates_value,
+    RustVideoEncoder, encoder_encode_value, encoder_factory_create, encoder_get_info_value,
+    encoder_init_value, encoder_release, encoder_set_rates_value,
 };
+use encoded_video::InputFactory as RustVideoEncoderFactory;
 pub use encoded_video_observer::{EncodedVideoFrameObservation, EncodedVideoFrameObserver};
 use encoded_video_observer::{
     RustEncodedVideoObserver, encoded_video_frame_observed, encoded_video_observer_closed,
@@ -172,10 +151,10 @@ pub use audio::{
 };
 pub use audio_processing::{AudioProcessingConfig, GainControl, NoiseSuppression};
 pub use codec::{
-    AudioDecoderFactory, AudioEncoderFactory, CodecError, CodecParameter, CodecSupport,
-    DecoderStatistics, EncodedVideoCodec, EncodedVideoMetadata, Nv12Planes, VideoCodecFormat,
-    VideoDecoderFactoryHandle, VideoEncoderFactoryHandle, VideoFrame, VideoFrameBuffer, VideoPlane,
-    VideoRateControl, VideoResolution, VideoRotation, VideoScalabilityMode,
+    AudioDecoderFactory, AudioEncoderFactory, CodecError, CodecParameter, DecoderStatistics,
+    EncodedVideoCodec, EncodedVideoMetadata, VideoCodecFormat, VideoDecoderFactoryHandle,
+    VideoEncoderFactoryHandle, VideoFrame, VideoFrameBuffer, VideoRateControl, VideoRotation,
+    VideoScalabilityMode,
 };
 pub use configuration::{FactoryOptions, NetworkAdapterMask, SslProtocolVersion};
 pub use data_channel::{
@@ -215,11 +194,9 @@ pub use peer::{
 pub use production::{
     DtlsStatus, ManagedRuntime, SctpStatus, Session, SessionAudioObserverId,
     SessionAudioSourceViewId, SessionBuilder, SessionChannelId, SessionConfig, SessionEvent,
-    SessionPeerId, SessionRawVideoBufferId, SessionRawVideoFrameId, SessionReceiverId,
-    SessionRuntime, SessionSctpAssociation, SessionSenderId, SessionSourceId, SessionTrackId,
-    SessionTransceiverId, SessionVideoBufferPreparationId, SessionVideoObserverId,
-    SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId,
-    SessionWritableI420BufferId, ThreadedRuntime,
+    SessionPeerId, SessionReceiverId, SessionRuntime, SessionSctpAssociation, SessionSenderId,
+    SessionSourceId, SessionTrackId, SessionTransceiverId, SessionVideoObserverId,
+    SessionVideoSinkId, SessionVideoSourceEncodedSinkId, SessionVideoSourceViewId, ThreadedRuntime,
 };
 #[cfg(feature = "native")]
 pub use video::{

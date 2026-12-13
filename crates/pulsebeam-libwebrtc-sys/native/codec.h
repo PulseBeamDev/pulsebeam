@@ -46,25 +46,10 @@ struct FfiAudioPacketInfo;
 struct FfiAudioPlc;
 class NativeEnvironment;
 struct FfiEncodedVideoMetadata;
-struct FfiCodecSupport;
-struct FfiVideoFactorySupport;
-class NativeSdpVideoFormat;
-class NativeRtpResolution;
 struct FfiDecoderStatistics;
 struct CodecDecoderObservations;
 struct RustVideoEncoderFactory;
 struct Environment;
-
-class NativeVideoFrame final {
-public:
-  struct State;
-  explicit NativeVideoFrame(std::unique_ptr<State> state) noexcept;
-  ~NativeVideoFrame();
-  const State &state() const noexcept;
-
-private:
-  std::unique_ptr<State> state_;
-};
 
 class NativeEncodedVideoFrame final {
 public:
@@ -79,9 +64,8 @@ private:
 
 class NativeEncodedImageCallback;
 
-class NativeRawVideoFrame;
+class NativeVideoFrame;
 
-class NativeSdpVideoFormat;
 class NativeVideoDecoderProduct final {
 public:
   struct State;
@@ -108,20 +92,18 @@ struct RustEncodedImageSink;
 struct StockVideoEncoding;
 std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
     const NativeVideoEncoderFactory &, const NativeEnvironment &,
-    rust::Box<Environment>, const NativeSdpVideoFormat &, StockVideoEncoding,
+    rust::Box<Environment>, const FfiCodecFormat &, StockVideoEncoding,
     rust::Box<RustEncodedImageSink>) noexcept;
 bool encoded_callback_dropped(const NativeEncodedImageCallback&, std::uint32_t, std::int32_t, bool) noexcept;
-class NativeRawVideoFrame;
-std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct&, const NativeRawVideoFrame&, bool) noexcept;
+std::int32_t video_encoder_product_encode(NativeVideoEncoderProduct&, const NativeVideoFrame&, bool) noexcept;
 std::int32_t video_encoder_product_release(NativeVideoEncoderProduct &) noexcept;
 class NativeVideoDecoderFactory;
-std::unique_ptr<NativeRawVideoFrame> video_decoder_product_decode(
+std::unique_ptr<NativeVideoFrame> video_decoder_product_decode(
     NativeVideoDecoderProduct&, rust::Slice<const std::uint8_t>,
     std::uint32_t timestamp, bool keyframe, std::int32_t& status) noexcept;
 std::unique_ptr<NativeVideoDecoderProduct> video_decoder_create_product(
     const NativeVideoDecoderFactory &, const NativeEnvironment &,
-    rust::Box<Environment>, const NativeSdpVideoFormat &,
-    std::int32_t &status) noexcept;
+    rust::Box<Environment>, const FfiCodecFormat &) noexcept;
 std::int32_t video_decoder_product_release(NativeVideoDecoderProduct &) noexcept;
 
 class NativeVideoEncoderFactory final {
@@ -272,9 +254,10 @@ FfiDecodedAudio
 audio_frame_decode(const NativeDecodableAudioFrame &frame) noexcept;
 
 std::unique_ptr<NativeVideoEncoderFactory>
-new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory) noexcept;
+new_video_encoder_factory(rust::Box<RustVideoEncoderFactory> factory,
+                          const FfiCodecFormat&, bool temporal) noexcept;
 std::unique_ptr<NativeVideoDecoderFactory>
-new_encoded_receive_factory(const NativeSdpVideoFormat& format) noexcept;
+new_encoded_receive_factory(const FfiCodecFormat& format) noexcept;
 std::unique_ptr<NativeAudioEncoderFactory>
 new_builtin_audio_encoder_factory() noexcept;
 std::unique_ptr<NativeAudioEncoderFactory>
@@ -324,47 +307,8 @@ std::int8_t audio_decoder_supported(const NativeAudioDecoderFactory &factory,
                                     const FfiSdpAudioFormat &format) noexcept;
 std::uint64_t native_codec_thread_token() noexcept;
 
-FfiVideoFactorySupport video_encoder_query_value(
-    const NativeVideoEncoderFactory &, const NativeSdpVideoFormat &, bool,
-    rust::Slice<const std::uint8_t>, const NativeRtpResolution *, bool) noexcept;
-FfiVideoFactorySupport
-video_decoder_query_value(const NativeVideoDecoderFactory &,
-                          const NativeSdpVideoFormat &, bool,
-                          const NativeRtpResolution *, bool) noexcept;
-class NativeSdpVideoFormatList;
-std::unique_ptr<NativeSdpVideoFormatList>
-video_encoder_formats_value(const NativeVideoEncoderFactory &) noexcept;
-std::unique_ptr<NativeSdpVideoFormatList>
-video_encoder_implementations_value(const NativeVideoEncoderFactory &) noexcept;
-std::unique_ptr<NativeSdpVideoFormatList>
-video_decoder_formats_value(const NativeVideoDecoderFactory &) noexcept;
+bool same_video_codec(const FfiCodecFormat&, const FfiCodecFormat&) noexcept;
 bool video_scalability_mode_valid(rust::Str name) noexcept;
-rust::Vec<FfiCodecFormat>
-video_encoder_formats(const NativeVideoEncoderFactory &factory) noexcept;
-FfiCodecSupport video_encoder_query(const NativeVideoEncoderFactory &factory,
-                                    const FfiCodecFormat &format,
-                                    bool has_scalability_mode,
-                                    rust::Str scalability_mode,
-                                    bool has_resolution, std::uint32_t width,
-                                    std::uint32_t height) noexcept;
-rust::Vec<FfiCodecFormat>
-video_decoder_formats(const NativeVideoDecoderFactory &factory) noexcept;
-FfiCodecSupport video_decoder_query(const NativeVideoDecoderFactory &factory,
-                                    const FfiCodecFormat &format,
-                                    bool reference_scaling, bool has_resolution,
-                                    std::uint32_t width,
-                                    std::uint32_t height) noexcept;
-
-std::uint32_t native_video_frame_width(const NativeVideoFrame &frame) noexcept;
-std::uint32_t native_video_frame_height(const NativeVideoFrame &frame) noexcept;
-std::int64_t
-native_video_frame_timestamp_us(const NativeVideoFrame &frame) noexcept;
-std::uint32_t
-native_video_frame_rtp_timestamp(const NativeVideoFrame &frame) noexcept;
-std::uint16_t
-native_video_frame_rotation(const NativeVideoFrame &frame) noexcept;
-rust::Vec<std::uint8_t>
-native_video_frame_i420(const NativeVideoFrame &frame) noexcept;
 std::uint32_t
 native_encoded_frame_width(const NativeEncodedVideoFrame &frame) noexcept;
 std::uint32_t
@@ -383,7 +327,5 @@ bool encoded_callback_emit(const NativeEncodedImageCallback &callback,
                            std::uint32_t rtp_timestamp, bool key_frame,
                            std::int32_t qp,
                            const FfiEncodedVideoMetadata &metadata) noexcept;
-std::unique_ptr<NativeVideoFrame>
-wrap_video_frame(const webrtc::VideoFrame &frame) noexcept;
 
 } // namespace pulsebeam::webrtc_sys

@@ -11,9 +11,9 @@ use std::{
 };
 
 use crate::{
-    CodecError, CodecSupport, EncodedVideoCodec, EncodedVideoMetadata, PeerConnectionFactory,
-    PeerError, PeerErrorKind, SdpVideoFormat, VideoCodecFormat, VideoEncoderFactoryHandle,
-    VideoRateControl, VideoSource, VideoTrack, codec::VideoEncoderSettings, ffi,
+    CodecError, EncodedVideoCodec, EncodedVideoMetadata, PeerConnectionFactory, PeerError,
+    PeerErrorKind, VideoCodecFormat, VideoEncoderFactoryHandle, VideoRateControl, VideoSource,
+    VideoTrack, codec::VideoEncoderSettings, ffi,
 };
 
 const MAX_PENDING: usize = 16;
@@ -350,7 +350,15 @@ impl EncodedH264Input {
         format: VideoCodecFormat,
         fps: [u8; 3],
     ) -> Result<Self, CodecError> {
-        if format.name != "H264" || !same_codec_format(&format, &self::format()) {
+        Self::temporal(format, fps, false)
+    }
+
+    fn temporal(
+        mut format: VideoCodecFormat,
+        fps: [u8; 3],
+        simulcast: bool,
+    ) -> Result<Self, CodecError> {
+        if format.name != "H264" {
             return Err(CodecError::UnsupportedFormat);
         }
         if format
@@ -363,10 +371,11 @@ impl EncodedH264Input {
         if fps[0] == 0 || fps[0] > fps[1] || fps[1] > fps[2] || fps[2] != 255 {
             return Err(CodecError::InvalidConfiguration);
         }
-        let format = format
-            .with_scalability_mode(crate::VideoScalabilityMode::parse("L1T1")?)
-            .with_scalability_mode(crate::VideoScalabilityMode::parse("L1T3")?);
-        Self::build(format, Some(fps), false)
+        format.scalability_modes = vec![
+            crate::VideoScalabilityMode::parse("L1T1")?,
+            crate::VideoScalabilityMode::parse("L1T3")?,
+        ];
+        Self::build(format, Some(fps), simulcast)
     }
 
     /// One installed factory supporting single-encoding and three-rung sources,
@@ -379,8 +388,7 @@ impl EncodedH264Input {
         format: VideoCodecFormat,
         fps: [u8; 3],
     ) -> Result<Self, CodecError> {
-        let input = Self::new_l1t3_for_format(format, fps)?;
-        Self::build(input.format, Some(fps), true)
+        Self::temporal(format, fps, true)
     }
     /// Direct three-rung H264 L1T1 simulcast. Submit ordered, distinct rung batches.
     /// Native publication is not atomic. Stock receivers do not receive all
@@ -436,12 +444,15 @@ impl EncodedH264Input {
             _ => unreachable!("validated encoded format"),
         };
         let broker = Arc::new(Mutex::new(Broker::default()));
-        let encoder = VideoEncoderFactoryHandle::new_direct_encoded(InputFactory {
-            broker: broker.clone(),
-            format: format.clone(),
-            temporal_fps,
-            simulcast,
-        })?;
+        let encoder = VideoEncoderFactoryHandle::new_direct_encoded(
+            InputFactory {
+                broker: broker.clone(),
+                temporal_fps,
+                simulcast,
+            },
+            &format,
+            temporal_fps.is_some(),
+        )?;
         Ok(Self {
             broker,
             encoder,
@@ -888,33 +899,12 @@ fn h264_format(profile_level_id: &str) -> VideoCodecFormat {
 
 pub(crate) struct InputFactory {
     broker: Arc<Mutex<Broker>>,
-    pub(crate) format: VideoCodecFormat,
     temporal_fps: Option<[u8; 3]>,
     simulcast: bool,
 }
 impl InputFactory {
-    pub(crate) fn query_support(
-        &self,
-        format: &VideoCodecFormat,
-        mode: Option<&str>,
-    ) -> CodecSupport {
-        CodecSupport {
-            supported: same_codec_format(format, &self.format)
-                && (mode.is_none()
-                    || mode == Some("L1T1")
-                    || (self.temporal_fps.is_some() && mode == Some("L1T3"))),
-            power_efficient: false,
-        }
-    }
-    pub(crate) fn create(&self, format: &VideoCodecFormat) -> Result<InputEncoder, CodecError> {
-        trace_input(
-            "factory-create",
-            format_args!("requested={format:?} supported={:?}", self.format),
-        );
-        if !same_codec_format(format, &self.format) {
-            return Err(CodecError::UnsupportedFormat);
-        }
-        Ok(InputEncoder {
+    pub(crate) fn create(&self) -> InputEncoder {
+        InputEncoder {
             broker: self.broker.clone(),
             released: false,
             rates: None,
@@ -923,18 +913,15 @@ impl InputFactory {
             configuration: None,
             active_feedback: Weak::new(),
             chains: ReferenceChains::default(),
-        })
+        }
     }
 }
 
 fn same_codec_format(a: &VideoCodecFormat, b: &VideoCodecFormat) -> bool {
-    // Negotiated SDP formats do not carry the factory's capability mode list.
-    // Native H.264 identity handles profile aliases, levels and packetization.
-    if a.name.eq_ignore_ascii_case("H264") && b.name.eq_ignore_ascii_case("H264") {
-        SdpVideoFormat::from(a).is_same_codec(&SdpVideoFormat::from(b))
-    } else {
-        a.name.eq_ignore_ascii_case(&b.name) && a.parameters == b.parameters
-    }
+    ffi::same_video_codec(
+        &crate::codec::to_ffi_format(b),
+        &crate::codec::to_ffi_format(a),
+    )
 }
 
 // Submission order belongs to one source, never to the factory-global token
@@ -1623,25 +1610,17 @@ mod tests {
             ));
             assert!(EncodedH264Input::new_for_format(h264_format(profile_level_id)).is_err());
         }
-        let factory = InputFactory {
-            broker: Arc::new(Mutex::new(Broker::default())),
-            format: format(),
-            temporal_fps: None,
-            simulcast: false,
-        };
         for name in ["h264", "H264"] {
             let mut requested = format();
             requested.name = name.into();
-            assert!(factory.query_support(&requested, None).supported);
-            assert!(factory.create(&requested).is_ok());
+            assert!(same_codec_format(&requested, &format()));
             requested
                 .parameters
                 .iter_mut()
                 .find(|parameter| parameter.key == "packetization-mode")
                 .unwrap()
                 .value = "0".into();
-            assert!(!factory.query_support(&requested, None).supported);
-            assert!(factory.create(&requested).is_err());
+            assert!(!same_codec_format(&requested, &format()));
         }
         // SPS header validation is not a decoder proof. The genuine level-4.0
         // VBR corpus is exercised by the consuming application's SFU witness.

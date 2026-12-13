@@ -1153,7 +1153,7 @@ fn run_media_with_logs(
             video_sources[0].push_encoded(vp8_frame(&world, VP8[0])),
             Err(CodecError::Released)
         );
-        sender.request_keyframe(&[]).unwrap();
+        sender.generate_keyframe(&[]).unwrap();
         let mut replacement_begin = observations.trace.video.len();
         let audio_begin = observations.trace.audio.len();
         let mut keyframe_seen = false;
@@ -1176,7 +1176,7 @@ fn run_media_with_logs(
             if tick % 10 == 0 {
                 let mut frame = vp8_frame(&world, VP8[1]);
                 if tick == 10 {
-                    sender.request_keyframe(&[]).unwrap();
+                    sender.generate_keyframe(&[]).unwrap();
                     // Offer a delta-marked access unit only after establishing
                     // the source. It must be rejected before native decoding.
                     frame.data[0] |= 1;
@@ -1672,11 +1672,6 @@ fn run_h264_profile_with_wire(
             EncodedVideoInput::new().unwrap()
         };
         let decoder = input.encoded_receive_factory().unwrap();
-        assert!(
-            decoder
-                .query_support(&decoder.supported_formats()[0], false, None)
-                .supported
-        );
         assert!(decoder.decoder_statistics().is_none());
         let endpoints: Vec<_> = [Ipv4Addr::new(10, 79, 0, 1), Ipv4Addr::new(10, 79, 0, 2)]
             .into_iter()
